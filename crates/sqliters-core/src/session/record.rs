@@ -250,13 +250,15 @@ impl RowSource for Stat1Source<'_> {
 // ---------------------------------------------------------------------------------------------
 
 /// `struct SessionChange` (line 311). `nRecord` is `record.len()`.
-#[derive(Clone)]
 pub struct SessionChange {
     pub op: u8,
     pub b_indirect: bool,
     pub n_record_field: usize,
     pub n_max_size: i64,
     pub record: Vec<u8>,
+    /// The budget share of a change a changegroup built (`sqlite3_malloc64(sizeof(SessionChange)
+    /// + nRec)`, 6245/6279/6346); changes of a session are counted in `SessionState::guards`.
+    pub guard: Option<MemGuard>,
 }
 
 impl SessionChange {
@@ -280,8 +282,16 @@ pub struct SessionTable {
     pub ab_pk: Option<Vec<u8>>,
     /// `pDfltStmt` after its first `sqlite3_step()`: the default values of the columns
     pub dflt_row: Option<Vec<Value>>,
+    /// Size of the block sessionTableInfo() allocated for `az_col` (line 1146), and for a
+    /// changegroup table the budget share of it
+    pub alloc_bytes: usize,
+    pub info_guard: Option<MemGuard>,
+    /// The `SessionTable` object of a changegroup (`sqlite3_malloc64`, 6556)
+    pub obj_guard: Option<MemGuard>,
     pub n_entry: i32,
     pub ap_change: Vec<Vec<SessionChange>>,
+    /// The budget share of the `apChange` array of a changegroup table (1006)
+    pub hash_guard: Option<MemGuard>,
 }
 
 impl SessionTable {
@@ -300,6 +310,10 @@ pub struct TableInfo {
     pub ai_idx: Vec<i32>,
     pub ab_pk: Vec<u8>,
     pub b_rowid: bool,
+    /// The `pAlloc` block of sessionTableInfo() (line 1146) that holds the names: its size and
+    /// the budget share, kept by whoever keeps the table description.
+    pub alloc_bytes: usize,
+    pub guard: MemGuard,
 }
 
 /// `sqlite3_session` (line 42) without `db`/`pNext`/`hook`.
@@ -316,6 +330,8 @@ pub struct SessionState {
     /// The budget share of every `sessionMalloc64()` allocation that is alive (the guard
     /// gives it back when dropped; `sessionFree()` drops the one of that size).
     guards: Vec<(usize, MemGuard)>,
+    /// `pZeroBlob` (line 1800): the `sqlite3ValueNew()` kept by the first sqlite_stat1 change
+    zero_blob: Option<MemGuard>,
     pub n_max_changeset_size: i64,
     pub tables: Vec<SessionTable>,
 }
@@ -390,7 +406,10 @@ pub fn session_table_info(
         }
         n_total_col += 1;
     }
-    Ok(TableInfo { n_col: n_db_col, n_total_col, az_col, az_dflt, ai_idx, ab_pk, b_rowid })
+    // pAlloc = sessionMalloc64(pSession, nByte) (line 1146): SQLITE_NOMEM if it fails
+    let alloc_bytes = az_col.iter().map(|s| s.len() + 1).sum::<usize>() + n_db_col * 22;
+    let guard = malloc64(alloc_bytes)?;
+    Ok(TableInfo { n_col: n_db_col, n_total_col, az_col, az_dflt, ai_idx, ab_pk, b_rowid, alloc_bytes, guard })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -731,6 +750,7 @@ impl SessionState {
             x_table_filter: None,
             n_malloc: 0,
             guards: Vec::new(),
+            zero_blob: None,
             n_max_changeset_size: 0,
             tables: Vec::new(),
         }
@@ -748,6 +768,12 @@ impl SessionState {
             }
             Err(rc) => rc,
         }
+    }
+
+    /// A block allocated by `sessionMalloc64()` inside `sessionTableInfo()`.
+    fn adopt(&mut self, n: usize, g: MemGuard) {
+        self.guards.push((n, g));
+        self.n_malloc += ((n + 7) & !7) as i64;
     }
 
     /// `sessionFree()` (line 492)
@@ -788,14 +814,10 @@ impl SessionState {
             let name = self.tables[ti].name.clone();
             match session_table_info(sql, &self.z_db, &name, self.b_implicit_pk) {
                 Ok(info) => {
-                    let n_bytes = info.az_col.iter().map(|s| s.len() + 1).sum::<usize>() + info.n_col * 22;
-                    let r = self.malloc(n_bytes);
-                    if r != SQLITE_OK {
-                        // sessionTableInfo() (line 1146): "rc = SQLITE_NOMEM"
-                        self.rc = r;
-                        return true;
-                    }
+                    // the block of line 1146 was allocated by session_table_info()
+                    self.adopt(info.alloc_bytes, info.guard);
                     let tab = &mut self.tables[ti];
+                    tab.alloc_bytes = info.alloc_bytes;
                     tab.n_col = info.n_col;
                     tab.n_total_col = info.n_total_col;
                     tab.az_col = info.az_col;
@@ -844,8 +866,17 @@ impl SessionState {
                     }
                     let n_old_col = tab.n_col;
                     let n_col = info.n_col;
+                    // The new block replaces the old one (1311-1318); sqlite3_free() of the old
+                    // one (1332) does not touch nMalloc, the new one was counted when allocated.
+                    let old_alloc = tab.alloc_bytes;
+                    self.n_malloc += ((info.alloc_bytes + 7) & !7) as i64;
                     if self.rc == SQLITE_OK {
+                        if let Some(i) = self.guards.iter().rposition(|(sz, _)| *sz == old_alloc) {
+                            self.guards.swap_remove(i);
+                        }
+                        self.guards.push((info.alloc_bytes, info.guard));
                         let tab = &mut self.tables[ti];
+                        tab.alloc_bytes = info.alloc_bytes;
                         tab.az_col = info.az_col;
                         tab.n_col = info.n_col;
                         tab.n_total_col = info.n_total_col;
@@ -973,6 +1004,16 @@ impl SessionState {
             self.rc = SQLITE_NOMEM;
             return;
         }
+        if self.tables[ti].b_stat1 && self.zero_blob.is_none() {
+            // sqlite3ValueNew(0) (line 1800)
+            match malloc64(std::mem::size_of::<Value>()) {
+                Ok(g) => self.zero_blob = Some(g),
+                Err(rc) => {
+                    self.rc = rc;
+                    return;
+                }
+            }
+        }
         let mut stat1;
         let src: &mut dyn RowSource = if self.tables[ti].b_stat1 {
             stat1 = Stat1Source { inner: src };
@@ -1036,7 +1077,7 @@ impl SessionState {
                 }
                 let b_indirect = self.b_indirect || src.depth() != 0;
                 let n_col = tab.n_col;
-                let change = SessionChange { op, b_indirect, n_record_field: n_col, n_max_size: 0, record };
+                let change = SessionChange { op, b_indirect, n_record_field: n_col, n_max_size: 0, record, guard: None };
                 let n = change.heap_size() as usize;
                 // pC = sessionMalloc64(pSession, nByte) (line 1861); nEntry was counted at 1833
                 // and stays counted when the allocation fails
@@ -1142,14 +1183,14 @@ pub(crate) fn find_table(session: &Mutex<SessionState>, z_name: &str) -> (i32, O
 
 /// `sessionAppendUpdate()` (line 2700)
 fn session_append_update(
-    buf: &mut Vec<u8>,
+    buf: &mut SessionBuffer,
     b_patchset: bool,
     row: &[Value],
     p: &SessionChange,
     ab_pk: &[u8],
 ) -> i32 {
     let mut rc = SQLITE_OK;
-    let mut buf2: Vec<u8> = Vec::new();
+    let mut buf2 = SessionBuffer::new();
     let mut b_noop = true;
     let n_rewind = buf.len();
     let mut csr = 0usize;
@@ -1219,7 +1260,7 @@ fn session_append_update(
 }
 
 /// `sessionAppendDelete()` (line 2799)
-fn session_append_delete(buf: &mut Vec<u8>, b_patchset: bool, p: &SessionChange, n_col: usize, ab_pk: &[u8]) -> i32 {
+fn session_append_delete(buf: &mut SessionBuffer, b_patchset: bool, p: &SessionChange, n_col: usize, ab_pk: &[u8]) -> i32 {
     let mut rc = SQLITE_OK;
     append_byte(buf, SQLITE_DELETE, &mut rc);
     append_byte(buf, p.b_indirect as u8, &mut rc);
@@ -1257,58 +1298,69 @@ pub fn session_select_sql(
     az_col: &[String],
     ab_pk: &[u8],
     err_msg_wanted: bool,
-) -> String {
-    let mut cols = String::new();
-    let mut nooptest = String::from(", 1");
-    let mut pkfield = String::new();
-    let mut pkvar = String::new();
-    let mut exact = String::new();
+) -> Result<String, i32> {
+    let mut rc = SQLITE_OK;
+    let mut cols = SessionBuffer::new();
+    let mut nooptest = SessionBuffer::new();
+    let mut pkfield = SessionBuffer::new();
+    let mut pkvar = SessionBuffer::new();
+    let mut exact = SessionBuffer::new();
     let mut z_sep = "";
+    append_str(&mut nooptest, ", 1", &mut rc);
     if z_tab.eq_ignore_ascii_case("sqlite_stat1") {
-        nooptest.push_str(" AND (?6 OR ?3 IS stat)");
-        pkfield.push_str("tbl, idx");
-        pkvar.push_str("?1, (CASE WHEN ?2=X'' THEN NULL ELSE ?2 END)");
-        cols.push_str("tbl, ?2, stat");
+        append_str(&mut nooptest, " AND (?6 OR ?3 IS stat)", &mut rc);
+        append_str(&mut pkfield, "tbl, idx", &mut rc);
+        append_str(&mut pkvar, "?1, (CASE WHEN ?2=X'' THEN NULL ELSE ?2 END)", &mut rc);
+        append_str(&mut cols, "tbl, ?2, stat", &mut rc);
     } else {
         for i in 0..n_col {
             if !cols.is_empty() {
-                cols.push_str(", ");
+                append_str(&mut cols, ", ", &mut rc);
             }
-            cols.push_str(&format!("\"{}\"", w(&az_col[i])));
+            append_ident(&mut cols, &az_col[i], &mut rc);
             if ab_pk[i] != 0 {
-                pkfield.push_str(z_sep);
-                pkvar.push_str(z_sep);
+                append_str(&mut pkfield, z_sep, &mut rc);
+                append_str(&mut pkvar, z_sep, &mut rc);
                 z_sep = ", ";
-                pkfield.push_str(&format!("\"{}\"", w(&az_col[i])));
-                pkvar.push_str(&format!("?{}", i + 1));
-                exact.push_str(&format!(
-                    " AND typeof(\"{}\")=typeof(?{}) AND \"{}\"=?{} COLLATE BINARY",
-                    w(&az_col[i]),
-                    i + 1,
-                    w(&az_col[i]),
-                    i + 1
-                ));
+                append_ident(&mut pkfield, &az_col[i], &mut rc);
+                append_printf(&mut pkvar, &mut rc, &format!("?{}", i + 1));
+                append_printf(
+                    &mut exact,
+                    &mut rc,
+                    &format!(
+                        " AND typeof(\"{}\")=typeof(?{}) AND \"{}\"=?{} COLLATE BINARY",
+                        w(&az_col[i]),
+                        i + 1,
+                        w(&az_col[i]),
+                        i + 1
+                    ),
+                );
             } else {
-                nooptest.push_str(&format!(
-                    " AND (?{} OR ?{} IS \"{}\".\"{}\")",
-                    i + 1 + n_col,
-                    i + 1,
-                    w(z_tab),
-                    w(&az_col[i])
-                ));
+                append_printf(
+                    &mut nooptest,
+                    &mut rc,
+                    &format!(" AND (?{} OR ?{} IS \"{}\".\"{}\")", i + 1 + n_col, i + 1, w(z_tab), w(&az_col[i])),
+                );
             }
         }
     }
-    format!(
+    if rc != SQLITE_OK {
+        return Err(rc);
+    }
+    let text = |b: &SessionBuffer| String::from_utf8_lossy(b).into_owned();
+    // zSql = sqlite3_mprintf("SELECT %s%s FROM %Q.%Q WHERE (%s) IS (%s)%s", ...) (line 2999)
+    let z_sql = format!(
         "SELECT {}{} FROM {}.{} WHERE ({}) IS ({}){}",
-        cols,
-        if b_ignore_noop { nooptest.as_str() } else { "" },
+        text(&cols),
+        if b_ignore_noop { text(&nooptest) } else { String::new() },
         big_q(z_db),
         big_q(z_tab),
-        pkfield,
-        pkvar,
-        if !err_msg_wanted && !exact.is_empty() { exact.as_str() } else { "" }
-    )
+        text(&pkfield),
+        text(&pkvar),
+        if !err_msg_wanted && !exact.is_empty() { text(&exact) } else { String::new() }
+    );
+    let (z_sql, _g) = mprintf(z_sql)?;
+    Ok(z_sql)
 }
 
 /// `sessionSelectBind()` (line 3059): the values to bind for the PK fields of the change.
@@ -1375,7 +1427,7 @@ impl SessionState {
         if let Err(e) = conn.execute("SAVEPOINT changeset") {
             return (rc_of(&e), Vec::new());
         }
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf = SessionBuffer::new();
         let mut rc = SQLITE_OK;
         let mut ti = 0;
         while rc == SQLITE_OK && ti < self.tables.len() {
@@ -1393,7 +1445,7 @@ impl SessionState {
                 // Build and compile a statement to execute:
                 let mut p_sel = None;
                 if rc == SQLITE_OK {
-                    let z = session_select_sql(
+                    match session_select_sql(
                         false,
                         &self.z_db,
                         &tab.name,
@@ -1401,10 +1453,12 @@ impl SessionState {
                         &tab.az_col,
                         tab.ab_pk.as_ref().expect("PK"),
                         false,
-                    );
-                    match conn.prepare(&z) {
-                        Ok(s) => p_sel = Some(s),
-                        Err(e) => rc = rc_of(&e),
+                    ) {
+                        Err(e) => rc = e,
+                        Ok(z) => match conn.prepare(&z) {
+                            Ok(s) => p_sel = Some(s),
+                            Err(e) => rc = rc_of(&e),
+                        },
                     }
                 }
                 let mut n_noop = buf.len() as i64;
@@ -1492,7 +1546,7 @@ impl SessionState {
         let mut ret = Vec::new();
         if rc == SQLITE_OK {
             match x_output.as_mut() {
-                None => ret = std::mem::take(&mut buf),
+                None => ret = buf.into_vec(),
                 Some(out) => {
                     if !buf.is_empty() {
                         rc = out(&buf);

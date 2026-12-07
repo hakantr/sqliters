@@ -6,8 +6,8 @@ use super::record::{SQLITE_ERROR, SQLITE_SCHEMA, session_change_equal, session_c
 use super::*;
 
 /// `sessionAppendRecordMerge()` (line 7036)
-fn append_record_merge(out: &mut Vec<u8>, n_col: usize, a1: &[u8], a2: &[u8], rc: &mut i32) {
-    if buffer_grow(out.len(), (a1.len() + a2.len()) as i64, rc) {
+fn append_record_merge(out: &mut SessionBuffer, n_col: usize, a1: &[u8], a2: &[u8], rc: &mut i32) {
+    if out.grow((a1.len() + a2.len()) as i64, rc) {
         return;
     }
     let (mut p1, mut p2) = (0usize, 0usize);
@@ -25,8 +25,8 @@ fn append_record_merge(out: &mut Vec<u8>, n_col: usize, a1: &[u8], a2: &[u8], rc
 }
 
 /// `sessionAppendPartialUpdate()` (line 7076)
-fn append_partial_update(out: &mut Vec<u8>, it: &ChangesetIter, a_rec: &[u8], a_change: &[u8], rc: &mut i32) {
-    if buffer_grow(out.len(), (2 + a_rec.len() + a_change.len()) as i64, rc) {
+fn append_partial_update(out: &mut SessionBuffer, it: &ChangesetIter, a_rec: &[u8], a_change: &[u8], rc: &mut i32) {
+    if out.grow((2 + a_rec.len() + a_change.len()) as i64, rc) {
         return;
     }
     let start = out.len();
@@ -74,17 +74,23 @@ fn append_partial_update(out: &mut Vec<u8>, it: &ChangesetIter, a_rec: &[u8], a_
 #[derive(Default)]
 pub struct Rebaser {
     grp: Changegroup,
+    /// The `sqlite3_malloc(sizeof(sqlite3_rebaser))` of `sqlite3rebaser_create()` (7301)
+    _guard: Option<sqliters_types::membudget::MemGuard>,
 }
 
 impl Rebaser {
     /// `sqlite3rebaser_create()` (line 7297)
-    pub fn new() -> Rebaser {
-        Rebaser::default()
+    pub fn new() -> Result<Rebaser, i32> {
+        let guard = malloc64(std::mem::size_of::<Rebaser>())?;
+        Ok(Rebaser { _guard: Some(guard), ..Rebaser::default() })
     }
 
     /// `sqlite3rebaser_configure()` (line 7314)
     pub fn configure(&mut self, rebase: &[u8]) -> i32 {
-        let mut it = ChangesetIter::start_bytes(rebase);
+        let mut it = match ChangesetIter::start_bytes(rebase) {
+            Ok(it) => it,
+            Err(rc) => return rc,
+        };
         let rc = self.grp.changeset_to_hash(&mut it, true);
         it.finalize();
         rc
@@ -93,7 +99,7 @@ impl Rebaser {
     /// `sessionRebase()` (line 7148)
     fn rebase(&self, it: &mut ChangesetIter, mut x_output: Option<XOutput<'_>>) -> (i32, Vec<u8>) {
         let mut rc = SQLITE_OK;
-        let mut s_out: Vec<u8> = Vec::new();
+        let mut s_out = SessionBuffer::new();
         let mut p_tab: Option<usize> = None;
         loop {
             let mut one = NextOne::default();
@@ -192,7 +198,7 @@ impl Rebaser {
                         rc = out(&s_out);
                     }
                 }
-                None => ret = std::mem::take(&mut s_out),
+                None => ret = s_out.into_vec(),
             }
         }
         if rc == SQLITE_OK {
@@ -203,7 +209,10 @@ impl Rebaser {
 
     /// `sqlite3rebaser_rebase()` (line 7331)
     pub fn rebase_bytes(&self, input: &[u8]) -> (i32, Vec<u8>) {
-        let mut it = ChangesetIter::start_bytes(input);
+        let mut it = match ChangesetIter::start_bytes(input) {
+            Ok(it) => it,
+            Err(rc) => return (rc, Vec::new()),
+        };
         let r = self.rebase(&mut it, None);
         it.finalize();
         r
@@ -211,7 +220,10 @@ impl Rebaser {
 
     /// `sqlite3rebaser_rebase_strm()` (line 7350)
     pub fn rebase_strm(&self, x_input: XInput, x_output: XOutput<'_>) -> i32 {
-        let mut it = ChangesetIter::start_strm(x_input);
+        let mut it = match ChangesetIter::start_strm(x_input) {
+            Ok(it) => it,
+            Err(rc) => return rc,
+        };
         let r = self.rebase(&mut it, Some(x_output)).0;
         it.finalize();
         r

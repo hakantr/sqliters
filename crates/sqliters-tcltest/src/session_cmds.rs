@@ -434,6 +434,10 @@ fn cmd_changeset_start(host: &SharedHost, interp: &mut TclInterp, cmd: &str, arg
     } else {
         ChangesetIter::start_v2(&cs, flags)
     };
+    let it = match it {
+        Ok(it) => it,
+        Err(rc) => return err(format!("error in sqlite3changeset_start_v2() - {rc}")),
+    };
     let id = next_id();
     ITERS.with(|i| i.borrow_mut().insert(id, TestChangeIter { iter: Some(it) }));
     let n = NEXT_ITER_CMD.with(|n| {
@@ -501,10 +505,14 @@ fn cmd_session_foreach(interp: &mut TclInterp, cmd: &str, args: &[String]) -> Tc
     let cs = bytes_of(cs);
     let n_stream = test_tcl_integer(interp, SESSION_STREAM_TCL_VAR);
     let flags = if is_invert { sqliters_core::session::SQLITE_CHANGESETSTART_INVERT } else { 0 };
-    let mut it = if n_stream == 0 {
+    let it = if n_stream == 0 {
         ChangesetIter::start_v2(&cs, flags)
     } else {
         ChangesetIter::start_v2_strm(test_stream_input(cs, n_stream), flags)
+    };
+    let mut it = match it {
+        Ok(it) => it,
+        Err(rc) => return test_session_error(rc, None),
     };
     while it.next() == sqliters_core::session::SQLITE_ROW {
         let data = test_iter_data(&it);
@@ -823,8 +831,12 @@ fn cmd_sqlite3changegroup(host: &SharedHost, cmd: &str, args: &[String]) -> TclR
     let [name] = args else {
         return wrong_args(cmd, "CMD");
     };
+    let grp = match Changegroup::new() {
+        Ok(g) => g,
+        Err(rc) => return test_session_error(rc, None),
+    };
     let id = next_id();
-    GROUPS.with(|g| g.borrow_mut().insert(id, Changegroup::new()));
+    GROUPS.with(|g| g.borrow_mut().insert(id, grp));
     crate::harness::register_changegroup_cmd(host, name, id);
     Ok(name.clone())
 }
@@ -1007,8 +1019,12 @@ fn cmd_rebaser_create(host: &SharedHost, cmd: &str, args: &[String]) -> TclResul
     let [name] = args else {
         return wrong_args(cmd, "NAME");
     };
+    let reb = match Rebaser::new() {
+        Ok(r) => r,
+        Err(rc) => return test_session_error(rc, None),
+    };
     let id = next_id();
-    REBASERS.with(|r| r.borrow_mut().insert(id, Rebaser::new()));
+    REBASERS.with(|r| r.borrow_mut().insert(id, reb));
     crate::harness::register_rebaser_cmd(host, name, id);
     Ok(name.clone())
 }
@@ -1084,7 +1100,10 @@ fn cmd_test_changeset(cmd: &str, args: &[String]) -> TclResult<String> {
     };
     let data = bytes_of(cs);
     let b_patch = data.first() == Some(&b'P');
-    let mut it = ChangesetIter::start_bytes(&data);
+    let mut it = match ChangesetIter::start_bytes(&data) {
+        Ok(it) => it,
+        Err(rc) => return err(format!("({rc}) - \"(null)\"")),
+    };
     let mut rc = SQLITE_OK;
     let mut z_err = String::new();
     while rc == SQLITE_OK && it.next() == sqliters_core::session::SQLITE_ROW {
