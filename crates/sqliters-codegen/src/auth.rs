@@ -2,6 +2,7 @@
 //! `sqlite3AuthReadCol`, `sqlite3AuthRead`, `sqlite3AuthContextPush` / `Pop`). The callback
 //! itself is the connection's (`db->xAuth`): [`crate::sqliteint::Host::authorize`].
 
+use sqliters_vdbe::pf;
 use crate::consts::PARSE_MODE_NORMAL;
 use crate::sqliteint::*;
 use crate::tk::{TK_NULL, TK_TRIGGER};
@@ -52,7 +53,7 @@ pub fn schema_table(x: i32) -> &'static str {
 /// `sqliteAuthBadReturnCode()`: the authorizer returned a value other than SQLITE_OK,
 /// SQLITE_IGNORE or SQLITE_DENY.
 fn sqlite_auth_bad_return_code(p: &mut Parse) {
-    p.error_msg("authorizer malfunction".to_owned());
+    p.error_msg("authorizer malfunction");
     p.rc = SQLITE_ERROR;
 }
 
@@ -75,7 +76,7 @@ pub fn sqlite3_auth_read_col(p: &mut Parse, z_tab: &str, z_col: &str, i_db: usiz
         if p.db.a_db.len() > 2 || i_db != 0 {
             z = format!("{z_db}.{z}");
         }
-        p.error_msg(format!("access to {z} is prohibited"));
+        p.error_msgf("access to %s is prohibited", &pf![z]);
         p.rc = SQLITE_AUTH;
     } else if rc != SQLITE_IGNORE && rc != SQLITE_OK {
         sqlite_auth_bad_return_code(p);
@@ -142,7 +143,7 @@ fn real_auth_check(
     }
     let mut rc = p.db.host.authorize(code, z_arg1, z_arg2, z_arg3, p.z_auth_context.as_deref());
     if rc == SQLITE_DENY {
-        p.error_msg("not authorized".to_owned());
+        p.error_msg("not authorized");
         p.rc = SQLITE_AUTH;
     } else if rc != SQLITE_OK && rc != SQLITE_IGNORE {
         rc = SQLITE_DENY;
@@ -184,7 +185,7 @@ fn auth_functions(p: &mut Parse, _w: &mut Walker, e: ExprId) -> i32 {
         let z = p.e(e).tok().to_owned();
         let rc = sqlite3_auth_check(p, SQLITE_FUNCTION, None, Some(&z), None);
         if rc != SQLITE_OK {
-            p.error_msg_expr(format!("not authorized to use function: {z}"), e);
+            p.error_msgf_expr("not authorized to use function: %s", &pf![z], e);
             return crate::consts::WRC_Abort;
         }
     }

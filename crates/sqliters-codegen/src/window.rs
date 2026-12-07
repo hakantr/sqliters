@@ -13,6 +13,8 @@
 //! never has SQLITE_FUNC_BUILTIN), see [`is_win_func`].
 #![allow(clippy::too_many_arguments)]
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use std::sync::Arc;
 
 use sqliters_vdbe::opcodes::*;
@@ -65,7 +67,7 @@ fn window_find(p: &mut Parse, list: WindowId, z_name: &str) -> WindowId {
         w = p.w(w).p_next_win;
     }
     if w.is_null() {
-        p.error_msg(format!("no such window: {z_name}"));
+        p.error_msgf("no such window: %s", &pf![z_name]);
     }
     w
 }
@@ -331,7 +333,7 @@ fn sqlite3_window_extra_agg_func_depth(p: &mut Parse, w: &mut Walker, e: ExprId)
 /// `disallowAggregatesInOrderByCb(pWalker, pExpr)`
 fn disallow_aggregates_in_order_by_cb(p: &mut Parse, _w: &mut Walker, e: ExprId) -> i32 {
     if p.e(e).op == TK_AGG_FUNCTION && p.e(e).p_agg_info.is_null() {
-        let msg = format!("misuse of aggregate: {}()", p.e(e).tok());
+        let msg = pfmsg("misuse of aggregate: %s()", pf![p.e(e).tok()]);
         p.error_msg(msg);
     }
     WRC_Continue
@@ -639,7 +641,7 @@ pub fn sqlite3_window_chain(p: &mut Parse, win: WindowId, list: WindowId) {
                 None
             };
             if let Some(z_err) = z_err {
-                p.error_msg(format!("cannot override {z_err} of window: {z_base}"));
+                p.error_msgf("cannot override %s of window: %s", &pf![z_err, z_base]);
             } else {
                 let part = p.w(exist).p_partition;
                 let part = sqlite3_expr_list_dup(p, part, 0);

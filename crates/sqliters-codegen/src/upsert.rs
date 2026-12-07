@@ -2,6 +2,7 @@
 //! `sqlite3UpsertDup`, `sqlite3UpsertAnalyzeTarget`, `sqlite3UpsertOfIndex`,
 //! `sqlite3UpsertNextIsIPK`, `sqlite3UpsertDoUpdate`).
 
+use sqliters_vdbe::pf;
 use sqliters_vdbe::opcodes::*;
 use sqliters_vdbe::vdbeaux::P4;
 
@@ -207,7 +208,7 @@ pub fn sqlite3_upsert_analyze_target(p: &mut Parse, tab_list: SrcListId, upsert:
         }
         if found.is_null() {
             let z_which = if n_clause == 0 && p.up(up).p_next_upsert.is_null() { String::new() } else { format!("{} ", ordinal(n_clause + 1)) };
-            p.error_msg(format!("{z_which}ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"));
+            p.error_msgf("%sON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint", &pf![z_which]);
             return SQLITE_ERROR;
         }
         up = p.up(up).p_next_upsert;

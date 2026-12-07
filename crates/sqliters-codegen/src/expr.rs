@@ -3,6 +3,8 @@
 //!
 //! Functions appear in the order of `expr.c` and keep its names.
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use std::sync::Arc;
 
 use sqliters_types::Value;
@@ -393,7 +395,7 @@ pub fn sqlite3_expr_for_vector_field(p: &mut Parse, mut vector: ExprId, i_field:
 pub fn sqlite3_expr_check_height(p: &mut Parse, n_height: i32) -> i32 {
     let mx_height = p.db.a_limit[SQLITE_LIMIT_EXPR_DEPTH as usize];
     if n_height > mx_height {
-        p.error_msg(format!("Expression tree is too large (maximum depth {mx_height})"));
+        p.error_msgf("Expression tree is too large (maximum depth %s)", &pf![mx_height]);
         return SQLITE_ERROR;
     }
     SQLITE_OK
@@ -565,12 +567,7 @@ pub fn sqlite3_expr_list_to_values(p: &mut Parse, n_elem: i32, e_list: ExprListI
         let e = p.l(e_list).a[ii].p_expr;
         let n_expr_elem = if p.e(e).op == TK_VECTOR { p.l(p.e(e).x_list()).n_expr() } else { 1 };
         if n_expr_elem != n_elem {
-            p.error_msg(format!(
-                "IN(...) element has {} term{} - expected {}",
-                n_expr_elem,
-                if n_expr_elem > 1 { "s" } else { "" },
-                n_elem
-            ));
+            p.error_msgf("IN(...) element has %s term%s - expected %s", &pf![n_expr_elem, if n_expr_elem > 1 { "s" } else { "" }, n_elem]);
             break;
         }
         let list = p.e(e).x_list();
@@ -624,7 +621,7 @@ pub fn sqlite3_expr_function(p: &mut Parse, list: ExprListId, token: &Token, e_d
     let e = sqlite3_expr_alloc(p, TK_FUNCTION, Some(token), 1);
     p.em(e).w = token.z as i32;
     if list.nn() && p.l(list).n_expr() > p.db.a_limit[SQLITE_LIMIT_FUNCTION_ARG as usize] && p.nested == 0 {
-        let msg = format!("too many arguments on function {}", p.tok_str(token));
+        let msg = pfmsg("too many arguments on function %s", pf![p.tok_str(token)]);
         p.error_msg_tok(msg, token);
     }
     p.em(e).x = list.0;
@@ -638,7 +635,7 @@ pub fn sqlite3_expr_function(p: &mut Parse, list: ExprListId, token: &Token, e_d
 
 /// `sqlite3ExprOrderByAggregateError(pParse, p)`
 pub fn sqlite3_expr_order_by_aggregate_error(p: &mut Parse, e: ExprId) {
-    let msg = format!("ORDER BY may not be used with non-aggregate {}()", p.e(e).tok());
+    let msg = pfmsg("ORDER BY may not be used with non-aggregate %s()", pf![p.e(e).tok()]);
     p.error_msg_expr(msg, e);
 }
 
@@ -676,7 +673,7 @@ pub fn sqlite3_expr_function_usable(p: &mut Parse, e: ExprId, def: &FuncDef) {
             // If SQLITE_DBCONFIG_TRUSTED_SCHEMA is off, then functions used in a VIEW or
             // TRIGGER or within CHECK constraints and DEFAULT clauses, expression indexes,
             // partial indexes, or generated columns must be marked SQLITE_INNOCUOUS.
-            let msg = format!("unsafe use of {}()", p.e(e).tok());
+            let msg = pfmsg("unsafe use of %s()", pf![p.e(e).tok()]);
             p.error_msg_expr(msg, e);
         }
     }
@@ -712,7 +709,7 @@ pub fn sqlite3_expr_assign_var_number(p: &mut Parse, e: ExprId, n: u32) {
                 b_ok = rc == 0;
             }
             if !b_ok || i < 1 || i > mx as i64 {
-                p.error_msg(format!("variable number must be between ?1 and ?{mx}"));
+                p.error_msgf("variable number must be between ?1 and ?%s", &pf![mx]);
                 p.record_error_offset_of_expr(e);
                 return;
             }
@@ -1083,7 +1080,7 @@ pub fn sqlite3_expr_list_set_span(p: &mut Parse, list: ExprListId, z_start: i32,
 pub fn sqlite3_expr_list_check_length(p: &mut Parse, e_list: ExprListId, z_object: &str) {
     let mx = p.db.a_limit[SQLITE_LIMIT_COLUMN as usize];
     if e_list.nn() && p.l(e_list).n_expr() > mx {
-        p.error_msg(format!("too many columns in {z_object}"));
+        p.error_msgf("too many columns in %s", &pf![z_object]);
     }
 }
 
@@ -1935,7 +1932,7 @@ pub fn sqlite3_dequote_number(p: &mut Parse, e: ExprId) {
     if bad {
         // C reports the token as it stands at the first bad separator, i.e. partially
         // compacted; the text printed is the original zToken up to its NUL.
-        let msg = format!("unrecognized token: \"{}\"", dequote_number_partial(&z_in, b_hex));
+        let msg = pfmsg("unrecognized token: \"%s\"", pf![dequote_number_partial(&z_in, b_hex)]);
         p.error_msg(msg);
     }
     if b_hex {
@@ -2384,7 +2381,7 @@ fn find_or_create_agg_info_column(p: &mut Parse, agg: AggInfoId, e: ExprId) {
         k = p.agg(agg).a_col.len() - 1;
         if k as i32 > mx_term {
             // Additional columns are used only as parameters to aggregate functions.
-            p.error_msg(format!("more than {mx_term} aggregate terms"));
+            p.error_msgf("more than %s aggregate terms", &pf![mx_term]);
             k = mx_term as usize;
         }
         let y_tab = p.e(e).y_tab;
@@ -2463,7 +2460,7 @@ fn analyze_aggregate(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
                     i += 1;
                 }
                 if i as i32 > mx_term {
-                    p.error_msg(format!("more than {mx_term} aggregate terms"));
+                    p.error_msgf("more than %s aggregate terms", &pf![mx_term]);
                     i = mx_term as usize;
                 } else if i >= p.agg(agg).a_func.len() {
                     // pExpr is original. Make a new entry in pAggInfo->aFunc[]
@@ -2683,7 +2680,7 @@ pub fn sqlite3_expr_list_append_vector(p: &mut Parse, list: ExprListId, columns:
     if p.e(e).op != TK_SELECT {
         let n = sqlite3_expr_vector_size(p, e);
         if n_id != n {
-            p.error_msg(format!("{n_id} columns assigned {n} values"));
+            p.error_msgf("%s columns assigned %s values", &pf![n_id, n]);
             // vector_append_error: sqlite3ExprUnmapAndDelete(pParse, pExpr)
             if p.in_rename_object() {
                 crate::rename::sqlite3_rename_expr_unmap(p, e);

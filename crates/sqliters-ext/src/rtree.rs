@@ -2613,7 +2613,8 @@ impl RTreeTable {
             if sz < (512 - 64) {
                 return Err(SqliteError::with_extended(
                     SQLITE_CORRUPT_VTAB,
-                    format!("undersize RTree blobs in \"{node_tbl}\""),
+                    // rtree.c:3684: "undersize RTree blobs in \"%q_node\"" (%q doubles every ')
+                    format!("undersize RTree blobs in \"{}_node\"", table_name.replace('\'', "''")),
                 ));
             }
             sz as usize

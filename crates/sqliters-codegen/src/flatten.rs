@@ -5,6 +5,8 @@
 //! (`countOfViewOptimization`), EXISTS-to-JOIN (`existsToJoin`) and the check of ON clauses
 //! that were moved to the WHERE clause (`sqlite3SelectCheckOnClauses`).
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use crate::consts::*;
 use crate::expr::*;
 use crate::exprcode::*;
@@ -252,10 +254,7 @@ fn select_check_on_clauses_expr(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32
                         // Table iJoin appears to the left of table iTab in the SrcList. So
                         // pExpr is part of an ON clause that refers to a table to the right
                         // of itself.
-                        let msg = format!(
-                            "{} references tables to its right",
-                            if b_func_arg { "table-function argument" } else { "ON clause" }
-                        );
+                        let msg = pfmsg("%s references tables to its right", pf![if b_func_arg { "table-function argument" } else { "ON clause" }]);
                         p.error_msg(msg);
                         return WRC_Abort;
                     }
@@ -1012,7 +1011,7 @@ pub fn flatten_subquery(p: &mut Parse, sel: SelectId, i_from: usize, is_agg: boo
         if n_sub_src > 1 {
             // sqlite3SrcListEnlarge(pParse, pSrc, nSubSrc-1, iFrom+1)
             if p.src(src).a.len() + n_sub_src - 1 >= crate::build::SQLITE_MAX_SRCLIST as usize {
-                let msg = format!("too many FROM clause terms, max: {}", crate::build::SQLITE_MAX_SRCLIST);
+                let msg = pfmsg("too many FROM clause terms, max: %s", pf![crate::build::SQLITE_MAX_SRCLIST]);
                 p.error_msg(msg);
                 break;
             }

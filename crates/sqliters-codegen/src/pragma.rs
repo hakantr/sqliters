@@ -1,5 +1,6 @@
 //! SQLite 3.54.1 pragma.c. The registry is the reference build's generated pragma.h.
 //! An unavailable host value or an unported handler remains explicitly unsupported.
+use sqliters_vdbe::pf;
 use crate::build::*;
 use crate::build_tab::{sqlite3_column_expr, sqlite3_find_index, sqlite3_two_part_name};
 use crate::consts::*;
@@ -554,7 +555,7 @@ pub fn sqlite3_pragma(
                     if let Some(enc) = enc {
                         p.db.enc = enc;
                         p.db.host.note_pragma_effect(PrepareEffect::Encoding(enc));
-                    } else { p.error_msg(&format!("unsupported encoding: {z}")); }
+                    } else { p.error_msgf("unsupported encoding: %s", &pf![z]); }
                 }
             } else {
                 sqlite3_read_schema(p);

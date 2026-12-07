@@ -2,6 +2,7 @@
 //! `sqlite3CodeVerifySchema`, `sqlite3BeginWriteOperation`, `sqlite3MayAbort`) and the
 //! transaction-control statements (BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE).
 
+use sqliters_vdbe::pf;
 use sqliters_vdbe::opcodes::*;
 use sqliters_vdbe::vdbeaux::{MakeReady, P4, Program};
 
@@ -351,7 +352,7 @@ pub fn sqlite3_src_list_append(p: &mut Parse, list: SrcListId, table: Option<&To
     let list = if list.is_null() { p.new_src(SrcList::default()) } else { list };
     // sqlite3SrcListEnlarge(): "too many FROM clause terms, max: %d"
     if p.src(list).a.len() as i32 >= SQLITE_MAX_SRCLIST {
-        p.error_msg(format!("too many FROM clause terms, max: {SQLITE_MAX_SRCLIST}"));
+        p.error_msgf("too many FROM clause terms, max: %s", &pf![SQLITE_MAX_SRCLIST]);
         return SrcListId::NULL;
     }
     let database = match database {
@@ -429,7 +430,7 @@ pub fn sqlite3_src_list_append_from_term(
         && let Some(ou) = on_using
         && (ou.p_on.nn() || ou.p_using.nn())
     {
-        p.error_msg(format!("a JOIN clause is required before {}", if ou.p_on.nn() { "ON" } else { "USING" }));
+        p.error_msgf("a JOIN clause is required before %s", &pf![if ou.p_on.nn() { "ON" } else { "USING" }]);
         return SrcListId::NULL;
     }
     let list = sqlite3_src_list_append(p, list, table, database);
@@ -662,7 +663,7 @@ pub fn sqlite3_error_to_parser_toobig(p: &mut Parse) {
 
 /// `sqlite3MPrintf(db, "%s.%s", z1, z2)`.
 pub fn sqlite3_mprintf_s_dot_s(p: &mut Parse, z1: &str, z2: &str) -> Option<Vec<u8>> {
-    p.vmprintf(b"%s.%s", &sqliters_vdbe::pf![z1, z2])
+    p.vmprintf("%s.%s", &sqliters_vdbe::pf![z1, z2])
 }
 
 /// `sqlite3RowidConstraint(pParse, onError, pTab)`: code an OP_Halt due to non-unique rowid.
@@ -675,7 +676,7 @@ pub fn sqlite3_rowid_constraint(p: &mut Parse, on_error: i32, tab: TableId) {
         // sqlite3MPrintf(db, "%s.%s", pTab->zName, pTab->aCol[pTab->iPKey].zCnName)
         Some(c) => (sqlite3_mprintf_s_dot_s(p, &z_name, &c), SQLITE_CONSTRAINT_PRIMARYKEY),
         // sqlite3MPrintf(db, "%s.rowid", pTab->zName)
-        None => (p.vmprintf(b"%s.rowid", &sqliters_vdbe::pf![z_name]), SQLITE_CONSTRAINT_ROWID),
+        None => (p.vmprintf("%s.rowid", &sqliters_vdbe::pf![z_name]), SQLITE_CONSTRAINT_ROWID),
     };
     let p4 = match msg {
         Some(z) => P4::Dynamic(z),

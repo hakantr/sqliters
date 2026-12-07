@@ -1,5 +1,6 @@
 //! `callback.c`: access to collating sequences and SQL functions.
 
+use sqliters_vdbe::pf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -59,7 +60,7 @@ pub fn sqlite3_find_coll_seq(p: &mut Parse, z_name: &str) -> Option<Arc<CollSeq>
 pub fn sqlite3_get_coll_seq(p: &mut Parse, z_name: &str) -> Option<Arc<CollSeq>> {
     let c = sqlite3_find_coll_seq(p, z_name);
     if c.is_none() {
-        p.error_msg(format!("no such collation sequence: {z_name}"));
+        p.error_msgf("no such collation sequence: %s", &pf![z_name]);
         p.rc = SQLITE_ERROR_MISSING_COLLSEQ;
     }
     c

@@ -1,6 +1,8 @@
 //! Port of `update.c`: the UPDATE statement (`sqlite3Update`, incl. UPDATE ... FROM through
 //! `updateFromSelect`, the one-pass strategies, the UPSERT update and `updateVirtualTable`).
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use sqliters_vdbe::opcodes::*;
 use sqliters_vdbe::vdbeaux::P4;
 
@@ -247,7 +249,7 @@ pub fn sqlite3_update(
             } else if pk.nn() && (cf & COLFLAG_PRIMKEY as u16) != 0 {
                 chng_pk = true;
             } else if cf & COLFLAG_GENERATED as u16 != 0 {
-                let msg = format!("cannot UPDATE generated column \"{}\"", p.tab(tab).a_col[j as usize].z_cn_name);
+                let msg = pfmsg("cannot UPDATE generated column \"%s\"", pf![p.tab(tab).a_col[j as usize].z_cn_name]);
                 p.error_msg(msg);
                 return;
             }
@@ -257,7 +259,7 @@ pub fn sqlite3_update(
             row_id_expr = e;
             i_rowid_expr = i as i32;
         } else {
-            p.error_msg(format!("no such column: {z_ename}"));
+            p.error_msgf("no such column: %s", &pf![z_ename]);
             p.check_schema = true;
             return;
         }

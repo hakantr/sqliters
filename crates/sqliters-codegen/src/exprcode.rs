@@ -5,6 +5,8 @@
 //! Functions appear in the order of `expr.c` and keep its names. The order of register,
 //! cursor and label allocation is C's: all three are visible in `EXPLAIN`.
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use std::sync::Arc;
 
 use sqliters_vdbe::opcodes::*;
@@ -542,7 +544,7 @@ fn aff_cstr(z: &[u8]) -> String {
 /// message of the form "sub-select returns N columns - expected M".
 pub fn sqlite3_subselect_error(p: &mut Parse, n_actual: i32, n_expect: i32) {
     if p.n_err == 0 {
-        p.error_msg(format!("sub-select returns {n_actual} columns - expected {n_expect}"));
+        p.error_msgf("sub-select returns %s columns - expected %s", &pf![n_actual, n_expect]);
     }
 }
 
@@ -1128,7 +1130,7 @@ fn code_integer(p: &mut Parse, e: ExprId, neg_flag: bool, i_mem: i32) {
         let (mut value, c) = sqlite3_dec_or_hex_to_i64(&z);
         if (c == 3 && !neg_flag) || c == 2 || (neg_flag && value == i64::MIN) {
             if z.len() >= 2 && z.as_bytes()[..2].eq_ignore_ascii_case(b"0x") {
-                let msg = format!("hex literal too big: {}{}", if neg_flag { "-" } else { "" }, z);
+                let msg = pfmsg("hex literal too big: %s%s", pf![if neg_flag { "-" } else { "" }, z]);
                 p.error_msg_expr(msg, e);
             } else {
                 code_real(p, &z, neg_flag, i_mem);
@@ -1239,7 +1241,7 @@ pub fn sqlite3_expr_code_get_column_of_table(p: &mut Parse, tab: TableId, i_tab_
             return;
         } else if p.tab(tab).a_col[i_col as usize].col_flags & COLFLAG_VIRTUAL as u16 != 0 {
             if p.tab(tab).a_col[i_col as usize].col_flags & COLFLAG_BUSY as u16 != 0 {
-                let msg = format!("generated column loop on \"{}\"", p.tab(tab).a_col[i_col as usize].z_cn_name);
+                let msg = pfmsg("generated column loop on \"%s\"", pf![p.tab(tab).a_col[i_col as usize].z_cn_name]);
                 p.error_msg(msg);
             } else {
                 let saved_self_tab = p.i_self_tab;
@@ -1679,7 +1681,7 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
                     };
                     if cf & COLFLAG_GENERATED as u16 != 0 {
                         if cf & COLFLAG_BUSY as u16 != 0 {
-                            let msg = format!("generated column loop on \"{}\"", p.tab(tab).a_col[i_col as usize].z_cn_name);
+                            let msg = pfmsg("generated column loop on \"%s\"", pf![p.tab(tab).a_col[i_col as usize].z_cn_name]);
                             p.error_msg(msg);
                             return 0;
                         }
@@ -1888,7 +1890,7 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
             let info = p.e(e).p_agg_info;
             let i_agg = p.e(e).i_agg as i32;
             if info.is_null() || i_agg < 0 || i_agg >= p.agg(info).n_func() {
-                let msg = format!("misuse of aggregate: {}()", p.e(e).tok());
+                let msg = pfmsg("misuse of aggregate: %s()", pf![p.e(e).tok()]);
                 p.error_msg_expr(msg, e);
             } else {
                 return p.agg(info).func_reg(i_agg);
@@ -1919,7 +1921,7 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
                     d
                 }
                 _ => {
-                    let msg = format!("unknown function: {}()", p.e(e).tok());
+                    let msg = pfmsg("unknown function: %s()", pf![p.e(e).tok()]);
                     p.error_msg_expr(msg, e);
                     return in_reg;
                 }
@@ -2012,7 +2014,7 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
             }
             let n = sqlite3_expr_vector_size(p, left);
             if p.e(e).i_table != n {
-                let msg = format!("{} columns assigned {} values", p.e(e).i_table, n);
+                let msg = pfmsg("%s columns assigned %s values", pf![p.e(e).i_table, n]);
                 p.error_msg(msg);
             }
             p.e(left).i_table + p.e(e).i_column as i32

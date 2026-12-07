@@ -11,6 +11,7 @@ use crate::sqliteint::*;
 use crate::tk::*;
 use crate::util::*;
 use sqliters_vdbe::opcodes::*;
+use sqliters_vdbe::pf;
 use sqliters_vdbe::vdbeaux::P4;
 
 /// `LEGACY_SCHEMA_TABLE`
@@ -55,17 +56,27 @@ pub fn pf_w(z: &str) -> String {
 // build.c helpers
 // ---------------------------------------------------------------------------------------------
 
-/// `sqlite3NestedParse(pParse, zFormat, ...)`: run the parser and code generator recursively
-/// in order to generate code for the SQL statement given (already formatted by the caller).
-/// The code is added to the program of `p`. The part of the Parse object below
-/// `sLastToken` (`PARSE_TAIL`) is saved, zeroed for the nested parse and restored.
-pub fn sqlite3_nested_parse(p: &mut Parse, z_sql: String) {
+/// `sqlite3NestedParse(pParse, zFormat, ...)` (build.c:304-334): run the parser and code generator
+/// recursively in order to generate code for the SQL statement `sqlite3VMPrintf(db, zFormat, ...)`
+/// (`z_format` and `args` are C's format and variadic arguments). The code is added to the
+/// program of `p`. The part of the Parse object below `sLastToken` (`PARSE_TAIL`) is saved, zeroed
+/// for the nested parse and restored.
+pub fn sqlite3_nested_parse(p: &mut Parse, z_format: &str, args: &[sqliters_types::Value]) {
     if p.n_err != 0 {
         return;
     }
     if p.e_parse_mode != 0 {
         return;
     }
+    let Some(z_sql) = p.vmprintf(z_format, args) else {
+        // build.c:317-323: "This can result either from an OOM or because the formatted string exceeds
+        // SQLITE_LIMIT_LENGTH. In the latter case, we need to set an error"; the TOOBIG StrAccum already
+        // called sqlite3ErrorToParser() (printf.c:140) which set `rc` and `nErr`.
+        p.rc = SQLITE_TOOBIG;
+        p.n_err += 1;
+        return;
+    };
+    let z_sql = String::from_utf8_lossy(&z_sql).into_owned();
     let saved_db_flags = p.db.m_db_flags;
     p.nested += 1;
     // memcpy(saveBuf, PARSE_TAIL(pParse), PARSE_TAIL_SZ); memset(PARSE_TAIL(pParse), 0, ...)
@@ -415,41 +426,28 @@ pub fn end_table_code(
     let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
     let z_name = p.tab(tab).z_name.clone();
     let (reg_root, reg_rowid) = (p.cr_reg_root, p.cr_reg_rowid);
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "UPDATE {}.{LEGACY_SCHEMA_TABLE} SET type='{z_type}', name={}, tbl_name={}, rootpage=#{reg_root}, sql={} WHERE rowid=#{reg_rowid}",
-            pf_big_q(Some(&z_db)),
-            pf_big_q(Some(&z_name)),
-            pf_big_q(Some(&z_name)),
-            pf_big_q(Some(&z_stmt)),
-        ),
-    );
+    sqlite3_nested_parse(p, "UPDATE %Q.sqlite_master SET type='%s', name=%Q, tbl_name=%Q, rootpage=#%d, sql=%Q WHERE rowid=#%d", &pf![z_db, z_type, z_name, z_name, reg_root, z_stmt, reg_rowid]);
     sqlite3_change_cookie(p, i_db);
 
     // Check to see if we need to create an sqlite_sequence table for keeping track of
     // autoincrement keys.
     if (p.tab(tab).tab_flags & TF_Autoincrement) != 0 && p.e_parse_mode == 0 {
         if p.a_schema[i_db as usize].p_seq_tab.is_null() {
-            sqlite3_nested_parse(
-                p,
-                format!(
-                    "CREATE TABLE {}.sqlite_sequence(name,seq)",
-                    pf_big_q(Some(&z_db))
-                ),
-            );
+            sqlite3_nested_parse(p, "CREATE TABLE %Q.sqlite_sequence(name,seq)", &pf![z_db]);
         }
     }
 
     // Reparse everything to update our internal data structures
-    let w = format!("tbl_name='{}' AND type!='trigger'", pf_q(&z_name));
-    sqlite3_vdbe_add_parse_schema_op(p, i_db, Some(&w), 0);
+    // build.c:3069: sqlite3MPrintf(db, "tbl_name='%q' AND type!='trigger'", p->zName)
+    let w = p.vmprintf("tbl_name='%q' AND type!='trigger'", &pf![z_name]).map(|b| String::from_utf8_lossy(&b).into_owned());
+    sqlite3_vdbe_add_parse_schema_op(p, i_db, w.as_deref(), 0);
 
     // Test for cycles in generated columns and illegal expressions in CHECK constraints and
     // in DEFAULT clauses.
     if (p.tab(tab).tab_flags & TF_HasGenerated) != 0 {
-        let s = format!("SELECT*FROM\"{}\".\"{}\"", pf_w(&z_db), pf_w(&z_name));
-        p.v.add_op4(OP_SqlExec, 0x0001, 0, 0, P4::dynamic(&s));
+        // build.c:3075: sqlite3MPrintf(db, "SELECT*FROM\"%w\".\"%w\"", db->aDb[iDb].zDbSName, p->zName)
+        let s = p.vmprintf("SELECT*FROM\"%w\".\"%w\"", &pf![z_db, z_name]);
+        p.v.add_op4(OP_SqlExec, 0x0001, 0, 0, s.map_or(P4::NotUsed, P4::Dynamic));
     }
 }
 
@@ -632,24 +630,15 @@ pub fn create_index_code(
         p.idx(ix).z_name.clone(),
         p.tab(p.idx(ix).p_table).z_name.clone(),
     );
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "INSERT INTO {}.{LEGACY_SCHEMA_TABLE} VALUES('index',{},{},#{i_mem},{});",
-            pf_big_q(Some(&z_db)),
-            pf_big_q(Some(&z_idx)),
-            pf_big_q(Some(&z_tab)),
-            pf_big_q(z_stmt.as_deref()),
-        ),
-    );
+    sqlite3_nested_parse(p, "INSERT INTO %Q.sqlite_master VALUES('index',%Q,%Q,#%d,%Q);", &pf![z_db, z_idx, z_tab, i_mem, z_stmt]);
 
     // Fill the index with data and reparse the schema. Code an OP_Expire to invalidate all
     // pre-compiled statements.
     if has_tbl_name {
         sqlite3_refill_index(p, ix, i_mem);
         sqlite3_change_cookie(p, i_db);
-        let w = format!("name='{}' AND type='index'", pf_q(&z_idx));
-        sqlite3_vdbe_add_parse_schema_op(p, i_db, Some(&w), 0);
+        let w = p.vmprintf("name='%q' AND type='index'", &pf![z_idx]).map(|b| String::from_utf8_lossy(&b).into_owned());
+        sqlite3_vdbe_add_parse_schema_op(p, i_db, w.as_deref(), 0);
         p.v.add_op2(OP_Expire, 0, 1);
     }
 
@@ -679,13 +668,7 @@ fn destroy_root_page(p: &mut Parse, i_table: i32, i_db: i32) {
     // The "#NNN" in the SQL is a special constant that means whatever value is in register
     // NNN. See grammar rules associated with the TK_REGISTER token.
     let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "UPDATE {}.{LEGACY_SCHEMA_TABLE} SET rootpage={i_table} WHERE #{r1} AND rootpage=#{r1}",
-            pf_big_q(Some(&z_db))
-        ),
-    );
+    sqlite3_nested_parse(p, "UPDATE %Q.sqlite_master SET rootpage=%d WHERE #%d AND rootpage=#%d", &pf![z_db, i_table, r1, r1]);
     crate::expr::sqlite3_release_temp_reg(p, r1);
 }
 
@@ -722,14 +705,7 @@ fn sqlite3_clear_stat_tables(p: &mut Parse, i_db: i32, z_type: &str, z_name: &st
     for i in 1..=4 {
         let z_tab = format!("sqlite_stat{i}");
         if crate::schema::sqlite3_find_table(p, &z_tab, Some(&z_db_name)).nn() {
-            sqlite3_nested_parse(
-                p,
-                format!(
-                    "DELETE FROM {}.{z_tab} WHERE {z_type}={}",
-                    pf_big_q(Some(&z_db_name)),
-                    pf_big_q(Some(z_name))
-                ),
-            );
+            sqlite3_nested_parse(p, "DELETE FROM %Q.%s WHERE %s=%Q", &pf![z_db_name, z_tab, z_type, z_name]);
         }
     }
 }
@@ -755,28 +731,14 @@ pub fn sqlite3_code_drop_table(p: &mut Parse, tab: TableId, i_db: i32, _is_view:
     let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
     let z_name = p.tab(tab).z_name.clone();
     if (p.tab(tab).tab_flags & TF_Autoincrement) != 0 {
-        sqlite3_nested_parse(
-            p,
-            format!(
-                "DELETE FROM {}.sqlite_sequence WHERE name={}",
-                pf_big_q(Some(&z_db)),
-                pf_big_q(Some(&z_name))
-            ),
-        );
+        sqlite3_nested_parse(p, "DELETE FROM %Q.sqlite_sequence WHERE name=%Q", &pf![z_db, z_name]);
     }
 
     // Drop all entries in the schema table that refer to the table. The program name loops
     // through the schema table and deletes every row that refers to a table of the same name
     // as the table being dropped. This is required to handle the case where the table being
     // dropped is the sqlite_sequence table.
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "DELETE FROM {}.{LEGACY_SCHEMA_TABLE} WHERE tbl_name={} and type!='trigger'",
-            pf_big_q(Some(&z_db)),
-            pf_big_q(Some(&z_name))
-        ),
-    );
+    sqlite3_nested_parse(p, "DELETE FROM %Q.sqlite_master WHERE tbl_name=%Q and type!='trigger'", &pf![z_db, z_name]);
     if !_is_view && !p.tab(tab).is_virtual() {
         destroy_table(p, tab);
     }
@@ -878,19 +840,19 @@ pub fn sqlite3_drop_table(p: &mut Parse, name: SrcListId, is_view: bool, no_err:
     }
     if table_may_not_be_dropped(p, tab) {
         let n = p.tab(tab).z_name.clone();
-        p.error_msg(format!("table {n} may not be dropped"));
+        p.error_msgf("table %s may not be dropped", &pf![n]);
         return;
     }
 
     // Ensure DROP TABLE is not used on a view, and DROP VIEW is not used on a table.
     if is_view && !p.tab(tab).is_view() {
         let n = p.tab(tab).z_name.clone();
-        p.error_msg(format!("use DROP TABLE to delete table {n}"));
+        p.error_msgf("use DROP TABLE to delete table %s", &pf![n]);
         return;
     }
     if !is_view && p.tab(tab).is_view() {
         let n = p.tab(tab).z_name.clone();
-        p.error_msg(format!("use DROP VIEW to delete view {n}"));
+        p.error_msgf("use DROP VIEW to delete view %s", &pf![n]);
         return;
     }
 
@@ -920,7 +882,7 @@ pub fn sqlite3_drop_index(p: &mut Parse, name: SrcListId, if_exists: bool) {
     if ix.is_null() {
         if !if_exists {
             let n = crate::wherecode::src_item_name(p, name, 0, false);
-            p.error_msg(format!("no such index: {n}"));
+            p.error_msgf("no such index: %s", &pf![n]);
         } else {
             sqlite3_code_verify_named_schema(p, z_db.as_deref());
             sqlite3_force_not_read_only(p);
@@ -952,14 +914,7 @@ pub fn sqlite3_drop_index(p: &mut Parse, name: SrcListId, if_exists: bool) {
     sqlite3_begin_write_operation(p, true, i_db);
     let z_db_name = p.db.a_db[i_db as usize].z_db_s_name.clone();
     let z_idx = p.idx(ix).z_name.clone();
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "DELETE FROM {}.{LEGACY_SCHEMA_TABLE} WHERE name={} AND type='index'",
-            pf_big_q(Some(&z_db_name)),
-            pf_big_q(Some(&z_idx))
-        ),
-    );
+    sqlite3_nested_parse(p, "DELETE FROM %Q.sqlite_master WHERE name=%Q AND type='index'", &pf![z_db_name, z_idx]);
     sqlite3_clear_stat_tables(p, i_db, "idx", &z_idx);
     sqlite3_change_cookie(p, i_db);
     let tnum = p.idx(ix).tnum as i32;
@@ -998,7 +953,7 @@ pub fn sqlite3_drop_trigger(p: &mut Parse, name: SrcListId, no_err: bool) {
     let Some(trig) = trig else {
         if !no_err {
             let n = crate::wherecode::src_item_name(p, name, 0, false);
-            p.error_msg(format!("no such trigger: {n}"));
+            p.error_msgf("no such trigger: %s", &pf![n]);
         } else {
             sqlite3_code_verify_named_schema(p, z_db.as_deref());
         }
@@ -1044,14 +999,7 @@ pub fn sqlite3_drop_trigger_ptr(p: &mut Parse, trig: TriggerId) {
     // Generate code to destroy the database record of the trigger.
     crate::select::sqlite3_get_vdbe(p);
     let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "DELETE FROM {}.{LEGACY_SCHEMA_TABLE} WHERE name={} AND type='trigger'",
-            pf_big_q(Some(&z_db)),
-            pf_big_q(Some(&z_name))
-        ),
-    );
+    sqlite3_nested_parse(p, "DELETE FROM %Q.sqlite_master WHERE name=%Q AND type='trigger'", &pf![z_db, z_name]);
     sqlite3_change_cookie(p, i_db);
     p.v.add_op4(OP_DropTrigger, i_db, 0, 0, P4::dynamic(&z_name));
 }

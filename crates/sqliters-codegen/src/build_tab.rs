@@ -14,6 +14,8 @@
 //! the DDL statements themselves is not ported: outside of schema loading the grammar rules
 //! report the statement as unsupported.
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use sqliters_types::Value;
 
 use crate::callback::*;
@@ -100,7 +102,7 @@ pub(crate) fn sqlite3_two_part_name(p: &mut Parse, name1: &Token, name2: &Token,
             Some(i) => i as i32,
             None => {
                 let t = *name1;
-                let msg = format!("unknown database {}", p.tok_str(&t));
+                let msg = pfmsg("unknown database %s", pf![p.tok_str(&t)]);
                 p.error_msg_tok(msg, &t);
                 -1
             }
@@ -150,7 +152,7 @@ pub(crate) fn sqlite3_check_object_name(p: &mut Parse, z_name: &str, z_type: &st
         || (crate::ddl::sqlite3_read_only_shadow_tables(p)
             && crate::vtab::sqlite3_shadow_table_name(p, z_name, Some(z_db)))
     {
-        p.error_msg(format!("object name reserved for internal use: {z_name}"));
+        p.error_msgf("object name reserved for internal use: %s", &pf![z_name]);
         return true;
     }
     false
@@ -267,7 +269,7 @@ pub fn sqlite3_start_table(
         if t.nn() {
             if !no_err {
                 let what = if p.tab(t).is_view() { "view" } else { "table" };
-                let msg = format!("{what} {} already exists", p.tok_str(&name));
+                let msg = pfmsg("%s %s already exists", pf![what, p.tok_str(&name)]);
                 p.error_msg_tok(msg, &name);
             } else {
                 crate::build::sqlite3_code_verify_schema(p, i_db);
@@ -277,7 +279,7 @@ pub fn sqlite3_start_table(
             return;
         }
         if sqlite3_find_index(p, &z_name, Some(&z_db)).nn() {
-            p.error_msg(format!("there is already an index named {z_name}"));
+            p.error_msgf("there is already an index named %s", &pf![z_name]);
             p.check_schema = true;
             return;
         }
@@ -327,7 +329,7 @@ pub fn sqlite3_add_column(p: &mut Parse, mut s_name: Token, mut s_type: Token) {
     let mut sz_est: u8 = 1;
     let mut affinity = SQLITE_AFF_BLOB;
     if p.tab(tab).a_col.len() as i32 + 1 > p.db.a_limit[SQLITE_LIMIT_COLUMN as usize] {
-        let msg = format!("too many columns on {}", p.tab(tab).z_name);
+        let msg = pfmsg("too many columns on %s", pf![p.tab(tab).z_name]);
         p.error_msg(msg);
         return;
     }
@@ -389,7 +391,7 @@ pub fn sqlite3_add_column(p: &mut Parse, mut s_name: Token, mut s_type: Token) {
     }
     let z = sqlite3_dequote(p.tok_str(&s_name));
     if !p.tab(tab).a_col.is_empty() && crate::resolve::sqlite3_column_index(p, tab, &z) >= 0 {
-        p.error_msg(format!("duplicate column name: {z}"));
+        p.error_msgf("duplicate column name: %s", &pf![z]);
         return;
     }
     let mut col = Column { z_cn_name: z, ..Column::default() };
@@ -483,7 +485,7 @@ pub fn sqlite3_add_default_value(p: &mut Parse, e: ExprId, z_start: usize, z_end
     let is_init = p.db.init_busy && p.init_i_db != 1;
     let i_col = p.tab(tab).a_col.len() - 1;
     if sqlite3_expr_is_constant_or_function(p, e, is_init as u8) == 0 {
-        let msg = format!("default value of column [{}] is not constant", p.tab(tab).a_col[i_col].z_cn_name);
+        let msg = pfmsg("default value of column [%s] is not constant", pf![p.tab(tab).a_col[i_col].z_cn_name]);
         p.error_msg(msg);
     } else if p.tab(tab).a_col[i_col].col_flags & COLFLAG_GENERATED as u16 != 0 {
         p.error_msg("cannot use DEFAULT on a generated column");
@@ -533,7 +535,7 @@ pub fn sqlite3_has_explicit_nulls(p: &mut Parse, list: ExprListId) -> bool {
         for i in 0..p.l(list).a.len() {
             if p.l(list).a[i].b_nulls {
                 let sf = p.l(list).a[i].sort_flags;
-                let msg = format!("unsupported use of NULLS {}", if sf == 0 || sf == 3 { "FIRST" } else { "LAST" });
+                let msg = pfmsg("unsupported use of NULLS %s", pf![if sf == 0 || sf == 3 { "FIRST" } else { "LAST" }]);
                 p.error_msg(msg);
                 return true;
             }
@@ -562,7 +564,7 @@ pub fn sqlite3_add_primary_key(p: &mut Parse, list: ExprListId, on_error: i32, a
         return;
     }
     if p.tab(tab).tab_flags & TF_HasPrimaryKey != 0 {
-        let msg = format!("table \"{}\" has more than one primary key", p.tab(tab).z_name);
+        let msg = pfmsg("table \"%s\" has more than one primary key", pf![p.tab(tab).z_name]);
         p.error_msg(msg);
         return;
     }
@@ -709,7 +711,7 @@ pub fn sqlite3_add_generated(p: &mut Parse, mut e: ExprId, ty: Option<&Token>) {
         }
     }
     if bad {
-        let msg = format!("error in generated column \"{}\"", p.tab(tab).a_col[i_col].z_cn_name);
+        let msg = pfmsg("error in generated column \"%s\"", pf![p.tab(tab).a_col[i_col].z_cn_name]);
         p.error_msg(msg);
         return;
     }
@@ -763,11 +765,7 @@ pub fn sqlite3_create_foreign_key(p: &mut Parse, from_col: ExprListId, to: &Toke
             return;
         }
         if to_col.nn() && p.l(to_col).a.len() != 1 {
-            let msg = format!(
-                "foreign key on {} should reference only one column of table {}",
-                p.tab(tab).a_col[i_col as usize].z_cn_name,
-                p.tok_str(to)
-            );
+            let msg = pfmsg("foreign key on %s should reference only one column of table %s", pf![p.tab(tab).a_col[i_col as usize].z_cn_name, p.tok_str(to)]);
             p.error_msg_tok(msg, to);
             return;
         }
@@ -810,7 +808,7 @@ pub fn sqlite3_create_foreign_key(p: &mut Parse, from_col: ExprListId, to: &Toke
                     }
                 }
                 None => {
-                    p.error_msg(format!("unknown column \"{name}\" in foreign key definition"));
+                    p.error_msgf("unknown column \"%s\" in foreign key definition", &pf![name]);
                     return;
                 }
             }
@@ -1135,14 +1133,9 @@ pub fn sqlite3_end_table(
             if e_c_type == COLTYPE_CUSTOM as u8 {
                 let t = p.tab(tab);
                 let msg = if col_flags & COLFLAG_HASTYPE as u16 != 0 {
-                    format!(
-                        "unknown datatype for {}.{}: \"{}\"",
-                        t.z_name,
-                        t.a_col[ii].z_cn_name,
-                        sqlite3_column_type(&t.a_col[ii], Some("")).unwrap_or("")
-                    )
+                    pfmsg("unknown datatype for %s.%s: \"%s\"", pf![t.z_name, t.a_col[ii].z_cn_name, sqlite3_column_type(&t.a_col[ii], Some("")).unwrap_or("")])
                 } else {
-                    format!("missing datatype for {}.{}", t.z_name, t.a_col[ii].z_cn_name)
+                    pfmsg("missing datatype for %s.%s", pf![t.z_name, t.a_col[ii].z_cn_name])
                 };
                 p.error_msg(msg);
                 return;
@@ -1167,7 +1160,7 @@ pub fn sqlite3_end_table(
             return;
         }
         if p.tab(tab).tab_flags & TF_HasPrimaryKey == 0 {
-            let msg = format!("PRIMARY KEY missing on table {}", p.tab(tab).z_name);
+            let msg = pfmsg("PRIMARY KEY missing on table %s", pf![p.tab(tab).z_name]);
             p.error_msg(msg);
             return;
         }
@@ -1420,7 +1413,7 @@ pub fn sqlite3_create_index(
             return;
         }
         if i_db == 1 && p.tab(tab).i_db != 1 {
-            let msg = format!("cannot create a TEMP index on non-TEMP table \"{}\"", p.tab(tab).z_name);
+            let msg = pfmsg("cannot create a TEMP index on non-TEMP table \"%s\"", pf![p.tab(tab).z_name]);
             p.error_msg(msg);
             return;
         }
@@ -1444,7 +1437,7 @@ pub fn sqlite3_create_index(
             || ((p.tab(tab).tab_flags & TF_Shadow) != 0 && crate::ddl::sqlite3_read_only_shadow_tables(p)))
     {
         let n = p.tab(tab).z_name.clone();
-        p.error_msg(format!("table {n} may not be indexed"));
+        p.error_msgf("table %s may not be indexed", &pf![n]);
         return;
     }
     if p.tab(tab).is_view() {
@@ -1477,12 +1470,12 @@ pub fn sqlite3_create_index(
         if !p.in_rename_object() {
             let zdb = p.db.a_db[i_db].z_db_s_name.clone();
             if !p.db.init_busy && crate::schema::sqlite3_find_table(p, &z_name, Some(&zdb)).nn() {
-                p.error_msg(format!("there is already a table named {z_name}"));
+                p.error_msgf("there is already a table named %s", &pf![z_name]);
                 return;
             }
             if sqlite3_find_index(p, &z_name, Some(&zdb)).nn() {
                 if !if_not_exist {
-                    p.error_msg(format!("index {z_name} already exists"));
+                    p.error_msgf("index %s already exists", &pf![z_name]);
                 } else if p.db.init_busy {
                     p.error_msg(""); // corruptSchema() will do the error
                 } else {
@@ -1814,7 +1807,7 @@ pub(crate) fn fix_expr_cb(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
             // db->init.busy: a bound parameter of a schema object reads as NULL
             p.em(e).op = TK_NULL;
         } else {
-            let msg = format!("{} cannot use variables", fix_kind(w));
+            let msg = pfmsg("%s cannot use variables", pf![fix_kind(w)]);
             p.error_msg(msg);
             return WRC_Abort;
         }
@@ -1852,7 +1845,7 @@ pub(crate) fn fix_select_cb(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32
                     } else {
                         p.fix_name.clone()
                     };
-                    let msg = format!("{kind} {name} cannot reference objects in database {zdb}");
+                    let msg = pfmsg("%s %s cannot reference objects in database %s", pf![kind, name, zdb]);
                     if p.db.init_busy {
                         p.error_msg(msg);
                     } else {

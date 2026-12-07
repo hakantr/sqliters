@@ -12,6 +12,7 @@
 //! (`sqliters-core/src/cgen.rs`) turns it into [`TableDef`]s, and this module derives
 //! everything else exactly as `build.c` does, so that the query planner sees C's numbers.
 
+use sqliters_vdbe::pf;
 use std::sync::Arc;
 
 use sqliters_vdbe::opcodes::*;
@@ -392,8 +393,8 @@ pub fn sqlite3_locate_table(p: &mut Parse, flags: u32, z_name: &str, z_dbase: Op
     if t.is_null() {
         let z_msg = if flags & LOCATE_VIEW as u32 != 0 { "no such view" } else { "no such table" };
         match z_dbase {
-            Some(d) => p.error_msg(format!("{z_msg}: {d}.{z_name}")),
-            None => p.error_msg(format!("{z_msg}: {z_name}")),
+            Some(d) => p.error_msgf("%s: %s.%s", &pf![z_msg, d, z_name]),
+            None => p.error_msgf("%s: %s", &pf![z_msg, z_name]),
         }
     }
     t

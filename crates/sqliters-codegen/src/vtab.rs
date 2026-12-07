@@ -6,6 +6,7 @@
 //! the shadow-table helpers of build.c. The module objects live on the core side: the
 //! generator reaches them through [`crate::Host`]; `sqlite3_index_info` is [`IndexInfo`].
 
+use sqliters_vdbe::pf;
 use sqliters_types::Value;
 
 use crate::consts::*;
@@ -168,7 +169,7 @@ fn add_module_argument(p: &mut Parse, tab: TableId, z_arg: Option<String>) {
     let n_arg = p.tab(tab).vtab_args.len() as i32;
     if n_arg + 3 >= p.db.a_limit[SQLITE_LIMIT_COLUMN as usize] {
         let name = p.tab(tab).z_name.clone();
-        p.error_msg(format!("too many columns on {name}"));
+        p.error_msgf("too many columns on %s", &pf![name]);
     }
     p.tabm(tab).vtab_args.push(z_arg);
 }
@@ -270,27 +271,14 @@ pub fn sqlite3_vtab_finish_parse(p: &mut Parse, _end: Option<&Token>) {
         let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
         let z_name = p.tab(tab).z_name.clone();
         let reg_rowid = p.cr_reg_rowid;
-        use crate::ddl::pf_big_q;
-        crate::ddl::sqlite3_nested_parse(
-            p,
-            format!(
-                "UPDATE {}.sqlite_master SET type='table', name={}, tbl_name={}, rootpage=0, sql={} WHERE rowid=#{reg_rowid}",
-                pf_big_q(Some(&z_db)),
-                pf_big_q(Some(&z_name)),
-                pf_big_q(Some(&z_name)),
-                pf_big_q(Some(&z_stmt)),
-            ),
-        );
+        crate::ddl::sqlite3_nested_parse(p, "UPDATE %Q.sqlite_master SET type='table', name=%Q, tbl_name=%Q, rootpage=0, sql=%Q WHERE rowid=#%d", &pf![z_db, z_name, z_name, z_stmt, reg_rowid]);
         crate::select::sqlite3_get_vdbe(p);
         crate::ddl::sqlite3_change_cookie(p, i_db);
 
         p.v.add_op0(sqliters_vdbe::opcodes::OP_Expire);
-        let z_where = format!(
-            "name={} AND sql={}",
-            pf_big_q(Some(&z_name)),
-            pf_big_q(Some(&z_stmt))
-        );
-        crate::ddl::sqlite3_vdbe_add_parse_schema_op(p, i_db, Some(&z_where), 0);
+        // vtab.c:504: zWhere = sqlite3MPrintf(db, "name=%Q AND sql=%Q", pTab->zName, zStmt)
+        let z_where = p.vmprintf("name=%Q AND sql=%Q", &pf![z_name, z_stmt]).map(|b| String::from_utf8_lossy(&b).into_owned());
+        crate::ddl::sqlite3_vdbe_add_parse_schema_op(p, i_db, z_where.as_deref(), 0);
 
         p.n_mem += 1;
         let i_reg = p.n_mem;
@@ -443,7 +431,7 @@ pub fn sqlite3_vtab_call_connect(p: &mut Parse, tab: TableId) -> i32 {
     let rc;
     match module {
         None => {
-            p.error_msg(format!("no such module: {z_mod}"));
+            p.error_msgf("no such module: %s", &pf![z_mod]);
             rc = SQLITE_ERROR;
         }
         Some(m) => {
@@ -453,7 +441,7 @@ pub fn sqlite3_vtab_call_connect(p: &mut Parse, tab: TableId) -> i32 {
                 return SQLITE_ERROR;
             }
             if rc != SQLITE_OK {
-                p.error_msg(z_err.unwrap_or_default());
+                p.error_msgf("%s", &pf![z_err.unwrap_or_default()]);
                 p.rc = rc;
             } else {
                 sqlite3_mark_all_shadow_tables_of(p, tab);
@@ -553,7 +541,7 @@ pub fn sqlite3_vtab_eponymous_table_init(p: &mut Parse, module: &VtabModule) -> 
         return None;
     }
     if rc != SQLITE_OK {
-        p.error_msg(z_err.unwrap_or_default());
+        p.error_msgf("%s", &pf![z_err.unwrap_or_default()]);
         p.rc = rc;
         // sqlite3VtabEponymousTableClear(db, pMod)
         p.epo_tab.remove(&key);
@@ -574,7 +562,7 @@ pub(crate) fn call_vtab_find_scalar(
     match result {
         Ok(result) => Some(result),
         Err(error) => {
-            p.error_msg(error.message);
+            p.error_msgf("%s", &pf![error.message]);
             p.rc = error.extended_code;
             p.err_byte_offset = error.offset.and_then(|offset| i32::try_from(offset).ok()).unwrap_or(-1);
             None

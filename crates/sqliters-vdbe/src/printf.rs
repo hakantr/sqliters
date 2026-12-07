@@ -237,6 +237,15 @@ impl<T: PfArg + ?Sized> PfArg for &T {
         (**self).pf()
     }
 }
+/// A format with its variadic arguments, kept apart so the message can be given to
+/// `sqlite3ErrorMsg()` later (`Parse::error_msg*`).
+pub struct PfMsg {
+    pub fmt: &'static str,
+    pub args: Vec<Value>,
+}
+pub fn pfmsg<const N: usize>(fmt: &'static str, args: [Value; N]) -> PfMsg {
+    PfMsg { fmt, args: args.into() }
+}
 /// `pf![a, b]`: the argument array of an internal printf call.
 #[macro_export]
 macro_rules! pf {

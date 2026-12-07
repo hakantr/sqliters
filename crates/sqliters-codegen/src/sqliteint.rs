@@ -2258,9 +2258,9 @@ impl<'a> Parse<'a> {
     /// `sqlite3VMPrintf(db, zFormat, ...)` / `sqlite3MPrintf` (printf.c:1479-1498) for this parse: `None` is
     /// C's NULL (TOOBIG or NOMEM). A TOOBIG StrAccum calls `sqlite3ErrorToParser(db, SQLITE_TOOBIG)`
     /// (printf.c:140, util.c:280-286: `db->pParse->rc = errCode; nErr++`).
-    pub fn vmprintf(&mut self, fmt: &[u8], args: &[Value]) -> Option<Vec<u8>> {
+    pub fn vmprintf(&mut self, fmt: &str, args: &[Value]) -> Option<Vec<u8>> {
         let lim = usize::try_from(self.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0);
-        match sqliters_vdbe::printf::sqlite3_vmprintf(fmt, args, lim) {
+        match sqliters_vdbe::printf::sqlite3_vmprintf(fmt.as_bytes(), args, lim) {
             Ok(z) => Some(z),
             Err(e) => {
                 if e == sqliters_vdbe::printf::ACC_TOOBIG {
@@ -2274,58 +2274,67 @@ impl<'a> Parse<'a> {
     /// `sqlite3ErrorMsg(pParse, zFormat, ...)` (util.c:249-273): the message is `sqlite3VMPrintf()`'s;
     /// when that is NULL (TOOBIG) `zErrMsg` stays NULL and `rc` is `SQLITE_ERROR` (the user sees
     /// "SQL logic error"). `tok_ofs` is the byte offset recorded by a `%T`/`%#T` conversion.
-    pub fn error_msgf(&mut self, fmt: &[u8], args: &[Value]) {
+    pub fn error_msgf(&mut self, fmt: &str, args: &[Value]) {
         self.error_msgf_ofs(fmt, args, -1);
     }
-    pub fn error_msgf_tok(&mut self, fmt: &[u8], args: &[Value], t: &Token) {
+    pub fn error_msgf_tok(&mut self, fmt: &str, args: &[Value], t: &Token) {
         let ofs = if t.z != Token::NO_Z && t.n != 0 && (t.z as usize) < self.z_sql.len() { t.z as i32 } else { -1 };
         self.error_msgf_ofs(fmt, args, ofs);
     }
-    pub fn error_msgf_expr(&mut self, fmt: &[u8], args: &[Value], e: ExprId) {
+    pub fn error_msgf_expr(&mut self, fmt: &str, args: &[Value], e: ExprId) {
         self.error_msgf_ofs(fmt, args, -1);
         self.record_error_offset_of_expr(e);
     }
-    fn error_msgf_ofs(&mut self, fmt: &[u8], args: &[Value], ofs: i32) {
+    fn error_msgf_ofs(&mut self, fmt: &str, args: &[Value], ofs: i32) {
         self.err_byte_offset = ofs;
         let z = self.vmprintf(fmt, args);
-        if self.suppress_err {
-            return;
-        }
-        self.n_err += 1;
-        self.z_err_msg = z.map(|b| String::from_utf8_lossy(&b).into_owned());
-        self.rc = SQLITE_ERROR;
-        self.p_with = WithId::NULL;
+        self.error_msg_set(z);
     }
-    /// `sqlite3ErrorMsg(pParse, zFormat, ...)` with an already formatted message and no token
-    /// argument: the error has no byte offset.
-    pub fn error_msg(&mut self, msg: impl Into<String>) {
-        self.error_msg_ofs(msg, -1);
+    /// `sqlite3ErrorMsg(pParse, zFormat, ...)` (util.c:249-273). A `&'static str` is a format without
+    /// conversions: one text chunk (printf.c: the literal run is one `sqlite3_str_append`).
+    pub fn error_msg(&mut self, msg: impl ErrMsg) {
+        self.error_msg_ofs_any(msg, -1);
     }
-    /// `sqlite3ErrorMsg()` whose format contains `%T` for token `t`: the byte offset of the
-    /// error is the start of the token (`sqlite3RecordErrorByteOffset`).
-    pub fn error_msg_tok(&mut self, msg: impl Into<String>, t: &Token) {
-        let ofs = if t.z != Token::NO_Z && t.n != 0 && (t.z as usize) < self.z_sql.len() {
-            t.z as i32
-        } else {
-            -1
-        };
-        self.error_msg_ofs(msg, ofs);
+    /// The `%T` token `t` gives the byte offset of the error.
+    pub fn error_msg_tok(&mut self, msg: impl ErrMsg, t: &Token) {
+        let ofs = if t.z != Token::NO_Z && t.n != 0 && (t.z as usize) < self.z_sql.len() { t.z as i32 } else { -1 };
+        self.error_msg_ofs_any(msg, ofs);
     }
-    /// `sqlite3ErrorMsg()` whose format contains `%#T` for expression `e`
-    /// (`sqlite3RecordErrorOffsetOfExpr`).
-    pub fn error_msg_expr(&mut self, msg: impl Into<String>, e: ExprId) {
-        self.error_msg_ofs(msg, -1);
+    /// `%#T` (`sqlite3RecordErrorOffsetOfExpr`).
+    pub fn error_msg_expr(&mut self, msg: impl ErrMsg, e: ExprId) {
+        self.error_msg_ofs_any(msg, -1);
         self.record_error_offset_of_expr(e);
     }
-    fn error_msg_ofs(&mut self, msg: impl Into<String>, ofs: i32) {
-        // db->errByteOffset = -2; ... if( db->errByteOffset<-1 ) db->errByteOffset = -1;
+    fn error_msg_ofs_any(&mut self, msg: impl ErrMsg, ofs: i32) {
+        match msg.into_msg() {
+            ErrMsgKind::Lit(l) => self.error_msg_lit(l, ofs),
+            ErrMsgKind::Fmt(m) => self.error_msgf_ofs(m.fmt, &m.args, ofs),
+        }
+    }
+    fn error_msg_lit(&mut self, msg: &'static str, ofs: i32) {
         self.err_byte_offset = ofs;
+        let lim = usize::try_from(self.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0);
+        let mut acc = sqliters_vdbe::printf::StrAccum::for_vmprintf(lim);
+        acc.append(msg.as_bytes());
+        let z = match acc.finish() {
+            Ok(z) => Some(z),
+            Err(e) => {
+                if e == sqliters_vdbe::printf::ACC_TOOBIG {
+                    self.rc = SQLITE_TOOBIG;
+                    self.n_err += 1;
+                }
+                None
+            }
+        };
+        self.error_msg_set(z);
+    }
+    fn error_msg_set(&mut self, z: Option<Vec<u8>>) {
         if self.suppress_err {
             // db->suppressErr: the message is dropped and nErr is not incremented
             return;
         }
         self.n_err += 1;
-        self.z_err_msg = Some(msg.into());
+        self.z_err_msg = z.map(|b| String::from_utf8_lossy(&b).into_owned());
         self.rc = SQLITE_ERROR;
         self.p_with = WithId::NULL;
     }
@@ -2381,5 +2390,24 @@ impl<'a> Parse<'a> {
     #[inline]
     pub fn enc(&self) -> u8 {
         self.db.enc
+    }
+}
+
+/// What `Parse::error_msg*` accepts: a literal format, or a format with arguments.
+pub enum ErrMsgKind {
+    Lit(&'static str),
+    Fmt(sqliters_vdbe::printf::PfMsg),
+}
+pub trait ErrMsg {
+    fn into_msg(self) -> ErrMsgKind;
+}
+impl ErrMsg for &'static str {
+    fn into_msg(self) -> ErrMsgKind {
+        ErrMsgKind::Lit(self)
+    }
+}
+impl ErrMsg for sqliters_vdbe::printf::PfMsg {
+    fn into_msg(self) -> ErrMsgKind {
+        ErrMsgKind::Fmt(self)
     }
 }

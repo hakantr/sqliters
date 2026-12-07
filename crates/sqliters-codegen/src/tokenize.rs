@@ -1,6 +1,8 @@
 //! `tokenize.c`: the SQL tokenizer (`sqlite3GetToken`) and the loop feeding tokens to the
 //! LALR(1) parser (`sqlite3RunParser`).
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use crate::consts::*;
 use crate::parse::YyParser;
 use crate::sqliteint::*;
@@ -497,7 +499,7 @@ pub fn sqlite3_run_parser(p: &mut Parse) -> i32 {
                 continue;
             } else if token_type != TK_QNUMBER {
                 let x = Token { z: pos as u32, n: n as u32 };
-                let msg = format!("unrecognized token: \"{}\"", p.tok_str(&x));
+                let msg = pfmsg("unrecognized token: \"%s\"", pf![p.tok_str(&x)]);
                 p.error_msg_tok(msg, &x);
                 break;
             }

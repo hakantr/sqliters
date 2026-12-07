@@ -8,6 +8,8 @@
 //! query planner of `where.c`, window functions, recursive CTEs, query flattening) calls
 //! [`Parse::not_supported`].
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use std::sync::Arc;
 
 use sqliters_vdbe::opcodes::*;
@@ -221,7 +223,7 @@ pub fn sqlite3_with_add(p: &mut Parse, with: WithId, cte: Cte) -> WithId {
     if with.nn() {
         let dup = p.a_with[with.ix()].a.iter().any(|c| c.z_name.eq_ignore_ascii_case(&cte.z_name));
         if dup {
-            p.error_msg(format!("duplicate WITH table name: {}", cte.z_name));
+            p.error_msgf("duplicate WITH table name: %s", &pf![cte.z_name]);
         }
     }
     let with = if with.nn() {
@@ -424,14 +426,7 @@ pub fn sqlite3_join_type(p: &mut Parse, a: &Token, b: Option<&Token>, c: Option<
     {
         let sp1 = if b.is_none() { "" } else { " " };
         let sp2 = if c.is_none() { "" } else { " " };
-        let msg = format!(
-            "unknown join type: {}{}{}{}{}",
-            p.tok_str(a),
-            sp1,
-            b.map_or("", |t| p.tok_str(t)),
-            sp2,
-            c.map_or("", |t| p.tok_str(t))
-        );
+        let msg = pfmsg("unknown join type: %s%s%s%s%s", pf![p.tok_str(a), sp1, b.map_or("", |t| p.tok_str(t)), sp2, c.map_or("", |t| p.tok_str(t))]);
         p.error_msg_tok(msg, a);
         jointype = JT_INNER;
     }
@@ -660,7 +655,7 @@ fn sqlite3_process_join(p: &mut Parse, sel: SelectId) -> i32 {
                 if i_right_col < 0
                     || !table_and_column_index(p, src, 0, i, &z_name, Some((&mut i_left, &mut i_left_col)), is_synth_using)
                 {
-                    p.error_msg(format!("cannot join using column {z_name} - column not present in both tables"));
+                    p.error_msgf("cannot join using column %s - column not present in both tables", &pf![z_name]);
                     return 1;
                 }
                 let mut e1 = sqlite3_create_column_expr(p, src, i_left, i_left_col); // Reference to the column on the LEFT of the join
@@ -685,7 +680,7 @@ fn sqlite3_process_join(p: &mut Parse, sel: SelectId) -> i32 {
                         if !p.src(src).a[i_left].is_using
                             || crate::build::sqlite3_id_list_index(p, p.src(src).a[i_left].p_using, &z_name) < 0
                         {
-                            p.error_msg(format!("ambiguous reference to {z_name} in USING()"));
+                            p.error_msgf("ambiguous reference to %s in USING()", &pf![z_name]);
                             break;
                         }
                         func_args = sqlite3_expr_list_append(p, func_args, e1);
@@ -767,7 +762,7 @@ pub fn sqlite3_indexed_by_lookup(p: &mut Parse, src: SrcListId, i: usize) -> i32
     let found = p.tab(tab).p_index.iter().copied().find(|&ix| p.idx(ix).z_name.eq_ignore_ascii_case(&z_indexed_by));
     match found {
         None => {
-            p.error_msg(format!("no such index: {z_indexed_by}"));
+            p.error_msgf("no such index: %s", &pf![z_indexed_by]);
             p.check_schema = true;
             SQLITE_ERROR
         }
@@ -784,7 +779,7 @@ pub fn sqlite3_indexed_by_lookup(p: &mut Parse, src: SrcListId, i: usize) -> i32
 fn cannot_be_function(p: &mut Parse, src: SrcListId, i: usize) -> bool {
     if p.src(src).a[i].is_tab_func {
         let name = p.src(src).a[i].z_name.clone().unwrap_or_default();
-        p.error_msg(format!("'{name}' is not a function"));
+        p.error_msgf("'%s' is not a function", &pf![name]);
         return true;
     }
     false
@@ -851,7 +846,7 @@ fn resolve_from_term_to_cte(p: &mut Parse, w: &mut Walker, src: SrcListId, i_fro
     // reference to CTE pCte. Leave an error in pParse and return early. If pCte->zCteErr is
     // NULL, then this is not a recursive reference. In this case, proceed.
     if let Some(fmt) = cte.z_cte_err {
-        p.error_msg(fmt.replace("%s", &cte.z_name));
+        p.error_msgf(fmt, &pf![cte.z_name]);
         return 2;
     }
     if cannot_be_function(p, src, i_from) {
@@ -878,7 +873,7 @@ fn resolve_from_term_to_cte(p: &mut Parse, w: &mut Walker, src: SrcListId, i_fro
     p.sm(sel).sel_flags |= SF_CopyCte;
     if p.src(src).a[i_from].is_indexed_by {
         let z = p.src(src).a[i_from].z_indexed_by.clone().unwrap_or_default();
-        p.error_msg(format!("no such index: \"{z}\""));
+        p.error_msgf("no such index: \"%s\"", &pf![z]);
         return 2;
     }
     {
@@ -907,7 +902,7 @@ fn resolve_from_term_to_cte(p: &mut Parse, w: &mut Walker, src: SrcListId, i_fro
                 p.tabm(tab).n_tab_ref += 1;
                 p.srcm(rsrc).a[i].is_recursive = true;
                 if p.s(rec_term).sel_flags & SF_Recursive != 0 {
-                    p.error_msg(format!("multiple references to recursive table: {}", cte.z_name));
+                    p.error_msgf("multiple references to recursive table: %s", &pf![cte.z_name]);
                     return 2;
                 }
                 p.sm(rec_term).sel_flags |= SF_Recursive;
@@ -971,12 +966,7 @@ fn resolve_from_term_to_cte(p: &mut Parse, w: &mut Walker, src: SrcListId, i_fro
     let mut e_list = p.s(left).p_e_list;
     if cte.p_cols.nn() {
         if e_list.nn() && p.l(e_list).n_expr() != p.l(cte.p_cols).n_expr() {
-            p.error_msg(format!(
-                "table {} has {} values for {} columns",
-                cte.z_name,
-                p.l(e_list).n_expr(),
-                p.l(cte.p_cols).n_expr()
-            ));
+            p.error_msgf("table %s has %s values for %s columns", &pf![cte.z_name, p.l(e_list).n_expr(), p.l(cte.p_cols).n_expr()]);
             p.p_with = saved_with;
             return 2;
         }
@@ -1149,7 +1139,7 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                 }
                 if p.tab(tab).n_tab_ref >= 0xffff {
                     let name = p.tab(tab).z_name.clone();
-                    p.error_msg(format!("too many references to \"{name}\": max 65535"));
+                    p.error_msgf("too many references to \"%s\": max 65535", &pf![name]);
                     p.srcm(tab_list).a[i].p_s_tab = TableId::NULL;
                     return WRC_Abort;
                 }
@@ -1165,7 +1155,7 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                     if p.tab(tab).is_view() {
                         if (p.db.flags & SQLITE_EnableView) == 0 && p.tab(tab).i_db != 1 {
                             let name = p.tab(tab).z_name.clone();
-                            p.error_msg(format!("access to view \"{name}\" prohibited"));
+                            p.error_msgf("access to view \"%s\" prohibited", &pf![name]);
                         }
                         let vs = p.tab(tab).p_select;
                         crate::build::sqlite3_src_item_attach_subquery(p, tab_list, i, vs, true);
@@ -1176,7 +1166,7 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                         })
                     {
                         let name = p.tab(tab).z_name.clone();
-                        p.error_msg(format!("unsafe use of virtual table \"{name}\""));
+                        p.error_msgf("unsafe use of virtual table \"%s\"", &pf![name]);
                     }
                     // nCol = pTab->nCol; pTab->nCol = -1;
                     p.tabm(tab).view_busy = true;
@@ -1418,7 +1408,7 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                 }
                 if !table_seen {
                     if let Some(zt) = z_t_name {
-                        p.error_msg(format!("no such table: {zt}"));
+                        p.error_msgf("no such table: %s", &pf![zt]);
                     } else {
                         p.error_msg("no tables specified");
                     }
@@ -1794,7 +1784,7 @@ pub fn sqlite3_view_get_column_names(p: &mut Parse, tab: TableId) -> i32 {
     //     SELECT * FROM temp.ex1;
     if p.tab(tab).view_busy {
         let name = p.tab(tab).z_name.clone();
-        p.error_msg(format!("view {name} is circularly defined"));
+        p.error_msgf("view %s is circularly defined", &pf![name]);
         return 1;
     }
 
@@ -2063,10 +2053,7 @@ pub fn sqlite3_select_wrong_num_terms_error(p: &mut Parse, sel: SelectId) {
     if p.s(sel).sel_flags & SF_Values != 0 {
         p.error_msg("all VALUES must have the same number of terms");
     } else {
-        p.error_msg(format!(
-            "SELECTs to the left and right of {} do not have the same number of result columns",
-            sqlite3_select_op_name(p.s(sel).op)
-        ));
+        p.error_msgf("SELECTs to the left and right of %s do not have the same number of result columns", &pf![sqlite3_select_op_name(p.s(sel).op)]);
     }
 }
 
@@ -2985,7 +2972,7 @@ fn generate_with_recursive_query(p: &mut Parse, sel: SelectId, dest: &mut Select
     let mut ok = true;
     loop {
         if p.s(first_rec).sel_flags & SF_Aggregate != 0 {
-            p.error_msg("recursive aggregate queries not supported".to_owned());
+            p.error_msg("recursive aggregate queries not supported");
             ok = false;
             break;
         }
@@ -3918,7 +3905,7 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 Some(a) => a.clone(),
                 None => p.tab(it.p_s_tab).z_name.clone(),
             };
-            p.error_msg(format!("target object/alias may not appear in FROM clause: {name}"));
+            p.error_msgf("target object/alias may not appear in FROM clause: %s", &pf![name]);
             return rc;
         }
         // Clear the SF_UFSrcCheck flag. The check has already been performed, and leaving
@@ -4015,12 +4002,7 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
         // Catch mismatch in the declared columns of a view and the number of columns in the
         // SELECT on the RHS
         if p.tab(tab).a_col.len() != p.l(p.s(sub).p_e_list).a.len() {
-            let msg = format!(
-                "expected {} columns for '{}' but got {}",
-                p.tab(tab).a_col.len(),
-                p.tab(tab).z_name,
-                p.l(p.s(sub).p_e_list).a.len()
-            );
+            let msg = pfmsg("expected %s columns for '%s' but got %s", pf![p.tab(tab).a_col.len(), p.tab(tab).z_name, p.l(p.s(sub).p_e_list).a.len()]);
             p.error_msg(msg);
             return rc;
         }
