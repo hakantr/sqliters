@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod header;
+pub mod memjournal;
 mod pcache;
 pub mod super_journal;
 pub mod wal;
@@ -4613,13 +4614,19 @@ impl Pager {
                                 OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MAIN_JOURNAL,
                             )?
                         }
-                        DatabaseKind::PrivateTemporary => self.vfs.open(
+                        // pager.c:5948-5953 (`tempFile`): flags DELETEONCLOSE|TEMP_JOURNAL|
+                        // EXCLUSIVE, `nSpill = sqlite3Config.nStmtSpill`; pager.c:5962
+                        // `sqlite3JournalOpen` keeps the journal in memory until it grows
+                        // past nSpill bytes (memjournal.c).
+                        DatabaseKind::PrivateTemporary => memjournal::journal_open(
+                            &self.vfs,
                             None,
                             OpenFlags::READWRITE
                                 | OpenFlags::CREATE
                                 | OpenFlags::EXCLUSIVE
                                 | OpenFlags::TEMP_JOURNAL
                                 | OpenFlags::DELETEONCLOSE,
+                            memjournal::stmt_spill(),
                         )?,
                         // (a deserialized database is a memdb VFS file, not MEMDB: its
                         // rollback journal is an ordinary journal file beside it)
