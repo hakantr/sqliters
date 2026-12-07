@@ -680,6 +680,9 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
             //         insert the select result into <table> from R..R+n
             //         goto C
             //      D: ...
+            // (insert.c:1376)
+            let n_tab_col = p.tab(tab).n_col() as i32;
+            crate::build::sqlite3_vdbe_release_registers(p, reg_data, n_tab_col, 0, false);
             addr_ins_top = p.v.add_op1(OP_Yield, dest.i_sd_parm);
             addr_cont = addr_ins_top;
             if ipk_column >= 0 {
@@ -925,6 +928,13 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
             p.v.add_op1(OP_Close, src_tab);
         } else if select.nn() {
             p.v.goto(addr_cont);
+            // insert.c:1655 (SQLITE_DEBUG): If we are jumping back to an OP_Yield that is
+            // preceded by an OP_ReleaseReg, set the p5 flag on the OP_Goto so that the
+            // OP_ReleaseReg will be included in the loop.
+            if sqliters_types::debug_enabled() && p.v.get_op(addr_cont - 1).opcode == OP_ReleaseReg {
+                debug_assert!(p.v.get_op(addr_cont).opcode == OP_Yield);
+                p.v.change_p5(1);
+            }
             p.v.jump_here(addr_ins_top);
         }
     }
@@ -1128,6 +1138,7 @@ pub fn sqlite3_generate_constraint_checks(
                 b_affinity_done = true;
             }
             let all_ok = p.v.make_label();
+            crate::build::sqlite3_vdbe_verify_abortable(p, on_error); // insert.c:2119
             let copy = sqlite3_expr_dup(p, e, 0);
             sqlite3_expr_if_true(p, copy, all_ok, SQLITE_JUMPIFNULL);
             if on_error == OE_Ignore {
@@ -1302,6 +1313,8 @@ pub fn sqlite3_generate_constraint_checks(
 
         // Check to see if the new rowid already exists in the table. Skip the following
         // conflict logic if it does not.
+        crate::build::sqlite3_vdbe_noop_comment(p); // "uniqueness check for ROWID" (insert.c:2356)
+        crate::build::sqlite3_vdbe_verify_abortable(p, on_error);
         p.v.add_op3(OP_NotExists, i_data_cur, addr_rowid_ok, reg_new_data);
 
         match on_error {
@@ -1375,6 +1388,7 @@ pub fn sqlite3_generate_constraint_checks(
             sqlite3_table_affinity(p, tab, reg_new_data + 1);
             b_affinity_done = true;
         }
+        crate::build::sqlite3_vdbe_noop_comment(p); // "prep index %s" (insert.c:2473)
         let i_this_cur = i_idx_cur + ix as i32;
 
         // (trunk d785a12) If an OE_Replace resolution earlier in the constraint checks may
@@ -1415,6 +1429,7 @@ pub fn sqlite3_generate_constraint_checks(
         }
         p.v.add_op3(OP_MakeRecord, reg_idx, n_column, a_reg_idx[ix]);
         // (sqlite3SetMakeRecordP5: SQLITE_ENABLE_NULL_TRIM is not part of the build)
+        crate::build::sqlite3_vdbe_release_registers(p, reg_idx, n_column, 0, false); // insert.c:2524
 
         // In an UPDATE operation, if this index is the PRIMARY KEY index of a WITHOUT ROWID
         // table and if the PRIMARY KEY is not changing, then there is no need to check for a
@@ -1462,6 +1477,7 @@ pub fn sqlite3_generate_constraint_checks(
         }
 
         // Check to see if the new index entry will be unique
+        crate::build::sqlite3_vdbe_verify_abortable(p, on_error); // insert.c:2582
         let n_key_col = p.idx(idx).n_key_col as i32;
         let addr_conflict_ck = p.v.add_op4_int(OP_NoConflict, i_this_cur, addr_unique_ok, reg_idx, n_key_col);
 
@@ -2007,6 +2023,7 @@ fn xfer_optimization(p: &mut Parse, dest: TableId, select: SelectId, mut on_erro
         if p.tab(dest).i_p_key >= 0 {
             addr1 = p.v.add_op2(OP_Rowid, i_src, reg_rowid);
             if !vacuum {
+                crate::build::sqlite3_vdbe_verify_abortable(p, on_error); // insert.c:3422
                 let addr2 = p.v.add_op3(OP_NotExists, i_dest, 0, reg_rowid);
                 sqlite3_rowid_constraint(p, on_error, dest);
                 p.v.jump_here(addr2);

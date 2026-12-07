@@ -980,6 +980,12 @@ fn update_virtual_table(
             // ephemeral table.
             sqlite3_multi_write(p);
             p.v.add_op3(OP_MakeRecord, reg_arg, n_arg, reg_rec);
+            // update.c:1352 (`SQLITE_DEBUG && !SQLITE_ENABLE_NULL_TRIM`): signal an assert()
+            // within OP_MakeRecord that it is allowed to accept no-change records with
+            // serial_type 10
+            if sqliters_types::debug_enabled() {
+                p.v.change_p5(OPFLAG_NOCHNG_MAGIC as u16);
+            }
             p.v.add_op2(OP_NewRowid, ephem_tab, reg_rowid);
             p.v.add_op3(OP_Insert, ephem_tab, reg_rec, reg_rowid);
         }

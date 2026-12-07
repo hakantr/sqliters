@@ -405,12 +405,14 @@ pub fn multi_select_by_merge(p: &mut Parse, sel: SelectId, dest: &mut SelectDest
 
     // Generate a subroutine that outputs the current row of the A select as the next output
     // row of the compound select.
+    crate::build::sqlite3_vdbe_noop_comment(p); // "SUBR: out-A" (select.c:3836)
     let addr_out_a = generate_output_subroutine(p, sel, &dest_a, dest, reg_out_a, reg_prev, key_dup.clone(), label_end);
 
     // Generate a subroutine that outputs the current row of the B select as the next output
     // row of the compound select.
     let mut addr_out_b = 0;
     if op == TK_ALL || op == TK_UNION {
+        crate::build::sqlite3_vdbe_noop_comment(p); // "SUBR: out-B" (select.c:3845)
         addr_out_b = generate_output_subroutine(p, sel, &dest_b, dest, reg_out_b, reg_prev, key_dup.clone(), label_end);
     }
 
@@ -421,6 +423,7 @@ pub fn multi_select_by_merge(p: &mut Parse, sel: SelectId, dest: &mut SelectDest
         addr_eof_a = label_end;
         addr_eof_a_no_b = label_end;
     } else {
+        crate::build::sqlite3_vdbe_noop_comment(p); // "SUBR: eof-A" (select.c:3858)
         addr_eof_a = p.v.add_op2(OP_Gosub, reg_out_b, addr_out_b);
         addr_eof_a_no_b = p.v.add_op2(OP_Yield, reg_addr_b, label_end);
         p.v.goto(addr_eof_a);
@@ -438,6 +441,7 @@ pub fn multi_select_by_merge(p: &mut Parse, sel: SelectId, dest: &mut SelectDest
             p.sm(sel).n_select_row = n;
         }
     } else {
+        crate::build::sqlite3_vdbe_noop_comment(p); // "SUBR: eof-B" (select.c:3875)
         addr_eof_b = p.v.add_op2(OP_Gosub, reg_out_a, addr_out_a);
         p.v.add_op2(OP_Yield, reg_addr_a, label_end);
         p.v.goto(addr_eof_b);

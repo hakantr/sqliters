@@ -1894,6 +1894,8 @@ impl SqliteTestHost {
         sqliters_types::set_ext_options(true, true, true, true);
         // ... and SQLITE_ENABLE_GEOPOLY.
         sqliters_types::set_geopoly_option(true);
+        // testfixture is built with --debug (SQLITE_DEBUG); the reference CLI is not.
+        sqliters_types::set_debug_option(true);
         // ... and SQLITE_ENABLE_CARRAY.
         sqliters_types::set_carray_option(true);
         // main.mk:1848: TESTFIXTURE_FLAGS has -DSQLITE_SERIES_CONSTRAINT_VERIFY=1.

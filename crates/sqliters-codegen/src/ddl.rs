@@ -541,6 +541,7 @@ pub fn sqlite3_refill_index(p: &mut Parse, ix: IndexId, mem_root_page: i32) {
     if p.idx(ix).is_unique() {
         let j2 = p.v.goto(1);
         addr2 = p.v.current_addr();
+        crate::build::sqlite3_vdbe_verify_abortable(p, OE_Abort); // build.c:3965
         p.v.add_op4_int(OP_SorterCompare, i_sorter, j2, reg_record, n_key_col);
         sqlite3_unique_constraint(p, OE_Abort, ix);
         p.v.jump_here(j2);

@@ -574,15 +574,32 @@ pub fn sqlite3_src_list_shift_join_type(p: &mut Parse, list: SrcListId) {
     }
 }
 
+/// `IS_STMT_SCANSTATUS(db)` (sqliteInt.h:6082-6085): `db->flags & SQLITE_StmtScanStatus` in a
+/// SQLITE_ENABLE_STMT_SCANSTATUS build, 0 otherwise.
+#[inline]
+pub fn is_stmt_scanstatus(db_flags: u64) -> bool {
+    sqliters_types::stmt_scanstatus_enabled() && (db_flags & crate::consts::SQLITE_StmtScanStatus) != 0
+}
+
+/// The condition `#if !defined(SQLITE_DEBUG) if( pParse->explain==2 || IS_STMT_SCANSTATUS(db) )`
+/// that vdbeaux.c:518 and wherecode.c:124/252 put in front of the code that adds an OP_Explain:
+/// always true in a SQLITE_DEBUG build.
+#[inline]
+pub fn explain_opcodes_wanted(p: &Parse) -> bool {
+    sqliters_types::debug_enabled() || p.explain == 2 || is_stmt_scanstatus(p.db.flags)
+}
+
 /// `sqlite3VdbeExplain(pParse, bPush, zFmt, ...)` (vdbeaux.c): add a new OP_Explain opcode.
 ///
 /// If the bPush flag is true, then make this opcode the parent for subsequent Explains until
 /// sqlite3VdbeExplainPop() is called.
 ///
-/// In a production build the opcode is only added for EXPLAIN QUERY PLAN (`explain==2`).
+/// vdbeaux.c:513-519: "Always include the OP_Explain opcodes if SQLITE_DEBUG is defined. But omit
+/// them (for performance) during production builds": the opcode is added when `DEBUG` is on, for
+/// EXPLAIN QUERY PLAN (`explain==2`) and when `IS_STMT_SCANSTATUS(db)`.
 pub fn sqlite3_vdbe_explain(p: &mut Parse, b_push: bool, z_msg: String) -> i32 {
     let mut addr = 0;
-    if p.explain == 2 {
+    if explain_opcodes_wanted(p) {
         let i_this = p.v.current_addr();
         addr = p.v.add_op4(OP_Explain, i_this, p.addr_explain, 0, P4::dynamic(&z_msg));
         if b_push {
@@ -590,6 +607,56 @@ pub fn sqlite3_vdbe_explain(p: &mut Parse, b_push: bool, z_msg: String) -> i32 {
         }
     }
     addr
+}
+
+/// `sqlite3VdbeVerifyAbortable(v, onError)` (vdbeaux.c:1139, `#if defined(SQLITE_DEBUG)`): code
+/// a single OP_Abortable opcode that verifies that the VDBE program can safely call Abort in the
+/// current context. A no-op macro in a production build (vdbe.h:228-234).
+pub fn sqlite3_vdbe_verify_abortable(p: &mut Parse, on_error: i32) {
+    if sqliters_types::debug_enabled() && on_error == OE_Abort {
+        p.v.add_op0(OP_Abortable);
+    }
+}
+
+/// `sqlite3VdbeNoopComment(v, ...)` (vdbeaux.c:1693, `SQLITE_ENABLE_EXPLAIN_COMMENTS`, which
+/// sqliteInt.h:486 turns on with SQLITE_DEBUG): add an OP_Noop that carries the comment. The
+/// comment text itself is not kept (the EXPLAIN comment column is not ported).
+pub fn sqlite3_vdbe_noop_comment(p: &mut Parse) {
+    if sqliters_types::debug_enabled() {
+        p.v.add_op0(OP_Noop);
+    }
+}
+
+/// `sqlite3VdbeReleaseRegisters(pParse, iFirst, N, mask, bUndefine)` (vdbeaux.c:1532,
+/// `#ifdef SQLITE_DEBUG`): generate an OP_ReleaseReg opcode to indicate that a range of
+/// registers, except any identified by mask, are no longer in use.
+pub fn sqlite3_vdbe_release_registers(p: &mut Parse, mut i_first: i32, mut n: i32, mut mask: u32, b_undefine: bool) {
+    if !sqliters_types::debug_enabled() {
+        return;
+    }
+    if n == 0 || !p.db.optimization_enabled(SQLITE_ReleaseReg) {
+        return;
+    }
+    debug_assert!(i_first >= 1);
+    debug_assert!(i_first + n - 1 <= p.n_mem);
+    if n <= 31 && mask != 0 {
+        while n > 0 && (mask & 1) != 0 {
+            mask >>= 1;
+            i_first += 1;
+            n -= 1;
+        }
+        // MASKBIT32(N-1)
+        while n > 0 && n <= 32 && (mask & (1u32 << (n - 1))) != 0 {
+            mask &= !(1u32 << (n - 1));
+            n -= 1;
+        }
+    }
+    if n > 0 {
+        p.v.add_op3(OP_ReleaseReg, i_first, n, mask as i32);
+        if b_undefine {
+            p.v.change_p5(1);
+        }
+    }
 }
 
 /// `sqlite3VdbeExplainPop(pParse)`: pop the EXPLAIN QUERY PLAN stack one level.

@@ -926,6 +926,7 @@ fn sqlite3_expr_code_in(p: &mut Parse, e: ExprId, dest_if_false: i32, dest_if_nu
     let z_aff = expr_in_affinity(p, e);
     let n_vector = sqlite3_expr_vector_size(p, left);
     let mut ai_map: Vec<i32> = vec![0; n_vector as usize];
+    crate::build::sqlite3_vdbe_noop_comment(p); // "begin IN expr" (expr.c:4436)
 
     // Attempt to compute the RHS. After this step, if anything other than IN_INDEX_NOOP is
     // returned, the table opened with cursor iTab contains the RHS values. If no preexisting
@@ -1988,8 +1989,12 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
             let op2 = p.e(e).op2 as i32;
             p.v.add_function_call(const_mask as i32, r1, target, n_farg, def, op2, NC_SelfRef);
             sqlite3_may_abort(p);
-            if n_farg != 0 && const_mask == 0 {
-                sqlite3_release_temp_range(p, r1, n_farg);
+            if n_farg != 0 {
+                if const_mask == 0 {
+                    sqlite3_release_temp_range(p, r1, n_farg);
+                } else {
+                    crate::build::sqlite3_vdbe_release_registers(p, r1, n_farg, const_mask, true); // expr.c:5913
+                }
             }
             target
         }

@@ -115,7 +115,7 @@ static EXT_OPTIONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::n
 pub fn set_ext_options(fts5: bool, rtree: bool, dbstat: bool, math: bool) {
     let v = u8::from(fts5) | (u8::from(rtree) << 1) | (u8::from(dbstat) << 2) | (u8::from(math) << 3);
     // (the other bits keep their value)
-    let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
+    let _ = EXT_OPTIONS.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
         Some((old & !15) | v)
     });
 }
@@ -123,7 +123,7 @@ pub fn set_ext_options(fts5: bool, rtree: bool, dbstat: bool, math: bool) {
 /// Sets the `ENABLE_GEOPOLY` option of this build (the Tcl test binaries switch it on at
 /// start, as testfixture has it; it is only effective together with `ENABLE_RTREE`).
 pub fn set_geopoly_option(geopoly: bool) {
-    let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
+    let _ = EXT_OPTIONS.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
         Some((old & !16) | (u8::from(geopoly) << 4))
     });
 }
@@ -131,7 +131,7 @@ pub fn set_geopoly_option(geopoly: bool) {
 /// Sets the `ENABLE_DBPAGE_VTAB` option of this build (the Tcl test binaries switch it on at
 /// start, as testfixture has it).
 pub fn set_dbpage_option(on: bool) {
-    let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
+    let _ = EXT_OPTIONS.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
         Some((old & !128) | (u8::from(on) << 7))
     });
 }
@@ -154,7 +154,7 @@ pub fn rtree_enabled() -> bool {
 /// Sets the `ENABLE_CARRAY` option of this build (the Tcl test binaries switch it on at start,
 /// as testfixture has it).
 pub fn set_carray_option(carray: bool) {
-    let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
+    let _ = EXT_OPTIONS.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
         Some((old & !32) | (u8::from(carray) << 5))
     });
 }
@@ -162,7 +162,7 @@ pub fn set_carray_option(carray: bool) {
 /// Sets `SQLITE_SERIES_CONSTRAINT_VERIFY=1` (main.mk:1848, testfixture only): series.c then
 /// leaves the start=, stop= and step= constraints to the core to verify.
 pub fn set_series_constraint_verify(v: bool) {
-    let _ = EXT_OPTIONS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
+    let _ = EXT_OPTIONS.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
         Some((old & !64) | (u8::from(v) << 6))
     });
 }
@@ -216,6 +216,34 @@ pub fn session_enabled() -> bool {
     SESSION_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
 }
 
+
+// SQLITE_DEBUG and SQLITE_ENABLE_STMT_SCANSTATUS: compile-time options of C (the `debug` and
+// `stmt-scanstatus` features). testfixture is built with SQLITE_DEBUG (`--debug`), the reference
+// shell is not; the Tcl test binaries switch the option on at start, as the options above.
+// SQLITE_DEBUG changes the program the code generator emits (OP_Explain always, OP_Abortable,
+// OP_ReleaseReg, the OPFLAG_NOCHNG_MAGIC p5 flag).
+const BUILD_BITS: [(&str, u8); 1] = [("DEBUG", 1)];
+static BUILD_OPTIONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
+    (cfg!(feature = "debug") as u8) | ((cfg!(feature = "stmt-scanstatus") as u8) << 1),
+);
+
+/// Sets the `DEBUG` (SQLITE_DEBUG) option of this build.
+pub fn set_debug_option(on: bool) {
+    let _ = BUILD_OPTIONS.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |old| {
+        Some((old & !1) | u8::from(on))
+    });
+}
+
+/// `SQLITE_DEBUG`
+pub fn debug_enabled() -> bool {
+    BUILD_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0
+}
+
+/// `SQLITE_ENABLE_STMT_SCANSTATUS`
+pub fn stmt_scanstatus_enabled() -> bool {
+    BUILD_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
+}
+
 /// ctime.c: the options in the sorted order of `sqlite3azCompileOpt`.
 pub fn compile_options() -> Vec<&'static str> {
     let sess = SESSION_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
@@ -230,6 +258,13 @@ pub fn compile_options() -> Vec<&'static str> {
     }
     for (name, bit) in EXT_BITS {
         if ext & bit != 0 {
+            let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+            v.insert(at, name);
+        }
+    }
+    let build = BUILD_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
+    for (name, bit) in BUILD_BITS {
+        if build & bit != 0 {
             let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
             v.insert(at, name);
         }
