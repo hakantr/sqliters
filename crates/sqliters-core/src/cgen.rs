@@ -33,13 +33,93 @@ enum PrepareBindings<'a> {
     Read(&'a [Value]),
 }
 
+/// What the generator's host reads the connection through. A prepare that owns the connection
+/// (`Lent`) can lend it to the callbacks C runs while it prepares - the authorizer
+/// (auth.c:228), xBestIndex (where.c:1775), xConnect (vtab.c:559) - because it holds it as
+/// `&mut` and no borrow of its parts is outstanding while the callback runs: every read goes
+/// through the cell, one `Host` call at a time. A prepare nested in a running statement only
+/// reads (`Refs`).
+enum Source<'a> {
+    Refs {
+        /// `db->xAuth`: the connection's authorizer
+        authorizer: Option<&'a crate::driver::AuthorizerSlot>,
+        functions: &'a FunctionRegistry,
+        collations: &'a CollationRegistry,
+        db_set: &'a crate::db_set::DatabaseSet,
+    },
+    Lent {
+        inner: std::cell::RefCell<&'a mut ConnectionInner>,
+        /// the authorizer is asked ([`C_NO_AUTHORIZER`] is not set)
+        use_auth: bool,
+    },
+}
+
+/// The connection a prepare lends to xBestIndex (where.c:1775): taken from the prepare's cell
+/// only while a statement of the module runs, so that the module's calls back into the
+/// generator (`sqlite3_vtab_collation()` etc.) between its statements find the host free.
+struct LazyLent<'c, 'a> {
+    cell: &'c std::cell::RefCell<&'a mut ConnectionInner>,
+    shared: Arc<crate::ConnectionShared>,
+}
+
+impl LazyLent<'_, '_> {
+    /// Runs `f` on the connection while a statement of the module runs.
+    fn session<R>(&mut self, f: impl FnOnce(&mut crate::ScopedScalarSession<'_>) -> R) -> R {
+        let mut guard = self.cell.borrow_mut();
+        let inner: &mut ConnectionInner = &mut guard;
+        inner.publish(&self.shared);
+        f(&mut crate::ScopedScalarSession { shared: &self.shared, inner })
+    }
+}
+
+impl sqliters_types::LentSql for LazyLent<'_, '_> {
+    #[allow(clippy::type_complexity)]
+    fn execute_one(
+        &mut self,
+        sql: &str,
+        first_row_only: bool,
+        binding: &mut dyn FnMut(&str) -> Option<Value>,
+    ) -> sqliters_types::Result<(usize, Vec<String>, Vec<Vec<Value>>)> {
+        self.session(|s| sqliters_types::LentSql::execute_one(s, sql, first_row_only, binding))
+    }
+
+    fn prepare_stmt(&mut self, sql: &str, v2: bool, flags: u32) -> sqliters_types::Result<Box<dyn std::any::Any + Send>> {
+        self.session(|s| sqliters_types::LentSql::prepare_stmt(s, sql, v2, flags))
+    }
+
+    fn finalize_stmt(&mut self, stmt: Box<dyn std::any::Any + Send>) -> sqliters_types::Result<()> {
+        self.session(|s| sqliters_types::LentSql::finalize_stmt(s, stmt))
+    }
+
+    fn step_stmt(&mut self, stmt: &mut dyn std::any::Any) -> sqliters_types::Result<Option<Vec<Value>>> {
+        self.session(|s| sqliters_types::LentSql::step_stmt(s, stmt))
+    }
+
+    fn reset_stmt(&mut self, stmt: &mut dyn std::any::Any) -> sqliters_types::Result<()> {
+        self.session(|s| sqliters_types::LentSql::reset_stmt(s, stmt))
+    }
+}
+
+/// A borrow of a part of the connection the generator reads: plain, or through the cell of a
+/// lent prepare.
+enum Bor<'b, T: ?Sized> {
+    Plain(&'b T),
+    Cell(std::cell::Ref<'b, T>),
+}
+
+impl<T: ?Sized> std::ops::Deref for Bor<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Bor::Plain(r) => r,
+            Bor::Cell(r) => r,
+        }
+    }
+}
+
 struct CgenHost<'a> {
     bindings: PrepareBindings<'a>,
-    /// `db->xAuth`: the connection's authorizer
-    authorizer: Option<&'a crate::driver::AuthorizerSlot>,
-    functions: &'a FunctionRegistry,
-    collations: &'a CollationRegistry,
-    db_set: &'a crate::db_set::DatabaseSet,
+    src: Source<'a>,
     busy_timeout: Option<i64>,
     wal_autocheckpoint: i32,
     default_locking_mode: i64,
@@ -355,6 +435,111 @@ impl Host for FunctionHost<'_> {
     }
 }
 
+impl<'a> CgenHost<'a> {
+    fn db_set(&self) -> Bor<'_, crate::db_set::DatabaseSet> {
+        match &self.src {
+            Source::Refs { db_set, .. } => Bor::Plain(db_set),
+            Source::Lent { inner, .. } => Bor::Cell(std::cell::Ref::map(inner.borrow(), |i| &i.db_set)),
+        }
+    }
+
+    fn functions(&self) -> Bor<'_, FunctionRegistry> {
+        match &self.src {
+            Source::Refs { functions, .. } => Bor::Plain(functions),
+            Source::Lent { inner, .. } => Bor::Cell(std::cell::Ref::map(inner.borrow(), |i| &i.functions)),
+        }
+    }
+
+    fn collations(&self) -> Bor<'_, CollationRegistry> {
+        match &self.src {
+            Source::Refs { collations, .. } => Bor::Plain(collations),
+            Source::Lent { inner, .. } => Bor::Cell(std::cell::Ref::map(inner.borrow(), |i| &i.collations)),
+        }
+    }
+
+    /// The panic of an authorizer that ran in this prepare (see `AuthorizerSlot::panic_error`).
+    fn authorizer_panic(&self) -> Option<SqliteError> {
+        match &self.src {
+            Source::Refs { authorizer, .. } => authorizer.and_then(|slot| slot.panic_error()),
+            Source::Lent { inner, use_auth } => {
+                if *use_auth { inner.borrow().authorizer.panic_error() } else { None }
+            }
+        }
+    }
+
+    /// Runs `f` on the instance of the connected virtual table (`db`, `tab`) with the connection
+    /// lent for its callbacks that run SQL (xBestIndex, where.c:1775; xFindFunction,
+    /// vtab.c:1241). The instance is checked out of the registry meanwhile, as it is for a
+    /// running statement. `None` where this prepare only reads the connection (or the instance
+    /// is not there): the caller uses the registry's instance directly.
+    fn with_lent_instance<R>(
+        &self,
+        db: &str,
+        tab: &str,
+        f: impl FnOnce(&dyn sqliters_types::VirtualTable, &mut LazyLent<'_, '_>) -> R,
+    ) -> Option<R> {
+        let Source::Lent { inner, .. } = &self.src else { return None };
+        let taken = {
+            let mut guard = inner.borrow_mut();
+            let reg = guard.db_set.vtab_registry_mut();
+            let caps = match reg.get_connected(db, tab).map(|e| &e.state) {
+                Some(crate::vtab::VTabInstanceState::Available(vt)) => Some((vt.has_scalar_overloads(), vt.has_rename())),
+                _ => None,
+            };
+            let taken = reg.checkout_vtab_instance(db, tab);
+            if taken.is_ok()
+                && let Some(entry) = reg.get_connected_mut(db, tab)
+            {
+                entry.busy_caps = caps;
+            }
+            taken
+        };
+        let vt = taken.ok()?;
+        let shared = inner.borrow().shared_weak.upgrade();
+        let out = shared.map(|shared| f(&*vt, &mut LazyLent { cell: inner, shared }));
+        {
+            let mut guard = inner.borrow_mut();
+            let reg = guard.db_set.vtab_registry_mut();
+            reg.restore_vtab(db, tab, vt);
+            if let Some(entry) = reg.get_connected_mut(db, tab) {
+                entry.busy_caps = None;
+            }
+        }
+        out
+    }
+
+    /// `pModule->xBestIndex` (where.c:1775), see [`Self::with_lent_instance`].
+    fn call_best_index(
+        &self,
+        db: &str,
+        tab: &str,
+        v: &mut VTabIndexInfo,
+        calls: &mut CallsAdapter<'_>,
+    ) -> sqliters_types::Result<()> {
+        if let Some(out) = self.with_lent_instance(db, tab, |vt, lent| vt.best_index_lent(v, calls, lent)) {
+            return out;
+        }
+        let ds = self.db_set();
+        let reg = ds.vtab_registry();
+        let Some(entry) = reg.get_connected(db, tab) else { return Err(SqliteError::new(ErrorCode::Error, "no such table")) };
+        let crate::vtab::VTabInstanceState::Available(vt) = &entry.state else {
+            return Err(SqliteError::new(ErrorCode::Locked, "virtual table is locked"));
+        };
+        vt.best_index_calls(v, calls)
+    }
+
+    /// Runs `f` with the connection lent to a callback of this prepare: no part of it is
+    /// borrowed while `f` runs. `None` where the prepare only reads the connection.
+    fn with_lent<R>(&self, f: impl FnOnce(&mut ConnectionInner, &Arc<crate::ConnectionShared>) -> R) -> Option<R> {
+        let Source::Lent { inner, .. } = &self.src else { return None };
+        let shared = inner.borrow().shared_weak.upgrade()?;
+        let mut guard = inner.borrow_mut();
+        let inner: &mut ConnectionInner = &mut guard;
+        inner.publish(&shared);
+        Some(f(inner, &shared))
+    }
+}
+
 impl Host for CgenHost<'_> {
     fn prepare_interrupt_pending(&self) -> bool {
         self.deferred_vtab_connect.is_some()
@@ -367,10 +552,10 @@ impl Host for CgenHost<'_> {
     }
 
     fn pragma_collations(&self) -> Option<Vec<String>> {
-        Some(self.collations.all_collation_names())
+        Some(self.collations().all_collation_names())
     }
     fn pragma_module_names(&self) -> Option<Vec<String>> {
-        Some(self.db_set.vtab_registry().module_names_in_hash_order())
+        Some(self.db_set().vtab_registry().module_names_in_hash_order())
     }
     fn authorize(
         &self,
@@ -380,27 +565,48 @@ impl Host for CgenHost<'_> {
         z_arg3: Option<&str>,
         z_auth_context: Option<&str>,
     ) -> i32 {
-        let Some(slot) = &self.authorizer else {
-            return 0;
-        };
-            slot.call(code, z_arg1, z_arg2, z_arg3, z_auth_context)
+        match &self.src {
+            Source::Refs { authorizer: Some(slot), .. } => slot.call(None, code, z_arg1, z_arg2, z_arg3, z_auth_context),
+            Source::Refs { .. } => 0,
+            Source::Lent { use_auth: false, .. } => 0,
+            Source::Lent { inner, .. } => {
+                // (sqlite3AuthCheck, auth.c:228: xAuth runs under the recursive db->mutex and
+                // may prepare and step statements of its own on the connection; `db->pParse`
+                // is set, so they can not change the schema)
+                let scoped = inner.borrow().authorizer.scoped();
+                match scoped {
+                    // (a plain authorizer has no connection to use)
+                    None => inner.borrow().authorizer.call(None, code, z_arg1, z_arg2, z_arg3, z_auth_context),
+                    Some(cb) => self
+                        .with_lent(|inner, shared| {
+                            let mut session = crate::ScopedScalarSession { shared, inner: &mut *inner };
+                            let outcome = crate::driver::run_scoped_authorizer(
+                                &cb, &mut session, code, z_arg1, z_arg2, z_arg3, z_auth_context,
+                            );
+                            inner.authorizer.answer(outcome)
+                        })
+                        .unwrap_or(0),
+                }
+            }
+        }
     }
 
     fn pragma_function_list(&self) -> Option<Vec<Vec<Value>>> {
-        Some(crate::stmt_class::pragma_function_list(self.functions).rows)
+        Some(crate::stmt_class::pragma_function_list(&self.functions()).rows)
     }
     fn pragma_file_control(&self, i_db: usize, name: &str, value: Option<&str>)
         -> sqliters_types::Result<Option<String>> {
         if !self.explain_file_control {
             return Ok(None);
         }
-        self.db_set.pragma_file_control(sqliters_types::DatabaseId(i_db), name, value)
+        self.db_set().pragma_file_control(sqliters_types::DatabaseId(i_db), name, value)
     }
     fn pragma_temp_directory(&self) -> Option<String> {
         sqliters_vfs::temporary_directory()
     }
     fn pragma_mmap_size(&self, i_db: usize, request: Option<i64>) -> Option<sqliters_types::Result<Option<i64>>> {
-        let slot = self.db_set.slots().get(i_db)?;
+        let ds = self.db_set();
+        let slot = ds.slots().get(i_db)?;
         if i_db == 1 && slot.btree.is_none() { return Some(Ok(None)); }
         Some(slot.btree.as_ref()?.pager().predict_mmap_size(request))
     }
@@ -409,10 +615,11 @@ impl Host for CgenHost<'_> {
             // PRAGMA lock_status: sqlite3_file_control(SQLITE_FCNTL_LOCKSTATE) of the database
             // file; "closed" without a pager, None ("unknown") when no file answers (a TEMP
             // database still in the page cache has no file yet)
-            let slot = self.db_set.slots().get(i_db)?;
+            let ds = self.db_set();
+            let slot = ds.slots().get(i_db)?;
             let Some(bt) = slot.btree.as_ref() else { return Some("closed".to_owned()) };
             if i_db == 1
-                && self.db_set.temp_store() == crate::db_set::TempStoreMode::Default
+                && self.db_set().temp_store() == crate::db_set::TempStoreMode::Default
                 && bt.pager().page_count() <= bt.pager().cache_size().unsigned_abs()
             {
                 return None;
@@ -420,7 +627,8 @@ impl Host for CgenHost<'_> {
             return bt.pager().lock_state_for_diagnostics().ok().flatten().map(|l| l.as_diagnostic_str().to_owned());
         }
         if name != "filename" { return None; }
-        let slot = self.db_set.slots().get(i_db)?;
+        let ds = self.db_set();
+        let slot = ds.slots().get(i_db)?;
         // The generator can predict opening an unnamed TEMP Btree before the
         // real prepare effects are applied to the connection.
         if i_db == 1 && slot.btree.is_none() { return Some(String::new()); }
@@ -433,26 +641,27 @@ impl Host for CgenHost<'_> {
         C_PRAGMA_EFFECTS.with(|effects| effects.borrow_mut().push(effect));
     }
     fn pragma_int(&self, i_db: usize, name: &str) -> Option<i64> {
-        if name == "temp_store" { return Some(self.db_set.temp_store().as_int()); }
+        if name == "temp_store" { return Some(self.db_set().temp_store().as_int()); }
         if name == "temp_transaction" {
-            return Some(i64::from(self.db_set.slots().get(1)?.btree.as_ref()
+            return Some(i64::from(self.db_set().slots().get(1)?.btree.as_ref()
                 .is_some_and(|bt| bt.transaction_state() != sqliters_pager::TransactionState::Open)));
         }
         if name == "default_locking_mode" { return Some(self.default_locking_mode); }
         if name == "busy_timeout" { return self.busy_timeout; }
         if name == "wal_autocheckpoint" { return Some(i64::from(self.wal_autocheckpoint)); }
         if i_db == 1 && name == "cache_size" {
-            return Some(i64::from(self.db_set.temp_schema_cache_size()));
+            return Some(i64::from(self.db_set().temp_schema_cache_size()));
         }
-        let slot = self.db_set.slots().get(i_db)?;
+        let ds = self.db_set();
+        let slot = ds.slots().get(i_db)?;
         if i_db == 1 && slot.btree.is_none() {
             if name == "locking_mode" { return Some(1); }
             if name == "locking_mode_settable" { return Some(0); }
         }
         if i_db == 1 && slot.btree.is_none() && name == "cache_spill" {
-            let size = u32::try_from(self.db_set.next_page_size).ok()
+            let size = u32::try_from(self.db_set().next_page_size).ok()
                 .filter(|n| sqliters_pager::DatabaseHeader::is_valid_page_size(*n))
-                .unwrap_or(self.db_set.attach_page_size());
+                .unwrap_or(self.db_set().attach_page_size());
             return Some(i64::from(sqliters_pager::Pager::initial_spill_size(size)));
         }
         // A read-only generator inspection predicts sqlite3OpenTempDatabase without
@@ -487,20 +696,20 @@ impl Host for CgenHost<'_> {
     }
 
     fn deleted_user_arities(&self, name: &str) -> Vec<i16> {
-        FunctionHost(self.functions).deleted_user_arities(name)
+        FunctionHost(&self.functions()).deleted_user_arities(name)
     }
 
     fn user_functions(&self, name: &str) -> Vec<Arc<FuncDef>> {
-        FunctionHost(self.functions).user_functions(name)
+        FunctionHost(&self.functions()).user_functions(name)
     }
 
     fn find_collation(&self, name: &str) -> Option<String> {
-        self.collations.registered_name(name)
+        self.collations().registered_name(name)
     }
 
     fn table_imposter(&self, i_db: usize, name: &str) -> u8 {
         let imposters = self.imposters.get_or_init(|| {
-            self.db_set
+            self.db_set()
                 .slots()
                 .iter()
                 .enumerate()
@@ -514,13 +723,14 @@ impl Host for CgenHost<'_> {
     }
 
     fn temp_trigger_detached(&self, name: &str) -> bool {
-        self.db_set.slots().get(1).is_some_and(|temp| {
+        self.db_set().slots().get(1).is_some_and(|temp| {
             temp.schema.triggers.iter().any(|tr| tr.detached_to_temp && tr.name.eq_ignore_ascii_case(name))
         })
     }
 
     fn schema_rows(&self, i_db: usize) -> Vec<SchemaRow> {
-        let Some(slot) = self.db_set.slots().get(i_db) else { return Vec::new() };
+        let ds = self.db_set();
+        let Some(slot) = ds.slots().get(i_db) else { return Vec::new() };
         let schema = &slot.schema;
         // "SELECT*FROM sqlite_schema ORDER BY rowid": every object with its row
         let mut rows: Vec<(i64, SchemaRow)> = Vec::new();
@@ -555,7 +765,7 @@ impl Host for CgenHost<'_> {
     fn stat1_rows(&self, i_db: usize) -> Vec<(String, Option<String>, String)> {
         // analysisLoader() sees the rows in the order its "SELECT tbl,idx,stat FROM
         // sqlite_stat1" scan returned them: reversed under PRAGMA reverse_unordered_selects
-        self.db_set.slots().get(i_db).map_or_else(Vec::new, |s| {
+        self.db_set().slots().get(i_db).map_or_else(Vec::new, |s| {
             // (C's in-memory statistics: the rows it read, not the ones written since)
             let mut rows = s.c_stat_rows.clone().unwrap_or_else(|| s.schema.stat1_rows.clone());
             if s.c_stat_reverse {
@@ -566,7 +776,7 @@ impl Host for CgenHost<'_> {
     }
 
     fn rowest_clamped_tables(&self, i_db: usize) -> Vec<String> {
-        self.db_set
+        self.db_set()
             .slots()
             .get(i_db)
             .map_or_else(Vec::new, |s| s.c_rowest_tables.iter().cloned().collect())
@@ -577,7 +787,7 @@ impl Host for CgenHost<'_> {
     }
 
     fn maybe_reanalyze_tables(&self, i_db: usize) -> Vec<String> {
-        self.db_set.slots().get(i_db).map_or_else(Vec::new, |s| {
+        self.db_set().slots().get(i_db).map_or_else(Vec::new, |s| {
             s.c_maybe_reanalyze
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -588,7 +798,7 @@ impl Host for CgenHost<'_> {
     }
 
     fn note_maybe_reanalyze(&self, i_db: usize, table: &str) {
-        if let Some(s) = self.db_set.slots().get(i_db) {
+        if let Some(s) = self.db_set().slots().get(i_db) {
             s.c_maybe_reanalyze
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -597,29 +807,30 @@ impl Host for CgenHost<'_> {
     }
 
     fn rowest_clamped(&self, i_db: usize) -> bool {
-        self.db_set
+        self.db_set()
             .slots()
             .get(i_db)
             .is_some_and(|s| s.c_rowest_clamped)
     }
 
     fn tbl_hash_log(&self, i_db: usize) -> Option<(Vec<String>, Vec<(bool, String)>)> {
-        self.db_set
+        self.db_set()
             .slots()
             .get(i_db)
             .and_then(|s| s.c_tbl_hash.clone())
     }
 
     fn take_schema_cache(&self) -> Option<Box<sqliters_codegen::sqliteint::SchemaCache>> {
-        self.db_set.c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        self.db_set().c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
     fn keep_schema_cache(&self, cache: Box<sqliters_codegen::sqliteint::SchemaCache>) {
-        *self.db_set.c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
+        *self.db_set().c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
     }
 
     fn schema_log_position(&self, i_db: usize) -> Option<sqliters_codegen::sqliteint::SchemaPos> {
-        let slot = self.db_set.slots().get(i_db)?;
+        let ds = self.db_set();
+        let slot = ds.slots().get(i_db)?;
         Some(sqliters_codegen::sqliteint::SchemaPos {
             database: slot.schema_instance_id.0,
             generation: slot.c_clear_seq,
@@ -631,7 +842,8 @@ impl Host for CgenHost<'_> {
     fn schema_events_since(&self, i_db: usize, at: sqliters_codegen::sqliteint::SchemaPos)
         -> Option<(sqliters_codegen::sqliteint::SchemaPos, Vec<sqliters_codegen::sqliteint::SchemaEvent>)>
     {
-        let slot = self.db_set.slots().get(i_db)?;
+        let ds = self.db_set();
+        let slot = ds.slots().get(i_db)?;
         let n = slot.c_schema_log.len();
         if slot.schema_instance_id.0 != at.database || slot.c_clear_seq != at.generation
             || !slot.c_loaded || at.n_event > n
@@ -650,12 +862,13 @@ impl Host for CgenHost<'_> {
     }
 
     fn created_since_load(&self, i_db: usize, name: &str) -> bool {
-        self.db_set.slots().get(i_db).is_some_and(|s| s.c_incremental.contains(name))
+        self.db_set().slots().get(i_db).is_some_and(|s| s.c_incremental.contains(name))
     }
 
     fn vtab_module(&self, name: &str, lazy: bool) -> Option<VtabModule> {
         if self.suppress_vtab_callbacks && self.deferred_vtab_connect.is_none() { return None; }
-        let reg = self.db_set.vtab_registry();
+        let ds = self.db_set();
+        let reg = ds.vtab_registry();
         let (module, reg_name) = match reg.get_module(name) {
             Some(m) => (m, reg.registered_module_name(name).unwrap_or(name).to_owned()),
             None if lazy => {
@@ -682,8 +895,10 @@ impl Host for CgenHost<'_> {
             deferred.set(true);
         }
         if self.suppress_vtab_callbacks { return VtabConnect::Unsupported; }
-        let Some(slot) = self.db_set.slots().get(i_db) else { return VtabConnect::Unsupported };
-        let reg = self.db_set.vtab_registry();
+        let ds = self.db_set();
+        let Some(slot) = ds.slots().get(i_db) else { return VtabConnect::Unsupported };
+        let ds = self.db_set();
+        let reg = ds.vtab_registry();
         // (the core connects the virtual tables a statement names before the generator runs,
         // see `prepare_in_session()`; a table it could not connect stays unsupported. An
         // eponymous table may be connected under the schema the statement named.)
@@ -699,15 +914,24 @@ impl Host for CgenHost<'_> {
             }
             return VtabConnect::Unsupported;
         };
-        let crate::vtab::VTabInstanceState::Available(vt) = &entry.state else { return VtabConnect::Unsupported };
-        let has_scalar_overloads = match crate::vtab::catch_callback_panic("vtab xFindFunction capability", || {
-            Ok(vt.has_scalar_overloads())
-        }) {
-            Ok(supported) => supported,
-            Err(error) => return VtabConnect::Err(error.extended_code, error.message),
+        // (an instance a prepare has lent to its xBestIndex is still the table to a statement
+        // that module runs and that names it: C's VTable stays where it is)
+        let (has_scalar_overloads, has_rename) = match &entry.state {
+            crate::vtab::VTabInstanceState::Available(vt) => {
+                let overloads = match crate::vtab::catch_callback_panic("vtab xFindFunction capability", || {
+                    Ok(vt.has_scalar_overloads())
+                }) {
+                    Ok(supported) => supported,
+                    Err(error) => return VtabConnect::Err(error.extended_code, error.message),
+                };
+                // pModule->xRename!=0
+                (overloads, vt.has_rename())
+            }
+            crate::vtab::VTabInstanceState::Busy => match entry.busy_caps {
+                Some(caps) => caps,
+                None => return VtabConnect::Unsupported,
+            },
         };
-        // pModule->xRename!=0
-        let has_rename = vt.has_rename();
         // An address names the instance (C lists `vtab:%p`): the one of the registry entry (a
         // module's table object can have size zero)
         let id = entry.p4_id;
@@ -740,9 +964,14 @@ impl Host for CgenHost<'_> {
     fn vtab_best_index(&self, vtab_id: u64, info: &mut IndexInfo, hidden: &mut dyn IndexInfoHidden) -> (i32, Option<String>) {
         let found = self.vtabs.borrow().iter().find(|(i, _, _)| *i == vtab_id).map(|(_, d, t)| (d.clone(), t.clone()));
         let Some((db, tab)) = found else { return (1, None) };
-        let reg = self.db_set.vtab_registry();
-        let Some(entry) = reg.get_connected(&db, &tab) else { return (1, None) };
-        let crate::vtab::VTabInstanceState::Available(vt) = &entry.state else { return (1, None) };
+        {
+            let ds = self.db_set();
+            let reg = ds.vtab_registry();
+            let Some(entry) = reg.get_connected(&db, &tab) else { return (1, None) };
+            if !matches!(entry.state, crate::vtab::VTabInstanceState::Available(_)) {
+                return (1, None);
+            }
+        }
         let mut v = VTabIndexInfo::new(
             info.a_constraint
                 .iter()
@@ -794,7 +1023,7 @@ impl Host for CgenHost<'_> {
             }
         } else {
             let mut calls = CallsAdapter { h: hidden, in_requests: Vec::new() };
-            let r = vt.best_index_calls(&mut v, &mut calls);
+            let r = self.call_best_index(&db, &tab, &mut v, &mut calls);
             let in_requests = calls.in_requests;
             if let Some((input, rhs, distinct)) = memo_key {
                 let rc = match &r {
@@ -841,15 +1070,29 @@ impl Host for CgenHost<'_> {
     ) -> sqliters_types::Result<(i32, Option<VTabScalarFunction>)> {
         let found = self.vtabs.borrow().iter().find(|(i, _, _)| *i == vtab_id).map(|(_, d, t)| (d.clone(), t.clone()));
         let Some((db, tab)) = found else { return Ok((0, None)) };
-        let reg = self.db_set.vtab_registry();
-        let Some(entry) = reg.get_connected(&db, &tab) else { return Ok((0, None)) };
-        if let crate::vtab::VTabInstanceState::Available(table) = &entry.state
-            && let Ok(arity) = usize::try_from(n_arg)
-            && let Some(callback) = table.find_function(name, arity)
-            && callback.result_code() != 0
-        {
-            return Ok((callback.result_code(), Some(callback)));
+        // (the module's xFindFunction, vtab.c:1241: it may run SQL on the connection)
+        if let Ok(arity) = usize::try_from(n_arg) {
+            let lent = self.with_lent_instance(&db, &tab, |vt, lent| vt.find_function_lent(name, arity, lent));
+            let found = match lent {
+                Some(found) => found,
+                None => {
+                    let ds = self.db_set();
+                    let reg = ds.vtab_registry();
+                    match reg.get_connected(&db, &tab).map(|e| &e.state) {
+                        Some(crate::vtab::VTabInstanceState::Available(table)) => table.find_function(name, arity),
+                        _ => None,
+                    }
+                }
+            };
+            if let Some(callback) = found
+                && callback.result_code() != 0
+            {
+                return Ok((callback.result_code(), Some(callback)));
+            }
         }
+        let ds = self.db_set();
+        let reg = ds.vtab_registry();
+        let Some(entry) = reg.get_connected(&db, &tab) else { return Ok((0, None)) };
         // fts5FindFunctionMethod(): the auxiliary functions of FTS5 (fts5FindAuxiliary())
         if entry.declared.find_function
             && entry.module_name.eq_ignore_ascii_case("fts5")
@@ -977,7 +1220,7 @@ impl Drop for PrepFlagsScope {
 
 /// [`c_prepare`] for a side effect of C's prepare only (the program is not used): the
 /// verification dumps of the planner are not written.
-pub(crate) fn c_prepare_quiet(inner: &ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
+pub(crate) fn c_prepare_quiet(inner: &mut ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
     C_QUIET.with(|c| c.set(true));
     let r = c_prepare(inner, sql);
     C_QUIET.with(|c| c.set(false));
@@ -986,7 +1229,7 @@ pub(crate) fn c_prepare_quiet(inner: &ConnectionInner, sql: &str) -> (PrepareRes
 
 /// [`c_prepare_quiet`] for the prepare whose program the machine runs: sqlite3Pragma first
 /// offers the pragma to the VFS (SQLITE_FCNTL_PRAGMA), as C does.
-pub(crate) fn c_prepare_with_file_control(inner: &ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
+pub(crate) fn c_prepare_with_file_control(inner: &mut ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
     C_FILE_CONTROL.with(|c| c.set(true));
     let r = c_prepare_quiet(inner, sql);
     C_FILE_CONTROL.with(|c| c.set(false));
@@ -995,16 +1238,16 @@ pub(crate) fn c_prepare_with_file_control(inner: &ConnectionInner, sql: &str) ->
 
 /// Run C's parser and code generator over one statement (`sqlite3Prepare`).
 /// The third value: C's `sqlite3Init()` loaded the schemas during this prepare.
-pub(crate) fn c_prepare(inner: &ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::Unbound, None, false, &inner.functions)
+pub(crate) fn c_prepare(inner: &mut ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
+    c_prepare_impl(PrepInner::Lent(inner), sql, false, PrepareBindings::Unbound, None, false)
 }
 
 /// Recompile with the old statement's parameter values (pParse->pReprepare).
-pub(crate) fn c_prepare_bound(inner: &ConnectionInner, sql: &str, values: &[Value]) -> (PrepareResult, usize, bool) {
-    c_prepare_impl(inner, sql, false, PrepareBindings::Read(values), None, false, &inner.functions)
+pub(crate) fn c_prepare_bound(inner: &mut ConnectionInner, sql: &str, values: &[Value]) -> (PrepareResult, usize, bool) {
+    c_prepare_impl(PrepInner::Lent(inner), sql, false, PrepareBindings::Read(values), None, false)
 }
 
-pub(crate) fn c_explain_bound(inner: &ConnectionInner, sql: &str, values: &[Value]) -> CExplain {
+pub(crate) fn c_explain_bound(inner: &mut ConnectionInner, sql: &str, values: &[Value]) -> CExplain {
     match c_prepare_bound(inner, sql, values).0 {
         PrepareResult::Program(p) => CExplain::Program(Arc::new(*p)),
         PrepareResult::Error { code, message, offset } => CExplain::Error { code, message, offset },
@@ -1174,10 +1417,7 @@ pub(crate) fn prepare_nested(
     let quiet = C_QUIET.with(|c| c.replace(true));
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        authorizer: st.authorizer,
-        functions,
-        collations,
-        db_set: st.db_set,
+        src: Source::Refs { authorizer: st.authorizer, functions, collations, db_set: st.db_set },
         busy_timeout: None,
         wal_autocheckpoint: 0,
         default_locking_mode: 0,
@@ -1223,10 +1463,7 @@ pub(crate) fn run_alter_function(
     use sqliters_vdbe::vdbemem::Mem;
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        authorizer: st.authorizer,
-        functions,
-        collations,
-        db_set: st.db_set,
+        src: Source::Refs { authorizer: st.authorizer, functions, collations, db_set: st.db_set },
         busy_timeout: None,
         wal_autocheckpoint: 0,
         default_locking_mode: 0,
@@ -1331,10 +1568,7 @@ pub(crate) fn run_init_check(
 ) -> Option<(i32, Option<String>)> {
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        authorizer: st.authorizer,
-        functions,
-        collations,
-        db_set: st.db_set,
+        src: Source::Refs { authorizer: st.authorizer, functions, collations, db_set: st.db_set },
         busy_timeout: None,
         wal_autocheckpoint: 0,
         default_locking_mode: 0,
@@ -1366,7 +1600,7 @@ fn c_prepare_probe(
     let rowest = take_c_rowest_clamped();
     let quiet = C_QUIET.with(|c| c.replace(true));
     let (result, _, reads_schema) = without_authorizer(|| c_prepare_impl(
-        inner, sql, schema_probe, PrepareBindings::Unbound, deferred_vtab_connect, true, functions,
+        PrepInner::Shared(inner, functions), sql, schema_probe, PrepareBindings::Unbound, deferred_vtab_connect, true,
     ));
     C_QUIET.with(|c| c.set(quiet));
     C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
@@ -1375,29 +1609,55 @@ fn c_prepare_probe(
     (result, reads_schema)
 }
 
+/// The connection a prepare runs on: read only, or owned (`&mut`) so that the callbacks of the
+/// prepare can be lent it.
+enum PrepInner<'x> {
+    Shared(&'x ConnectionInner, &'x FunctionRegistry),
+    Lent(&'x mut ConnectionInner),
+}
+
 fn c_prepare_impl(
-    inner: &ConnectionInner,
+    inner: PrepInner<'_>,
     sql: &str,
     schema_probe: bool,
     bindings: PrepareBindings<'_>,
     deferred_vtab_connect: Option<&std::cell::Cell<bool>>,
     suppress_vtab_callbacks: bool,
-    functions: &FunctionRegistry,
 ) -> (PrepareResult, usize, bool) {
     #[cfg(feature = "test-diagnostics")]
     sqliters_types::test_diagnostics::new_codegen_log_pass();
     best_index_memo_new_pass();
     let interrupted = deferred_vtab_connect.is_some();
+    let use_auth = !C_NO_AUTHORIZER.with(std::cell::Cell::get);
+    let (busy_timeout, wal_autocheckpoint, default_locking_mode) = {
+        let i: &ConnectionInner = match &inner {
+            PrepInner::Shared(i, _) => i,
+            PrepInner::Lent(i) => i,
+        };
+        (
+            match i.busy_policy { crate::busy::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from), _ => Some(0) },
+            i.wal_autocheckpoint_threshold,
+            i64::from(i.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
+        )
+    };
+    let (src, read_only) = match inner {
+        PrepInner::Shared(inner, functions) => (
+            Source::Refs {
+                authorizer: use_auth.then_some(&inner.authorizer),
+                functions,
+                collations: &inner.collations,
+                db_set: &inner.db_set,
+            },
+            Some(inner),
+        ),
+        PrepInner::Lent(inner) => (Source::Lent { inner: std::cell::RefCell::new(inner), use_auth }, None),
+    };
     let host = CgenHost {
         bindings,
-        authorizer: (!C_NO_AUTHORIZER.with(std::cell::Cell::get))
-            .then_some(&inner.authorizer),
-        functions,
-        collations: &inner.collations,
-        db_set: &inner.db_set,
-        busy_timeout: match inner.busy_policy { crate::busy::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from), _ => Some(0) },
-        wal_autocheckpoint: inner.wal_autocheckpoint_threshold,
-        default_locking_mode: i64::from(inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
+        src,
+        busy_timeout,
+        wal_autocheckpoint,
+        default_locking_mode,
         explain_file_control: (is_explain(sql) && !C_QUIET.with(std::cell::Cell::get))
             || C_FILE_CONTROL.with(std::cell::Cell::get),
         schema_loaded: std::cell::Cell::new(false),
@@ -1407,15 +1667,21 @@ fn c_prepare_impl(
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),
     };
+    // (the generator's `sqlite3 *db`: read once; the lent connection is not borrowed after)
+    let build = || match (&host.src, read_only) {
+        (Source::Lent { inner, .. }, _) => make_db(&inner.borrow(), &host),
+        (_, Some(inner)) => make_db(inner, &host),
+        _ => unreachable!("a read-only prepare names its connection"),
+    };
     if schema_dump_on() && !C_QUIET.with(std::cell::Cell::get) && sql.contains("/*#schemadump*/") {
         // Verification aid: the schema objects as the generator loads them, on stderr.
-        for l in sqliters_codegen::schema_dump(make_db(inner, &host)) {
+        for l in sqliters_codegen::schema_dump(build()) {
             eprintln!("sd: {l}");
         }
     }
-    let mut db = make_db(inner, &host);
+    let mut db = build();
     if interrupted {
-        db.schema_not_loaded = inner.db_set.c_any_schema_unloaded();
+        db.schema_not_loaded = host.db_set().c_any_schema_unloaded();
     }
     if schema_probe {
         // Counterfactual cache state only; EncodingFixed remains the real
@@ -1437,9 +1703,7 @@ fn c_prepare_impl(
     }
     let (mut r, tail) = sqliters_codegen::prepare_tail(db, sql);
     // (a panicking authorizer: the prepare fails with the panic, not "authorizer malfunction")
-    if let Some(slot) = &host.authorizer
-        && let Some(e) = slot.panic_error()
-    {
+    if let Some(e) = host.authorizer_panic() {
         r = PrepareResult::Error { code: e.extended_code, message: e.message, offset: -1 };
     }
     (r, tail, host.schema_loaded.get())
@@ -1450,10 +1714,12 @@ fn c_prepare_impl(
 pub(crate) fn prepare_shadow_program(ctx: &crate::exec_ctx::ExecContext<'_>, sql: &str) -> Option<Arc<Program>> {
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        authorizer: None,
-        functions: &ctx.inner.functions,
-        collations: &ctx.inner.collations,
-        db_set: &ctx.inner.db_set,
+        src: Source::Refs {
+            authorizer: None,
+            functions: &ctx.inner.functions,
+            collations: &ctx.inner.collations,
+            db_set: &ctx.inner.db_set,
+        },
         busy_timeout: None,
         wal_autocheckpoint: ctx.inner.wal_autocheckpoint_threshold,
         default_locking_mode: i64::from(ctx.inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
@@ -1491,10 +1757,12 @@ pub(crate) fn prepare_nested_pragma_program_with(
 ) -> Option<Box<Program>> {
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        authorizer: None,
-        functions: &ctx.inner.functions,
-        collations: &ctx.inner.collations,
-        db_set: &ctx.inner.db_set,
+        src: Source::Refs {
+            authorizer: None,
+            functions: &ctx.inner.functions,
+            collations: &ctx.inner.collations,
+            db_set: &ctx.inner.db_set,
+        },
         busy_timeout: match ctx.inner.busy_policy {
             crate::busy::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from),
             _ => Some(0),
@@ -1629,14 +1897,14 @@ impl<'s> DbState<'s> {
     }
 }
 
-fn make_db<'a>(inner: &ConnectionInner, host: &'a CgenHost<'a>) -> Db<'a> {
+fn make_db<'a>(inner: &ConnectionInner, host: &'a CgenHost<'_>) -> Db<'a> {
     make_db_from(&DbState::of_inner(inner), host)
 }
 
-fn make_db_from<'a>(st: &DbState<'_>, host: &'a CgenHost<'a>) -> Db<'a> {
+fn make_db_from<'a>(st: &DbState<'_>, host: &'a CgenHost<'_>) -> Db<'a> {
     let mut db = Db::new(host);
     db.prep_flags = prep_flags();
-    if host.functions.test_internal_functions {
+    if host.functions().test_internal_functions {
         db.m_db_flags |= sqliters_codegen::consts::DBFLAG_InternalFunc as u32;
     }
     db.db_opt_flags = st.opt_mask;
@@ -1799,13 +2067,13 @@ pub(crate) enum CExplain {
 }
 
 /// `EXPLAIN <stmt>`: C's program, C's compile error, or "not supported yet".
-pub(crate) fn c_explain(inner: &ConnectionInner, sql: &str) -> CExplain {
+pub(crate) fn c_explain(inner: &mut ConnectionInner, sql: &str) -> CExplain {
     c_explain_tail(inner, sql).0
 }
 
 /// [`c_explain`], also returning the byte offset of the first character past the statement.
 /// The third value: C's `sqlite3Init()` loaded the schemas during this prepare.
-pub(crate) fn c_explain_tail(inner: &ConnectionInner, sql: &str) -> (CExplain, usize, bool) {
+pub(crate) fn c_explain_tail(inner: &mut ConnectionInner, sql: &str) -> (CExplain, usize, bool) {
     let (r, tail, loaded) = c_prepare(inner, sql);
     if trace_on() {
         let first: String = sql.chars().take(200).map(|c| if c == '\n' { ' ' } else { c }).collect();

@@ -278,6 +278,7 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
             tx_seq: 0,
             instance_id: 0,
             busy_addr: 0,
+            busy_caps: None,
             p4_id: 0,
             stmt_refs: 0,
             unlock_pending: false,

@@ -210,8 +210,52 @@ pub enum VTabUpdateOperation {
     },
 }
 
+/// The connection lent to a virtual-table callback that C runs while a statement is being
+/// prepared (xConnect, vtab.c:559; xBestIndex, where.c:1775): the callback may run SQL on it.
+/// `db->pParse` is set then, so the statements it runs can not change the schema.
+#[doc(hidden)]
+pub trait LentSql {
+    /// Prepares the first statement of `sql` and steps it (once with `first_row_only`, else to
+    /// its end). Returns the bytes of `sql` it took, its column names and its rows.
+    #[allow(clippy::type_complexity)]
+    fn execute_one(
+        &mut self,
+        sql: &str,
+        first_row_only: bool,
+        binding: &mut dyn FnMut(&str) -> Option<Value>,
+    ) -> Result<(usize, Vec<String>, Vec<Vec<Value>>)>;
+
+    /// `sqlite3_prepare_v2()` (`v2`) or `sqlite3_prepare()` with `SQLITE_PREPARE_*` `flags`. The
+    /// statement is the core's statement object, opaque here; it outlives the callback.
+    fn prepare_stmt(&mut self, _sql: &str, _v2: bool, _flags: u32) -> Result<Box<dyn std::any::Any + Send>> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// `sqlite3_finalize()` of a statement [`Self::prepare_stmt`] returned.
+    fn finalize_stmt(&mut self, _stmt: Box<dyn std::any::Any + Send>) -> Result<()> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// `sqlite3_step()`: the row it returned, `None` when the statement is done.
+    fn step_stmt(&mut self, _stmt: &mut dyn std::any::Any) -> Result<Option<Vec<Value>>> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// `sqlite3_reset()`.
+    fn reset_stmt(&mut self, _stmt: &mut dyn std::any::Any) -> Result<()> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+}
+
 /// Controlled host execution context provided to virtual table callbacks during a host call.
 pub trait VTabHostContext {
+    /// The connection, for a constructor that runs SQL (xCreate/xConnect run while the
+    /// statement that names the table is being prepared). `false`, without calling `f`, where no
+    /// SQL can be run.
+    #[doc(hidden)]
+    fn with_lent_sql(&mut self, _f: &mut dyn FnMut(&mut dyn LentSql)) -> bool {
+        false
+    }
     /// Schema name where the virtual table resides (e.g. `"main"`, `"temp"`).
     fn db_name(&self) -> &str;
     /// Name of the virtual table instance.
@@ -899,6 +943,14 @@ pub trait VirtualTable: Send + Sync {
         None
     }
 
+    /// [`Self::find_function`] for a module whose xFindFunction runs SQL on the connection
+    /// (`sql`): the generator lends it while it resolves the function name
+    /// (`sqlite3VtabOverloadFunction`, vtab.c:1241).
+    #[doc(hidden)]
+    fn find_function_lent(&self, name: &str, n_arg: usize, _sql: &mut dyn LentSql) -> Option<VTabScalarFunction> {
+        self.find_function(name, n_arg)
+    }
+
     /// Evaluates query constraints and populates `info` (`xBestIndex`).
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()>;
 
@@ -920,6 +972,18 @@ pub trait VirtualTable: Send + Sync {
     /// such calls overrides this method.
     fn best_index_calls(&self, info: &mut VTabIndexInfo, _calls: &mut dyn VTabIndexInfoCalls) -> Result<()> {
         self.best_index(info)
+    }
+
+    /// [`Self::best_index_calls`] for a module whose xBestIndex runs SQL on the connection
+    /// (`sql`): the generator lends it while it plans (where.c:1775).
+    #[doc(hidden)]
+    fn best_index_lent(
+        &self,
+        info: &mut VTabIndexInfo,
+        calls: &mut dyn VTabIndexInfoCalls,
+        _sql: &mut dyn LentSql,
+    ) -> Result<()> {
+        self.best_index_calls(info, calls)
     }
 
     /// Opens a new cursor over this virtual table (`xOpen`).

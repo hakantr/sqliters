@@ -172,6 +172,10 @@ pub struct ConnectedVTabEntry {
     pub instance_id: u64,
     /// While the instance is checked out: the address of its box (see `restore_vtab`).
     pub busy_addr: usize,
+    /// While a prepare has the instance checked out for a call that runs SQL (xBestIndex): what
+    /// the generator asks of it when a nested statement names the table again
+    /// (`has_scalar_overloads()`, `has_rename()`).
+    pub busy_caps: Option<(bool, bool)>,
     /// What a `P4_VTAB` operand names the instance by (C: the VTable address, `vtab:%p`):
     /// the address of the module's table object, fixed for the instance's life and kept when
     /// a schema clear retires it, so a running statement still reaches it.
@@ -1421,6 +1425,13 @@ impl CoreVTabHostContext<'_, '_, '_> {
 }
 
 impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
+    fn with_lent_sql(&mut self, f: &mut dyn FnMut(&mut dyn sqliters_types::LentSql)) -> bool {
+        // (the constructor runs inside the prepare of the statement that names the table)
+        let shared = self.ctx.shared.arc();
+        self.ctx.publish();
+        f(&mut crate::ScopedScalarSession { shared: &shared, inner: &mut *self.ctx.inner });
+        true
+    }
     fn resolve_path(&self, path: &std::path::Path) -> std::path::PathBuf {
         sqliters_vfs::rebase_relative(path).into_owned()
     }
@@ -2004,6 +2015,7 @@ pub fn ensure_vtab_connected(
             tx_seq: 0,
             instance_id: 0,
             busy_addr: 0,
+            busy_caps: None,
             p4_id: 0,
             stmt_refs: 0,
             unlock_pending: false,
@@ -2060,6 +2072,7 @@ pub fn ensure_vtab_connected(
                 tx_seq: 0,
                 instance_id: 0,
                 busy_addr: 0,
+                busy_caps: None,
                 p4_id: 0,
                 stmt_refs: 0,
                 unlock_pending: false,
@@ -4058,6 +4071,7 @@ mod tests {
             tx_seq: 0,
             instance_id: 0,
             busy_addr: 0,
+            busy_caps: None,
             p4_id: 0,
             stmt_refs: 0,
             unlock_pending: false,

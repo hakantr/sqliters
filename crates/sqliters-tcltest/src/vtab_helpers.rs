@@ -1213,11 +1213,14 @@ static NEXT_BESTINDEX_HDL: AtomicUsize = AtomicUsize::new(43);
 pub struct TclVtabTestModule {
     pub default_cmd: Option<String>,
     pub allow_update: bool,
+    /// the connection the module was registered on (`register_tcl_module DB`)
+    pub(crate) db_id: crate::harness::DbId,
 }
 
 struct TclVtabTestTable {
     cmd: String,
     allow_update: bool,
+    db_id: crate::harness::DbId,
 }
 
 #[derive(Default)]
@@ -1281,7 +1284,14 @@ impl VirtualTableModule for TclVtabTestModule {
             }
         };
         let script = format!("{cmd} xConnect");
-        let schema_sql = match eval_global_in_active_interp(&script) {
+        // (vtabCallConstructor runs xConnect while the statement that names the table is being
+        // prepared: the script can run SQL on the connection, vtab.c:559)
+        let mut lent_result = None;
+        let db_id = self.db_id;
+        ctx.with_lent_sql(&mut |sql| {
+            lent_result = crate::harness::eval_global_lent(&script, db_id, sql);
+        });
+        let schema_sql = match lent_result.or_else(|| eval_global_in_active_interp(&script)) {
             Some((Ok(s), _)) => s,
             Some((Err(ctrl), _)) => {
                 let msg = ctrl.err_msg();
@@ -1300,6 +1310,7 @@ impl VirtualTableModule for TclVtabTestModule {
         Ok(Box::new(TclVtabTestTable {
             cmd,
             allow_update: self.allow_update,
+            db_id: self.db_id,
         }))
     }
 
@@ -1330,31 +1341,11 @@ impl VirtualTable for TclVtabTestTable {
     /// overloads the function with tclFunction (`CMD function NAME ARGS...`, its result as
     /// TEXT).
     fn find_function(&self, name: &str, n_arg: usize) -> Option<VTabScalarFunction> {
-        let script = format!(
-            "{} {}",
-            self.cmd,
-            format_list(&["xFindFunction".to_owned(), n_arg.to_string(), name.to_owned()])
-        );
-        let ret = eval_global_in_active_interp(&script)
-            .and_then(|(r, _)| r.ok())
-            .and_then(|r| parse_tcl_int(r.trim()))
-            .unwrap_or(0);
-        if ret <= 0 {
-            return None;
-        }
-        let cmd = self.cmd.clone();
-        let fname = name.to_owned();
-        Some(VTabScalarFunction::new(ret as i32, move |args| {
-            let mut words = vec!["function".to_owned(), fname.clone()];
-            words.extend(args.iter().map(|a| value_as_tcl_text(&a.value)));
-            let line = format!("{cmd} {}", format_list(&words));
-            let text = match eval_global_in_active_interp(&line) {
-                Some((Ok(t), _)) => t,
-                Some((Err(ctrl), _)) => ctrl.err_msg(),
-                None => return Err(SqliteError::new(ErrorCode::Error, "no active Tcl interpreter")),
-            };
-            Ok(RuntimeValue::plain(Value::Text(text)))
-        }))
+        self.tcl_find_function(name, n_arg, None)
+    }
+
+    fn find_function_lent(&self, name: &str, n_arg: usize, sql: &mut dyn sqliters_types::LentSql) -> Option<VTabScalarFunction> {
+        self.tcl_find_function(name, n_arg, Some(sql))
     }
 
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
@@ -1365,7 +1356,7 @@ impl VirtualTable for TclVtabTestTable {
             rhs: vec![None; n],
             collation: vec!["BINARY".to_owned(); n],
         };
-        self.tcl_best_index(info, &handle).map(|_| ())
+        self.tcl_best_index(info, &handle, None).map(|_| ())
     }
 
     fn best_index_engine(
@@ -1382,7 +1373,7 @@ impl VirtualTable for TclVtabTestTable {
             rhs: (0..n).map(|i| rhs_value(i).map(|v| value_as_tcl_text(&v))).collect(),
             collation: vec!["BINARY".to_owned(); n],
         };
-        self.tcl_best_index(info, &handle).map(|_| ())
+        self.tcl_best_index(info, &handle, None).map(|_| ())
     }
 
     fn best_index_calls(&self, info: &mut VTabIndexInfo, calls: &mut dyn VTabIndexInfoCalls) -> Result<()> {
@@ -1394,7 +1385,28 @@ impl VirtualTable for TclVtabTestTable {
             collation: (0..n).map(|i| calls.collation(i)).collect(),
         };
         // ($hdl in IDX BOOLEAN: sqlite3_vtab_in(pIdxInfo, IDX, BOOLEAN) once the script ran)
-        for (i, b) in self.tcl_best_index(info, &handle)? {
+        for (i, b) in self.tcl_best_index(info, &handle, None)? {
+            calls.vtab_in(i, b);
+        }
+        Ok(())
+    }
+
+    /// [`Self::best_index_calls`] with the connection the generator lends to xBestIndex
+    /// (where.c:1775): the script can run SQL on it.
+    fn best_index_lent(
+        &self,
+        info: &mut VTabIndexInfo,
+        calls: &mut dyn VTabIndexInfoCalls,
+        sql: &mut dyn sqliters_types::LentSql,
+    ) -> Result<()> {
+        let n = info.constraints.len();
+        let handle = TclBestIndexHandle {
+            distinct: calls.distinct(),
+            in_query: (0..n).map(|i| calls.vtab_in(i, -1)).collect(),
+            rhs: (0..n).map(|i| calls.rhs_value(i).map(|v| value_as_tcl_text(&v))).collect(),
+            collation: (0..n).map(|i| calls.collation(i)).collect(),
+        };
+        for (i, b) in self.tcl_best_index(info, &handle, Some(sql))? {
             calls.vtab_in(i, b);
         }
         Ok(())
@@ -1437,43 +1449,75 @@ impl VirtualTable for TclVtabTestTable {
 }
 
 impl TclVtabTestTable {
+    /// test_bestindex.c tclFindFunction (see [`VirtualTable::find_function`]).
+    fn tcl_find_function(&self, name: &str, n_arg: usize, sql: Option<&mut dyn sqliters_types::LentSql>) -> Option<VTabScalarFunction> {
+        let script = format!(
+            "{} {}",
+            self.cmd,
+            format_list(&["xFindFunction".to_owned(), n_arg.to_string(), name.to_owned()])
+        );
+        let evaluated = match sql {
+            Some(sql) => crate::harness::eval_global_lent(&script, self.db_id, sql),
+            None => eval_global_in_active_interp(&script),
+        };
+        let ret = evaluated
+            .and_then(|(r, _)| r.ok())
+            .and_then(|r| parse_tcl_int(r.trim()))
+            .unwrap_or(0);
+        if ret <= 0 {
+            return None;
+        }
+        let cmd = self.cmd.clone();
+        let fname = name.to_owned();
+        Some(VTabScalarFunction::new(ret as i32, move |args| {
+            let mut words = vec!["function".to_owned(), fname.clone()];
+            words.extend(args.iter().map(|a| value_as_tcl_text(&a.value)));
+            let line = format!("{cmd} {}", format_list(&words));
+            let text = match eval_global_in_active_interp(&line) {
+                Some((Ok(t), _)) => t,
+                Some((Err(ctrl), _)) => ctrl.err_msg(),
+                None => return Err(SqliteError::new(ErrorCode::Error, "no active Tcl interpreter")),
+            };
+            Ok(RuntimeValue::plain(Value::Text(text)))
+        }))
+    }
+
     /// test_bestindex.c tclBestIndex: runs `CMD xBestIndex $hdl` and applies the list it
     /// returns. The result: the `$hdl in IDX BOOLEAN` requests the script made.
-    fn tcl_best_index(&self, info: &mut VTabIndexInfo, handle: &TclBestIndexHandle) -> Result<Vec<(usize, i32)>> {
+    fn tcl_best_index(
+        &self,
+        info: &mut VTabIndexInfo,
+        handle: &TclBestIndexHandle,
+        sql: Option<&mut dyn sqliters_types::LentSql>,
+    ) -> Result<Vec<(usize, i32)>> {
         let hdl_num = NEXT_BESTINDEX_HDL.fetch_add(1, Ordering::Relaxed);
 
         let hdl_name = format!("bestindex{hdl_num}");
 
-        let constraints_tcl: Vec<String> = info
-            .constraints
-            .iter()
-            .map(|c| {
-                format_list(&[
-                    "op".to_string(),
-                    constraint_op_tcl_name(c.op),
-                    "column".to_string(),
-                    c.i_column.to_string(),
-                    "usable".to_string(),
-                    i32::from(c.usable).to_string(),
-                ])
-            })
-            .collect();
-        let constraints_str = format_list(&constraints_tcl);
-
-        let orderby_tcl: Vec<String> = info
-            .order_by
-            .iter()
-            .map(|o| {
-                format_list(&[
-                    "column".to_string(),
-                    o.i_column.to_string(),
-                    "desc".to_string(),
-                    i32::from(o.desc).to_string(),
-                ])
-            })
-            .collect();
-        let orderby_str = format_list(&orderby_tcl);
-        let mask_str = (info.col_used as i64).to_string();
+        // (testBestIndexObj: `column`, `usable`, `desc` and the mask are int objects, not strings:
+        // a script that binds `$C(column)` binds an INTEGER)
+        let constraints_str = format!(
+            "[list {}]",
+            info.constraints
+                .iter()
+                .map(|c| format!(
+                    "[list op {} column [expr {{{}}}] usable [expr {{{}}}]]",
+                    format_list(&[constraint_op_tcl_name(c.op)]),
+                    c.i_column,
+                    i32::from(c.usable)
+                ))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let orderby_str = format!(
+            "[list {}]",
+            info.order_by
+                .iter()
+                .map(|o| format!("[list column [expr {{{}}}] desc [expr {{{}}}]]", o.i_column, i32::from(o.desc)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let mask_str = format!("[expr {{{}}}]", info.col_used as i64);
 
         let tcl_list_of = |items: Vec<String>| format_list(&[format_list(&items)]);
         let in_query_str = tcl_list_of(handle.in_query.iter().map(|b| i32::from(*b).to_string()).collect());
@@ -1512,8 +1556,8 @@ impl TclVtabTestTable {
                  collation {{ return [lindex {} [lindex $args 0]] }}\n\
                }}\n\
              }}",
-            format_list(&[constraints_str]),
-            format_list(&[orderby_str]),
+            constraints_str,
+            orderby_str,
             handle.distinct,
             in_query_str,
             rhs_known,
@@ -1531,7 +1575,11 @@ impl TclVtabTestTable {
             self.cmd
         );
 
-        let res_str = match eval_global_in_active_interp(&call_script) {
+        let evaluated = match sql {
+            Some(sql) => crate::harness::eval_global_lent(&call_script, self.db_id, sql),
+            None => eval_global_in_active_interp(&call_script),
+        };
+        let res_str = match evaluated {
             Some((Ok(s), _)) => s,
             Some((Err(TclControl::Return { value, .. }), _)) => value,
             Some((Err(ctrl), _)) => return Err(SqliteError::new(ErrorCode::Error, ctrl.err_msg())),

@@ -116,7 +116,7 @@ pub use db_set::{
     DatabaseSet, DbSlot, ResolvedRelation, SQLITE_MAX_PAGE_COUNT, SchemaInstanceId, TempStoreMode,
     TempTriggerBinding,
 };
-pub use driver::{AuthorizerAction, AuthorizerCallback, AuthorizerResult, AuthorizerSlot};
+pub use driver::{AuthorizerAction, AuthorizerCallback, AuthorizerResult, AuthorizerSlot, ScopedAuthorizerCallback};
 
 /// `sqlite3_config(SQLITE_CONFIG_COVERING_INDEX_SCAN, on)`: `sqlite3GlobalConfig.bUseCis`, which
 /// lets the planner scan a covering index in place of the table.
@@ -653,6 +653,8 @@ impl Drop for LentBindGuard {
 #[doc(hidden)]
 pub enum LentHook {
     Progress(i32, Option<execution_context::ScopedProgressCallback>),
+    /// `sqlite3_set_authorizer()`
+    Authorizer(Option<ScopedAuthorizerCallback>),
     Commit(Option<execution_context::ScopedCommitHookCallback>),
     Rollback(Option<execution_context::ScopedRollbackHookCallback>),
     Update(Option<execution_context::ScopedUpdateHookCallback>),
@@ -705,6 +707,10 @@ impl ConnectionInner {
         match hook {
             LentHook::Progress(period_ops, h) => {
                 self.progress.set_scoped_handler(u32::try_from(period_ops).unwrap_or(0), h);
+            }
+            LentHook::Authorizer(h) => {
+                self.authorizer.set_scoped(h);
+                self.advisory_expire_generation += 1;
             }
             LentHook::Commit(h) => self.commit_hooks.set_scoped_commit_hook(h),
             LentHook::Rollback(h) => self.commit_hooks.set_scoped_rollback_hook(h),
@@ -778,6 +784,47 @@ impl ScopedScalarSession<'_> {
         }
         let _ = stmt.finalize_in_session(self.shared, inner);
         Ok(q)
+    }
+}
+
+impl sqliters_types::LentSql for ScopedScalarSession<'_> {
+    fn execute_one(
+        &mut self,
+        sql: &str,
+        first_row_only: bool,
+        binding: &mut dyn FnMut(&str) -> Option<Value>,
+    ) -> Result<(usize, Vec<String>, Vec<Vec<Value>>)> {
+        let (n, result) = ScopedScalarSql::execute_one(self, sql, first_row_only, binding)?;
+        Ok((n, result.column_names, result.rows.into_iter().map(Row::into_values).collect()))
+    }
+
+    fn prepare_stmt(&mut self, sql: &str, v2: bool, flags: u32) -> Result<Box<dyn std::any::Any + Send>> {
+        let mode = if v2 { PrepareMode::V2 } else { PrepareMode::V1 };
+        Ok(Box::new(ScopedScalarSql::prepare_stmt(self, sql, mode, flags)?))
+    }
+
+    fn finalize_stmt(&mut self, stmt: Box<dyn std::any::Any + Send>) -> Result<()> {
+        match stmt.downcast::<Statement>() {
+            Ok(stmt) => ScopedScalarSql::finalize_stmt(self, *stmt),
+            Err(_) => Err(SqliteError::misuse("not a statement")),
+        }
+    }
+
+    fn step_stmt(&mut self, stmt: &mut dyn std::any::Any) -> Result<Option<Vec<Value>>> {
+        let Some(stmt) = stmt.downcast_mut::<Statement>() else {
+            return Err(SqliteError::misuse("not a statement"));
+        };
+        Ok(match ScopedScalarSql::step_stmt(self, stmt)? {
+            StepResult::Row(row) => Some(row.into_values()),
+            StepResult::Done => None,
+        })
+    }
+
+    fn reset_stmt(&mut self, stmt: &mut dyn std::any::Any) -> Result<()> {
+        let Some(stmt) = stmt.downcast_mut::<Statement>() else {
+            return Err(SqliteError::misuse("not a statement"));
+        };
+        ScopedScalarSql::reset_stmt(self, stmt)
     }
 }
 
@@ -4777,7 +4824,7 @@ impl Connection {
         let mut tried = Vec::new();
         let r = loop {
             let outer = cgen::begin_vtab_miss_log();
-            let (r, _, _) = cgen::c_prepare(session.inner(), sql);
+            let (r, _, _) = cgen::c_prepare(session.inner_mut(), sql);
             let misses = cgen::end_vtab_miss_log(outer);
             if !connect_vtab_misses(&self.shared, session.inner_mut(), misses, &mut tried) {
                 break r;
@@ -6543,6 +6590,18 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.authorizer.set(authorizer);
+        inner.advisory_expire_generation += 1;
+        Ok(())
+    }
+
+    /// [`Connection::set_authorizer`] for an authorizer that is lent the connection while it
+    /// runs (it may prepare and step statements: C's `xAuth` runs under the recursive `db->mutex`).
+    #[doc(hidden)]
+    pub fn set_authorizer_scoped(&self, authorizer: Option<ScopedAuthorizerCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.authorizer.set_scoped(authorizer);
         inner.advisory_expire_generation += 1;
         Ok(())
     }
@@ -8697,7 +8756,7 @@ fn apply_select_column_names(
 }
 
 fn schema_free_read_fallback(
-    inner: &ConnectionInner, stmt: Option<Stmt>, sql: &str,
+    inner: &mut ConnectionInner, stmt: Option<Stmt>, sql: &str,
 ) -> Result<Option<(CompiledArtifacts, Arc<sqliters_vdbe::vdbeaux::Program>)>> {
     let mut artifacts = read_artifacts(stmt, Vec::new());
     let Some(program) = vdbe_host::schema_free_read_program(inner, artifacts.stmt.as_ref(), sql, artifacts.max_param)? else {
@@ -8709,7 +8768,7 @@ fn schema_free_read_fallback(
 }
 
 fn refused_read_fallback(
-    inner: &ConnectionInner,
+    inner: &mut ConnectionInner,
     stmt: Option<&Stmt>,
     sql: &str,
     bound_values: Option<&[Value]>,
@@ -10544,7 +10603,7 @@ impl Statement {
 
     /// The program the port of C's virtual machine runs for the statement, if any.
     fn c_machine_of(
-        inner: &ConnectionInner,
+        inner: &mut ConnectionInner,
         artifacts: &mut CompiledArtifacts,
         raw_sql: &str,
         is_explain: bool,
@@ -10571,7 +10630,7 @@ impl Statement {
 
     #[allow(clippy::too_many_arguments)]
     fn c_machine_of_logged(
-        inner: &ConnectionInner,
+        inner: &mut ConnectionInner,
         artifacts: &mut CompiledArtifacts,
         raw_sql: &str,
         is_explain: bool,
@@ -10686,7 +10745,7 @@ impl Statement {
     /// the statement, `None` when the port of the generator does not support the statement
     /// yet (the core's own listing is then used), or C's compile error.
     fn c_explain_of(
-        inner: &ConnectionInner,
+        inner: &mut ConnectionInner,
         stmt: Option<&Stmt>,
         raw_sql: &str,
         bound_values: Option<&[Value]>,
@@ -10694,7 +10753,10 @@ impl Statement {
         let Some(Stmt::Explain { .. }) = stmt else {
             return Ok(None);
         };
-        let explain = bound_values.map_or_else(|| cgen::c_explain(inner, raw_sql), |values| cgen::c_explain_bound(inner, raw_sql, values));
+        let explain = match bound_values {
+            None => cgen::c_explain(inner, raw_sql),
+            Some(values) => cgen::c_explain_bound(inner, raw_sql, values),
+        };
         match explain {
             cgen::CExplain::Program(p) => Ok(Some(p)),
             cgen::CExplain::Unsupported(why) => Err(explain_not_ported(why)),
