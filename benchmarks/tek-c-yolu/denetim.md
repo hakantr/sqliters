@@ -459,3 +459,13 @@ Tam koşu, referans `b5cfd9aa`.
 
 - Koordinatör, son ikili `r33-eb41c29`: 49 dosya (`ext/session/*.test`, preupdate kullanan dosyalar, hook*, bind2, incrblob4). 44 dosya d27'nin yeni C tabanıyla tam eşit; koord-m12'ye göre kötü yok. Kalan 5: changesetfuzz1 ve sessiondiff (betik hatası, C boş: `test_find_binary` eksik), sessionfault 1649/12432, sessionfault2 273/5347, sessionfault3 158/1467 (geçiyor; bütçe noktası yok, kapsam eksik). CLI betikleri koord-m12 ile aynı.
 - R33: 524 dosyalık liste koord-m12'ye göre kötüsüz (like-14.2 süre ölçümü yükte düştü, tek başına geçti); son kod değişikliğinden sonra tam `cargo test` 63 (= koord-m12). Birleştirildi: `fbbfba4`.
+
+## d27 (`4004aef`, referans `65ceee7c`, 2026-12-07)
+
+Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/YOL_HARITASI.md` F2.13). İçerik: d26 + R25–R31 birleştirmeleri (S3b, DEBUG kod üretimi, OP_ParseSchema, WAL kancası, çökme VFS'i, harmanlama yeniden girişi, rastgelelik akışı). Session (`fbbfba4`) dondurmadan sonra birleşti, bu koşuda yok.
+
+- **`cargo test`** (587 sn): 63, koord-m12 ile aynı tekil adlar.
+- **C Tcl** (1068 sn, JOBS=4): yeni taban `taban-c.tsv`. Eskiye göre yalnız koşudan koşuya oynayan sayılar değişti: fts5bigtok 294 → 286, fts5fault1 33623 → 33733, fts5fault2 5679 → 5667, rtree3 26109 → 26096, crash 869 → 893. C CLI betikleri aynı.
+- **Rust Tcl** (6323 sn, JOBS=5, C ile paralel): C ile tam eşit 1053 dosya (d26: 1019, koord-m12: 1052). Sınıflar: eşit 1217, bilinçli sapma 2, kapsam eksik 81, fark 244 (d26: 278). d26'ya göre 45 dosya iyi, kötü yok; koord-m12'ye göre fts4merge (yükte zaman aşımı → geçiş) ve tempfault (+1) iyi, kötü yok.
+- **CLI betikleri:** koord-m12 ile aynı: misc001 2, misc004 9, misc005 1 hata; sandbox1 ve zipfile3 abort.
+- **Not:** koordinatörün scratchpad'deki `cmp.py`'si bir ajan tarafından ezildi (21:33). Ezilmiş sürümle yapılan R33 "koord-m12'ye göre" satırı geçersizdi. Aynı koşudaki C'ye karşı dosya dosya liste (44/49 eşit, kalan 5 koord-m12'de de başarısız) sonucu değiştirmedi. Karşılaştırma betikleri artık `scratchpad/koord/` altında.
