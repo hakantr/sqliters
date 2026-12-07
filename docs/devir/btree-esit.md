@@ -2,6 +2,26 @@
 
 Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, yerel commit'ler, push yok. 1. tur taban `5f7ce207`; 2. tur taban `9ab2214e` (`tek-c-yolu`); 3. tur taban `55b331d4` (`tek-c-yolu`).
 
+# 10. tur (F2.12: 33 trunk commits, uzunluk sınırı envanterinin kapanışı, Y-38)
+
+Taban `5414f6e0` (`tek-c-yolu`, referans b5cfd9aa).
+
+## F2.12 karar tablosu (C commit -> karar, kanıt)
+
+| C commit | Karar | Kanıt |
+|---|---|---|
+| 64c6b83 `x IS NULL` ilk VALUES satırı | port edildi | `sqlite3_expr_list_is_constant` bNoIs kalktı, hep eCode 6 (expr.c:2805-2812; insert.c:609-619, 701-706); values.test 22.x geçer |
+| fd27955 XFER tüm indeks sütunları | port edildi | `xfer_compatible_index` döngüsü `n_column` (insert.c:3033); insert4.test 13.x geçer |
+| 0d8421c preupdate_new varsayılan | port edildi | `PreUpdate::column_default` (vdbeapi.c:2333-2375, 2564-2570); hook.test 14.x geçer; hook-3.5/3.7/3.8/3.10/5.2.1 eski bilinen düşenler |
+| f287777 Bloom süzgeci | port'ta var | modül zaten `u64` (`n*8`); yalnız 10MB assert'i eklendi (vdbe.c:9287, 9325); davranış değişmez |
+| c81af0a CLI güvenli kip | port edildi | `-safe` ilk geçişte `b_safe_mode`/`persist` (shell.c.in:15372-15377); `.safe` döngüsü p.db'yi zaten kapsıyor (`disable_unsafe_features`); shell2.test 3.1-3.3 geçer; safemode/shell-parse/fpdigits/shell-prompt clitest 0 hata (C ile aynı) |
+| 18fddd4 fts5_hash +1 bayt | geçerli değil | Rust `Fts5Hash` `HashMap`+`Vec` kullanır, `nAlloc` payı gözlenmez; `pnByte` yalnız `nData`'dan hesaplanır (fts5_hash.c:391) |
+| 8f1b2bc FTS5 OOM/rank poslist | port edildi / var | REQUIRE_INST bayrağı yalnız başarıda temizlenir (fts5_main.c:2495-2499); snippet döngüsü `rc==OK` koşulu (fts5_aux.c:492); `poslist_blob()` hatayı `?` ile taşır (kısmi blob yok); fts5faultI 397/397 (14.x dahil) |
+| 502f757 recover page_is_used | port edildi | bitmap yokken NULL (sqlite3recover.c:711-717); recover1.test 23.x geçer (recover1 139/141, eski 2 düşen aynı) |
+| 4682786 expert vtab | özellik gelince | CLI `.expert` ve expert1.test yok (`unsupported`) |
+| e48c8ca zipfile | özellik gelince | zipfile modülü yok (C CLI ile aynı "no such table: zipfile" yalnız güvenli kip/kurulumda; modül portu yok) |
+
+
 # 9. tur (Y-13 envanteri, uzunluk sınırı, adres bağımlı testler)
 
 Bu bölümü koordinatör R18'in raporundan yazdı: ajanın yazma araçları sınıflandırıcı hatasıyla düştü.

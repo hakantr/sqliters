@@ -1458,7 +1458,11 @@ impl CsrCore {
             self.a_inst = a_inst;
             self.inst_readers = a_iter;
             self.n_inst_count = n_inst;
-            self.csrflags &= !FTS5CSR_REQUIRE_INST;
+            // fts5_main.c:2495-2499 (trunk 8f1b2bc): after an error, rebuild the array on the next
+            // call rather than return the partial array
+            if res.is_ok() {
+                self.csrflags &= !FTS5CSR_REQUIRE_INST;
+            }
             sqliters_types::dtrace!("TR|f5q|inst|n={}", n_inst);
             return res;
         }
@@ -1506,7 +1510,10 @@ impl CsrCore {
             }
         }
         self.n_inst_count = n_inst;
-        self.csrflags &= !FTS5CSR_REQUIRE_INST;
+        // fts5_main.c:2495-2499 (trunk 8f1b2bc)
+        if res.is_ok() {
+            self.csrflags &= !FTS5CSR_REQUIRE_INST;
+        }
         sqliters_types::dtrace!("TR|f5q|inst|n={}", n_inst);
         res
     }

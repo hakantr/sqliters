@@ -619,23 +619,38 @@ pub fn sqlite3_halt_constraint(p: &mut Parse, err_code: i32, on_error: i32, p4: 
 /// `sqlite3UniqueConstraint(pParse, onError, pIdx)`: code an OP_Halt due to UNIQUE or
 /// PRIMARY KEY constraint violation.
 pub fn sqlite3_unique_constraint(p: &mut Parse, on_error: i32, idx: IndexId) {
+    use sqliters_vdbe::printf::StrAccum;
     let tab = p.idx(idx).p_table;
-    let mut err = String::new();
-    if p.idx(idx).a_col_expr.nn() {
-        err.push_str(&format!("index '{}'", p.idx(idx).z_name));
+    // build.c:5628: sqlite3StrAccumInit(&errMsg, db, 0, 0, aLimit[SQLITE_LIMIT_LENGTH])
+    let mx = usize::try_from(p.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0);
+    let z_err: Option<Vec<u8>> = if p.idx(idx).a_col_expr.nn() {
+        // sqlite3_str_appendf(&errMsg, "index '%q'", pIdx->zName)
+        sqliters_vdbe::printf::sqlite_printf_limited(
+            b"index '%q'",
+            &[sqliters_types::Value::Text(p.idx(idx).z_name.clone().into())],
+            mx,
+        )
+        .ok()
     } else {
+        let mut acc = StrAccum::new(0, mx);
         for j in 0..p.idx(idx).n_key_col as usize {
             let c = p.idx(idx).ai_column[j] as usize;
             if j != 0 {
-                err.push_str(", ");
+                acc.append(b", ");
             }
-            err.push_str(&p.tab(tab).z_name);
-            err.push('.');
-            err.push_str(&p.tab(tab).a_col[c].z_cn_name);
+            acc.append(p.tab(tab).z_name.as_bytes());
+            acc.append(b".");
+            acc.append(p.tab(tab).a_col[c].z_cn_name.as_bytes());
         }
-    }
+        acc.finish()
+    };
+    // build.c:5650: sqlite3StrAccumFinish() is NULL after SQLITE_TOOBIG, so OP_Halt has no P4 text
+    let p4 = match z_err {
+        Some(z) => P4::Dynamic(z),
+        None => P4::NotUsed,
+    };
     let code = if p.idx(idx).is_primary_key() { SQLITE_CONSTRAINT_PRIMARYKEY } else { SQLITE_CONSTRAINT_UNIQUE };
-    sqlite3_halt_constraint(p, code, on_error, P4::dynamic(&err), P5_ConstraintUnique);
+    sqlite3_halt_constraint(p, code, on_error, p4, P5_ConstraintUnique);
 }
 
 /// `sqlite3RowidConstraint(pParse, onError, pTab)`: code an OP_Halt due to non-unique rowid.

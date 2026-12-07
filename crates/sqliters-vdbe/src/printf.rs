@@ -70,6 +70,26 @@ impl Acc {
     }
 }
 
+/// A `StrAccum` that callers outside printf.c drive with `sqlite3_str_append()` (printf.c:1280-1302)
+/// for a fixed format: `new(70, L)` is `sqlite3VMPrintf`'s accumulator (`zBase[70]`, `mxAlloc =
+/// aLimit[SQLITE_LIMIT_LENGTH]`, printf.c:1460-1488), `new(0, L)` is
+/// `sqlite3StrAccumInit(&acc, db, 0, 0, aLimit[SQLITE_LIMIT_LENGTH])`.
+pub struct StrAccum(Acc);
+
+impl StrAccum {
+    pub fn new(n_alloc: usize, mx_alloc: usize) -> Self {
+        StrAccum(Acc { out: Vec::new(), too_big: false, mx_alloc, n_alloc })
+    }
+    /// `sqlite3_str_append(p, z, N)`
+    pub fn append(&mut self, z: &[u8]) {
+        self.0.append(z);
+    }
+    /// `sqlite3StrAccumFinish()`: `None` after `SQLITE_TOOBIG` (`sqlite3_str_reset()` freed the text).
+    pub fn finish(self) -> Option<Vec<u8>> {
+        if self.0.too_big { None } else { Some(self.0.out) }
+    }
+}
+
 struct Args<'a> {
     args: &'a [Value],
     used: usize,

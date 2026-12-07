@@ -319,8 +319,8 @@ fn snippet_function(
     let mut n_inst = 0i32;
     if n_phrase == 0 {
         // `aSeen = sqlite3_malloc64(nPhrase)` is NULL for a cursor without phrases (a scan
-        // or a rowid lookup): `rc = SQLITE_NOMEM`, xInstCount is not called. The value
-        // survives only when no column is visited below (a column number out of range).
+        // or a rowid lookup): `rc = SQLITE_NOMEM`, xInstCount is not called, and since trunk
+        // 8f1b2bc the loop over the columns does not run, so the error is the result.
         rc = Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
     } else {
         match core.api_inst_count(ctx) {
@@ -329,10 +329,10 @@ fn snippet_function(
         }
     }
 
-    // (the loop over the columns runs even when xInstCount failed: its first API call
-    // overwrites rc)
+    // fts5_aux.c:492 (trunk 8f1b2bc): `for(i=0; rc==SQLITE_OK && i<nCol; i++)`, so an error of
+    // xInstCount (or the NOMEM of a missing aSeen) is not overwritten by the first API call.
     let mut i = 0i32;
-    while i < n_col {
+    while rc.is_ok() && i < n_col {
         if i_col < 0 || i_col == i {
             // Fts5SFinder
             let mut a_first: Vec<i32> = Vec::new();

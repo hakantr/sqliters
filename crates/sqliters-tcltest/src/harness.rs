@@ -4237,7 +4237,8 @@ fn dispatch_host_builtin(
                         let n = ab.len().min(bb.len());
                         Ok(ab[..n].cmp(&bb[..n]).then(ab.len().cmp(&bb.len())))
                     });
-                    let _ = conn.create_collation_for_encoding(name, NATIVE_UTF16, Some(f));
+                    let res = conn.create_collation_for_encoding(name, NATIVE_UTF16, Some(f));
+                    record_collation_failure(host, db_tok, &res);
                 }
             }
             Ok(String::new())
@@ -4271,7 +4272,8 @@ fn dispatch_host_builtin(
                 };
                 Ok(n.cmp(&0))
             });
-            let _ = conn.create_collation_for_encoding("test_collate", enc, Some(f));
+            let res = conn.create_collation_for_encoding("test_collate", enc, Some(f));
+            record_collation_failure(host, db_tok, &res);
             Ok(String::new())
         }
         "sqlite3_create_collation_v2" => {
@@ -11676,6 +11678,18 @@ fn cmd_create_aggregate(
     Ok("SQLITE_OK".to_string())
 }
 
+/// main.c:2944-2947 (`createCollation`): a rejected `sqlite3_create_collation()` leaves the error
+/// state of the connection (`sqlite3ErrorWithMsg(db, SQLITE_BUSY, ...)`) although the test
+/// commands that ignore the return code do not report it.
+fn record_collation_failure(host: &SharedHost, db_tok: &str, res: &Result<(), SqliteError>) {
+    if let Err(e) = res {
+        let id = host.borrow().resolve_db_id(db_tok);
+        if let Some(id) = id {
+            host.borrow_mut().set_db_error(id, e.code as i32, e.extended_code, e.message.clone());
+        }
+    }
+}
+
 fn cmd_add_test_collate(
     host: &SharedHost,
     _invoked_name: &str,
@@ -11718,6 +11732,7 @@ fn cmd_add_test_collate(
             f
         });
         rc = conn.create_collation_for_encoding("test_collate", enc, cb);
+        record_collation_failure(host, db_tok, &rc);
         if rc.is_err() {
             break;
         }
