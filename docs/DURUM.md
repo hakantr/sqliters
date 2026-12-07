@@ -100,6 +100,23 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 
 ## Verilen kararlar
 
+- **Y-13, aynı bağlantıda iç içe deyim: A+B (kullanıcı, 2026-12-07).** Tasarım notu `docs/tasarim/y13-yeniden-giris.md` §4:
+  - bağlam pager→btree→vdbe zincirinde açık parametre olarak taşınır;
+  - `ConnectionInner`/`DatabaseSet` çağıranın tuttuğu parça ile geri çağrıya verilebilen parça olarak bölünür.
+  - Geri çağrının kendi çağıranının pager'ına dokunması tanımlı bir hata olur; C'de bu durum zaten güvenilir değil.
+  - Reddedilenler: C (`RefCell` ile içsel değişkenlik) ve D (ertelenmiş yürütme).
+  - Uygulama, notun adım planıyla çekirdek hattında, R17'nin turundan sonra (aynı dosyalara dokunuyor).
+  - **Engellediği işler (2026-12-05, S1 bulgusu ile genişledi):**
+    - session uzantısının kaydı (43 dosya). C, preupdate hook'un içinden aynı bağlantıda `PRAGMA table_xinfo` çalıştırır (sqlite3session.c `sessionTableInfo`). Tablo bilgisini hook'a başka yoldan taşımak taklit olur, kabul edilmedi.
+    - bind2-1.2 ve hook'un 5 alt testi: geri çağrı içinde `prepare`.
+    - eval, `x_sqlite_exec`, progress, vtab1-23.3.1, tkt3718.
+
+- **Uzunluk sınırı: yeni sapma türü `limit-uzunluk-ayirici` (kullanıcı, 2026-12-07).** `SQLITE_LIMIT_LENGTH` sınırında C'nin kararı ayırıcının gerçek blok boyutuna bağlı. Port bu bandı taklit etmez (hayalet bayt yasak).
+  - C kuralının ayırıcıdan bağımsız kısmı yine port edilir: tek eklemede `N+1>mxAlloc`, `json_group_object`'in sınırda NULL dönmesi (Y-29).
+  - Tanım: `docs/SAPMALAR.md`, `AGENTS.md`.
+
+- **utf16align-1.2: yeni sapma türü `bellek-adres` (kullanıcı, 2026-12-07).** Test C'nin bellek adresine bakıyor. Kalıcı kayıt: `tools/c-ref/sapmalar.tsv`, `docs/SAPMALAR.md`.
+
 - **Y-19, sanal tablo arayüzünde metin değerleri (koordinatör, 2026-12-05):** ajan U1 "kullanıcı kararı" istedi. Karar C'den çıkıyor: C'de `sqlite3_value` metni ham baytlarla taşır, xUpdate/xFilter/xColumn/sqlite3_result_text geçersiz UTF-8'i de olduğu gibi iletir. Dosya baytlarının C ile aynı olması da zorunlu. Port'ta VDBE'nin `RuntimeValue`'su ham baytları zaten taşıyor; sanal tablo arayüzü değerleri aynı yoldan (ham baytlı metin) taşır. `Value::Text`'in `String` olması modül sınırında bayt kaybettirmemeli. Uygulama biçimi C'ye en yakın ve en dar değişiklik olacak şekilde ajanca seçilir.
 
 - **FTS3 yardımcı fonksiyonları (koordinatör, 2026-12-05):** ajan F1 "çekirdeğe FTS5 benzeri dağıtım" için kullanıcı kararı istedi. Karar C'den çıkıyor, kullanıcıya gerek yok: C'de imleç gizli sütundan `sqlite3_result_pointer(…, "fts3cursor")` ile verilir, `xFindFunction` ile aşırı yüklenen fonksiyon onu `sqlite3_value_pointer` ile alır. Port'ta türlü işaretçi değeri (`RuntimePointer`) ve `find_function` zaten var. Yalnız `xColumn`'un işaretçi döndürebilmesi eklenir; FTS'ye özgü çekirdek dağıtımı eklenmez. (son)
@@ -112,13 +129,6 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
 
 ## Karar bekleyen konular
 
-- **utf16align-1.2: bellek adresine bağlı test (R13 bulgusu, 2026-12-06).** Test, `SQLITE_UTF16` harmanlama işlevine sayfadaki kaydın hizasız (tek adresli) işaretçisinin geçtiğini `unaligned_string_counter` ile sayıyor (test1.c:3588 `1&PTR`). Port harmanlama işlevine çözülmüş metin verir; güvenli Rust'ta adres kavramı yok. Sayacı taklit etmek C'de olmayan bir şeyi uydurmak olur. Seçenekler: yeni sapma türü (ör. `adres`) ya da testin "uygulanamaz" diye işaretlenmesi.
-
-- **Uzunluk sınırında ayırıcıya bağlı C davranışı (R10 bulgusu, 2026-12-05).** `SQLITE_LIMIT_LENGTH` sınırında C'nin `printf`/JSON sonucu, `sqlite3StrAccumEnlarge`'ın `nAlloc = sqlite3DbMallocSize(...)` değerine, yani ayırıcının gerçek blok boyutuna bağlı (lookaside yuvası 1200 bayt ya da `malloc_usable_size`). Örnek, `.limit length 1000`:
-  - tek 1000 baytlık ekleme C'de her durumda "string or blob too big";
-  - 500+500 lookaside açıkken geçiyor, kapalıyken reddediliyor.
-  Port'ta lookaside ve ayırıcı boyutu yok; bunu taklit etmek port'ta olmayan bayt saymak olur (hayalet bayt yasak). Port şu an C'den sıkı: 500+500'ü de reddediyor. Öneri: yeni sapma türü `limit-uzunluk-ayirici` (yalnız sınırın tam üstündeki birleştirmelerde, ayırıcı durumuna bağlı fark). Ayrıntı: `docs/devir/btree-esit.md` 7. tur.
-
 - **Sıradaki görüşme (Faz U):** Tam C eşliği sağlanınca SQLite hata, şikâyet ve istek listesi ile ön rapor hazırlanır ve kullanıcıyla görüşülmek üzere sıraya konur. Kullanıcı kararı 2026-12-02: o noktaya kadar iş durmadan sürer.
 
 Kullanıcı konuları teker teker konuşmak istiyor. Açık kararlar:
@@ -126,13 +136,3 @@ Kullanıcı konuları teker teker konuşmak istiyor. Açık kararlar:
 - `ICU`, `MEMSYS3/5`, `LOAD_EXTENSION` için yaklaşım (`docs/OZELLIKLER.md`, "karar" satırları).
 - `simd`/`asm` performans izleri (`docs/ILERI_SURUM.md` §D): yalnız yaprak crate'te `core::arch` izni.
 - PGO için `llvm-tools` kurulumu.
-- **Y-13, aynı bağlantıda iç içe deyim: mimari seçim (2026-12-05).** Tasarım notu `docs/tasarim/y13-yeniden-giris.md`.
-  - **Engellediği işler (2026-12-05, S1 bulgusu ile genişledi):**
-    - session uzantısının kaydı (43 dosya). C, preupdate hook'un içinden aynı bağlantıda `PRAGMA table_xinfo` çalıştırır (sqlite3session.c `sessionTableInfo`). Tablo bilgisini hook'a başka yoldan taşımak taklit olur, kabul edilmedi.
-    - bind2-1.2 ve hook'un 5 alt testi: geri çağrı içinde `prepare`.
-    - eval, `x_sqlite_exec`, progress, vtab1-23.3.1, tkt3718.
-  - Öneri (ajan ve koordinatör): A+B. Bağlam pager→btree→vdbe zincirinde açık parametre olarak taşınır (modül ana bilgisayarında zaten çalışan model). `ConnectionInner`, çağıranın tuttuğu kısım ile geri çağrıya verilebilir kısım olarak ayrılır.
-  - Reddedilenler:
-    - C, içsel değişkenlik (`RefCell`): performansı ve derleme anı güvencesini zayıflatır.
-    - D, ertelenmiş yürütme: C'den sıra farkı doğurur.
-  - Davranış değiştirmeyen ilk iki adım (envanter; `ConnectionInner`'ın bölünmesi) karardan önce başlayabilir.

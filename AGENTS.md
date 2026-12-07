@@ -112,6 +112,8 @@ Bu bölüm kullanıcıyla alınan çalışma kararlarını tutar. Oturum hafıza
 - Sapma türleri:
   - `bellek-sayi`: `do_faultsim_test` alt test sayısı, port'un bütçeli ayırma noktası sayısına bağlı.
   - `bellek-bayt`: bayt değeri ya da eşiği bekleyen kontroller; gerçek bayt sayılır.
+  - `limit-uzunluk-ayirici` (kullanıcı kararı, 2026-12-07): `SQLITE_LIMIT_LENGTH` sınırında C'nin kararı ayırıcının gerçek blok boyutuna bağlı (`sqlite3StrAccumEnlarge`'da `nAlloc = sqlite3DbMallocSize`: lookaside yuvası ya da `malloc_usable_size`). Fark yalnız bu ayırıcı payı bandında olabilir: C geçer, port "string or blob too big" ya da tersi. C kuralının ayırıcıdan bağımsız kısmı port edilir; ör. tek eklemede `N+1>mxAlloc` ve `json_group_object`'in sınırda NULL dönmesi.
+  - `bellek-adres` (kullanıcı kararı, 2026-12-07): C'nin bellek adresine bakan test kontrolleri, ör. utf16align'da hizasız işaretçi sayacı. Güvenli Rust'ta adres kavramı yok; sayaç taklit edilmez.
   - Yeni tür ancak kullanıcı kararıyla eklenir.
 - Karşılaştırma araçları (`report.py`) işaretli dosyayı ayrı gösterir. **Bir fark yalnız şu koşulda "bilinçli sapma" sayılır:** dosyanın durumu ve başarısız alt testleri izin verilen farkın tanımına tam uyuyor. Örnek: `bellek-sayi` için her iki tarafta da `pass`, başarısız alt test yok, yalnız toplam farklı.
 - Tanıma uymayan her fark, işaretli dosyada da olsa, **kodlama hatası kabul edilir ve incelenir**. Örnekler: bir alt test düşüyor, hata metni farklı, veritabanı tutarsız. İnceleme sırası:

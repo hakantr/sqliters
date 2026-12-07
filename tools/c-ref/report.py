@@ -116,7 +116,7 @@ def load_sapmalar():
     status is `kalıcı` (permanent deliberate deviation) or `geçici` (provisional: the
     difference exists because C's allocation sites are not yet all on the budget;
     AGENTS.md "Kapsam eksikliği sapma değildir"). A missing status counts as `geçici`.
-    `allowed` for bellek-bayt is a space/comma separated list of subtest names
+    `allowed` for bellek-bayt, limit-uzunluk-ayirici and bellek-adres is a space/comma separated list of subtest names
     (fnmatch patterns); for bellek-sayi it is descriptive text only."""
     out = {}
     if not os.path.exists(SAPMALAR):
@@ -142,7 +142,7 @@ def classify_one(c, r, rec):
     if kind == 'bellek-sayi':
         # both pass, no failing subtest, only the total differs
         ok = c[0] == 'pass' and r[0] == 'pass' and not c[4] and not r[4]
-    elif kind == 'bellek-bayt':
+    elif kind in ('bellek-bayt', 'limit-uzunluk-ayirici', 'bellek-adres'):
         import fnmatch
         pats = [x for x in re.split(r'[\s,]+', allowed) if x]
         extra = [f for f in r[4] if not any(fnmatch.fnmatchcase(f, p) for p in pats)]

@@ -12,6 +12,8 @@ Bir fark ancak kalıcı kaydın "izin verilen fark" tanımına tam uyuyorsa bili
 |---|---|---|---|
 | `bellek-sayi` | `do_faultsim_test` her başarısız ayırma için bir alt test üretir; port'un bütçeli ayırma noktası sayısı C'nin malloc sayısıyla her yerde aynı değildir | Her iki tarafta `pass`, başarısız alt test yok; yalnız toplam alt test sayısı farklı | 2026-12-05, R+ |
 | `bellek-bayt` | Bütçe gerçek tampon baytlarını sayar, C'nin malloc boyutlarını değil | Yalnız kaydında adı geçen, bayt değeri ya da eşiği karşılaştıran alt testler farklı | 2026-12-05, R+ |
+| `limit-uzunluk-ayirici` | `SQLITE_LIMIT_LENGTH` sınırında C'nin `sqlite3StrAccumEnlarge` kararı (printf.c:1221) `nAlloc = sqlite3DbMallocSize(...)` değerine bağlı: lookaside yuvası (varsayılan 1200 bayt) ya da sistem ayırıcının `malloc_usable_size`'ı. Port'ta lookaside ve ayırıcı boyut sınıfı yok; bunları saymak hayalet bayt olur | Yalnız kaydında adı geçen alt testler, yalnız sonuç uzunluğu sınırın ayırıcı payı bandındayken: C geçer, port "string or blob too big" ya da tersi. Başka çıktı ya da hata farkı tanım dışıdır. C kuralının ayırıcıdan bağımsız kısmı port edilir: tek eklemede `N+1>mxAlloc` TOOBIG, `json_group_object`'in sınırda NULL dönmesi (Y-29) | 2026-12-07, kullanıcı |
+| `bellek-adres` | Test, C'nin bellek adreslerine bakıyor (ör. harmanlama işlevine verilen metin işaretçisinin tek adresli olması). Güvenli Rust'ta adres kavramı yok; port işleve çözülmüş metin verir | Yalnız kaydında adı geçen, adres ya da hizalama sayan alt testler | 2026-12-07, kullanıcı |
 
 ## Kayıtlar
 
@@ -23,11 +25,12 @@ Makine tarafından okunan tam liste `tools/c-ref/sapmalar.tsv`'dedir (dosya baş
 
 Bir dosya bu listeye ancak şu üç koşul birlikte sağlanırsa girer: (1) iki tarafta `pass`, (2) başarısız alt test yok, (3) Rust toplamı C'nin altında ve dosya enjeksiyon kullanıyor. Bu koşullardan biri bozulursa dosya "fark" olarak raporlanır ve incelenir.
 
-`bellek-bayt` için henüz kayıt yok: `dbstatus` (SCHEMA_USED/STMT_USED/LOOKASIDE, bayt değeri bekleyen alt testler) ve `dbstatus2` şu an `script-error`/`fail` durumunda; bütçe şema ve deyim tamponlarını saymadığı için bu alt testler bütçe genişletilene kadar düşer. Düşen alt testler adlarıyla bildirilip kayda girmeden "sapma" sayılmaz.
+`limit-uzunluk-ayirici` için henüz kayıt yok: Tcl paketinde bu banda düşen alt test bulunursa adıyla kayda girer. `bellek-bayt` için henüz kayıt yok: `dbstatus` (SCHEMA_USED/STMT_USED/LOOKASIDE, bayt değeri bekleyen alt testler) ve `dbstatus2` şu an `script-error`/`fail` durumunda; bütçe şema ve deyim tamponlarını saymadığı için bu alt testler bütçe genişletilene kadar düşer. Düşen alt testler adlarıyla bildirilip kayda girmeden "sapma" sayılmaz.
 
 ## Kalıcı kayıtlar (2026-12-05, 843cef9c)
 
 | Dosya | Tür | İzin verilen fark | Açıklama (Rust'ın ayırma yapısındaki gerçek fark) |
 |---|---|---|---|
 | `pcache2.test` | `bellek-bayt` | yalnız `pcache2-1.4` | C `BtShared.pTmpSpace` için bir sayfa önbelleği yuvası alır (`btree.c:2912`, `sqlite3PageMalloc`); port hücreleri yerinde kurar, böyle bir tamponu yoktur (hayalet bayt yasak), kullanımdaki yuva 13 yerine 12. Dosyanın öteki C noktaları bütçede. |
+| `utf16align.test` | `bellek-adres` | yalnız `utf16align-1.2` | Test, `SQLITE_UTF16` (hizasız) harmanlama işlevine sayfadaki kaydın tek adresli işaretçisinin verildiğini `unaligned_string_counter` ile sayar (test1.c:3588 `1&PTR`). Port işleve çözülmüş metin verir; adres yok, sayaç 0 kalır. Kullanıcı kararı 2026-12-07. |
 
