@@ -576,6 +576,12 @@ pub trait ScopedScalarSql {
         self.run_statement(sql, false)
     }
 
+    /// Prepare the first statement of `sql`, step it ONCE and finalize it: the statement of
+    /// test_func.c `test_eval()` (the first row's columns, or the error of the step/finalize).
+    fn step_first(&mut self, _sql: &str) -> Result<ScopedQuery> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
     #[doc(hidden)]
     fn run_statement(&mut self, _sql: &str, _readonly_only: bool) -> Result<ScopedQuery> {
         Err(SqliteError::misuse("no SQL access here"))
@@ -587,8 +593,10 @@ pub(crate) struct ScopedScalarSession<'a> {
     pub(crate) inner: &'a mut ConnectionInner,
 }
 
-impl ScopedScalarSql for ScopedScalarSession<'_> {
-    fn run_statement(&mut self, sql: &str, readonly_only: bool) -> Result<ScopedQuery> {
+impl ScopedScalarSession<'_> {
+    /// Prepare the first statement of `sql`, step it (to its end, or once with `first_only`) and
+    /// finalize it. `readonly_only`: a statement that is not read-only is prepared, not run.
+    fn run_statement_limit(&mut self, sql: &str, readonly_only: bool, first_only: bool) -> Result<ScopedQuery> {
         let (parsed, _) = parse_one_for_prepare(sql)?;
         let inner = &mut *self.inner;
         inner.ensure_usable()?;
@@ -606,7 +614,12 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
         if q.has_statement && (q.readonly || !readonly_only) {
             loop {
                 match stmt.step_in_session(self.shared, inner) {
-                    Ok(StepResult::Row(row)) => q.rows.push(row),
+                    Ok(StepResult::Row(row)) => {
+                        q.rows.push(row);
+                        if first_only {
+                            break;
+                        }
+                    }
                     Ok(StepResult::Done) => break,
                     Err(e) => {
                         q.step_error = Some(e);
@@ -617,6 +630,16 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
         }
         let _ = stmt.finalize_in_session(self.shared, inner);
         Ok(q)
+    }
+}
+
+impl ScopedScalarSql for ScopedScalarSession<'_> {
+    fn step_first(&mut self, sql: &str) -> Result<ScopedQuery> {
+        self.run_statement_limit(sql, false, true)
+    }
+
+    fn run_statement(&mut self, sql: &str, readonly_only: bool) -> Result<ScopedQuery> {
+        self.run_statement_limit(sql, readonly_only, false)
     }
 
     fn execute_one(

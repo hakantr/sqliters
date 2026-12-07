@@ -1679,6 +1679,38 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
     let _ = conn.register_test_fts5_sql_functions();
     let _ = conn.register_test_fts3_sql_functions(crate::list::format_list_elem);
     let _ = conn.register_test_fts5_structure();
+    // test_func.c test_eval(): run an SQL statement on the connection the calling statement runs
+    // on (prepare_v2, ONE step, the first column of the row, finalize). `sqlite3_get_clientdata`
+    // guards against nesting; an error is reported as "sqlite3_prepare_v2() error: <errmsg>".
+    {
+        let nested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _ = conn.register_scoped_scalar_function("test_eval", 1, FunctionFlags::NONE, move |args, scope| {
+            if nested.load(Ordering::Relaxed) {
+                return Err(SqliteError::new(ErrorCode::Error, "nested test_eval()"));
+            }
+            let Some(scope) = scope else {
+                return Err(SqliteError::misuse("test_eval() has no SQL access here"));
+            };
+            let sql = args[0].value.to_text_lossy();
+            nested.store(true, Ordering::Relaxed);
+            let result = scope.step_first(&sql);
+            nested.store(false, Ordering::Relaxed);
+            let failure = match result {
+                Err(e) => Some(e),
+                Ok(q) => match q.step_error {
+                    Some(e) => Some(e),
+                    None => {
+                        return Ok(RuntimeValue::plain(
+                            q.rows.first().and_then(|r| r.values().first().cloned()).unwrap_or(Value::Null),
+                        ));
+                    }
+                },
+            };
+            let e = failure.expect("failure set");
+            // (sqlite3_result_text(...) then sqlite3_result_error_code(rc): the message stays)
+            Err(SqliteError::with_extended(e.extended_code, format!("sqlite3_prepare_v2() error: {}", e.message)))
+        });
+    }
     // test_func.c randStr(): randstr(MIN, MAX) returns a random string of MIN..=MAX characters
     // (registered with SQLITE_UTF8 only, like every function of registerTestFunctions()).
     let _ = conn.create_scalar_function("randstr", 2, FunctionFlags::NONE, |args| {
