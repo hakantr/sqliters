@@ -672,13 +672,13 @@ impl<'a> MachineHost<'a> {
         crate::call_scoped_scalar_in_session(shared, self.inner, invocation, args)
     }
 
-    fn custom_collation_impl(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32 {
+    fn custom_collation_impl(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32> {
         if let Some(shared) = self.scoped_connection
             && let Some(callback) = self.inner.collations.get_scoped(&coll.name)
         {
             return crate::call_scoped_collation_in_session(shared, self.inner, &callback, a, b);
         }
-        (coll.cmp)(a, b)
+        Ok((coll.cmp)(a, b))
     }
 }
 
@@ -744,6 +744,25 @@ macro_rules! host_common {
 
         fn find_collation(&mut self, name: &str) -> Option<CollRt> {
             self.colls().get_custom(name).map(CollRt::from_custom)
+        }
+
+        fn index_search_enter(&mut self, i_db: usize, root: u32) {
+            self.dbs().index_searches.push((i_db, root));
+        }
+
+        fn index_search_leave(&mut self) {
+            self.dbs().index_searches.pop();
+        }
+
+        fn index_search_conflict(&mut self, i_db: usize, root: u32) -> Result<()> {
+            let searches = &self.dbs().index_searches;
+            if searches.is_empty() || !searches.contains(&(i_db, root)) {
+                return Ok(());
+            }
+            Err(SqliteError::new(
+                ErrorCode::Misuse,
+                "cannot write a b-tree while a collating function is running in a search of it",
+            ))
         }
 
         fn call_function(&mut self, func: &FuncDef, args: &[RuntimeValue]) -> Result<RuntimeValue> {
@@ -1024,7 +1043,7 @@ macro_rules! host_common {
 }
 
 impl VdbeHost for MachineHost<'_> {
-    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32 {
+    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32> {
         self.custom_collation_impl(coll, a, b)
     }
 
@@ -1449,9 +1468,9 @@ impl WriteHost<'_, '_> {
         }))
     }
 
-    fn custom_collation_impl(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32 {
+    fn custom_collation_impl(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32> {
         let Some(callback) = self.ctx.inner.collations.get_scoped(&coll.name) else {
-            return (coll.cmp)(a, b);
+            return Ok((coll.cmp)(a, b));
         };
         self.ctx.publish();
         let shared = self.ctx.shared.arc();
@@ -1619,7 +1638,7 @@ impl WriteHost<'_, '_> {
 }
 
 impl VdbeHost for WriteHost<'_, '_> {
-    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32 {
+    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32> {
         self.custom_collation_impl(coll, a, b)
     }
 

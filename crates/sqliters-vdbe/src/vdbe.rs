@@ -34,7 +34,7 @@ use crate::vdbeaux::{
     CollSeq, FuncDef, KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, KeyInfo, P4, P4Vtab, Program, SubProgram, VdbeOp, int32_to_64,
 };
 use crate::vdbeaux_rt::{
-    KeyInfoRt, UnpackedRecord, corrupt, get_varint32, put_varint, sqlite3_varint_len, sqlite3_vdbe_idx_key_compare,
+    KeyInfoRt, UnpackedRecord, corrupt, get_varint32, put_varint, sqlite3_varint_len, sqlite3_vdbe_idx_key_compare, sqlite3_vdbe_idx_key_read,
     sqlite3_vdbe_idx_rowid, sqlite3_vdbe_mem_from_btree, sqlite3_vdbe_mem_from_btree_zero_offset,
     sqlite3_vdbe_record_unpack, sqlite3_vdbe_serial_get,
     sqlite3_vdbe_serial_type_len,
@@ -93,7 +93,7 @@ pub const SQLITE_STMTSTATUS_FILTER_HIT: usize = 8;
 
 impl<H: VdbeHost> crate::vdbemem::CollHost for H {
     #[inline]
-    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32 {
+    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32> {
         VdbeHost::call_custom_collation(self, coll, a, b)
     }
 }
@@ -189,8 +189,19 @@ pub trait VdbeHost {
     /// to the callback (vdbeaux.c:4872 `vdbeCompareMemString`; a collation may run SQL, which
     /// C allows under the recursive `db->mutex`). A host with no connection to lend runs the
     /// plain callback.
-    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32 {
-        (coll.cmp)(a, b)
+    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32> {
+        Ok((coll.cmp)(a, b))
+    }
+    /// An index search of the b-tree (`i_db`, `root`) is under way and an application
+    /// collation (which may run SQL) makes its comparisons.
+    fn index_search_enter(&mut self, _i_db: usize, _root: u32) {}
+    /// The search [`Self::index_search_enter`] announced is over.
+    fn index_search_leave(&mut self) {}
+    /// A statement that runs inside an application collation is about to write the b-tree
+    /// (`i_db`, `root`): an error when an index search is positioned in it. C leaves the
+    /// result undefined (the searched index is corrupted: `xc.tcl`, docs/tasarim U6).
+    fn index_search_conflict(&mut self, _i_db: usize, _root: u32) -> Result<()> {
+        Ok(())
     }
     #[cfg(feature = "test-diagnostics")]
     #[doc(hidden)]
@@ -3864,6 +3875,37 @@ impl Vdbe {
             };
         }
 
+        // `sqlite3BtreeIndexMoveto(pCur, pIdxKey, &res)` of the cursor `$pc` with the key `$r`. A key
+        // that compares with an application collation has its comparisons made here, with the
+        // connection (the b-tree being searched is part of it) lent to the collation's `xCmp`
+        // between the steps of the search.
+        macro_rules! index_moveto {
+            ($pc:expr, $r:expr) => {{
+                if $r.has_custom_collation() {
+                    let mut replay = sqliters_btree::btcursor::IndexSeekReplay::new();
+                    host.index_search_enter($pc.i_db as usize, $pc.pgno_root);
+                    loop {
+                        match btree_of!($pc).bc_index_moveto_replay(&mut $pc.cur, &mut replay) {
+                            Err(e) => {
+                                host.index_search_leave();
+                                return Err(e);
+                            }
+                            Ok(sqliters_btree::btcursor::IndexSeekStep::Done(c)) => {
+                                host.index_search_leave();
+                                break c;
+                            }
+                            Ok(sqliters_btree::btcursor::IndexSeekStep::Compare(probe)) => {
+                                let (c, err) = $r.answer_probe(&probe, Some(&mut *host));
+                                replay.answer(c, err);
+                            }
+                        }
+                    }
+                } else {
+                    btree_of!($pc).bc_index_moveto(&mut $pc.cur, &mut $r)?
+                }
+            }};
+        }
+
         // One pass per frame switch: `a_op` is `p->aOp` (the main program or the sub-program of
         // the innermost frame).
         'frames: loop {
@@ -5642,6 +5684,7 @@ impl Vdbe {
                     // (out2Prerelease: pOut->flags = MEM_Null)
                     self.a_mem[op.p2 as usize].set_null();
                     let i_db = op.p3 as usize;
+                    host.index_search_conflict(i_db, op.p1 as u32)?;
                     let i_moved = host.destroy_btree(i_db, op.p1 as u32)?;
                     let out = &mut self.a_mem[op.p2 as usize];
                     out.set_flags(MEM_INT);
@@ -5758,6 +5801,9 @@ impl Vdbe {
                         }
                         let i_db = op.p3;
                         let mut p2 = op.p2 as Pgno;
+                        if op.opcode == OP_OpenWrite && op.p5 & OPFLAG_P2ISREG == 0 {
+                            host.index_search_conflict(i_db as usize, p2)?;
+                        }
                         if op.opcode == OP_OpenWrite {
                             // "if( pDb->pSchema->file_format < p->minWriteFileFormat ){
                             // p->minWriteFileFormat = pDb->pSchema->file_format; }"
@@ -5951,7 +5997,6 @@ impl Vdbe {
                     pc_.null_row = false;
                     pc_.deferred_moveto = false;
                     pc_.cache_status = CACHE_STALE;
-                    let bt = btree_of!(pc_);
                     let mut res: i32;
                     let mut skip_to_not_found = false;
                     if pc_.is_table {
@@ -5976,7 +6021,7 @@ impl Vdbe {
                                 if new_type & MEM_NULL != 0 || oc >= OP_SeekGE {
                                     jump!(op.p2);
                                 }
-                                res = i32::from(bt.bc_last(&mut pc_.cur)?);
+                                res = i32::from(btree_of!(pc_).bc_last(&mut pc_.cur)?);
                                 skip_to_not_found = true;
                                 done = true;
                             } else {
@@ -5999,7 +6044,7 @@ impl Vdbe {
                             }
                         }
                         if !done {
-                            res = bt.bc_table_moveto(&mut pc_.cur, i_key, false)?;
+                            res = btree_of!(pc_).bc_table_moveto(&mut pc_.cur, i_key, false)?;
                             pc_.moveto_target = i_key; // Used by OP_Delete
                         }
                     } else {
@@ -6024,7 +6069,7 @@ impl Vdbe {
                         let p3 = op.p3 as usize;
                         let mut r = UnpackedRecord::new(ki, &self.a_mem[p3..p3 + n_field], n_field as u16, default_rc);
                         r.find_compare();
-                        res = bt.bc_index_moveto(&mut pc_.cur, &mut r)?;
+                        res = index_moveto!(pc_, r);
                         if eq_only && !r.eq_seen {
                             skip_to_not_found = true;
                         }
@@ -6033,12 +6078,12 @@ impl Vdbe {
                         crate::functions::note_search(1);
                         if oc >= OP_SeekGE {
                             if res < 0 || (res == 0 && oc == OP_SeekGT) {
-                                res = i32::from(!bt.bc_next(&mut pc_.cur)?);
+                                res = i32::from(!btree_of!(pc_).bc_next(&mut pc_.cur)?);
                             } else {
                                 res = 0;
                             }
                         } else if res > 0 || (res == 0 && oc == OP_SeekLT) {
-                            res = i32::from(!bt.bc_previous(&mut pc_.cur)?);
+                            res = i32::from(!btree_of!(pc_).bc_previous(&mut pc_.cur)?);
                         } else {
                             // res might be negative because the table is empty. Check to see
                             // if this is the case.
@@ -6067,13 +6112,21 @@ impl Vdbe {
                             _ => 0,
                         };
                         let p3 = nxt.p3 as usize;
-                        let bt = btree_of!(pc_);
                         // 0: fall through to the OP_SeekGE; 1: jump to P2 of this opcode;
                         // 2: jump to P2 of the OP_SeekGE
                         let outcome: u8;
                         loop {
                             let mut r = UnpackedRecord::new(ki, &self.a_mem[p3..p3 + n_field], n_field as u16, 0);
-                            let res = sqlite3_vdbe_idx_key_compare(bt, &mut pc_.cur, &mut r, &mut self.scratch)?;
+                            let res = if r.has_custom_collation() {
+                                sqlite3_vdbe_idx_key_read(btree_of!(pc_), &mut pc_.cur, &mut self.scratch)?;
+                                let n = self.scratch.len();
+                                host.index_search_enter(pc_.i_db as usize, pc_.pgno_root);
+                                let rc = r.compare_with_host(&self.scratch, n, Some(&mut *host));
+                                host.index_search_leave();
+                                rc
+                            } else {
+                                sqlite3_vdbe_idx_key_compare(btree_of!(pc_), &mut pc_.cur, &mut r, &mut self.scratch)?
+                            };
                             if res > 0 && op.p5 == 0 {
                                 outcome = 2;
                                 break;
@@ -6088,7 +6141,7 @@ impl Vdbe {
                             }
                             n_step -= 1;
                             pc_.cache_status = CACHE_STALE;
-                            if !bt.bc_next(&mut pc_.cur)? {
+                            if !btree_of!(pc_).bc_next(&mut pc_.cur)? {
                                 outcome = 2;
                                 break;
                             }
@@ -6128,7 +6181,6 @@ impl Vdbe {
                     let Some(ki) = pc_.key_info.clone() else {
                         return Err(internal("index cursor without KeyInfo"));
                     };
-                    let bt = btree_of!(pc_);
                     let p3 = op.p3 as usize;
                     let n_field = p4i.max(0) as usize;
                     if n_field > 0 {
@@ -6144,7 +6196,7 @@ impl Vdbe {
                         if !mixed_encoding_distinct_probe {
                             r.find_compare();
                         }
-                        pc_.seek_result = bt.bc_index_moveto(&mut pc_.cur, &mut r)?;
+                        pc_.seek_result = index_moveto!(pc_, r);
                     } else {
                         // Composite key generated by OP_MakeRecord
                         self.a_mem[p3].expand_blob();
@@ -6154,7 +6206,7 @@ impl Vdbe {
                             return Err(corrupt());
                         }
                         r.find_compare();
-                        pc_.seek_result = bt.bc_index_moveto(&mut pc_.cur, &mut r)?;
+                        pc_.seek_result = index_moveto!(pc_, r);
                     }
                     let already_exists = pc_.seek_result == 0;
                     pc_.null_row = !already_exists;
@@ -6932,7 +6984,6 @@ impl Vdbe {
                         };
                         let seek_result = if op.p5 & OPFLAG_USESEEKRESULT != 0 { c.seek_result } else { 0 };
                         let flags = (op.p5 & (OPFLAG_APPEND | OPFLAG_SAVEPOSITION)) as u8;
-                        let bt = btree_of!(c);
                         let n_mem = match op.p4 {
                             P4::Int32(n) => n.max(0) as usize,
                             _ => 0,
@@ -6944,7 +6995,14 @@ impl Vdbe {
                             let mut r = UnpackedRecord::new(&ki, &self.a_mem[p3..p3 + n_mem], n_mem as u16, 0);
                             r.sort_error = sort_error;
                             r.find_compare();
-                            bt.bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
+                            // (sqlite3BtreeInsert's btreeMoveto when the cursor is not
+                            // positioned, made here when the key needs the connection)
+                            let seek_result = if seek_result == 0 && r.has_custom_collation() {
+                                index_moveto!(c, r)
+                            } else {
+                                seek_result
+                            };
+                            btree_of!(c).bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
                         } else {
                             // btreeMoveto: sqlite3VdbeRecordUnpack of the key
                             let mems = sqlite3_vdbe_record_unpack(&ki, &self.a_mem[op.p2 as usize].z, usize::from(ki.n_key_field) + 1);
@@ -6954,7 +7012,12 @@ impl Vdbe {
                             let mut r = UnpackedRecord::new(&ki, &mems, mems.len() as u16, 0);
                             r.sort_error = sort_error;
                             r.find_compare();
-                            bt.bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
+                            let seek_result = if seek_result == 0 && r.has_custom_collation() {
+                                index_moveto!(c, r)
+                            } else {
+                                seek_result
+                            };
+                            btree_of!(c).bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
                         };
                         c.cache_status = CACHE_STALE;
                         if let Some(error) = self.sort_callback_error() {
@@ -6999,13 +7062,12 @@ impl Vdbe {
                     let Some(ki) = c.key_info.clone() else {
                         return Err(internal("index cursor without KeyInfo"));
                     };
-                    let bt = btree_of!(c);
                     let p2 = op.p2 as usize;
                     let n_field = op.p5 as usize;
                     let res = {
                         let mut r = UnpackedRecord::new(&ki, &self.a_mem[p2..p2 + n_field], n_field as u16, 0);
                         r.find_compare();
-                        bt.bc_index_moveto(&mut c.cur, &mut r)?
+                        index_moveto!(c, r)
                     };
                     let res = if res != 0 {
                         // rc = sqlite3VdbeFindIndexKey(pCrsr, pOp->p4.pIdx, &r, &res, 0)
@@ -7053,6 +7115,7 @@ impl Vdbe {
 
                 OP_Clear => {
                     // sqlite3BtreeClearTable(db->aDb[pOp->p2].pBt, (u32)pOp->p1, &nChange)
+                    host.index_search_conflict(op.p2 as usize, op.p1 as u32)?;
                     self.save_db_cursors(host, op.p2 as i8, op.p1 as Pgno, usize::MAX)?;
                     let Some(bt) = host.btree(op.p2 as usize) else {
                         return Err(internal("database has no b-tree"));
@@ -7143,10 +7206,19 @@ impl Vdbe {
                     };
                     let default_rc: i8 = if op.opcode < OP_IdxLT { -1 } else { 0 };
                     let p3 = op.p3 as usize;
-                    let bt = btree_of!(pc_);
                     let mut r = UnpackedRecord::new(ki, &self.a_mem[p3..p3 + n_field], n_field as u16, default_rc);
                     // Inlined version of sqlite3VdbeIdxKeyCompare()
-                    let comparison = sqlite3_vdbe_idx_key_compare(bt, &mut pc_.cur, &mut r, &mut self.scratch);
+                    let comparison = if r.has_custom_collation() {
+                        sqlite3_vdbe_idx_key_read(btree_of!(pc_), &mut pc_.cur, &mut self.scratch).map(|()| {
+                            let n = self.scratch.len();
+                            host.index_search_enter(pc_.i_db as usize, pc_.pgno_root);
+                            let rc = r.compare_with_host(&self.scratch, n, Some(&mut *host));
+                            host.index_search_leave();
+                            rc
+                        })
+                    } else {
+                        sqlite3_vdbe_idx_key_compare(btree_of!(pc_), &mut pc_.cur, &mut r, &mut self.scratch)
+                    };
                     if let Some(error) = self.sort_callback_error() {
                         return Err(error);
                     }

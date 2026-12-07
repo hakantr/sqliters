@@ -947,14 +947,10 @@ pub(crate) fn call_scoped_collation_in_session(
     callback: &execution_context::ScopedCollationCallback,
     a: &[u8],
     b: &[u8],
-) -> i32 {
+) -> Result<i32> {
     inner.publish(shared);
     let (sa, sb) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
-    match callback(Some(&mut ScopedScalarSession { shared, inner }), &sa, &sb) {
-        Ok(std::cmp::Ordering::Less) => -1,
-        Ok(std::cmp::Ordering::Greater) => 1,
-        _ => 0,
-    }
+    callback(Some(&mut ScopedScalarSession { shared, inner }), &sa, &sb).map(|order| order as i32)
 }
 
 /// An automatic extension (`sqlite3_auto_extension`): run on each new connection; an error

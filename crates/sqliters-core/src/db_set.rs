@@ -445,6 +445,9 @@ pub struct DatabaseSet {
     /// machine that is running then fails with SQLITE_ABORT_ROLLBACK at its next
     /// `OP_OpenRead`.
     c_expire_seq: u64,
+    /// The b-trees (database, root page) an index search is positioned in while a collating
+    /// function runs SQL: a nested statement may read them but not write them (U6).
+    pub(crate) index_searches: Vec<(usize, u32)>,
     /// `sqlite3ExpireStmtsUsingSchema(db, iDb, ...)` calls, per database (vdbeaux.c:5407)
     c_expire_using: [u64; 32],
     c_ddl_rollback_expire_seq: Option<u64>,
@@ -583,6 +586,7 @@ impl DatabaseSet {
             c_encoding_fixed: false,
             c_parse_depth: 0,
             c_expire_seq: 0,
+            index_searches: Vec::new(),
             c_expire_using: [0; 32],
             c_ddl_rollback_expire_seq: None,
             next_page_size: 0,

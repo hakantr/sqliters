@@ -243,6 +243,57 @@ impl<'a> UnpackedRecord<'a> {
         }
     }
 
+    /// `true` when a field of the key compares with an application collation, which may
+    /// need the connection (`xCmp` running SQL).
+    #[inline]
+    pub fn has_custom_collation(&self) -> bool {
+        self.key_info.a_coll.iter().any(|c| c.as_ref().is_some_and(|c| c.custom.is_some()))
+    }
+
+    /// [`sqlite3_vdbe_record_compare_with_skip`] of `key1` with an application collation run
+    /// through `host`; the host is borrowed for this one comparison only.
+    pub fn compare_with_host(&mut self, key1: &[u8], n_key1: usize, host: crate::vdbemem::CollHostRef<'_, '_>) -> i32 {
+        let mut t = UnpackedRecord {
+            key_info: self.key_info,
+            a_mem: self.a_mem,
+            n_field: self.n_field,
+            default_rc: self.default_rc,
+            err_code: self.err_code,
+            r1: self.r1,
+            r2: self.r2,
+            eq_seen: self.eq_seen,
+            u_i: self.u_i,
+            x_compare: self.x_compare,
+            sort_error: self.sort_error,
+            host: None,
+        }
+        .with_host(host);
+        let rc = t.x_record_compare_n(key1, n_key1);
+        self.err_code = t.err_code;
+        self.eq_seen = t.eq_seen;
+        rc
+    }
+
+    /// The answer to a probe of a search the caller makes the comparisons of
+    /// ([`sqliters_btree::btcursor::IndexSeekReplay`]): the result and whether the compare
+    /// found the record corrupt (`pIdxKey->errCode`).
+    pub fn answer_probe(&mut self, probe: &sqliters_btree::btcursor::IndexProbe, host: crate::vdbemem::CollHostRef<'_, '_>) -> (i32, bool) {
+        use sqliters_btree::btcursor::IndexProbeKind;
+        self.err_code = 0;
+        let rc = match probe.kind {
+            IndexProbeKind::OnPage(n_key) => self.compare_with_host(&probe.bytes, n_key, host),
+            IndexProbeKind::General => {
+                let n = probe.bytes.len();
+                let saved = self.x_compare;
+                self.x_compare = RecordCompare::General;
+                let rc = self.compare_with_host(&probe.bytes, n, host);
+                self.x_compare = saved;
+                rc
+            }
+        };
+        (rc, self.err_code != 0)
+    }
+
     /// The record compares application collations through `host`.
     pub fn with_host<'h: 'a>(mut self, host: Option<&'a mut (dyn crate::vdbemem::CollHost + 'h)>) -> Self {
         self.host = host.map(|h| h as &'a mut (dyn crate::vdbemem::CollHost + 'a));
@@ -713,6 +764,15 @@ pub fn sqlite3_vdbe_idx_rowid(bt: &mut Btree, cur: &mut BtCursor, scratch: &mut 
         return Err(corrupt());
     }
     Ok(vdbe_record_decode_int(type_rowid, m, m.len() - len_rowid))
+}
+
+/// The first half of `sqlite3VdbeIdxKeyCompare`: the key the cursor is on, in `scratch`.
+pub fn sqlite3_vdbe_idx_key_read(bt: &mut Btree, cur: &mut BtCursor, scratch: &mut Vec<u8>) -> Result<()> {
+    let n_cell_key = bt.bc_payload_size(cur)?;
+    if n_cell_key == 0 || n_cell_key > 0x7fff_ffff {
+        return Err(corrupt());
+    }
+    sqlite3_vdbe_mem_from_btree_zero_offset(bt, cur, n_cell_key, scratch)
 }
 
 /// `sqlite3VdbeIdxKeyCompare(db, pC, pUnpacked, &res)`

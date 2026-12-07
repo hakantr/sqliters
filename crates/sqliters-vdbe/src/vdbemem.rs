@@ -54,6 +54,9 @@ pub struct CollRt {
     pub cmp: CollCmp,
     /// The application-defined collation behind `cmp` (`None` for the three built-ins).
     pub custom: Option<sqliters_types::CustomCollation>,
+    /// Where a failing application callback leaves its error for a caller that checks it after
+    /// each record comparison (`with_fallible_cmp`).
+    pub failure: Option<Arc<Mutex<Option<SqliteError>>>>,
 }
 
 impl CollRt {
@@ -74,6 +77,7 @@ impl CollRt {
                 }
             }),
             custom: Some(cc),
+            failure: None,
         }
     }
 
@@ -84,6 +88,7 @@ impl CollRt {
         let compare = Arc::clone(&self.custom.as_ref()?.comparator);
         let failure = Arc::clone(failure);
         let mut collation = self.clone();
+        collation.failure = Some(Arc::clone(&failure));
         collation.cmp = Arc::new(move |a, b| {
             if failure.lock().unwrap().is_some() {
                 return 0;
@@ -168,7 +173,7 @@ pub fn builtin_coll(name: &str) -> Option<CollRt> {
     } else {
         return None;
     };
-    Some(CollRt { enc: 1, name: name.to_owned(), is_binary, cmp: Arc::new(f), custom: None })
+    Some(CollRt { enc: 1, name: name.to_owned(), is_binary, cmp: Arc::new(f), custom: None, failure: None })
 }
 
 /// `struct sqlite3_value` / `Mem`.
@@ -930,7 +935,7 @@ pub fn sqlite3_int_float_compare(i: i64, r: f64) -> i32 {
 /// collations (`BINARY`, `NOCASE`, `RTRIM`) never go through it.
 pub trait CollHost {
     /// `coll.custom` is `Some`; `a`/`b` are in `coll.enc`. Returns `xCmp`'s result.
-    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> i32;
+    fn call_custom_collation(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32, SqliteError>;
 }
 
 /// A collation host that may be absent (comparisons made where no connection is at hand).
@@ -951,7 +956,21 @@ pub fn compare_text_bytes_h(host: CollHostRef<'_, '_>, a: &[u8], a_enc: u8, b: &
     if coll.custom.is_some()
         && let Some(host) = host
     {
-        return host.call_custom_collation(coll, &a, &b);
+        // (a collation the caller checks for failures stops being called after the first one)
+        if let Some(failure) = &coll.failure
+            && failure.lock().unwrap().is_some()
+        {
+            return 0;
+        }
+        return match host.call_custom_collation(coll, &a, &b) {
+            Ok(order) => order,
+            Err(error) => {
+                if let Some(failure) = &coll.failure {
+                    failure.lock().unwrap().get_or_insert(error);
+                }
+                0
+            }
+        };
     }
     (coll.cmp)(&a, &b)
 }

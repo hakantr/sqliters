@@ -102,6 +102,116 @@ pub trait IdxKeyCompare {
     fn clear_error(&mut self);
 }
 
+/// How a probe of `sqlite3BtreeIndexMoveto` compares the cell key with the search key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexProbeKind {
+    /// `xRecordCompare(nCell, pCell, pIdxKey)` on a record lying on the page: the compare
+    /// may read the page bytes that follow the `n_key` of the record.
+    OnPage(usize),
+    /// `sqlite3VdbeRecordCompare` of a record that was read from overflow pages
+    General,
+}
+
+/// A probe `bc_index_moveto` needs compared by the caller.
+#[derive(Clone, Debug)]
+pub struct IndexProbe {
+    pub kind: IndexProbeKind,
+    /// The cell key; for `OnPage` the rest of the page from the start of the key.
+    pub bytes: Vec<u8>,
+}
+
+impl IndexProbe {
+    fn key_bytes(&self) -> &[u8] {
+        match self.kind {
+            IndexProbeKind::OnPage(n_key) => &self.bytes[..n_key],
+            IndexProbeKind::General => &self.bytes,
+        }
+    }
+}
+
+/// An index search whose comparisons the caller makes (a collating function that may run
+/// SQL needs the connection, which the b-tree being searched is part of): the search runs
+/// again from the cursor's starting state each time the caller has answered one more probe,
+/// the answers so far being replayed, so the one `bc_index_moveto` is the only search.
+#[derive(Debug, Default)]
+pub struct IndexSeekReplay {
+    start: Option<BtCursor>,
+    /// The answers so far: (probe, `xRecordCompare` result, `pIdxKey->errCode != 0`).
+    memo: Vec<(IndexProbe, i32, bool)>,
+    pending: Option<IndexProbe>,
+    restarts: u32,
+}
+
+/// Where an [`IndexSeekReplay`] stands.
+#[derive(Debug)]
+pub enum IndexSeekStep {
+    /// `sqlite3BtreeIndexMoveto`'s `*pRes`
+    Done(i32),
+    /// Compare this probe, then call [`IndexSeekReplay::answer`] and step again.
+    Compare(IndexProbe),
+}
+
+impl IndexSeekReplay {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The result of comparing the probe [`IndexSeekStep::Compare`] returned.
+    pub fn answer(&mut self, result: i32, has_error: bool) {
+        if let Some(probe) = self.pending.take() {
+            self.memo.push((probe, result, has_error));
+        }
+    }
+}
+
+/// The key of a replayed search: answers the probes it has an answer for, stops the search
+/// at the first one it has not (the result of the stopped search is discarded).
+struct ReplayKey<'a> {
+    memo: &'a [(IndexProbe, i32, bool)],
+    pos: usize,
+    last_err: bool,
+    pending: Option<IndexProbe>,
+    mismatch: bool,
+}
+
+impl ReplayKey<'_> {
+    fn probe(&mut self, kind: IndexProbeKind, bytes: &[u8]) -> i32 {
+        let probe = IndexProbe { kind, bytes: bytes.to_vec() };
+        if self.pending.is_some() || self.mismatch {
+            return 0;
+        }
+        if let Some((known, result, err)) = self.memo.get(self.pos) {
+            if known.kind == kind && known.key_bytes() == probe.key_bytes() {
+                self.pos += 1;
+                self.last_err = *err;
+                return *result;
+            }
+            self.mismatch = true;
+            return 0;
+        }
+        self.pending = Some(probe);
+        0
+    }
+}
+
+impl IdxKeyCompare for ReplayKey<'_> {
+    fn compare(&mut self, cell_key: &[u8]) -> i32 {
+        self.probe(IndexProbeKind::OnPage(cell_key.len()), cell_key)
+    }
+    fn compare_on_page(&mut self, page_tail: &[u8], n_key: usize) -> i32 {
+        self.probe(IndexProbeKind::OnPage(n_key), page_tail)
+    }
+    fn compare_general(&mut self, cell_key: &[u8]) -> i32 {
+        self.probe(IndexProbeKind::General, cell_key)
+    }
+    fn has_error(&self) -> bool {
+        self.last_err
+    }
+    fn clear_error(&mut self) {
+        self.last_err = false;
+    }
+}
+
 /// `struct BtCursor`.
 #[derive(Clone, Debug)]
 pub struct BtCursor {
@@ -1214,6 +1324,35 @@ impl Btree {
                 cur.info.n_size = 0;
                 return Err(e);
             }
+        }
+    }
+
+    /// `sqlite3BtreeIndexMoveto` with the comparisons made by the caller (see
+    /// [`IndexSeekReplay`]). The caller checks the key's error state after each answer where
+    /// C checks `pIdxKey->errCode`.
+    pub fn bc_index_moveto_replay(&mut self, cur: &mut BtCursor, st: &mut IndexSeekReplay) -> Result<IndexSeekStep> {
+        loop {
+            match &st.start {
+                Some(start) => *cur = start.clone(),
+                None => st.start = Some(cur.clone()),
+            }
+            let mut key = ReplayKey { memo: &st.memo, pos: 0, last_err: false, pending: None, mismatch: false };
+            let result = self.bc_index_moveto(cur, &mut key);
+            if key.mismatch {
+                // The cursor was not in the same state (the callback ran SQL): the answers
+                // of the old search do not belong to this one.
+                st.memo.clear();
+                st.restarts += 1;
+                if st.restarts > 8 {
+                    return Err(corrupt());
+                }
+                continue;
+            }
+            if let Some(probe) = key.pending.take() {
+                st.pending = Some(probe.clone());
+                return Ok(IndexSeekStep::Compare(probe));
+            }
+            return result.map(IndexSeekStep::Done);
         }
     }
 
