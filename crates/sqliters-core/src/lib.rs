@@ -4143,14 +4143,23 @@ pub struct ColumnMetadata {
 /// the schemas of `db_set`, which must be loaded.
 pub(crate) fn table_column_metadata_in(
     db_set: &crate::db_set::DatabaseSet,
+    length_limit: i32,
     db_name: Option<&str>,
     table: &str,
     column: Option<&str>,
 ) -> Result<ColumnMetadata> {
+    // main.c:4187: sqlite3MPrintf(db, "no such table column: %s.%s", ...) is bounded by
+    // aLimit[SQLITE_LIMIT_LENGTH]; TOOBIG leaves zErrMsg NULL and sqlite3ErrorWithMsg(db, rc, 0)
+    // then reports sqlite3ErrStr(rc).
     let missing = || {
         SqliteError::new(
             ErrorCode::Error,
-            format!("no such table column: {table}.{}", column.unwrap_or("(null)")),
+            sqliters_vdbe::printf::db_message(
+                b"no such table column: %s.%s",
+                &sqliters_vdbe::pf![table, column.unwrap_or("(null)")],
+                length_limit,
+                ErrorCode::Error,
+            ),
         )
     };
     let qn = QualifiedName { schema: db_name.map(str::to_owned), name: table.to_owned() };
@@ -5881,7 +5890,7 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.ensure_schemas_loaded_for_prepare(false)?;
-        table_column_metadata_in(&inner.db_set, db_name, table, column)
+        table_column_metadata_in(&inner.db_set, inner.runtime.effective_length_limit(), db_name, table, column)
     }
 
     /// `sqlite3_txn_state(db, zSchema)`: 0 (SQLITE_TXN_NONE), 1 (READ) or 2 (WRITE) for the

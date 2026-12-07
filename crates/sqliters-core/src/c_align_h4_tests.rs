@@ -1263,3 +1263,18 @@ fn rtree_write_is_refused_while_a_scan_is_positioned() {
     drop((reader, sorted, lookup));
     assert!(conn.try_close().is_ok());
 }
+
+/// main.c:4187: the "no such table column" message is built by sqlite3MPrintf under
+/// SQLITE_LIMIT_LENGTH; TOOBIG leaves it NULL and the error text is "SQL logic error".
+#[test]
+fn table_column_metadata_missing_message_under_length_limit() {
+    let conn = crate::Connection::open_in_memory().unwrap();
+    conn.query("CREATE TABLE t(a)", &[]).unwrap();
+    let e = conn.table_column_metadata(None, "t", Some("zz")).unwrap_err();
+    assert_eq!(e.message, "no such table column: t.zz");
+    // (the accumulator starts in a 70-byte buffer: the limit is checked when it must grow)
+    conn.limit(0, 100);
+    let long = "z".repeat(120);
+    let e = conn.table_column_metadata(None, "t", Some(&long)).unwrap_err();
+    assert_eq!(e.message, "SQL logic error");
+}
