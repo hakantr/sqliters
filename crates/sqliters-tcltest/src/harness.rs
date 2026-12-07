@@ -836,7 +836,8 @@ impl HarnessVfsCounters {
         let mut fault = self.io_fault.lock().unwrap_or_else(|error| error.into_inner());
         let failed = if fault.persist != 0 && fault.hit != 0 {
             true
-        } else if fault.pending > 0 {
+        } else if fault.pending > 0 && !sqliters_types::test_diagnostics::simulated_io_errors_disabled() {
+            // (disable_simulated_io_errors, pager.c:3952, sets the counter to -1: nothing counts)
             fault.pending -= 1;
             fault.pending == 0
         } else {

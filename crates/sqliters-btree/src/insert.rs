@@ -286,29 +286,50 @@ impl Btree {
                     nearby += 1;
                 }
             }
-            let pg = self.allocate_btree_page(AllocMode::Near(nearby))?;
-            if auto_vac {
-                let e_type = if prev != 0 {
-                    PtrmapType::Overflow2
+            // fillInCell: "rc = allocateBtreePage(pBt, &pOvfl, &pgnoOvfl, pgnoOvfl, 0); ... if( rc ){
+            // releasePage(pToRelease); return rc; }"
+            let pg = match self.allocate_btree_page(AllocMode::Near(nearby)) {
+                Ok(pg) => pg,
+                Err(e) => {
+                    if to_release != 0 {
+                        self.unpin(to_release);
+                    }
+                    return Err(e);
+                }
+            };
+            // an error from here on: "if( rc ){ releasePage(pOvfl); } ... releasePage(pToRelease)"
+            let filled: Result<()> = (|| {
+                if auto_vac {
+                    let e_type = if prev != 0 {
+                        PtrmapType::Overflow2
+                    } else {
+                        PtrmapType::Overflow1
+                    };
+                    self.ptrmap_put(pg, e_type, prev)?;
+                }
+                if prev == 0 {
+                    first = pg;
                 } else {
-                    PtrmapType::Overflow1
-                };
-                self.ptrmap_put(pg, e_type, prev)?;
-            }
-            if prev == 0 {
-                first = pg;
-            } else {
-                self.pager.write_page(prev)?[..4].copy_from_slice(&pg.to_be_bytes());
+                    self.pager.write_page(prev)?[..4].copy_from_slice(&pg.to_be_bytes());
+                }
+                let d = self.pager.write_page(pg)?;
+                d[..4].fill(0);
+                d[4..4 + chunk.len()].copy_from_slice(chunk);
+                // (`nZero`: the zero tail of the payload, written straight to the page)
+                d[4 + chunk.len()..4 + n_chunk].fill(0);
+                Ok(())
+            })();
+            if let Err(e) = filled {
+                self.unpin(pg);
+                if to_release != 0 {
+                    self.unpin(to_release);
+                }
+                return Err(e);
             }
             if to_release != 0 {
                 self.unpin(to_release);
             }
             to_release = pg;
-            let d = self.pager.write_page(pg)?;
-            d[..4].fill(0);
-            d[4..4 + chunk.len()].copy_from_slice(chunk);
-            // (`nZero`: the zero tail of the payload, written straight to the page)
-            d[4 + chunk.len()..4 + n_chunk].fill(0);
             prev = pg;
         }
         if to_release != 0 {

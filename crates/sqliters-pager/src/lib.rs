@@ -323,6 +323,20 @@ struct SqlJournalModeTransition {
 /// `SQLITE_MEMDB_DEFAULT_MAXSIZE`: the default `sqlite3GlobalConfig.mxMemdbSize`.
 const MEMDB_DEFAULT_MAXSIZE: i64 = 1_073_741_824;
 
+/// pager.c:3952 `disable_simulated_io_errors` (compiled only with SQLITE_TEST; here the
+/// `test-diagnostics` feature): "These routines are used to avoid simulated errors in places
+/// where we do not care about errors."
+pub fn disable_simulated_io_errors() {
+    #[cfg(feature = "test-diagnostics")]
+    sqliters_types::test_diagnostics::set_simulated_io_errors_disabled(true);
+}
+
+/// pager.c:3956 `enable_simulated_io_errors`.
+pub fn enable_simulated_io_errors() {
+    #[cfg(feature = "test-diagnostics")]
+    sqliters_types::test_diagnostics::set_simulated_io_errors_disabled(false);
+}
+
 pub struct Pager {
     /// `Pager.pTmpSpace` (`sqlite3PagerSetPagesize()`: `sqlite3PageMalloc(pageSize+8)`,
     /// `pager.c:3872`): the buffer `writeJournalHdr()` builds the journal header in.
@@ -7654,6 +7668,21 @@ impl Pager {
         if self.closed {
             return Ok(());
         }
+        // sqlite3PagerClose (pager.c:4261, 4302): "disable_simulated_io_errors(); ...
+        // enable_simulated_io_errors();"
+        struct SimulatedIoErrorsOff;
+        impl SimulatedIoErrorsOff {
+            fn new() -> Self {
+                disable_simulated_io_errors();
+                Self
+            }
+        }
+        impl Drop for SimulatedIoErrorsOff {
+            fn drop(&mut self) {
+                enable_simulated_io_errors();
+            }
+        }
+        let _simulated_io_errors_off = SimulatedIoErrorsOff::new();
 
         let idle_rollback = self.state == TransactionState::Open
             && !self.uses_temp_file_semantics()

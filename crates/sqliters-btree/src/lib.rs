@@ -1454,7 +1454,12 @@ impl Btree {
                         } else {
                             alloc_try!(self.pager.page_ref_nocontent(leaf_pgno));
                         }
-                        alloc_try!(self.pager.write_page(leaf_pgno));
+                        // "rc = sqlite3PagerWrite((*ppPage)->pDbPage); if( rc!=SQLITE_OK ){
+                        // releasePage(*ppPage); *ppPage = 0; }"
+                        if let Err(e) = self.pager.write_page(leaf_pgno) {
+                            self.unpin(leaf_pgno);
+                            break 'alloc Err(e);
+                        }
                         if self.dtrace_persistent() {
                             sqliters_types::dtrace!(
                                 "TR|alloc|page|pg={} o=leaf idx={} k={} trunk={} near={}",
@@ -1508,7 +1513,14 @@ impl Btree {
             // pBt->pageSize); }" (trunk bbe31d3: the page may hold content an incremental
             // vacuum step vacated earlier in this transaction)
             if self.zero_freed_cells() {
-                self.pager.write_page(allocated)?.fill(0);
+                match self.pager.write_page(allocated) {
+                    Ok(buf) => buf.fill(0),
+                    Err(e) => {
+                        // "releasePage(*ppPage)" on a failed sqlite3PagerWrite
+                        self.unpin(allocated);
+                        return Err(e);
+                    }
+                }
             }
             if self.dtrace_persistent() {
                 sqliters_types::dtrace!("TR|alloc|page|pg={} o=extend", allocated);
@@ -6553,10 +6565,14 @@ pub fn commit_btrees_two_phase(
 
     vfs.delete(Path::new(&z_super), true)?;
 
+    // vdbeaux.c:3203-3212: "disable_simulated_io_errors(); ... sqlite3BtreeCommitPhaseTwo(pBt, 1);
+    // ... enable_simulated_io_errors();"
+    sqliters_pager::disable_simulated_io_errors();
     for (i, bt) in btrees.iter_mut().enumerate() {
         let retain = retain_reads.get(i).copied().unwrap_or(false);
         let _ = bt.commit_phase_two(retain, true);
     }
+    sqliters_pager::enable_simulated_io_errors();
 
     Ok(())
 }
