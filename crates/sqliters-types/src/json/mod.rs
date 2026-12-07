@@ -616,6 +616,9 @@ pub struct JsonString {
     pub e_err: u8,
     /// The message `sqlite3_result_error(pCtx, ...)` was given.
     pub ctx_err: Option<&'static str>,
+    /// `p->pCtx` is set for a text result: `jsonStringGrow()` refuses to grow beyond this many
+    /// bytes + 1 (json.c:586-600). `None`: no `pCtx` yet, or a JSONB result (exempt).
+    pub mx: Option<u64>,
     /// `jsonStringReset()` ran because of an error: later appends write into discarded space.
     dead: bool,
 }
@@ -629,7 +632,7 @@ impl Default for JsonString {
 impl JsonString {
     /// `jsonStringInit()`
     pub fn new() -> Self {
-        JsonString { buf: Vec::new(), n_alloc: 100, b_static: true, e_err: 0, ctx_err: None, dead: false }
+        JsonString { buf: Vec::new(), n_alloc: 100, b_static: true, e_err: 0, ctx_err: None, mx: None, dead: false }
     }
 
     /// `jsonStringZero()`
@@ -657,7 +660,26 @@ impl JsonString {
         if self.b_static && self.e_err != 0 {
             return true;
         }
-        let total = if n < self.n_alloc { self.n_alloc * 2 } else { self.n_alloc + n + 10 };
+        let mut total = if n < self.n_alloc { self.n_alloc * 2 } else { self.n_alloc + n + 10 };
+        if let Some(mx) = self.mx
+            && self.e_err == 0
+        {
+            // json.c:589-604: do not grow a text result beyond SQLITE_LIMIT_LENGTH; the extra
+            // byte is for the zero terminator.
+            if self.used() + n > mx + 1 {
+                self.e_err |= JSTRING_ERR;
+                self.ctx_err = Some("string or blob too big");
+                self.reset();
+                self.dead = true;
+                return true;
+            }
+            if total > mx + 1 {
+                total = mx + 1;
+            }
+            if total <= self.used() + n {
+                total = self.used() + n + 1;
+            }
+        }
         self.b_static = false;
         self.n_alloc = total;
         false
@@ -833,6 +855,15 @@ impl JsonString {
         }
     }
 
+    /// The error for a `ctx_err` message recorded by `sqlite3_result_error*(p->pCtx)`.
+    pub fn result_error_for(&self, m: &'static str) -> SqliteError {
+        if m == "string or blob too big" {
+            SqliteError::new(ErrorCode::TooBig, m)
+        } else {
+            SqliteError::new(ErrorCode::Error, m)
+        }
+    }
+
     /// The error `jsonReturnString()` reports for `e_err != 0`.
     fn result_error(&self) -> SqliteError {
         let msg = if self.e_err & JSTRING_OOM != 0 {
@@ -844,7 +875,13 @@ impl JsonString {
         } else {
             self.ctx_err.unwrap_or("malformed JSON")
         };
-        let code = if msg == "out of memory" { ErrorCode::NoMem } else { ErrorCode::Error };
+        let code = if msg == "out of memory" {
+            ErrorCode::NoMem
+        } else if msg == "string or blob too big" {
+            ErrorCode::TooBig
+        } else {
+            ErrorCode::Error
+        };
         SqliteError::new(code, msg)
     }
 }

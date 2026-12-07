@@ -821,6 +821,15 @@ impl JsonGroupAccum {
         JsonGroupAccum { is_object: true, flags: if as_blob { JSON_BLOB } else { 0 }, pstr: None }
     }
 
+    /// `jsonStringGrow()` limit (json.c:586-598): text results only, JSONB is exempt.
+    fn text_limit(&self) -> Option<u64> {
+        if self.flags & JSON_BLOB != 0 {
+            None
+        } else {
+            Some(u64::try_from(crate::limits::current_length_limit()).unwrap_or(0))
+        }
+    }
+
     /// `jsonArrayStep()` / `jsonObjectStep()`
     pub fn step(&mut self, args: &[RuntimeValue]) -> Result<()> {
         let null = RuntimeValue::null();
@@ -828,6 +837,7 @@ impl JsonGroupAccum {
             // jsonArrayStep()
             if self.pstr.is_none() {
                 let mut s = JsonString::new();
+                s.mx = self.text_limit();
                 s.append_char(b'[');
                 self.pstr = Some(s);
             } else if let Some(s) = &mut self.pstr {
@@ -838,7 +848,7 @@ impl JsonGroupAccum {
             let p_str = self.pstr.as_mut().expect("initialized above");
             p_str.append_sql_value(args.first().unwrap_or(&null));
             if let Some(m) = p_str.ctx_err {
-                return Err(err(m));
+                return Err(p_str.result_error_for(m));
             }
             Ok(())
         } else {
@@ -847,6 +857,7 @@ impl JsonGroupAccum {
             let n = z.as_ref().map_or(0, |z| z.iter().position(|&c| c == 0).unwrap_or(z.len()));
             if self.pstr.is_none() {
                 let mut s = JsonString::new();
+                s.mx = self.text_limit();
                 s.append_char(b'{');
                 self.pstr = Some(s);
             } else if let Some(s) = &mut self.pstr {
@@ -866,7 +877,7 @@ impl JsonGroupAccum {
                 p_str.append_raw_nz(b"@");
             }
             if let Some(m) = p_str.ctx_err {
-                return Err(err(m));
+                return Err(p_str.result_error_for(m));
             }
             Ok(())
         }
@@ -918,7 +929,10 @@ impl JsonGroupAccum {
         let flags = self.flags;
         if let Some(src) = &self.pstr {
             let mut p_str = src.clone();
-            p_str.append_raw_nz(b"]");
+            // json.c:5144-5145: jsonAppendRawNZ(pStr, "]", 2) copies the zero terminator too,
+            // then jsonStringTrimOneChar() drops it.
+            p_str.append_raw_nz(b"]\0");
+            p_str.buf.pop();
             if p_str.e_err != 0 {
                 return Err(p_str.result_error());
             } else if flags & JSON_BLOB != 0 {
@@ -937,8 +951,17 @@ impl JsonGroupAccum {
         let flags = self.flags;
         if let Some(src) = &self.pstr {
             let mut p_str = src.clone();
-            p_str.append_raw_nz(b"}");
+            // json.c:5278-5279: jsonAppendRawNZ(pOgStr, "}", 2) + jsonStringTrimOneChar().
+            p_str.append_raw_nz(b"}\0");
+            p_str.buf.pop();
             if p_str.e_err != 0 {
+                if p_str.e_err & (JSTRING_OOM | JSTRING_TOODEEP | JSTRING_MALFORMED) == 0 {
+                    // json.c:5276-5286: the "}" is appended while `pStr->pCtx` still is the
+                    // context of the last xStep call, so a refused growth (JSTRING_ERR) reports
+                    // TOOBIG to that context and the final result stays NULL (jsonReturnString
+                    // has nothing to report).
+                    return Ok(RuntimeValue::null());
+                }
                 return Err(p_str.result_error());
             }
             if p_str.buf.first() != Some(&b'{') {
