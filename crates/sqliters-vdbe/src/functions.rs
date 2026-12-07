@@ -834,14 +834,14 @@ fn eval_scalar_function_plain(
                     if *r > 0.0 { "9.0e+999" } else { "-9.0e+999" }.to_owned()
                 }
                 Value::Real(r) => format_sqlite_real(*r),
-                Value::Text(s) => {
-                    let before_nul = s.split('\0').next().unwrap_or("");
-                    format!("'{}'", before_nul.replace('\'', "''"))
-                }
-                Value::RawText(b) => {
-                    let s = String::from_utf8_lossy(b);
-                    let before_nul = s.split('\0').next().unwrap_or("");
-                    format!("'{}'", before_nul.replace('\'', "''"))
+                // func.c:1176 sqlite3QuoteValue: sqlite3_str_appendf(pStr, "%Q", zArg) in a
+                // StrAccum limited to SQLITE_LIMIT_LENGTH (printfTempBuf, printf.c:163-172)
+                v @ (Value::Text(_) | Value::RawText(_)) => {
+                    let lim = usize::try_from(ctx.effective_length_limit()).unwrap_or(0);
+                    match crate::printf::sqlite_printf_limited(b"%Q", std::slice::from_ref(v), lim) {
+                        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                        Err(_) => return Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big")),
+                    }
                 }
                 Value::Blob(b) => {
                     let mut hex = String::with_capacity(b.len() * 2 + 3);

@@ -504,7 +504,14 @@ pub(crate) fn eval_text_register(
             out.flags = MEM_STR;
         } else if name.eq_ignore_ascii_case("quote") || name.eq_ignore_ascii_case("unistr_quote") {
             let Some(bytes) = value_text_register(arg) else { return Some(Ok(out)); };
-            out.z = crate::printf::quote_text_bytes(&bytes, name.eq_ignore_ascii_case("unistr_quote"));
+            // func.c:1176/1321: "%Q"/"%#Q" in a StrAccum limited to SQLITE_LIMIT_LENGTH
+            let fmt: &[u8] = if name.eq_ignore_ascii_case("unistr_quote") { b"%#Q" } else { b"%Q" };
+            out.z = match crate::printf::sqlite_printf_limited(
+                fmt, &[Value::RawText(bytes.to_vec())], limit_length.max(0) as usize,
+            ) {
+                Ok(z) => z,
+                Err(_) => return Some(Err(too_big())),
+            };
             out.flags = MEM_STR;
         } else if name.eq_ignore_ascii_case("octet_length") {
             let zeroes = if arg.flags & MEM_ZERO != 0 { arg.n_zero.max(0) } else { 0 };
@@ -547,7 +554,7 @@ fn numeric_double(v: &Value) -> Option<f64> {
 }
 
 /// The text of `quote(X)` / `unistr_quote(X)` (`sqlite3QuoteValue`).
-fn quote_value(v: &Value, escape: bool, enc: TextEncoding) -> Result<Vec<u8>> {
+fn quote_value(v: &Value, escape: bool, enc: TextEncoding, limit: usize) -> Result<Vec<u8>> {
     Ok(match v {
         Value::Null => b"NULL".to_vec(),
         Value::Integer(i) => i.to_string().into_bytes(),
@@ -574,7 +581,8 @@ fn quote_value(v: &Value, escape: bool, enc: TextEncoding) -> Result<Vec<u8>> {
         Value::Text(_) | Value::RawText(_) => {
             let fmt: &[u8] = if escape { b"%#Q" } else { b"%Q" };
             let _ = enc;
-            crate::printf::sqlite_printf(fmt, std::slice::from_ref(v)).map_err(|_| too_big())?
+            // func.c:1321: sqlite3StrAccumInit(&str, db, 0, 0, aLimit[SQLITE_LIMIT_LENGTH])
+            crate::printf::sqlite_printf_limited(fmt, std::slice::from_ref(v), limit).map_err(|_| too_big())?
         }
     })
 }
@@ -1175,7 +1183,7 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
             unistr_bytes(&full, false).map(text_value)
         }
         "QUOTE" | "UNISTR_QUOTE" if args.len() == 1 => {
-            quote_value(&args[0], upper == "UNISTR_QUOTE", enc).map(text_value)
+            quote_value(&args[0], upper == "UNISTR_QUOTE", enc, usize::try_from(ctx.effective_length_limit()).unwrap_or(0)).map(text_value)
         }
         _ => return None,
     })
