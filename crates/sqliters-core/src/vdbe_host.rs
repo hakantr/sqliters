@@ -1023,6 +1023,10 @@ impl VdbeHost for MachineHost<'_> {
         r
     }
 
+    fn c_expire_stamp(&self, btree_mask: u32) -> Option<u64> {
+        Some(self.inner.db_set.c_expire_stamp(btree_mask))
+    }
+
     /// `sqlite3ExpirePreparedStatements(db, iCode)` (OP_Expire with P1 0)
     fn expire_prepared_statements(&mut self, advisory: bool) {
         if advisory {
@@ -1192,6 +1196,9 @@ impl WriteHost<'_, '_> {
             let mx = slot.btree.as_ref().map_or(0, |bt| bt.pager().page_count());
             (slot.name.clone(), mx)
         };
+        // "sqlite3ExpireStmtsUsingSchema(db, iDb, p)" (vdbe.c:7452): the statements that use
+        // this schema are expired; this one is not (OP_ParseSchema clears its own flag)
+        self.ctx.inner.db_set.c_expire_stmts_using_schema(i_db);
         // "if( pDb->pBt==0 ){ assert( iDb==1 ); DbSetProperty(db, 1, DB_SchemaLoaded); rc =
         // SQLITE_OK; goto error_out; }": the temp database before it is opened
         let has_bt = self.ctx.inner.db_set.slot(DatabaseId(i_db)).is_some_and(|s| s.btree.is_some());
@@ -1900,6 +1907,10 @@ impl VdbeHost for WriteHost<'_, '_> {
             "rtree" | "rtree_i32" => i_col == 0,
             _ => false,
         }
+    }
+
+    fn c_expire_stamp(&self, btree_mask: u32) -> Option<u64> {
+        Some(self.ctx.inner.db_set.c_expire_stamp(btree_mask))
     }
 
     fn has_update_hook(&self) -> bool {

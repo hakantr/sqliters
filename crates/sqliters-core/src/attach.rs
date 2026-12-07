@@ -130,13 +130,18 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
 
     let mut new_bt = match open_res {
         Ok(bt) => bt,
-        Err(e) if e.code == ErrorCode::CantOpen => {
-            return Err(SqliteError::new(
-                ErrorCode::CantOpen,
-                format!("unable to open database: {z_file}"),
-            ));
+        Err(e) => {
+            // attach.c:276-286: "if( rc ){ ... sqlite3ResetAllSchemasOfConnection(db); ... }"
+            // after sqlite3BtreeOpen failed (the error paths before it, attach.c:175-190, do not)
+            ctx.inner.db_set.c_reset_all_schemas();
+            if e.code == ErrorCode::CantOpen {
+                return Err(SqliteError::new(
+                    ErrorCode::CantOpen,
+                    format!("unable to open database: {z_file}"),
+                ));
+            }
+            return Err(e);
         }
-        Err(e) => return Err(e),
     };
 
     new_bt.set_interrupt_flag(Some(Arc::clone(ctx.inner.db_set.interrupt_flag())));
@@ -159,6 +164,7 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
         Ok(s) => s,
         Err(e) => {
             let _ = new_bt.close();
+            ctx.inner.db_set.c_reset_all_schemas(); // attach.c:285
             return Err(e);
         }
     };
@@ -167,6 +173,7 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
     if new_bt.pager().page_count() > 0 {
         if new_bt.encoding() != expected_enc {
             let _ = new_bt.close();
+            ctx.inner.db_set.c_reset_all_schemas(); // attach.c:285
             return Err(SqliteError::new(
                 ErrorCode::Error,
                 "attached databases must use the same text encoding as main database",
@@ -174,6 +181,7 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
         }
     } else if let Err(e) = new_bt.pager_mut().set_encoding(expected_enc) {
         let _ = new_bt.close();
+        ctx.inner.db_set.c_reset_all_schemas(); // attach.c:285
         return Err(e);
     }
 

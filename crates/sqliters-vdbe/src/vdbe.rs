@@ -340,6 +340,13 @@ pub trait VdbeHost {
     fn max_page_count(&self, _i_db: usize) -> Option<u32> {
         None
     }
+    /// The expiry stamp of the connection for a statement that uses the databases in
+    /// `btree_mask`: it changes when `sqlite3ExpirePreparedStatements(db, 0)` ran or
+    /// `sqlite3ExpireStmtsUsingSchema(db, iDb, ...)` ran for one of the databases (vdbeaux.c:5396,
+    /// 5407). `Vdbe::expired` is set for a statement that runs while it changes. `None`: not tracked.
+    fn c_expire_stamp(&self, _btree_mask: u32) -> Option<u64> {
+        None
+    }
     /// `db->xUpdateCallback!=0`
     fn has_update_hook(&self) -> bool {
         false
@@ -1111,6 +1118,9 @@ pub struct Vdbe {
     pub expired_on_reset: bool,
     /// For the host: its expiry sequence number when the execution started.
     pub expire_seq: u64,
+    /// `rewind` ran: the first `exec` records the host's expiry stamp in `expire_stamp`.
+    expire_stamp_unset: bool,
+    expire_stamp: u64,
     /// Executed instructions (`nVmStep`)
     pub n_vm_step: u64,
     /// `nVmStep`, `nProgressLimit` and `db->nProgressOps` of the running `sqlite3VdbeExec` call
@@ -2998,6 +3008,8 @@ impl Vdbe {
             expired: false,
             expired_on_reset: false,
             expire_seq: 0,
+            expire_stamp_unset: true,
+            expire_stamp: 0,
             n_vm_step: 0,
             call_steps: 0,
             n_change: 0,
@@ -3559,6 +3571,7 @@ impl Vdbe {
         self.halted = false;
         self.expired = false;
         self.expired_on_reset = false;
+        self.expire_stamp_unset = true;
         self.n_change = 0;
         // sqlite3VdbeRewind: "p->nFkConstraint = 0"
         self.n_fk_constraint = 0;
@@ -3649,6 +3662,25 @@ impl Vdbe {
         Ok(())
     }
 
+    /// `p->expired==1` as the opcodes of vdbe.c test it (3460 OP_TypeCheck, 4584 OP_OpenRead,
+    /// 5990 OP_Insert, 6152 OP_Delete, 6907/7658 OP_IFindKey). A statement that runs while
+    /// another one (a function it calls) expired the statements of the connection is expired
+    /// (`sqlite3ExpirePreparedStatements` marks every `Vdbe`, the running one too).
+    fn clear_expired<H: VdbeHost>(&mut self, host: &H) {
+        // "p->expired = 0;": the expiry that happened so far is accounted for
+        self.expired = false;
+        if let Some(stamp) = host.c_expire_stamp(self.prog.btree_mask) {
+            self.expire_stamp = stamp;
+        }
+    }
+
+    fn is_expired<H: VdbeHost>(&mut self, host: &H) -> bool {
+        if !self.expired && host.c_expire_stamp(self.prog.btree_mask).is_some_and(|stamp| stamp != self.expire_stamp) {
+            self.expired = true;
+        }
+        self.expired
+    }
+
     /// `sqlite3VdbeExec(p)`: runs until the next result row (`Ok(true)`, `SQLITE_ROW`) or to
     /// the end (`Ok(false)`, `SQLITE_DONE`). On an error the statement has been halted
     /// (`sqlite3VdbeHalt`: its cursors are closed).
@@ -3673,6 +3705,13 @@ impl Vdbe {
     ) -> Result<bool> {
         if self.halted {
             return Ok(false);
+        }
+        if self.expire_stamp_unset {
+            // the statement starts: expiries of the connection from now on expire it
+            self.expire_stamp_unset = false;
+            if let Some(stamp) = host.c_expire_stamp(self.prog.btree_mask) {
+                self.expire_stamp = stamp;
+            }
         }
         self.not_halted = false;
         // A refusal outside the opcode loop (a register setter used by the host) has no
@@ -5044,6 +5083,11 @@ impl Vdbe {
                     let P4::Table(t) = &op.p4 else {
                         return Err(internal("OP_TypeCheck without a table"));
                     };
+                    if self.is_expired(host) {
+                        // "if( p->expired==1 ) goto abort_due_to_expired;" (vdbe.c:3460)
+                        self.schema_mismatch = true;
+                        return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
+                    }
                     let Some(tab) = host.table_info(&t.name) else {
                         return Err(internal("OP_TypeCheck: table not found"));
                     };
@@ -5527,7 +5571,7 @@ impl Vdbe {
                     host.set_cookie(op.p1 as usize, op.p2, op.p3, op.p5)?;
                     if op.p1 == 1 {
                         // Ticket #1644: TEMP schema change expires other VMs, but not self.
-                        self.expired = false;
+                        self.clear_expired(host);
                         self.expired_on_reset = false;
                     }
                 }
@@ -5605,7 +5649,7 @@ impl Vdbe {
                     host.vtab_rename(vt, &name)?;
                     // "p->expired = 0;" (the ALTER TABLE statements of xRename expired every
                     // statement of the connection, this one included)
-                    self.expired = false;
+                    self.clear_expired(host);
                 }
 
                 OP_LoadAnalysis => {
@@ -5640,6 +5684,11 @@ impl Vdbe {
                     if res.is_ok() {
                         self.unpark_cursors(host);
                     }
+                    if z_where.is_none() {
+                        // "sqlite3InitOne(...); db->mDbFlags |= DBFLAG_SchemaChange; p->expired = 0;"
+                        // (vdbe.c:7457: the other statements are expired, this one is not)
+                        self.clear_expired(host);
+                    }
                     res?;
                 }
 
@@ -5667,7 +5716,7 @@ impl Vdbe {
                         reopened = true;
                     }
                     if !reopened {
-                        if self.expired {
+                        if self.is_expired(host) {
                             // "if( p->expired==1 ){ rc = SQLITE_ABORT_ROLLBACK; goto abort_due_to_error; }"
                             return Err(SqliteError::with_extended(516, "abort due to ROLLBACK"));
                         }
@@ -6224,6 +6273,11 @@ impl Vdbe {
                         P4::Table(t) if has_pre || host.has_update_hook() => Some(Arc::clone(t)),
                         _ => None,
                     };
+                    if hook_tab.is_some() && self.is_expired(host) {
+                        // "if( p->expired==1 ) goto abort_due_to_expired;" (vdbe.c:5990)
+                        self.schema_mismatch = true;
+                        return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
+                    }
                     if has_pre && let Some(t) = &hook_tab {
                         // Invoke the pre-update hook, if any
                         if op.p5 & OPFLAG_ISUPDATE == 0 {
@@ -6526,6 +6580,11 @@ impl Vdbe {
                         P4::Table(t) if has_pre || host.has_update_hook() => Some(Arc::clone(t)),
                         _ => None,
                     };
+                    if hook_tab.is_some() && self.is_expired(host) {
+                        // "if( p->expired==1 ) goto abort_due_to_expired;" (vdbe.c:6152)
+                        self.schema_mismatch = true;
+                        return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
+                    }
                     let c = csr!(ci);
                     let bt = btree_of!(c);
                     if hook_tab.is_some() && op.p5 & OPFLAG_SAVEPOSITION != 0 && c.is_table {
@@ -6874,7 +6933,7 @@ impl Vdbe {
                     let P4::Index(x) = &op.p4 else {
                         return Err(internal("OP_IFindKey without P4_INDEX"));
                     };
-                    if self.expired {
+                    if self.is_expired(host) {
                         // abort_due_to_expired
                         self.schema_mismatch = true;
                         return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
