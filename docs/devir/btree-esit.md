@@ -2,6 +2,21 @@
 
 Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, yerel commit'ler, push yok. 1. tur taban `5f7ce207`; 2. tur taban `9ab2214e` (`tek-c-yolu`); 3. tur taban `55b331d4` (`tek-c-yolu`).
 
+# 14. tur (F6.1: crash VFS test6.c, crashsql)
+
+Taban `c9059658`. Ayrıntı ve son sonuçlar "14. tur sonuç" altında.
+
+## 14. tur yapılanlar
+
+- **Crash VFS** `crates/sqliters-tcltest/src/crash.rs` (test6.c portu):
+  - `writeListSync` test6.c:152-298 (pFinal seçimi 175-190, eAction kararları 205-245, çöp sektörler 267-286, `exit(-1)` 291), `writeListAppend` 305, `cfRead/cfWrite/cfTruncate/cfFileSize` 405-466, `cfSync` ad eşleme ve `*` son eki 487-520, SIZE_HINT 553-563, sektör boyutu / aygıt özellikleri küreseller 575-581, io_methods iVersion 2, shm ve kilitler gerçek dosyaya geçer.
+  - Rastgelelik C ile aynı yoldan: `sqliters_types::prng::randomness` (= `sqlite3_randomness`): pFinal için 4 bayt, yazım başına 1 bayt, çöp sektör başına `sectorSize` bayt. Testler akışa değil dağılıma bağlıdır (çocuk süreç her koşuda OS entropisiyle tohumlanır, C ile aynı).
+  - Süreç davranışı: simüle çökme `std::process::exit(-1)` (C `exit(-1)`), ebeveyn `exec` "child process exited abnormally" görür.
+  - Komutlar: `sqlite3_crash_enable`, `sqlite3_crashparams`, `sqlite3_crash_now` (harness.rs `cmd_crash_enable/cmd_crashparams`, `process_devsym_args` paylaşılan ayrıştırıcı; `sqlite3_simulate_device` da onu kullanır).
+  - Kilit geometrisi: `sqlite3_test_control_pending_byte` sonrası sarılan VFS yenilenir (`crash::rebase`): C'de bekleyen bayt küreseldir, burada VFS değeridir.
+- **crashsql** tester.tcl:1752 aynen `TESTER_TCL_PRELUDE`'a eklendi; `crashtest` yeteneği açıldı (test_config.c:405); `btree_set_cache_size` (test3.c:578; çekirdekte `test_btree_set_cache_size`, tek küçük ekleme).
+- **writecrash VFS** (test_devsym.c:365-376, 514-523) `crash.rs` altında; `sqlite3_crash_on_write`, `crash_on_write` (tester.tcl:1843), `unregister_devsim` onu da kaldırır. `exec` artık sinyalle ölen çocuğu Tcl gibi bildirir: "child killed: SIGABRT" (TclCleanupChildren; `tcl_signal_msg`).
+
 # 10. tur (F2.12: 33 trunk commits, uzunluk sınırı envanterinin kapanışı, Y-38)
 
 Taban `5414f6e0` (`tek-c-yolu`, referans b5cfd9aa).

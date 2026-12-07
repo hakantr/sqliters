@@ -600,3 +600,243 @@ impl VfsFile for CrashFile {
         self.real(|f| Ok(f.is_readonly())).unwrap_or(false)
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The "writecrash" VFS of test_devsym.c (writecrashOpen / writecrashWrite, test_devsym.c:349-420):
+// every call goes to the real file, except that the N-th xWrite after `sqlite3_crash_on_write N`
+// calls abort(). Nothing is buffered: the real file keeps every earlier write.
+
+/// `g.nWriteCrash`.
+static WRITE_CRASH: Mutex<i32> = Mutex::new(0);
+
+static WRITECRASH_VFS: Mutex<Option<Arc<WriteCrashVfs>>> = Mutex::new(None);
+
+/// The "writecrash" VFS, once `sqlite3_crash_on_write` registered it.
+pub fn writecrash_current() -> Option<Arc<WriteCrashVfs>> {
+    WRITECRASH_VFS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// `devsym_crash_on_write(nWrite)`: registers the VFS on first use (the caller adds the name to
+/// its VFS list when this returns true) and sets the countdown.
+pub fn crash_on_write(n_write: i32, orig: impl FnOnce() -> Arc<dyn Vfs>) -> bool {
+    let mut slot = WRITECRASH_VFS.lock().unwrap_or_else(|e| e.into_inner());
+    let registered = slot.is_none();
+    if registered {
+        *slot = Some(Arc::new(WriteCrashVfs { orig: Mutex::new(orig()) }));
+    }
+    *WRITE_CRASH.lock().unwrap_or_else(|e| e.into_inner()) = n_write;
+    registered
+}
+
+/// `devsym_unregister()`: the "writecrash" VFS goes away.
+pub fn writecrash_unregister() {
+    *WRITECRASH_VFS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The lock geometry changed: see [`rebase`].
+pub fn writecrash_rebase(orig: Arc<dyn Vfs>) {
+    if let Some(vfs) = writecrash_current() {
+        *vfs.orig.lock().unwrap_or_else(|e| e.into_inner()) = orig;
+    }
+}
+
+pub struct WriteCrashVfs {
+    orig: Mutex<Arc<dyn Vfs>>,
+}
+
+impl WriteCrashVfs {
+    fn orig(&self) -> Arc<dyn Vfs> {
+        Arc::clone(&self.orig.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Vfs for WriteCrashVfs {
+    fn name(&self) -> &str {
+        "writecrash"
+    }
+
+    fn lock_geometry(&self) -> LockGeometry {
+        self.orig().lock_geometry()
+    }
+
+    fn max_pathname(&self) -> usize {
+        self.orig().max_pathname()
+    }
+
+    fn temporary_directory_writable(&self, path: &Path) -> bool {
+        self.orig().temporary_directory_writable(path)
+    }
+
+    fn open(&self, path: Option<&Path>, flags: OpenFlags) -> Result<Box<dyn VfsFile>> {
+        Ok(Box::new(WriteCrashFile { real: self.orig().open(path, flags)? }))
+    }
+
+    fn delete(&self, path: &Path, sync_dir: bool) -> Result<()> {
+        self.orig().delete(path, sync_dir)
+    }
+
+    fn delete_existing(&self, path: &Path, sync_dir: bool) -> Result<()> {
+        self.orig().delete_existing(path, sync_dir)
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool> {
+        self.orig().exists(path)
+    }
+
+    fn full_pathname(&self, path: &Path) -> Result<PathBuf> {
+        self.orig().full_pathname(path)
+    }
+
+    fn randomness(&self, buf: &mut [u8]) {
+        self.orig().randomness(buf);
+    }
+
+    fn sleep(&self, microseconds: u64) {
+        self.orig().sleep(microseconds);
+    }
+
+    fn current_time_int64(&self) -> i64 {
+        self.orig().current_time_int64()
+    }
+}
+
+struct WriteCrashFile {
+    real: Box<dyn VfsFile>,
+}
+
+impl VfsFile for WriteCrashFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
+        self.real.read_at(buf, offset)
+    }
+
+    /// `writecrashWrite`.
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        {
+            let mut n = WRITE_CRASH.lock().unwrap_or_else(|e| e.into_inner());
+            if *n > 0 {
+                *n -= 1;
+                if *n == 0 {
+                    std::process::abort();
+                }
+            }
+        }
+        self.real.write_at(buf, offset)
+    }
+
+    fn truncate(&self, size: u64) -> Result<()> {
+        self.real.truncate(size)
+    }
+
+    fn sync(&self, flags: SyncFlags) -> Result<()> {
+        self.real.sync(flags)
+    }
+
+    fn file_size(&self) -> Result<u64> {
+        self.real.file_size()
+    }
+
+    fn lock(&self, level: LockLevel) -> Result<()> {
+        self.real.lock(level)
+    }
+
+    fn unlock(&self, level: LockLevel) -> Result<()> {
+        self.real.unlock(level)
+    }
+
+    fn check_reserved_lock(&self) -> Result<bool> {
+        self.real.check_reserved_lock()
+    }
+
+    fn lock_level(&self) -> LockLevel {
+        self.real.lock_level()
+    }
+
+    fn lock_state_for_diagnostics(&self) -> Result<Option<LockLevel>> {
+        self.real.lock_state_for_diagnostics()
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.real.close()
+    }
+
+    fn open_wal_shm(&self) -> Result<WalShm> {
+        self.real.open_wal_shm()
+    }
+
+    fn open_wal_shm_with_options(&self, options: ShmOpenOptions) -> Result<WalShm> {
+        self.real.open_wal_shm_with_options(options)
+    }
+
+    fn supports_wal_shm(&self) -> bool {
+        self.real.supports_wal_shm()
+    }
+
+    fn lock_readonly_wal_exclusive(&self, shm: &WalShm) -> Option<Result<()>> {
+        self.real.lock_readonly_wal_exclusive(shm)
+    }
+
+    /// `writecrash_io_methods.iVersion`.
+    fn io_methods_version(&self) -> i32 {
+        2
+    }
+
+    fn persist_wal_mode(&self, mode: &mut i32) -> Option<Result<()>> {
+        self.real.persist_wal_mode(mode)
+    }
+
+    fn powersafe_overwrite_mode(&self, mode: &mut i32) -> Option<Result<()>> {
+        self.real.powersafe_overwrite_mode(mode)
+    }
+
+    fn notify_sync(&self, super_journal: Option<&Path>) -> Result<()> {
+        self.real.notify_sync(super_journal)
+    }
+
+    fn notify_commit_phase_two(&self) -> Result<()> {
+        self.real.notify_commit_phase_two()
+    }
+
+    fn has_moved(&self) -> Result<bool> {
+        self.real.has_moved()
+    }
+
+    fn vfs_name_stack(&self) -> Option<String> {
+        self.real.vfs_name_stack()
+    }
+
+    fn temp_filename(&self) -> Option<String> {
+        self.real.temp_filename()
+    }
+
+    fn mmap_size(&self, new_limit: i64) -> Result<Option<i64>> {
+        self.real.mmap_size(new_limit)
+    }
+
+    fn set_chunk_size(&self, size: u32) -> Result<()> {
+        self.real.set_chunk_size(size)
+    }
+
+    fn size_hint(&self, size: u64) -> Result<()> {
+        self.real.size_hint(size)
+    }
+
+    fn file_control_int(&self, op: i32, arg: &mut i32) -> Option<Result<()>> {
+        self.real.file_control_int(op, arg)
+    }
+
+    fn pragma_file_control(&self, name: &str, value: Option<&str>) -> Result<Option<String>> {
+        self.real.pragma_file_control(name, value)
+    }
+
+    fn device_characteristics(&self) -> u32 {
+        self.real.device_characteristics()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.real.sector_size()
+    }
+
+    fn is_readonly(&self) -> bool {
+        self.real.is_readonly()
+    }
+}

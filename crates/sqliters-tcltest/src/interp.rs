@@ -5742,7 +5742,22 @@ impl<'scope> TclInterp<'scope> {
         if !keep_newline && result.ends_with('\n') {
             result.pop();
         }
-        if abnormal && !has_err {
+        // (TclCleanupChildren: a child killed by a signal reports "child killed: " and
+        // Tcl_SignalMsg(); a nonzero exit without error output "child process exited abnormally")
+        #[cfg(unix)]
+        let signal = {
+            use std::os::unix::process::ExitStatusExt;
+            output.status.signal()
+        };
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        if let Some(signal) = signal {
+            if !result.is_empty() {
+                result.push('\n');
+            }
+            result.push_str("child killed: ");
+            result.push_str(tcl_signal_msg(signal));
+        } else if abnormal && !has_err {
             if !result.is_empty() {
                 result.push('\n');
             }
@@ -6788,5 +6803,25 @@ fn list_rep(src: Option<&Rep>) -> Rep {
     match src {
         Some(Rep::Str | Rep::Lit) => Rep::Str,
         _ => Rep::List,
+    }
+}
+
+/// `Tcl_SignalMsg` (tclPosixStr.c).
+fn tcl_signal_msg(signal: i32) -> &'static str {
+    match signal {
+        1 => "hangup",
+        2 => "interrupt",
+        3 => "quit signal",
+        4 => "illegal instruction",
+        5 => "trace trap",
+        6 => "SIGABRT",
+        7 => "bus error",
+        8 => "arithmetic exception",
+        9 => "kill signal",
+        11 => "segmentation violation",
+        13 => "write on pipe with no readers",
+        14 => "alarm clock",
+        15 => "software termination signal",
+        _ => "unknown signal",
     }
 }

@@ -533,6 +533,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_crash_enable", "sqlite3_crash_enable"),
     ("sqlite3_crashparams", "sqlite3_crashparams"),
     ("sqlite3_crash_now", "sqlite3_crash_now"),
+    ("sqlite3_crash_on_write", "sqlite3_crash_on_write"),
     ("test_sqlite3_log", "test_sqlite3_log"),
     ("test_wal_recovery_alloc_fail", "test_wal_recovery_alloc_fail"),
     ("test_wal_checkpoint_alloc_fail", "test_wal_checkpoint_alloc_fail"),
@@ -2698,6 +2699,7 @@ pub(crate) fn set_pending_byte_str(host: &SharedHost, raw: &str) -> Result<u64, 
         max_pathname: 512,
     });
     crate::crash::rebase(Arc::clone(&h.disk_vfs) as Arc<dyn Vfs>);
+    crate::crash::writecrash_rebase(Arc::clone(&h.disk_vfs) as Arc<dyn Vfs>);
     Ok(old)
 }
 
@@ -3311,6 +3313,21 @@ fn dispatch_host_builtin(
         "sqlite3_simulate_device" => cmd_simulate_device(host, args),
         "sqlite3_crash_enable" => cmd_crash_enable(host, invoked_name, args),
         "sqlite3_crashparams" => cmd_crashparams(args),
+        "sqlite3_crash_on_write" => {
+            // test6.c writeCrashObjCmd -> devsym_crash_on_write()
+            let [n_write] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} NWRITE\"")));
+            };
+            let n_write = parse_tcl_int(n_write)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{n_write}\"")))?;
+            let mut h = host.borrow_mut();
+            let orig = h.disk_vfs();
+            if crate::crash::crash_on_write(n_write, || orig) {
+                h.register_vfs_name("writecrash", false);
+            }
+            Ok(String::new())
+        }
         "sqlite3_crash_now" => {
             // test6.c crashNowCmd: writeListSync(0, 1) never returns
             if !args.is_empty() {
@@ -3327,7 +3344,8 @@ fn dispatch_host_builtin(
             }
             let mut h = host.borrow_mut();
             h.named_vfs.remove("devsym");
-            h.vfs_order.retain(|n| n != "devsym");
+            h.vfs_order.retain(|n| n != "devsym" && n != "writecrash");
+            crate::crash::writecrash_unregister();
             Ok(String::new())
         }
         "test_sqlite3_log" => cmd_test_sqlite3_log(host, invoked_name, args),
@@ -5029,6 +5047,9 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
             Some("apndvfs") if h.apnd_vfs.is_some() => h.apnd_vfs.clone().expect("checked"),
             Some("crash") if crate::crash::current().is_some() => {
                 crate::crash::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
+            }
+            Some("writecrash") if crate::crash::writecrash_current().is_some() => {
+                crate::crash::writecrash_current().map(|v| v as Arc<dyn Vfs>).expect("checked")
             }
             Some(name) => h.named_vfs.get(name).map(|vfs| vfs.clone() as Arc<dyn Vfs>)
                 .ok_or_else(|| TclControl::Error(format!("no such vfs: {name}")))?,
@@ -7532,6 +7553,9 @@ fn cmd_superlock(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> 
             Some("apndvfs") if h.apnd_vfs.is_some() => h.apnd_vfs.clone().expect("checked"),
             Some("crash") if crate::crash::current().is_some() => {
                 crate::crash::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
+            }
+            Some("writecrash") if crate::crash::writecrash_current().is_some() => {
+                crate::crash::writecrash_current().map(|v| v as Arc<dyn Vfs>).expect("checked")
             }
             Some(n) => match h.named_vfs.get(n) {
                 Some(v) => v.clone() as Arc<dyn Vfs>,
@@ -14240,6 +14264,52 @@ proc crashsql {args} {
   lappend r $msg
 }
 
+proc crash_on_write {args} {
+
+  set nArg [llength $args]
+  if {$nArg<2 || $nArg%2} {
+    error "bad args: $args"
+  }
+  set zSql [lindex $args end]
+  set nDelay [lindex $args end-1]
+
+  set devchar {}
+  for {set ii 0} {$ii < $nArg-2} {incr ii 2} {
+    set opt [lindex $args $ii]
+    switch -- [lindex $args $ii] {
+      -devchar {
+        set devchar [lindex $args [expr $ii+1]]
+      }
+
+      default { error "unrecognized option: $opt" }
+    }
+  }
+
+  set f [open crash.tcl w]
+  puts $f "sqlite3_crash_on_write $nDelay"
+  puts $f "sqlite3_test_control_pending_byte $::sqlite_pending_byte"
+  puts $f "sqlite3 db test.db -vfs writecrash"
+  puts $f "db eval {$zSql}"
+  puts $f "set {} {}"
+
+  close $f
+  set r [catch {
+    exec [info nameofexec] crash.tcl >@stdout
+  } msg]
+
+  # Windows/ActiveState TCL returns a slightly different
+  # error message.  We map that to the expected message
+  # so that we don't have to change all of the test
+  # cases.
+  if {$::tcl_platform(platform) eq "windows"} {
+    if {$msg=="child killed: unknown signal"} {
+      set msg "child process exited abnormally"
+    }
+  }
+
+  lappend r $msg
+}
+
 proc do_select_test {name sql result} {
   uplevel [list doPassiveTest 0 $name $sql [list 0 [list {*}$result]]]
 }
@@ -14909,6 +14979,9 @@ fn api_open_impl(
             Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
             Some("crash") if crate::crash::current().is_some() => {
                 crate::crash::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
+            }
+            Some("writecrash") if crate::crash::writecrash_current().is_some() => {
+                crate::crash::writecrash_current().map(|v| v as Arc<dyn Vfs>).expect("checked")
             }
             Some(n) => match h.named_vfs.get(n) {
                 Some(v) => v.clone() as Arc<dyn Vfs>,
