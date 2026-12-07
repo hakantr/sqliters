@@ -2447,7 +2447,7 @@ impl Fts5Table {
             if !b_error || cmd.eq_ignore_ascii_case("deletemerge") {
                 // (C applies the value to the in-memory configuration first)
                 let ok =
-                    crate::fts5_index::config_set_value(&mut state.index.config, cmd, &rank_val)?;
+                    crate::fts5_index::config_set_value(&mut state.index.config, cmd, &rank_val, true)?;
                 if !ok {
                     b_error = true;
                 }
@@ -2471,6 +2471,8 @@ impl Fts5Table {
         ctx: &mut dyn VTabHostContext,
     ) -> Result<()> {
         state.b_totals_valid = false;
+        // fts5_storage.c:877: pick up the cookie another connection may have advanced
+        state.index.read_cookie(ctx)?;
         let db_q = quote_ident(ctx.db_name());
         let data_q = quote_ident(&state.shadows.data);
         let idx_q = quote_ident(&state.shadows.idx);
@@ -2492,7 +2494,9 @@ impl Fts5Table {
                 .map_err(rc_only)?;
         }
         // Reinitialize the %_data table. This call creates the initial structure and
-        // averages records.
+        // averages records. The cookie value is incremented first so that the new
+        // structure record contains a new cookie value (fts5_storage.c:904).
+        state.index.config.i_cookie = state.index.config.i_cookie.wrapping_add(1);
         state.index.reinit(ctx)?;
         state.storage_config_value(ctx, "version", None, i64::from(FTS5_CURRENT_VERSION))
     }

@@ -1649,7 +1649,7 @@ impl Fts5Index {
             if zk.eq_ignore_ascii_case("version") {
                 i_version = v.to_integer_lossy() as i32;
             } else {
-                let _ = config_set_value(&mut self.config, &zk, v);
+                let _ = config_set_value(&mut self.config, &zk, v, false);
             }
         }
         if i_version != FTS5_CURRENT_VERSION && i_version != FTS5_CURRENT_VERSION_SECUREDELETE {
@@ -1839,7 +1839,15 @@ impl Fts5Index {
 }
 
 /// `sqlite3Fts5ConfigSetValue`: returns `Ok(false)` for a bad key or value (`*pbBadkey`).
-pub(crate) fn config_set_value(cfg: &mut IndexConfig, key: &str, val: &Value) -> Result<bool> {
+///
+/// `has_badkey_out` is `pbBadkey!=0`: false when the value is read back from %_config
+/// (`sqlite3Fts5ConfigLoad`), true for a user setting.
+pub(crate) fn config_set_value(
+    cfg: &mut IndexConfig,
+    key: &str,
+    val: &Value,
+    has_badkey_out: bool,
+) -> Result<bool> {
     // sqlite3_value_numeric_type(pVal)==SQLITE_INTEGER -> sqlite3_value_int(pVal)
     let int_val = |v: &Value| -> Option<i32> {
         match v {
@@ -1919,6 +1927,12 @@ pub(crate) fn config_set_value(cfg: &mut IndexConfig, key: &str, val: &Value) ->
         let b = int_val(val).unwrap_or(-1);
         if b < 0 {
             ok = false;
+        } else if b > 0 && cfg.contentless_delete && has_badkey_out {
+            // fts5_config.c:1030: secure-delete may not be enabled on a contentless_delete=1 table
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "'secure-delete' may not be used with a contentless_delete=1 table",
+            ));
         } else {
             cfg.secure_delete = b != 0;
         }
@@ -5184,6 +5198,25 @@ impl Fts5Index {
         } else {
             Err(SqliteError::new(ErrorCode::Error, "SQL logic error"))
         }
+    }
+
+    /// `sqlite3Fts5IndexReadCookie` (fts5_index.c:8127): reads the cookie from the first four
+    /// bytes of the structure record into `pConfig->iCookie`; a missing record, a value that
+    /// is not a blob / text, or one shorter than four bytes leaves it unmodified.
+    pub(crate) fn read_cookie(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        let row = ctx.shadow_get_rowid(&self.data_tbl, FTS5_STRUCTURE_ROWID)?;
+        let bytes: Option<&[u8]> = match row.as_ref().and_then(|r| r.get(1)) {
+            Some(Value::Blob(b)) => Some(b),
+            Some(Value::Text(s)) => Some(s.as_bytes()),
+            Some(Value::RawText(b)) => Some(b),
+            _ => None,
+        };
+        if let Some(b) = bytes
+            && b.len() >= 4
+        {
+            self.config.i_cookie = i32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        Ok(())
     }
 
     /// `sqlite3Fts5IndexLoadConfig`.
