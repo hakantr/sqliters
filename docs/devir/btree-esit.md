@@ -749,3 +749,53 @@ koşusunda diğer paketler feature'ları açar (birleşme), testler geçer. `--f
 (`fts5_rebuild_delete_all_external_content_512`, üç `main_*_one_shot_prepare_lifecycle`, `file_without_rowid_update_and_replace_in_place_512`);
 aynı 5, R36'dan önceki taban (67f14ef0, `b89f39a0^`) ile de düşüyor: R36 kaynaklı değil (kalan feature'lar workspace
 koşusunda açılıyor, ilk dördü d27 listesinde). Düzeltilecek kod yok; tek paket koşusu için `--features fts5,rtree` kullanılır.
+
+## 2. Sub-journal okuma yolu (commit 58b37edc)
+
+C karar tablosu (pager.c):
+
+| C yeri | karar | port |
+|---|---|---|
+| 3485-3591 `pagerPlaybackSavepoint` | önce ana günlükte `iOffset`ten sona, sonra `sjfd`de `iSubRec..nSubRec` kayıtları; `pDone` ile her sayfa bir kez; `pgno>dbSize(nOrig)` atlanır | `apply_subsavepoint_undo`: ana günlük kısmı `tx_journal_end` (kayıt sonu >= `journal_off`+kayıt boyu) sırasıyla; sub-journal kısmı `sjfd.read_at` ile kayıt kayıt, `done` kümesi |
+| 3527 `pSavepoint && !pagerUseWal` | WAL'de ana günlük kısmı yok | `if !wal` |
+| 3571-3578 | `pSavepoint` NULL (işlem savepoint'i) ise sub-journal okunmaz | `is_tx_slot` (`index < transaction_savepoint`) |
+| 7160 `pagerUseWal \|\| isOpen(jfd)` | `journal_mode=OFF`'ta jfd açılmaz: playback yok, `dbSize` kalır | `skip_playback` artık her OFF'ta (önceden yalnız özel geçici + OFF) |
+| 4629-4664 `subjournalPage` | OFF'ta kayıt yazılmaz ama `nSubRec++` ve `addToSavepointBitvecs` olur | `subjournal_write` OFF'ta döner, `subjournal_note` sayacı artırır, kümeler güncellenir (zaten böyleydi) |
+| 4658-4661 `addToSavepointBitvecs` | bit TÜM savepoint'lerde atılır | `pager_write`/`subjournal_page_if_required`/NOCONTENT: tüm slotlara `saved_pages.insert` |
+| 7136-7139 | bırakılan savepoint'in `pInSavepoint`i yok edilir (üst savepoint zaten tüm bitleri taşır) | `release_subsavepoint` birleştirme yapmıyor, yalnız atıyor |
+
+Kaldırılan ikinci kopya: `SubsavepointSlot.saved_pages` artık `FastPgnoMap<()>` (yalnız küme), `saved_seq` ve "iç görüntüleri üst slota katla"
+mantığı silindi (C'de sjfd kayıtları rollback'te kısaltılmaz, iç savepoint kayıtları `iSubRec` arkasında kalır ve sonraki rollback'te
+yeniden oynatılır; bu kendiliğinden C'nin davranışı). Ana günlük görüntüsü hâlâ `tx_preimages`'ten (Kapsam bulgusu 1).
+`journal_mode=OFF` + ROLLBACK TO artık sayfaları geri yüklemiyor (C: jfd kapalı; savepoint-13.4 yalnız tam ROLLBACK'i dener).
+
+## 3. journal_mode=MEMORY: yapılmadı, neden
+
+`tx_preimages` (+ `tx_journal_end`) okuyucuları: (a) canlı rollback `rollback_internal` (lib.rs ~7033-7101: sayfaları db dosyasına yazar,
+`tx_journal_end > journal_hdr` ile senkron sınırı denetler, önbellekteki sayfalara görüntüyü kopyalar), (b) savepoint playback ana günlük
+kısmı (yukarıdaki), (c) `pending_byte_copy.early_truncate` yazımı (~6395), (d) pager birim testleri (10131-10208). C'de üçü de `jfd`den
+`pager_playback_one_page` ile okur (jfd: dosya ya da `sqlite3MemJournalOpen`). Port'ta kayıt okuma kodu yalnız sıcak-günlük yolunda
+(`replay_hot_journal_sections`, dosya yoluna ve kilitlere bağlı) var; canlı rollback onu kullanmıyor. `tx_preimages`'ı kaldırmak =
+canlı rollback'i (senkron sınırı, `db_file_modified`, sayfa 1 `dbFileVers`, bellek veritabanı, özel geçici, backup yayınları) bu ortak
+`pager_playback`a taşımak: ayrı, büyük bir iş (bkz. Kapsam bulgusu 1); bu turda başlatılmadı.
+
+## 4. Y-45 / Y-14 backup.c sayfa boyutu değişimi (commit 9784bdbd)
+
+Bulgu: fark `backup.c` yolunda değil, vacuum.c:286-287 ve `sqlite3PagerSetPagesize`te. C `sqlite3BtreeSetPageSize(pTemp, pMain sayfa boyutu)` ve
+sonra `(nextPagesize)` olmak üzere iki çağrı yapar; her `sqlite3PcacheSetPageSize` yeni önbelleği ESKİ sayfa boyutuyla
+`numberOfCachePages` hesabıyla boyutlandırır (pcache.c, `sqlite3GlobalConfig.pcache2.xCachesize(pNew, numberOfCachePages(pCache))`, sonra
+`szPage = szPage`). Port tek çağrı yapıyor ve önbelleği tembel (`pcache_sync_page_size`, ilk fetch'te) eşliyordu: geçici veritabanının
+önbelleği yanlış sayfa boyutuyla hesaplanıp C'deki taşmalar olmuyordu. Ölçüm (testvfs, `ref-p/y45/t2.test`: 2048'lik veritabanı,
+600 satır, `btree_set_cache_size 10`, `PRAGMA page_size=512; VACUUM`):
+
+| | C | port önce | port sonra |
+|---|---|---|---|
+| anon (geçici dosya) yazma | 1275 | 0 | 1275 |
+| test.db yazma | 321 | 319 | 321 |
+| test.db-journal yazma / sync | 614 / 2 | 614 / 2 | 614 / 2 |
+
+`PRAGMA cache_size=10; page_size=512; VACUUM`: sync 52/52, anon 1397/1397, test.db 321/321 (önce 319). Kalan: tek bir geçici sayfanın
+(176128) yazılma yeri 940 satır geç (C 342. satır, port 1282); 4096'ya büyütmede (`cache_size=10`) C 194 test.db yazması, port 195 ve
+bir anon yazma yeri farklı (`ref-p/y45/c|r` karşılaştırmaları). Çökme VFS'li 48/46 senaryosu bu ağaçta yeniden üretilemedi
+(testvfs ile sync sayıları eşit); `backup_write_page`/`backup_finalize` yeniden yazımı gerekmedi, ama `backup_finalize` hâlâ kaynak sayfaları
+bellekte birleştiriyor (kapsam bulgusu 2).
