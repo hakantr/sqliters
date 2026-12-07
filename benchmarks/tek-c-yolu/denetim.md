@@ -416,3 +416,16 @@ Dondurulmuş ikili `bin/r24-6da44b9`; 451 Tcl dosyası (R22'nin 271 dosyalık li
 - CLI betikleri d26 ile aynı.
 - `cargo test` (R24, son kod commit'inden sonra): d26'nın 63 adı.
 - Birleştirildi: `271889f`.
+
+### Birleştirme doğrulaması koord-m10 (`61d370e`: d26 + `btree-esit` R20/R22/R24 + `y13` R19/R21/R23, 2026-12-07)
+
+Tam koşu, referans `b5cfd9aa`.
+
+- **`cargo test`** (506 sn): 63, d26 ile aynı adlar (yalnız libversion doc-test'inin satır numarası 93 → 94).
+- **Tcl** (4998 sn, JOBS=8): C ile tam eşit 1035 dosya (d26: 1019). Sınıflar: eşit 1199, bilinçli sapma 2, kapsam eksik 81, fark 262 (d26: 278). d26'ya göre 19 dosya iyileşti. Kötüleşen tek dosya rtreedoc3 (zaman aşımı; R26'nın Tcl liste düzeltmesiyle tek başına 213 sn).
+- **CLI betikleri:** if.sql düzeldi (3 → 0 hata). misc003'te 1 → 2 hata: iç içe CREATE INDEX içeren CREATE TABLE AS. R27'de düzeldi (a98d9c9, OP_ParseSchema yalnız WHERE'in seçtiği satırları okur).
+
+### Birleştirme doğrulaması: `y13` R25 (`a7ba0b6d`, S3b) ve R27 (`722a6d82`)
+
+- **R25:** Tcl `ref-y-1` (339 dosya) d26'ya göre 0 kötü, 19 iyi (bestindex6/B/E/H, returningfault, hook, schemareset, tkt3718, eval, progress, e_blobclose, fts5aa …). Tam `cargo test`'te 63 tekil ad, koord-m10 ile aynı; ham "FAILED" satır sayısı 71, yinelenen adlarla. Birleştirildi: `9f16ee2`.
+- **R27:** 339 dosya ve 48 WAL dosyası R25 ile aynı; `cargo test` 63; CLI'de misc003 0 hata, misc004 11 → 9. Birleştirildi: `50b88ec`.
