@@ -18,6 +18,9 @@ pub const SQLITE_ERROR: i32 = 1;
 pub const SQLITE_SCHEMA: i32 = 17;
 
 /// `SQLITE_SESSION_OBJCONFIG_SIZE`, `SQLITE_SESSION_OBJCONFIG_ROWID`
+/// `SESSION_MAX_BUFFER_SZ` (line 1434)
+pub const SESSION_MAX_BUFFER_SZ: i64 = 0x7FFF_FF00 - 1;
+
 pub const SQLITE_SESSION_OBJCONFIG_SIZE: i32 = 1;
 pub const SQLITE_SESSION_OBJCONFIG_ROWID: i32 = 2;
 
@@ -1358,6 +1361,11 @@ impl SessionState {
                                     session_append_delete(&mut buf, b_patchset, p, n_col, &ab_pk);
                                 }
                             }
+                        }
+                        // sessionBufferGrow() (line 1433): a buffer never grows past
+                        // SESSION_MAX_BUFFER_SZ, the limit of sqlite3_realloc64()
+                        if buf.len() as i64 > SESSION_MAX_BUFFER_SZ {
+                            rc = SQLITE_NOMEM;
                         }
                         if rc == SQLITE_OK {
                             rc = match sel.reset() {
