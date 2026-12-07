@@ -4257,7 +4257,10 @@ impl Vfs for OsVfs {
                     sys::windows::win_full_pathname(p)?
                 }
             }
-            None => temp_path.unwrap_or_else(make_temp_file_path),
+            None => match temp_path {
+                Some(p) => p,
+                None => make_temp_file_path()?,
+            },
         };
 
         let delete_on_close = flags.contains(OpenFlags::DELETEONCLOSE) || path.is_none();
@@ -4603,18 +4606,24 @@ fn fill_random_bytes(buf: &mut [u8]) {
     }
 }
 
-fn make_temp_file_path() -> PathBuf {
-    // Prefix "etilqs_" matches SQLITE_TEMP_FILE_PREFIX in sqlite/src/os.h!
-    let mut rnd = [0u8; 10];
-    fill_random_bytes(&mut rnd);
-    let mut suffix = String::with_capacity(20);
-    for b in rnd {
-        suffix.push_str(&format!("{b:02x}"));
+/// The name of a temporary file (`unixGetTempname`, os_unix.c:6312): the directory's
+/// "etilqs_" prefix and a `%llx` of 8 bytes drawn from the `sqlite3_randomness` stream
+/// (os_unix.c:6331).
+fn make_temp_file_path() -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        sys::unix::unix_get_tempname()
     }
-    let directory = temporary_directory().map(PathBuf::from)
-        .filter(|path| OsVfs::new().temporary_directory_writable(path))
-        .unwrap_or_else(std::env::temp_dir);
-    directory.join(format!("etilqs_{suffix}"))
+    #[cfg(not(unix))]
+    {
+        // Prefix "etilqs_" matches SQLITE_TEMP_FILE_PREFIX in sqlite/src/os.h!
+        let mut rnd = [0u8; 8];
+        prng::randomness(&mut rnd);
+        let directory = temporary_directory().map(PathBuf::from)
+            .filter(|path| OsVfs::new().temporary_directory_writable(path))
+            .unwrap_or_else(std::env::temp_dir);
+        Ok(directory.join(format!("etilqs_{:x}", u64::from_ne_bytes(rnd))))
+    }
 }
 
 #[cfg(test)]
@@ -4781,7 +4790,7 @@ mod tests {
         verify_chunk_grouping_and_growth(&*mem_db);
 
         let os_vfs = OsVfs::new().with_min_shm_granularity(65_536);
-        let tmp_db = make_temp_file_path();
+        let tmp_db = make_temp_file_path().unwrap();
         let mut os_db = os_vfs
             .open(
                 Some(&tmp_db),
@@ -5230,7 +5239,7 @@ mod tests {
         // Same enforcement on physical OsVfs inode!
         let vfs_prod = OsVfs::with_lock_geometry(LockGeometry::PRODUCTION);
         let vfs_test = OsVfs::with_lock_geometry(LockGeometry::TEST_64K);
-        let tmp = make_temp_file_path();
+        let tmp = make_temp_file_path().unwrap();
         let mut os_h1 = vfs_prod
             .open(Some(&tmp), OpenFlags::READWRITE | OpenFlags::CREATE)
             .unwrap();
@@ -5378,7 +5387,7 @@ mod tests {
     #[test]
     fn test_os_vfs_temp_file_and_in_process_locks() {
         let vfs = OsVfs::new();
-        let tmp = make_temp_file_path();
+        let tmp = make_temp_file_path().unwrap();
         let h1 = vfs
             .open(Some(&tmp), OpenFlags::READWRITE | OpenFlags::CREATE)
             .unwrap();
@@ -5493,7 +5502,7 @@ mod tests {
             ("-wal", OpenFlags::WAL, 1usize),
             ("", OpenFlags::MAIN_DB, 0usize),
         ] {
-            let base = make_temp_file_path();
+            let base = make_temp_file_path().unwrap();
             let target = PathBuf::from(format!("{}{suffix}", base.display()));
             let _ = os_vfs.delete(&target, false);
             TEST_OS_DIR_SYNC_COUNT.with(|c| c.set(0));
