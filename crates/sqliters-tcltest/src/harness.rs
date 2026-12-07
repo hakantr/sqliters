@@ -5588,11 +5588,11 @@ fn dispatch_db_method(
         "config" => db_config_subcmd(host, db_name, db_id, &args[1..]),
         "function" | "func" => {
             let _interp = enter_interp_scope(interp);
-            with_function_destructor_result(|| db_function_cmd(host, db_name, db_id, &args[1..]))
+            with_function_destructor_result(|| db_function_cmd(host, db_name, db_id, &args[1..], None))
         }
         "collate" => {
             let _interp = enter_interp_scope(interp);
-            db_collate_cmd(host, db_name, db_id, &args[1..])
+            db_collate_cmd(host, db_name, db_id, &args[1..], None)
         }
         "busy" => db_busy_cmd(host, db_name, db_id, &args[1..]),
         "progress" => db_progress_cmd(host, db_name, db_id, &args[1..], None),
@@ -10123,6 +10123,12 @@ impl ScopedTclCommand for ScopedScalarDb<'_> {
             // (any other channel closes as it does outside the callback)
             return interp.cmd_close(args);
         }
+        if args.first().is_some_and(|m| m == "function") && args.len() >= 3 {
+            return db_function_cmd(&self.host, name, self.db_id, &args[1..], Some(&mut *self.sql));
+        }
+        if args.first().is_some_and(|m| m == "collate") && args.len() == 3 {
+            return db_collate_cmd(&self.host, name, self.db_id, &args[1..], Some(&mut *self.sql));
+        }
         if args.first().is_some_and(|m| m == "incrblob") {
             return db_incrblob_cmd(&self.host, name, self.db_id, &args[1..], Some(&mut *self.sql));
         }
@@ -10264,6 +10270,7 @@ fn db_function_cmd(
     db_name: &str,
     db_id: DbId,
     args: &[String],
+    scope: Option<&mut dyn ScopedScalarSql>,
 ) -> TclResult<String> {
     let [func_name, options @ .., script_cmd] = args else {
         return Err(TclControl::Error(format!(
@@ -10325,10 +10332,9 @@ fn db_function_cmd(
         }
         i += 1;
     }
-    let (conn, _) = checkout_db_conn(host, db_id)?;
     let cmd_words = parse_list(script_cmd).unwrap_or_else(|_| vec![script_cmd.clone()]);
     let script_text = script_cmd.clone();
-    conn.register_scoped_scalar_function(func_name, n_arg, flags, move |vals, sql| {
+    let callback: sqliters_core::execution_context::ScopedScalarCallback = std::sync::Arc::new(move |vals: &[RuntimeValue], sql: Option<&mut dyn ScopedScalarSql>| {
         let mut call_words = cmd_words.clone();
         let mut word_types = vec![false; call_words.len()];
         // (tclSqlFunc: an INTEGER / FLOAT argument is a Tcl wide-int / double object)
@@ -10404,7 +10410,17 @@ fn db_function_cmd(
             Err(TclControl::Break | TclControl::Return { code: 3, .. }) => Ok(RuntimeValue::null()),
             Err(ctrl) => Err(SqliteError::new(ErrorCode::Error, ctrl.err_msg())),
         }
-    })
+    });
+    let registered = match scope {
+        Some(scope) => scope.set_hook(sqliters_core::LentHook::ScalarFunction {
+            name: func_name.clone(), num_args: n_arg, flags, callback,
+        }),
+        None => {
+            let (conn, _) = checkout_db_conn(host, db_id)?;
+            conn.register_scoped_scalar_function(func_name, n_arg, flags, move |vals, sql| callback(vals, sql))
+        }
+    };
+    registered
     .map_err(|error| {
         let message = if error.code == ErrorCode::Misuse {
             // sqlite3CreateFunc leaves the connection error unchanged on invalid arguments.
@@ -10422,6 +10438,7 @@ fn db_collate_cmd(
     db_name: &str,
     db_id: DbId,
     args: &[String],
+    scope: Option<&mut dyn ScopedScalarSql>,
 ) -> TclResult<String> {
     if args.len() != 2 {
         return Err(TclControl::Error(format!(
@@ -10430,9 +10447,16 @@ fn db_collate_cmd(
     }
     let col_name = &args[0];
     let proc_name = args[1].clone();
-    let (conn, _) = checkout_db_conn(host, db_id)?;
     // (tclsqlite.c DB_COLLATE: the collation is created with the script, even an empty one)
-    register_tcl_collation(&conn, col_name, &proc_name, None)
+    match scope {
+        Some(scope) => register_tcl_collation_with(col_name, &proc_name, None, |name, cmp, destroy| {
+            scope.set_hook(sqliters_core::LentHook::Collation { name: name.to_owned(), cmp, destroy })
+        }),
+        None => {
+            let (conn, _) = checkout_db_conn(host, db_id)?;
+            register_tcl_collation(&conn, col_name, &proc_name, None)
+        }
+    }
 }
 
 fn register_tcl_collation(
@@ -10440,6 +10464,21 @@ fn register_tcl_collation(
     col_name: &str,
     proc_name: &str,
     destructor: Option<&str>,
+) -> TclResult<String> {
+    register_tcl_collation_with(col_name, proc_name, destructor, |name, cmp, destroy| {
+        conn.register_fallible_collation_v2(name, cmp, destroy)
+    })
+}
+
+fn register_tcl_collation_with(
+    col_name: &str,
+    proc_name: &str,
+    destructor: Option<&str>,
+    register: impl FnOnce(
+        &str,
+        Box<dyn Fn(&str, &str) -> Result<std::cmp::Ordering, SqliteError> + Send + Sync>,
+        Option<std::sync::Arc<sqliters_core::execution_context::CollationDestroy>>,
+    ) -> Result<(), SqliteError>,
 ) -> TclResult<String> {
     let cmd_words = parse_list(proc_name).unwrap_or_else(|_| vec![proc_name.to_owned()]);
     // test1.c sqlite3_create_collation_v2: xDel evaluates the DEL-PROC script; the connection
@@ -10451,7 +10490,7 @@ fn register_tcl_collation(
             let _ = eval_global_in_active_interp(&script);
         })
     });
-    conn.register_fallible_collation_v2(col_name, move |lhs, rhs| {
+    register(col_name, Box::new(move |lhs: &str, rhs: &str| {
         let mut call_words = cmd_words.clone();
         call_words.push(lhs.to_string());
         call_words.push(rhs.to_string());
@@ -10477,7 +10516,7 @@ fn register_tcl_collation(
             }
             Err(ctrl) => Err(SqliteError::new(ErrorCode::Error, ctrl.err_msg())),
         }
-    }, destructor)
+    }), destructor)
     .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     Ok(String::new())
 }
@@ -11904,7 +11943,7 @@ fn cmd_create_function_legacy(
             sub_args.push(n_arg.to_string());
         }
         sub_args.push(func_proc);
-        let _ = db_function_cmd(host, db_tok, db_id, &sub_args);
+        let _ = db_function_cmd(host, db_tok, db_id, &sub_args, None);
     }
     Ok("SQLITE_OK".to_string())
 }

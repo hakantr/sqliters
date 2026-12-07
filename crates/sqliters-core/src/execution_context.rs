@@ -33,7 +33,7 @@ where
 pub type ScalarFunctionCallback =
     Arc<dyn Fn(&[RuntimeValue]) -> Result<RuntimeValue> + Send + Sync>;
 
-pub(crate) type ScopedScalarCallback = Arc<
+pub type ScopedScalarCallback = Arc<
     dyn Fn(&[RuntimeValue], Option<&mut dyn crate::ScopedScalarSql>) -> Result<RuntimeValue>
         + Send
         + Sync,

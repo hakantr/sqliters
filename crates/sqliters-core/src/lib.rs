@@ -638,10 +638,47 @@ pub enum LentHook {
     Trace(bool, Option<execution_context::ScopedTraceHookCallback>),
     TraceV2(u32, Option<execution_context::ScopedTraceV2Callback>),
     Profile(Option<execution_context::ScopedProfileCallback>),
+    /// `sqlite3_create_function()` of a scalar function the callback registers
+    ScalarFunction { name: String, num_args: i32, flags: FunctionFlags, callback: execution_context::ScopedScalarCallback },
+    /// `sqlite3_create_collation_v2()` of a collation the callback registers
+    Collation {
+        name: String,
+        cmp: Box<dyn Fn(&str, &str) -> Result<std::cmp::Ordering> + Send + Sync>,
+        destroy: Option<Arc<execution_context::CollationDestroy>>,
+    },
 }
 
 impl ConnectionInner {
-    pub(crate) fn apply_lent_hook(&mut self, hook: LentHook) {
+    pub(crate) fn apply_lent_hook(&mut self, hook: LentHook) -> Result<()> {
+        match hook {
+            LentHook::ScalarFunction { name, num_args, flags, callback } => {
+                let arity = Connection::checked_function_arity(&name, num_args)?;
+                let replacing = cgen::registration_replaces_definition(&self.functions, &name, arity);
+                self.prepare_function_change(replacing)?;
+                let plain = Arc::clone(&callback);
+                self.functions.register_scalar_with_runtime_flags(
+                    &name, arity, flags, flags, Arc::new(move |args| plain(args, None)), None,
+                );
+                self.functions.attach_scoped_scalar(&name, arity, callback);
+                self.enc_scalar_slots.remove(&(name.to_ascii_uppercase(), arity));
+                if replacing {
+                    self.schema_generation += 1;
+                    self.v1_expire_generation += 1;
+                }
+                return Ok(());
+            }
+            LentHook::Collation { name, cmp, destroy } => {
+                self.prepare_collation_change(&name)?;
+                self.collations.register_fallible_collation_v2(&name, cmp, destroy);
+                self.db_set.rebind_all_collations(&self.collations);
+                self.schema_generation += 1;
+                self.v1_expire_generation += 1;
+                let destroys = self.collations.take_pending_destroy();
+                destroys.iter().for_each(|d| d.fire());
+                return Ok(());
+            }
+            _ => {}
+        }
         match hook {
             LentHook::Progress(period_ops, h) => {
                 self.progress.set_scoped_handler(u32::try_from(period_ops).unwrap_or(0), h);
@@ -670,7 +707,9 @@ impl ConnectionInner {
                 self.trace_xprofile = h.is_some();
                 self.profile_hook = h;
             }
+            LentHook::ScalarFunction { .. } | LentHook::Collation { .. } => {}
         }
+        Ok(())
     }
 }
 
@@ -755,8 +794,7 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
 
     fn set_hook(&mut self, hook: LentHook) -> Result<()> {
         self.inner.ensure_usable()?;
-        self.inner.apply_lent_hook(hook);
-        Ok(())
+        self.inner.apply_lent_hook(hook)
     }
 
     fn step_first(&mut self, sql: &str) -> Result<ScopedQuery> {
@@ -6251,8 +6289,7 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
-        inner.apply_lent_hook(hook);
-        Ok(())
+        inner.apply_lent_hook(hook)
     }
 
     /// [`Connection::commit_hook`] for a hook that uses the connection: it runs statements on
