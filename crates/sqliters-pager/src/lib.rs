@@ -3851,6 +3851,9 @@ impl Pager {
                 self.bump_data_version();
                 self.header.page_size = new_size;
                 self.pcache_reset();
+                // pager.c:sqlite3PagerSetPagesize: "sqlite3PcacheSetPageSize(pPager->pPCache, pageSize)"
+                // happens here, not at the next fetch.
+                self.pcache_sync_page_size();
             }
             self.next_page_size = Some(new_size);
         } else {
@@ -6369,7 +6372,11 @@ impl Pager {
                     }
                 }
                 if let Some((tail_off, ref tail_bytes)) = pending.post_pending_tail {
-                    self.db_file()?.write_at(tail_bytes, tail_off)?;
+                    // backup.c:530-541: "sqlite3OsWrite(pFile, zData, pgszSrc, iOff)" once per source page
+                    let pgsz_src = pending.new_header.page_size as usize;
+                    for (i, chunk) in tail_bytes.chunks(pgsz_src).enumerate() {
+                        self.db_file()?.write_at(chunk, tail_off + (i * pgsz_src) as u64)?;
+                    }
                 }
                 let target_size = pending.raw_byte_size;
                 let cur = self.db_file()?.file_size()?;
