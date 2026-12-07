@@ -6171,7 +6171,16 @@ fn checkout_eval_statement(
     // A row body can close the database. The live statement owns its execution,
     // and the temporary connection reference must be dropped before stepping.
     drop(conn);
-    let (mut stmt, tail_len) = prepared.map_err(|error| eval_statement_error(host, db_id, &error))?;
+    let (mut stmt, tail_len) = prepared.map_err(|error| {
+        // (sqlite3_close_v2() made the connection a zombie while the statement was being
+        // prepared, e.g. in a collation_needed callback: sqlite3LockAndPrepare gives MISUSE)
+        let error = if api_handle_closed(&db_ptr_token(db_id.0)) {
+            SqliteError::misuse("bad parameter or other API misuse")
+        } else {
+            error
+        };
+        eval_statement_error(host, db_id, &error)
+    })?;
     if let Err(error) = bind_tcl_sql_parameters(&mut stmt, interp, db_id) {
         let _ = stmt.finalize();
         return Err(eval_statement_error(host, db_id, &error));
