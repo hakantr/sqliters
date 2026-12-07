@@ -1164,7 +1164,19 @@ impl Fts5Expr {
                 }
                 i += 1;
             }
-            i == ap.len() && (i == 1 || self.expr_near_is_match(i_node))
+            if i == ap.len() && (i == 1 || self.expr_near_is_match(i_node)) {
+                return true;
+            }
+            // Not a match. Clear the position lists of all phrases, as some may have been
+            // populated before the loop above exited early, and others may still contain
+            // data left over from a previous row (fts5_expr.c:1086-1090).
+            for &k in ap {
+                let ph = &mut self.phrases[k];
+                ph.n_poslist = 0;
+                ph.poslist.clear();
+                ph.alias = false;
+            }
+            false
         }
     }
 

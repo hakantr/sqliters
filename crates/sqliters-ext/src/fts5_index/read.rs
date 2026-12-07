@@ -1550,7 +1550,7 @@ impl Fts5Index {
             ..PrefixSetupCtx::default()
         };
         let mut n_buf = 32usize;
-        if i_idx == 0 && self.config.detail == Detail::Full && self.config.b_prefix_insttoken {
+        if i_idx == 0 && self.config.detail == Detail::Full && (self.config.b_insttoken || self.config.b_insttoken_query) {
             s.p_t = Some(Box::default());
         }
         if self.config.detail != Detail::None {
@@ -1690,8 +1690,9 @@ impl Fts5Index {
         if let Some(p_t) = mi.token_data.as_mut() {
             for p in &mut p_t.ap_iter {
                 if !p.b_eof && (p.i_rowid == cur_rowid || (b_from && p.i_rowid < i_from)) {
-                    self.multi_iter_next(ctx, p, b_from, i_from)?;
-                    while b_from && !p.b_eof && p.i_rowid < i_from {
+                    if b_from {
+                        self.multi_iter_next_from(ctx, p, i_from)?;
+                    } else {
                         self.multi_iter_next(ctx, p, false, 0)?;
                     }
                 }

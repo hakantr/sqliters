@@ -479,3 +479,14 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 
 - Koordinatör, son ikili `r35-913a8fe`, aynı 53 dosya: koord-r34'e göre 3 iyi (sessionfault/2/3 1826/291/163 → 2469/852/411, hepsi geçiyor), kötü yok; 44 dosya C ile tam eşit. CLI betikleri d27 ile aynı. R35'in tam `cargo test`'inde d27'nin 63 adına ek olarak düşen `c_align_h2_tests::file_without_rowid_update_and_replace_in_place_512` tek başına 3 kez geçti (yük kaynaklı).
 - C'deki farkın kaynağı: yamalı C testfixture her başarısız malloc'un çağıranını yazdı; C'nin ilk-hata olaylarının ~%65-90'ı çekirdek ayırmaları. sessionfault* `sapmalar.tsv`'ye geçici (kapsam eksik) olarak eklendi. Birleştirildi: `55e7347`.
+
+### Tam koşu koord-m13 (`fa2f01a`, R32 birleştirmesi)
+
+- Sınıflar: eşit 1255, sapma 2, kapsam eksik 84, fark 203; 1089 dosya C ile tam eşit. `cargo test` 63, d27 ile aynı adlar. CLI betikleri d27 ile aynı. Süre: cargo 514 sn, Tcl 5149 sn (JOBS=8).
+- d27'ye göre 49 iyi (session ailesi, walvfs, fts3fault, fts5faultG); "kötü" 13: fts5fault1/3/6/7/8/A/E/I ve fts5tokfail'de yalnız faultsim toplamı düştü (R32'nin tek geçişli hazırlaması yinelenen ayırmaları kaldırdı; düşen alt test sayısı aynı), dört zaman aşımı (rtree4, recovercorrupt, fts5origintext5, fts4merge) koşunun sonunda R37 doğrulaması ve `cargo test` ile aynı anda koşarken; koord-r37'de (aynı kod + R35 + R37) dördü de geçti.
+
+### Birleştirme doğrulaması: `fts5` R37 (`807b6c6c`)
+
+- Tam Tcl koşusu `r37-807b6c6` (JOBS=5): eşit 1270, sapma 2, kapsam eksik 84, fark 188; 1104 dosya C ile tam eşit. koord-m13'e göre 20 iyi, kötü yok. d27'ye göre 62 iyi; kötü yalnız yukarıdaki fts5fault* toplamları.
+- Tam `cargo test`: 62 ad; d27'nin 63'ünden `fts5_rebuild_delete_all_external_content_512` ve `fts5_locale_tables_write_the_file_c_writes` çıktı; `c_align_h2_tests::file_without_rowid_update_and_replace_in_place_512` yük altında düştü (R35'te de; tek başına geçiyor; Y-51). CLI betikleri d27 ve koord-m13 ile aynı.
+- Not: 5a9adeb6 iki kök nedeni bir commit'te taşıyor. Birleştirildi: `afc64f7`.

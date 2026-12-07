@@ -291,6 +291,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3", "sqlite3"),
     // (tclsqlite.c: the undocumented "sqlite" alias of legacy scripts)
     ("sqlite", "sqlite3"),
+    // (tester.tcl:114 renames sqlite3 to sqlite_orig; scripts such as fts5fault6 open
+    // connections through it)
+    ("sqlite_orig", "sqlite3"),
     ("run_thread_tests", "run_thread_tests"),
     ("sqlthread", "sqlthread"),
     ("do_test", "do_test"),
