@@ -398,7 +398,7 @@ pub fn end_table_code(
 
     // Compute the complete text of the CREATE statement
     let z_stmt = if select.nn() {
-        create_table_stmt(p, tab)
+        Some(create_table_stmt(p, tab))
     } else {
         let end2 = if tab_opts != 0 {
             p.s_last_token
@@ -418,7 +418,10 @@ pub fn end_table_code(
         }
         let b = p.z_sql.as_bytes();
         let txt = String::from_utf8_lossy(&b[name_z..(name_z + n).min(b.len())]).into_owned();
-        format!("CREATE {z_type2} {txt}")
+        // build.c:3026: sqlite3MPrintf(db, "CREATE %s %.*s", zType2, n, ...); NULL on TOOBIG
+        let n_i = txt.len() as i32;
+        p.vmprintf("CREATE %s %.*s", &pf![z_type2, n_i, txt])
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
     };
 
     // A slot for the record has already been allocated in the schema table. We just need to
@@ -615,10 +618,11 @@ pub fn create_index_code(
         }
         let txt = String::from_utf8_lossy(&b[name.z as usize..(name.z as usize + n).min(b.len())])
             .into_owned();
-        Some(format!(
-            "CREATE{} INDEX {txt}",
-            if on_error == OE_None { "" } else { " UNIQUE" }
-        ))
+        // build.c:4605: sqlite3MPrintf(db, "CREATE%s INDEX %.*s", ...); NULL on TOOBIG
+        let n_i = txt.len() as i32;
+        let uniq = if on_error == OE_None { "" } else { " UNIQUE" };
+        p.vmprintf("CREATE%s INDEX %.*s", &pf![uniq, n_i, txt])
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
     } else {
         // An automatic index created by a PRIMARY KEY or UNIQUE constraint
         None
