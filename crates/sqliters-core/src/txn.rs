@@ -589,16 +589,12 @@ pub(crate) fn trace_subprogram(ctx: &mut ExecContext<'_>, text: Option<&str>) ->
             None => return Ok(()),
         },
     };
-    if let Some(cb) = ctx.inner.trace_hook.as_mut() {
-        catch_infallible_callback_panic("trace_hook", || cb(text))?;
-    }
+    ctx.inner.call_trace_hook(text)?;
     let stmt = ctx.stmt_tx.trace_stmt_id;
-    if let Some((mask, cb)) = ctx.inner.trace_v2.as_mut()
-        && *mask & crate::TRACE_STMT != 0
-    {
+    if ctx.inner.trace_v2_mask() & crate::TRACE_STMT != 0 {
         let (sql, expanded) = ctx.stmt_tx.trace_stmt_text.as_ref().map_or(("", ""), |(s, e)| (s.as_str(), e.as_str()));
         let event = crate::TraceV2Event::Stmt { stmt, sql: text, text: crate::TraceStmtText { sql, expanded } };
-        catch_infallible_callback_panic("trace_v2", || cb(event))?;
+        ctx.inner.call_trace_v2(event)?;
     }
     Ok(())
 }

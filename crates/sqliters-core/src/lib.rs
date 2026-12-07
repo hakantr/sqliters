@@ -588,6 +588,21 @@ pub trait ScopedScalarSql {
         Err(SqliteError::misuse("no SQL access here"))
     }
 
+    /// `sqlite3_step()` of a statement of the connection from inside a callback.
+    fn step_stmt(&mut self, _stmt: &mut Statement) -> Result<StepResult> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// Installs, replaces or removes a hook of the connection from inside a callback.
+    fn set_hook(&mut self, _hook: LentHook) -> Result<()> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// `sqlite3_reset()` of a statement of the connection from inside a callback.
+    fn reset_stmt(&mut self, _stmt: &mut Statement) -> Result<()> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
     /// Prepare the first statement of `sql`, step it ONCE and finalize it: the statement of
     /// test_func.c `test_eval()` (the first row's columns, or the error of the step/finalize).
     fn step_first(&mut self, _sql: &str) -> Result<ScopedQuery> {
@@ -597,6 +612,55 @@ pub trait ScopedScalarSql {
     #[doc(hidden)]
     fn run_statement(&mut self, _sql: &str, _readonly_only: bool) -> Result<ScopedQuery> {
         Err(SqliteError::misuse("no SQL access here"))
+    }
+}
+
+/// A hook a callback installs, replaces or removes on the connection it is lent (the `db`
+/// methods `progress`, `commit_hook`, ... of tclsqlite.c used inside a callback).
+#[doc(hidden)]
+pub enum LentHook {
+    Progress(i32, Option<execution_context::ScopedProgressCallback>),
+    Commit(Option<execution_context::ScopedCommitHookCallback>),
+    Rollback(Option<execution_context::ScopedRollbackHookCallback>),
+    Update(Option<execution_context::ScopedUpdateHookCallback>),
+    Preupdate(Option<execution_context::ScopedPreUpdateCallback>),
+    /// `sqlite3_trace()` (legacy: the callback gets the expanded text) or the scoped trace hook
+    Trace(bool, Option<execution_context::ScopedTraceHookCallback>),
+    TraceV2(u32, Option<execution_context::ScopedTraceV2Callback>),
+    Profile(Option<execution_context::ScopedProfileCallback>),
+}
+
+impl ConnectionInner {
+    pub(crate) fn apply_lent_hook(&mut self, hook: LentHook) {
+        match hook {
+            LentHook::Progress(period_ops, h) => {
+                self.progress.set_scoped_handler(u32::try_from(period_ops).unwrap_or(0), h);
+            }
+            LentHook::Commit(h) => self.commit_hooks.set_scoped_commit_hook(h),
+            LentHook::Rollback(h) => self.commit_hooks.set_scoped_rollback_hook(h),
+            LentHook::Update(h) => self.mutation_pipeline.set_scoped_update_hook(h),
+            LentHook::Preupdate(h) => self.mutation_pipeline.set_scoped_preupdate_hook(h),
+            LentHook::Trace(legacy, h) => {
+                self.trace_xprofile = false;
+                self.trace_legacy = legacy && h.is_some();
+                self.trace_v2 = None;
+                self.trace_hook = h;
+            }
+            LentHook::TraceV2(mask, h) => {
+                self.trace_xprofile = false;
+                self.trace_hook = None;
+                self.trace_legacy = false;
+                self.trace_v2 = h.filter(|_| mask != 0).map(|h| (mask, h));
+            }
+            LentHook::Profile(h) => {
+                if self.trace_legacy {
+                    self.trace_legacy = false;
+                    self.trace_hook = None;
+                }
+                self.trace_xprofile = h.is_some();
+                self.profile_hook = h;
+            }
+        }
     }
 }
 
@@ -658,6 +722,23 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
 
     fn finalize_stmt(&mut self, mut stmt: Statement) -> Result<()> {
         stmt.finalize_in_session(self.shared, self.inner)
+    }
+
+    fn step_stmt(&mut self, stmt: &mut Statement) -> Result<StepResult> {
+        // (Statement::step on the lent connection)
+        let res = stmt.step_in_session(self.shared, self.inner);
+        stmt.shared.mirror_error_offset.store(-1, Ordering::Relaxed);
+        res.map_err(|e| stmt.shared.c_errmsg(e))
+    }
+
+    fn reset_stmt(&mut self, stmt: &mut Statement) -> Result<()> {
+        stmt.reset_lent(self.shared, self.inner)
+    }
+
+    fn set_hook(&mut self, hook: LentHook) -> Result<()> {
+        self.inner.ensure_usable()?;
+        self.inner.apply_lent_hook(hook);
+        Ok(())
     }
 
     fn step_first(&mut self, sql: &str) -> Result<ScopedQuery> {
@@ -1461,13 +1542,15 @@ pub(crate) struct ConnectionInner {
     pub(crate) commit_hooks: CommitCoordinatorHooks,
     pub(crate) mutation_pipeline: MutationPipeline,
     pub(crate) authorizer: AuthorizerSlot,
-    pub(crate) trace_hook: Option<TraceHookCallback>,
+    pub(crate) trace_hook: Option<execution_context::ScopedTraceHookCallback>,
     /// The trace hook is the legacy `sqlite3_trace` one (expanded SQL text).
     pub(crate) trace_legacy: bool,
     /// `sqlite3_trace_v2`: the event mask and the callback.
-    pub(crate) trace_v2: Option<(u32, TraceV2Callback)>,
+    pub(crate) trace_v2: Option<(u32, execution_context::ScopedTraceV2Callback)>,
     /// `sqlite3_profile`: the statement text and the nanoseconds it ran (db->xProfile).
-    pub(crate) profile_hook: Option<Box<dyn FnMut(&str, i64) + Send>>,
+    pub(crate) profile_hook: Option<execution_context::ScopedProfileCallback>,
+    /// The owning handle (`ConnectionShared::weak_self`): hooks are lent the connection through it.
+    pub(crate) shared_weak: std::sync::Weak<ConnectionShared>,
     /// `db->mTrace & SQLITE_TRACE_XPROFILE`: sqlite3_profile() set it; sqlite3_trace() and
     /// sqlite3_trace_v2() replace the whole mask and clear it (db->xProfile stays).
     pub(crate) trace_xprofile: bool,
@@ -4410,6 +4493,7 @@ impl Connection {
             trace_legacy: false,
             trace_v2: None,
             profile_hook: None,
+            shared_weak: std::sync::Weak::new(),
             trace_xprofile: false,
             strict_subtype: true,
             explicit_tx: false,
@@ -4470,7 +4554,11 @@ impl Connection {
             collation_needed: std::sync::Mutex::new(None),
             mirror_binding_settings: AtomicU64::new(inner.binding_settings().packed()),
             pending_drops: Mutex::new(Vec::new()),
-            inner: Mutex::new(inner),
+            inner: Mutex::new({
+                let mut inner = inner;
+                inner.shared_weak = weak_self.clone();
+                inner
+            }),
         });
 
         let conn = Self { shared };
@@ -4511,10 +4599,8 @@ impl Connection {
             return Ok(());
         }
         // sqlite3Close: "if( db->mTrace & SQLITE_TRACE_CLOSE )" first
-        if let Some((mask, ref mut cb)) = inner.trace_v2
-            && mask & TRACE_CLOSE != 0
-        {
-            cb(TraceV2Event::Close { db: shared.conn_id });
+        if inner.trace_v2_mask() & TRACE_CLOSE != 0 {
+            let _ = inner.call_trace_v2(TraceV2Event::Close { db: shared.conn_id });
         }
 
         // `connectionIsBusy()` (`main.c`): an unfinalized statement, or a database of this
@@ -6141,6 +6227,16 @@ impl Connection {
         Ok(())
     }
 
+    /// Installs a hook of any kind (see [`LentHook`]).
+    #[doc(hidden)]
+    pub fn set_lent_hook(&self, hook: LentHook) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.apply_lent_hook(hook);
+        Ok(())
+    }
+
     /// [`Connection::commit_hook`] for a hook that uses the connection: it runs statements on
     /// the session it gets, as C's `xCommitCallback` may call `sqlite3_prepare/step` on `db`.
     #[doc(hidden)]
@@ -6212,6 +6308,26 @@ impl Connection {
         Ok(())
     }
 
+    /// [`Connection::update_hook`] for a hook that uses the connection (see `commit_hook_scoped`).
+    #[doc(hidden)]
+    pub fn update_hook_scoped(&self, hook: Option<execution_context::ScopedUpdateHookCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.mutation_pipeline.set_scoped_update_hook(hook);
+        Ok(())
+    }
+
+    /// [`Connection::preupdate_hook`] for a hook that uses the connection.
+    #[doc(hidden)]
+    pub fn preupdate_hook_scoped(&self, hook: Option<execution_context::ScopedPreUpdateCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.mutation_pipeline.set_scoped_preupdate_hook(hook);
+        Ok(())
+    }
+
     /// Alias for [`Connection::update_hook`].
     pub fn set_update_hook(&self, hook: Option<UpdateHookCallback>) -> Result<()> {
         self.update_hook(hook)
@@ -6226,7 +6342,51 @@ impl Connection {
         inner.trace_xprofile = false;
         inner.trace_legacy = false;
         inner.trace_v2 = None;
+        inner.trace_hook = hook.map(|h| -> execution_context::ScopedTraceHookCallback {
+            let h = std::sync::Mutex::new(h);
+            Arc::new(move |_, text| (h.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(text))
+        });
+        Ok(())
+    }
+
+    /// [`Connection::trace_hook`] for a hook that uses the connection (see `commit_hook_scoped`).
+    #[doc(hidden)]
+    pub fn trace_hook_scoped(&self, legacy: bool, hook: Option<execution_context::ScopedTraceHookCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.trace_xprofile = false;
+        inner.trace_legacy = legacy && hook.is_some();
+        inner.trace_v2 = None;
         inner.trace_hook = hook;
+        Ok(())
+    }
+
+    /// [`Connection::trace_v2`] for a callback that uses the connection.
+    #[doc(hidden)]
+    pub fn trace_v2_scoped(&self, mask: u32, hook: Option<execution_context::ScopedTraceV2Callback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.trace_xprofile = false;
+        inner.trace_hook = None;
+        inner.trace_legacy = false;
+        inner.trace_v2 = hook.filter(|_| mask != 0).map(|h| (mask, h));
+        Ok(())
+    }
+
+    /// [`Connection::profile_hook`] for a callback that uses the connection.
+    #[doc(hidden)]
+    pub fn profile_hook_scoped(&self, hook: Option<execution_context::ScopedProfileCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        if inner.trace_legacy {
+            inner.trace_legacy = false;
+            inner.trace_hook = None;
+        }
+        inner.trace_xprofile = hook.is_some();
+        inner.profile_hook = hook;
         Ok(())
     }
 
@@ -6242,7 +6402,10 @@ impl Connection {
         inner.trace_xprofile = false;
         inner.trace_hook = None;
         inner.trace_legacy = false;
-        inner.trace_v2 = hook.filter(|_| mask != 0).map(|h| (mask, h));
+        inner.trace_v2 = hook.filter(|_| mask != 0).map(|h| -> (u32, execution_context::ScopedTraceV2Callback) {
+            let h = std::sync::Mutex::new(h);
+            (mask, Arc::new(move |_, event| (h.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(event)))
+        });
         Ok(())
     }
 
@@ -6260,7 +6423,10 @@ impl Connection {
             inner.trace_hook = None;
         }
         inner.trace_xprofile = hook.is_some();
-        inner.profile_hook = hook;
+        inner.profile_hook = hook.map(|h| -> execution_context::ScopedProfileCallback {
+            let h = std::sync::Mutex::new(h);
+            Arc::new(move |_, sql, nanos| (h.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(sql, nanos))
+        });
         Ok(())
     }
 
@@ -6274,7 +6440,10 @@ impl Connection {
         inner.trace_xprofile = false;
         inner.trace_legacy = hook.is_some();
         inner.trace_v2 = None;
-        inner.trace_hook = hook;
+        inner.trace_hook = hook.map(|h| -> execution_context::ScopedTraceHookCallback {
+            let h = std::sync::Mutex::new(h);
+            Arc::new(move |_, text| (h.lock().unwrap_or_else(std::sync::PoisonError::into_inner))(text))
+        });
         Ok(())
     }
 
@@ -7061,6 +7230,21 @@ impl Connection {
         inner.ensure_usable()?;
         let interval = u32::try_from(period_ops).unwrap_or(0);
         inner.progress.set_handler(interval, handler);
+        Ok(())
+    }
+
+    /// [`Connection::progress_handler`] for a handler that uses the connection.
+    #[doc(hidden)]
+    pub fn progress_handler_scoped(
+        &self,
+        period_ops: i32,
+        handler: Option<execution_context::ScopedProgressCallback>,
+    ) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let interval = u32::try_from(period_ops).unwrap_or(0);
+        inner.progress.set_scoped_handler(interval, handler);
         Ok(())
     }
 
@@ -11258,15 +11442,11 @@ impl Statement {
     fn invoke_profile_callback(&mut self, inner: &mut ConnectionInner) {
         let Some(start) = self.profile_start.take() else { return };
         let nanos = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
-        if let Some(ref mut cb) = inner.profile_hook {
-            cb(&self.raw_sql, nanos);
-        }
-        if let Some((mask, ref mut cb)) = inner.trace_v2
-            && mask & TRACE_PROFILE != 0
-        {
+        let _ = inner.call_profile_hook(&self.raw_sql, nanos);
+        if inner.trace_v2_mask() & TRACE_PROFILE != 0 {
             let expanded = self.trace_expanded_sql();
             let text = execution_context::TraceStmtText { sql: &self.raw_sql, expanded: &expanded };
-            cb(TraceV2Event::Profile { stmt: self.handle_id.map_or(0, |h| h.0), nanos, text });
+            let _ = inner.call_trace_v2(TraceV2Event::Profile { stmt: self.handle_id.map_or(0, |h| h.0), nanos, text });
         }
     }
 
@@ -11663,7 +11843,10 @@ impl Statement {
         self.handle_id.is_some()
             && self.shared.conn_state.load(Ordering::Acquire) == CONN_STATE_OPEN
             && !self.shared.has_pending_drops.load(Ordering::Acquire)
-            && !self.shared.gate_busy.load(Ordering::Acquire)
+            && (!self.shared.gate_busy.load(Ordering::Acquire)
+                // a callback binds a statement while its own thread holds the connection
+                // (sqlite3_bind_*() under `db->mutex`): only statement-local state changes
+                || is_conn_active_on_current_thread(self.shared.conn_id))
     }
 
     fn positional_bind_error(inner: &mut ConnectionInner, error: SqliteError) -> SqliteError {
@@ -11866,6 +12049,16 @@ impl Statement {
     /// Surfaces any error recorded on the prior `step()` or encountered while halting/committing
     /// active execution (`sqlite3VdbeReset`), while leaving the statement rewound to `Ready`
     /// .
+    /// [`Statement::reset`] on a connection a callback is lent (`sqlite3_reset()` under `db->mutex`).
+    pub(crate) fn reset_lent(&mut self, shared: &Arc<ConnectionShared>, inner: &mut ConnectionInner) -> Result<()> {
+        self.c_write_schema_retries = 0;
+        self.deferred_error = None;
+        if self.profile_start.is_some() {
+            self.invoke_profile_callback(inner);
+        }
+        self.reset_in_session(shared, inner)
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         self.c_write_schema_retries = 0;
         self.deferred_error = None;
@@ -12400,12 +12593,10 @@ impl Statement {
         // vdbe.c OP_ResultRow: SQLITE_TRACE_ROW; sqlite3Step: the profile callback once the
         // statement stops returning rows
         if matches!(result, Ok(StepResult::Row(_))) {
-            if let Some((mask, ref mut cb)) = inner.trace_v2
-                && mask & TRACE_ROW != 0
-            {
+            if inner.trace_v2_mask() & TRACE_ROW != 0 {
                 let expanded = self.trace_expanded_sql();
                 let text = execution_context::TraceStmtText { sql: &self.raw_sql, expanded: &expanded };
-                cb(TraceV2Event::Row { stmt: self.handle_id.map_or(0, |h| h.0), text });
+                let _ = inner.call_trace_v2(TraceV2Event::Row { stmt: self.handle_id.map_or(0, |h| h.0), text });
             }
         } else {
             self.invoke_profile_callback(inner);
@@ -12604,12 +12795,12 @@ impl Statement {
             } else {
                 std::borrow::Cow::Borrowed(self.raw_sql.as_str())
             };
-            if let Some((mask, ref mut cb)) = inner.trace_v2 {
+            {
                 let stmt_id = self.trace_stmt_id();
-                if mask & TRACE_STMT != 0 {
+                if inner.trace_v2_mask() & TRACE_STMT != 0 {
                     let expanded = self.trace_expanded_sql();
                     let text = execution_context::TraceStmtText { sql: &self.raw_sql, expanded: &expanded };
-                    cb(TraceV2Event::Stmt { stmt: stmt_id, sql: &self.raw_sql, text });
+                    let _ = inner.call_trace_v2(TraceV2Event::Stmt { stmt: stmt_id, sql: &self.raw_sql, text });
                 }
             }
             // sqlite3Step: startTime for SQLITE_TRACE_PROFILE / SQLITE_TRACE_XPROFILE
@@ -12619,12 +12810,7 @@ impl Statement {
             {
                 self.profile_start = Some(std::time::Instant::now());
             }
-            if let Some(ref mut cb) = inner.trace_hook
-                && let Err(e) =
-                    execution_context::catch_infallible_callback_panic("trace_hook", || {
-                        cb(&traced)
-                    })
-            {
+            if let Err(e) = inner.call_trace_hook(&traced) {
                 self.lifecycle = StatementLifecycle::Halted {
                     last_error: Some(e.clone()),
                 };

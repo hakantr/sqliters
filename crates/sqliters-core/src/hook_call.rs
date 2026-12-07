@@ -3,8 +3,9 @@
 //!
 //! C runs every hook under the recursive `db->mutex`, with `db` as a plain pointer: the hook
 //! may prepare, step and finalize statements on the connection (`xCommitCallback`,
-//! `xRollbackCallback`, ... of sqlite3.h). A hook is taken out of its slot for the call and put
-//! back afterwards unless it replaced itself: "the running call finishes with the old pointer".
+//! `xRollbackCallback`, ... of sqlite3.h). The hook is cloned out of its slot (`Arc`) for the call:
+//! a hook that replaces itself finishes with the old one, as C's running call does, and a
+//! statement it runs may call it again.
 
 use std::sync::Arc;
 
@@ -29,17 +30,33 @@ impl ScopedScalarSql for NoScopedSql {
 }
 
 impl ConnectionInner {
+    /// `db->xProgress(db->pProgressArg)` (vdbe.c:1163, 9686; btree.c:10690): `true` asks for an
+    /// interrupt. `shared` is `None` where the connection can not be lent.
+    pub(crate) fn call_progress_handler(&mut self, shared: Option<&Arc<ConnectionShared>>) -> Result<bool> {
+        let Some(cb) = self.progress.callback() else {
+            return Ok(false);
+        };
+        match shared {
+            Some(shared) => {
+                self.publish(shared);
+                catch_infallible_callback_panic("progress_handler", || {
+                    cb(&mut ScopedScalarSession { shared, inner: &mut *self })
+                })
+            }
+            None => catch_infallible_callback_panic("progress_handler", || cb(&mut NoScopedSql)),
+        }
+    }
+
     /// `db->xCommitCallback(db->pCommitArg)` (vdbeaux.c:3027): a hook that returns true vetoes
     /// the commit (`SQLITE_CONSTRAINT_COMMITHOOK`).
     pub(crate) fn call_commit_hook(&mut self, shared: &Arc<ConnectionShared>) -> Result<()> {
-        let Some((generation, mut cb)) = self.commit_hooks.take_commit_hook() else {
+        let Some(cb) = self.commit_hooks.commit_hook() else {
             return Ok(());
         };
         self.publish(shared);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             cb(&mut ScopedScalarSession { shared, inner: &mut *self })
         }));
-        self.commit_hooks.restore_commit_hook(generation, cb);
         match outcome {
             Ok(false) => Ok(()),
             Ok(true) => Err(SqliteError::with_extended(extended::SQLITE_CONSTRAINT_COMMITHOOK, "constraint failed")),
@@ -70,7 +87,7 @@ impl ConnectionInner {
     /// `db->xRollbackCallback(db->pRollbackArg)` (main.c:1561, `sqlite3RollbackAll`). `shared`
     /// is `None` where the connection is going away and the hook can not run SQL.
     pub(crate) fn call_rollback_hook(&mut self, shared: Option<&ConnectionShared>) -> Result<()> {
-        let Some((generation, mut cb)) = self.commit_hooks.take_rollback_hook() else {
+        let Some(cb) = self.commit_hooks.rollback_hook() else {
             return Ok(());
         };
         let outcome = match shared {
@@ -83,7 +100,116 @@ impl ConnectionInner {
             }
             None => catch_infallible_callback_panic("rollback_hook", || cb(&mut NoScopedSql)),
         };
-        self.commit_hooks.restore_rollback_hook(generation, cb);
         outcome
+    }
+
+    /// `db->xUpdateCallback(db->pUpdateArg, op, zDb, zTbl, iRowid)` (vdbe.c:6042 OP_Insert,
+    /// 6211 OP_Delete).
+    pub(crate) fn call_update_hook(
+        &mut self,
+        shared: &ConnectionShared,
+        op: sqliters_types::RowMutationOp,
+        db_name: &str,
+        table: &str,
+        rowid: i64,
+    ) -> Result<()> {
+        let Some(cb) = self.mutation_pipeline.update_hook() else {
+            return Ok(());
+        };
+        let shared = shared.arc();
+        self.publish(&shared);
+        let outcome = catch_infallible_callback_panic("update_hook", || {
+            cb(&mut ScopedScalarSession { shared: &shared, inner: &mut *self }, op, db_name, table, rowid)
+        });
+        outcome
+    }
+
+    /// `db->xPreUpdateCallback(db->pPreUpdateArg, db, op, zDb, zTbl, iKey1, iKey2)`
+    /// (vdbeaux.c:5862, `sqlite3VdbePreUpdateHook`). A statement run by the hook that needs the
+    /// pre-update hook itself (a DML statement) is undefined in C: `assert( db->pPreUpdate==0 )`
+    /// (vdbeaux.c:5828); the port refuses it (design note y13-yeniden-giris.md, U1).
+    pub(crate) fn call_preupdate_hook(
+        &mut self,
+        shared: &ConnectionShared,
+        db_name: &str,
+        table: &str,
+        pu: &sqliters_types::PreUpdate,
+    ) -> Result<()> {
+        if self.mutation_pipeline.preupdate_running {
+            return Err(SqliteError::misuse(
+                "a pre-update hook can not run a statement that changes a table",
+            ));
+        }
+        let Some(cb) = self.mutation_pipeline.preupdate_hook() else {
+            return Ok(());
+        };
+        let shared = shared.arc();
+        self.publish(&shared);
+        let was_running = std::mem::replace(&mut self.mutation_pipeline.preupdate_running, true);
+        let outcome = catch_infallible_callback_panic("preupdate_hook", || {
+            cb(
+                &mut ScopedScalarSession { shared: &shared, inner: &mut *self },
+                pu,
+                pu.op,
+                db_name,
+                table,
+                pu.key1,
+                pu.key2,
+            )
+        });
+        self.mutation_pipeline.preupdate_running = was_running;
+        outcome
+    }
+
+    /// The mask of `db->mTrace` for the `sqlite3_trace_v2` events (0 without a v2 callback).
+    pub(crate) fn trace_v2_mask(&self) -> u32 {
+        self.trace_v2.as_ref().map_or(0, |(mask, _)| *mask)
+    }
+
+    fn lent_shared(&self) -> Option<Arc<ConnectionShared>> {
+        let shared = self.shared_weak.upgrade()?;
+        self.publish(&shared);
+        Some(shared)
+    }
+
+    /// `db->trace.xV2(SQLITE_TRACE_*, db->pTraceArg, p, x)` (vdbe.c:1845, 9405/9408,
+    /// vdbeapi.c:78/82, main.c:1302).
+    pub(crate) fn call_trace_v2(&mut self, event: crate::TraceV2Event<'_>) -> Result<()> {
+        let Some((_, cb)) = self.trace_v2.as_ref() else {
+            return Ok(());
+        };
+        let cb = Arc::clone(cb);
+        match self.lent_shared() {
+            Some(shared) => catch_infallible_callback_panic("trace_v2", || {
+                cb(&mut ScopedScalarSession { shared: &shared, inner: &mut *self }, event)
+            }),
+            None => catch_infallible_callback_panic("trace_v2", || cb(&mut NoScopedSql, event)),
+        }
+    }
+
+    /// The legacy `db->trace.xLegacy(db->pTraceArg, zSql)` (vdbe.c:9403).
+    pub(crate) fn call_trace_hook(&mut self, text: &str) -> Result<()> {
+        let Some(cb) = self.trace_hook.clone() else {
+            return Ok(());
+        };
+        match self.lent_shared() {
+            Some(shared) => catch_infallible_callback_panic("trace_hook", || {
+                cb(&mut ScopedScalarSession { shared: &shared, inner: &mut *self }, text)
+            }),
+            None => catch_infallible_callback_panic("trace_hook", || cb(&mut NoScopedSql, text)),
+        }
+    }
+
+    /// `db->xProfile(db->pProfileArg, zSql, iElapse)` (vdbeapi.c:78).
+    pub(crate) fn call_profile_hook(&mut self, sql: &str, nanos: i64) -> Result<()> {
+        let Some(cb) = self.profile_hook.clone() else {
+            return Ok(());
+        };
+        match self.lent_shared() {
+            Some(shared) => catch_infallible_callback_panic("profile_hook", || {
+                cb(&mut ScopedScalarSession { shared: &shared, inner: &mut *self }, sql, nanos)
+            }),
+            None => catch_infallible_callback_panic("profile_hook", || cb(&mut NoScopedSql, sql, nanos)),
+        }
     }
 }

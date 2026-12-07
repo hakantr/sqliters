@@ -3962,7 +3962,7 @@ fn dispatch_host_builtin(
             // (the flags are `unsigned int`: sqlite3_prepare_v3(..., (unsigned int)flags, ...))
             cmd_prepare_flags(host, interp, invoked_name, PrepareMode::V2, &v2_args, Some(flags as u32), None)
         }
-        "sqlite3_step" => cmd_step(host, interp, args),
+        "sqlite3_step" => cmd_step(host, interp, args, None),
         "sqlite3_column_count" => cmd_col_count(host, false, args),
         "sqlite3_data_count" => cmd_col_count(host, true, args),
         "sqlite3_column_name" => cmd_col_name(host, args),
@@ -4068,7 +4068,7 @@ fn dispatch_host_builtin(
         "sqlite3_bind_parameter_name" => cmd_bind_param_name(host, args),
         "sqlite3_bind_parameter_index" => cmd_bind_param_index(host, args),
         "sqlite3_clear_bindings" => cmd_clear_bindings(host, args),
-        "sqlite3_reset" => cmd_stmt_reset(host, interp, args),
+        "sqlite3_reset" => cmd_stmt_reset(host, interp, args, None),
         "sqlite3_finalize" => cmd_stmt_finalize(host, interp, args, None),
         "sqlite3_test_control_pending_byte" | "test_control_pending_byte" => {
             cmd_pending_byte(host, invoked_name, args)
@@ -5659,9 +5659,9 @@ fn dispatch_db_method(
                 conn.profile_hook(None).map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
             } else {
                 let proc_str = script.clone();
-                conn.profile_hook(Some(Box::new(move |sql, ns| {
+                conn.profile_hook_scoped(Some(std::sync::Arc::new(move |scope: &mut dyn ScopedScalarSql, sql: &str, ns: i64| {
                     let line = format!("{proc_str} {}", format_list(&[sql.to_owned(), ns.to_string()]));
-                    let _ = eval_global_in_active_interp(&line);
+                    let _ = eval_tcl_scalar(&line, db_id, Some(scope), None);
                 })))
                 .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
             }
@@ -6324,7 +6324,7 @@ fn db_eval(
         let mut wrote_array_star = false;
 
         loop {
-            let step_res = step_with_wal_hook(host, interp, db_id, &mut stmt);
+            let step_res = step_with_wal_hook(host, interp, db_id, &mut stmt, None);
             // Tcl publishes statement status when stepping reaches a terminal result.
             if !matches!(&step_res, Ok(StepResult::Row(_))) {
                 publish_eval_status(host, db_id, &mut stmt);
@@ -6476,7 +6476,7 @@ fn db_eval_first(
         rem = rem.trim_start_matches([' ', '\t', '\r', '\n']);
         let (conn, nv) = checkout_db_conn(host, db_id)?;
         let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem, rem)?;
-        let step_res = step_with_wal_hook(host, interp, db_id, &mut stmt);
+        let step_res = step_with_wal_hook(host, interp, db_id, &mut stmt, None);
         match step_res {
             Ok(StepResult::Row(row)) => {
                 let result = if exists {
@@ -8610,7 +8610,7 @@ fn cmd_prepare_flags(
     }
 }
 
-fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
+fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String], scope: Option<&mut dyn ScopedScalarSql>) -> TclResult<String> {
     if args.len() != 1 {
         return Err(TclControl::Error(
             "wrong # args: should be \"sqlite3_step STMT\"".to_string(),
@@ -8652,7 +8652,7 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclRe
         let reset = rec.stmt.reset();
         cleanup_statement_result(host, owner_db_id, true, reset);
     }
-    let step_res = step_with_wal_hook(host, interp, owner_db_id, &mut rec.stmt);
+    let step_res = step_with_wal_hook(host, interp, owner_db_id, &mut rec.stmt, scope);
     rec.column_names = rec.stmt.column_names().to_vec();
 
     let (new_reprepare_count, after_schema_check) = rec.stmt.c_reprepare_status();
@@ -8764,7 +8764,7 @@ fn is_null_ptr_text(text: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b == b'0')
 }
 
-fn cmd_stmt_reset(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
+fn cmd_stmt_reset(host: &SharedHost, interp: &mut TclInterp, args: &[String], scope: Option<&mut dyn ScopedScalarSql>) -> TclResult<String> {
     if args.len() != 1 {
         return Err(TclControl::Error(
             "wrong # args: should be \"sqlite3_reset <STMT>\"".to_string(),
@@ -8802,7 +8802,10 @@ fn cmd_stmt_reset(host: &SharedHost, interp: &mut TclInterp, args: &[String]) ->
     let transfer = rec.stmt.c_cleanup_transfers_diagnostic();
     let reset_res = {
         let _interp_guard = enter_interp_scope(interp);
-        rec.stmt.reset()
+        match scope {
+            Some(scope) => scope.reset_stmt(&mut rec.stmt),
+            None => rec.stmt.reset(),
+        }
     };
     let ret_name = cleanup_statement_result(host, owner_db_id, transfer, reset_res);
 
@@ -10042,7 +10045,7 @@ struct ScopedScalarDb<'a> {
 impl ScopedTclCommand for ScopedScalarDb<'_> {
     fn accepts(&self, name: &str) -> bool {
         // (the statements a callback prepares and finalizes on the connection it runs on)
-        matches!(name, "sqlite3_prepare" | "sqlite3_prepare_v2" | "sqlite3_finalize")
+        matches!(name, "sqlite3_prepare" | "sqlite3_prepare_v2" | "sqlite3_finalize" | "sqlite3_step" | "sqlite3_reset")
             || self.host.borrow().cmd_table.get(name) == Some(&HostCmdTarget::Db(self.db_id))
     }
 
@@ -10064,14 +10067,24 @@ impl ScopedTclCommand for ScopedScalarDb<'_> {
                 let mine = args.first().is_some_and(|db| self.host.borrow().resolve_db_id(db) == Some(self.db_id));
                 return cmd_prepare_flags(&self.host, interp, name, mode, args, None, mine.then_some(&mut *self.sql));
             }
-            "sqlite3_finalize" => {
+            "sqlite3_finalize" | "sqlite3_step" | "sqlite3_reset" => {
                 let mine = args.first().is_some_and(|id| {
                     matches!(self.host.borrow().stmts.get(id.as_str()),
                         Some(StmtSlot::Present(rec)) if rec.owner_db_id == self.db_id)
                 });
-                return cmd_stmt_finalize(&self.host, interp, args, mine.then_some(&mut *self.sql));
+                return match name {
+                    "sqlite3_finalize" => cmd_stmt_finalize(&self.host, interp, args, mine.then_some(&mut *self.sql)),
+                    "sqlite3_step" => cmd_step(&self.host, interp, args, mine.then_some(&mut *self.sql)),
+                    _ => cmd_stmt_reset(&self.host, interp, args, mine.then_some(&mut *self.sql)),
+                };
             }
             _ => {}
+        }
+        // (the preupdate hook script reads the row through `$db preupdate count|depth|new|old`)
+        if args.first().is_some_and(|m| m == "preupdate")
+            && args.get(1).is_some_and(|s| matches!(s.as_str(), "count" | "depth" | "new" | "old"))
+        {
+            return dispatch_db_method(&self.host, interp, name, self.db_id, args);
         }
         let [method, sql] = args else {
             if let [method] = args
@@ -10507,10 +10520,10 @@ fn db_progress_cmd(
             .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     } else {
         cb_meta.borrow_mut().progress = proc_str.clone();
-        conn.progress_handler(
+        conn.progress_handler_scoped(
             n_ops,
-            Some(Box::new(move || {
-                let Some((eval_res, _)) = eval_global_in_active_interp(&proc_str) else {
+            Some(std::sync::Arc::new(move |sql: &mut dyn ScopedScalarSql| {
+                let Some((eval_res, _)) = eval_tcl_scalar(&proc_str, db_id, Some(sql), None) else {
                     return false;
                 };
                 match eval_res {
@@ -10614,7 +10627,7 @@ fn db_update_hook_cmd(
     } else {
         cb_meta.borrow_mut().update_hook = proc_arg.clone();
         let proc_str = proc_arg.clone();
-        conn.update_hook(Some(Box::new(move |op, db_schema, tbl, rowid| {
+        conn.update_hook_scoped(Some(std::sync::Arc::new(move |sql: &mut dyn ScopedScalarSql, op, db_schema: &str, tbl: &str, rowid| {
             let op_str = match op {
                 RowMutationOp::Insert => "INSERT",
                 RowMutationOp::Delete => "DELETE",
@@ -10626,7 +10639,7 @@ fn db_update_hook_cmd(
             words.push(tbl.to_string());
             words.push(rowid.to_string());
             let call_line = format_list(&words);
-            let _ = eval_global_in_active_interp(&call_line);
+            let _ = eval_tcl_scalar(&call_line, db_id, Some(sql), None);
         })))
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     }
@@ -10675,7 +10688,7 @@ fn db_preupdate_cmd(host: &SharedHost, db_name: &str, db_id: DbId, args: &[Strin
             } else {
                 cb_meta.borrow_mut().preupdate_hook = proc_arg.clone();
                 let proc_str = proc_arg.clone();
-                conn.preupdate_hook(Some(Box::new(move |pu, op, db_schema, tbl, key1, key2| {
+                conn.preupdate_hook_scoped(Some(std::sync::Arc::new(move |sql: &mut dyn ScopedScalarSql, pu: &sqliters_types::PreUpdate, op, db_schema: &str, tbl: &str, key1, key2| {
                     // DbPreUpdateHandler: azStr[(op-1)/9] = {"DELETE", "INSERT", "UPDATE"}
                     let op_str = match op {
                         PREUPDATE_DELETE => "DELETE",
@@ -10690,7 +10703,7 @@ fn db_preupdate_cmd(host: &SharedHost, db_name: &str, db_id: DbId, args: &[Strin
                     words.push(key2.to_string());
                     let call_line = format_list(&words);
                     let prev = CURRENT_PREUPDATE.with(|c| c.borrow_mut().replace(pu.clone()));
-                    let _ = eval_global_in_active_interp(&call_line);
+                    let _ = eval_tcl_scalar(&call_line, db_id, Some(sql), None);
                     CURRENT_PREUPDATE.with(|c| *c.borrow_mut() = prev);
                 })))
                 .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
@@ -10752,7 +10765,7 @@ fn db_commit_hook_cmd(
     } else {
         cb_meta.borrow_mut().commit_hook = proc_arg.clone();
         let proc_str = proc_arg.clone();
-        conn.commit_hook_scoped(Some(Box::new(move |sql: &mut dyn ScopedScalarSql| {
+        conn.commit_hook_scoped(Some(std::sync::Arc::new(move |sql: &mut dyn ScopedScalarSql| {
             let Some((eval_res, _)) = eval_tcl_scalar(&proc_str, db_id, Some(sql), None) else {
                 return false;
             };
@@ -10795,7 +10808,7 @@ fn db_rollback_hook_cmd(
     } else {
         cb_meta.borrow_mut().rollback_hook = proc_arg.clone();
         let proc_str = proc_arg.clone();
-        conn.rollback_hook_scoped(Some(Box::new(move |sql: &mut dyn ScopedScalarSql| {
+        conn.rollback_hook_scoped(Some(std::sync::Arc::new(move |sql: &mut dyn ScopedScalarSql| {
             let _ = eval_tcl_scalar(&proc_str, db_id, Some(sql), None);
         })))
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
@@ -10833,11 +10846,11 @@ fn db_trace_cmd(
         cb_meta.borrow_mut().trace = proc_arg.clone();
         let proc_str = proc_arg.clone();
         // (DB_TRACE installs sqlite3_trace: the callback gets the expanded statement text)
-        conn.trace_legacy_hook(Some(Box::new(move |sql| {
+        conn.trace_hook_scoped(true, Some(std::sync::Arc::new(move |scope: &mut dyn ScopedScalarSql, sql: &str| {
             let mut words = parse_list(&proc_str).unwrap_or_else(|_| vec![proc_str.clone()]);
             words.push(sql.to_string());
             let call_line = format_list(&words);
-            let _ = eval_global_in_active_interp(&call_line);
+            let _ = eval_tcl_scalar(&call_line, db_id, Some(scope), None);
         })))
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     }
@@ -10901,9 +10914,9 @@ fn db_trace_v2_cmd(
     } else {
         cb_meta.borrow_mut().trace_v2 = proc_arg.clone();
         let proc_str = proc_arg.clone();
-        conn.trace_v2(
+        conn.trace_v2_scoped(
             mask,
-            Some(Box::new(move |ev| {
+            Some(std::sync::Arc::new(move |scope: &mut dyn ScopedScalarSql, ev: sqliters_core::TraceV2Event<'_>| {
                 let mut words = parse_list(&proc_str).unwrap_or_else(|_| vec![proc_str.clone()]);
                 match ev {
                     sqliters_core::TraceV2Event::Stmt { stmt, sql, .. } => {
@@ -10917,7 +10930,7 @@ fn db_trace_v2_cmd(
                     sqliters_core::TraceV2Event::Row { stmt, .. } => words.push(stmt.to_string()),
                     sqliters_core::TraceV2Event::Close { db } => words.push(db.to_string()),
                 }
-                let _ = eval_global_in_active_interp(&format_list(&words));
+                let _ = eval_tcl_scalar(&format_list(&words), db_id, Some(scope), None);
             })),
         )
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
@@ -10958,6 +10971,7 @@ fn step_with_wal_hook(
     interp: &mut TclInterp,
     db_id: DbId,
     stmt: &mut Statement,
+    scope: Option<&mut dyn ScopedScalarSql>,
 ) -> sqliters_types::Result<StepResult> {
     // vdbe.c sqlite3_interrupt_count (Tcl_LinkVar sqlite_interrupt_count)
     let linked = interp
@@ -10969,7 +10983,10 @@ fn step_with_wal_hook(
     }
     let result = {
         let _interp_guard = enter_interp_scope(interp);
-        stmt.step()
+        match scope {
+            Some(scope) => scope.step_stmt(stmt),
+            None => stmt.step(),
+        }
     };
     if linked.is_some() {
         let n = sqliters_vdbe::functions::test_interrupt_count();

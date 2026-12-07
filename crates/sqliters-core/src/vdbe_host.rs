@@ -618,6 +618,15 @@ impl<'a> MachineHost<'a> {
         &mut self.inner.db_set
     }
 
+    /// The connection a callback of the running statement is lent (None: it can not be).
+    fn lent_connection(&self) -> Option<Arc<crate::ConnectionShared>> {
+        self.scoped_connection.map(Arc::clone)
+    }
+
+    fn host_inner(&mut self) -> &mut ConnectionInner {
+        self.inner
+    }
+
     fn colls(&self) -> &CollationRegistry {
         &self.inner.collations
     }
@@ -888,7 +897,8 @@ macro_rules! host_common {
         }
 
         fn progress_invoke(&mut self) -> Result<bool> {
-            self.prog().invoke()
+            let shared = self.lent_connection();
+            self.host_inner().call_progress_handler(shared.as_ref())
         }
 
         fn table_info(&mut self, name: &str) -> Option<Arc<TableRt>> {
@@ -1138,6 +1148,14 @@ pub(crate) struct WriteHost<'a, 'c> {
 }
 
 impl WriteHost<'_, '_> {
+    fn lent_connection(&self) -> Option<Arc<crate::ConnectionShared>> {
+        Some(self.ctx.shared.arc())
+    }
+
+    fn host_inner(&mut self) -> &mut ConnectionInner {
+        &mut *self.ctx.inner
+    }
+
     /// `sqlite3_exec()` of a SELECT on the connection by the running statement: its rows, traced
     /// as a nested statement. `None` when the machine cannot run C's program of it.
     fn nested_select(&mut self, sql: &str) -> Result<Option<Vec<Vec<Value>>>> {
@@ -1926,7 +1944,7 @@ impl VdbeHost for WriteHost<'_, '_> {
             return Ok(());
         };
         let db_name = slot.name.clone();
-        self.ctx.inner.mutation_pipeline.invoke_preupdate_hook(&db_name, table, pu)
+        self.ctx.inner.call_preupdate_hook(self.ctx.shared, &db_name, table, pu)
     }
 
     fn max_page_count(&self, i_db: usize) -> Option<u32> {
@@ -1949,7 +1967,7 @@ impl VdbeHost for WriteHost<'_, '_> {
             23 => sqliters_types::RowMutationOp::Update,
             _ => sqliters_types::RowMutationOp::Delete,
         };
-        self.ctx.inner.mutation_pipeline.invoke_update_hook(op, &db_name, table, rowid)
+        self.ctx.inner.call_update_hook(self.ctx.shared, op, &db_name, table, rowid)
     }
 
     fn query_only(&self) -> bool {
@@ -3620,20 +3638,16 @@ pub(crate) fn nested_trace_start(ctx: &mut ExecContext<'_>, sql: &str) -> Result
     let id = ctx.inner.next_handle_id;
     ctx.inner.next_handle_id += 1;
     if ctx.trace_legacy {
-        if let Some(cb) = ctx.inner.trace_hook.as_mut() {
+        if ctx.inner.trace_hook.is_some() {
             let z = crate::expand_sql(sql, &[], &std::collections::HashMap::new(), true);
-            catch_infallible_callback_panic("trace_hook", || cb(&z))?;
+            ctx.inner.call_trace_hook(&z)?;
         }
     } else {
         let z = format!("-- {sql}");
-        if let Some(cb) = ctx.inner.trace_hook.as_mut() {
-            catch_infallible_callback_panic("trace_hook", || cb(&z))?;
-        }
-        if let Some((mask, cb)) = ctx.inner.trace_v2.as_mut()
-            && *mask & crate::TRACE_STMT != 0
-        {
+        ctx.inner.call_trace_hook(&z)?;
+        if ctx.inner.trace_v2_mask() & crate::TRACE_STMT != 0 {
             let event = crate::TraceV2Event::Stmt { stmt: id, sql: &z, text: TraceStmtText { sql, expanded: sql } };
-            catch_infallible_callback_panic("trace_v2", || cb(event))?;
+            ctx.inner.call_trace_v2(event)?;
         }
     }
     let profiled = ctx.trace_xprofile
@@ -3645,11 +3659,9 @@ pub(crate) fn nested_trace_start(ctx: &mut ExecContext<'_>, sql: &str) -> Result
 /// db->trace.xV2(SQLITE_TRACE_ROW, db->pTraceArg, p, 0);"
 pub(crate) fn nested_trace_row(ctx: &mut ExecContext<'_>, t: &NestedTrace, sql: &str) -> Result<()> {
     use crate::execution_context::{catch_infallible_callback_panic, TraceStmtText};
-    if let Some((mask, cb)) = ctx.inner.trace_v2.as_mut()
-        && *mask & crate::TRACE_ROW != 0
-    {
+    if ctx.inner.trace_v2_mask() & crate::TRACE_ROW != 0 {
         let event = crate::TraceV2Event::Row { stmt: t.id, text: TraceStmtText { sql, expanded: sql } };
-        catch_infallible_callback_panic("trace_v2", || cb(event))?;
+        ctx.inner.call_trace_v2(event)?;
     }
     Ok(())
 }
@@ -3660,14 +3672,10 @@ pub(crate) fn nested_trace_end(ctx: &mut ExecContext<'_>, t: NestedTrace, sql: &
     use crate::execution_context::{catch_infallible_callback_panic, TraceStmtText};
     let Some(start) = t.start else { return Ok(()) };
     let nanos = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
-    if let Some(cb) = ctx.inner.profile_hook.as_mut() {
-        catch_infallible_callback_panic("profile_hook", || cb(sql, nanos))?;
-    }
-    if let Some((mask, cb)) = ctx.inner.trace_v2.as_mut()
-        && *mask & crate::TRACE_PROFILE != 0
-    {
+    ctx.inner.call_profile_hook(sql, nanos)?;
+    if ctx.inner.trace_v2_mask() & crate::TRACE_PROFILE != 0 {
         let event = crate::TraceV2Event::Profile { stmt: t.id, nanos, text: TraceStmtText { sql, expanded: sql } };
-        catch_infallible_callback_panic("trace_v2", || cb(event))?;
+        ctx.inner.call_trace_v2(event)?;
     }
     Ok(())
 }

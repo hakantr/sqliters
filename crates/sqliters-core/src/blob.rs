@@ -781,7 +781,7 @@ impl Blob {
                     Vec::new(),
                     Vec::new(),
                 );
-                inner.mutation_pipeline.invoke_preupdate_hook(&db_name, &tname, &pu)?;
+                inner.call_preupdate_hook(&self.shared, &db_name, &tname, &pu)?;
             }
         }
 

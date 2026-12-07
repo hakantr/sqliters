@@ -323,9 +323,9 @@ pub(crate) struct LendableCtx<'c> {
     pub(crate) progress: &'c mut ProgressTracker,
     pub(crate) commit_hooks: &'c mut CommitCoordinatorHooks,
     pub(crate) mutation_pipeline: &'c mut MutationPipeline,
-    pub(crate) trace_hook: &'c mut Option<crate::TraceHookCallback>,
-    pub(crate) trace_v2: &'c mut Option<(u32, crate::TraceV2Callback)>,
-    pub(crate) profile_hook: &'c mut Option<Box<dyn FnMut(&str, i64) + Send>>,
+    pub(crate) trace_hook: &'c mut Option<crate::execution_context::ScopedTraceHookCallback>,
+    pub(crate) trace_v2: &'c mut Option<(u32, crate::execution_context::ScopedTraceV2Callback)>,
+    pub(crate) profile_hook: &'c mut Option<crate::execution_context::ScopedProfileCallback>,
 }
 
 /// The part that can be lent while a statement runs: the counterparts of `db->nVdbeActive/Read/
