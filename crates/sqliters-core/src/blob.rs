@@ -9,7 +9,7 @@ use sqliters_syntax::QualifiedName;
 use sqliters_types::{DatabaseId, ErrorCode, Result, SqliteError};
 
 use crate::db_set::{OpenBlobState, ResolvedRelation};
-use crate::{Connection, ConnectionShared, HandleId, HandleKind, PendingDrop, SchemaInstanceId};
+use crate::{Connection, ConnectionInner, ConnectionShared, HandleId, HandleKind, PendingDrop, SchemaInstanceId};
 
 /// Returns `true` if `name` is a built-in eponymous virtual table name in SQLite 3.54.1
 /// (`pragma_*`, `json_each`, `json_tree`, `generate_series`, `sqlite_dbpage`, `dbstat`).
@@ -66,8 +66,32 @@ impl Blob {
         // opened again with the schema read once more, up to SQLITE_MAX_SCHEMA_RETRY (50) times.
         const SQLITE_MAX_SCHEMA_RETRY: u32 = 50;
         for n_attempt in 0..SQLITE_MAX_SCHEMA_RETRY {
+            let shared = Arc::clone(conn.shared());
+            let mut session = shared.enter()?;
+            if let Some(blob) = Self::open_attempt(
+                &shared, session.inner_mut(), db_name, table_name, column_name, rowid, read_write, n_attempt > 0,
+            )? {
+                return Ok(blob);
+            }
+        }
+        Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"))
+    }
+
+    /// [`Blob::open`] from a callback that runs on the connection (`sqlite3_blob_open()`
+    /// under `db->mutex`).
+    pub(crate) fn open_lent(
+        shared: &Arc<ConnectionShared>,
+        inner: &mut ConnectionInner,
+        db_name: &str,
+        table_name: &str,
+        column_name: &str,
+        rowid: i64,
+        read_write: bool,
+    ) -> Result<Self> {
+        const SQLITE_MAX_SCHEMA_RETRY: u32 = 50;
+        for n_attempt in 0..SQLITE_MAX_SCHEMA_RETRY {
             if let Some(blob) =
-                Self::open_attempt(conn, db_name, table_name, column_name, rowid, read_write, n_attempt > 0)?
+                Self::open_attempt(shared, inner, db_name, table_name, column_name, rowid, read_write, n_attempt > 0)?
             {
                 return Ok(blob);
             }
@@ -77,7 +101,8 @@ impl Blob {
 
     #[allow(clippy::too_many_arguments)]
     fn open_attempt(
-        conn: &Connection,
+        shared: &Arc<ConnectionShared>,
+        inner: &mut ConnectionInner,
         db_name: &str,
         table_name: &str,
         column_name: &str,
@@ -85,9 +110,6 @@ impl Blob {
         read_write: bool,
         recheck_schema: bool,
     ) -> Result<Option<Self>> {
-        let shared = Arc::clone(conn.shared());
-        let mut session = shared.enter()?;
-        let inner = session.inner_mut();
         inner.ensure_usable()?;
 
         // sqlite3LocateTable() reads the schema only when it is not loaded; whether it is
@@ -397,10 +419,8 @@ impl Blob {
             },
         );
 
-        drop(session);
-
         Ok(Some(Self {
-            shared,
+            shared: Arc::clone(shared),
             handle_id: Some(hid),
             schema_instance_id: inst_id,
             read_write,
@@ -958,6 +978,17 @@ impl Blob {
         };
         let inner = session.inner_mut();
         inner.close_blob_handle(hid, self.schema_instance_id, self.read_write, &self.shared)
+    }
+}
+
+impl Blob {
+    /// [`Blob::close`] from a callback that runs on the connection.
+    pub(crate) fn close_lent(mut self, inner: &mut ConnectionInner) -> Result<()> {
+        let Some(hid) = self.handle_id.take() else {
+            return Ok(());
+        };
+        let shared = Arc::clone(&self.shared);
+        inner.close_blob_handle(hid, self.schema_instance_id, self.read_write, &shared)
     }
 }
 

@@ -2550,12 +2550,19 @@ pub(crate) fn incrblob_tell(host: &SharedHost, chan_id: &str) -> TclResult<Strin
 }
 
 pub(crate) fn incrblob_close(host: &SharedHost, chan_id: &str) -> TclResult<String> {
+    incrblob_close_in(host, chan_id, None)
+}
+
+/// [`incrblob_close`], closing the BLOB on the connection a callback runs on when `scope` is given.
+fn incrblob_close_in(host: &SharedHost, chan_id: &str, scope: Option<&mut dyn ScopedScalarSql>) -> TclResult<String> {
     let flushed = incrblob_flush(host, chan_id);
     let ch_opt = host.borrow_mut().incrblobs.remove(chan_id);
     if let Some(ch) = ch_opt {
-        ch.blob
-            .close()
-            .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+        match scope {
+            Some(scope) => scope.blob_close(ch.blob),
+            None => ch.blob.close(),
+        }
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     }
     flushed.map(|()| String::new())
 }
@@ -4046,7 +4053,7 @@ fn dispatch_host_builtin(
             Ok(String::new())
         }
         "sqlite3_blob_open" | "sqlite3_blob_close" | "sqlite3_blob_bytes" | "sqlite3_blob_read"
-        | "sqlite3_blob_write" | "sqlite3_blob_reopen" => cmd_test_blob(host, interp, builtin, args),
+        | "sqlite3_blob_write" | "sqlite3_blob_reopen" => cmd_test_blob(host, interp, builtin, args, None),
         "uses_stmt_journal" => cmd_uses_stmt_journal(host, args),
         "sqlite3_bind_int" => cmd_bind_scalar(host, "int", args),
         "sqlite3_bind_int64" => cmd_bind_scalar(host, "int64", args),
@@ -5600,7 +5607,7 @@ fn dispatch_db_method(
         "incrblob" => {
             // (sqlite3_blob_open runs the test VFS's xAccess script: the interpreter is in scope)
             let _interp = enter_interp_scope(interp);
-            db_incrblob_cmd(host, db_name, db_id, &args[1..])
+            db_incrblob_cmd(host, db_name, db_id, &args[1..], None)
         }
         "backup" => db_backup_or_restore_cmd(host, interp, db_name, db_id, false, &args[1..]),
         "restore" => db_backup_or_restore_cmd(host, interp, db_name, db_id, true, &args[1..]),
@@ -10045,7 +10052,7 @@ struct ScopedScalarDb<'a> {
 impl ScopedTclCommand for ScopedScalarDb<'_> {
     fn accepts(&self, name: &str) -> bool {
         // (the statements a callback prepares and finalizes on the connection it runs on)
-        matches!(name, "sqlite3_prepare" | "sqlite3_prepare_v2" | "sqlite3_finalize" | "sqlite3_step" | "sqlite3_reset")
+        matches!(name, "sqlite3_prepare" | "sqlite3_prepare_v2" | "sqlite3_finalize" | "sqlite3_step" | "sqlite3_reset" | "close" | "sqlite3_blob_close")
             || self.host.borrow().cmd_table.get(name) == Some(&HostCmdTarget::Db(self.db_id))
     }
 
@@ -10085,6 +10092,30 @@ impl ScopedTclCommand for ScopedScalarDb<'_> {
             && args.get(1).is_some_and(|s| matches!(s.as_str(), "count" | "depth" | "new" | "old"))
         {
             return dispatch_db_method(&self.host, interp, name, self.db_id, args);
+        }
+        if name == "sqlite3_blob_close"
+            && let Some(handle) = args.first()
+            && (API_BLOBS.with(|m| m.borrow().get(handle.as_str()).is_some_and(|(_, db)| *db == self.db_id))
+                || self.host.borrow().incrblobs.get(handle.as_str()).is_some_and(|ch| ch.owner_db_id == self.db_id))
+        {
+            return cmd_test_blob(&self.host, interp, name, args, Some(&mut *self.sql));
+        }
+        if name == "close"
+            && let Some(id) = args.first()
+            && self.host.borrow().incrblobs.get(id.as_str()).is_some_and(|ch| ch.owner_db_id == self.db_id)
+        {
+            let _interp = enter_interp_scope(interp);
+            return incrblob_close_in(&self.host, id, Some(&mut *self.sql));
+        }
+        if name == "sqlite3_blob_close" {
+            return cmd_test_blob(&self.host, interp, name, args, None);
+        }
+        if name == "close" {
+            // (any other channel closes as it does outside the callback)
+            return interp.cmd_close(args);
+        }
+        if args.first().is_some_and(|m| m == "incrblob") {
+            return db_incrblob_cmd(&self.host, name, self.db_id, &args[1..], Some(&mut *self.sql));
         }
         if args.first().is_some_and(|m| m == "progress") && args.len() != 2 {
             return db_progress_cmd(&self.host, name, self.db_id, &args[1..], Some(&mut *self.sql));
@@ -11046,6 +11077,7 @@ fn db_incrblob_cmd(
     db_name: &str,
     db_id: DbId,
     args: &[String],
+    scope: Option<&mut dyn ScopedScalarSql>,
 ) -> TclResult<String> {
     let mut readonly = false;
     let mut idx = 0usize;
@@ -11071,8 +11103,14 @@ fn db_incrblob_cmd(
     };
     let rowid = parse_tcl_int(rowid_str.trim())
         .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{rowid_str}\"")))?;
-    let (conn, _) = checkout_db_conn(host, db_id)?;
-    let blob = match conn.blob_open(schema, table, col, rowid, !readonly) {
+    let opened = match scope {
+        Some(scope) => scope.blob_open(schema, table, col, rowid, !readonly),
+        None => {
+            let (conn, _) = checkout_db_conn(host, db_id)?;
+            conn.blob_open(schema, table, col, rowid, !readonly)
+        }
+    };
+    let blob = match opened {
         Ok(b) => b,
         Err(e) => {
             let msg = sqlite_err_text(&e);
@@ -11081,7 +11119,6 @@ fn db_incrblob_cmd(
             return Err(TclControl::Error(msg));
         }
     };
-    drop(conn);
     let mut h = host.borrow_mut();
     h.clear_db_error(db_id);
     let chan_id = format!("incrblob_{}", h.next_incrblob_id);
@@ -15309,7 +15346,7 @@ enum TestBlobCall {
 }
 
 /// test_blob.c / test1.c sqlite3_blob_* commands over vdbeblob.c.
-fn cmd_test_blob(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[String]) -> TclResult<String> {
+fn cmd_test_blob(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[String], mut scope: Option<&mut dyn ScopedScalarSql>) -> TclResult<String> {
     let usage = |u: &str| TclControl::Error(format!("wrong # args: should be \"{cmd} {u}\""));
     let int_arg = |a: &str| {
         parse_tcl_int(a.trim()).ok_or_else(|| TclControl::Error(format!("expected integer but got \"{a}\"")))
@@ -15392,9 +15429,16 @@ fn cmd_test_blob(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
                     return Err(usage("HANDLE"));
                 }
                 let taken = API_BLOBS.with(|m| m.borrow_mut().remove(handle.as_str()));
+                let mut close_blob = |blob: Blob| match scope.as_mut() {
+                    Some(scope) => scope.blob_close(blob),
+                    None => blob.close(),
+                };
                 let closed = match taken {
-                    Some((blob, db)) => Some((blob.close(), Some(db))),
-                    None => host.borrow_mut().incrblobs.remove(handle.as_str()).map(|ch| (ch.blob.close(), Some(ch.owner_db_id))),
+                    Some((blob, db)) => Some((close_blob(blob), Some(db))),
+                    None => {
+                        let ch = host.borrow_mut().incrblobs.remove(handle.as_str());
+                        ch.map(|ch| (close_blob(ch.blob), Some(ch.owner_db_id)))
+                    }
                 };
                 // sqlite3_blob_close() -> sqlite3VdbeFinalize(): sqlite3VdbeReset() leaves the
                 // statement's result in the connection (the error, or db->errCode = SQLITE_OK)

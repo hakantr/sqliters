@@ -5228,7 +5228,7 @@ impl<'scope> TclInterp<'scope> {
         Ok(s)
     }
 
-    fn cmd_close(&mut self, args: &[String]) -> TclResult<String> {
+    pub(crate) fn cmd_close(&mut self, args: &[String]) -> TclResult<String> {
         if let Some(id) = args.first() {
             if let Some(host_rc) = self.host.clone()
                 && crate::harness::has_incrblob_channel(&host_rc, id)

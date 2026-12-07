@@ -593,6 +593,16 @@ pub trait ScopedScalarSql {
         Err(SqliteError::misuse("no SQL access here"))
     }
 
+    /// `sqlite3_blob_open()` from inside a callback.
+    fn blob_open(&mut self, _db: &str, _table: &str, _column: &str, _rowid: i64, _rw: bool) -> Result<Blob> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
+    /// `sqlite3_blob_close()` from inside a callback.
+    fn blob_close(&mut self, _blob: Blob) -> Result<()> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
     /// Installs, replaces or removes a hook of the connection from inside a callback.
     fn set_hook(&mut self, _hook: LentHook) -> Result<()> {
         Err(SqliteError::misuse("no SQL access here"))
@@ -733,6 +743,14 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
 
     fn reset_stmt(&mut self, stmt: &mut Statement) -> Result<()> {
         stmt.reset_lent(self.shared, self.inner)
+    }
+
+    fn blob_open(&mut self, db: &str, table: &str, column: &str, rowid: i64, rw: bool) -> Result<Blob> {
+        Blob::open_lent(self.shared, self.inner, db, table, column, rowid, rw)
+    }
+
+    fn blob_close(&mut self, blob: Blob) -> Result<()> {
+        blob.close_lent(self.inner)
     }
 
     fn set_hook(&mut self, hook: LentHook) -> Result<()> {
