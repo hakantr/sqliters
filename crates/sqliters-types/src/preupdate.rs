@@ -6,7 +6,7 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 
 use crate::error::{ErrorCode, Result, SqliteError};
-use crate::record::decode_record;
+use crate::record::decode_record_with_encoding;
 use crate::value::Value;
 
 /// `SQLITE_INSERT`, `SQLITE_UPDATE`, `SQLITE_DELETE`
@@ -54,6 +54,9 @@ pub struct PreUpdate {
     pub new_record: Vec<u8>,
     /// For an UPDATE, the registers `iNewReg+1 ..` (one per field of the cursor)
     pub new_regs: Vec<Value>,
+    /// The text encoding of the database: the records hold text in it, `sqlite3_value_text()`
+    /// of the values `sqlite3_preupdate_old/new()` return converts it to UTF-8.
+    pub enc: crate::TextEncoding,
     old_cache: OnceCell<Vec<Value>>,
     new_cache: OnceCell<Vec<Value>>,
 }
@@ -92,6 +95,7 @@ impl PreUpdate {
             old_record,
             new_record,
             new_regs,
+            enc: crate::TextEncoding::Utf8,
             old_cache: OnceCell::new(),
             new_cache: OnceCell::new(),
         }
@@ -113,6 +117,13 @@ impl PreUpdate {
     }
 
     /// `sqlite3_preupdate_old(db, iIdx, &pValue)` (vdbeapi.c)
+    /// The records are in text encoding `enc` (`sqlite3_value.enc` of the values C returns).
+    #[must_use]
+    pub fn with_encoding(mut self, enc: crate::TextEncoding) -> PreUpdate {
+        self.enc = enc;
+        self
+    }
+
     pub fn old(&self, i_idx: i32) -> Result<Value> {
         let t = &*self.table;
         // Test that this call is being made from within an SQLITE_DELETE or SQLITE_UPDATE
@@ -135,7 +146,7 @@ impl PreUpdate {
         if i_idx == t.i_pkey {
             return Ok(Value::Integer(self.key1));
         }
-        let rec = self.old_cache.get_or_init(|| decode_record(&self.old_record).unwrap_or_default());
+        let rec = self.old_cache.get_or_init(|| decode_record_with_encoding(&self.old_record, self.enc).unwrap_or_default());
         let aff_real = i_idx >= 0 && (i_idx as usize) < t.affinity.len() && t.affinity[i_idx as usize] == b'E';
         match rec.get(i_store as usize) {
             None => {
@@ -179,7 +190,7 @@ impl PreUpdate {
         if self.op == PREUPDATE_INSERT {
             // For an INSERT, memory cell p->iNewReg contains the serialized record that is
             // being inserted.
-            let rec = self.new_cache.get_or_init(|| decode_record(&self.new_record).unwrap_or_default());
+            let rec = self.new_cache.get_or_init(|| decode_record_with_encoding(&self.new_record, self.enc).unwrap_or_default());
             if i_idx == t.i_pkey {
                 Ok(Value::Integer(self.key2))
             } else {
