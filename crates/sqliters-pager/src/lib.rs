@@ -366,6 +366,10 @@ pub struct Pager {
     file: Option<Box<dyn VfsFile>>,
     private_file_kind: OpenFlags,
     journal_file: Option<Box<dyn VfsFile>>,
+    /// `Pager.sjfd`: the sub-journal (pager.c:4601-4616), opened at the first record.
+    sjfd: Option<memjournal::MemJournal>,
+    /// `Pager.subjInMemory` (sqlite3PagerBegin).
+    subj_in_memory: bool,
     wal: Option<Wal>,
 
     readonly: bool,
@@ -775,6 +779,8 @@ impl Pager {
             file,
             private_file_kind: OpenFlags::TEMP_DB,
             journal_file: None,
+            sjfd: None,
+            subj_in_memory: false,
             wal: None,
             readonly,
             readonly_requested,
@@ -2445,8 +2451,7 @@ impl Pager {
         );
         let result = if wal_mode {
             // subjournalPageIfRequired(pPg); pagerWalFrames(pPager, pPg, 0, 0)
-            self.subjournal_page_if_required(pgno);
-            self.pager_wal_frames_one(pgno)
+            self.subjournal_page_if_required(pgno).and_then(|()| self.pager_wal_frames_one(pgno))
         } else if fl & PGHDR_NEED_SYNC != 0 || !self.db_file_modified {
             self.sync_journal(true).and_then(|()| self.pager_write_pagelist(&[pgno]))
         } else {
@@ -2487,19 +2492,19 @@ impl Pager {
 
     /// `subjournalPageIfRequired` at the time a page is written out in WAL mode: every open
     /// savepoint that has no image of the page yet gets its current content.
-    fn subjournal_page_if_required(&mut self, pgno: Pgno) {
+    fn subjournal_page_if_required(&mut self, pgno: Pgno) -> Result<()> {
         if self.subsavepoints.is_empty() {
-            return;
+            return Ok(());
         }
         if !self
             .subsavepoints
             .iter()
             .any(|sp| pgno <= sp.orig_page_count && !sp.saved_pages.contains_key(&pgno))
         {
-            return;
+            return Ok(());
         }
         let Some(slot) = self.cache.slot_of(pgno) else {
-            return;
+            return Ok(());
         };
         let seq = self.subjournal_note(pgno, slot);
         if seq != u32::MAX {
@@ -2511,6 +2516,7 @@ impl Pager {
                 seq,
                 pcache::page_hash(self.cache.entry_data(slot))
             );
+            self.subjournal_write(pgno, slot, seq)?;
         }
         let cur_img = self.cache.entry_data(slot).to_vec();
         for sp in &mut self.subsavepoints {
@@ -2521,6 +2527,7 @@ impl Pager {
                 }
             }
         }
+        Ok(())
     }
 
     /// `pagerWalFrames(pPager, pPg, 0, 0)`: one uncommitted frame for a page the cache writes
@@ -4391,8 +4398,59 @@ impl Pager {
         self.begin_write_internal(LockLevel::Exclusive, savepoint_depth)
     }
 
-    fn abort_write_upgrade(&mut self, acquired_read_here: bool) {
+    /// `releaseAllSavepoints` (pager.c:1850-1865): "if( !pPager->exclusiveMode ||
+    /// sqlite3JournalIsInMemory(pPager->sjfd) ) sqlite3OsClose(pPager->sjfd)", `nSubRec = 0`.
+    fn release_all_savepoints(&mut self) {
         self.subsavepoints.clear();
+        if self.locking_mode != LockingMode::Exclusive
+            || self.sjfd.as_ref().is_some_and(memjournal::MemJournal::is_in_memory)
+        {
+            if let Some(mut sjfd) = self.sjfd.take() {
+                let _ = sqliters_vfs::VfsFile::close(&mut sjfd);
+            }
+        }
+        self.n_sub_rec = 0;
+    }
+
+    /// `sqlite3PagerBegin(.., subjInMemory)` (pager.c:6013-6018): `sqlite3TempInMemory(db)`.
+    pub fn set_subj_in_memory(&mut self, on: bool) {
+        self.subj_in_memory = on;
+    }
+
+    /// `openSubJournal` + the write of `subjournalPage` (pager.c:4601-4655): record number
+    /// `rec` is the page number (4 bytes, big-endian) and the page, at `rec*(4+pageSize)`.
+    /// The sub-journal is kept in memory until `nStmtSpill` bytes (`-1`: never leaves memory,
+    /// for `journal_mode=memory` and `subjInMemory`).
+    fn subjournal_write(&mut self, pgno: Pgno, slot: u32, rec: u32) -> Result<()> {
+        if self.journal_mode == JournalMode::Off {
+            return Ok(());
+        }
+        if self.sjfd.is_none() {
+            let mut n_stmt_spill = memjournal::stmt_spill();
+            if self.journal_mode == JournalMode::Memory || self.subj_in_memory {
+                n_stmt_spill = -1;
+            }
+            self.sjfd = Some(memjournal::journal_open_handle(
+                &self.vfs,
+                None,
+                OpenFlags::SUBJOURNAL
+                    | OpenFlags::READWRITE
+                    | OpenFlags::CREATE
+                    | OpenFlags::EXCLUSIVE
+                    | OpenFlags::DELETEONCLOSE,
+                n_stmt_spill,
+            )?);
+        }
+        let ps = u64::from(self.header.page_size);
+        let offset = u64::from(rec) * (4 + ps);
+        let sjfd = self.sjfd.as_ref().expect("opened above");
+        // "write32bits(pPager->sjfd, offset, pPg->pgno)"
+        sjfd.write_at(&pgno.to_be_bytes(), offset)?;
+        sjfd.write_at(self.cache.entry_data(slot), offset + 4)
+    }
+
+    fn abort_write_upgrade(&mut self, acquired_read_here: bool) {
+        self.release_all_savepoints();
         if self.use_wal() {
             if let Some(ref mut wal) = self.wal {
                 let _ = wal.end_write_transaction();
@@ -4944,7 +5002,12 @@ impl Pager {
                 let slot = if page == pgno || !self.tx_journaled.test(page) {
                     Some(self.mark_single_page_writable(page)?)
                 } else {
-                    self.cache.slot_of(page)
+                    // pager.c:6283: "else if( (pPage = sqlite3PagerLookup(pPager, pg))!=0 )
+                    // ... sqlite3PagerUnrefNotNull(pPage)": the reference taken here and given
+                    // back moves an unreferenced dirty page to the front of the dirty list
+                    // (sqlite3PcacheRelease, pcache.c:555-558).
+                    self.sector_lookup_unref(page, |flags| need_sync |= flags & PGHDR_NEED_SYNC != 0);
+                    continue;
                 };
                 need_sync |= slot.is_some_and(|slot| self.cache.flags(slot) & PGHDR_NEED_SYNC != 0);
                 if page != pgno && self.transient_pin == page {
@@ -4952,9 +5015,10 @@ impl Pager {
                 }
             }
             if need_sync {
+                // pager.c:6297-6304: sqlite3PagerLookup, flag, sqlite3PagerUnrefNotNull
                 for page in first..=last {
-                    if let Some(slot) = self.cache.slot_of(page) {
-                        *self.cache.flags_mut(slot) |= PGHDR_NEED_SYNC;
+                    if self.cache.slot_of(page).is_some() {
+                        self.sector_set_need_sync(page);
                     }
                 }
             }
@@ -4968,6 +5032,25 @@ impl Pager {
             self.cache.release(target);
         }
         result
+    }
+
+    /// `sqlite3PagerLookup` + `sqlite3PagerUnrefNotNull` of `pagerWriteLargeSector`: `visit`
+    /// sees the flags of the page while the reference is held.
+    fn sector_lookup_unref(&mut self, pgno: Pgno, visit: impl FnOnce(u16)) {
+        let Some(slot) = self.cache.slot_of(pgno) else { return };
+        self.cache.pcache1_fetch_hit(slot);
+        self.cache.fetch_finish(slot);
+        visit(self.cache.flags(slot));
+        self.cache.release(slot);
+    }
+
+    /// pager.c:6297-6304: Lookup, `flags |= PGHDR_NEED_SYNC`, Unref.
+    fn sector_set_need_sync(&mut self, pgno: Pgno) {
+        let Some(slot) = self.cache.slot_of(pgno) else { return };
+        self.cache.pcache1_fetch_hit(slot);
+        self.cache.fetch_finish(slot);
+        *self.cache.flags_mut(slot) |= PGHDR_NEED_SYNC;
+        self.cache.release(slot);
     }
 
     fn mark_single_page_writable(&mut self, pgno: Pgno) -> Result<u32> {
@@ -5104,6 +5187,7 @@ impl Pager {
                 sub_seq,
                 pcache::page_hash(self.cache.entry_data(slot))
             );
+            self.subjournal_write(pgno, slot, sub_seq)?;
         }
         self.commit_phase_one_done = false;
         self.cache_modified = true;
@@ -6004,7 +6088,7 @@ impl Pager {
         self.backup_raw_staging = None;
         self.tx_preimages.clear();
         self.tx_journaled.clear_all();
-        self.subsavepoints.clear();
+        self.release_all_savepoints();
         self.notify_backup_restart();
         if !journal_closed {
             VacuumErrorCleanup::Incomplete
@@ -6540,7 +6624,7 @@ impl Pager {
                     self.backup_raw_staging = None;
                     self.tx_preimages.clear();
                     self.tx_journaled.clear_all();
-                    self.subsavepoints.clear();
+                    self.release_all_savepoints();
                     self.header_loaded = true;
                     self.page_size_fixed = self.page_count > 0;
                     self.notify_backup_self_commit();
@@ -6723,7 +6807,7 @@ impl Pager {
         self.journal_started_in_tx = false;
         self.tx_preimages.clear();
         self.tx_journaled.clear_all();
-        self.subsavepoints.clear();
+        self.release_all_savepoints();
         self.header_loaded = true;
         self.page_size_fixed = self.page_count > 0;
         self.notify_backup_self_commit();
@@ -6864,7 +6948,7 @@ impl Pager {
                     self.pending_byte_copy = None;
                     self.staged_raw_copy = false;
                     self.backup_raw_staging = None;
-                    self.subsavepoints.clear();
+                    self.release_all_savepoints();
                     if wal_tx_changed_pages {
                         self.notify_backup_restart();
                     }
@@ -7032,7 +7116,7 @@ impl Pager {
                 self.pending_byte_copy = None;
                 self.staged_raw_copy = false;
                 self.backup_raw_staging = None;
-                self.subsavepoints.clear();
+                self.release_all_savepoints();
                 // C plays the rollback journal back page by page and feeds each restored page
                 // to `sqlite3BackupUpdate()` (`pager_playback_one_page`); a backup is not
                 // restarted. The physical playback above publishes the restored images.
@@ -7129,7 +7213,7 @@ impl Pager {
         self.backup_raw_staging = None;
         self.tx_preimages.clear();
         self.tx_journaled.clear_all();
-        self.subsavepoints.clear();
+        self.release_all_savepoints();
         self.notify_backup_restart();
         self.finalize_journal_after_tx(self.set_super)?;
         self.set_super = false;
@@ -7640,8 +7724,15 @@ impl Pager {
         let keep_records = index > first && !self.subsavepoints[index].truncate_on_release;
         if index >= first {
             if !keep_records {
-                // "pPager->nSubRec = pRel->iSubRec"
+                // pager.c:7147-7152: "Only truncate if it is an in-memory sub-journal.":
+                // sqlite3OsTruncate(sjfd, (pageSize+4)*iSubRec); "pPager->nSubRec = pRel->iSubRec"
                 self.n_sub_rec = self.subsavepoints[index].i_sub_rec;
+                if let Some(sjfd) = self.sjfd.as_ref()
+                    && sjfd.is_in_memory()
+                {
+                    let sz = (u64::from(self.header.page_size) + 4) * u64::from(self.n_sub_rec);
+                    sjfd.truncate(sz)?;
+                }
             }
             if index == first {
                 // "If this is a release of the outermost savepoint ... pPager->nSubRec = 0"
@@ -7801,7 +7892,7 @@ impl Pager {
         }
 
         self.pcache_reset();
-        self.subsavepoints.clear();
+        self.release_all_savepoints();
         self.tx_preimages.clear();
         self.tx_journaled.clear_all();
         self.pending_byte_copy = None;

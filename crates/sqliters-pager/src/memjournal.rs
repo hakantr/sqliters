@@ -62,7 +62,33 @@ pub struct MemJournal {
     state: Mutex<State>,
 }
 
-/// `sqlite3JournalOpen`.
+/// `sqlite3JournalOpen`, for a caller that keeps the concrete handle (the sub-journal asks
+/// `sqlite3JournalIsInMemory`).
+pub fn journal_open_handle(
+    vfs: &Arc<dyn Vfs>,
+    name: Option<&Path>,
+    flags: OpenFlags,
+    n_spill: i32,
+) -> Result<MemJournal> {
+    if n_spill == 0 {
+        // "sqlite3OsOpen(pVfs, zName, pJfd, flags, 0)": none of this module's code runs.
+        return Ok(MemJournal {
+            vfs: Some(Arc::clone(vfs)),
+            name: name.map(Path::to_path_buf),
+            flags,
+            state: Mutex::new(State::Real(vfs.open(name, flags)?)),
+        });
+    }
+    let chunk_size = if n_spill > 0 { n_spill as usize } else { MEM_ONLY_CHUNK_SIZE };
+    Ok(MemJournal {
+        vfs: Some(Arc::clone(vfs)),
+        name: name.map(Path::to_path_buf),
+        flags,
+        state: Mutex::new(State::Mem(Mem { chunk_size, spill: n_spill, chunks: Vec::new(), end: 0 })),
+    })
+}
+
+/// `sqlite3JournalOpen` (memjournal.c:353-389).
 pub fn journal_open(
     vfs: &Arc<dyn Vfs>,
     name: Option<&Path>,
@@ -72,13 +98,7 @@ pub fn journal_open(
     if n_spill == 0 {
         return vfs.open(name, flags);
     }
-    let chunk_size = if n_spill > 0 { n_spill as usize } else { MEM_ONLY_CHUNK_SIZE };
-    Ok(Box::new(MemJournal {
-        vfs: Some(Arc::clone(vfs)),
-        name: name.map(Path::to_path_buf),
-        flags,
-        state: Mutex::new(State::Mem(Mem { chunk_size, spill: n_spill, chunks: Vec::new(), end: 0 })),
-    }))
+    Ok(Box::new(journal_open_handle(vfs, name, flags, n_spill)?))
 }
 
 /// `sqlite3MemJournalOpen`: `sqlite3JournalOpen(0, 0, pJfd, 0, -1)`.
