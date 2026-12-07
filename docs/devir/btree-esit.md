@@ -463,3 +463,24 @@ Ayrıntı ve tablolar: `docs/tasarim/uzunluk-siniri.md` §9.
 - Tcl (271 dosya listesi, koord-m8'e göre): insert4 95 -> 104 (C ile aynı), vtab_err 159 -> 147 (bellek-sayi, iki tarafta pass; C 3227). Başka fark yok (schema3/tkt-5d863f876e/tkt-fc62af4523 ilk koşuda "No such file" verdi: bin dizinine `testfixture` kopyalanmamıştı, düzenek hatası; kopyalanınca taban ile aynı). Ek: func*, printf*, quote, limit, e_expr/e_select/e_resolve son ikiliyle taban ile aynı.
 - CLI betikleri (`run-sql.sh`): taban ikiliyle aynı tsv (C'den eksik olanlar önceden de vardı: fkey08/09, if, misc00x).
 - Performans: bkz. yukarıda; ölçümler `benchmarks/`'a yazılmadı (yasak alan), ham sayılar bu notta.
+
+
+## 12. tur: kapalı envanter, bant kanıtı (C ayırıcı modeli), performans
+
+Ayrıntı: `docs/tasarim/uzunluk-siniri.md` §9.2 (kapalı tablo) ve §9.5 (aile başına bant sayıları).
+
+- Commit'ler: 69ddb0ff (işlev/SQL-exec/vtab hata iletileri `sqlite3VMPrintf`+L, `db_message`), 2d158ce7 (ATTACH, blob open, şema zSql, `sqlite3VdbeExpandSql`, iç içe trace), 2b60e111 (strftime, ALTER add/drop constraint/column, `sqlite_check_type`, renameEditSql zQuot), 812c5397 (DETACH `sqlite3_snprintf(128)`: C 127 baytta keser), 71b3dac7 (PRAGMA `-%T`, ANALYZE metni), 8db8f860 (quote ve group_concat StrAccum'da; printf/format/quote/strftime sonrası `n>=L` denetimi silindi), 559891ab (`%s` doğrudan ekleme, `sqlite3_snprintf` portu), ve docs commit'i.
+- Model düzeltmesi: C referansı `nAlloc = ROUND8(szNew)` (mem1.c boyut başlığı, gdb ile doğrulandı), lookaside yalnız DDL dışında. R22 modeli (glibc usable size) yanlıştı.
+- Bant kanıtı: u3 83 248 durum, modelli 0 fark / modelsiz 2825; limscan 9 ayar x 767 durum, modelli 0 / modelsiz 2-6 aile (yalnız n=L). Model altında kalan farklar band DEĞİLDİ ve düzeltildi (printf/group_concat sonradan denetimi, quote, strftime, DETACH kesmesi).
+- Performans (release, 3 tekrar, başka yük altında; 8e1835a9 -> HEAD): 100 bin başarısız INSERT betiği 4.29/4.33/4.21 s -> 4.14/4.20/4.17 s; 500 bin satırlık `printf('%s-%d-%5.2f')` döngüsü 1.15/1.16/1.13 s -> 1.14/1.15/1.16 s (gürültü içinde eşit). Kazanç: `%s` doğrudan ekleme (ara kopya yok), vmprintf("%s constraint failed") ~107 ns -> ~77 ns (mikro ölçüm; format! 33 ns). `benchmarks/`'a yazılmadı.
+
+### Kapsam bulguları (12. tur)
+- vdbe.c:8916 OP_VColumn iletisi: Rust vtab hatası `sContext.isError` ile `zErrMsg`'yi ayıramıyor, dönüştürülmedi.
+- main.c:4187 "no such table column: %s.%s": `table_column_metadata_in` (core lib.rs) L'ye erişmiyor; imza değişikliği y13 alanı. C'de TOOBIG'de ileti "SQL logic error" olur.
+- Ext SQL kurucuları (rtree.c:3523,3587,3770; geopoly.c:392,420,1294; fts5_storage.c:379; dbstat.c:801; completion.c:241,275): L'ye erişim için `VTabHostContext::limit_length()` gerekir.
+- vdbemem.c:1803/1915 (`valueFromFunction`, `sqlite3ValueFromExpr`) Rust'ta port edilmemiş.
+- alter.c:625 `sqlite_altertab_%s` Rust'ta `format!` (C'de L sonradan düşürülürse tanımsız).
+- ATTACH: "database %s is already in use" + TOOBIG'de C hiç hata kurmaz (rc==0); Rust aynı (attach.rs).
+
+### 12. tur doğrulama
+(aşağıda doldurulacak)
