@@ -10,7 +10,6 @@ use super::record::{
 use super::*;
 use crate::Connection;
 use std::rc::Rc;
-use sqliters_types::Value;
 
 /// `SQLITE_CHANGEGROUP_CONFIG_PATCHSET`
 pub const SQLITE_CHANGEGROUP_CONFIG_PATCHSET: i32 = 1;
@@ -291,10 +290,12 @@ impl Changegroup {
     /// the columns after the first `n_col`.
     fn extend_record(&mut self, ti: usize, n_col: usize, op: u8, a_rec: &[u8]) -> (i32, Vec<u8>) {
         let mut out = Vec::new();
+        let mut rc = SQLITE_OK;
         let n_tab_col = self.p_list[ti].n_col;
         if op == SQLITE_INSERT || (op == SQLITE_DELETE && !self.b_patch) {
-            out.extend_from_slice(a_rec);
-            if self.p_list[ti].dflt_row.is_none() {
+            // Append the missing default column values to the record.
+            append_blob(&mut out, a_rec, &mut rc);
+            if rc == SQLITE_OK && self.p_list[ti].dflt_row.is_none() {
                 // sessionPrepareDfltStmt() + sqlite3_step()
                 let tab = &self.p_list[ti];
                 let mut z = String::from("SELECT");
@@ -311,49 +312,35 @@ impl Changegroup {
                     Err(rc) => return (rc, out),
                 }
             }
-            let row = self.p_list[ti].dflt_row.as_ref().expect("row");
-            for v in &row[n_col..n_tab_col] {
-                match v {
-                    Value::Null => out.push(SQLITE_NULL),
-                    Value::Integer(i) => {
-                        out.push(SQLITE_INTEGER);
-                        out.extend_from_slice(&i.to_be_bytes());
+            if rc == SQLITE_OK {
+                let row = self.p_list[ti].dflt_row.as_ref().expect("row");
+                for v in &row[n_col..n_tab_col] {
+                    if rc != SQLITE_OK {
+                        break;
                     }
-                    Value::Real(r) => {
-                        out.push(SQLITE_FLOAT);
-                        out.extend_from_slice(&r.to_bits().to_be_bytes());
-                    }
-                    Value::Text(t) => {
-                        out.push(SQLITE_TEXT);
-                        session_varint_put(&mut out, t.len() as i32);
-                        out.extend_from_slice(t.as_bytes());
-                    }
-                    Value::RawText(t) => {
-                        out.push(SQLITE_TEXT);
-                        session_varint_put(&mut out, t.len() as i32);
-                        out.extend_from_slice(t);
-                    }
-                    Value::Blob(t) => {
-                        out.push(SQLITE_BLOB);
-                        session_varint_put(&mut out, t.len() as i32);
-                        out.extend_from_slice(t);
-                    }
+                    append_value(&mut out, Some(v), &mut rc);
                 }
             }
         } else if op == SQLITE_UPDATE {
+            // Append missing "undefined" entries to the old.* record. And, if this is an
+            // UPDATE, to the new.* record as well.
             let mut i_off = 0;
             if !self.b_patch {
                 i_off = session_skip_record(a_rec, n_col);
-                out.extend_from_slice(&a_rec[..i_off]);
-                out.extend(std::iter::repeat_n(0u8, n_tab_col - n_col));
+                append_blob(&mut out, &a_rec[..i_off], &mut rc);
+                for _ in 0..(n_tab_col - n_col) {
+                    append_byte(&mut out, 0, &mut rc);
+                }
             }
-            out.extend_from_slice(&a_rec[i_off..]);
-            out.extend(std::iter::repeat_n(0u8, n_tab_col - n_col));
+            append_blob(&mut out, &a_rec[i_off..], &mut rc);
+            for _ in 0..(n_tab_col - n_col) {
+                append_byte(&mut out, 0, &mut rc);
+            }
         } else {
             // a patchset DELETE
-            out.extend_from_slice(a_rec);
+            append_blob(&mut out, a_rec, &mut rc);
         }
-        (SQLITE_OK, out)
+        (rc, out)
     }
 
     /// `sessionChangesetFindTable()` (line 6486): the index of the table, or the result code.
@@ -492,7 +479,7 @@ impl Changegroup {
     }
 
     /// `checkChangeParams()` (line 7453): the buffer index
-    fn check_change_params(&mut self, b_new: bool, i_col: i32) -> Result<usize, i32> {
+    fn check_change_params(&mut self, b_new: bool, i_col: i32, n_req: i64) -> Result<usize, i32> {
         let Some(ti) = self.cd.p_tab else {
             return Err(SQLITE_MISUSE);
         };
@@ -508,12 +495,17 @@ impl Changegroup {
             i += n_col;
         }
         self.cd.a_buf[i].clear();
+        // sessionBufferGrow(pBuf, nReq, &rc) (line 7490)
+        let mut rc = SQLITE_OK;
+        if buffer_grow(0, n_req, &mut rc) {
+            return Err(rc);
+        }
         Ok(i)
     }
 
     /// `sqlite3changegroup_change_int64()` (line 7493)
     pub fn change_int64(&mut self, b_new: bool, i_col: i32, v: i64) -> i32 {
-        match self.check_change_params(b_new, i_col) {
+        match self.check_change_params(b_new, i_col, 9) {
             Err(rc) => rc,
             Ok(i) => {
                 let b = &mut self.cd.a_buf[i];
@@ -526,7 +518,7 @@ impl Changegroup {
 
     /// `sqlite3changegroup_change_null()` (line 7511)
     pub fn change_null(&mut self, b_new: bool, i_col: i32) -> i32 {
-        match self.check_change_params(b_new, i_col) {
+        match self.check_change_params(b_new, i_col, 1) {
             Err(rc) => rc,
             Ok(i) => {
                 self.cd.a_buf[i].push(SQLITE_NULL);
@@ -537,7 +529,7 @@ impl Changegroup {
 
     /// `sqlite3changegroup_change_double()` (line 7528)
     pub fn change_double(&mut self, b_new: bool, i_col: i32, v: f64) -> i32 {
-        match self.check_change_params(b_new, i_col) {
+        match self.check_change_params(b_new, i_col, 9) {
             Err(rc) => rc,
             Ok(i) => {
                 let b = &mut self.cd.a_buf[i];
@@ -550,7 +542,7 @@ impl Changegroup {
 
     /// `sqlite3changegroup_change_text()` (line 7546)
     pub fn change_text(&mut self, b_new: bool, i_col: i32, v: &[u8]) -> i32 {
-        match self.check_change_params(b_new, i_col) {
+        match self.check_change_params(b_new, i_col, (1 + super::record::varint_len(v.len()) + v.len()) as i64) {
             Err(rc) => rc,
             Ok(i) => {
                 let b = &mut self.cd.a_buf[i];
@@ -564,7 +556,7 @@ impl Changegroup {
 
     /// `sqlite3changegroup_change_blob()` (line 7570)
     pub fn change_blob(&mut self, b_new: bool, i_col: i32, v: &[u8]) -> i32 {
-        match self.check_change_params(b_new, i_col) {
+        match self.check_change_params(b_new, i_col, (1 + super::record::varint_len(v.len()) + v.len()) as i64) {
             Err(rc) => rc,
             Ok(i) => {
                 let b = &mut self.cd.a_buf[i];
@@ -748,16 +740,12 @@ impl Changegroup {
                 continue;
             }
             // sessionAppendTableHdr()
-            buf.push(if self.b_patch { b'P' } else { b'T' });
-            session_varint_put(&mut buf, tab.n_col as i32);
-            buf.extend_from_slice(&tab.ab_pk.as_ref().expect("PK")[..tab.n_col]);
-            buf.extend_from_slice(tab.name.as_bytes());
-            buf.push(0);
+            append_table_hdr(&mut buf, self.b_patch, tab.n_col, tab.ab_pk.as_ref().expect("PK"), &tab.name, &mut rc);
             for bucket in &tab.ap_change {
                 for p in bucket.iter().rev() {
-                    buf.push(p.op);
-                    buf.push(p.b_indirect as u8);
-                    buf.extend_from_slice(&p.record);
+                    append_byte(&mut buf, p.op, &mut rc);
+                    append_byte(&mut buf, p.b_indirect as u8, &mut rc);
+                    append_blob(&mut buf, &p.record, &mut rc);
                     if let Some(out) = x_output.as_mut()
                         && rc == SQLITE_OK
                         && buf.len() >= strm_chunk_size()

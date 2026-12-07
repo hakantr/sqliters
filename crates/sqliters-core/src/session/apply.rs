@@ -337,29 +337,32 @@ impl SessionApplyCtx<'_> {
 
     /// `sessionRebaseAdd()` (line 4900)
     fn rebase_add(&mut self, e_type: i32, it: &ChangesetIter) -> i32 {
+        let mut rc = SQLITE_OK;
         if self.b_rebase {
             let e_op = it.op;
             if !self.b_rebase_started {
+                // Append a table-header to the rebase buffer
                 let z_tab = it.z_tab.as_deref().unwrap_or("");
-                self.rebase.push(b'T');
-                session_varint_put(&mut self.rebase, self.n_col as i32);
-                self.rebase.extend_from_slice(&self.ab_pk[..self.n_col]);
-                self.rebase.extend_from_slice(z_tab.as_bytes());
-                self.rebase.push(0);
+                append_byte(&mut self.rebase, b'T', &mut rc);
+                append_varint(&mut self.rebase, self.n_col as i32, &mut rc);
+                append_blob(&mut self.rebase, &self.ab_pk[..self.n_col], &mut rc);
+                let mut z = z_tab.as_bytes().to_vec();
+                z.push(0);
+                append_blob(&mut self.rebase, &z, &mut rc);
                 self.b_rebase_started = true;
             }
-            self.rebase.push(if e_op == SQLITE_DELETE { SQLITE_DELETE } else { SQLITE_INSERT });
-            self.rebase.push((e_type == SQLITE_CHANGESET_REPLACE) as u8);
+            append_byte(&mut self.rebase, if e_op == SQLITE_DELETE { SQLITE_DELETE } else { SQLITE_INSERT }, &mut rc);
+            append_byte(&mut self.rebase, (e_type == SQLITE_CHANGESET_REPLACE) as u8, &mut rc);
             for i in 0..self.n_col {
                 let p_val = if e_op == SQLITE_DELETE || (e_op == SQLITE_UPDATE && self.ab_pk[i] != 0) {
                     it.old(i as i32).ok().flatten()
                 } else {
                     it.new_value(i as i32).ok().flatten()
                 };
-                session_append_value(&mut self.rebase, p_val);
+                append_value(&mut self.rebase, p_val, &mut rc);
             }
         }
-        SQLITE_OK
+        rc
     }
 
     /// `sessionConflictHandler()` (line 4957)
@@ -375,8 +378,9 @@ impl SessionApplyCtx<'_> {
         if self.b_defer_constraints && e_type == SQLITE_CHANGESET_CONFLICT {
             // We are in the first pass. Defer this change until a later pass
             let (a, b) = (it.in_.i_current, it.in_.i_next);
-            self.constraints.extend_from_slice(&it.in_.buf[a..b]);
-            return SQLITE_OK;
+            let mut rc = SQLITE_OK;
+            append_blob(&mut self.constraints, &it.in_.buf[a..b], &mut rc);
+            return rc;
         }
         let mut rc = if pb_replace.is_some() { self.seek_to_row(it) } else { SQLITE_OK };
         if rc == SQLITE_ROW {
