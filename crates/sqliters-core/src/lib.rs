@@ -625,6 +625,29 @@ pub trait ScopedScalarSql {
     }
 }
 
+thread_local! {
+    static LENT_BIND_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, `Statement::bind*` on this thread works on the connection a callback is lent
+/// (`sqlite3_bind_*()` under `db->mutex`); without it a bind from inside a callback is a
+/// re-entry into the gate and fails with misuse.
+#[doc(hidden)]
+pub struct LentBindGuard(());
+
+impl LentBindGuard {
+    pub fn enter() -> Self {
+        LENT_BIND_DEPTH.with(|d| d.set(d.get() + 1));
+        Self(())
+    }
+}
+
+impl Drop for LentBindGuard {
+    fn drop(&mut self) {
+        LENT_BIND_DEPTH.with(|d| d.set(d.get() - 1));
+    }
+}
+
 /// A hook a callback installs, replaces or removes on the connection it is lent (the `db`
 /// methods `progress`, `commit_hook`, ... of tclsqlite.c used inside a callback).
 #[doc(hidden)]
@@ -11901,7 +11924,8 @@ impl Statement {
             && (!self.shared.gate_busy.load(Ordering::Acquire)
                 // a callback binds a statement while its own thread holds the connection
                 // (sqlite3_bind_*() under `db->mutex`): only statement-local state changes
-                || is_conn_active_on_current_thread(self.shared.conn_id))
+                || (LENT_BIND_DEPTH.with(std::cell::Cell::get) > 0
+                    && is_conn_active_on_current_thread(self.shared.conn_id)))
     }
 
     fn positional_bind_error(inner: &mut ConnectionInner, error: SqliteError) -> SqliteError {

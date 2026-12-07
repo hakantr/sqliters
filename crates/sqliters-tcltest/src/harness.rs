@@ -10238,6 +10238,7 @@ fn eval_tcl_scalar(
         interp.set_frame_idx_internal(0);
         interp.last_result_is_bytearray = false;
         let mut command = ScopedScalarDb { host, db_id, sql };
+        let _bind = sqliters_core::LentBindGuard::enter();
         let result = interp.with_scoped_command(&mut command, run);
         let is_bytearray = interp.last_result_is_bytearray;
         interp.set_frame_idx_internal(saved_frame);
