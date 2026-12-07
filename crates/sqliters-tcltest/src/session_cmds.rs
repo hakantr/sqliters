@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use sqliters_core::Connection;
 use sqliters_core::session::{
+    rebaser::Rebaser,
     changegroup::{Changegroup, SQLITE_CHANGEGROUP_CONFIG_PATCHSET, changeset_concat, changeset_concat_strm},
     apply::{
         SQLITE_CHANGESET_ABORT, SQLITE_CHANGESET_CONFLICT, SQLITE_CHANGESET_CONSTRAINT, SQLITE_CHANGESET_DATA,
@@ -44,6 +45,7 @@ struct TestChangeIter {
 }
 
 thread_local! {
+    static REBASERS: RefCell<HashMap<u64, Rebaser>> = RefCell::new(HashMap::new());
     static GROUPS: RefCell<HashMap<u64, Changegroup>> = RefCell::new(HashMap::new());
     static SESSIONS: RefCell<HashMap<u64, TestSession>> = RefCell::new(HashMap::new());
     static ITERS: RefCell<HashMap<u64, TestChangeIter>> = RefCell::new(HashMap::new());
@@ -219,6 +221,8 @@ pub(crate) fn dispatch_builtin(
         "sql_exec_changeset" => cmd_sql_exec_changeset(host, interp, cmd, args),
         "sqlite3session_config" => cmd_session_config(cmd, args),
         "sqlite3changegroup" => cmd_sqlite3changegroup(host, cmd, args),
+        "sqlite3rebaser_create" => cmd_rebaser_create(host, cmd, args),
+        "test_changeset" => cmd_test_changeset(cmd, args),
         "sqlite3changeset_concat" => cmd_changeset_concat(interp, cmd, args),
         "sqlite3changeset_apply" => cmd_changeset_apply(host, interp, cmd, 1, args),
         "sqlite3changeset_apply_v2" => cmd_changeset_apply(host, interp, cmd, 2, args),
@@ -925,4 +929,127 @@ fn cmd_changeset_concat(interp: &mut TclInterp, cmd: &str, args: &[String]) -> T
         }
         Err(rc) => test_session_error(rc, None),
     }
+}
+
+/// `test_sqlite3rebaser_create()` (line 1410)
+fn cmd_rebaser_create(host: &SharedHost, cmd: &str, args: &[String]) -> TclResult<String> {
+    let [name] = args else {
+        return wrong_args(cmd, "NAME");
+    };
+    let id = next_id();
+    REBASERS.with(|r| r.borrow_mut().insert(id, Rebaser::new()));
+    crate::harness::register_rebaser_cmd(host, name, id);
+    Ok(name.clone())
+}
+
+pub(crate) fn destroy_rebaser(id: u64) {
+    REBASERS.with(|r| r.borrow_mut().remove(&id));
+}
+
+/// `test_rebaser_cmd()` (line 1317)
+pub(crate) fn rebaser_method(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    cmd: &str,
+    id: u64,
+    args: &[String],
+) -> TclResult<String> {
+    const SUBS: &[(&str, usize, &str)] =
+        &[("configure", 1, "REBASE-BLOB"), ("delete", 0, ""), ("rebase", 1, "CHANGESET")];
+    let Some(sub) = args.first() else {
+        return wrong_args(cmd, "SUBCOMMAND ...");
+    };
+    let names: Vec<&str> = SUBS.iter().map(|s| s.0).collect();
+    let i_sub = get_index(sub, &names, "sub-command")?;
+    if args.len() != 1 + SUBS[i_sub].1 {
+        return wrong_args(&format!("{cmd} {sub}"), SUBS[i_sub].2);
+    }
+    let a = &args[1..];
+    let n_stream = test_tcl_integer(interp, SESSION_STREAM_TCL_VAR);
+    let rc = match i_sub {
+        0 => REBASERS.with(|r| r.borrow_mut().get_mut(&id).map_or(SQLITE_ERROR, |r| r.configure(&bytes_of(&a[0])))),
+        1 => {
+            crate::harness::delete_host_cmd_if_exists(host, interp, cmd);
+            SQLITE_OK
+        }
+        _ => {
+            let data = bytes_of(&a[0]);
+            let (rc, out) = REBASERS.with(|r| {
+                let r = r.borrow();
+                let Some(r) = r.get(&id) else {
+                    return (SQLITE_ERROR, Vec::new());
+                };
+                if n_stream > 0 {
+                    let mut out = Vec::new();
+                    let rc = {
+                        let mut f = |d: &[u8]| {
+                            out.extend_from_slice(d);
+                            SQLITE_OK
+                        };
+                        r.rebase_strm(test_stream_input(data, n_stream), &mut f)
+                    };
+                    (rc, out)
+                } else {
+                    r.rebase_bytes(&data)
+                }
+            });
+            if rc == SQLITE_OK {
+                interp.last_result_is_bytearray = true;
+                return Ok(tcl_bytes(&out));
+            }
+            rc
+        }
+    };
+    if rc != SQLITE_OK {
+        return test_session_error(rc, None);
+    }
+    Ok(String::new())
+}
+
+/// `test_changeset()` (line 1498) with `sqlite3_test_changeset()` (line 1446)
+fn cmd_test_changeset(cmd: &str, args: &[String]) -> TclResult<String> {
+    let [cs] = args else {
+        return wrong_args(cmd, "CHANGESET");
+    };
+    let data = bytes_of(cs);
+    let b_patch = data.first() == Some(&b'P');
+    let mut it = ChangesetIter::start_bytes(&data);
+    let mut rc = SQLITE_OK;
+    let mut z_err = String::new();
+    while rc == SQLITE_OK && it.next() == sqliters_core::session::SQLITE_ROW {
+        let ab_pk = it.pk().to_vec();
+        let (_, n_col, op, _) = it.op();
+        if op == sqliters_core::session::SQLITE_UPDATE {
+            for i_col in 0..n_col {
+                let p_new = it.new_value(i_col as i32).ok().flatten().is_some();
+                let p_old = it.old(i_col as i32).ok().flatten().is_some();
+                if ab_pk[i_col] != 0 {
+                    if !p_old {
+                        rc = SQLITE_ERROR;
+                    }
+                } else if b_patch {
+                    if p_old {
+                        rc = SQLITE_ERROR;
+                    }
+                } else if p_old != p_new {
+                    rc = SQLITE_ERROR;
+                }
+                if rc != SQLITE_OK {
+                    z_err = format!(
+                        "unexpected SQLITE_UPDATE (bPatch={} pk={} pOld={} pNew={})",
+                        b_patch as i32, ab_pk[i_col], p_old as i32, p_new as i32
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    let rc2 = it.finalize();
+    if rc == SQLITE_OK {
+        rc = rc2;
+    }
+    if rc != SQLITE_OK {
+        return err(format!("({rc}) - \"{z_err}\""));
+    }
+    Ok(String::new())
 }

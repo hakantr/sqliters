@@ -13,6 +13,7 @@ use sqliters_types::Value;
 
 pub mod apply;
 pub mod changegroup;
+pub mod rebaser;
 pub mod record;
 pub use record::Session;
 
@@ -232,12 +233,12 @@ pub fn session_read_record(
         }
         if rc == SQLITE_OK {
             if e_type == SQLITE_TEXT || e_type == SQLITE_BLOB {
-                let n_rem = p_in.n_data() - p_in.i_next;
-                let (n_byte, used) = session_varint_get(&p_in.buf[p_in.i_next..p_in.i_next + n_rem.min(9)]);
+                let n_rem = p_in.n_data().saturating_sub(p_in.i_next);
+                let (n_byte, used) = session_varint_get(&p_in.buf[p_in.i_next.min(p_in.n_data())..p_in.i_next.min(p_in.n_data()) + n_rem.min(9)]);
                 p_in.i_next += used;
                 rc = p_in.input_buffer(i64::from(n_byte));
                 if rc == SQLITE_OK {
-                    if n_byte < 0 || n_byte as usize > p_in.n_data() - p_in.i_next {
+                    if n_byte < 0 || i64::from(n_byte) > p_in.n_data() as i64 - p_in.i_next as i64 {
                         rc = SQLITE_CORRUPT;
                     } else {
                         let data = p_in.buf[p_in.i_next..p_in.i_next + n_byte as usize].to_vec();

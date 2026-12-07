@@ -13,7 +13,7 @@ use super::*;
 pub const SQLITE_CHANGEGROUP_CONFIG_PATCHSET: i32 = 1;
 
 /// `sessionSkipRecord()` (line 3556)
-fn session_skip_record(a: &[u8], n_col: usize) -> usize {
+pub(super) fn session_skip_record(a: &[u8], n_col: usize) -> usize {
     let mut p = 0;
     for _ in 0..n_col {
         let e_type = a[p];

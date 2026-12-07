@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use sqliters_types::Value;
 
-use super::record::{ConnSql, SQLITE_ERROR, rc_of, session_select_sql, session_table_info};
+use super::record::{ConnSql, SQLITE_ERROR, SQLITE_SCHEMA, rc_of, session_select_sql, session_table_info};
 use super::*;
 use crate::{Connection, Statement, StepResult};
 
@@ -951,11 +951,18 @@ pub fn changeset_apply(
                 let tab = z_tab.clone().unwrap_or_default();
                 if s.n_col == 0 {
                     schema_mismatch = true;
-                    // sqlite3_log(SQLITE_SCHEMA, "sqlite3changeset_apply(): no such table: %s")
+                    sqliters_types::log::log(SQLITE_SCHEMA, || format!("sqlite3changeset_apply(): no such table: {tab}"));
                 } else if s.n_col < n_col {
                     schema_mismatch = true;
+                    let nc = s.n_col;
+                    sqliters_types::log::log(SQLITE_SCHEMA, || {
+                        format!("sqlite3changeset_apply(): table {tab} has {nc} columns, expected {n_col} or more")
+                    });
                 } else if n_col < n_min_col || s.ab_pk[..n_col] != ab_pk_in[..n_col] {
                     schema_mismatch = true;
+                    sqliters_types::log::log(SQLITE_SCHEMA, || {
+                        format!("sqlite3changeset_apply(): primary key mismatch for table {tab}")
+                    });
                 } else {
                     s.n_col = n_col;
                     if tab.eq_ignore_ascii_case("sqlite_stat1") {
