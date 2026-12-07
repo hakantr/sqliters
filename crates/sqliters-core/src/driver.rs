@@ -321,7 +321,14 @@ impl AuthorizerSlot {
         db_name: Option<&str>,
         auth_context: Option<&str>,
     ) -> Result<AuthorizerResult> {
-        let Some(res) = self.run(None, action, arg1, arg2, db_name, auth_context) else {
+        let outcome = self.run(None, action, arg1, arg2, db_name, auth_context);
+        Self::decision(outcome)
+    }
+
+    /// `sqlite3AuthCheck`'s handling of the callback's answer (auth.c:228-235): DENY is
+    /// "not authorized" (SQLITE_AUTH); no authorizer is SQLITE_OK.
+    pub(crate) fn decision(outcome: Option<Result<AuthorizerResult>>) -> Result<AuthorizerResult> {
+        let Some(res) = outcome else {
             return Ok(AuthorizerResult::Ok);
         };
         let res = res?;

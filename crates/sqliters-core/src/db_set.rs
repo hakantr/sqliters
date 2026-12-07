@@ -260,6 +260,16 @@ impl DbSlot {
         Ok(())
     }
 
+    /// `reload_schema` for `OP_ParseSchema` with a WHERE clause: see `Schema::load_for_parse_schema`.
+    pub fn reload_schema_for_parse(&mut self) -> Result<()> {
+        let bt = self
+            .btree
+            .as_mut()
+            .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+        self.schema = Schema::load_for_parse_schema(bt, Some(&self.name))?;
+        Ok(())
+    }
+
     /// Attaches a leaf backup tracker to this slot and its underlying pager (if open).
     pub fn attach_backup_tracker(
         &mut self,
@@ -447,8 +457,6 @@ pub struct DatabaseSet {
     sorter_mmap_limit: Option<Arc<AtomicI32>>,
     #[cfg(feature = "test-diagnostics")]
     pub(crate) fail_next_window_sort_reserve: bool,
-    #[cfg(feature = "test-diagnostics")]
-    pub(crate) wal_commit_events: Option<Vec<(String, u32)>>,
 }
 
 impl std::fmt::Debug for DatabaseSet {
@@ -583,13 +591,25 @@ impl DatabaseSet {
             sorter_mmap_limit: None,
             #[cfg(feature = "test-diagnostics")]
             fail_next_window_sort_reserve: false,
-            #[cfg(feature = "test-diagnostics")]
-            wal_commit_events: None,
             xferopt_delta: std::sync::atomic::AtomicU64::new(0),
             open_blobs: std::collections::HashMap::new(),
             vtab_registry: crate::vtab::VTabRegistry::new(),
             ddl_cookie_depth: 0,
         }
+    }
+
+    /// `sqlite3PagerWalCallback(pPager)` of every database (vdbeapi.c:824): the frames the
+    /// last commit wrote, with the database name; reading resets the count.
+    pub(crate) fn take_wal_callback_counts(&mut self) -> Vec<(String, u32)> {
+        let mut out = Vec::new();
+        for slot in &mut self.slots {
+            let Some(bt) = &mut slot.btree else { continue };
+            let frames = bt.pager_mut().take_wal_callback_frame_count();
+            if frames > 0 {
+                out.push((slot.name.clone(), frames));
+            }
+        }
+        out
     }
 
     pub(crate) fn process_wal_commits(
@@ -601,11 +621,6 @@ impl DatabaseSet {
             let Some(bt) = &mut slot.btree else { continue };
             let frames = bt.pager_mut().take_wal_callback_frame_count();
             if frames == 0 {
-                continue;
-            }
-            #[cfg(feature = "test-diagnostics")]
-            if let Some(events) = &mut self.wal_commit_events {
-                events.push((slot.name.clone(), frames));
                 continue;
             }
             if threshold > 0
@@ -620,8 +635,6 @@ impl DatabaseSet {
 
     pub(crate) fn set_wal_autocheckpoint(&mut self, threshold: &mut i32, frames: i32) {
         *threshold = frames.max(0);
-        #[cfg(feature = "test-diagnostics")]
-        { self.wal_commit_events = None; }
     }
 
     pub(crate) fn set_auto_vacuum_pages(&mut self, callback: Option<AutoVacuumPagesCallback>) {

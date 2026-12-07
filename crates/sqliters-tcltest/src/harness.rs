@@ -6342,7 +6342,7 @@ fn db_eval(
         let mut wrote_array_star = false;
 
         loop {
-            let step_res = step_with_wal_hook(host, interp, db_id, &mut stmt, None);
+            let step_res = step_in_interp(host, interp, db_id, &mut stmt, None);
             // Tcl publishes statement status when stepping reaches a terminal result.
             if !matches!(&step_res, Ok(StepResult::Row(_))) {
                 publish_eval_status(host, db_id, &mut stmt);
@@ -6494,7 +6494,7 @@ fn db_eval_first(
         rem = rem.trim_start_matches([' ', '\t', '\r', '\n']);
         let (conn, nv) = checkout_db_conn(host, db_id)?;
         let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem, rem)?;
-        let step_res = step_with_wal_hook(host, interp, db_id, &mut stmt, None);
+        let step_res = step_in_interp(host, interp, db_id, &mut stmt, None);
         match step_res {
             Ok(StepResult::Row(row)) => {
                 let result = if exists {
@@ -8670,7 +8670,7 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String], scope: O
         let reset = rec.stmt.reset();
         cleanup_statement_result(host, owner_db_id, true, reset);
     }
-    let step_res = step_with_wal_hook(host, interp, owner_db_id, &mut rec.stmt, scope);
+    let step_res = step_in_interp(host, interp, owner_db_id, &mut rec.stmt, scope);
     rec.column_names = rec.stmt.column_names().to_vec();
 
     let (new_reprepare_count, after_schema_check) = rec.stmt.c_reprepare_status();
@@ -10158,10 +10158,6 @@ impl ScopedTclCommand for ScopedScalarDb<'_> {
             let Some(DbSlot::Present(db)) = host.dbs.get(&self.db_id) else {
                 return Err(denied());
             };
-            // The loan does not deliver Tcl WAL hooks during nested stepping.
-            if !db.cb_meta.borrow().wal_hook.is_empty() {
-                return Err(denied());
-            }
             db.nullvalue.clone()
         };
         let _eval_guard = DbEvalScopeGuard::enter(&self.host, self.db_id);
@@ -11111,19 +11107,41 @@ fn db_wal_hook_cmd(
         (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
     };
     let prev = cb_meta.borrow().wal_hook.clone();
-    let current = args.first().unwrap_or(&prev);
-    conn.set_test_wal_commit_observer(!current.is_empty())
-        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
-    if let Some(proc_arg) = args.first() {
+    let Some(proc_arg) = args.first() else {
+        return Ok(prev);
+    };
+    // tclsqlite.c DbWalHandler: sqlite3_wal_hook(db, DbWalHandler, pDb) with the script
+    // evaluated as "$script $zDb $nEntry"; a result that is an integer is the return code
+    // and a failing script reports through bgerror.
+    if proc_arg.is_empty() {
+        cb_meta.borrow_mut().wal_hook.clear();
+        conn.wal_hook_scoped(None).map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+    } else {
         cb_meta.borrow_mut().wal_hook = proc_arg.clone();
+        let script = proc_arg.clone();
+        conn.wal_hook_scoped(Some(std::sync::Arc::new(move |sql: &mut dyn ScopedScalarSql, schema: &str, frames: i32| {
+            let mut words = parse_list(&script).unwrap_or_else(|_| vec![script.clone()]);
+            words.extend([schema.to_owned(), frames.to_string()]);
+            let Some((res, _)) = eval_tcl_scalar(&format_list(&words), db_id, Some(sql), None) else {
+                return 0;
+            };
+            match res {
+                Ok(text) => parse_tcl_int(text.trim()).map_or(0, |c| c as i32),
+                Err(e) => {
+                    let _ = eval_tcl_scalar(&format_list(&["bgerror".to_owned(), e.err_msg()]), db_id, None, None);
+                    0
+                }
+            }
+        })))
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     }
     Ok(prev)
 }
 
-fn step_with_wal_hook(
-    host: &SharedHost,
+fn step_in_interp(
+    _host: &SharedHost,
     interp: &mut TclInterp,
-    db_id: DbId,
+    _db_id: DbId,
     stmt: &mut Statement,
     scope: Option<&mut dyn ScopedScalarSql>,
 ) -> sqliters_types::Result<StepResult> {
@@ -11148,39 +11166,7 @@ fn step_with_wal_hook(
         sqliters_vdbe::functions::set_test_interrupt_count(0);
     }
     flush_like_count(interp);
-    let result = result?;
-    if !matches!(result, StepResult::Done) {
-        return Ok(result);
-    }
-    let (conn, meta) = {
-        let h = host.borrow();
-        let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
-            return Ok(result);
-        };
-        if db.cb_meta.borrow().wal_hook.is_empty() {
-            return Ok(result);
-        }
-        (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
-    };
-    // The pager has published the commit and the connection is available to nested SQL.
-    for (schema, frames) in conn.take_test_wal_commit_events()? {
-        let script = meta.borrow().wal_hook.clone();
-        if script.is_empty() {
-            break;
-        }
-        let mut words = parse_list(&script).unwrap_or_else(|_| vec![script]);
-        words.extend([schema, frames.to_string()]);
-        let callback = interp.eval(&format_list(&words));
-        if let Some(code) = callback.as_ref().ok().and_then(|text| parse_tcl_int(text)) {
-            if code != 0 {
-                let code = code as i32;
-                return Err(SqliteError::with_extended(code, ErrorCode::from_raw_primary(code).as_str()));
-            }
-        } else if let Err(error) = callback {
-            let _ = interp.eval(&format_list(&["bgerror".to_owned(), error.err_msg()]));
-        }
-    }
-    Ok(result)
+    result
 }
 
 fn db_incrblob_cmd(

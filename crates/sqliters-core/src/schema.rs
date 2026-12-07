@@ -1074,6 +1074,19 @@ impl Schema {
     /// Loads the schema catalog from Page 1 (`sqlite_schema`), validating views against
     /// `db_schema_name` (`sqlite3InitOne` / `sqlite3FixInit` parity).
     pub fn load_for_schema(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
+        Self::load_rows(btree, db_schema_name, false)
+    }
+
+    /// The schema read again for `OP_ParseSchema` with a WHERE clause (vdbe.c:7468): C reads
+    /// only the rows the clause selects, and each clause compares `type`, `name` or `tbl_name`
+    /// with a constant, which is never true for a row of NULLs. Such a row is the placeholder
+    /// that `CREATE TABLE ... AS SELECT` inserts first (build.c nullRow, sqlite3StartTable)
+    /// and updates when the statement ends; a statement run by the SELECT sees it.
+    pub fn load_for_parse_schema(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
+        Self::load_rows(btree, db_schema_name, true)
+    }
+
+    fn load_rows(btree: &mut Btree, db_schema_name: Option<&str>, where_selects: bool) -> Result<Self> {
         let need_read_tx = btree.transaction_state() == sqliters_pager::TransactionState::Open;
         if need_read_tx {
             btree.begin_read()?;
@@ -1103,7 +1116,7 @@ impl Schema {
                 c_collation_entries: Vec::new(),
             }))
         } else {
-            Self::load_inner(btree, db_schema_name)
+            Self::load_inner(btree, db_schema_name, where_selects)
         });
 
         if need_read_tx {
@@ -1197,7 +1210,7 @@ impl Schema {
         Ok(true)
     }
 
-    fn load_inner(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
+    fn load_inner(btree: &mut Btree, db_schema_name: Option<&str>, where_selects: bool) -> Result<Self> {
         INIT_CALLBACK_RAN.with(|c| c.set(false));
         // sqlite3InitOne() first builds the schema table from its CREATE statement, which
         // sqlite3RunParser() rejects above SQLITE_LIMIT_SQL_LENGTH
@@ -1268,6 +1281,10 @@ impl Schema {
                     _ => false,
                 }
             {
+                continue;
+            }
+            // (a row with no type is not selected by the WHERE clause of OP_ParseSchema)
+            if where_selects && matches!(cols.first(), None | Some(Value::Null)) {
                 continue;
             }
             // sqlite3InitCallback (prepare.c:114): the SQL query supplies

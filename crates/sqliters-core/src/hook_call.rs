@@ -213,3 +213,32 @@ impl ConnectionInner {
         }
     }
 }
+
+impl ConnectionInner {
+    /// `doWalCallbacks(db)` (vdbeapi.c:816), run where `sqlite3Step` ends a statement that
+    /// committed (vdbeapi.c:955): for each database that wrote frames, in order,
+    /// `db->xWalCallback(db->pWalArg, db, zDbSName, nEntry)` while the result is still
+    /// SQLITE_OK. The default hook of `sqlite3_wal_autocheckpoint` (main.c:2509) runs in
+    /// `maybe_run_wal_autocheckpoint`; only a hook of `sqlite3_wal_hook` runs here, with the
+    /// connection lent to it. A non-zero result is the statement's error.
+    pub(crate) fn do_wal_callbacks(&mut self, shared: &Arc<ConnectionShared>) -> Result<()> {
+        let Some(cb) = self.wal_hook.clone() else {
+            return Ok(());
+        };
+        let events = self.db_set.take_wal_callback_counts();
+        let mut rc = 0;
+        for (db_name, n_entry) in events {
+            if rc != 0 {
+                continue;
+            }
+            self.publish(shared);
+            rc = catch_infallible_callback_panic("wal_hook", || {
+                cb(&mut ScopedScalarSession { shared, inner: &mut *self }, &db_name, n_entry as i32)
+            })?;
+        }
+        if rc != 0 {
+            return Err(SqliteError::with_extended(rc, sqliters_types::ErrorCode::from_raw_primary(rc).as_str()));
+        }
+        Ok(())
+    }
+}

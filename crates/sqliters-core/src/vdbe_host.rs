@@ -1305,6 +1305,7 @@ impl WriteHost<'_, '_> {
             Ok(())
         };
         if let Err(e) = reload_res {
+            eprintln!("ZZRELOAD {e:?}");
             self.ctx.inner.db_set.c_reset_all_schemas();
             return Err(e);
         }
@@ -2624,7 +2625,7 @@ impl VdbeHost for WriteHost<'_, '_> {
             };
             match incremental {
                 Ok(true) => Ok(()),
-                Ok(false) => slot.reload_schema(),
+                Ok(false) => slot.reload_schema_for_parse(),
                 Err(e) => Err(e),
             }
         } else {
