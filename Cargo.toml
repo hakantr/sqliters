@@ -107,6 +107,12 @@ sqliters-core = { path = "crates/sqliters-core", features = ["fts5", "rtree", "d
 [profile.test]
 opt-level = 2
 
+# The Tcl interpreter that runs the test files (a string-valued Tcl subset: every list operation
+# walks the text) is optimised in the debug build too; at opt-level 0 its generic std code
+# (Vec/HashMap/iterators) made rtreedoc3 five times slower. SQLite itself stays unoptimised.
+[profile.dev.package.sqliters-tcltest]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "fat"

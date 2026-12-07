@@ -2040,10 +2040,10 @@ impl<'scope> TclInterp<'scope> {
                 Ok(out)
             }
             "llength" => {
-                let items = parse_list(args.first().map_or("", String::as_str))
+                let n = crate::list::list_len(args.first().map_or("", String::as_str))
                     .map_err(TclControl::Error)?;
                 self.last_result_rep = Rep::Int;
-                Ok(items.len().to_string())
+                Ok(n.to_string())
             }
             "lindex" => {
                 let out = self.cmd_lindex(args)?;
@@ -3002,12 +3002,19 @@ impl<'scope> TclInterp<'scope> {
             args[1..].to_vec()
         };
         for idx_str in indices {
-            let items = parse_list(&cur).map_err(TclControl::Error)?;
-            let idx = parse_tcl_index(&idx_str, items.len()).map_err(TclControl::Error)?;
-            if idx < 0 || (idx as usize) >= items.len() {
+            // (only the indexed element is built; an end-relative index needs the length first)
+            let len = match parse_tcl_int(idx_str.trim()) {
+                Some(_) => 0,
+                None => crate::list::list_len(&cur).map_err(TclControl::Error)?,
+            };
+            let idx = parse_tcl_index(&idx_str, len).map_err(TclControl::Error)?;
+            let target = if idx < 0 { usize::MAX } else { idx as usize };
+            let (count, mut picked) =
+                crate::list::scan_list(&cur, |i| i == target).map_err(TclControl::Error)?;
+            if idx < 0 || target >= count {
                 return Ok(String::new());
             }
-            cur = items[idx as usize].clone();
+            cur = picked.pop().unwrap_or_default();
         }
         Ok(cur)
     }
