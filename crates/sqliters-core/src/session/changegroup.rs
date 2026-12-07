@@ -371,6 +371,8 @@ impl Changegroup {
                         if info.n_col == 0 {
                             return (SQLITE_ERROR, None);
                         }
+                        tab.alloc_bytes = info.alloc_bytes;
+                        tab.info_guard = Some(info.guard);
                         tab.n_col = info.n_col;
                         tab.n_total_col = info.n_total_col;
                         tab.az_col = info.az_col;

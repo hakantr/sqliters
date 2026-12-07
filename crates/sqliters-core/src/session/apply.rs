@@ -59,6 +59,8 @@ struct SessionApplyCtx<'a> {
     n_col: usize,
     az_col: Vec<String>,
     ab_pk: Vec<u8>,
+    /// The block `sessionTableInfo()` allocated for `az_col` (`sqlite3_free(sApply.azCol)`)
+    tab_guard: Option<sqliters_types::membudget::MemGuard>,
     /// `pUp`: the cache of UPDATE statements, most recently used first
     p_up: VecDeque<SessionUpdate>,
     b_stat1: bool,
@@ -893,6 +895,7 @@ pub fn changeset_apply(
         select_row: None,
         n_col: 0,
         az_col: Vec::new(),
+        tab_guard: None,
         ab_pk: Vec::new(),
         p_up: VecDeque::new(),
         b_stat1: false,
@@ -944,6 +947,7 @@ pub fn changeset_apply(
             s.select_row = None;
             s.n_col = 0;
             s.az_col = Vec::new();
+            s.tab_guard = None;
             s.ab_pk = Vec::new();
             s.b_stat1 = false;
             s.b_defer_constraints = true;
@@ -955,6 +959,14 @@ pub fn changeset_apply(
             // returns zero, skip this table. If it returns non-zero, proceed.
             schema_mismatch = x_filter.as_mut().is_some_and(|f| !f(&z_new));
             if schema_mismatch {
+                // zTab = sqlite3_mprintf("%s", zNew) (line 5814)
+                match super::malloc64(z_new.len() + 1) {
+                    Ok(g) => s.tab_guard = Some(g),
+                    Err(e) => {
+                        rc = e;
+                        break;
+                    }
+                }
                 z_tab = Some(z_new.clone());
             } else {
                 let mut n_min_col = 0;
@@ -965,6 +977,7 @@ pub fn changeset_apply(
                         break;
                     }
                     Ok(info) => {
+                        s.tab_guard = Some(info.guard);
                         s.n_col = info.n_col;
                         s.az_col = info.az_col;
                         s.ab_pk = info.ab_pk;

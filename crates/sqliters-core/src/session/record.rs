@@ -280,6 +280,10 @@ pub struct SessionTable {
     pub ab_pk: Option<Vec<u8>>,
     /// `pDfltStmt` after its first `sqlite3_step()`: the default values of the columns
     pub dflt_row: Option<Vec<Value>>,
+    /// Size of the block sessionTableInfo() allocated for `az_col` (line 1146), and for a
+    /// changegroup table the budget share of it
+    pub alloc_bytes: usize,
+    pub info_guard: Option<MemGuard>,
     pub n_entry: i32,
     pub ap_change: Vec<Vec<SessionChange>>,
 }
@@ -300,6 +304,10 @@ pub struct TableInfo {
     pub ai_idx: Vec<i32>,
     pub ab_pk: Vec<u8>,
     pub b_rowid: bool,
+    /// The `pAlloc` block of sessionTableInfo() (line 1146) that holds the names: its size and
+    /// the budget share, kept by whoever keeps the table description.
+    pub alloc_bytes: usize,
+    pub guard: MemGuard,
 }
 
 /// `sqlite3_session` (line 42) without `db`/`pNext`/`hook`.
@@ -392,7 +400,10 @@ pub fn session_table_info(
         }
         n_total_col += 1;
     }
-    Ok(TableInfo { n_col: n_db_col, n_total_col, az_col, az_dflt, ai_idx, ab_pk, b_rowid })
+    // pAlloc = sessionMalloc64(pSession, nByte) (line 1146): SQLITE_NOMEM if it fails
+    let alloc_bytes = az_col.iter().map(|s| s.len() + 1).sum::<usize>() + n_db_col * 22;
+    let guard = malloc64(alloc_bytes)?;
+    Ok(TableInfo { n_col: n_db_col, n_total_col, az_col, az_dflt, ai_idx, ab_pk, b_rowid, alloc_bytes, guard })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -753,6 +764,12 @@ impl SessionState {
         }
     }
 
+    /// A block allocated by `sessionMalloc64()` inside `sessionTableInfo()`.
+    fn adopt(&mut self, n: usize, g: MemGuard) {
+        self.guards.push((n, g));
+        self.n_malloc += ((n + 7) & !7) as i64;
+    }
+
     /// `sessionFree()` (line 492)
     fn free(&mut self, n: usize) {
         if let Some(i) = self.guards.iter().rposition(|(sz, _)| *sz == n) {
@@ -791,14 +808,10 @@ impl SessionState {
             let name = self.tables[ti].name.clone();
             match session_table_info(sql, &self.z_db, &name, self.b_implicit_pk) {
                 Ok(info) => {
-                    let n_bytes = info.az_col.iter().map(|s| s.len() + 1).sum::<usize>() + info.n_col * 22;
-                    let r = self.malloc(n_bytes);
-                    if r != SQLITE_OK {
-                        // sessionTableInfo() (line 1146): "rc = SQLITE_NOMEM"
-                        self.rc = r;
-                        return true;
-                    }
+                    // the block of line 1146 was allocated by session_table_info()
+                    self.adopt(info.alloc_bytes, info.guard);
                     let tab = &mut self.tables[ti];
+                    tab.alloc_bytes = info.alloc_bytes;
                     tab.n_col = info.n_col;
                     tab.n_total_col = info.n_total_col;
                     tab.az_col = info.az_col;
@@ -847,8 +860,17 @@ impl SessionState {
                     }
                     let n_old_col = tab.n_col;
                     let n_col = info.n_col;
+                    // The new block replaces the old one (1311-1318); sqlite3_free() of the old
+                    // one (1332) does not touch nMalloc, the new one was counted when allocated.
+                    let old_alloc = tab.alloc_bytes;
+                    self.n_malloc += ((info.alloc_bytes + 7) & !7) as i64;
                     if self.rc == SQLITE_OK {
+                        if let Some(i) = self.guards.iter().rposition(|(sz, _)| *sz == old_alloc) {
+                            self.guards.swap_remove(i);
+                        }
+                        self.guards.push((info.alloc_bytes, info.guard));
                         let tab = &mut self.tables[ti];
+                        tab.alloc_bytes = info.alloc_bytes;
                         tab.az_col = info.az_col;
                         tab.n_col = info.n_col;
                         tab.n_total_col = info.n_total_col;
