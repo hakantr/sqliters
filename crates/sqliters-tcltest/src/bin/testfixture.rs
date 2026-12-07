@@ -93,8 +93,12 @@ fn main_on_large_stack() {
         }
     };
 
-    drop(interp);
-    sqliters_tcltest::harness::close_all_host_connections(&host);
+    // C's testfixture ends with exit(): open connections are never closed, so no WAL
+    // checkpoint, no journal cleanup and (crash VFS, test6.c cfClose) no write-list flush
+    // happens. Dropping them would close the databases (savepoint4: the queued truncate of
+    // the last transaction must stay queued, the file keeps the size its spills gave it).
+    std::mem::forget(interp);
+    std::mem::forget(host);
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::process::exit(exit_code);

@@ -586,3 +586,50 @@ Commit'ler (btree-esit): 73f7ab7b (Tcl yorumlayıcısı), 36393e50 (uyarılar), 
 - Tcl `ref-z-2` (1182 dosya, JOBS=3, bin2 = 0d6348e2 ikilileri): koord-m10 ve d26'ya göre hiçbir dosya kötüleşmedi. İyileşenler: rtreedoc3 pass (228 s, yükte), fts5aj pass 52/52 (1028 s yükte, tek başına ~233 s), progress, values, vtab1, schemareset, hook, insert4, eval, bind2 ... (d26 karşısında), interrupt 2568->3087, fts5interrupt 322->379, ctime 77->78. `ref-z-1` (168 dosya explain/progress/stmt_status): kötüleşme yok, fuzz pass.
 - cargo test --workspace: tek yeni hata `covering_index_vdbe_no_table_cursor_and_execution`: aynı süreçteki bir sibling test harness'i çalıştırıp süreç çapında DEBUG bayrağını açıyordu. DEBUG artık yalnız tclsuite/testfixture `main`'inde açılır (commit "tcltest: enable DEBUG only in the tclsuite/testfixture binaries"); test tek başına ve dosya olarak geçti. Kalan 63 hata koord-m10 listesiyle aynı.
 - CLI betikleri: koord-m10 CLI'si ile aynı sonuç (misc003 4 hata, misc005 1, if.sql 0); d26'dan farklar y13 birleşmesinden.
+
+# 15. tur (Y-46: sqlite3_randomness akışı)
+
+Taban `b9f375e8`. Envanter ve eşleme tablosu: `docs/tasarim/prng-akisi.md`.
+
+## Yapılanlar (hepsi C ile ölçüldü; C testfixture gdb `sqlite3_randomness` kesme noktası + Tcl)
+
+- `903df3be` select.c:2429-2431: üçüncü çakışmadan sonra `sqlite3_randomness(sizeof(cnt))`.
+- `b94774c0` os_unix.c:6312-6338: geçici dosya adının tek yolu `unixGetTempname` (`make_temp_file_path` `/dev/urandom` yolu kaldırıldı; `OsVfs::open` `sys::unix::unix_get_tempname` çağırır).
+- `998443ce` wal.c:2451-2453: RESTART denetim noktası da salt çeker (yalnız TRUNCATE çekiyordu), iki WAL yolunda (paylaşımlı ve heap dizin), kilitlemeden önce.
+- `42600d1f` test_func.c:68 `randstr(0,0)` üreteci sıfırlar (`sqlite3_randomness(0,..)`); test_quota.c:1309 callback değişken adı akıştan 4 bayt (sayaç kullanıyordu).
+- `820e4cca` vacuum.c: geçici vacuum veritabanına zorlanan `journal_mode=memory` kaldırıldı (C'de yok; C 8+4+4 bayt çeker, port 8+4 çekiyordu).
+- testfixture ikilisi çıkışta bağlantıları kapatmıyor (C'de `exit()`: bağlantı kapanmaz, WAL temizlenmez, crash VFS `cfClose` yazma listesini boşaltmaz). Commit kimliği aşağıda "Doğrulama".
+
+## Kanıt (akış konumu)
+
+`/tmp/claude-1000/-home-hakan-github-sqliters/4a3a993e-c5d0-42cb-acb5-fe607eed28c6/scratchpad/prngchk/`: `p.tcl` (22 tüketici, her biri `reset_prng_state` sonra `select random()`), `v.tcl` (vacuum), `w.tcl` (WAL salt/günlük nonce baytları, sütun adları): C testfixture ve port `testfixture` çıktıları **özdeş** (`bash run.sh p.tcl`). Önce yalnız vacuum ayrılıyordu; select.c ve WAL RESTART farkları gdb ile bayt sayısından bulundu.
+
+## savepoint4 (3402 C, 3566 port): kök neden akış değil
+
+- Akış hizalı: crashsql çocuğunda ilk `random()` değerleri C ile aynı; ilk veritabanı (`ITERATIONS=0`) bayt bayt aynı (`cmp`).
+- Fark `savepoint4-1` 2. yinelemede başlıyor (C 35 gecikme, port 33): crash VFS altında deyim bitince dosya boyu farklı (C 314368, port 254976 ya da 319488).
+  - Neden 1 (düzeltildi, `testfixture.rs`): port çıkışta bağlantıları kapatıp yazma listesini boşaltıyordu, C boşaltmaz; bekleyen `truncate` uygulanıyordu.
+  - Neden 2 (açık): SIZE_HINT değerleri. `cfFileControl` (test6.c:519) her ipucunu yazma listesine ekler; `pager_write_pagelist` (pager.c:4533-4540) ipucunu `dbSize*pageSize` ile verir. C: 262, 274, 285, 296, 307 sayfa; port: 263, 276, 288, 300, 312 (fark 1,2,3,4,5). Sayfa sayısı, `CACHE_WRITE`/`CACHE_SPILL`, `page_count` crash VFS ile de **aynı** (`tx5.tcl`). Yani port'un taşma (spill) yazması C'den farklı gruplanıyor: C `pagerStress` tek sayfa yazar (her taşmada ipucu o anki `dbSize`), port `pager_write_pagelist` karşılığı `pgnos` toplu (lib.rs:2730 `pgnos.len()>1`) ve `db_size.max(page_count)` kullanıyor (b-tree görüntüsü pager'dan ileride). Sonraki adım: taşma yolunu pager.c:pagerStress / pcache `sqlite3PcacheFetchStress` ile birebir hizalamak; ipucu sırasını `cfFileControl` izinden doğrulamak (gdb kesme noktası `cfFileControl` C, `crash.rs size_hint` port).
+  - Sonuç: savepoint4 hâlâ 3566. Y-46'nın ayrı kalemi olarak açık.
+
+## Kapsam bulguları
+
+- os_unix.c:6622 `randomnessPid` sıfırlaması port'ta yok: yalnız `prng_seed` ile tohumlanmışken ilk dosya açılışında gözlenir (C üreteci sıfırlar). Test paketi `prng_seed` kullanmıyor.
+- CLI `.testctrl prng_save/prng_restore/prng_seed` "not supported" (shell.c.in:13539-13575); `.ar` zip tablo adı (shell.c.in:7898) port'ta yok. Üreteç tarafı hazır (`prng::save_state/restore_state/set_seed`).
+- `Vfs::randomness` (varsayılan VFS'nin xRandomness'i) üretecin tohumuna bağlı değil (`prng::os_randomness` kendi kaynağını kullanır); gözlenebilir fark yok (test VFS'leri delege eder), ama C'nin "varsayılan VFS'nin yöntemi" kararının port'ta yeri yok.
+- `schema.rs:3134,3264` sqlite_schema ekleri `Btree::next_rowid` (btree lib.rs:3311) ile rowid alır; C'de OP_NewRowid. Aynı bayt sayısı, ayrı yol.
+- recover.rs:676 `n_byte >= 100`; C sqlite3recover.c:2435 `nByte>=108` (akıştan bağımsız, düzeltilmedi).
+- `explain_tests::explain_equals_c` `-p sqliters-codegen` tek başına koşulunca "no such function" ile düşer (özellik birleşimi; çalışma alanı koşusunda geçer): bu turun değişikliğiyle ilgisi yok.
+
+## 15. tur: son durum (devir)
+
+- Ek commit'ler: `232ea7f6` (testfixture çıkışta bağlantı kapatmaz), `832fd247` (SIZE_HINT `Pager.dbSize`; crashsql çocuğu sonrası veritabanı C ile bayt bayt aynı: md5 eşit).
+- savepoint4 hâlâ 3566 (C 3402). Kalan kök neden: crash VFS yazma listesinde taşma yazmalarının **sırası** (crashsql gecikme 16/19/20..., doğrudan `db0` üzerinde: C ve port yazma listesi aynı girişleri aynı bayt sayısıyla içeriyor, yalnız iki taşma yazması yer değiştiriyor: C 130048 sonra 138240, port tersi). Taşma kurbanı seçimi `sqlite3PcacheFetchStress` / `pSynced` / kirli liste sırası (pcache.rs 797-1064, 1032/1049 `p_synced`) ile ya da sayfa bırakmada kirli listenin önüne alma (`PCACHE_DIRTYLIST_FRONT`) sırasıyla ilgili olmalı; sonraki adım: C'de gdb ile `sqlite3PcacheFetchStress` kurban sırası ve port'ta aynı iz. Betikler: scratchpad `ref-n/sp/` (`csl_*.test` gecikme listesi, `gdbw` yazma listesi dökümü, `w16.c/w16.r`).
+- Çalışan doğrulama (bitmemiş olabilir; ikililer `scratchpad/ref-n/bin4/`): Tcl `ref-n-f1` (488 dosya, `listF.txt`), `cargo test --workspace` günlüğü `scratchpad/ref-n/cargo-final.log`. CLI betikleri `ref-n-sql1`: koord-m11-sql'e göre misc003 fail -> ok, başka fark yok.
+
+## 15. tur: geri alınanlar (son doğrulama, ref-n-f1 / bin4)
+
+Kötüleştirdikleri için `832fd247` ve `820e4cca` geri alındı (`81fec993`, `c3fd39f6`):
+- `820e4cca` (vacuum geçici veritabanı günlük kipi): vacuum5-3.2 düştü. Beklenen açılış sırası `test.db test.db-journal test.db-journal {} test.db-journal`, port `... {} {}`: C'de geçici sayfalayıcının günlüğü bellekte (`sqlite3JournalOpen` nSpill = `sqlite3Config.nStmtSpill`, 64 KB'ye kadar bellek) tutuluyor; port'ta geçici sayfalayıcı günlüğü gerçek dosya açıyor. Port'ta bellek+taşma günlüğü (TEMP_JOURNAL) yok; önce o yazılmalı, sonra vacuum'daki zorlama kaldırılıp akış (8+4+4 bayt) C'ye eşitlenir. Bu yüzden vacuum'da akış farkı (port 8+4) AÇIK.
+- `832fd247` (SIZE_HINT `db_size`): pager1 "database disk image is malformed" (411. alt testte betik hatası; önce 1371/1372). Kök neden incelenmedi; bu değişiklik savepoint4'ün veritabanı baytlarını C'ye eşitliyordu, sonra tekrar denenmeli (pager1 ile birlikte).
+Kalan commit'ler (select.c, geçici ad, WAL RESTART, randstr/quota, testfixture çıkışı) bu iki dosyada gerileme yapmadı. Cargo: 63 benzersiz hata = koord-m11 (aynı küme; bu sayım geri almadan ÖNCEKİ kodla).

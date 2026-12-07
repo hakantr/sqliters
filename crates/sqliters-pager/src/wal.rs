@@ -2531,6 +2531,11 @@ impl Wal {
                 effective_mode,
                 WalCheckpointMode::Restart | WalCheckpointMode::Truncate
             ) {
+                // wal.c:2453: `sqlite3_randomness(4, &salt1)` for RESTART and TRUNCATE alike,
+                // before the readers are locked.
+                let mut rand4 = [0u8; 4];
+                sqliters_vfs::prng::randomness(&mut rand4);
+                let salt1 = u32::from_be_bytes(rand4);
                 let lock_readers =
                     ckpt_guard.lock_all_positive_readers_with_busy(match x_busy2.as_mut() {
                         Some(h) => Some(&mut **h),
@@ -2539,10 +2544,6 @@ impl Wal {
                 match lock_readers {
                     Ok(()) => {
                         if effective_mode == WalCheckpointMode::Truncate {
-                            let mut rand4 = [0u8; 4];
-                            sqliters_vfs::prng::randomness(&mut rand4);
-                            let salt1 = u32::from_be_bytes(rand4);
-
                             // STRICT ORDER (`wal.c:2464-2466`):
                             // 1) Reset WAL-index header & marks (`walRestartHdr`) FIRST.
                             // 2) Truncate `-wal` to 0 bytes SECOND.
@@ -2806,10 +2807,21 @@ impl Wal {
             self.heap_index.ckpt.n_backfill = mx_frame;
         }
 
-        if mode == WalCheckpointMode::Truncate {
+        if matches!(mode, WalCheckpointMode::Restart | WalCheckpointMode::Truncate) {
+            // wal.c:2453: the salt is drawn for RESTART as well (eMode>=RESTART)
             let mut rand4 = [0u8; 4];
             sqliters_vfs::prng::randomness(&mut rand4);
             let salt1 = u32::from_be_bytes(rand4);
+            if mode == WalCheckpointMode::Restart {
+                return Ok((
+                    WalCheckpointResult {
+                        busy: false,
+                        n_log: i32::try_from(self.hdr.mx_frame).unwrap_or(i32::MAX),
+                        n_ckpt: i32::try_from(self.heap_index.ckpt.n_backfill).unwrap_or(i32::MAX),
+                    },
+                    is_changed,
+                ));
+            }
             self.n_ckpt = self.n_ckpt.wrapping_add(1);
             self.hdr.mx_frame = 0;
             self.hdr.salt[0] = self.hdr.salt[0].wrapping_add(1);
