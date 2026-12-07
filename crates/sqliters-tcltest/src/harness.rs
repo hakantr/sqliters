@@ -14278,6 +14278,18 @@ proc faultsim_test_result {args} {
   }
 }
 
+# malloc_common.tcl:300 faultsim_test_result_int_strict
+proc faultsim_test_result_strict {args} {
+  upvar 1 testrc rc testresult result testnfail hits testerrlist injected_errors
+  set outcome [list $rc $result]
+  set allowed [concat $args $injected_errors]
+  set nFail [expr {$hits - $::oom_nbenign}]
+  set idx [lsearch -exact $allowed $outcome]
+  if {($nFail==0 && $idx!=0) || ($nFail>0 && $idx<=0)} {
+    error "nfail=$nFail nbenign=$::oom_nbenign rc=$rc result=$result list=$allowed"
+  }
+}
+
 # malloc_common.tcl: the allocator fault types (the budgeted allocation points of the port)
 set ::MEMDEBUG 1
 set ::oom_nbenign 0
