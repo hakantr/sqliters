@@ -2399,7 +2399,7 @@ impl ConnectionInner {
         res
     }
 
-    fn snapshot_slot_cookies(&self) -> Vec<(SchemaInstanceId, u32, bool)> {
+    fn snapshot_slot_cookies(&self) -> Vec<(SchemaInstanceId, u32)> {
         self.db_set
             .slots()
             .iter()
@@ -2408,7 +2408,6 @@ impl ConnectionInner {
                 (
                     s.schema_instance_id,
                     s.schema.schema_cookie,
-                    s.schema.had_pages,
                 )
             })
             .collect()
@@ -2464,6 +2463,26 @@ impl ConnectionInner {
     /// Ensures `sqlite_schema` catalogs across open database slots are loaded for `prepare`,
     /// releasing any temporary `Read` transaction immediately if no user/statement B-tree
     /// transaction was active (`sqlite3InitOne.openedTransaction`).
+    /// prepare.c:331-345 (`sqlite3InitOne`): "if( meta[BTREE_TEXT_ENCODING-1] ){ if( iDb==0 &&
+    /// (db->mDbFlags & DBFLAG_EncodingFixed)==0 ){ ENC(db) = meta&3 (0 -> UTF-8) } else if(
+    /// (meta&3)!=ENC(db) ) -> error }". Returns true when the stored encoding mismatches ENC(db)
+    /// (the main database once its encoding is fixed, and every attached one); otherwise sets
+    /// `connection_encoding` for the main database whose encoding is not fixed yet.
+    fn c_init_one_encoding_mismatch(&mut self, idx: usize) -> bool {
+        let enc_fixed = idx != 0 || self.db_set.c_encoding_fixed();
+        let Some(bt) = self.db_set.slots()[idx].btree.as_ref() else { return false };
+        if bt.pager().page_count() == 0 || idx == 1 {
+            return false;
+        }
+        if !enc_fixed {
+            self.connection_encoding = bt.encoding();
+            return false;
+        }
+        let hdr = bt.pager().header();
+        let raw = if hdr.text_encoding_stored != 0 { hdr.text_encoding_stored & 3 } else { hdr.text_encoding };
+        !hdr.text_encoding_unset && raw != self.connection_encoding as u32
+    }
+
     fn ensure_schemas_loaded_for_prepare(&mut self, force_recheck_open: bool) -> Result<bool> {
         let mut any_changed = false;
         let slot_cnt = self.db_set.slot_count();
@@ -2510,7 +2529,6 @@ impl ConnectionInner {
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
                 let prev_cookie = slot.schema.schema_cookie;
-                let prev_had_pages = slot.schema.had_pages;
                 let prev_loaded = slot.schema.loaded;
                 let load_res = slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name);
                 let mut enc_mismatch = false;
@@ -2535,8 +2553,7 @@ impl ConnectionInner {
                     Ok(())
                 };
                 let reloaded = !prev_loaded
-                    || prev_cookie != slot.schema.schema_cookie
-                    || prev_had_pages != slot.schema.had_pages;
+                    || prev_cookie != slot.schema.schema_cookie;
                 // Another connection changed the schema: OP_Transaction / schemaIsValid find
                 // the cookie changed and call sqlite3ResetOneSchema.
                 let cookie_changed = prev_loaded && prev_cookie != slot.schema.schema_cookie;
@@ -2573,16 +2590,29 @@ impl ConnectionInner {
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
                 let prev_cookie = slot.schema.schema_cookie;
-                let prev_had_pages = slot.schema.had_pages;
                 let prev_loaded = slot.schema.loaded;
-                slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name)?;
-                if idx == 0 && bt.pager().page_count() > 0 {
-                    self.connection_encoding = bt.encoding();
+                let load_res = slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name);
+                let callback_ran = load_res.is_err() && crate::schema::init_callback_ran();
+                // (sqlite3InitOne runs only when the schema is loaded afresh)
+                let reloaded = !prev_loaded
+                    || prev_cookie != slot.schema.schema_cookie;
+                let enc_mismatch = reloaded && self.c_init_one_encoding_mismatch(idx);
+                if callback_ran {
+                    self.db_set.c_set_encoding_fixed();
                 }
+                if enc_mismatch {
+                    // (initone_error_out: the schema is left unloaded)
+                    self.db_set.slots_mut()[idx].schema = Schema::default();
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        "attached databases must use the same text encoding as main database",
+                    ));
+                }
+                load_res?;
+                let slot = &mut self.db_set.slots_mut()[idx];
                 let cookie_changed = prev_loaded && prev_cookie != slot.schema.schema_cookie;
                 if !prev_loaded
                     || prev_cookie != slot.schema.schema_cookie
-                    || prev_had_pages != slot.schema.had_pages
                 {
                     any_changed = true;
                 }
@@ -2632,7 +2662,6 @@ impl ConnectionInner {
             // cookie survived sqlite3SchemaClear.
             let cur_cookie = bt.pager().header().schema_cookie;
             if slot.schema.loaded
-                && !slot.schema.had_pages
                 && bt.pager().has_uncommitted_empty_schema_page()
             {
                 if idx == DatabaseId::TEMP.index() && slot.schema.schema_cookie != cur_cookie {
@@ -2645,7 +2674,6 @@ impl ConnectionInner {
             }
             let has_pages = bt.pager().page_count() > 0;
             if !slot.schema.loaded
-                || slot.schema.had_pages != has_pages
                 || slot.schema.schema_cookie != cur_cookie
             {
                 let cookie_changed = slot.schema.loaded && slot.schema.schema_cookie != cur_cookie;
@@ -7733,17 +7761,13 @@ pub struct Statement {
     compiled_v1_expire_generation: u64,
     compiled_advisory_expire_generation: u64,
     compiled_c_expire_seq: u64,
-    compiled_slot_cookies: Vec<(SchemaInstanceId, u32, bool)>,
+    compiled_slot_cookies: Vec<(SchemaInstanceId, u32)>,
     compiled_late_drop_gens: Vec<(SchemaInstanceId, u64)>,
     op_transaction_db_mask: Option<u32>,
     compiled_read_schemas: Option<PreparedReadSchemas>,
     c_small_int_bind_mask: u32,
     expired: bool,
     c_v1_expired_before_run: bool,
-    c_v1_late_drop_expired: bool,
-    c_v1_retained_expiry_diagnostic: bool,
-    c_v1_app_aggregate_diagnostic: bool,
-    c_v1_write_exec_diagnostic: bool,
     /// `Vdbe.prepFlags`: the `SQLITE_PREPARE_*` flags the statement was prepared with (also used
     /// when it is prepared again, sqlite3Reprepare: prepare.c:926-934).
     prep_flags: u8,
@@ -10032,7 +10056,7 @@ impl Statement {
         read_instances: SmallInstVec,
         mapped_program: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
     ) -> MachineStart {
-        self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, mapped_program, false)
+        self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, mapped_program, 0)
     }
 
     fn machine_start_inner(
@@ -10043,7 +10067,8 @@ impl Statement {
         lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
         mapped_program: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
-        retried: bool,
+        // sqlite3_step: "while( (rc = sqlite3Step(v))==SQLITE_SCHEMA && cnt++ < SQLITE_MAX_SCHEMA_RETRY )"
+        schema_retries: usize,
     ) -> MachineStart {
         let Some(prog) = mapped_program.or_else(|| self.c_machine.clone()) else {
             return MachineStart::Fallback(lease_cursors, read_instances);
@@ -10095,6 +10120,9 @@ impl Statement {
                 // vdbeapi.c:848-870, 978-980): the step fails, reset returns SQLITE_SCHEMA.
                 self.expired = true;
                 self.c_machine_vm = Some(vm);
+                // OP_Transaction: "sqlite3ResetOneSchema(db, pOp->p1)": the next prepare reads the
+                // schema again (while the read transaction is still open)
+                let _ = inner.refresh_open_tx_schemas();
                 let _ = inner.finish_activity(
                     hid,
                     ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
@@ -10109,16 +10137,26 @@ impl Statement {
                 // one the program was generated for): sqlite3Reprepare, then run again — once.
                 let counters = vm.a_counter;
                 drop(vm);
-                let _prep_flags = cgen::PrepFlagsScope::enter(self.prep_flags);
-                // (sqlite3Reprepare(): C's program prepared again, with the values bound so far)
-                if !retried
-                    && let Some(prog) = vdbe_host::machine_program_with_prepare(
-                        inner, self.stmt.as_ref(), &self.raw_sql, self.params.len(), Some(&self.params), None,
-                    ).ok().flatten()
-                {
-                    self.c_machine = Some(prog);
-                    self.reprepare_machine_vm(counters);
-                    return self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, None, true);
+                // vdbe.c OP_Transaction: "sqlite3ResetOneSchema(db, pOp->p1)": the schema whose
+                // cookie changed is read again; sqlite3_step then calls sqlite3Reprepare(), which
+                // prepares the statement on the new schema (`reprepare_in_open_tx`), and runs it
+                // again, at most SQLITE_MAX_SCHEMA_RETRY times (vdbeapi.c sqlite3_step)
+                if schema_retries < SQLITE_MAX_SCHEMA_RETRY {
+                    if let Err(e) = self.reprepare_in_open_tx(inner) {
+                        // "rc = sqlite3Reprepare(v); if( rc!=SQLITE_OK ){": the error of the
+                        // compiler is the result of the step
+                        let _ = inner.finish_activity(
+                            hid,
+                            ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
+                            shared,
+                        );
+                        self.read_io_during_prepare = true;
+                        return MachineStart::Stepped(Err(self.finish_read_machine_error(inner, e, None)));
+                    }
+                    if self.c_machine.is_some() {
+                        self.reprepare_machine_vm(counters);
+                        return self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, None, schema_retries + 1);
+                    }
                 }
                 MachineStart::Fallback(lease_cursors, read_instances)
             }
@@ -10154,12 +10192,15 @@ impl Statement {
         if self.c_machine_vm.as_ref().is_some_and(|vm| self.legacy_app_aggregate_error(vm, &error)) {
             // The V1 sqlite3_step boundary returns SQLITE_ERROR without
             // transferring the retained execution diagnostic yet.
-            self.c_v1_app_aggregate_diagnostic = true;
             inner.c_connection_diagnostic_code = ErrorCode::Error;
             return inner.legacy_c_step_error();
         }
         if self.mode == PrepareMode::V1 && let Some(offset) = pragma_schema_error_offset {
             error.offset = Some(offset);
+            // pragma.c pragmaVtabFilter: the nested `sqlite3_prepare_v2()` failed on this connection,
+            // so the connection's own error is the prepare's (message and byte offset); a legacy
+            // step reports only the generic code and leaves it there (sqlite3Step, vdbeapi.c)
+            inner.record_c_prepare_error(Some(&error));
         }
         error
     }
@@ -11210,10 +11251,6 @@ impl Statement {
             c_small_int_bind_mask,
             expired: false,
             c_v1_expired_before_run: false,
-            c_v1_late_drop_expired: false,
-            c_v1_retained_expiry_diagnostic: false,
-            c_v1_app_aggregate_diagnostic: false,
-            c_v1_write_exec_diagnostic: false,
             prep_flags: 0,
             c_nested_write_diagnostic: false,
             c_nested_extended_codes: true,
@@ -11378,28 +11415,12 @@ impl Statement {
         self.c_nested_write_diagnostic
     }
 
-    fn c_v1_read_exec_diagnostic(&self, error: Option<&SqliteError>) -> bool {
-        self.mode == PrepareMode::V1
-            && self.category == Some(StmtCategory::Read)
-            && !self.read_io_during_prepare
-            && error.is_some_and(|error| matches!(error.code, ErrorCode::Mismatch | ErrorCode::TooBig))
-    }
-
-    /// A legacy step can autoreset a previously run statement and transfer its diagnostic.
+    /// Whether the next step first resets the statement (vdbeapi.c: a statement in
+    /// `VDBE_HALT_STATE` is reset by `sqlite3_step`, and `sqlite3VdbeReset` moves its error to the
+    /// connection when `p->pc>=0`).
     #[doc(hidden)]
-    pub fn c_legacy_autoreset_transfers_diagnostic(&self) -> bool {
-        let StatementLifecycle::Halted { last_error } = &self.lifecycle else {
-            return false;
-        };
-        self.mode == PrepareMode::V1
-            && !self.c_v1_expired_before_run
-            && (self.is_journal_mode_pragma()
-                || self.c_v1_write_exec_diagnostic
-                || self.c_v1_read_exec_diagnostic(last_error.as_ref())
-                || last_error.as_ref().is_some_and(|error| self.is_readonly_application_header_error(error))
-                || self.expired
-                    && (self.is_integrity_or_quick_check_pragma()
-                        || last_error.as_ref().is_some_and(|error| error.code == ErrorCode::Schema)))
+    pub fn c_step_autoreset_transfers_diagnostic(&self) -> bool {
+        matches!(self.lifecycle, StatementLifecycle::Halted { .. }) && !self.c_v1_expired_before_run
     }
 
     /// Number of bind parameters in this statement (`sqlite3_bind_parameter_count`).
@@ -11865,44 +11886,18 @@ impl Statement {
         Ok(())
     }
 
+    /// vdbeaux.c:3611-3637 `sqlite3VdbeReset`: "If the VDBE has been run even partially, then
+    /// transfer the error code and error message from the VDBE into the main database
+    /// structure" (`p->pc>=0`; `sqlite3VdbeTransferError`, or `db->errCode = p->rc` when there
+    /// is no message). A statement that never executed an instruction leaves the connection's
+    /// error alone.
     fn transfer_c_cleanup_diagnostic(
-        &self,
         inner: &mut ConnectionInner,
-        shared: &ConnectionShared,
-        ran: bool,
+        started: bool,
         result: &Result<()>,
     ) {
-        if ran
-            && let Err(error) = result
-            && (self.c_v1_write_exec_diagnostic
-                || (self.mode == PrepareMode::V2 && self.category == Some(StmtCategory::Write))
-                || self.c_v1_read_exec_diagnostic(Some(error))
-                || self.is_readonly_application_header_error(error))
-        {
-            inner.transfer_c_read_error(Some(error));
-            return;
-        }
-        if !ran || !inner.uses_default_interrupt_flag(shared) {
-            return;
-        }
-        if self.category != Some(StmtCategory::Read) {
-            if result.is_ok() && self.category.is_some() && inner.c_flag_pragma_expiry().is_some() {
-                inner.transfer_c_read_error(None);
-            }
-            return;
-        }
-        match result {
-            Ok(()) => inner.transfer_c_read_error(None),
-            Err(e)
-                if !self.read_io_during_prepare
-                    && (matches!(e.code, ErrorCode::Error | ErrorCode::Interrupt)
-                        || self.c_v1_app_aggregate_diagnostic
-                        || (self.legacy_ddl_rollback_reader(inner)
-                            && e.extended_code == extended::SQLITE_ABORT_ROLLBACK)) =>
-            {
-                inner.transfer_c_read_error(Some(e));
-            }
-            Err(_) => {}
+        if started {
+            inner.transfer_c_read_error(result.as_ref().err());
         }
     }
 
@@ -11912,7 +11907,6 @@ impl Statement {
     /// active execution (`sqlite3VdbeReset`), while leaving the statement rewound to `Ready`
     /// (unless cleanup I/O poisoned the connection).
     pub fn reset(&mut self) -> Result<()> {
-        self.c_v1_expired_before_run = false;
         self.c_write_schema_retries = 0;
         self.deferred_error = None;
         if self.profile_start.is_some() {
@@ -11927,6 +11921,7 @@ impl Statement {
             && self.can_fast_bind()
         {
             self.lifecycle = StatementLifecycle::Ready;
+            self.c_v1_expired_before_run = false;
             return Ok(());
         }
         let shared = Arc::clone(&self.shared);
@@ -11942,6 +11937,8 @@ impl Statement {
         let Some(hid) = self.handle_id else {
             return Err(SqliteError::misuse("statement already finalized"));
         };
+        // (sqlite3VdbeRewind: pc = -1) whether the statement ran an instruction, `p->pc>=0`
+        let unstarted = std::mem::take(&mut self.c_v1_expired_before_run);
         if let StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) = &self.lifecycle {
             self.write_vm_counters = state.vm.a_counter;
         }
@@ -11957,11 +11954,10 @@ impl Statement {
 
         let prev = std::mem::replace(&mut self.lifecycle, StatementLifecycle::Ready);
         let ran = !matches!(prev, StatementLifecycle::Ready);
-        let retained_expiry_diagnostic = std::mem::take(&mut self.c_v1_retained_expiry_diagnostic);
         let result = match prev {
             StatementLifecycle::Ready => Ok(()),
             StatementLifecycle::Halted { last_error } => match last_error {
-                Some(_) if retained_expiry_diagnostic => Err(inner.legacy_c_error_with_diagnostic(
+                Some(_) if unstarted => Err(inner.legacy_c_error_with_diagnostic(
                     ErrorCode::Schema, inner.c_connection_diagnostic_code,
                 )),
                 Some(err) => Err(err),
@@ -11985,9 +11981,7 @@ impl Statement {
             }
             StatementLifecycle::Running(run) => inner.finish_running_exec(hid, run, shared),
         };
-        self.transfer_c_cleanup_diagnostic(inner, shared, ran, &result);
-        self.c_v1_app_aggregate_diagnostic = false;
-        self.c_v1_write_exec_diagnostic = false;
+        Self::transfer_c_cleanup_diagnostic(inner, ran && !unstarted, &result);
         self.c_nested_write_diagnostic = false;
         result
     }
@@ -12020,7 +12014,7 @@ impl Statement {
                 }
             }
             StatementLifecycle::Halted { last_error } => match last_error {
-                Some(_) if self.c_v1_retained_expiry_diagnostic => Err(inner.legacy_c_error_with_diagnostic(
+                Some(_) if self.c_v1_expired_before_run => Err(inner.legacy_c_error_with_diagnostic(
                     ErrorCode::Schema, inner.c_connection_diagnostic_code,
                 )),
                 Some(err) => Err(err),
@@ -12036,12 +12030,12 @@ impl Statement {
         };
         inner.open_handles.remove(&hid);
         inner.db_set.vtab_registry_mut().release_stmt(hid.0);
-        self.transfer_c_cleanup_diagnostic(inner, shared, ran, &res);
+        Self::transfer_c_cleanup_diagnostic(inner, ran && !self.c_v1_expired_before_run, &res);
         res
     }
 
     fn has_detached_slot(&self, inner: &ConnectionInner) -> bool {
-        self.compiled_slot_cookies.iter().any(|&(inst, _, _)| {
+        self.compiled_slot_cookies.iter().any(|&(inst, _)| {
             !inner
                 .db_set
                 .slots()
@@ -12098,11 +12092,10 @@ impl Statement {
         if let Some(mask) = self.op_transaction_db_mask {
             return slot_cookies_changed_masked(&self.compiled_slot_cookies, &inner.db_set, mask);
         }
-        if let [(inst, cookie, had_pages)] = *self.compiled_slot_cookies.as_slice() {
+        if let [(inst, cookie)] = *self.compiled_slot_cookies.as_slice() {
             let main_slot = inner.db_set.main_slot();
             if main_slot.schema_instance_id == inst && main_slot.btree.is_some() {
-                return main_slot.schema.schema_cookie != cookie
-                    || main_slot.schema.had_pages != had_pages;
+                return main_slot.schema.schema_cookie != cookie;
             }
         }
         slot_cookies_changed_slice(&self.compiled_slot_cookies, &inner.db_set)
@@ -12413,7 +12406,6 @@ impl Statement {
             self.compiled_slot_cookies = inner.snapshot_slot_cookies();
             self.compiled_late_drop_gens = inner.snapshot_late_drop_gens();
             self.expired = false;
-            self.c_v1_late_drop_expired = false;
             self.c_write_expired_by_binding = false;
             if !self.needs_reprepare(inner) {
                 return Ok(());
@@ -12446,7 +12438,33 @@ impl Statement {
         self.step_in_session(&shared, session.inner_mut())
     }
 
+    /// `sqlite3Step` (vdbeapi.c:~848-905) for the statement's prepare flags: a statement prepared
+    /// by the legacy `sqlite3_prepare` (no `SQLITE_PREPARE_SAVESQL`) reports only the generic
+    /// SQLITE_ERROR for an error of the program ("There are only a limited number of result
+    /// codes allowed from the statements prepared using the legacy sqlite3_prepare()
+    /// interface": ROW, DONE, ERROR, BUSY, MISUSE) with `db->errCode = rc`; the statement keeps
+    /// the real code and message in `p->rc`/`p->zErrMsg` until `sqlite3VdbeReset` moves them to
+    /// the connection. An expired statement returns before it ran (`p->pc` still -1,
+    /// vdbeapi.c:795-810) and leaves the connection's error alone.
     fn step_in_session(
+        &mut self,
+        shared: &Arc<ConnectionShared>,
+        inner: &mut ConnectionInner,
+    ) -> Result<StepResult> {
+        match self.step_in_session_c(shared, inner) {
+            Err(error)
+                if self.mode == PrepareMode::V1
+                    && !self.c_v1_expired_before_run
+                    && !matches!(error.code, ErrorCode::Busy | ErrorCode::Misuse) =>
+            {
+                inner.c_connection_diagnostic_code = ErrorCode::Error;
+                Err(inner.legacy_c_step_error().with_conflict_effect(error.conflict_effect))
+            }
+            result => result,
+        }
+    }
+
+    fn step_in_session_c(
         &mut self,
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
@@ -12538,23 +12556,9 @@ impl Statement {
             if let Err(error) = &result && self.is_readonly_application_header_error(error) {
                 // pragma.c emits OP_Expire before OP_Transaction rejects this write.
                 self.expired = true;
-                if self.mode == PrepareMode::V1 {
-                    inner.c_connection_diagnostic_code = ErrorCode::Error;
-                    return Err(inner.legacy_c_step_error().with_conflict_effect(error.conflict_effect));
+                if self.mode != PrepareMode::V1 {
+                    inner.transfer_c_read_error(Some(error));
                 }
-                inner.transfer_c_read_error(Some(error));
-            }
-            let alter_v1_exec_err = self.mode == PrepareMode::V1
-                && matches!(self.stmt, Some(Stmt::AlterTable { .. }))
-                && result.as_ref().is_err_and(|error| error.code == ErrorCode::Error);
-            self.c_v1_write_exec_diagnostic |= self.mode == PrepareMode::V1
-                && (alter_v1_exec_err
-                    || result.as_ref().is_err_and(|error| matches!(error.code, ErrorCode::Constraint | ErrorCode::TooBig)));
-            if alter_v1_exec_err {
-                return result.map_err(|error| {
-                    inner.c_connection_diagnostic_code = ErrorCode::Error;
-                    inner.legacy_c_step_error().with_conflict_effect(error.conflict_effect)
-                });
             }
             return result.map_err(|error| Self::write_step_error(inner, self.mode, error));
         }
@@ -12632,12 +12636,6 @@ impl Statement {
     fn write_step_error(inner: &mut ConnectionInner, mode: PrepareMode, error: SqliteError) -> SqliteError {
         if mode == PrepareMode::V2 {
             inner.transfer_c_read_error(Some(&error));
-        } else if error.code == ErrorCode::TooBig {
-            inner.c_connection_diagnostic_code = ErrorCode::Error;
-        }
-        if mode == PrepareMode::V1 && matches!(error.code, ErrorCode::Full | ErrorCode::Constraint | ErrorCode::TooBig) {
-            // V1 reports the generic step result while the statement stores its own error.
-            return inner.legacy_c_step_error().with_conflict_effect(error.conflict_effect);
         }
         error
     }
@@ -12648,26 +12646,12 @@ impl Statement {
         mode: PrepareMode,
         error: SqliteError,
     ) -> SqliteError {
-        if error.code == ErrorCode::TooBig {
-            if mode == PrepareMode::V1 {
-                inner.c_connection_diagnostic_code = ErrorCode::Error;
-            } else {
-                inner.transfer_c_read_error(Some(&error));
-            }
-        }
-        if mode == PrepareMode::V1 && matches!(error.code, ErrorCode::Mismatch | ErrorCode::TooBig) {
-            return inner.legacy_c_step_error();
-        }
-        if mode == PrepareMode::V1 && error.code == ErrorCode::Auth && inner.authorizer.is_some() {
-            // A nested PRAGMA authorization failure is retained for reset/finalize.
-            return inner.legacy_c_step_error();
+        if error.code == ErrorCode::TooBig && mode != PrepareMode::V1 {
+            inner.transfer_c_read_error(Some(&error));
         }
         // vdbe.c:9501–9510 and vdbeapi.c:951–956: only a saved-SQL statement exposes
         // its execution error at step. Reset/finalize retain the actual interruption.
         if inner.uses_default_interrupt_flag(shared) {
-            if mode == PrepareMode::V1 && error.code == ErrorCode::Interrupt {
-                return inner.legacy_c_step_error();
-            }
             if mode == PrepareMode::V2 && matches!(error.code, ErrorCode::Error | ErrorCode::Interrupt) {
                 inner.transfer_c_read_error(Some(&error));
             }
@@ -12687,20 +12671,14 @@ impl Statement {
 
         // Autoreset a completed execution while retaining its bindings.
         if let StatementLifecycle::Halted { last_error } = &self.lifecycle {
-            if self.c_v1_write_exec_diagnostic || self.c_v1_read_exec_diagnostic(last_error.as_ref())
-                || self.mode == PrepareMode::V1
-                    && (self.expired && !self.c_v1_expired_before_run && self.is_integrity_or_quick_check_pragma()
-                        || last_error.as_ref()
-                            .is_some_and(|error| self.is_readonly_application_header_error(error)))
-            {
+            // vdbeapi.c (VDBE_HALT_STATE): "sqlite3_reset((sqlite3_stmt*)p)" ->
+            // sqlite3VdbeReset (vdbeaux.c:3631 `p->pc>=0`: the error moves to the connection)
+            if !self.c_v1_expired_before_run {
                 inner.transfer_c_read_error(last_error.as_ref());
             }
             self.lifecycle = StatementLifecycle::Ready;
         }
         self.c_v1_expired_before_run = false;
-        self.c_v1_retained_expiry_diagnostic = false;
-        self.c_v1_app_aggregate_diagnostic = false;
-        self.c_v1_write_exec_diagnostic = false;
         self.c_nested_write_diagnostic = false;
 
         // Empty / comment-only SQL (`stmt.is_none()` with no parsed statement)
@@ -12870,39 +12848,13 @@ impl Statement {
                     last_error: Some(err.clone()),
                 };
                 if late_drop_op_tx {
-                    self.c_v1_late_drop_expired = true;
-                    self.c_v1_write_exec_diagnostic = true;
-                    inner.c_connection_diagnostic_code = ErrorCode::Error;
-                    return Err(inner.legacy_c_step_error());
+                    // OP_Transaction ran (`pc>=0`): the step reports the generic error
+                    return Err(err);
                 }
-                let prepared_function_list = (self.c_prepared_pragma.is_some() || self.c_machine.is_some())
-                    && is_function_list_pragma(self.stmt.as_ref());
-                let flag_pragma_expired = matches!(self.category, Some(StmtCategory::Read | StmtCategory::Write))
-                    && inner.c_flag_pragma_expiry()
-                        .is_some_and(|seq| self.compiled_c_expire_seq != seq);
-                let function_expired = self.category == Some(StmtCategory::Read)
-                    && inner.c_function_expire_seq.is_some_and(|seq| {
-                        seq == inner.db_set.c_expire_seq() && self.compiled_c_expire_seq != seq
-                    });
-                let builtin_collation_expired = self.category == Some(StmtCategory::Read)
-                    && inner.c_builtin_collation_expire_seq.is_some_and(|seq| {
-                        seq == inner.db_set.c_expire_seq() && self.compiled_c_expire_seq != seq
-                    });
-                let header_write_expired = self.expired && self.is_application_header_write();
-                let read_pragma_expired = self.expired
-                    && (self.is_integrity_or_quick_check_pragma() || self.is_table_info_pragma());
-                let ddl_rollback_expired = self.legacy_ddl_rollback_reader(inner);
-                if expired_before_run
-                    && (prepared_function_list || flag_pragma_expired || function_expired
-                        || builtin_collation_expired || header_write_expired || read_pragma_expired
-                        || ddl_rollback_expired || self.c_v1_late_drop_expired)
-                {
-                    // Legacy step leaves the connection diagnostic unchanged.
-                    // Reset and finalize still return the statement's SQLITE_SCHEMA.
-                    self.c_v1_retained_expiry_diagnostic = true;
-                    return Err(inner.legacy_c_step_error_with_diagnostic(inner.c_connection_diagnostic_code));
-                }
-                return Err(err);
+                // vdbeapi.c:795-810: an expired statement returns before it ran (`p->pc` -1)
+                // and leaves the connection's error alone; sqlite3_reset and sqlite3_finalize
+                // return `p->rc` (SQLITE_SCHEMA) without moving anything to the connection.
+                return Err(inner.legacy_c_step_error_with_diagnostic(inner.c_connection_diagnostic_code));
             }
             // (a V1 statement that gets here met a changed schema cookie only: OP_Transaction
             // returns SQLITE_SCHEMA when the program runs, it is not prepared again)
@@ -13349,11 +13301,18 @@ impl Statement {
                     }
                 }
 
-                let mut specs = prepared_read_roots(
-                    self.stmt.as_ref().expect("non-empty statement"),
-                    self.requires_schema,
-                    &inner.db_set,
-                );
+                // vdbe.c OP_Transaction begins the read transactions of the program
+                // (`MachineHost::begin_read_trans`); a program the machine does not run has no
+                // transaction to begin.
+                let mut specs = if self.c_machine.is_some() {
+                    Vec::new()
+                } else {
+                    prepared_read_roots(
+                        self.stmt.as_ref().expect("non-empty statement"),
+                        self.requires_schema,
+                        &inner.db_set,
+                    )
+                };
                 for spec in &specs {
                     let db_id = spec.db_id();
                     let Some(inst) = inner
@@ -13425,11 +13384,15 @@ impl Statement {
                             cleanup_started_reads(inner, &started_here);
                             return self.start_execution_in_session(hid, shared, inner);
                         }
-                        specs = prepared_read_roots(
-                            self.stmt.as_ref().expect("non-empty statement"),
-                            self.requires_schema,
-                            &inner.db_set,
-                        );
+                        specs = if self.c_machine.is_some() {
+                            Vec::new()
+                        } else {
+                            prepared_read_roots(
+                                self.stmt.as_ref().expect("non-empty statement"),
+                                self.requires_schema,
+                                &inner.db_set,
+                            )
+                        };
                         for spec in &specs {
                             let db_id = spec.db_id();
                             let Some(inst) = inner
@@ -14061,8 +14024,6 @@ impl Statement {
                             };
                             if late_drop_op_tx {
                                 self.expired = true;
-                                self.c_v1_late_drop_expired = true;
-                                self.c_v1_write_exec_diagnostic = true;
                                 inner.c_connection_diagnostic_code = ErrorCode::Error;
                                 return Err(inner.legacy_c_step_error());
                             }
@@ -14149,8 +14110,6 @@ impl Statement {
                             };
                             if late_drop_op_tx {
                                 self.expired = true;
-                                self.c_v1_late_drop_expired = true;
-                                self.c_v1_write_exec_diagnostic = true;
                                 inner.c_connection_diagnostic_code = ErrorCode::Error;
                                 return Err(inner.legacy_c_step_error());
                             }
@@ -14443,7 +14402,7 @@ impl Statement {
                                 },
                                 shared,
                             );
-                            return self.complete_parked_returning(inner, shared, &mut vm, completion);
+                            return self.complete_parked_returning(inner, &mut vm, completion);
                         }
                         if let Some(steps) = &vm_steps {
                             debug_assert_eq!(steps.rows.len(), out.rows.len());
@@ -14495,8 +14454,6 @@ impl Statement {
                             // pragmaVtabNext returns sqlite3_finalize's masked code.
                             err.extended_code = err.code as i32;
                         }
-                        let mut vm_interrupted = vm_steps.as_ref().is_some_and(|steps| steps.interrupted)
-                            || (parked_vm.is_some() && err.code == ErrorCode::Interrupt);
                         let executed = vm_steps.map_or(0, |steps| {
                             steps.rows.into_iter().fold(steps.terminal, u32::wrapping_add)
                         });
@@ -14565,7 +14522,6 @@ impl Statement {
                                 && !vm.not_halted
                                 && let Err(int_err) = vdbe_host::complete_parked_write_progress(inner, &mut vm)
                             {
-                                vm_interrupted = int_err.code == ErrorCode::Interrupt;
                                 stmt_tx.fk_check_before_result = false;
                                 final_err = SqliteError::new(int_err.code, &final_err.message);
                             }
@@ -14593,17 +14549,6 @@ impl Statement {
                             inner.transfer_c_read_error(Some(&nested_error));
                             inner.c_connection_diagnostic_code = ErrorCode::Error;
                             self.c_nested_write_diagnostic = true;
-                        }
-                        if self.mode == PrepareMode::V1
-                            && vm_interrupted
-                            && final_err.code == ErrorCode::Interrupt
-                            && inner.uses_default_interrupt_flag(shared)
-                        {
-                            // sqlite3Step returns SQLITE_ERROR for V1 while sqlite3_reset
-                            // and sqlite3_finalize use the interruption retained above.
-                            self.c_v1_write_exec_diagnostic = true;
-                            inner.c_connection_diagnostic_code = ErrorCode::Error;
-                            return Err(inner.legacy_c_step_error().with_conflict_effect(final_err.conflict_effect));
                         }
                         if self.mode == PrepareMode::V1
                             && let Some(offset) = stmt_tx.legacy_schema_reparse_offset
@@ -14639,34 +14584,19 @@ impl Statement {
     fn complete_parked_returning(
         &mut self,
         inner: &mut ConnectionInner,
-        shared: &ConnectionShared,
         vm: &mut sqliters_vdbe::vdbe::Vdbe,
         completion: Result<()>,
     ) -> Result<StepResult> {
         let progress = vdbe_host::complete_parked_write_progress(inner, vm);
-        let interrupted = progress.as_ref().is_err_and(|error| error.code == ErrorCode::Interrupt);
         self.write_vm_counters = vm.a_counter;
         let result = progress.and(completion);
-        self.complete_parked_returning_step(inner, shared, result, interrupted)
+        self.complete_parked_returning_step(result)
     }
 
-    fn complete_parked_returning_step(
-        &mut self,
-        inner: &mut ConnectionInner,
-        shared: &ConnectionShared,
-        result: Result<()>,
-        interrupted: bool,
-    ) -> Result<StepResult> {
+    fn complete_parked_returning_step(&mut self, result: Result<()>) -> Result<StepResult> {
         self.lifecycle = StatementLifecycle::Halted {
             last_error: result.as_ref().err().cloned(),
         };
-        if interrupted && self.mode == PrepareMode::V1 && inner.uses_default_interrupt_flag(shared)
-            && let Err(error) = &result && error.code == ErrorCode::Interrupt
-        {
-            self.c_v1_write_exec_diagnostic = true;
-            inner.c_connection_diagnostic_code = ErrorCode::Error;
-            return Err(inner.legacy_c_step_error().with_conflict_effect(error.conflict_effect));
-        }
         result.map(|()| StepResult::Done)
     }
 
@@ -14703,20 +14633,18 @@ impl Statement {
                     },
                     shared,
                 );
-                self.complete_parked_returning(inner, shared, &mut state.vm, completion)
+                self.complete_parked_returning(inner, &mut state.vm, completion)
             }
             Err(error) => {
-                let mut interrupted = error.code == ErrorCode::Interrupt;
                 let mut final_err = inner.abort_write_statement(hid, &error, state.abort_snapshot, shared);
-                if !interrupted
+                if error.code != ErrorCode::Interrupt
                     && !state.vm.not_halted
                     && let Err(int_err) = vdbe_host::complete_parked_write_progress(inner, &mut state.vm)
                 {
-                    interrupted = int_err.code == ErrorCode::Interrupt;
                     final_err = SqliteError::new(int_err.code, &final_err.message);
                 }
                 self.write_vm_counters = state.vm.a_counter;
-                self.complete_parked_returning_step(inner, shared, Err(final_err), interrupted)
+                self.complete_parked_returning_step(Err(final_err))
             }
         }
     }
@@ -14887,14 +14815,6 @@ impl Statement {
                     self.lifecycle = StatementLifecycle::Halted {
                         last_error: Some(final_err.clone()),
                     };
-                    if self.mode == PrepareMode::V1
-                        && final_err.code == ErrorCode::Interrupt
-                        && inner.uses_default_interrupt_flag(shared)
-                    {
-                        self.c_v1_write_exec_diagnostic = true;
-                        inner.c_connection_diagnostic_code = ErrorCode::Error;
-                        return Err(inner.legacy_c_step_error().with_conflict_effect(final_err.conflict_effect));
-                    }
                     return Err(final_err);
                 }
 
@@ -15128,14 +15048,14 @@ fn compute_op_transaction_db_mask(
 
 #[inline]
 fn slot_cookies_changed_masked(
-    compiled_slot_cookies: &[(SchemaInstanceId, u32, bool)],
+    compiled_slot_cookies: &[(SchemaInstanceId, u32)],
     db_set: &DatabaseSet,
     mask: u32,
 ) -> bool {
     if mask == 0 {
         return false;
     }
-    for &(inst, cookie, had_pages) in compiled_slot_cookies {
+    for &(inst, cookie) in compiled_slot_cookies {
         let Some((idx, slot)) = db_set
             .slots()
             .iter()
@@ -15147,7 +15067,7 @@ fn slot_cookies_changed_masked(
         if (mask & (1u32.checked_shl(idx as u32).unwrap_or(0))) == 0 {
             continue;
         }
-        if slot.schema.schema_cookie != cookie || slot.schema.had_pages != had_pages {
+        if slot.schema.schema_cookie != cookie {
             return true;
         }
     }
@@ -15156,17 +15076,16 @@ fn slot_cookies_changed_masked(
 
 #[inline]
 fn slot_cookies_changed_slice(
-    compiled_slot_cookies: &[(SchemaInstanceId, u32, bool)],
+    compiled_slot_cookies: &[(SchemaInstanceId, u32)],
     db_set: &DatabaseSet,
 ) -> bool {
-    if let [(inst, cookie, had_pages)] = *compiled_slot_cookies {
+    if let [(inst, cookie)] = *compiled_slot_cookies {
         let main_slot = db_set.main_slot();
         if main_slot.schema_instance_id == inst && main_slot.btree.is_some() {
-            return main_slot.schema.schema_cookie != cookie
-                || main_slot.schema.had_pages != had_pages;
+            return main_slot.schema.schema_cookie != cookie;
         }
     }
-    for &(inst, cookie, had_pages) in compiled_slot_cookies {
+    for &(inst, cookie) in compiled_slot_cookies {
         let Some(slot) = db_set
             .slots()
             .iter()
@@ -15174,7 +15093,7 @@ fn slot_cookies_changed_slice(
         else {
             return true;
         };
-        if slot.schema.schema_cookie != cookie || slot.schema.had_pages != had_pages {
+        if slot.schema.schema_cookie != cookie {
             return true;
         }
     }
@@ -15582,7 +15501,9 @@ mod tests {
                     assert!(stmt.c_program_for_testing().is_some());
                     db.progress_handler(1, Some(Box::new(|| true))).unwrap();
                     let error = stmt.step().unwrap_err();
-                    let legacy = mode == PrepareMode::V1 && !custom_interrupt;
+                    // sqlite3Step (vdbeapi.c:~903): a legacy statement reports SQLITE_ERROR
+                    // whichever way the program was interrupted
+                    let legacy = mode == PrepareMode::V1;
                     assert_eq!(
                         error.code,
                         if legacy {
@@ -15591,7 +15512,7 @@ mod tests {
                             ErrorCode::Interrupt
                         }
                     );
-                    assert_eq!(stmt.c_legacy_autoreset_transfers_diagnostic(), legacy);
+                    assert!(stmt.c_step_autoreset_transfers_diagnostic());
                     assert_eq!(stmt.machine_stmt_status(VM_STEP, false), 4);
 
                     db.progress_handler(0, None).unwrap();
@@ -16645,7 +16566,7 @@ mod tests {
             run(&conn, &mut legacy);
             let pairs = std::mem::take(&mut *calls.lock().unwrap());
             assert_eq!(!pairs.is_empty(), uses_comparator);
-            assert!(legacy.c_legacy_autoreset_transfers_diagnostic());
+            assert!(legacy.c_step_autoreset_transfers_diagnostic());
             legacy.reset().unwrap();
             assert_connection_status(&conn, ErrorCode::Ok, "not an error", -1);
 

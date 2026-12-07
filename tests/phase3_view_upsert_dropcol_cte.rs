@@ -657,7 +657,7 @@ VACUUM aux INTO 'aux_vac.db';
         stmt_v2.finalize().unwrap();
 
         let v1_step_err = stmt_v1.step().unwrap_err();
-        assert_eq!(v1_step_err.code, ErrorCode::Schema);
+        assert_eq!(v1_step_err.code, ErrorCode::Error);
         let v1_fin_err = stmt_v1.finalize().unwrap_err();
         assert_eq!(v1_fin_err.code, ErrorCode::Schema);
 

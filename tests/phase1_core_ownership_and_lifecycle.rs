@@ -779,7 +779,8 @@ fn explicit_interrupt_flag_preserves_legacy_cancellation() {
         .unwrap();
 
     flag.store(true, Ordering::SeqCst);
-    assert_eq!(stmt.step().unwrap_err().code, ErrorCode::Interrupt);
+    // sqlite3Step (vdbeapi.c:~903): a legacy statement reports SQLITE_ERROR, sqlite3_reset the interruption
+    assert_eq!(stmt.step().unwrap_err().code, ErrorCode::Error);
     assert!(flag.load(Ordering::SeqCst));
     assert_eq!(stmt.reset().unwrap_err().code, ErrorCode::Interrupt);
     flag.store(false, Ordering::SeqCst);
@@ -1656,7 +1657,7 @@ fn test_group7_prepare_v2_vs_v1_validation_reprepare_autoreset_reset_bind_and_cl
 
     // `prepare_v1` does NOT auto-reprepare -> returns `ErrorCode::Schema`, and `finalize()`
     // without prior `reset()` surfaces that recorded `Schema` error (`sqlite3_finalize`):
-    assert_eq!(v1_sel.step().unwrap_err().code, ErrorCode::Schema);
+    assert_eq!(v1_sel.step().unwrap_err().code, ErrorCode::Error);
     assert_eq!(v1_sel.finalize().unwrap_err().code, ErrorCode::Schema);
 
     // `prepare` (`V2`) auto-reprepares, transfers bound `?1 = 1`, and refreshes `column_names`!
@@ -2345,7 +2346,7 @@ fn test_audit2_begin_deferred_cleanup_unstarted_write_preserves_open_and_read_st
         ext.try_close().unwrap();
     }
 
-    assert_eq!(v1_ins.step().unwrap_err().code, ErrorCode::Schema);
+    assert_eq!(v1_ins.step().unwrap_err().code, ErrorCode::Error);
     assert!(!conn.is_autocommit());
     assert_eq!(
         pragma_lock_status(&conn)[0],
@@ -2398,7 +2399,7 @@ fn test_audit2_begin_deferred_cleanup_unstarted_write_preserves_open_and_read_st
         ("main".to_owned(), "shared".to_owned())
     );
 
-    assert_eq!(v1_ins_read.step().unwrap_err().code, ErrorCode::Schema);
+    assert_eq!(v1_ins_read.step().unwrap_err().code, ErrorCode::Error);
     assert!(!conn.is_autocommit());
     assert_eq!(
         pragma_lock_status(&conn)[0],

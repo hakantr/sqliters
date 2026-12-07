@@ -2,6 +2,63 @@
 
 Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, yerel commit'ler, push yok. 1. tur taban `5f7ce207`; 2. tur taban `9ab2214e` (`tek-c-yolu`); 3. tur taban `55b331d4` (`tek-c-yolu`).
 
+# 8. tur: group65 gerilemesi, had_pages sezgisinin silinmesi, schemareset, `.testctrl extra_schema_checks`
+
+Taban `48c7929d` (7. tur) = `tek-c-yolu` 170f6bf1 + 7. tur.
+
+## Gerileme: 6 group65 testi (UTF-16 DB'de blob girdili date/strftime)
+- Neden: `7da0ce92` (f25-kabuk birleşimi, "OP_Transaction begins the read transaction itself") okuma deyimlerini `MachineHost`ta koşturur. `with_exec_ctx`in `runtime.text_encoding = effective_encoding()` atamasını atlıyordu; date.c `isDate`/`strftimeFunc` blob argümanı `sqlite3_value_text` ile veritabanı kodlamasında okur (port: `date.rs value_text(v, ctx.rt.text_encoding)`), kodlama UTF-8 kaldığından UTF-16 blob NUL'da kesiliyordu. date.rs'e (R3 cd8fdd9/00f330b) ya da fp_digits'e bağlı değildi.
+- Düzeltme: `vdbe_host.rs step()` (C'nin `sqlite3VdbeExec`inin giriş noktası) deyim zamanı atamasının yanında `inner.runtime.text_encoding = inner.effective_encoding()`. C CLI ile karşılaştırıldı (`PRAGMA encoding='UTF-16le'; strftime(CAST('öl %l/%U/%W' AS BLOB), ...)` = `öl  1/05/05`); tests/phase2_ast_runtime_subtype.rs group65_* 251/251 (PATH'e C cbin eklenmeli, yoksa 20 test "sqlite3 on PATH" ile düşer).
+
+## `DBFLAG_SchemaChange` / tazelik sezgisi (`had_pages`) silindi
+- C'de "dosyada sayfa var mı" karşılaştırması yoktur: karar `mDbFlags & DBFLAG_SchemaChange` (main.c:1534 `sqlite3RollbackAll`; build.c:687 RESET siler) ve OP_Transaction çerez karşılaştırmasıdır (vdbe.c). Portun bayrağı `ConnectionInner.schema_changed_in_tx` zaten DBFLAG_SchemaChange karşılığıdır (vdbe_host.rs OP_ParseSchema / SetCookie / DDL, txn.rs rollback/commit temizler).
+- `Schema.had_pages` alanı, `ensure_fresh_in_tx*` ve `lib.rs` tazelik/`compiled_slot_cookies` karşılaştırmaları (üçlü -> ikili `(SchemaInstanceId, cookie)`), ve 7. turda eklenen `txn.rs` yaması silindi; çerez karşılaştırması kaldı. `rollback_all_databases` yalnız `schema_changed_in_tx || late_drop` ise şemayı sıfırlar (main.c:1534).
+- Doğrulama: bkz. aşağıdaki Tcl/cargo sonuçları.
+
+## schemareset.test (F2.2 bPendingSchemaReset)
+- 19/29: kalan 10 alt test (1.1, 1.2, 1.4.2, 1.4.3, 1.5.2, 1.5.3, 1.6.2, 1.6.3, 1.7.2, 1.7.4) hepsi `tryeval()` ile bir UPDATE (yazma deyimi) İÇİNDE iç içe DDL/SELECT çalıştırır. Rust: yazma deyimi `WriteHost`ta, `NestedScopedSql` (vtab_sql.rs) yalnız `execute_one` ile SELECT çalıştırır; `run_statement`/`run_one` (tryeval'in kullandığı) yok -> "no SQL access here" (misuse), tryeval NULL döner, `b+1` yolu. Ayrıca iç içe DDL için deyim günlüğü gerekir (Y-13). C: aynı UPDATE'te `tryeval('FAIL','SELECT sum(a) FROM t1')` 3 döner; `DROP INDEX` bir kez dışarıdan açıkken "database table is locked".
+- bPendingSchemaReset düzeneğinin parçaları: `DB_ResetWanted` (build.c:640-663), `nSchemaLock`, `sqlite3VdbeSchemaInUse`, `sqlite3ExpireStmtsUsingSchema`, vdbeaux.c:3586 (`sqlite3VdbeHalt` sonunda `nVdbeActive==0` ise `sqlite3ResetOneSchema(db,-1,0)`). Bunlar için iç içe deyim koşturulabilmesi (NestedScopedSql::run_statement + yazma) gerekir; bu olmadan sınanamaz, bu yüzden kodlanmadı. 2.x alt testleri (EXPLAIN, ikinci bağlantı) zaten geçiyor.
+
+## `.testctrl extra_schema_checks`
+- C: shell.c.in:13365 tabloda var ama `switch`te case'i yok (13811 `isOk==0 && iCtrl>=0`): her çağrı (BOOLEAN verilse de, "on"/"off"/"0"/"1"/boş) `Usage: .testctrl extra_schema_checks BOOLEAN` basar, rc=1. Rust CLI da aynısını yapar (dotcmd.rs). Bayrağı gerçekten kuran tek yol testfixture `sqlite3_test_control` (tclsuite'te var).
+
+## Doğrulama (8. tur)
+- Tcl `ref-l-1` (314 dosya, 7. turun `ref-j-1` listesi; index5, incrblob_err, vacuummem hariç): `ref-j-1` ile durum ve alt test sayıları dosya dosya AYNI (hiçbir dosya iyileşmedi/kötüleşmedi; had_pages silinmesi davranışı değiştirmedi). Bitmeyen/kalan tabloda: corruptC, corruptH 6/9, schemareset 19/29, misc7/misc8, uri, tkt*.
+- `cargo test --workspace --no-fail-fast` (PATH: ana ağaç cbin): 64 benzersiz başarısız ad. 6 group65 testi düzeldi. d25-cargo-fails ile karşılaştırma: yeni yalnız `c_align_5h_tests::b_functions` (özelliksiz tek başına derleme, 7. turdan beri bilinen); d25'te düşen 11 test geçiyor. `koord-m6-cargo-test.log` yarım kalmış (33 sonuç satırı) olduğundan onunla tam karşılaştırma yapılamadı.
+
+## Kalan (8. tur sonrası)
+1. schemareset 1.x: önce `NestedScopedSql::run_statement` (yazma deyimi içinde tryeval SELECT/DDL, Y-13: iç içe deyim günlüğü), sonra `bPendingSchemaReset` düzeneği (build.c:640-663, vdbeaux.c:3586).
+2. UTF-16 dışındaki 7. tur kalanları: printf/JSON sınırı kararı, fpdecode/parseuri/oom debug işlevleri, spellfix iç içe ROLLBACK.
+
+# 7. tur: corruptN-4.2/7.x, corruptL-14.2, corruptI-3.2, incrblob3-7.2 (kapandı), printf/JSON sınırı çözümlemesi
+
+Taban `170f6bf1` (`tek-c-yolu`). Commit'ler (en eskiden yeniye): c08d78d5 (corruptN-4.2), 3d581ee5 (corruptN-7.x), bebe752c (corruptL-14.2), a675982d (corruptI-3.2), 65ae431e (incrblob3-7.2), ardından devir notu.
+
+## Karar tabloları ve düzeltmeler
+| Açık | C kararı (koşul -> sonuç) | Rust düzeltmesi |
+|---|---|---|
+| corruptN-4.2 | btree.c:9569-9573 `sqlite3BtreeDelete`: `eState>=CURSOR_REQUIRESEEK` ise `btreeRestoreCursorPosition`; `rc \|\| eState!=CURSOR_VALID` -> `return rc` (OK, silmez). İki indeks aynı kök sayfayı paylaşınca ilk `IdxDelete` öbür imleci kaydeder, yeniden konumlama (btree.c:~1030 `skipNext`) imleci SKIPNEXT bırakır. OP_Delete (vdbe.c) `pC->cacheStatus=CACHE_STALE; seekResult=0` ve nChange/hook yine işler | `vdbe.rs` OP_Delete: restore sonrası `e_state!=VALID` ise `bc_delete` çağrılmaz (Ok). Çıktı `3|3|4 4|5|6 5|2|3` = C |
+| corruptN-7.1..3 | main.c:1534 `schemaChange=(mDbFlags&DBFLAG_SchemaChange)!=0`; yalnız o zaman `sqlite3ResetAllSchemasOfConnection`. build.c:687 RESET bayrağı siler; RESET sonrası yüklenen şema (p1 dahil) ROLLBACK'te korunur | `txn.rs rollback_all_databases_trip`: şema sıfırlanmayan dalda `schema.had_pages` dosyanın şimdiki durumuna eşitlenir (port'un tazelik sınaması "sayfa var mı"yı da karşılaştırıyordu; boş dosyaya dönen şemayı yeniden yüklüyordu). C ile aynı: `table_info(p1)` dolu, `SELECT` malformed, `integrity_check` malformed |
+| corruptL-14.2 | (a) btree.c:1945 `freeSpace`: `x=get2byte(hdr+5)` ham (0, 65536 sayılmaz); `iStart<x` yalnız `iStart<=x` dalında bozuk; (b) `pPage->nFree` dropCell/insertCell boyunca korunur, bayt'lardan yeniden hesaplanmaz; (c) prepare.c:104/328/337 InitOne kodlama denetimi, `DBFLAG_EncodingFixed` callback'ten; OP_ParseSchema P4==0 -> `sqlite3InitOne`; (d) prepare.c:147,194 `bExtraSchemaChecks`; build.c:1131 `sqlite3CheckObjectName` | `page.rs raw_page_free_space` C'nin sırası; `insert.rs replace_cell` önceden `compute_free_space`, `drop_cell`le güncellenen `n_free` -> `page_insert_cell(.., known_free)`; `build_tab.rs` küresel `set_extra_schema_checks` (çekirdeğin ayarı iletir) ve üç denetimde koşul; `vdbe_host.rs parse_schema_reload` kodlama denetimi + `c_set_encoding_fixed`; `lib.rs ensure_schemas_loaded_for_prepare` Open-olmayan dalına aynı denetim (`c_init_one_encoding_mismatch`). Kök neden: ALTER'in UPDATE'i `freeSpace`te erken reddediliyordu; C'de başarılı olup `renameReloadSchema`nın InitOne'ında kodlama hatası veriyor |
+| corruptI-3.2 | btree.c `btreeInitPage` MX_CELL denetimi yalnız `isInit==0` sayfada; yazma `nCell`i 85 yapar, C yeniden bakmaz, önbellekteki MemPage `isInit=1` kalır (3.3'te kapanıp açılınca bozuk) | `btree/lib.rs init_pages` (+`init_epoch=pager.pcache_epoch`): `bc_get_and_init_page` MX_CELL'i atlar, `bc_page_meta` (yazma sonrası) denetlemez; rollback ve alt-kayıt noktası geri almada küme boşalır (`pageReinit`) |
+| incrblob3-7.2 | vdbeblob.c:177-363 döngü `SQLITE_MAX_SCHEMA_RETRY`(50) kez; her denemede OP_Transaction çerezi karşılaştırır; sonunda "database schema has changed". Test VFS her xAccess'te çerez artırır: C testfixture 200 xAccess çağrısı | `blob.rs Blob::open` 50 denemeli döngü, çerez denetimi her denemede; Tcl koşucusu `db incrblob`'u `enter_interp_scope` içine aldı (aksi halde VFS betiği hiç çağrılmıyordu). Rust da 200 çağrı |
+
+## printf/JSON `SQLITE_LIMIT_LENGTH` (Y-29) çözümlemesi: bilinçli sapma önerisi
+- C kuralı (printf.c:1221 `sqlite3StrAccumEnlarge`): `szNew=nChar+N+1` (+`nChar` ikiye katlama, `szNew+nChar<=mxAlloc` ise); `szNew>mxAlloc` -> TOOBIG. Yeniden ayırmadan sonra `nAlloc=sqlite3DbMallocSize(db,zNew)` (printf.c:1256). Enlarge yalnız `nChar+N>=nAlloc` iken çağrılır.
+- `sqlite3DbMallocSize` (malloc.c:359): lookaside yuvasında `szTrue` (varsayılan 1200) ya da `LOOKASIDE_SMALL` (128), aksi halde sistem ayırıcının `xSize`'ı (glibc `malloc_usable_size`: 501 bayt istenince 504). Yani sınıra yakın sonuç uzunluğunda karar, (1) lookaside yapılandırması ve o an boş yuva olup olmadığına, (2) sistem ayırıcının boyut sınıfına bağlıdır. Örnekler (C CLI/testfixture ile doğrulandı): `.limit length 1000` iken tek 1000 baytlık ekleme TOOBIG (N+1>mxAlloc, kesin), 500+500 lookaside açıkken geçer (nAlloc=1200), lookaside kapalıyken (`sqlite3_db_config_lookaside db 0 0 0`) 504 -> ikinci ekleme Enlarge -> szNew=1001>1000 TOOBIG.
+- Port'ta ne var: `printf.rs MX_ALLOC` sabit 1e9, sınır sonradan genel denetimle; ne lookaside ne ayırıcı boyutu var. Kuralın değişmez kısmı (tek ekleme `N+1>mxAlloc`) taklit edilebilir ama geri kalanı için lookaside yuvası ve `malloc_usable_size` durumu uydurmak gerekir: AGENTS.md "hayalet bayt yasak". Kodlanmadı.
+- Öneri (kullanıcı kararı gerekir, yeni sapma türü): `limit-uzunluk-ayirici`: yalnız sonuç uzunluğu tam `SQLITE_LIMIT_LENGTH` ± ayırıcı payı bandında (printf/json/concat birleşimleri) C ile fark; izin verilen fark: C geçer/Rust "string or blob too big" ya da tersi, yalnız bu bantta; her iki tarafta başka hata/çıktı farkı olmayacak. Tanım dışı fark kodlama hatasıdır.
+
+## Kalan (7. tur sonrası, öncelik)
+1. UTF-16 DB'de blob girdili strftime/date NUL testleri (6 group65 testi, tabanda da düşüyor): date.c blob girdisinin kodlama dönüşümü.
+2. printf/JSON sınırı: kullanıcı kararı (yukarıdaki sapma önerisi); Rust sonuç tam sınırda iken C'den sıkı ("string or blob too big", C 500+500=1000'i lookaside açıkken geçirir).
+3. F2.2 artığı: bPendingSchemaReset/schemareset (19/29), fpdecode/parseuri/oom debug işlevleri, spellfix iç içe ROLLBACK.
+4. `.testctrl extra_schema_checks` Rust CLI'de yok ("not supported"); C CLI'nin kendisi de BOOLEAN'ı kabul etmiyor gibi görünüyor, yalnız tclsuite'te var.
+
+## Doğrulama (7. tur)
+- Tcl `ref-j-1` (316 dosya: corrupt*, btree*, incrblob*, schema*, pragma*, rollback*, savepoint*, rowid*, insert*, alter*, trans*, attach*, fkey*, index*, tkt*, misc* ...): d25'e göre hiçbir dosya kötüleşmedi. İyileşen: corruptN 34->38/38, corruptL 62->63/63, corruptI 22->23/23, incrblob3 72->73/73, incrblob4 22->25/25, altertab2 -> 49/49 (önceki turdan), schemareset script-error -> 19/29. Kalan (tabanda da): corruptC, corruptH 6/9, schemareset 19/29 (F2.2 bPendingSchemaReset), misc7/misc8, uri (script-error), tkt* boş/hata. incrblob_err ve index5 yük altında çok yavaş ama bitti.
+- Tam `cargo test --workspace --no-fail-fast -j 4` (PATH: ana ağaç cbin) koşuldu: 70 benzersiz başarısız ad. d25-cargo-fails (75) ve koord-m5 (63) ile farkı: yalnız 7 ad "yeni": `group65_date_*`/`group65_strftime_*` (6, `tests/phase2_ast_runtime_subtype.rs`; UTF-16 DB'de blob girdili strftime) ve `c_align_5h_tests::b_functions` ("no such function: ln": özelliksiz tek-başına derleme). Altı group65 testi 170f6bf1 (başlangıç) çalışma ağacında da AYNI düşüyor (`git checkout 170f6bf1 -- crates` ile denendi): bu turun kaydı değil, `tek-c-yolu` birleşimlerinden gelen önceden var olan açık; koord-m6 listesiyle karşılaştırılmalı. Yeni test dosyası `tests/btree_esit_r7.rs` (2 test) geçiyor; `-p sqliters-btree` 23/23.
+
 # 6. tur: C-46 (nFpDigit), Y-29 kalemleri, F2.2 artığı (kısmi)
 
 Taban `d9091937` (`tek-c-yolu`). Commit'ler: b3532349, 051597c3, abc481fb, 93a7b01f.

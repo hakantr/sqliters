@@ -804,7 +804,7 @@ INSERT INTO main.countdown VALUES(5);
         ins_v2.finalize().unwrap();
 
         let v1_err = ins_v1.step().unwrap_err();
-        assert_eq!(v1_err.code, ErrorCode::Schema);
+        assert_eq!(v1_err.code, ErrorCode::Error);
         let v1_fin_err = ins_v1.finalize().unwrap_err();
         assert_eq!(v1_fin_err.code, ErrorCode::Schema);
 

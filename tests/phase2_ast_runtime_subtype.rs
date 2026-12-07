@@ -5137,10 +5137,10 @@ fn group65_temp_ddl_expires_prepared_selects_at_their_next_execution() {
         assert_eq!(running.c_reprepare_status().0, 1);
         running.finalize().unwrap();
 
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert!(legacy.c_v1_expired_before_run());
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.finalize().unwrap_err().code, ErrorCode::Schema);
 
         expect_row(&mut modern);
@@ -5313,7 +5313,7 @@ fn group65_qualified_main_and_aux_reads_track_only_their_schema() {
             read(&mut modern, 0);
 
             db.execute_batch(&format!("ALTER TABLE {target}.sample ADD COLUMN memo TEXT;")).unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             read(&mut modern, 1);
 
@@ -5419,7 +5419,7 @@ fn group65_unqualified_temp_reads_ignore_lower_priority_schema_changes() {
         }
 
         db.execute_batch("DETACH newer;").unwrap();
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
         read(&mut modern, 1);
         legacy.finalize().unwrap();
@@ -5473,7 +5473,7 @@ fn group65_unqualified_aux_reads_keep_their_source_until_reprepare() {
         read(&mut modern, 201, 0);
 
         db.execute_batch("CREATE TABLE aux.bump(id INTEGER PRIMARY KEY);").unwrap();
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
         read(&mut modern, 105, 1);
         legacy.finalize().unwrap();
@@ -5740,7 +5740,7 @@ fn group65_qualified_join_reprepares_only_for_its_schemas_or_temp_expiry() {
             read(&mut modern, 0);
 
             db.execute_batch(&format!("CREATE TABLE {left}.extra(id INTEGER PRIMARY KEY)")).unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             read(&mut modern, 1);
             legacy.finalize().unwrap();
@@ -5958,7 +5958,7 @@ fn group65_unqualified_join_keeps_each_source_until_reprepare() {
             assert_eq!(fresh.rows[0].values(), [Value::Integer(rebound_left), Value::Integer(rebound_right), Value::Integer(1)]);
 
             db.execute_batch("CREATE TABLE aux.extra(id INTEGER PRIMARY KEY)").unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             read(&mut modern, rebound_left, rebound_right, 1);
             legacy.finalize().unwrap();
@@ -6124,7 +6124,7 @@ fn group65_left_join_keeps_its_nullable_source_until_reprepare() {
             assert_eq!(fresh.rows[0].values(), [Value::Integer(202), rebound.clone(), Value::Integer(1)]);
 
             db.execute_batch("ALTER TABLE aux.src_right ADD COLUMN note TEXT").unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             read(&mut modern, &rebound, 1);
             legacy.finalize().unwrap();
@@ -6191,7 +6191,7 @@ fn group65_right_full_join_keep_outer_sources_until_reprepare() {
                 read(&mut modern, 1, 201, 0);
 
                 db.execute_batch("ALTER TABLE aux.src_right ADD COLUMN note TEXT").unwrap();
-                assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+                assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
                 assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
                 read(&mut modern, 2, 106, 1);
                 legacy.finalize().unwrap();
@@ -6378,7 +6378,7 @@ fn group65_three_table_inner_join_tracks_its_resolved_schemas() {
             read(&mut modern, [201, 202, 203], 0);
 
             db.execute_batch("ALTER TABLE aux.src_left ADD COLUMN note TEXT").unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             read(&mut modern, rebound, 1);
             legacy.finalize().unwrap();
@@ -6486,7 +6486,7 @@ fn group65_three_table_inner_join_preserves_three_schema_bindings() {
         read(&mut modern, [201, 302], 0, unqualified_sql);
 
         db.execute_batch("ALTER TABLE third.src_right ADD COLUMN note TEXT").unwrap();
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
         legacy.finalize().unwrap();
         read(&mut modern, [501, 502], 1, unqualified_sql);
@@ -6646,7 +6646,7 @@ fn group65_three_table_left_inner_join_preserves_null_extension_until_reprepare(
             read(&mut modern, [201, 302, 403], true, 0);
 
             db.execute_batch("ALTER TABLE other.m ADD COLUMN note TEXT").unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             legacy.finalize().unwrap();
             read(&mut modern, [501, 502, 503], false, 1);
@@ -6760,7 +6760,7 @@ fn group65_four_table_inner_join_tracks_the_fourth_table_schema() {
         read(&mut modern, 405, 0);
 
         db.execute_batch("ALTER TABLE third.td ADD COLUMN note TEXT").unwrap();
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
         legacy.finalize().unwrap();
         read(&mut modern, 505, 1);
@@ -6961,7 +6961,7 @@ fn group65_four_table_inner_join_keeps_four_distinct_schema_bindings() {
             "CREATE TEMP TABLE td(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
              INSERT INTO temp.td VALUES(1,1,604);"
         ).unwrap();
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
         legacy.finalize().unwrap();
         read(&mut modern, 605, 1);
@@ -7036,7 +7036,7 @@ fn group65_four_table_left_inner_join_preserves_nulls_across_schema_changes() {
             "CREATE TEMP TABLE tb(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
              INSERT INTO temp.tb VALUES(1,1,602),(2,2,1602);"
         ).unwrap();
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
         legacy.finalize().unwrap();
         read(&mut modern, 602, Value::Integer(1602), 1);
@@ -7143,7 +7143,7 @@ fn group65_five_table_inner_join_rebinds_only_on_related_schema_change() {
         read(&mut modern, 406, 0);
 
         db.execute_batch("ALTER TABLE third.te ADD COLUMN note TEXT").unwrap();
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
         legacy.finalize().unwrap();
         read(&mut modern, 506, 1);
@@ -7218,7 +7218,7 @@ fn group65_five_table_inner_join_tracks_four_and_five_distinct_schemas() {
 
         db.execute_batch("ALTER TABLE archive.te ADD COLUMN note TEXT").unwrap();
         for mut stmt in [four_legacy, five_legacy] {
-            assert_eq!(stmt.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(stmt.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(stmt.reset().unwrap_err().code, ErrorCode::Schema);
             stmt.finalize().unwrap();
         }
@@ -7423,7 +7423,7 @@ fn group65_five_table_left_join_preserves_unmatched_row_until_temp_shadow() {
             "CREATE TEMP TABLE te(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
              INSERT INTO temp.te VALUES(1,1,605),(2,2,1605);"
         ).unwrap();
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
         legacy.finalize().unwrap();
         read(&mut modern, 606, Value::Integer(1606), 1);
@@ -7501,7 +7501,7 @@ fn group65_five_table_two_left_joins_keep_nullable_sources_bound() {
                 "CREATE TEMP TABLE tb(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
                  INSERT INTO temp.tb VALUES(1,1,602),(2,2,1602);"
             ).unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             legacy.finalize().unwrap();
             read(&mut modern, 602, Value::Integer(1602), second_c.clone(), 1);
@@ -7567,7 +7567,7 @@ fn group65_six_table_inner_join_tracks_the_sixth_source_schema() {
         read(&mut modern, 407, 0);
 
         db.execute_batch("ALTER TABLE third.tf ADD COLUMN note TEXT").unwrap();
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
         legacy.finalize().unwrap();
         read(&mut modern, 507, 1);
@@ -7757,7 +7757,7 @@ fn group65_six_table_inner_join_tracks_all_six_distinct_schemas() {
         read(&mut modern, 1007, 0);
 
         db.execute_batch("ALTER TABLE vault.tf ADD COLUMN note TEXT").unwrap();
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
         legacy.finalize().unwrap();
         read(&mut modern, 507, 1);
@@ -7834,7 +7834,7 @@ fn group65_six_table_left_join_preserves_unmatched_row_until_main_shadow_rebinds
         read(&mut modern, 1007, Value::Null, 0);
 
         db.execute_batch("ALTER TABLE vault.tf ADD COLUMN note TEXT").unwrap();
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
         legacy.finalize().unwrap();
         read(&mut modern, 507, Value::Integer(1507), 1);
@@ -7984,7 +7984,7 @@ fn group65_six_table_two_left_joins_keep_unqualified_nullable_sources_bound() {
                 "CREATE TEMP TABLE tb(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
                  INSERT INTO temp.tb VALUES(1,1,602),(2,2,1602);"
             ).unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             legacy.finalize().unwrap();
             read(&mut modern, 602, Value::Integer(1602), second_c.clone(), 1);
@@ -8071,7 +8071,7 @@ fn group65_six_table_three_left_joins_keep_unqualified_nullable_sources_bound() 
                 "CREATE TEMP TABLE tb(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
                  INSERT INTO temp.tb VALUES(1,1,602),(2,2,1602);"
             ).unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             legacy.finalize().unwrap();
             read(&mut modern, 602, true, 1);
@@ -8244,7 +8244,7 @@ fn group65_six_table_four_left_joins_keep_unqualified_nullable_sources_bound() {
                 "CREATE TEMP TABLE tb(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
                  INSERT INTO temp.tb VALUES(1,1,602),(2,2,1602);"
             ).unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             legacy.finalize().unwrap();
             read(&mut modern, 602, true, 1);
@@ -8430,7 +8430,7 @@ fn group65_six_table_five_left_joins_keep_unqualified_nullable_sources_bound() {
                 "CREATE TEMP TABLE tb(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
                  INSERT INTO temp.tb VALUES(1,1,602),(2,2,1602);"
             ).unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             legacy.finalize().unwrap();
             read(&mut modern, 602, true, 1);
@@ -8568,7 +8568,7 @@ fn group65_seven_table_inner_joins_keep_unqualified_sources_bound() {
                 "CREATE TEMP TABLE tg(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
                  INSERT INTO temp.tg VALUES(1,1,607),(2,2,1607);"
             ).unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             legacy.finalize().unwrap();
             read(&mut modern, 608, 1);
@@ -8717,7 +8717,7 @@ fn group65_seven_schema_inner_joins_track_each_used_schema() {
             "CREATE TEMP TABLE tg(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
              INSERT INTO temp.tg VALUES(1,1,607),(2,2,1607);"
         ).unwrap();
-        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+        assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
         assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
         legacy.finalize().unwrap();
         read(&mut modern, 608, 1);
@@ -8813,7 +8813,7 @@ fn group65_seven_table_single_left_preserves_nullable_bindings() {
                  INSERT INTO temp.t{nullable_alias} VALUES(1,1,{}),(2,2,{});",
                 601 + nullable, 1601 + nullable
             )).unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             legacy.finalize().unwrap();
             read(&mut modern, true, 1);
@@ -9012,7 +9012,7 @@ fn group65_seven_table_two_left_preserves_nullable_bindings() {
                 )).unwrap();
             };
             create_shadow(second);
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             legacy.finalize().unwrap();
             read(&mut modern, false, true, 1);
@@ -9234,7 +9234,7 @@ fn group65_seven_table_three_left_preserves_nullable_bindings() {
                     601 + index, 1601 + index
                 )).unwrap();
                 if step == 0 {
-                    assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+                    assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
                     assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
                 }
                 shadowed[slot] = true;
@@ -9519,7 +9519,7 @@ fn group65_seven_table_four_left_preserves_nullable_bindings() {
                     601 + index, 1601 + index
                 )).unwrap();
                 if step == 0 {
-                    assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+                    assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
                     assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
                 }
                 shadowed[slot] = true;
@@ -9637,7 +9637,7 @@ fn group65_seven_table_five_left_preserves_nullable_bindings() {
                     601 + index, 1601 + index
                 )).unwrap();
                 if step == 0 {
-                    assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+                    assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
                     assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
                 }
                 shadowed[slot] = true;
@@ -9745,7 +9745,7 @@ fn group65_seven_table_six_left_preserves_nullable_bindings() {
                     601 + index, 1601 + index
                 )).unwrap();
                 if step == 0 {
-                    assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+                    assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
                     assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
                 }
                 shadowed[slot] = true;
@@ -9839,7 +9839,7 @@ fn group65_eight_table_inner_preserves_sparse_catalog_bindings() {
                 "CREATE TEMP TABLE ta(id INTEGER PRIMARY KEY,p INTEGER,marker INTEGER);
                  INSERT INTO temp.ta VALUES(1,1,601),(2,2,1601);"
             ).unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             legacy.finalize().unwrap();
             read(&mut modern, true, 1);
@@ -15380,7 +15380,7 @@ fn group65_eight_table_four_schema_inner_preserves_sparse_catalog_bindings() {
                  INSERT INTO temp.ta VALUES(1,1,601),(2,2,1601);",
             )
             .unwrap();
-            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Schema);
+            assert_eq!(legacy.step().unwrap_err().code, ErrorCode::Error);
             assert_eq!(legacy.reset().unwrap_err().code, ErrorCode::Schema);
             legacy.finalize().unwrap();
             read(&mut modern, true, 1);

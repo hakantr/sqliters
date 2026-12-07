@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, atomic::AtomicI32};
 
 use sqliters_btree::Btree;
-use sqliters_btree::btcursor::{BTREE_AUXDELETE, BTREE_SEEK_EQ, BcParked, BtCursor, CURSOR_REQUIRESEEK};
+use sqliters_btree::btcursor::{BTREE_AUXDELETE, BTREE_SEEK_EQ, BcParked, BtCursor, CURSOR_REQUIRESEEK, CURSOR_VALID};
 use sqliters_types::{ConflictResolutionEffect, ErrorCode, KeySortOrder, Pgno, Result, RuntimeValue, SqliteError, TextEncoding, Value};
 
 use crate::function_aux::{FunctionAuxData, FunctionAuxDataStore};
@@ -6513,7 +6513,8 @@ impl Vdbe {
                     }
                     let c = csr!(ci);
                     let bt = btree_of!(c);
-                    if c.cur.e_state >= CURSOR_REQUIRESEEK && bt.bc_needs_index_restore(&c.cur) {
+                    let restored = c.cur.e_state >= CURSOR_REQUIRESEEK && bt.bc_needs_index_restore(&c.cur);
+                    if restored {
                         // (sqlite3BtreeDelete: btreeRestoreCursorPosition of an index cursor)
                         restore_cursor_position(bt, c)?;
                     }
@@ -6524,7 +6525,16 @@ impl Vdbe {
                     } else {
                         None
                     };
-                    let rc = bt.bc_delete(&mut c.cur, op.p5 as u8);
+                    // btree.c:9569-9573: "if( rc || pCur->eState!=CURSOR_VALID ) return rc;" after
+                    // the restore: a cursor whose entry another cursor on the same tree already
+                    // deleted (two indexes sharing a root page) is not on it any more, and
+                    // sqlite3BtreeDelete returns SQLITE_OK without deleting.
+                    let restored_off_entry = restored && c.cur.e_state != CURSOR_VALID;
+                    let rc = if restored_off_entry {
+                        Ok(())
+                    } else {
+                        bt.bc_delete(&mut c.cur, op.p5 as u8)
+                    };
                     c.cache_status = CACHE_STALE;
                     col_cache_ctr = col_cache_ctr.wrapping_add(1);
                     c.seek_result = 0;

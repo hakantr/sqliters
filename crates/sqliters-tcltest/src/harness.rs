@@ -5522,7 +5522,11 @@ fn dispatch_db_method(
         "trace" => db_trace_cmd(host, db_name, db_id, &args[1..]),
         "trace_v2" => db_trace_v2_cmd(host, db_name, db_id, &args[1..]),
         "wal_hook" => db_wal_hook_cmd(host, db_name, db_id, &args[1..]),
-        "incrblob" => db_incrblob_cmd(host, db_name, db_id, &args[1..]),
+        "incrblob" => {
+            // (sqlite3_blob_open runs the test VFS's xAccess script: the interpreter is in scope)
+            let _interp = enter_interp_scope(interp);
+            db_incrblob_cmd(host, db_name, db_id, &args[1..])
+        }
         "backup" => db_backup_or_restore_cmd(host, interp, db_name, db_id, false, &args[1..]),
         "restore" => db_backup_or_restore_cmd(host, interp, db_name, db_id, true, &args[1..]),
         "cache" => {
@@ -8564,7 +8568,7 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclRe
         Some(DbSlot::Present(db)) if db.extended_result_codes);
     rec.stmt.set_c_nested_extended_codes(extended);
     let (reprepare_count, _) = rec.stmt.c_reprepare_status();
-    if rec.stmt.c_legacy_autoreset_transfers_diagnostic() {
+    if rec.stmt.c_step_autoreset_transfers_diagnostic() {
         let _interp_guard = enter_interp_scope(interp);
         let reset = rec.stmt.reset();
         cleanup_statement_result(host, owner_db_id, true, reset);

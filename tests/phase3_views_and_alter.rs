@@ -785,7 +785,7 @@ fn view_queries_metadata_reprepare_pragma_table_info_and_vacuum() {
     drop(stmt_v2);
 
     let v1_err = stmt_v1.step().unwrap_err();
-    assert_eq!(v1_err.code, ErrorCode::Schema);
+    assert_eq!(v1_err.code, ErrorCode::Error);
     drop(stmt_v1);
 
     // 7. VACUUM and VACUUM INTO preserve views intact

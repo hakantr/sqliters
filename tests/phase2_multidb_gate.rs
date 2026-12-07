@@ -871,7 +871,7 @@ fn test_gate2_2_attach_detach_lifecycle_slot_collapse_limits_and_errors() {
         assert!(matches!(stmt_v2.step().unwrap(), StepResult::Done));
 
         let v1_err = stmt_v1.step().unwrap_err();
-        assert_eq!(v1_err.code, ErrorCode::Schema);
+        assert_eq!(v1_err.code, ErrorCode::Error);
 
         drop(stmt_v1);
         drop(stmt_v2);

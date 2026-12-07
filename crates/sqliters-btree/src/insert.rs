@@ -387,6 +387,7 @@ impl Btree {
         n_cell: usize,
         i: usize,
         cell: &NewCell<'_>,
+        known_free: Option<i32>,
     ) -> Result<bool> {
         let usable = self.pager.usable_size() as usize;
         let hdr = hdr_of(pgno);
@@ -419,7 +420,12 @@ impl Btree {
                 }
                 (true, 0)
             } else {
-                let n_free = compute_free_space(d, hdr, k.child_ptr, n_cell, usable)?;
+                // `pPage->nFree` is kept across dropCell/insertCell in C, never recomputed from
+                // the bytes of a page the same insert has just changed (`known_free`).
+                let n_free = match known_free {
+                    Some(n) => n,
+                    None => compute_free_space(d, hdr, k.child_ptr, n_cell, usable)?,
+                };
                 if sz as i32 + 2 > n_free {
                     if self.dtrace_persistent() {
                         sqliters_types::dtrace!(
@@ -490,7 +496,7 @@ impl Btree {
         cell: &NewCell<'_>,
     ) -> Result<()> {
         let pgno = cur.page();
-        if self.page_insert_cell(pgno, k, n_cell, idx, cell)? {
+        if self.page_insert_cell(pgno, k, n_cell, idx, cell, None)? {
             return Ok(());
         }
         let mut ovfl = OvflCells::default();
@@ -778,23 +784,28 @@ impl Btree {
                 info.n_size
             );
         }
+        let n_free_after_drop;
         {
             let secure = self.zero_freed_cells();
+            // sqlite3BtreeInsert: "if( pPage->nFree<0 ) btreeComputeFreeSpace(pPage)" before
+            // the page changes; dropCell then keeps pPage->nFree up to date.
+            let pre = compute_free_space(self.pager.read_page(pgno)?, hdr, k.child_ptr, n_cell, usable)?;
+            let mut nf = pre;
             let d = self.pager.write_page(pgno)?;
-            let mut n_free_unused = 0i32;
             drop_cell(
                 d,
                 hdr,
                 k.child_ptr,
                 usable,
                 &mut n_cell,
-                &mut n_free_unused,
+                &mut nf,
                 idx,
                 info.n_size,
                 secure,
             )?;
+            n_free_after_drop = nf;
         }
-        if self.page_insert_cell(pgno, k, n_cell, idx, &cell)? {
+        if self.page_insert_cell(pgno, k, n_cell, idx, &cell, Some(n_free_after_drop))? {
             self.note_in_place_row(k, root_pgno, rowid);
             return Ok(true);
         }
@@ -1866,7 +1877,7 @@ impl Btree {
                 cell.size
             );
         }
-        if self.page_insert_cell(pgno, &k, n_cell, n_cell, &cell)? {
+        if self.page_insert_cell(pgno, &k, n_cell, n_cell, &cell, None)? {
             return Ok(());
         }
         let mut ovfl = OvflCells::default();
@@ -1970,7 +1981,7 @@ impl Btree {
                 cell.size
             );
         }
-        if self.page_insert_cell(pgno, &k, n_cell, n_cell, &cell)? {
+        if self.page_insert_cell(pgno, &k, n_cell, n_cell, &cell, None)? {
             return Ok(());
         }
         let mut ovfl = OvflCells::default();
