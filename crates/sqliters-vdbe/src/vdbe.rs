@@ -1175,9 +1175,6 @@ fn internal(msg: &str) -> SqliteError {
     SqliteError::new(ErrorCode::Internal, format!("vdbe: {msg}"))
 }
 
-/// `rc = SQLITE_LOCKED; p->errorAction = OE_Abort; goto abort_due_to_error;`: the message is
-/// sqlite3ErrStr(SQLITE_LOCKED).
-#[cold]
 /// `abort_due_to_schema_busy` (vdbe.c:9735-9740).
 #[cold]
 fn schema_busy() -> SqliteError {

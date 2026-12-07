@@ -86,7 +86,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `PERCENTILE` | `percentile` | 4 | var | |
 | `COLUMN_METADATA` | `column-metadata` | 13 | kısmi | sanal tablolar eksik |
 | `EXPLAIN_COMMENTS` | `explain-comments` | 18 | yok | testfixture'da açık; `EXPLAIN` çıktısı değişir |
-| `STMT_SCANSTATUS` | `stmt-scanstatus` | 32 | kısmi | |
+| `STMT_SCANSTATUS` | `stmt-scanstatus` | 32 | kısmi | yalnız seçenek biti ve `IS_STMT_SCANSTATUS(db)` karar koşulu (`sqliters-codegen/src/build.rs` `is_stmt_scanstatus`); `sqlite3_stmt_scanstatus*`, `OP_Explain` sayaçları, `explainAutomaticIndex` (where.c:1014) ve `DBCONFIG_STMT_SCANSTATUS` etkisi port edilmedi. Hiçbir C referans ikilisinde (CLI, testfixture) açık değil |
 | `TUNING` | `tuning` | 3 | yok | |
 
 ### 2.2 Sanal tablolar ve uzantılar
@@ -146,7 +146,7 @@ C'de bunlar kütüphanenin (`sqlite3.c`) parçası değildir; kabuk (`shell.c.in
 
 | C seçeneği | Cargo | C blok | Durum | Not |
 |---|---|---|---|---|
-| `DEBUG` | `debug` | – | kısmi | `PRAGMA vdbe_trace/parser_trace`, ek iddialar; testfixture'da açık |
+| `DEBUG` | `debug` | – | kısmi | Kod üretecinin DEBUG'a bağlı kararları port edildi (`sqliters_types::debug_enabled()`): her zaman `OP_Explain` (vdbeaux.c:513-519, wherecode.c:124/252, select.c:7127/7159), `OP_Abortable` (`sqlite3VdbeVerifyAbortable`, 8 yer), `OP_ReleaseReg` (`sqlite3VdbeReleaseRegisters`, 6 yer + insert.c:1655 p5), `OP_Noop` yorumları (`VdbeNoopComment`, 12 yer; DEBUG `EXPLAIN_COMMENTS`'i açar, sqliteInt.h:486), `OPFLAG_NOCHNG_MAGIC` p5 (select.c:1430, update.c:1352). Çalışma zamanı seçeneği: tclsuite başta `set_debug_option(true)` der (testfixture `--debug`), CLI açmaz; `compile_options`'ta `DEBUG`. Port edilmedi: `PRAGMA vdbe_trace/parser_trace`, EXPLAIN yorum sütunu metinleri (`VdbeComment`), ek iddialar |
 | `API_ARMOR` | `api-armor` | 139 | yok | MISUSE dönüşleri; Rust API'sinde tür güvenliği bunun bir kısmını karşılar, kalanı port edilir |
 | `EXPENSIVE_ASSERT`, `TREETRACE`, `WHERETRACE` | `expensive-assert`, `treetrace`, `wheretrace` | 6 | yok | |
 | `IOTRACE`, `SQLLOG` | `iotrace`, `sqllog` | 15 | yok | |

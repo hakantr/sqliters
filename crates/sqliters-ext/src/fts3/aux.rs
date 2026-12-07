@@ -457,7 +457,7 @@ fn eval_gather_stats(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize)
     }
     eval_restart(&mut csr.tree, Some(p_root));
     let mut is_eof = false;
-    let root = csr.tree.root.unwrap();
+    let _root = csr.tree.root.unwrap();
     while !is_eof {
         loop {
             ev.next_row(&mut csr.tree, p_root);

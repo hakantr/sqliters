@@ -2021,7 +2021,10 @@ pub(crate) fn database_infos(db_set: &crate::db_set::DatabaseSet) -> Vec<DbInfo>
         .map(|(i, s)| DbInfo {
             z_db_s_name: s.name.clone(),
             has_bt: s.btree.is_some(),
-            sharable: false,
+            // btree.c:2684-2690: in a SQLITE_DEBUG build every persistent database is marked
+            // sharable (shared cache itself is not implemented)
+            sharable: sqliters_types::debug_enabled()
+                && s.btree.as_ref().is_some_and(|bt| !bt.pager().is_pager_memdb()),
             read_only: s.btree.as_ref().is_some_and(|bt| bt.pager().is_readonly()),
             schema_cookie: s.schema.schema_cookie as i32 + i32::from(ahead == Some(i)),
             i_generation: s.c_generation,

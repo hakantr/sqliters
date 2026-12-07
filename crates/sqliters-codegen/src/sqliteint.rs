@@ -1221,6 +1221,18 @@ pub struct DbInfo {
     pub schema_loaded: bool,
 }
 
+/// `struct TableLock` (build.c:29): a table lock the statement needs, coded as OP_TableLock by
+/// `codeTableLocks()`.
+#[derive(Debug, Clone)]
+pub struct TableLock {
+    /// Index of the database containing the table to lock
+    pub i_db: i32,
+    /// Root page number of the table to be locked
+    pub i_tab: u32,
+    pub is_write_lock: bool,
+    pub z_lock_name: String,
+}
+
 /// What the code generator asks of the core: the schema adapter and the registries of
 /// application-defined functions and collations.
 pub trait Host {
@@ -1763,6 +1775,8 @@ pub struct Parse<'a> {
     pub s_arg: Token,
     /// `apVtabLock[]` / `nVtabLock`: pointer to virtual tables needing locking
     pub ap_vtab_lock: Vec<TableId>,
+    /// `aTableLock`: the table locks the statement needs (sqlite3TableLock)
+    pub a_table_lock: Vec<TableLock>,
     /// `pMod->pEpoTab` of the modules of the connection: the eponymous virtual table of each
     /// module (by lower-case module name) created so far
     pub epo_tab: std::collections::HashMap<String, TableId>,
@@ -1929,6 +1943,7 @@ impl<'a> Parse<'a> {
             unsupported: None,
             s_arg: Token::EMPTY,
             ap_vtab_lock: Vec::new(),
+            a_table_lock: Vec::new(),
             epo_tab: std::collections::HashMap::new(),
             vtab_ctx: Vec::new(),
             a_upsert: vec![Upsert::default()],

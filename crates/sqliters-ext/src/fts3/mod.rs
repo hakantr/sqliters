@@ -1275,7 +1275,7 @@ impl Fts3Csr {
 
     /// `sqlite3Fts3CacheDeferredDoclists` (fts3_write.c:5566): the doclist of every deferred
     /// token for the row the cursor points to.
-    fn cache_deferred_doclists(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+    fn cache_deferred_doclists(&mut self, _ctx: &mut dyn VTabHostContext) -> Result<()> {
         if self.tree.deferred.is_empty() {
             return Ok(());
         }

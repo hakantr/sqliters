@@ -8,6 +8,10 @@ license.workspace = true
 
 [features]
 test-diagnostics = []
+# SQLITE_DEBUG (the code generator also emits OP_Explain, OP_Abortable, OP_ReleaseReg)
+debug = []
+# SQLITE_ENABLE_STMT_SCANSTATUS (the option bit only: the statement counters are not ported)
+stmt-scanstatus = []
 # SQLITE_ENABLE_DBPAGE_VTAB (the sqlite_dbpage virtual table)
 dbpage-vtab = []
 # SQLITE_ENABLE_FTS3, SQLITE_ENABLE_FTS4, SQLITE_ENABLE_FTS3_PARENTHESIS, SQLITE_ENABLE_FTS3_TOKENIZER

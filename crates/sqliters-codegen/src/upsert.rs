@@ -264,6 +264,7 @@ pub fn sqlite3_upsert_do_update(p: &mut Parse, upsert: UpsertId, tab: TableId, i
     let top = upsert;
     let i_data_cur = p.up(upsert).i_data_cur;
     let upsert = sqlite3_upsert_of_index(p, top, idx);
+    crate::build::sqlite3_vdbe_noop_comment(p); // "Begin DO UPDATE of UPSERT" (upsert.c:326)
     if idx.nn() && i_cur != i_data_cur {
         if p.tab(tab).has_rowid() {
             let reg_rowid = crate::expr::sqlite3_get_temp_reg(p);
@@ -280,6 +281,7 @@ pub fn sqlite3_upsert_do_update(p: &mut Parse, upsert: UpsertId, tab: TableId, i
                 let k = crate::schema::sqlite3_table_column_to_index(p.idx(idx), c);
                 p.v.add_op3(OP_Column, i_cur, k, i_pk + i);
             }
+            crate::build::sqlite3_vdbe_verify_abortable(p, OE_Abort); // upsert.c:347
             let i = p.v.add_op4_int(OP_Found, i_data_cur, 0, i_pk, n_pk);
             p.v.add_op4(OP_Halt, SQLITE_CORRUPT, OE_Abort, 0, P4::Static("corrupt database"));
             crate::build::sqlite3_may_abort(p);
@@ -303,4 +305,5 @@ pub fn sqlite3_upsert_do_update(p: &mut Parse, upsert: UpsertId, tab: TableId, i
     let w = p.up(upsert).p_upsert_where;
     let w = sqlite3_expr_dup(p, w, 0);
     crate::update::sqlite3_update(p, src, set, w, OE_Abort, ExprListId::NULL, ExprId::NULL, upsert);
+    crate::build::sqlite3_vdbe_noop_comment(p); // "End DO UPDATE of UPSERT" (upsert.c:368)
 }

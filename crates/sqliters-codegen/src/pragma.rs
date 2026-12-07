@@ -1423,6 +1423,7 @@ fn foreign_key_check(p: &mut Parse, i_db: i32, right: Option<&str>, z_db: Option
         let table = p.tab(tab).clone();
         let db = p.db.a_db[table.i_db as usize].z_db_s_name.clone();
         sqlite3_code_verify_schema(p, table.i_db);
+        crate::schema::sqlite3_table_lock(p, table.i_db, table.tnum, 0, &table.z_name); // pragma.c:1592
         sqlite3_touch_register(p, table.n_col() as i32 + reg_row);
         sqlite3_open_table(p, 0, table.i_db, tab, OP_OpenRead);
         p.v.load_string(result, &table.z_name);
@@ -1432,6 +1433,8 @@ fn foreign_key_check(p: &mut Parse, i_db: i32, right: Option<&str>, z_db: Option
             if parent.is_null() {
                 continue;
             }
+            let (pt, pn) = (p.tab(parent).tnum, p.tab(parent).z_name.clone());
+            crate::schema::sqlite3_table_lock(p, table.i_db, pt, 0, &pn); // pragma.c:1601
             let Ok((idx, _)) = sqlite3_fk_locate_index(p, parent, (tab, k), false) else {
                 return;
             };

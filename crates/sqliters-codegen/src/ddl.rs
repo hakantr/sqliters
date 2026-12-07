@@ -140,7 +140,7 @@ pub fn sqlite3_change_cookie(p: &mut Parse, i_db: i32) {
 /// iDb for writing. The table is opened using cursor 0.
 pub fn sqlite3_open_schema_table(p: &mut Parse, i_db: i32) {
     crate::select::sqlite3_get_vdbe(p);
-    // (sqlite3TableLock: shared-cache table locks are not used)
+    crate::schema::sqlite3_table_lock(p, i_db, SCHEMA_ROOT as u32, 1, "sqlite_master"); // build.c:1005
     p.v.add_op4_int(OP_OpenWrite, 0, SCHEMA_ROOT, i_db, 5);
     if p.n_tab == 0 {
         p.n_tab = 1;
@@ -482,7 +482,11 @@ pub fn sqlite3_refill_index(p: &mut Parse, ix: IndexId, mem_root_page: i32) {
             return;
         }
     }
-    // (sqlite3TableLock: shared-cache table locks are not used)
+    // Require a write-lock on the table to perform this operation (build.c:3927)
+    {
+        let (tt, tn) = (p.tab(tab).tnum, p.tab(tab).z_name.clone());
+        crate::schema::sqlite3_table_lock(p, i_db, tt, 1, &tn);
+    }
     crate::select::sqlite3_get_vdbe(p);
     let tnum: i32 = if mem_root_page >= 0 {
         mem_root_page
@@ -541,6 +545,7 @@ pub fn sqlite3_refill_index(p: &mut Parse, ix: IndexId, mem_root_page: i32) {
     if p.idx(ix).is_unique() {
         let j2 = p.v.goto(1);
         addr2 = p.v.current_addr();
+        crate::build::sqlite3_vdbe_verify_abortable(p, OE_Abort); // build.c:3965
         p.v.add_op4_int(OP_SorterCompare, i_sorter, j2, reg_record, n_key_col);
         sqlite3_unique_constraint(p, OE_Abort, ix);
         p.v.jump_here(j2);

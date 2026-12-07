@@ -2437,6 +2437,13 @@ fn select_inner_loop(
         SRT_Fifo | SRT_DistFifo | SRT_Table | SRT_EphemTab => {
             let r1 = sqlite3_get_temp_range(p, n_prefix_reg + 1);
             p.v.add_op3(OP_MakeRecord, reg_result, n_result_col, r1 + n_prefix_reg);
+            // select.c:1430 (`!SQLITE_ENABLE_NULL_TRIM && SQLITE_DEBUG`): a destination of
+            // SRT_Table and a non-zero iSDParm2 parameter means that this is an "UPDATE ...
+            // FROM" on a virtual table or view. In this case set the p5 parameter of the
+            // OP_MakeRecord to OPFLAG_NOCHNG_MAGIC.
+            if sqliters_types::debug_enabled() && e_dest == SRT_Table && dest.i_sd_parm2 != 0 {
+                p.v.change_p5(OPFLAG_NOCHNG_MAGIC as u16);
+            }
             if e_dest == SRT_DistFifo {
                 // If the destination is DistFifo, then cursor (iParm+1) is open on an
                 // ephemeral index. If the current row is already present in the index, do not
@@ -3397,7 +3404,8 @@ fn reset_accumulator(p: &mut Parse, agg: AggInfoId) {
                 let ki = sqlite3_key_info_from_expr_list(p, list, 0, 0);
                 let a = p.v.add_op4(OP_OpenEphemeral, i_distinct, 0, 0, P4::KeyInfo(Arc::new(ki)));
                 p.aggm(agg).a_func[i].i_dist_addr = a;
-                if p.explain == 2 {
+                // (select.c:7127: ExplainQueryPlan, the decision is in sqlite3VdbeExplain)
+                if crate::build::explain_opcodes_wanted(p) {
                     let name = p.agg(agg).a_func[i].p_func.as_ref().map(|f| f.name.to_string()).unwrap_or_default();
                     crate::build::sqlite3_vdbe_explain(p, false, format!("USE TEMP B-TREE FOR {name}(DISTINCT)"));
                 }
@@ -3428,7 +3436,8 @@ fn reset_accumulator(p: &mut Parse, agg: AggInfoId) {
             }
             let n_ob = p.l(ob_list).n_expr();
             p.v.add_op4(OP_OpenEphemeral, i_ob_tab, n_ob + n_extra, 0, P4::KeyInfo(Arc::new(ki)));
-            if p.explain == 2 {
+            // (select.c:7159: ExplainQueryPlan, the decision is in sqlite3VdbeExplain)
+            if crate::build::explain_opcodes_wanted(p) {
                 let name = p.agg(agg).a_func[i].p_func.as_ref().map(|f| f.name.to_string()).unwrap_or_default();
                 crate::build::sqlite3_vdbe_explain(p, false, format!("USE TEMP B-TREE FOR {name}(ORDER BY)"));
             }
@@ -4270,9 +4279,19 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
             // materialization. tag-select-0484
             let cu = p.a_cte_use[p.src(tab_list).a[i].p_cte_use as usize - 1].clone();
             let i_cursor = p.src(tab_list).a[i].i_cursor;
+            // The materialization is computed once per run of the statement or trigger
+            // program and does not change after that. So the subroutine call and the
+            // OP_OpenDup are needed on the first pass only. The OP_NullRow runs on every pass
+            // and leaves the duplicate cursor not positioned on a row, as OP_OpenDup does
+            // (select.c:8591-8601).
+            let addr_once = p.v.add_op0(OP_Once);
             p.v.add_op2(OP_Gosub, cu.reg_rtn, cu.addr_m9e);
             if i_cursor != cu.i_cur {
                 p.v.add_op2(OP_OpenDup, i_cursor, cu.i_cur);
+            }
+            p.v.jump_here(addr_once);
+            if i_cursor != cu.i_cur {
+                p.v.add_op1(OP_NullRow, i_cursor);
             }
             p.sm(sub).n_select_row = cu.n_row_est;
         } else if let Some(prior) = is_self_join_view(p, tab_list, i, 0, i) {
@@ -4309,6 +4328,8 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 // If the subquery is not correlated and if we are not inside of a trigger,
                 // then we only need to compute the value of the subquery once.
                 once_addr = p.v.add_op0(OP_Once);
+            } else {
+                crate::build::sqlite3_vdbe_noop_comment(p); // "materialize %!S" (select.c:8636)
             }
             let i_cursor = p.src(tab_list).a[i].i_cursor;
             let mut d = sqlite3_select_dest_init(SRT_EphemTab, i_cursor);
@@ -4498,6 +4519,7 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
 
             p.v.add_op2(OP_Goto, 0, i_break);
             p.v.resolve_label(addr_gosub);
+            crate::build::sqlite3_vdbe_noop_comment(p); // "inner-loop subroutine" (select.c:8851)
             s_sort.label_ob_lopt = 0;
             select_inner_loop(p, sel, -1, Some(&mut s_sort), Some(&s_distinct), dest, i_cont, i_break);
             p.v.resolve_label(i_cont);

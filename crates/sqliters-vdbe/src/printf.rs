@@ -440,14 +440,6 @@ fn escape_sql_bytes(input: &[u8], q: u8, need_quote: u8, alternate: bool) -> Vec
     z
 }
 
-/// printf's %Q / %#Q conversion of a TEXT buffer, before its first NUL byte.
-pub(crate) fn quote_text_bytes(text: &[u8], escape_controls: bool) -> Vec<u8> {
-    let len = text.iter().position(|&byte| byte == 0).unwrap_or(text.len());
-    let text = &text[..len];
-    let alternate = escape_controls && text.iter().any(|&byte| byte <= 0x1f);
-    escape_sql_bytes(text, b'\'', if alternate { 2 } else { 1 }, alternate)
-}
-
 /// Renders `fmt` with `args` exactly as the `printf()` SQL function of C SQLite does.
 /// `fmt` ends at its first NUL byte.
 pub fn sqlite_printf(fmt: &[u8], args: &[Value]) -> Result<Vec<u8>, PrintfTooBig> {

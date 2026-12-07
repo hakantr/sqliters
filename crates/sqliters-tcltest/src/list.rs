@@ -3,9 +3,25 @@
 
 /// Parses a TCL list string into its element strings.
 pub fn parse_list(input: &str) -> Result<Vec<String>, String> {
+    scan_list(input, |_| true).map(|(_, items)| items)
+}
+
+/// The number of elements of a TCL list string (the same errors as [`parse_list`], no element
+/// is built).
+pub fn list_len(input: &str) -> Result<usize, String> {
+    scan_list(input, |_| false).map(|(n, _)| n)
+}
+
+/// Scans a whole TCL list string like [`parse_list`] (so a malformed list is an error wherever
+/// the malformation is), but builds only the elements `want(index)` selects. Returns the
+/// number of elements and the selected ones in order. Tcl keeps the parsed elements with the
+/// list object and indexes them directly; a string list cannot, so a single element or the
+/// length is read without building the others.
+pub fn scan_list(input: &str, mut want: impl FnMut(usize) -> bool) -> Result<(usize, Vec<String>), String> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0;
+    let mut count = 0usize;
     let mut out = Vec::new();
 
     while i < len {
@@ -15,6 +31,8 @@ pub fn parse_list(input: &str) -> Result<Vec<String>, String> {
         if i >= len {
             break;
         }
+        let keep = want(count);
+        count += 1;
 
         if bytes[i] == b'{' {
             i += 1;
@@ -44,10 +62,12 @@ pub fn parse_list(input: &str) -> Result<Vec<String>, String> {
             }
             let raw = &input[start..i];
             i += 1; // consume '}'
-            if has_bs_newline {
-                out.push(collapse_backslash_newlines(raw));
-            } else {
-                out.push(raw.to_string());
+            if keep {
+                if has_bs_newline {
+                    out.push(collapse_backslash_newlines(raw));
+                } else {
+                    out.push(raw.to_string());
+                }
             }
         } else if bytes[i] == b'"' {
             i += 1;
@@ -60,36 +80,49 @@ pub fn parse_list(input: &str) -> Result<Vec<String>, String> {
                     break;
                 } else if bytes[i] == b'\\' {
                     let (ch, next_i) = parse_backslash_escape(input, i);
-                    elem.push_str(&ch);
+                    if keep {
+                        elem.push_str(&ch);
+                    }
                     i = next_i;
-                } else {
+                } else if keep {
                     let ch = input[i..].chars().next().unwrap();
                     elem.push(ch);
                     i += ch.len_utf8();
+                } else {
+                    // (a multi-byte character has no byte that is a quote or a backslash)
+                    i += 1;
                 }
             }
             if !closed {
                 return Err("unmatched open quote in list".to_string());
             }
-            out.push(elem);
+            if keep {
+                out.push(elem);
+            }
         } else {
             let mut elem = String::new();
             while i < len && !is_tcl_list_space(bytes[i]) {
                 if bytes[i] == b'\\' {
                     let (ch, next_i) = parse_backslash_escape(input, i);
-                    elem.push_str(&ch);
+                    if keep {
+                        elem.push_str(&ch);
+                    }
                     i = next_i;
-                } else {
+                } else if keep {
                     let ch = input[i..].chars().next().unwrap();
                     elem.push(ch);
                     i += ch.len_utf8();
+                } else {
+                    i += 1;
                 }
             }
-            out.push(elem);
+            if keep {
+                out.push(elem);
+            }
         }
     }
 
-    Ok(out)
+    Ok((count, out))
 }
 
 /// Formats a slice of strings into a canonical TCL list string (`[list ...]`).

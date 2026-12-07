@@ -791,20 +791,4 @@ impl Eval {
             }
         }
     }
-
-    /// `fts3EvalNext` (fts3.c:3579) minus the statement handling. Returns `(is_eof, docid)`.
-    pub(crate) fn eval_next(&self, t: &mut ExprTree) -> (bool, i64) {
-        let root = t.root.unwrap();
-        loop {
-            self.next_row(t, root);
-            let eof = t.nodes[root].b_eof;
-            let docid = t.nodes[root].i_docid;
-            if eof {
-                return (true, docid);
-            }
-            if self.test_expr(t, root, docid) {
-                return (false, docid);
-            }
-        }
-    }
 }

@@ -170,6 +170,10 @@ fn fk_lookup_parent(p: &mut Parse, i_db: i32, tab: TableId, idx: IndexId, f: FkR
     let i_cur = p.n_tab - 1; // Cursor number to use
     let i_ok = p.v.make_label(); // jump here if parent key found
 
+    // (fkey.c:336)
+    let abortable = !fkey.is_deferred && (p.db.flags & SQLITE_DeferFKs) == 0 && p.is_toplevel() && !p.is_multi_write;
+    crate::build::sqlite3_vdbe_verify_abortable(p, if abortable { OE_Abort } else { OE_Ignore });
+
     // If nIncr is less than zero, then check at runtime if there are any outstanding
     // constraints to resolve. If there are not, there is no need to check if deleting this
     // row resolves any outstanding violations.
@@ -1079,6 +1083,7 @@ pub fn sqlite3_fk_drop_table(p: &mut Parse, name: SrcListId, tab: TableId) {
         // within any sub-program. If FKs are deferred, the violations will be caught at
         // commit time.
         if (p.db.flags & SQLITE_DeferFKs) == 0 {
+            crate::build::sqlite3_vdbe_verify_abortable(p, OE_Abort); // fkey.c:915
             let a = p.v.current_addr() + 2;
             p.v.add_op2(OP_FkIfZero, 0, a);
             sqlite3_halt_constraint(
