@@ -2721,11 +2721,9 @@ impl Pager {
         }
         let ps = u64::from(self.header.page_size);
         let lock_byte_pgno = self.lock_byte_page();
-        // (`Pager.dbSize`: a page being allocated is counted only after it was fetched, so a
-        // spill triggered by that fetch (pager.c getPageNormal -> pagerStress) hints the size
-        // without it)
+        // (`Pager.dbSize`; never below the b-tree's image)
         let db_size = if self.state == TransactionState::Write {
-            self.db_size
+            self.db_size.max(self.page_count)
         } else {
             self.page_count
         };
