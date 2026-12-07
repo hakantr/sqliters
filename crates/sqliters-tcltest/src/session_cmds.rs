@@ -119,6 +119,18 @@ fn get_index(sub: &str, names: &[&str], what: &str) -> TclResult<usize> {
     err(m)
 }
 
+/// `Tcl_GetBooleanFromObj()`
+fn get_bool(s: &str) -> TclResult<bool> {
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" | "t" | "y" => Ok(true),
+        "0" | "false" | "no" | "off" | "f" | "n" => Ok(false),
+        other => match other.parse::<f64>() {
+            Ok(v) => Ok(v != 0.0),
+            Err(_) => err(format!("expected boolean value but got \"{s}\"")),
+        },
+    }
+}
+
 fn get_int(s: &str) -> TclResult<i32> {
     crate::expr::parse_tcl_int(s.trim())
         .map(|v| v as i32)
@@ -898,7 +910,55 @@ pub(crate) fn changegroup_method(
                 None => err("no such changegroup".to_owned()),
             }
         }
-        _ => err(format!("not ported: sqlite3changegroup {}", SUBS[i_sub].0)),
+        0 => {
+            let conn = db_conn(host, &a[0])?;
+            let rc = GROUPS.with(|g| g.borrow_mut().get_mut(&id).map(|g| g.schema(conn, &a[1])));
+            match rc {
+                Some(SQLITE_OK) => Ok(String::new()),
+                Some(rc) => test_session_error(rc, None),
+                None => err("no such changegroup".to_owned()),
+            }
+        }
+        5 | 15 => {
+            let e_type = match crate::expr::parse_tcl_int(a[0].trim()) {
+                Some(v) => v as u8,
+                None => {
+                    let i = get_index(&a[0], &["INSERT", "UPDATE", "DELETE"], "TYPE")?;
+                    [sqliters_core::session::SQLITE_INSERT, sqliters_core::session::SQLITE_UPDATE, sqliters_core::session::SQLITE_DELETE][i]
+                }
+            };
+            let b_indirect = get_bool(&a[2])?;
+            let (rc, z_err) = GROUPS.with(|g| {
+                g.borrow_mut().get_mut(&id).map_or((SQLITE_ERROR, None), |g| {
+                    g.change_begin(e_type, &a[1], b_indirect, i_sub == 5)
+                })
+            });
+            if rc != SQLITE_OK { test_session_error(rc, z_err) } else { Ok(String::new()) }
+        }
+        6..=10 | 14 => {
+            let b_new = get_index(&a[0], &["old", "new"], "record")? == 1;
+            let i_col = get_int(&a[1])?;
+            let rc = GROUPS.with(|g| {
+                let mut g = g.borrow_mut();
+                let Some(g) = g.get_mut(&id) else { return SQLITE_ERROR };
+                match i_sub {
+                    6 => g.change_int64(b_new, i_col, a[2].trim().parse::<i64>().unwrap_or(0)),
+                    7 => g.change_null(b_new, i_col),
+                    8 => g.change_double(b_new, i_col, a[2].trim().parse::<f64>().unwrap_or(0.0)),
+                    10 => g.change_blob(b_new, i_col, &bytes_of(&a[2])),
+                    _ => g.change_text(b_new, i_col, a[2].as_bytes()),
+                }
+            });
+            if rc != SQLITE_OK { test_session_error(rc, None) } else { Ok(String::new()) }
+        }
+        11 | 12 => {
+            let b_discard = get_bool(&a[0])?;
+            let (rc, z_err) =
+                GROUPS.with(|g| g.borrow_mut().get_mut(&id).map_or((SQLITE_ERROR, None), |g| g.change_finish(b_discard)));
+            let z_err = if i_sub == 12 { None } else { z_err };
+            if rc != SQLITE_OK { test_session_error(rc, z_err) } else { Ok(String::new()) }
+        }
+        _ => unreachable!(),
     }
 }
 

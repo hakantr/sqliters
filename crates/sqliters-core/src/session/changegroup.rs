@@ -4,10 +4,13 @@
 //! `sqlite3changegroup_change_*` APIs (lines 7357-7600) are not ported yet.
 
 use super::record::{
-    SQLITE_ERROR, SQLITE_SCHEMA,
+    ConnSql, SQLITE_ERROR, SQLITE_SCHEMA, SessionSql, session_table_info,
     SessionChange, SessionTable, session_change_equal, session_change_hash, session_grow_hash, session_serial_len,
 };
 use super::*;
+use crate::Connection;
+use std::rc::Rc;
+use sqliters_types::Value;
 
 /// `SQLITE_CHANGEGROUP_CONFIG_PATCHSET`
 pub const SQLITE_CHANGEGROUP_CONFIG_PATCHSET: i32 = 1;
@@ -231,12 +234,26 @@ fn session_change_merge(
     }
 }
 
-/// `sqlite3_changegroup` (line 6197) without the schema fields
+/// `ChangeData` (line 6192): the change built by the `sqlite3changegroup_change_*()` APIs
+#[derive(Default)]
+struct ChangeData {
+    p_tab: Option<usize>,
+    b_indirect: bool,
+    e_op: u8,
+    a_buf: Vec<Vec<u8>>,
+    record: Vec<u8>,
+}
+
+/// `sqlite3_changegroup` (line 6197)
 #[derive(Default)]
 pub struct Changegroup {
     pub rc: i32,
     pub b_patch: bool,
     pub p_list: Vec<SessionTable>,
+    /// `db` and `zDb`, configured by `sqlite3changegroup_schema()`
+    pub db: Option<Rc<Connection>>,
+    pub z_db: String,
+    cd: ChangeData,
 }
 
 impl Changegroup {
@@ -259,28 +276,167 @@ impl Changegroup {
         }
     }
 
+    /// `sqlite3changegroup_schema()` (line 6846)
+    pub fn schema(&mut self, db: Rc<Connection>, z_db: &str) -> i32 {
+        if !self.p_list.is_empty() || self.db.is_some() {
+            SQLITE_MISUSE
+        } else {
+            self.z_db = z_db.to_owned();
+            self.db = Some(db);
+            SQLITE_OK
+        }
+    }
+
+    /// `sessionChangesetExtendRecord()` (line 6362): `a_rec` padded with the default values of
+    /// the columns after the first `n_col`.
+    fn extend_record(&mut self, ti: usize, n_col: usize, op: u8, a_rec: &[u8]) -> (i32, Vec<u8>) {
+        let mut out = Vec::new();
+        let n_tab_col = self.p_list[ti].n_col;
+        if op == SQLITE_INSERT || (op == SQLITE_DELETE && !self.b_patch) {
+            out.extend_from_slice(a_rec);
+            if self.p_list[ti].dflt_row.is_none() {
+                // sessionPrepareDfltStmt() + sqlite3_step()
+                let tab = &self.p_list[ti];
+                let mut z = String::from("SELECT");
+                let mut sep = " ";
+                for ii in 0..tab.n_col {
+                    z.push_str(sep);
+                    z.push_str(tab.az_dflt[ii].as_deref().unwrap_or("NULL"));
+                    sep = ", ";
+                }
+                let db = self.db.clone().expect("db");
+                match ConnSql(&db).rows(&z) {
+                    Ok(mut rows) if !rows.is_empty() => self.p_list[ti].dflt_row = Some(rows.remove(0)),
+                    Ok(_) => return (SQLITE_ERROR, out),
+                    Err(rc) => return (rc, out),
+                }
+            }
+            let row = self.p_list[ti].dflt_row.as_ref().expect("row");
+            for v in &row[n_col..n_tab_col] {
+                match v {
+                    Value::Null => out.push(SQLITE_NULL),
+                    Value::Integer(i) => {
+                        out.push(SQLITE_INTEGER);
+                        out.extend_from_slice(&i.to_be_bytes());
+                    }
+                    Value::Real(r) => {
+                        out.push(SQLITE_FLOAT);
+                        out.extend_from_slice(&r.to_bits().to_be_bytes());
+                    }
+                    Value::Text(t) => {
+                        out.push(SQLITE_TEXT);
+                        session_varint_put(&mut out, t.len() as i32);
+                        out.extend_from_slice(t.as_bytes());
+                    }
+                    Value::RawText(t) => {
+                        out.push(SQLITE_TEXT);
+                        session_varint_put(&mut out, t.len() as i32);
+                        out.extend_from_slice(t);
+                    }
+                    Value::Blob(t) => {
+                        out.push(SQLITE_BLOB);
+                        session_varint_put(&mut out, t.len() as i32);
+                        out.extend_from_slice(t);
+                    }
+                }
+            }
+        } else if op == SQLITE_UPDATE {
+            let mut i_off = 0;
+            if !self.b_patch {
+                i_off = session_skip_record(a_rec, n_col);
+                out.extend_from_slice(&a_rec[..i_off]);
+                out.extend(std::iter::repeat_n(0u8, n_tab_col - n_col));
+            }
+            out.extend_from_slice(&a_rec[i_off..]);
+            out.extend(std::iter::repeat_n(0u8, n_tab_col - n_col));
+        } else {
+            // a patchset DELETE
+            out.extend_from_slice(a_rec);
+        }
+        (SQLITE_OK, out)
+    }
+
     /// `sessionChangesetFindTable()` (line 6486): the index of the table, or the result code.
-    fn find_table(&mut self, z_tab: &str, it: &ChangesetIter) -> (i32, Option<usize>) {
+    /// Without `it` the table must exist or be loadable through `db`.
+    fn find_table(&mut self, z_tab: &str, it: Option<&ChangesetIter>) -> (i32, Option<usize>) {
         let mut idx = self.p_list.iter().position(|t| t.name.eq_ignore_ascii_case(z_tab));
-        let ab_pk = it.pk();
-        let n_col = it.n_col;
+        let (ab_pk, n_col) = match it {
+            Some(it) => (it.pk().to_vec(), it.n_col),
+            None => {
+                if idx.is_none() && self.db.is_none() {
+                    return (SQLITE_ERROR, None);
+                }
+                (Vec::new(), 0)
+            }
+        };
         if idx.is_none() {
-            self.p_list.push(SessionTable {
+            let mut tab = SessionTable {
                 name: z_tab.to_owned(),
                 n_col,
                 ab_pk: Some(ab_pk[..n_col].to_vec()),
                 ..SessionTable::default()
-            });
+            };
+            if let Some(db) = self.db.clone() {
+                tab.n_col = 0;
+                match session_table_info(&mut ConnSql(&db), &self.z_db, z_tab, true) {
+                    Err(rc) => return (if rc != 0 { rc } else { SQLITE_ERROR }, None),
+                    Ok(info) => {
+                        if info.n_col == 0 {
+                            return (SQLITE_ERROR, None);
+                        }
+                        tab.n_col = info.n_col;
+                        tab.n_total_col = info.n_total_col;
+                        tab.az_col = info.az_col;
+                        tab.az_dflt = info.az_dflt;
+                        tab.ai_idx = info.ai_idx;
+                        tab.b_rowid = info.b_rowid;
+                        tab.ab_pk = Some(info.ab_pk);
+                        tab.b_stat1 = z_tab.eq_ignore_ascii_case("sqlite_stat1");
+                    }
+                }
+            }
+            self.p_list.push(tab);
             idx = Some(self.p_list.len() - 1);
         }
         let tab = &self.p_list[idx.expect("table")];
-        // sessionChangesetCheckCompat() (line 6460)
-        let compat = tab.n_col == n_col && tab.ab_pk.as_deref() == Some(&ab_pk[..n_col]);
-        (if compat { SQLITE_OK } else { SQLITE_SCHEMA }, idx)
+        let mut rc = SQLITE_OK;
+        if it.is_some() {
+            // sessionChangesetCheckCompat() (line 6460)
+            let compat = if !tab.az_col.is_empty() && n_col < tab.n_col {
+                let pk = tab.ab_pk.as_ref().expect("PK");
+                (0..tab.n_col).all(|ii| pk[ii] == if ii < n_col { ab_pk[ii] } else { 0 })
+            } else {
+                tab.n_col == n_col && tab.ab_pk.as_deref() == Some(&ab_pk[..n_col])
+            };
+            if !compat {
+                rc = SQLITE_SCHEMA;
+            }
+        }
+        (rc, idx)
     }
 
     /// `sessionOneChangeToHash()` (line 6563)
-    fn one_change_to_hash(&mut self, ti: usize, op: u8, b_indirect: bool, rec: &[u8], b_rebase: bool) -> i32 {
+    fn one_change_to_hash(
+        &mut self,
+        ti: usize,
+        op: u8,
+        b_indirect: bool,
+        n_col: usize,
+        a_rec_in: &[u8],
+        b_rebase: bool,
+    ) -> i32 {
+        let mut ext;
+        let mut rec = a_rec_in;
+        if n_col < self.p_list[ti].n_col {
+            let (rc, r) = self.extend_record(ti, n_col, op, a_rec_in);
+            if rc != SQLITE_OK {
+                return rc;
+            }
+            ext = r;
+            rec = &mut ext;
+        }
+        let rec = rec.to_vec();
+        let rec = &rec[..];
         let b_patch = self.b_patch;
         let tab = &mut self.p_list[ti];
         session_grow_hash(tab, b_patch);
@@ -309,6 +465,209 @@ impl Changegroup {
         SQLITE_OK
     }
 
+    /// `sqlite3changegroup_change_begin()` (line 7399): the result code and the error message
+    pub fn change_begin(&mut self, e_op: u8, z_tab: &str, b_indirect: bool, want_err: bool) -> (i32, Option<String>) {
+        let mut z_err = None;
+        if self.cd.p_tab.is_some() {
+            return (SQLITE_MISUSE, None);
+        }
+        if e_op != SQLITE_INSERT && e_op != SQLITE_UPDATE && e_op != SQLITE_DELETE {
+            return (SQLITE_ERROR, None);
+        }
+        let (rc, p_tab) = self.find_table(z_tab, None);
+        if p_tab.is_none() && want_err {
+            z_err = Some(format!("no such table: {z_tab}"));
+        }
+        if rc == SQLITE_OK {
+            let ti = p_tab.expect("table");
+            let n_req = self.p_list[ti].n_col * if e_op == SQLITE_UPDATE { 2 } else { 1 };
+            if self.cd.a_buf.len() < n_req {
+                self.cd.a_buf.resize(n_req, Vec::new());
+            }
+            self.cd.p_tab = Some(ti);
+            self.cd.e_op = e_op;
+            self.cd.b_indirect = b_indirect;
+        }
+        (rc, z_err)
+    }
+
+    /// `checkChangeParams()` (line 7453): the buffer index
+    fn check_change_params(&mut self, b_new: bool, i_col: i32) -> Result<usize, i32> {
+        let Some(ti) = self.cd.p_tab else {
+            return Err(SQLITE_MISUSE);
+        };
+        let n_col = self.p_list[ti].n_col;
+        if i_col < 0 || i_col as usize >= n_col {
+            return Err(SQLITE_RANGE);
+        }
+        if (b_new && self.cd.e_op == SQLITE_DELETE) || (!b_new && self.cd.e_op == SQLITE_INSERT) {
+            return Err(SQLITE_ERROR);
+        }
+        let mut i = i_col as usize;
+        if self.cd.e_op == SQLITE_UPDATE && b_new {
+            i += n_col;
+        }
+        self.cd.a_buf[i].clear();
+        Ok(i)
+    }
+
+    /// `sqlite3changegroup_change_int64()` (line 7493)
+    pub fn change_int64(&mut self, b_new: bool, i_col: i32, v: i64) -> i32 {
+        match self.check_change_params(b_new, i_col) {
+            Err(rc) => rc,
+            Ok(i) => {
+                let b = &mut self.cd.a_buf[i];
+                b.push(SQLITE_INTEGER);
+                b.extend_from_slice(&v.to_be_bytes());
+                SQLITE_OK
+            }
+        }
+    }
+
+    /// `sqlite3changegroup_change_null()` (line 7511)
+    pub fn change_null(&mut self, b_new: bool, i_col: i32) -> i32 {
+        match self.check_change_params(b_new, i_col) {
+            Err(rc) => rc,
+            Ok(i) => {
+                self.cd.a_buf[i].push(SQLITE_NULL);
+                SQLITE_OK
+            }
+        }
+    }
+
+    /// `sqlite3changegroup_change_double()` (line 7528)
+    pub fn change_double(&mut self, b_new: bool, i_col: i32, v: f64) -> i32 {
+        match self.check_change_params(b_new, i_col) {
+            Err(rc) => rc,
+            Ok(i) => {
+                let b = &mut self.cd.a_buf[i];
+                b.push(SQLITE_FLOAT);
+                b.extend_from_slice(&v.to_bits().to_be_bytes());
+                SQLITE_OK
+            }
+        }
+    }
+
+    /// `sqlite3changegroup_change_text()` (line 7546)
+    pub fn change_text(&mut self, b_new: bool, i_col: i32, v: &[u8]) -> i32 {
+        match self.check_change_params(b_new, i_col) {
+            Err(rc) => rc,
+            Ok(i) => {
+                let b = &mut self.cd.a_buf[i];
+                b.push(SQLITE_TEXT);
+                session_varint_put(b, v.len() as i32);
+                b.extend_from_slice(v);
+                SQLITE_OK
+            }
+        }
+    }
+
+    /// `sqlite3changegroup_change_blob()` (line 7570)
+    pub fn change_blob(&mut self, b_new: bool, i_col: i32, v: &[u8]) -> i32 {
+        match self.check_change_params(b_new, i_col) {
+            Err(rc) => rc,
+            Ok(i) => {
+                let b = &mut self.cd.a_buf[i];
+                b.push(SQLITE_BLOB);
+                session_varint_put(b, v.len() as i32);
+                b.extend_from_slice(v);
+                SQLITE_OK
+            }
+        }
+    }
+
+    /// `sqlite3changegroup_change_finish()` (line 7593): the result code and the error message
+    pub fn change_finish(&mut self, b_discard: bool) -> (i32, Option<String>) {
+        let mut rc = SQLITE_OK;
+        let mut z_err = None;
+        if let Some(ti) = self.cd.p_tab {
+            let n_tab_col = self.p_list[ti].n_col;
+            let ab_pk = self.p_list[ti].ab_pk.clone().expect("PK");
+            if !b_discard {
+                let mut n_buf = n_tab_col;
+                let mut e_undef = SQLITE_NULL;
+                let a_buf = &self.cd.a_buf;
+                if self.cd.e_op == SQLITE_UPDATE {
+                    for ii in 0..n_buf {
+                        if ab_pk[ii] != 0 {
+                            if a_buf[ii].len() <= 1 {
+                                z_err = Some(format!(
+                                    "invalid change: {} value in PK of old.* record",
+                                    if a_buf[ii].len() == 1 { "null" } else { "undefined" }
+                                ));
+                                rc = SQLITE_ERROR;
+                                break;
+                            } else if !a_buf[ii + n_buf].is_empty() {
+                                z_err = Some("invalid change: defined value in PK of new.* record".to_owned());
+                                rc = SQLITE_ERROR;
+                                break;
+                            }
+                        } else if !self.b_patch && a_buf[ii].is_empty() != a_buf[ii + n_buf].is_empty() {
+                            z_err = Some(format!(
+                                "invalid change: column {} - old.* value is {}defined but new.* is {}defined",
+                                ii,
+                                if a_buf[ii].is_empty() { "un" } else { "" },
+                                if a_buf[ii + n_buf].is_empty() { "un" } else { "" }
+                            ));
+                            rc = SQLITE_ERROR;
+                            break;
+                        }
+                    }
+                    e_undef = 0x00;
+                    if !self.b_patch {
+                        n_buf *= 2;
+                    }
+                } else {
+                    for ii in 0..n_buf {
+                        let is_pk = ab_pk[ii] != 0;
+                        if (self.cd.e_op == SQLITE_INSERT || !self.b_patch || is_pk) && a_buf[ii].is_empty() {
+                            z_err = Some(format!("invalid change: column {ii} is undefined"));
+                            rc = SQLITE_ERROR;
+                            break;
+                        }
+                        if a_buf[ii].len() == 1 && is_pk {
+                            z_err = Some("invalid change: null value in PK".to_owned());
+                            rc = SQLITE_ERROR;
+                            break;
+                        }
+                    }
+                }
+                self.cd.record.clear();
+                for ii in 0..n_buf {
+                    let mut pi = ii;
+                    if self.b_patch && ab_pk[ii] == 0 {
+                        // (patchsets do not double nBuf, so ii < nCol)
+                        if self.cd.e_op == SQLITE_UPDATE {
+                            pi += n_tab_col;
+                        } else if self.cd.e_op == SQLITE_DELETE {
+                            continue;
+                        }
+                    }
+                    let p = self.cd.a_buf[pi].clone();
+                    if !p.is_empty() {
+                        self.cd.record.extend_from_slice(&p);
+                    } else {
+                        self.cd.record.push(e_undef);
+                    }
+                }
+                if rc == SQLITE_OK {
+                    let rec = std::mem::take(&mut self.cd.record);
+                    rc = self.one_change_to_hash(ti, self.cd.e_op, self.cd.b_indirect, n_tab_col, &rec, false);
+                    self.cd.record = rec;
+                }
+            }
+            let mut n_zero = n_tab_col;
+            if self.cd.e_op == SQLITE_UPDATE {
+                n_zero += n_zero;
+            }
+            for b in self.cd.a_buf.iter_mut().take(n_zero) {
+                b.clear();
+            }
+            self.cd.p_tab = None;
+        }
+        (rc, z_err)
+    }
+
     /// `sessionOneChangeIterToHash()` (line 6644)
     pub fn one_change_iter_to_hash(&mut self, it: &ChangesetIter, b_rebase: bool) -> i32 {
         let a_rec = it.in_.buf[it.in_.i_current + 2..it.in_.i_next].to_vec();
@@ -321,12 +680,12 @@ impl Changegroup {
         let mut p_tab = None;
         let (z_tab, _, op, b_indirect) = it.op();
         if rc == SQLITE_OK {
-            let (r, t) = self.find_table(z_tab, it);
+            let (r, t) = self.find_table(z_tab, Some(it));
             rc = r;
             p_tab = t;
         }
         if rc == SQLITE_OK {
-            rc = self.one_change_to_hash(p_tab.expect("table"), op, b_indirect, &a_rec, b_rebase);
+            rc = self.one_change_to_hash(p_tab.expect("table"), op, b_indirect, it.n_col, &a_rec, b_rebase);
         }
         if rc == SQLITE_OK {
             rc = it.rc;

@@ -266,6 +266,8 @@ pub struct SessionTable {
     pub az_dflt: Vec<Option<String>>,
     pub ai_idx: Vec<i32>,
     pub ab_pk: Option<Vec<u8>>,
+    /// `pDfltStmt` after its first `sqlite3_step()`: the default values of the columns
+    pub dflt_row: Option<Vec<Value>>,
     pub n_entry: i32,
     pub ap_change: Vec<Vec<SessionChange>>,
 }
