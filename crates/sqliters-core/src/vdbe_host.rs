@@ -2681,7 +2681,7 @@ pub(crate) fn halt_transaction(ctx: &mut ExecContext<'_>, read_only: bool) -> Re
             ctx.inner.mutation_pipeline.clear();
             ctx.publish();
             if had_write_tx {
-                ctx.inner.commit_hooks.invoke_rollback_hook()?;
+                ctx.inner.call_rollback_hook(Some(ctx.shared))?;
             }
             Ok(Some(e))
         }
@@ -3234,7 +3234,7 @@ fn run_module_program(
         host.ctx.inner.rollback_count += 1;
         host.ctx.publish();
         if had_write_tx {
-            let _ = host.ctx.inner.commit_hooks.invoke_rollback_hook();
+            let _ = host.ctx.inner.call_rollback_hook(Some(host.ctx.shared));
         }
         vm.n_change = 0;
     } else {
@@ -3476,7 +3476,7 @@ pub(crate) fn halt_control(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) {
         ctx.inner.deferred_fk_suspects.clear();
         ctx.publish();
         if had_write_tx {
-            let _ = ctx.inner.commit_hooks.invoke_rollback_hook();
+            let _ = ctx.inner.call_rollback_hook(Some(ctx.shared));
         }
     }
 }

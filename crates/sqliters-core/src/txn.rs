@@ -122,7 +122,7 @@ pub(crate) fn rollback_before_autocommit(ctx: &mut ExecContext<'_>) -> Result<()
     ctx.inner.mutation_pipeline.clear();
     ctx.publish();
     // (the rollback hook is called with the lendable part of the context: Y-13 design B)
-    ctx.split().0.commit_hooks.invoke_rollback_hook()
+    ctx.inner.call_rollback_hook(Some(ctx.shared))
 }
 
 /// Whether the commit error leaves the transaction open or already caused a rollback.
@@ -145,7 +145,7 @@ fn rollback_failed_commit(ctx: &mut ExecContext<'_>) -> Result<()> {
     ctx.inner.rollback_count += 1;
     ctx.publish();
     // (the rollback hook is called with the lendable part of the context: Y-13 design B)
-    ctx.split().0.commit_hooks.invoke_rollback_hook()
+    ctx.inner.call_rollback_hook(Some(ctx.shared))
 }
 
 fn pager_commit_failure(
@@ -218,19 +218,7 @@ pub(crate) fn commit_all_databases(
     // Non-zero (`true`) aborts with `SQLITE_CONSTRAINT_COMMITHOOK` and rolls back ALL write transactions!
     if need_xcommit {
         ctx.publish();
-        let enc = ctx.encoding();
-        let hook_res = {
-            let mut exec_svc = ExecutionContext {
-                interrupt_flag: &ctx.inner.active_interrupt_flag,
-                runtime: &ctx.inner.runtime,
-                encoding: enc,
-                functions: crate::exec_ctx::ctx_functions!(ctx),
-                collations: &ctx.inner.collations,
-                progress: &mut ctx.inner.progress,
-                strict_subtype: ctx.strict_subtype,
-            };
-            exec_svc.invoke_commit_hook(&mut ctx.inner.commit_hooks)
-        };
+        let hook_res = ctx.inner.call_commit_hook(&ctx.shared.arc());
         if let Err(e) = hook_res {
             let rb_hook_res = rollback_failed_commit(ctx);
             if e.code == ErrorCode::Constraint

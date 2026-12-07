@@ -9,7 +9,7 @@ use sqliters_syntax::ConflictAction;
 use sqliters_types::{
     AggregateStepId, Collation, CustomCollation, DatabaseId, ErrorCode, ExecutionServices,
     FunctionFlags, KeySortOrder, Result, RowMutationOp, RuntimeValue, SqliteError, TextEncoding,
-    Value, enforce_result_subtype_contract, extended,
+    Value, enforce_result_subtype_contract,
 };
 use sqliters_vdbe::functions::is_datetime_current_value;
 use sqliters_vdbe::{
@@ -1470,11 +1470,22 @@ pub enum TraceV2Event<'a> {
 /// The `sqlite3_trace_v2` callback.
 pub type TraceV2Callback = Box<dyn FnMut(TraceV2Event<'_>) + Send>;
 
+/// The commit hook as the connection stores it: it gets the connection's SQL session, as C's
+/// `xCommitCallback(pArg)` runs under the recursive `db->mutex` and may use `db`.
+pub type ScopedCommitHookCallback = Box<dyn FnMut(&mut dyn crate::ScopedScalarSql) -> bool + Send>;
+
+/// The rollback hook as the connection stores it (see [`ScopedCommitHookCallback`]).
+pub type ScopedRollbackHookCallback = Box<dyn FnMut(&mut dyn crate::ScopedScalarSql) + Send>;
+
 /// Connection-level `vdbeCommit` and rollback hook state (`sqlite3_commit_hook` + `sqlite3_rollback_hook` + Phase 7 virtual table stubs).
 #[derive(Default)]
 pub struct CommitCoordinatorHooks {
-    commit_hook: Option<CommitHookCallback>,
-    rollback_hook: Option<RollbackHookCallback>,
+    commit_hook: Option<ScopedCommitHookCallback>,
+    rollback_hook: Option<ScopedRollbackHookCallback>,
+    /// Bumped by every `set_*`: a hook that changed itself while it ran is not put back over
+    /// the new one (C: `db->xCommitCallback` is read when the call is made, the running call
+    /// finishes with the old pointer).
+    generation: u64,
 }
 
 impl std::fmt::Debug for CommitCoordinatorHooks {
@@ -1489,11 +1500,23 @@ impl std::fmt::Debug for CommitCoordinatorHooks {
 impl CommitCoordinatorHooks {
     /// Sets or clears the connection commit hook (`sqlite3_commit_hook`).
     pub fn set_commit_hook(&mut self, hook: Option<CommitHookCallback>) {
+        self.set_scoped_commit_hook(hook.map(|mut h| -> ScopedCommitHookCallback { Box::new(move |_| h()) }));
+    }
+
+    /// `set_commit_hook` for a hook that uses the connection.
+    pub fn set_scoped_commit_hook(&mut self, hook: Option<ScopedCommitHookCallback>) {
+        self.generation += 1;
         self.commit_hook = hook;
     }
 
     /// Sets or clears the connection rollback hook (`sqlite3_rollback_hook`).
     pub fn set_rollback_hook(&mut self, hook: Option<RollbackHookCallback>) {
+        self.set_scoped_rollback_hook(hook.map(|mut h| -> ScopedRollbackHookCallback { Box::new(move |_| h()) }));
+    }
+
+    /// `set_rollback_hook` for a hook that uses the connection.
+    pub fn set_scoped_rollback_hook(&mut self, hook: Option<ScopedRollbackHookCallback>) {
+        self.generation += 1;
         self.rollback_hook = hook;
     }
 
@@ -1503,42 +1526,32 @@ impl CommitCoordinatorHooks {
         self.rollback_hook.is_some()
     }
 
-    /// Invokes any registered `sqlite3_rollback_hook` inside `std::panic::catch_unwind`.
-    pub fn invoke_rollback_hook(&mut self) -> Result<()> {
-        if let Some(ref mut cb) = self.rollback_hook {
-            catch_infallible_callback_panic("rollback_hook", cb)?;
+    pub(crate) fn take_commit_hook(&mut self) -> Option<(u64, ScopedCommitHookCallback)> {
+        let cb = self.commit_hook.take()?;
+        Some((self.generation, cb))
+    }
+
+    pub(crate) fn restore_commit_hook(&mut self, generation: u64, cb: ScopedCommitHookCallback) {
+        if self.generation == generation {
+            self.commit_hook = Some(cb);
         }
-        Ok(())
+    }
+
+    pub(crate) fn take_rollback_hook(&mut self) -> Option<(u64, ScopedRollbackHookCallback)> {
+        let cb = self.rollback_hook.take()?;
+        Some((self.generation, cb))
+    }
+
+    pub(crate) fn restore_rollback_hook(&mut self, generation: u64, cb: ScopedRollbackHookCallback) {
+        if self.generation == generation {
+            self.rollback_hook = Some(cb);
+        }
     }
 
     /// Step 2 of `vdbeCommit`: runs `xSync` across active virtual tables before `nTrans` counting
     /// and exclusive lock acquisition (Phase 2 no-op; Phase 7 virtual tables plug in here).
     #[inline]
     pub fn vtab_sync_all(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Step 4 of `vdbeCommit`: invokes any registered `sqlite3_commit_hook` when `need_xcommit` is
-    /// true; returning `true` or panicking aborts commit with `SQLITE_CONSTRAINT_COMMITHOOK`.
-    pub fn invoke_commit_hook(&mut self) -> Result<()> {
-        if let Some(ref mut cb) = self.commit_hook {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb)) {
-                Ok(true) => {
-                    return Err(SqliteError::with_extended(
-                        extended::SQLITE_CONSTRAINT_COMMITHOOK,
-                        "constraint failed",
-                    ));
-                }
-                Err(payload) => {
-                    let msg = panic_payload_message(payload.as_ref());
-                    return Err(SqliteError::with_extended(
-                        extended::SQLITE_CONSTRAINT_COMMITHOOK,
-                        format!("commit_hook callback panicked: {msg}"),
-                    ));
-                }
-                Ok(false) => {}
-            }
-        }
         Ok(())
     }
 
@@ -1571,12 +1584,6 @@ impl ExecutionContext<'_> {
     #[inline]
     pub fn vtab_sync_all(&mut self, hooks: &mut CommitCoordinatorHooks) -> Result<()> {
         hooks.vtab_sync_all()
-    }
-
-    /// Phase 2 `vdbeCommit` Step 4 (`xCommitCallback`).
-    #[inline]
-    pub fn invoke_commit_hook(&mut self, hooks: &mut CommitCoordinatorHooks) -> Result<()> {
-        hooks.invoke_commit_hook()
     }
 
     /// Phase 2 `vdbeCommit` Step 6 (`sqlite3VtabCommit`).

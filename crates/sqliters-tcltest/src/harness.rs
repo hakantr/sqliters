@@ -10752,8 +10752,8 @@ fn db_commit_hook_cmd(
     } else {
         cb_meta.borrow_mut().commit_hook = proc_arg.clone();
         let proc_str = proc_arg.clone();
-        conn.commit_hook(Some(Box::new(move || {
-            let Some((eval_res, _)) = eval_global_in_active_interp(&proc_str) else {
+        conn.commit_hook_scoped(Some(Box::new(move |sql: &mut dyn ScopedScalarSql| {
+            let Some((eval_res, _)) = eval_tcl_scalar(&proc_str, db_id, Some(sql), None) else {
                 return false;
             };
             match eval_res {
@@ -10795,8 +10795,8 @@ fn db_rollback_hook_cmd(
     } else {
         cb_meta.borrow_mut().rollback_hook = proc_arg.clone();
         let proc_str = proc_arg.clone();
-        conn.rollback_hook(Some(Box::new(move || {
-            let _ = eval_global_in_active_interp(&proc_str);
+        conn.rollback_hook_scoped(Some(Box::new(move |sql: &mut dyn ScopedScalarSql| {
+            let _ = eval_tcl_scalar(&proc_str, db_id, Some(sql), None);
         })))
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     }

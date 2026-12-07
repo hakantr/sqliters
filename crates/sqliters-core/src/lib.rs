@@ -17,6 +17,7 @@ pub mod db_set;
 mod dbpage;
 pub(crate) mod ast_walk;
 pub(crate) mod exec_ctx;
+pub(crate) mod hook_call;
 pub(crate) mod driver;
 pub(crate) mod journal;
 pub(crate) mod stmt_class;
@@ -2162,7 +2163,7 @@ impl Drop for ConnectionShared {
                 }
             }
             if notify_rollback {
-                let _ = inner.commit_hooks.invoke_rollback_hook();
+                let _ = inner.call_rollback_hook(None);
             }
             let _ = inner.db_set.close_all();
             inner.state = ConnectionState::Closed;
@@ -3097,6 +3098,11 @@ impl ConnectionInner {
                 }
 
                 // Autocommit write completion with no other active writers: run 6-step 2PC coordinator!
+                // (vdbeaux.c:3563-3565: the statement is counted in nVdbeActive/nVdbeWrite until
+                // sqlite3VdbeHalt is done, so the hooks and xSync/xCommit see it running)
+                if let Some(lease) = &_removed {
+                    self.activity.leases.push((hid, lease.clone()));
+                }
                 let mut expire_self_unused = false;
                 let mut stmt_tx_unused = StmtTxTracker::default();
                 let commit_res = {
@@ -3142,6 +3148,7 @@ impl ConnectionInner {
                     }
                 };
 
+                self.activity.remove(hid);
                 if let Err((cm_err, rb_res)) = commit_res {
                     if let Err(rb_err) = rb_res {
                         let root_err = if cm_err.code == ErrorCode::Busy {
@@ -3240,7 +3247,7 @@ impl ConnectionInner {
         self.db_set.set_c_pragma_flags_at_prepare(0, sqliters_codegen::consts::SQLITE_DeferFKs);
         self.deferred_fk_suspects.clear();
         // main.c:1556 calls the hook before VdbeHalt enables autocommit.
-        let hook_error = if had_tx { self.commit_hooks.invoke_rollback_hook().err() } else { None };
+        let hook_error = if had_tx { self.call_rollback_hook(Some(shared)).err() } else { None };
         self.explicit_tx = false;
         self.implicit_savepoint_tx = false;
         self.in_user_btree_tx = false;
@@ -3287,6 +3294,7 @@ impl ConnectionInner {
         summary: ActivitySummary,
         shared: &ConnectionShared,
         forced: bool,
+        halting: &Option<(HandleId, ActiveLease)>,
     ) -> SqliteError {
         let was_autocommit = self.is_autocommit();
         // sqlite3VdbeHalt(): a special error (IOERR, INTERRUPT; NOMEM / FULL without a
@@ -3370,7 +3378,7 @@ impl ConnectionInner {
             self.v1_expire_generation += 1;
         }
         self.publish(shared);
-        if let Err(hk_err) = self.commit_hooks.invoke_rollback_hook() {
+        if let Err(hk_err) = self.call_rollback_hook_halting(shared, halting) {
             return hk_err;
         }
         err.clone()
@@ -3383,7 +3391,7 @@ impl ConnectionInner {
         snap: WriteAbortSnapshot,
         shared: &ConnectionShared,
     ) -> SqliteError {
-        self.activity.remove(hid);
+        let halting = self.activity.remove(hid).map(|lease| (hid, lease));
         if self.activity.leases.is_empty() {
             shared.interrupt_flag.store(false, Ordering::SeqCst);
         }
@@ -3441,7 +3449,7 @@ impl ConnectionInner {
         }
         match effective_effect {
             ConflictResolutionEffect::Rollback => {
-                self.abort_roll_back_all(err, &snap, summary, shared, false)
+                self.abort_roll_back_all(err, &snap, summary, shared, false, &halting)
             }
 
             ConflictResolutionEffect::Fail => {
@@ -3458,7 +3466,7 @@ impl ConnectionInner {
                             {
                                 // vdbeaux.c:3535-3546, as for the ABORT case
                                 let e = if err.code == ErrorCode::Constraint { sp_err } else { err.clone() };
-                                return self.abort_roll_back_all(&e, &snap, summary, shared, true);
+                                return self.abort_roll_back_all(&e, &snap, summary, shared, true, &halting);
                             }
                         }
                         if self.db_set.vtab_registry().has_any_in_tx()
@@ -3629,7 +3637,7 @@ impl ConnectionInner {
                         // SQLITE_CONSTRAINT ){ p->rc = rc; } sqlite3RollbackAll(db,
                         // SQLITE_ABORT_ROLLBACK); sqlite3CloseSavepoints(db); db->autoCommit = 1;"
                         let e = if err.code == ErrorCode::Constraint { close_err } else { err.clone() };
-                        return self.abort_roll_back_all(&e, &snap, summary, shared, true);
+                        return self.abort_roll_back_all(&e, &snap, summary, shared, true, &halting);
                     }
                     if sp_slot != ELIDED_STMT_SP && self.db_set.vtab_registry().has_any_in_tx() {
                         self.with_default_exec_ctx(shared, summary, |ctx| {
@@ -3649,6 +3657,8 @@ impl ConnectionInner {
                         crate::vtab::vtab_rollback_all(ctx)
                     });
                     let write_only = !stmt_changed_schema && !self.schema_changed_in_tx;
+                    // sqlite3RollbackAll: "if( sqlite3BtreeTxnState(p)==SQLITE_TXN_WRITE ) inTrans = 1;"
+                    let mut in_trans = false;
                     for &inst in &snap.touched_write_instances {
                         if let Some(db_id) = self.db_set.find_db_id_by_instance(inst) {
                             let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
@@ -3657,10 +3667,12 @@ impl ConnectionInner {
                             if let Some(slot) = self.db_set.slot_mut(db_id)
                                 && let Some(ref mut bt) = slot.btree
                                 && bt.transaction_state() == TransactionState::Write
-                                // autocommit, the only writer: "sqlite3RollbackAll(db, SQLITE_OK)"
-                                && let Err(rb_err) = bt.rollback_with_trip(0, write_only, retain_read)
                             {
-                                return rb_err;
+                                in_trans = true;
+                                // autocommit, the only writer: "sqlite3RollbackAll(db, SQLITE_OK)"
+                                if let Err(rb_err) = bt.rollback_with_trip(0, write_only, retain_read) {
+                                    return rb_err;
+                                }
                             }
                         }
                     }
@@ -3686,6 +3698,14 @@ impl ConnectionInner {
                         self.schema_generation += 1;
                         self.v1_expire_generation += 1;
                         self.schema_changed_in_tx = false;
+                    }
+                    if in_trans {
+                        // main.c:1560-1562: "if( db->xRollbackCallback && (inTrans || !db->autoCommit) )"
+                        // at the end of sqlite3RollbackAll(db, SQLITE_OK) (vdbeaux.c:3508)
+                        self.publish(shared);
+                        if let Err(hk_err) = self.call_rollback_hook_halting(shared, &halting) {
+                            return hk_err;
+                        }
                     }
                 }
                 if std::mem::take(&mut self.db_set.c_schema_load_failed) {
@@ -4535,7 +4555,7 @@ impl Connection {
         if notify_rollback {
             // sqlite3LeaveMutexAndCloseZombie calls sqlite3RollbackAll before
             // resetting the connection's autocommit state.
-            let _ = inner.commit_hooks.invoke_rollback_hook();
+            let _ = inner.call_rollback_hook(Some(&self.shared));
         }
         inner.explicit_tx = false;
         inner.implicit_savepoint_tx = false;
@@ -6118,6 +6138,27 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.commit_hooks.set_commit_hook(hook);
+        Ok(())
+    }
+
+    /// [`Connection::commit_hook`] for a hook that uses the connection: it runs statements on
+    /// the session it gets, as C's `xCommitCallback` may call `sqlite3_prepare/step` on `db`.
+    #[doc(hidden)]
+    pub fn commit_hook_scoped(&self, hook: Option<execution_context::ScopedCommitHookCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.commit_hooks.set_scoped_commit_hook(hook);
+        Ok(())
+    }
+
+    /// [`Connection::rollback_hook`] for a hook that uses the connection.
+    #[doc(hidden)]
+    pub fn rollback_hook_scoped(&self, hook: Option<execution_context::ScopedRollbackHookCallback>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.commit_hooks.set_scoped_rollback_hook(hook);
         Ok(())
     }
 
@@ -12744,12 +12785,14 @@ impl Statement {
                 {
                     inner.active_interrupt_flag.store(false, Ordering::SeqCst);
                 }
-                inner.activity.start(hid, false, false);
+                // (vdbeaux.c:929-933: OP_AutoCommit and OP_Savepoint make the statement a reader,
+                // counted in nVdbeRead, vdbeapi.c:894)
+                inner.activity.start(hid, true, false);
                 self.step_machine_control(hid, shared, inner, &mut vm, true)
             }
             StmtCategory::Control => {
                 let stmt_clone = self.stmt.clone().expect("non-empty statement");
-                inner.activity.start(hid, false, false);
+                inner.activity.start(hid, true, false); // (a reader: see above)
                 let summary = inner.activity.summary_excluding(hid, &inner.db_set);
                 let mut expire_self_only = false;
                 let mut stmt_tx = StmtTxTracker::default();
