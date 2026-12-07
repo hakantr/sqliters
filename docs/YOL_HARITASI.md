@@ -223,7 +223,7 @@ Değişen satır sayısıyla `src/` dosyaları:
   - Durum (2026-12-05): çekirdek 50 commit tabloya döküldü ve eksikler port edildi (R1, `btree-esit`, c9cd5d8 → 3f05f71; tablo `docs/devir/btree-esit.md`). Özellik gelince: SORTER_REFERENCES (07c55dd), bytecode vtab (694d904, ebf9188), sandbox (a87eb97, 97e9560). Kalan: iç içe yazma (misc003-1990, misc004-211/2100, misc8-1.x), shellB fp_digits, backup5-4.x (paylaşımlı önbellek).
   - Uzantı 35 commit tabloya döküldü (R2, `uzanti`, 01d51b8; tablo `docs/devir/uzanti.md`): 14 port edildi, 2 var, 10 geçerli değil (sızıntı, OOM, Apple testi), ~12 özellik gelince (session ad06758, rbu, vec1, VFS shim, zipfile, amatch/btreeinfo/spellfix, fossildelta).
 - [ ] **F2.11 Referans güncellemesi `9118365b` → `bb144c77` (2026-12-05, d25 öncesi):** 6 commit. Çekirdek: bb144c7 (alt sorgular `SQLITE_LIMIT_EXPR_DEPTH`'e sayılır), 1a9b057 (json.c uzunluk sınırı), 00f330b ve cd8fdd9 (date.c), 258e9f7 (CLI heredoc). Uzantı: 033e67e (kvvfs; port'ta var mı bakılacak).
-- [ ] **F2.12 Trunk `bb144c77` → `b5cfd9aa` (33 commit, 2026-12-07, d26 öncesi).** Sınıflar: port'ta var / port edilecek / özellik gelince / geçerli değil.
+- [x] **F2.12 Trunk `bb144c77` → `b5cfd9aa` (33 commit, 2026-12-07, d26 öncesi).** Sınıflar: port'ta var / port edilecek / özellik gelince / geçerli değil.
   - **Port edilecek (çekirdek):**
     - 64c6b83: çok satırlı VALUES'un ilk satırında `x IS NULL` (expr.c, insert.c, sqliteInt.h; values.test);
     - fd27955: XFER iyileştirmesi indeksin bütün sütunlarını karşılaştırır (insert.c; insert4.test);
@@ -243,6 +243,7 @@ Değişen satır sayısıyla `src/` dosyaları:
     - kvvfs (8e9a86f, 9621574; F4.13);
     - `--rbu` configure bayrağı (95b400a).
   - **Geçerli değil:** a61a2b0, ad9465d (uyarılar); f83cc78 (OMIT_CTES/OMIT_FLOATING_POINT derlemeleri; o seçenekler port'ta feature değil); b697ee7, 6d2324c (test düzenlemeleri, yeni testler koşuyla gelir).
+  - **Durum (R20, birleştirme `271889f`):** çekirdek 64c6b83, fd27955, 0d8421c (5d539c2); f287777 port'ta vardı (10MB `debug_assert` eklendi); CLI c81af0a (da17095); FTS5 8f1b2bc ve recover 502f757 (ad0a8d0); 18fddd4 geçerli değil (fts5_hash'in `nAlloc` payı Rust'ta gözlenmiyor); 4682786 ve e48c8ca özellik gelince (`.expert` ve zipfile port'ta yok, K-01). values, insert4, shell2 ve hook-14.x C ile eşit; hook'ta kalan 3.x ve 5.2.1 Y-13 işiydi (R23, 2c770c75).
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`

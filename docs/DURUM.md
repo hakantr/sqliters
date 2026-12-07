@@ -12,13 +12,12 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - F1.7: UTF-16 veritabanları makinede, uygulama collation'ı kayıtlıyken de (fb0a577).
   - F1.10: üretecin istediği sanal tablo bağlanıp deyim yeniden hazırlanıyor (8d75c74). C-30 imposter tabloları makinede (4c7dbd5).
   - Faz 2'den 7 trunk düzeltmesi port edildi.
-- **C referansı:** trunk `bb144c77` / 3.55.0, GitHub `master` 2026-12-05 14:11 UTC (`docs/REFERANS_C.md`).
+- **C referansı:** trunk `b5cfd9aa` / 3.55.0, GitHub `master` 2026-12-07 00:13 UTC (`docs/REFERANS_C.md`).
 - **Koşucu:** `tools/c-ref/` (tek hat).
-- **Referans güncellendi (2026-12-05):** `5af112c8` → `9118365b` (GitHub `master`, 2026-12-05 11:40 UTC). C ikilileri yeniden derlendi (eskiler `target/sqlite-ref-5af112c8/`). Yeni C tabanı `taban-c` (1543 dosya, 641 sn) ve `c-sql`. Eski taban `taban-c-5af112c8` ve `c-sql-5af112c8` adıyla saklı. 39 dosyada alt test sayısı değişti (yeni testler). fts5corrupt3 artık C'de tamamen geçiyor. Fark F2.10'da port ediliyor.
-- **Son birleştirme (`f269b46`):** R17 (`f25-kabuk`: `legacy_app_aggregate_error` kaldırıldı, ioerr geçiyor) ve R18 (`btree-esit`: Y-13 kapalı envanteri, uzunluk sınırı envanteri ve düzeltmeleri, adres envanteri). `cargo test` 63, koord-m8 ile aynı.
-- **Son tam koşu (koord-m8, `b7544e6`):** 1026 dosya C ile tam eşit (koord-m7: 1021); sınıflarda fark 271, bilinçli sapma 2; `cargo test` 63. Gerileme yok; rtreedoc3 zaman aşımı var olan hız sorunu (Y-36). Ayrıntı: `benchmarks/tek-c-yolu/denetim.md`.
-- **Son tam denetim:** d25 (`9ad1d32`, referans `bb144c77`): 1002 dosya C ile tam eşit (d24: 999); sınıflarda fark 296, kapsam eksik 81. `cargo test` 75; fazla 12'si yeni referansın testleri, R3'ün dalında kapalı. Kötüleşen görünen 32 dosyanın 27'si artık koşan session dosyaları (Y-13). Ayrıntı: `benchmarks/tek-c-yolu/denetim.md`.
-- **Önceki tam denetim:** d24 (`461d56e`): 999 dosya C ile tam eşit (+9); sınıflarda fark 306 → 297; `cargo test` 63 (d23: 69), yeni başarısızlık yok. Kötüleşen görünen fts5corrupt3 C ile aynı davranışa geçti, fts4merge yük kaynaklı zaman aşımı (tek başına 820/820). Ardından birleştirilen: A10 (689eb1f), P3 (2edd04b), S1 (2d89410) → `ef23562`. Ayrıntı: `benchmarks/tek-c-yolu/denetim.md`.
+- **Referans güncellendi (2026-12-07, d26 öncesi):** `bb144c77` → `b5cfd9aa` (33 commit, tablo `docs/YOL_HARITASI.md` F2.12). C ikilileri yeniden derlendi (eskiler `target/sqlite-ref-bb144c77/`). Yeni C tabanı `taban-c` (1544 dosya) ve `c-sql`; eskiler `taban-c-bb144c77`, `c-sql-bb144c77`. `compile_options` değişmedi.
+- **Son birleştirme (`61d370e`, 2026-12-07):** `btree-esit` (`271889f`: R20 F2.12 portları, R22/R24 `StrAccum` portu, uzunluk sınırı envanterinin kapanışı ve bant kanıtı) ve `y13` (R19 Y-35/S1, R21 S2, R23 S3: fonksiyon yolu, `db->pParse`, `p->expired`, kancalar). `btree-esit` 451 dosyada d26'ya göre 0 kötü, 8 iyi; koord-m10'un `cargo test`'i 63, d26 ile aynı.
+- **Son tam denetim:** d26 (`5414f6e`, referans `b5cfd9aa`): 1019 dosya C ile tam eşit (koord-m8 eski referansla 1026; fark yeni C testleri, `btree-esit`'te kapandı). Sınıflar: eşit 1183, bilinçli sapma 2, kapsam eksik 81, fark 278. `cargo test` 63. Yük altında süreye takılan dosyalar tek başına tabanla aynı; gerçek yavaşlık fts5aj (Y-41) ve rtreedoc3 (Y-36). Ayrıntı: `benchmarks/tek-c-yolu/denetim.md`. Birleşik ağacın tam koşusu koord-m10 sürüyor.
+- **Önceki tam denetim:** d25 (`9ad1d32`, referans `bb144c77`): 1002 dosya C ile tam eşit (d24: 999); sınıflarda fark 296, kapsam eksik 81. `cargo test` 75; fazla 12'si yeni referansın testleri, R3'ün dalında kapalı. Kötüleşen görünen 32 dosyanın 27'si artık koşan session dosyaları (Y-13). Ayrıntı: `benchmarks/tek-c-yolu/denetim.md`.
 - **Son tam koşu:** rd2 (`86e0eb4` öncesi çalışma ağacı, Y-09): 878 dosya C ile tam eşit, rd1/d18 ile dosya dosya aynı; CLI betikleri d17 ile aynı; `cargo test` 68 başarısızlık (Y-01'in hata dönen collation testleri dahil). Ham sonuçlar `target/c-ref-runs/rd2*`.
 - **Son tek yol denetimi:** d18 (`f43aeec`, motorun derleyicisi ve yürütücüsü silindikten sonra): 878 dosya C ile tam eşit; `cargo test` 55 başarısızlık (9 yeni, hepsi Y-01'in hata dönen collation'ı); CLI misc002'de pragma tablosu düzeltildi. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`'de.
 - **Son iki hatlı denetim:** b38 (`deae7f7`, 2026-12-02). İki hatlı eski düzenekle yapıldı; ayrıntısı `target/perf-work/f2a7b86-c-esligi.cSEJFQ/KAYIT.md`'de. Tek yol tabanı: `benchmarks/tek-c-yolu/taban.md` (2026-12-02; C yolu 788/1367 dosya C ile tam eşit).
@@ -87,11 +86,12 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölümündedir. Her satır bir alt ajanın worktree'sini, dalını, işini ve devir notunu gösterir. Koordinatör ajan başlatınca ya da birleştirince günceller.
 
-| Worktree | Dal | İş | Devir notu | Durum (2026-12-07) |
+| Worktree | Dal | İş | Devir notu | Durum (2026-12-07 akşam) |
 |---|---|---|---|---|
 | `/home/hakan/github/sqliters` | `tek-c-yolu` | Birleştirme dalı; tam denetimler (`d<N>`) | — | koordinatör |
-| `/home/hakan/github/sqliters-f25` | `f25-kabuk` | Sıradaki: Y-13 S1 (iş parçacığı girişi) ve S2 (bağlam bölünmesi); sonra S3. Ertelenen: `c_v1_expired_before_run`, journal_mode V1 bloğu, C-32 | `docs/devir/f25-kabuk.md` | R17 birleştirildi (`afd34c2`): `legacy_app_aggregate_error` → OP_Transaction şema bayrağı; ioerr 10513/10513 |
-| (sqliters-wt, bekliyor) | `btree-esit` | Kalan: uzunluk sınırı envanterinin ölçülmemiş noktaları (`sqlite3UniqueConstraint` build.c:5636, vdbe.c:6347, uzantılar), nested-parse D kısmı, schemareset 1.x (Y-13 sonrası), fpdecode/parseuri/oom hata ayıklama işlevleri | `docs/devir/btree-esit.md` | R18 birleştirildi (`f269b46`): Y-13 kapalı envanteri, printf/quote/JSON uzunluk kuralları, adres envanteri |
+| (sqliters-f25, bekliyor) | `f25-kabuk` | Ertelenen: `c_v1_expired_before_run`, journal_mode V1 bloğu, C-32. Y-13 işi `y13` dalında sürüyor | `docs/devir/f25-kabuk.md` | R19'un S1/S2 commit'leri `y13` üzerinden birleşti (`61d370e`) |
+| `/home/hakan/github/sqliters-y13` | `y13` | Y-13: xCmp (işlem kodu, sıralayıcı, btree araması; U6), S4 (VFS geri çağrıları, walvfs), gerçek WAL kancası, Y-43 | `docs/devir/y13.md` | R25 bitti (f06b2b01 S3b, henüz birleşmedi; doğrulama koşuları sürüyor). R21/R23 birleşti (`61d370e`) |
+| `/home/hakan/github/sqliters-wt` | `btree-esit` | R26: Y-36 rtreedoc3 ve Y-41 fts5aj hızı, Y-42 OP_Explain (vdbeaux.c:515), uzunluk sınırının kalan küçük noktaları, derleme uyarıları | `docs/devir/btree-esit.md` | R20/R22/R24 birleşti (`271889f`) |
 | (bekliyor) | `session` | Session: apply ve çakışma, changegroup/concat, rebaser, `test_session.c` Tcl komutları. Kayıt Y-13'ü bekliyor | `docs/devir/session.md` | 1. tur bitti ve birleştirildi (2d89410 → ef23562: preupdate hook, changeset yineleyicisi ve invert) |
 | `/home/hakan/github/sqliters-fts3` | `uzanti` | Kalan: swarmvtab, Y-34 sonrası avfs 3.x, FTS3 kuyruğu | `docs/devir/uzanti.md` | R11, R14, R16 birleştirildi (`5854b7d`): GEOPOLY, carray ve bütçe noktaları, Y-31, fts5corrupt5-14.1, Y-21, appendvfs. Bütün Tcl dosyalarıyla doğrulama koord-m8'de |
 | (sqliters-fts3, bekliyor) | `fts3` | FTS3/FTS4: fts3corrupt4, fts3misc-7.1, `register_fs_module` (fts4content 10), artımlı doclist, fts3.test `slave_test_file` | `docs/devir/fts3.md` | 4. tur bitti ve birleştirildi (488c9e3, 4f2b456: Cargo feature'ları, ertelenmiş belirteçler, `fts3_tokenizer()`, `sqlite3_drop_modules`, iç içe deyim izi) |
@@ -126,6 +126,16 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
     - bind2-1.2 ve hook'un 5 alt testi: geri çağrı içinde `prepare`.
     - eval, `x_sqlite_exec`, progress, vtab1-23.3.1, tkt3718.
 
+- **Y-13 kapsam kararları (koordinatör, 2026-12-07; kullanıcının "tanımsız = C'nin kendi sonucu tanımsız ve hiçbir test ona dayanmıyor" ölçütünün uygulaması):**
+  - **U4, busy handler içinde bağlantıyı değiştiren eylem: tanımsız.** sqlite.h.in:3089-3092 "not reentrant … undefined behavior"; test yok; çağrı pager'ın kilit döngüsünden gelir. Port tanımlı hata verir.
+  - **Harmanlama `xCmp`: kapsam içinde.** C belgesinde yasak yok, C deneyinde 12 işlemin hepsi tanımlı. Yerleşik BINARY/NOCASE/RTRIM hızlı yolda kalır.
+  - **U6, `xCmp` içinde aranan b-ağacına iç içe yazma: tanımsız.** C hata vermiyor, indeks bozuluyor (`integrity_check` "wrong # of entries in index"). Okuma ve başka tabloya yazma C gibi.
+  - **U5, çalışan deyimi kendi geri çağrısından yeniden adımlamak, sıfırlamak ya da sonlandırmak: tanımsız.** sqlite.h.in:5866-5869 sıfırlama/sonlandırmayı yasaklar; yeniden adımlamada C, iç çağrının değiştirdiği yazmaçlarla devam eder.
+  - **Tek iç içe SQL mekanizması:** C'de yalnız aynı bağlantıda normal prepare/step var (R21'de birleşti).
+  - **Kendini değiştiren kanca:** süren çağrı eski kancayla biter (C çağrı için eski işaretçiyi tutar).
+  - **S3b onaylandı:** hazırlama bağlantıyı ödünç verir (yetkilendirici, xBestIndex, xConnect).
+  - **Yeni worktree `y13`:** R19'un `f25` worktree'si süren bir Tcl koşusuna bağlıydı; iş aynı commit'ten açılan `y13` dalında sürdü.
+- **Uzunluk sınırı bandının kanıtı kabul edildi (koordinatör, 2026-12-07):** C ayırıcı modeli (lookaside 128/1200, mem1.c `ROUND8`) geçici olarak takılınca bütün ölçüm ailelerinde fark 0; modelsiz kalan farklar tam olarak modelin kaldırdıkları. Port'ta ayırıcıya bağlı tek nokta `StrAccum::enlarge`'daki `nAlloc` (`docs/tasarim/uzunluk-siniri.md` §9).
 - **Uzunluk sınırı: yeni sapma türü `limit-uzunluk-ayirici` (kullanıcı, 2026-12-07).** `SQLITE_LIMIT_LENGTH` sınırında C'nin kararı ayırıcının gerçek blok boyutuna bağlı. Port bu bandı taklit etmez (hayalet bayt yasak).
   - C kuralının ayırıcıdan bağımsız kısmı yine port edilir: tek eklemede `N+1>mxAlloc`, `json_group_object`'in sınırda NULL dönmesi (Y-29).
   - Tanım: `docs/SAPMALAR.md`, `AGENTS.md`.

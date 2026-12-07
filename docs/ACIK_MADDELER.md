@@ -182,6 +182,7 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
   - Modül ana bilgisayarı bağlamı parametre olarak geçirdiği için orada iç içe deyim çalışıyor. VFS geri çağrıları, Tcl `eval` ve fonksiyonlar için pager→btree→vdbe zincirinin bağlamı taşıması gerekir.
   - Büyük yapısal iş. Önce bir tasarım notu yazılacak, sonra uygulanacak.
   - Bu kökün bir yan etkisi: kendi geri çağrısı içindeki sanal tablonun `xSavepoint`/`xRelease`/`xRollbackTo` çağrısı atlanıyor (444d9dd). C bunu yeniden girişle çağırır; FTS3 `bIgnoreSavepoint` ile yok sayar. Başka modüllerde fark doğurabilir.
+  - **Durum (birleştirme `61d370e`, 2026-12-07):** S1 (R19, Y-35), S2 (R21: tek iç içe SQL mekanizması, VM başına deyim günlüğü yuvası, tkt3718), S3'ün fonksiyon yolu, `db->pParse` (yedi işlem kodu), `p->expired` (schemareset), kancalar (commit/rollback/update/preupdate/progress/trace/profile), blob, `db function/collate` geri çağrıdan (R23). Matris 128 → 45 fark. R25 (`y13`, f06b2b01, henüz birleşmedi): S3b, hazırlama bağlantıyı ödünç veriyor (yetkilendirici, xBestIndex, xConnect, xFindFunction); bestindex6/B/E/H ve returningfault C ile eşit; matris 33 (xCmp 12, busy 12 = U4, progress 5 = Y-42, U1 2). Kalan: xCmp (işlem kodu, sıralayıcı, btree araması; U6), S4 (VFS geri çağrıları, walvfs), gerçek WAL kancası (`doWalCallbacks`), S5, S6.
 - [ ] **Y-14 VACUUM'un son adımı C'nin yolundan gitmiyor (motor hattı 3. tur, 4d6a129).** `sqlite3RunVacuum` portlandı, ama ana veritabanına kopya hâlâ `Pager::copy_pages_from` + `commit_for_vacuum` ile yapılıyor; C'de `sqlite3BtreeCopyFile` (backup.c) ile. Sonuç: ana günlüğe C'nin 161 sayfası yerine ~279 sayfa yazılıyor, vacuum3-ioerr'deki G/Ç işlem sayısı C'den fazla (~280'e karşı 248). Ayrıca C ana veritabanında `sqlite3BtreeBeginTrans(pMain, 2)` (dışlayıcı) açar, port `begin_write` kullanıyor. İkisi de C karar eşliği açığı; backup.c'nin portuyla kapatılır. **Kısmen kapandı (0d3b054):** son kopya artık `Btree::copy_file` (sqlite3BtreeCopyFile) + `backup_one_page`, ana veritabanında dışlayıcı BEGIN; `Pager::copy_pages_from` silindi. **Kalan:** kaynak sayfa okuma sayısı C'den fazla (VACUUM senaryosunda 1270'e karşı 969; vacuum3'te G/Ç işlem sayısı 4095'e karşı 3781). Bu yüzden vacuum3'ün G/Ç hatası döngüsü C'den 23 alt test kısa (2869'a karşı 2892; d20'de 58 fazlaydı). **Güncelleme (motor hattı 5. tur):**
   - strace ile 1024/4096 sayfa boyutu, auto_vacuum ve page_size değişimi senaryolarında okuma sayıları C ile aynı çıktı (833=833, 199=199). 1270/969 farkı vacuum3'ün kendi PRAGMA dizisiyle yeniden ölçülecek.
   - Bulunan fark yazmada: sayfa boyutu küçülürken (4096→1024) C, yeni sonun ötesindeki eski sayfaları da ana dosyaya yazıyor (1359'a karşı 1315 yazma; backup.c).
@@ -233,6 +234,11 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
       - Düzeltildi: printf genişlik ve kesinlik kuralları (printf.c:171, 508-514, 659-669), `quote(blob)` (func.c:1174), `json_group_*` (json.c:586-604, 5144, 5278).
       - Ölçülmedi: `sqlite3UniqueConstraint` (build.c:5636), vdbe.c:6347, uzantılar.
       - nested-parse'ın D kısmı kaldı.
+    - **Durum (R20/R22/R24, `271889f`, 2026-12-07):** printf.c'nin `StrAccum`'ı birebir port edildi (`crates/sqliters-vdbe/src/printf.rs`). Ayırıcıya bağlı tek nokta Enlarge'daki `nAlloc` (C'de `sqlite3DbMallocSize`).
+      - Kapalı envanter `docs/tasarim/uzunluk-siniri.md` §9.2: ErrorMsg 221, MPrintf+VMPrintf 77, VdbeError 24, ErrorWithMsg 23, NestedParse 35, StrAccum 55, snprintf 100; her satır dönüştürüldü / yapı gereği eşit / uygulanmaz.
+      - Biçim taraması (§9.4): `%q`/`%Q`/`%w`… kaybı düzeltildi (ifade indeksi adı, rtree.c:3684, quote/unistr_quote). DETACH iletisi `sqlite3_snprintf(128)` ile kesiliyor.
+      - Bant kanıtı (§9.5): C ayırıcı modeli (lookaside 128/1200, mem1.c `ROUND8`) geçici olarak takılınca u3 (83 248 durum) ve limscan ailelerinde fark 0; modelsiz farklar tam olarak modelin kaldırdıkları (2825). Model commit edilmedi.
+      - Kalan küçük noktalar (R26'da): OP_VColumn iletisi (vdbe.c:8916), uzantı SQL kurucularında `limit_length` (rtree/geopoly/fts5_storage/dbstat/completion), vdbemem.c:1803/1915, alter.c:625; main.c:4187 (Y-13 alanı).
   - spellfix-7.4.2.3.3 / 7.5.2.3.3: sanal tablonun içinden çalışan `INSERT OR ROLLBACK` dış işlemi geri almalı.
   - tabfunc01-600: `a IN generate_series(...)` (IN'in sağında tablo değerli fonksiyon) port'ta sözdizimi hatası.
   - tabfunc01-1370: `generate_series(0,0,0)` testfixture'da `{}`, port 0 dönüyor; nedeni bulunmadı.
@@ -274,17 +280,31 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
 
 - [ ] **Y-34 İç içe PRAGMA programı temp b-tree'yi bulamıyor (R16, 2026-12-07).** `SELECT * FROM pragma_integrity_check` ve `pragma_quick_check` CLI'da ve Tcl'de "unknown error" veriyor; düz `PRAGMA integrity_check` çalışıyor. İç içe çalışan PRAGMA programı OP_IntegrityCk için temp veritabanını (P5=1) istiyor. `WriteHost::btree(1)` (vdbe_host.rs, `vtab.rs query_pragma`) temp b-tree'yi açık bulmuyor; vdbe.rs:4624 "IntegrityCk without its b-tree" veriyor. avfs-3.1..3.5 buna bağlı.
 
-- [ ] **Y-35 Başka iş parçacığından bağlantıya giriş (2026-12-07).** Port, bağlantı başka bir iş parçacığında kullanılırken beklemeden `SQLITE_BUSY` "database connection is busy" döndürüyor (`lib.rs` `enter`); bu metin C'de yok.
+- [x] **Y-35 Başka iş parçacığından bağlantıya giriş (2026-12-07).** Port, bağlantı başka bir iş parçacığında kullanılırken beklemeden `SQLITE_BUSY` "database connection is busy" döndürüyor (`lib.rs` `enter`); bu metin C'de yok.
   - C (varsayılan serileştirilmiş kip, FULLMUTEX): ikinci iş parçacığı `db->mutex`'te bekler (main.c:3416-3463).
   - Port'ta açma bayrakları (`NOMUTEX`/`FULLMUTEX`) ve `sqlite3_config` kipleri hiç işlenmiyor.
   - Başka iş parçacığında düşen `Statement`/`Blob` kuyruğa atılıyor (`has_pending_drops`); C'de `sqlite3_finalize` bekler.
   - Y-13 S1'de yapılır. `tests/phase1_core_ownership_and_lifecycle.rs` 854-881 C'ye çevrilir.
+  - **Kapandı (R19, 5dc0759, birleştirme `61d370e`):** `enter` C'nin `db->mutex`'i gibi bekliyor; aynı iş parçacığından giriş Y-13 kurallarında. `ThreadingMode` ve açma bayrakları kaydediliyor (main.c:470-495, 3416-3423); NOMUTEX/MULTITHREAD/SINGLETHREAD'de eşzamanlı kullanım (C'de tanımsız, U2) sıraya alınıyor. Başka iş parçacığında bırakılan deyim/blob `sqlite3_finalize` gibi bekliyor. Test: `tests/y35_thread_entry.rs`.
 
 - [ ] **Y-36 rtreedoc3 hızı (koord-m8, 2026-12-07).** C 2 sn, Rust 1449 sn (koord-m7); koord-m8'de 1500 sn sınırını aşıp zaman aşımına düştü. Gerileme değil, var olan bir karmaşıklık sorunu. Sonuç üretmeyen test açık sayılır.
+  - **Durum (d26, 2026-12-07):** tek başına 1488 sn'de geçti (sınır 1500). R26'da.
 
 - [ ] **Y-37 Tcl iş parçacığı testleri koşmuyor (R18, 2026-12-07).** thread001-005, thread1-3, walthread ve shared*.test C'de geçiyor, Rust'ta 0 alt test ("empty"). Nedenler: Tcl iş parçacığı eklentisi (`sqlthread`, test_thread.c) ve paylaşımlı önbellek (C-49) yok. İş parçacığı davranışı Tcl düzeyinde sınanmıyor.
 
 - [ ] **Y-38 Harmanlama kaydı reddinde bağlantı hata durumu (R18, 2026-12-07).** Etkin deyim varken `create_collation` reddedilince C hata durumunu yazar: "unable to delete/modify collation sequence due to active statements", BUSY (main.c `createCollation` → `sqlite3Error`). Port'ta bağlantı hata durumu değişmiyor ("another row available"); Tcl düzeneği reddi `let _ =` ile yutuyor (harness.rs ~4213). Envanter: `docs/tasarim/adres-bagimli-testler.md`.
+  - **Durum (R20, ad0a8d0):** Tcl düzeneği reddi bağlantının (düzenekteki) hata durumuna yazıyor. Çekirdek tarafı Y-39'a bağlı.
+- [ ] **Y-39 Bağlantı hata durumu çekirdekte yok (koordinatör, 2026-12-07).** C'de `db->errCode`, `db->pErr`, `db->errByteOffset` bağlantının durumudur; `sqlite3Error`/`sqlite3ErrorWithMsg`/`sqlite3ApiExit` yazar, `sqlite3_errcode`/`sqlite3_errmsg`/`sqlite3_extended_errcode` okur.
+  - Port'ta bu durum Tcl düzeneğinde tutuluyor (`harness.rs` `set_db_error`, `last_errcode`/`last_errmsg`, 19 yer); çekirdek yalnız hata değeri döndürüyor. Uzunluk sınırı kuralı (`c_errmsg`, vdbemem.c:1331-1358) 9 API sınırında ayrı ayrı uygulanıyor.
+  - C'nin yazdığı her yer (main.c, vdbeapi.c, vdbeaux.c `sqlite3VdbeTransferError`, prepare.c, legacy.c …) çekirdekte aynı yerde yazmalı; düzenek ve CLI çekirdekten okumalı.
+  - `ConnectionInner`'a dokunduğu için Y-13 S3/S4'ten sonra.
+- [x] **Y-40 Autocommit'te başarısız deyimde rollback kancası (R21, 2026-12-07).** hook-5.2.1: C `sqlite3RollbackAll` ile rollback kancasını çağırıyor (vdbeaux.c:3508, main.c:1561), port çağırmıyordu. **Kapandı:** R23, 2c770c75 (birleştirme `61d370e`).
+- [ ] **Y-41 fts5aj hızı (d26, 2026-12-07).** C 53 sn. Rust tek başına koord-m8 ikilisiyle 1046 sn, d26 ikilisiyle 1500 sn'yi aşıyor (zaman aşımı). Hem temel fark hem b7544e6 → 5414f6e0 arasındaki yavaşlama incelenecek. R26'da.
+- [ ] **Y-42 OP_Explain'in SQLITE_DEBUG kuralı (R23, 2026-12-07).** vdbeaux.c:513-519: hata ayıklama derlemesinde OP_Explain her zaman, değilse `explain==2 || IS_STMT_SCANSTATUS(db)` iken üretilir. Port (`build.rs` `sqlite3_vdbe_explain`) yalnız `explain==2`'ye bakıyor. C'nin testfixture'ı `--debug` ile derlendiği için progress kancası adım sayıları (Y-13 matrisinde 5 satır) ve EXPLAIN listeleri farklı. `DEBUG` ve `STMT_SCANSTATUS` feature'ları kısmi (`docs/OZELLIKLER.md`). R26'da.
+- [ ] **Y-43 Y-13 S3b'nin kapsam bulguları (R25, 2026-12-07).**
+  - Çalışma anı yetkilendirmesi (`AuthorizerSlot::check/check_read`, vtab_sql.rs:256) kapsamlı yetkilendiriciye bağlantı vermiyor; C'de karşılığının ne olduğu (modül içi prepare'de xAuth) incelenecek.
+  - `BEST_INDEX_MEMO` (thread-local, C'de karşılığı yok): iç içe prepare dış prepare'in notunu sıfırlıyor. C'nin yapısına (xBestIndex çağrı sayısı dahil) çevrilecek ya da kaldırılacak.
+  - Aynı sanal tablo iç içe iki xBestIndex'e girince port `Locked` veriyor; C'de VTable paylaşılır. Test yok; C ile denenip port edilecek.
 
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 

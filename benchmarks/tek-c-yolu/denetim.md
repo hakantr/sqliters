@@ -394,3 +394,25 @@ Tam koşu, referans `bb144c77`.
 - **Tcl:** R17'nin 293 dosyalık listesinde yalnız ioerr ailesi değişti: ioerr geçiyor (10513/10513), kötüleşen yok.
   - Alt test toplamları G/Ç işlem sayısı farkı yüzünden C'den farklı: ioerr2 2541 (C 2619), ioerr3 171 (C 165), savepointfault 93 (C 855), vtab_err 147 (C 3227); Y-33 kalanı.
 - R18'in printf/quote/JSON uzunluk sınırı düzeltmeleri C CLI ile doğrulandı; ilgili Tcl dosyaları koord-m7 ile aynı.
+
+### d26 (`5414f6e0`, referans `b5cfd9aa`, 2026-12-07)
+
+Referans d26'dan hemen önce `bb144c77` → `b5cfd9aa`'ya güncellendi (33 commit, F2.12). C tabanı `taban-c` yeniden koşuldu: 1544 dosya, 1058 sn (yük altında). Ağaç: koord-m9 + referans güncellemesi.
+
+- **`cargo test`** (492 sn): 63 başarısızlık, koord-m9 ile aynı.
+- **Tcl** (7980 sn, JOBS=5; aynı anda iki ajanın koşuları): C ile tam eşit 1019 dosya (koord-m8: 1026, eski referansla). Sınıflar: eşit 1183, bilinçli sapma 2, kapsam eksik 81, fark 278.
+  - Kötüleşen görünen 11 dosya:
+    - Yeni referansın testleri: insert4-13.x, values-22.2, shell2-3.1, hook-14.x, recover1. Hepsi `btree-esit`'te (R20) kapandı.
+    - Yük kaynaklı: fts5ab, fts5aa-9.5, walsetlk, walslow, walthread. d26 ikilisiyle tek başına tabanla aynı.
+    - Gerçek yavaşlık: fts5aj. C 53 sn; tek başına koord-m8 ikilisiyle 1046 sn, d26 ikilisiyle >1500 sn (Y-41).
+  - rtreedoc3 1488 sn'de geçti (Y-36).
+- **CLI betikleri:** koord-m8 ile aynı (fkey08/09 ve if.sql farkları önceden vardı).
+
+### Birleştirme doğrulaması: `btree-esit` (`6da44b9f`, R20 + R22 + R24)
+
+Dondurulmuş ikili `bin/r24-6da44b9`; 451 Tcl dosyası (R22'nin 271 dosyalık listesi, fts5*, recover*, shell*, hook*, insert*, values*, rtree*) d26'ya karşı.
+
+- 0 kötüleşen, 8 iyileşen: insert4, values, shell2, fts5ab, fts5ac, fts5aa, recover1, hook.
+- CLI betikleri d26 ile aynı.
+- `cargo test` (R24, son kod commit'inden sonra): d26'nın 63 adı.
+- Birleştirildi: `271889f`.
