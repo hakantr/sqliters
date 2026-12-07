@@ -884,8 +884,14 @@ pub fn changeset_apply(
         b_rowid: false,
         z_err: None,
     };
-    // SQLITE_CHANGESETAPPLY_FKNOACTION (db->flags |= SQLITE_FkNoAction, line 5790) is not
-    // supported by the core yet: see docs/devir/session.md.
+    // SQLITE_CHANGESETAPPLY_FKNOACTION (line 5758): `db->flags |= SQLITE_FkNoAction`
+    let saved_fk_no_action = if flags & SQLITE_CHANGESETAPPLY_FKNOACTION != 0 {
+        let saved = db.session_fk_no_action(None);
+        db.session_fk_no_action(Some(true));
+        saved
+    } else {
+        false
+    };
     if flags & SQLITE_CHANGESETAPPLY_NOSAVEPOINT == 0 {
         rc = exec(db, "SAVEPOINT changeset_apply");
     }
@@ -1036,6 +1042,10 @@ pub fn changeset_apply(
     let mut rebase = None;
     if rc == SQLITE_OK && !b_patchset && s.b_rebase {
         rebase = Some(std::mem::take(&mut s.rebase));
+    }
+    if flags & SQLITE_CHANGESETAPPLY_FKNOACTION != 0 && !saved_fk_no_action {
+        // (line 5940)
+        db.session_fk_no_action(Some(false));
     }
     // (the caller does the `sqlite3_set_errmsg(db, rc, sApply.zErr)` of line 5947)
     (rc, rebase, s.z_err.take())
