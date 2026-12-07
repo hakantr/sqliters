@@ -1054,6 +1054,18 @@ impl TestVfsEvent {
         script: &Mutex<TestVfsScript>,
         args: &[&str],
     ) -> sqliters_types::Result<Option<String>> {
+        self.call_lent(script, args, None)
+    }
+
+    /// [`Self::call`] with the connection the pager lends to the callback (Y-13 S4): the
+    /// script's `db ...` commands run on it, as C's script runs on `db` under the recursive
+    /// `db->mutex` of the call that made the VFS request.
+    fn call_lent(
+        self,
+        script: &Mutex<TestVfsScript>,
+        args: &[&str],
+        lent: Option<&mut dyn sqliters_types::LentSql>,
+    ) -> sqliters_types::Result<Option<String>> {
         let prefix = {
             let config = script.lock().unwrap_or_else(|error| error.into_inner());
             if config.events & self.mask() == 0 || config.prefix.is_empty() {
@@ -1064,7 +1076,11 @@ impl TestVfsEvent {
         let mut words = parse_list(&prefix).unwrap_or_else(|_| vec![prefix]);
         words.push(self.name().to_owned());
         words.extend(args.iter().map(|value| (*value).to_owned()));
-        let Some((result, _)) = eval_global_in_active_interp(&format_list(&words)) else {
+        let evaluated = match lent {
+            Some(lent) => eval_global_lent_connection(&format_list(&words), lent),
+            None => eval_global_in_active_interp(&format_list(&words)),
+        };
+        let Some((result, _)) = evaluated else {
             return Ok(None);
         };
         let text = match result {
@@ -1171,27 +1187,12 @@ impl Drop for HarnessVfsFile {
     }
 }
 
-impl VfsFile for HarnessVfsFile {
-    /// SQLITE_FCNTL_VFSNAME goes on to the real file.
-    fn vfs_name_stack(&self) -> Option<String> {
-        self.inner.vfs_name_stack()
-    }
-
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> sqliters_types::Result<usize> {
-        if let Some(script) = &self.script {
-            let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
-            TestVfsEvent::Read.call(script, &[&name, &self.file_id])?;
-            test_vfs_ioerr_fault(script, TestVfsEvent::Read, ErrorCode::IoErr as i32)?;
-        }
-        self.counters.check_io_fault(extended::SQLITE_IOERR_READ, true)?;
-        self.inner.read_at(buf, offset)
-    }
-
-    fn write_at(&self, buf: &[u8], offset: u64) -> sqliters_types::Result<()> {
+impl HarnessVfsFile {
+    fn write_at_impl(&self, buf: &[u8], offset: u64, lent: Option<&mut dyn sqliters_types::LentSql>) -> sqliters_types::Result<()> {
         if let Some(script) = &self.script {
             let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
             let argv = [&*name, &self.file_id, &offset.to_string(), &buf.len().to_string()];
-            if TestVfsEvent::Write.call(script, &argv)?.as_deref() == Some("SQLITE_OMIT") {
+            if TestVfsEvent::Write.call_lent(script, &argv, lent)?.as_deref() == Some("SQLITE_OMIT") {
                 return Ok(());
             }
             check_test_vfs_full_fault(script)?;
@@ -1209,17 +1210,17 @@ impl VfsFile for HarnessVfsFile {
         self.inner.write_at(buf, offset)
     }
 
-    fn truncate(&self, size: u64) -> sqliters_types::Result<()> {
+    fn truncate_impl(&self, size: u64, lent: Option<&mut dyn sqliters_types::LentSql>) -> sqliters_types::Result<()> {
         if let Some(script) = &self.script {
             let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
-            TestVfsEvent::Truncate.call(script, &[&name, &self.file_id])?;
+            TestVfsEvent::Truncate.call_lent(script, &[&name, &self.file_id], lent)?;
         }
         // os_unix.c unixTruncate: SimulateIOError( return SQLITE_IOERR_TRUNCATE; )
         self.counters.check_io_fault(extended::SQLITE_IOERR_TRUNCATE, true)?;
         self.inner.truncate(size)
     }
 
-    fn sync(&self, flags: SyncFlags) -> sqliters_types::Result<()> {
+    fn sync_impl(&self, flags: SyncFlags, lent: Option<&mut dyn sqliters_types::LentSql>) -> sqliters_types::Result<()> {
         if let Some(script) = &self.script {
             let flags = match flags {
                 SyncFlags::Normal => "normal",
@@ -1228,7 +1229,7 @@ impl VfsFile for HarnessVfsFile {
                 SyncFlags::FullDataOnly => "full|dataonly",
             };
             let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
-            TestVfsEvent::Sync.call(script, &[&name, &self.file_id, flags])?;
+            TestVfsEvent::Sync.call_lent(script, &[&name, &self.file_id, flags], lent)?;
             check_test_vfs_full_fault(script)?;
         }
         self.counters.check_io_fault(extended::SQLITE_IOERR_FSYNC, true)?;
@@ -1242,6 +1243,47 @@ impl VfsFile for HarnessVfsFile {
             self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+}
+
+impl VfsFile for HarnessVfsFile {
+    /// SQLITE_FCNTL_VFSNAME goes on to the real file.
+    fn vfs_name_stack(&self) -> Option<String> {
+        self.inner.vfs_name_stack()
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> sqliters_types::Result<usize> {
+        if let Some(script) = &self.script {
+            let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
+            TestVfsEvent::Read.call(script, &[&name, &self.file_id])?;
+            test_vfs_ioerr_fault(script, TestVfsEvent::Read, ErrorCode::IoErr as i32)?;
+        }
+        self.counters.check_io_fault(extended::SQLITE_IOERR_READ, true)?;
+        self.inner.read_at(buf, offset)
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> sqliters_types::Result<()> {
+        self.write_at_impl(buf, offset, None)
+    }
+
+    fn write_at_lent(&self, buf: &[u8], offset: u64, lent: &mut dyn sqliters_types::LentSql) -> sqliters_types::Result<()> {
+        self.write_at_impl(buf, offset, Some(lent))
+    }
+
+    fn truncate_lent(&self, size: u64, lent: &mut dyn sqliters_types::LentSql) -> sqliters_types::Result<()> {
+        self.truncate_impl(size, Some(lent))
+    }
+
+    fn sync_lent(&self, flags: SyncFlags, lent: &mut dyn sqliters_types::LentSql) -> sqliters_types::Result<()> {
+        self.sync_impl(flags, Some(lent))
+    }
+
+    fn truncate(&self, size: u64) -> sqliters_types::Result<()> {
+        self.truncate_impl(size, None)
+    }
+
+    fn sync(&self, flags: SyncFlags) -> sqliters_types::Result<()> {
+        self.sync_impl(flags, None)
     }
 
     fn file_size(&self) -> sqliters_types::Result<u64> {
@@ -6350,17 +6392,6 @@ fn take_eval_statement(host: &SharedHost, db_id: DbId, sql: &str) -> Option<(Sta
     Some((stmt, tail_len))
 }
 
-/// Closes the xBestIndex memo it opened.
-struct BestIndexMemoGuard(bool);
-
-impl Drop for BestIndexMemoGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            sqliters_core::end_best_index_memo();
-        }
-    }
-}
-
 /// `stmt_text` is the statement at the start of `sql`: it is what gets prepared, the rest of the
 /// script is only counted (a statement keeps a copy of the text it was prepared from).
 fn checkout_eval_statement(
@@ -6531,11 +6562,6 @@ fn db_eval(
         // dbPrepareAndBind: "Trim spaces from the start of zSql"
         rem = rem.trim_start_matches([' ', '\t', '\r', '\n']);
         let (conn, initial_nullvalue) = checkout_db_conn(host, db_id)?;
-        // (one prepare in C: the probe below and the prepare share the xBestIndex answers of
-        // virtual tables; a statement reused from the cache is not prepared again)
-        // (the engine's executor asks the modules itself when the machine does not run the
-        // statement: there the probe stays outside the interpreter, as before)
-        let memo_guard = BestIndexMemoGuard(sqliters_core::begin_best_index_memo());
         // (the statement's own text, not the rest of the script after it: a script of 100000
         // statements would otherwise key and scan 100000 ever longer strings)
         let stmt_text = match sqliters_syntax::parse_one(rem) {
@@ -6543,7 +6569,6 @@ fn db_eval(
             _ => rem,
         };
         let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem, stmt_text)?;
-        drop(memo_guard);
         let cur_rem_len = rem.len();
         let mut wrote_array_star = false;
 
@@ -10532,6 +10557,30 @@ pub(crate) fn eval_global_lent(
     sql: &mut dyn sqliters_types::LentSql,
 ) -> Option<(TclResult<String>, bool)> {
     eval_tcl_scalar(script, db_id, Some(&mut LentAsScoped(sql)), None)
+}
+
+/// Runs `script` in the global frame with `lent` as the connection of its `db` commands: the
+/// one of the Tcl database command whose connection is the lent one (a VFS script names `db`
+/// by itself, a virtual table knows it, see [`eval_global_lent`]). A connection no command
+/// names runs the script without SQL access.
+fn eval_global_lent_connection(
+    script: &str,
+    lent: &mut dyn sqliters_types::LentSql,
+) -> Option<(TclResult<String>, bool)> {
+    let connection = lent.connection_id();
+    let db_id = with_active_interp(|interp| {
+        let host = interp.host.clone()?;
+        let host = host.borrow();
+        host.dbs.iter().find_map(|(id, slot)| match slot {
+            DbSlot::Present(handle) if handle.conn.connection_id() == connection => Some(*id),
+            _ => None,
+        })
+    })
+    .flatten();
+    match db_id {
+        Some(db_id) => eval_global_lent(script, db_id, lent),
+        None => eval_global_in_active_interp(script),
+    }
 }
 
 /// [`eval_tcl_scalar`] that also tracks which result strings have a numeric Tcl

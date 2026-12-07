@@ -366,6 +366,28 @@ pub trait VfsFile: Send + Sync {
         None
     }
 
+    /// [`Self::write_at`] for a caller that lends its connection to the VFS callbacks the write
+    /// runs (Y-13 S4: C's `xWrite` of a test VFS runs SQL on `db` under the recursive
+    /// `db->mutex`). A file without callbacks ignores `lent`.
+    fn write_at_lent(&self, buf: &[u8], offset: u64, _lent: &mut dyn sqliters_types::LentSql) -> Result<()> {
+        self.write_at(buf, offset)
+    }
+
+    /// [`Self::truncate`] with the connection lent (see [`Self::write_at_lent`]).
+    fn truncate_lent(&self, size: u64, _lent: &mut dyn sqliters_types::LentSql) -> Result<()> {
+        self.truncate(size)
+    }
+
+    /// [`Self::sync`] with the connection lent (see [`Self::write_at_lent`]).
+    fn sync_lent(&self, flags: SyncFlags, _lent: &mut dyn sqliters_types::LentSql) -> Result<()> {
+        self.sync(flags)
+    }
+
+    /// [`Self::size_hint`] with the connection lent (see [`Self::write_at_lent`]).
+    fn size_hint_lent(&self, size: u64, _lent: &mut dyn sqliters_types::LentSql) -> Result<()> {
+        self.size_hint(size)
+    }
+
     /// Flushes OS buffers to persistent storage (`xSync`).
     fn sync(&self, flags: SyncFlags) -> Result<()>;
 

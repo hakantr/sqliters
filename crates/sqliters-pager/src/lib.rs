@@ -899,6 +899,16 @@ impl Pager {
         Ok(())
     }
 
+    /// The error [`Self::set_unavailable`] set, if any.
+    pub fn unavailable(&self) -> Option<&SqliteError> {
+        self.pager_error.as_ref()
+    }
+
+    /// Every later request fails with `error` (`pPager->errCode`, pager.c:1994, set by hand).
+    pub fn set_unavailable(&mut self, error: SqliteError) {
+        self.pager_error = Some(error);
+    }
+
     #[inline]
     fn check_pager_error(&self) -> Result<()> {
         match &self.pager_error {
@@ -3448,6 +3458,20 @@ impl Pager {
         interrupt_flag: Option<&AtomicBool>,
         after_read_hdr_hook: Option<&mut dyn FnMut()>,
     ) -> Result<WalCheckpointResult> {
+        self.wal_checkpoint_lent(mode, busy_handler, interrupt_flag, after_read_hdr_hook, None, None)
+    }
+
+    /// [`Self::wal_checkpoint_with_hook`] with the connection lent to the VFS callbacks of the
+    /// database file I/O (`sqlite3PagerCheckpoint`, pager.c:7620; Y-13 S4).
+    pub fn wal_checkpoint_lent(
+        &mut self,
+        mode: WalCheckpointMode,
+        busy_handler: Option<&mut dyn FnMut(u32) -> bool>,
+        interrupt_flag: Option<&AtomicBool>,
+        after_read_hdr_hook: Option<&mut dyn FnMut()>,
+        lent: Option<&mut dyn sqliters_types::LentSql>,
+        malloc_failed: Option<&AtomicBool>,
+    ) -> Result<WalCheckpointResult> {
         self.ensure_not_closed()?;
         if self.state != TransactionState::Open {
             return Err(SqliteError::new(
@@ -3513,13 +3537,15 @@ impl Pager {
             .file
             .as_deref()
             .ok_or_else(|| SqliteError::misuse("NamedDisk database missing file"))?;
-        let (res, is_changed) = self.wal.as_mut().unwrap().checkpoint_with_hook(
+        let (res, is_changed) = self.wal.as_mut().unwrap().checkpoint_lent(
             db_f,
             mode,
             busy_handler,
             ckpt_sync,
             interrupt_flag,
             after_read_hdr_hook,
+            lent,
+            malloc_failed,
         )?;
         if is_changed {
             self.pcache_reset();

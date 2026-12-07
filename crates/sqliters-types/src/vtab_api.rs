@@ -245,6 +245,13 @@ pub trait LentSql {
     fn reset_stmt(&mut self, _stmt: &mut dyn std::any::Any) -> Result<()> {
         Err(SqliteError::misuse("no SQL access here"))
     }
+
+    /// The identity of the lent connection (`db`), for a callback that finds its connection by
+    /// a name of its own (a VFS script runs `db eval ...` on the connection whose pager called
+    /// it). Zero where the lender does not say.
+    fn connection_id(&self) -> u64 {
+        0
+    }
 }
 
 /// Controlled host execution context provided to virtual table callbacks during a host call.

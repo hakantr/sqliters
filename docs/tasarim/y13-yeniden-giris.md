@@ -368,3 +368,70 @@ Ortak neden: cekirdegin eski on yuzu (`Stmt` AST'si, eski cozumleme ve dogrulama
 | cgen.rs:1686 `schema_probe` | sema yuklu degilken hata ofsetinin davranisi (karsi olgusal onbellek durumu) | `sqlite3Init` `EncodingFixed` (parse.y:523) | on yuz silinince gerekmez |
 
 Hepsi bagimsiz kararlar degil, ayni kok nedene (eski on yuz) bagli; tek tek tasimak yerine on yuzun hata uretimi Faz 1 ile kalkinca satir satir silinir. `BEST_INDEX_MEMO` (cgen.rs:214) tek gecise baglidir: `connect_vtab_misses` ve `prepare_program_in_session` ikinci gecisi kalkmadan silinemez (xBestIndex cagri sayisi C'den fazla olur).
+
+## Adim durumu (oturum 7, R32): S4 (VFS geri cagrilari) kapali envanter ve tasarim
+
+### 1. Kapali envanter: VFS/shm geri cagrisi, kendi pager'i konusurken ayni baglantida SQL calistirir mi
+Tarama: `sqlite/test/*.test` icinde `testvfs` kullanan 57 dosyadan `script` kaydi olan 39'u (atomic2/3, e_uri, e_walckpt, journal2, incrblob3,
+indexfault, interrupt2, index5, nolock, mjournal, pagerfault, pendingrace, walprotocol/2, snapshot, tkt-f3e5abed55, vacuum5, walsetlk/2/3/_recover/_snapshot,
+pager1, walro/2, wal2, wal3, sharedA, walvfs, walroshm, sort5, vacuum-into, walcrash3, walblock, waliter, windowfault, zerodamage, uri); her geri cagri
+yordami (`proc ...`) tek tek okundu; `ext/` altinda testvfs kullanan yalniz rbu3/rbumisc (kendi VFS'i, Tcl geri cagrisi yok). Sonuc:
+
+| Dosya | Geri cagri ne yapar | Ayni baglantida SQL | Port (ref-s-s4a) |
+|---|---|---|---|
+| walvfs 3.2, 3.2.2 | xWrite (checkpoint db yazimi) icinde `catchsql {SELECT hex(randomblob(4000))}` + `sqlite3_memdebug_fail 1 -repeat 0` + `sqlite3_interrupt db` | **evet** | 3.2 `interrupted` (beklenen `out of memory`), 3.2.2 reentrant MISUSE |
+| walvfs 4.0 | (yok) 3.2.2'de tuketilmemis `sqlite3_memdebug_fail` kalir: sonraki ilk ayirma OOM | hayir (zincirleme) | `TCL Error: out of memory` |
+| wal3 lock_callback/method_callback, walprotocol2, walro tv_hook, walro2 handle_read, e_walckpt write_callback | `db2 eval` / `checkpoint db2` / `sqlite3 db2` | **baska baglanti** (db2); C'de de baska mutex | gecer (regresyon korumasi) |
+| snapshot write_callback | `execsql BEGIN; snapshot_open db main` yapan baglanti `db`, checkpoint yapan `db2` | baska baglanti | gecer |
+| walblock barrier_callback | `testfixture $::C {db eval ...}`: baska SURECTE | - | gecer |
+| sharedA read_callback | baska is parcacigi (`sqlthread spawn`) | baska is parcacigi/baglanti | (kapsam: is parcacigi, 5. bolum) |
+| pager1, pagerfault, zerodamage, mjournal, atomic2/3, journal2, vacuum5, interrupt2 (yalniz `sqlite3_interrupt`), index5, indexfault, uri, e_uri, nolock, sort5, windowfault, walcrash3, walsetlk*, walroshm, wal2 (`set_tvfs_hdr`: shm dosyasina dogrudan yazar), waliter, vacuum-into, pendingrace (`db2 eval`), tkt-f3e5abed55 | dosya kopyalama (`faultsim_save`), sayac, `after`, hata dondurme, shm baslik yazimi | hayir | - |
+
+Yani S4'un kapali kumesi: **walvfs-3.2, 3.2.2 (ve onlardan zincirleme 4.0)**; ucu de `xWrite` geri cagrisi, `PRAGMA wal_checkpoint` (OP_Checkpoint, vdbe.c:8339)
+icinden, db dosyasina checkpoint yazimi sirasinda (wal.c:2409 `sqlite3OsWrite(pWal->pDbFd...)`).
+
+### 2. C'nin o anki durumu
+`sqlite3_step` db->mutex'i tutar (recursive); OP_Checkpoint -> `sqlite3Checkpoint` (main.c:2683) -> `sqlite3BtreeCheckpoint` (btree.c:11443; `sqlite3BtreeEnter`) ->
+`sqlite3PagerCheckpoint` (pager.c:7620) -> `sqlite3WalCheckpoint` (wal.c:4420; WAL_CKPT_LOCK exclusive tutulur, `walCheckpoint` wal.c:2287) -> xWrite (wal.c:2409). Geri cagri `db`yi
+Tcl komutu uzerinden cagirir; recursive mutex nedeniyle girer. Ic ice deyim yasal olarak db'ye ve sema onbellegine dokunur (nVdbeExec>1, vdbe.c:9407 yalniz
+`sqlite3VdbeExec` giris sayaci). Sayfa/WAL durumunu bozacak bir ic ice deyim (db'ye yazma, ayni WAL'a okuma islemi baslatma) C'de tanimsiz/yasakli
+degildir ama checkpoint WAL_CKPT_LOCK'u tuttugu icin yazma BUSY/LOCKED ile sonuclanir; ayni pager'a dokunan her sey U3 (tanimli hata).
+`sqlite3_memdebug_fail` + ic ice `SELECT`: ilk malloc basarisiz -> `sqlite3OomFault` (malloc.c:834): `db->mallocFailed=1`, `nVdbeExec>0` oldugu icin `isInterrupted=1`;
+`sqlite3OomClear` (malloc.c:861) `nVdbeExec==0` olmadikca bayragi silmez (dis deyim hala calisiyor), bu yuzden `sqlite3_interrupt` sonrasi walCheckpoint
+`rc = db->mallocFailed ? SQLITE_NOMEM_BKPT : SQLITE_INTERRUPT` (wal.c:2396-2397) NOMEM verir. Test yorumu: "error code is NOMEM, not INTERRUPT".
+
+### 3. Secilen tasarim (300 cagri yeri yerine dar yol)
+Gozlem: yalniz checkpoint yolu baglanti ister; pager&mut -> btree&mut -> `inner.db_set` zinciri, `&mut ConnectionInner` odunc vermeyi engeller. Cozum, S3b'nin
+odunc verme desenini checkpoint'a uygulamak:
+1. `sqlite3_checkpoint` (journal.rs) calisan yuvanin `Btree`sini `Option::take` ile alir; yuvaya yerine **kullanilamaz bir yer tutucu** `Btree` koyar (bellek ici, pager
+   `pager_error` = MISUSE "the database is being written by a VFS callback": C'nin pager hata durumu, pager.c `pPager->errCode`, ayni yerde okunur: begin_read/begin_write/sayfa edinme). Ic ice deyim yer tutucuya
+   dokunursa tanimli hata alir (U3); yazma hicbir zaman sessizce yer tutucuya gitmez.
+2. `Btree::wal_checkpoint(.., lent: Option<&mut dyn LentSql>)` -> `Pager::wal_checkpoint_with_hook` -> `Wal::checkpoint_with_hook` -> `backfill_frames_under_read0`
+   (wal.c:2287 walCheckpoint karsiligi): db dosyasina giden dort cagri (`size_hint` wal.c:2383, `write_at` :2409, `truncate` :2419, `sync` :2421) lent parametreli
+   `VfsFile::*_lent` yontemleri uzerinden gider. Varsayilan uygulama `lent`i yoksayip eski yontemi cagirir (unix/memory VFS degismez).
+3. Harness `TestVfsFile` `*_lent` yontemlerini ezer: ayni olay (`TestVfsEvent::call`) betigi `eval_global_lent` ile calistirir: betikteki `db ...` komutlari odunc verilen
+   baglantiya gider (S3b ile ayni `ScopedScalarDb`; baglanti kimligi `LentSql::connection_id`).
+4. `db->mallocFailed` (malloc.c:834-866): `sqlite3OomFault`/`sqlite3OomClear` karsiligi, `sqlite3_memdebug_fail` ile ayni yerden (membudget'te kota reddi): bkz. 4.
+
+Kapsam siniri (acik yazilir): baglanti yalniz checkpoint'in db dosyasi G/C'sinde (xWrite, xTruncate, xSync, xFileControl SIZE_HINT) odunc verilir. Diger VFS
+olaylarinda (okuma, kilit, shm, journal) ic ice SQL hala "reentrant" MISUSE'tur; testlerde kullanan yoktur (envanter). Genellestirme: ayni `*_lent` deseni her pager yoluna
+eklenebilir; her yol icin once yuva `take` edilmelidir.
+
+### 5. Y-44 (tek gecisli hazirlama): oturum 7 karar tablosu ve sonuc
+Gozlenebilir olcut: bir `prepare`in xConnect / xBestIndex / xAuth cagri sayisi ve sirasi C ile ayni (Tcl deneyi `scratchpad/y13s4/cnt*.test`, C testfixture ve tclsuite ayni
+betik; `runcmp.sh`). Eski durumda iki fark vardi: (1) bagli olmayan sanal tablo icin uretec "ıskaladi", cekirdek tabloyu baglayip deyimi **yeniden uretti**: yetkilendirici
+`SQLITE_SELECT`i/`SQLITE_ALTER_TABLE`i iki kez gordu (C bir kez; cnt2.test); (2) `BEST_INDEX_MEMO` ikinci gecisin xBestIndex cagrilarini saklayip tekrar oynatiyordu.
+
+| Ek gecis (eski) | Ne karar veriyordu | C'deki yeri | Sonuc |
+|---|---|---|---|
+| `connect_vtab_misses` dongusu (`prepare_in_session_parsing`, `reprepare_in_open_tx`, `c_generated_program`) | hangi sanal tablolarin baglanacagi; sonra deyim yeniden uretilir | `sqlite3ViewGetColumnNames` (build.c:3237) -> `sqlite3VtabCallConnect` (vtab.c:698) -> `vtabCallConstructor` (vtab.c:559): kod uretimi sirasinda baglar, uretim surer | **tasindi**: `CgenHost::vtab_connect_once` (cgen.rs), baglanti odunc veren (`Source::Lent`) hazirlikta tabloyu uretecin kendi cagrisinda baglar (xConnect, odunc baglantiyla SQL calistirabilir) ve uretim devam eder. Uc dongu tek cagriya indi. Yapici hata verirse `VtabConnect::Err` (C: pParse->zErrMsg). |
+| `BEST_INDEX_MEMO` (cgen.rs) | ayni deyimin ikinci uretiminde xBestIndex cevabini tekrar oynatir | C'de yok (C bir kez uretir; SQLITE_SCHEMA yeniden denemesinde xBestIndex yeniden cagrilir) | **silindi** (+ `begin/end_best_index_memo`, harness `BestIndexMemoGuard`). Ikinci uretim bu yuzden silinebildi cunku: |
+| `check_c_prepare_error` ikinci uretimi (yalniz sanal tabloya dokunan SELECT, yetkilendirici yok) | C'nin hatasi + programi | `sqlite3Prepare` tek gecis | SELECT'te program `prepared_vtab` olarak yeniden kullanilir (tek uretim); **UTF-16 veritabanında kullanilmiyordu** (`effective_encoding()==Utf8` kosulu) -> kosul kalkti, uretim bir kez; EXPLAIN'de `c_explain_of` ayni deyimi bir daha uretiyordu -> `check_c_prepare_error` EXPLAIN'i atlar (hata `c_explain_of`un `CExplain::Error`undan gelir). |
+| `c_prepare_probe` / `select_schema_use_of` (kaynak `Source::Refs`, `suppress_vtab_callbacks`, yetkilendiricisiz, sessiz) | sema yukleme/btree maskesi/okuma-yazma karari (cekirdegin on yuzu) | sqlite3Init + `sqlite3ReadSchema` kod uretimi icinde (sqlite3LocateTable) | **kaldi (yapisal)**: modul/yetkilendirici cagirmaz (askiya alinmis), gozlenebilir cagri sayisini etkilemez; tek gecise inmesi on yuzun (`Stmt` AST, `stmt_class`, `select_schema_use_of`) Faz 1'de kalkmasina baglidir. |
+| `c_prepare_diagnostic` / `c_explain_tail` / `schema_probe` (lib.rs ~15 yer) | hata kodu/mesaji/ofset ve EXPLAIN yedegi | parse.y / `sqlite3Prepare` | **kaldi (yapisal)**: `Source::Refs` + `suppress_vtab_callbacks`, hic modul/yetkilendirici cagirmaz; gozlenebilir etkisi yok. Silinmeleri on yuzun hata uretimiyle birlikte (Faz 1). |
+
+Deney sonuclari (C ve Rust ayni betik, ciktilar bayt bayt ayni): `cnt` (xCreate/xConnect/xBestIndex/xFilter + yetkilendirici, SELECT/UPDATE/DELETE/EXPLAIN QUERY PLAN/gorunum/iki kez
+bagli tablo), `cnt2` (kapali-acik baglanti: xConnect hazirlik sirasinda; DROP/ALTER; yetkilendiricili), `cnt3/cnt3b` (yetkilendiricisiz; IN alt sorgusu; kosul; JOIN; hazirlanmis deyim
+ve `sqlite3_step`te yeniden hazirlama), `cnt4` (UTF-16 veritabani, sema degisikligi sonrasi `sqlite3_step` yeniden hazirlamasi, bagli parametre, CTE/UNION/LIKE xFindFunction),
+`cnt5` (xConnect hatasi: bir deyimde uc tablo; gorunum; tetikleyici; ALTER/ANALYZE/CREATE INDEX; yetkilendiricili ve yetkilendiricisiz), `cnt6` (pragma_/json_each/generate_series
+eponim tablolari). Hepsi `SAME`.

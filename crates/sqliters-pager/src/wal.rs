@@ -2282,10 +2282,38 @@ impl Wal {
         &mut self,
         db_file: &dyn VfsFile,
         mode: WalCheckpointMode,
+        busy_handler: Option<&mut dyn FnMut(u32) -> bool>,
+        sync_flags: Option<SyncFlags>,
+        interrupt_flag: Option<&AtomicBool>,
+        after_read_hdr_hook: Option<&mut dyn FnMut()>,
+    ) -> Result<(WalCheckpointResult, bool)> {
+        self.checkpoint_lent(
+            db_file,
+            mode,
+            busy_handler,
+            sync_flags,
+            interrupt_flag,
+            after_read_hdr_hook,
+            None,
+            None,
+        )
+    }
+
+    /// [`Self::checkpoint_with_hook`] that lends the connection (`lent`) to the VFS callbacks of
+    /// the database file's I/O (`walCheckpoint` wal.c:2383-2421: SIZE_HINT, xWrite, xTruncate,
+    /// xSync): C runs them under the recursive `db->mutex`, so a callback may run SQL on the
+    /// connection that is checkpointing (Y-13 S4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn checkpoint_lent(
+        &mut self,
+        db_file: &dyn VfsFile,
+        mode: WalCheckpointMode,
         mut busy_handler: Option<&mut dyn FnMut(u32) -> bool>,
         sync_flags: Option<SyncFlags>,
         interrupt_flag: Option<&AtomicBool>,
         after_read_hdr_hook: Option<&mut dyn FnMut()>,
+        lent: Option<&mut dyn sqliters_types::LentSql>,
+        malloc_failed: Option<&AtomicBool>,
     ) -> Result<(WalCheckpointResult, bool)> {
         if self.read_lock.is_some() && self.exclusive_mode != WalExclusiveMode::Exclusive {
             return Err(SqliteError::new(
@@ -2392,6 +2420,8 @@ impl Wal {
             interrupt_flag,
             &mut is_changed,
             after_read_hdr_hook,
+            lent,
+            malloc_failed,
         );
         let release_res = ckpt_guard.release();
 
@@ -2416,6 +2446,8 @@ impl Wal {
         interrupt_flag: Option<&AtomicBool>,
         is_changed: &mut bool,
         after_read_hdr_hook: Option<&mut dyn FnMut()>,
+        lent: Option<&mut dyn sqliters_types::LentSql>,
+        malloc_failed: Option<&AtomicBool>,
     ) -> Result<WalCheckpointResult> {
         // Step 1: Read/recover `WalIndexHdr` (`walIndexReadHdr`, `wal.c:4459`).
         match ckpt_guard.try_read_header_and_ckpt_info()? {
@@ -2505,6 +2537,8 @@ impl Wal {
                             mx_safe_frame,
                             sync_flags,
                             interrupt_flag,
+                            lent,
+                            malloc_failed,
                         );
                         let unlock_r0 = ckpt_guard.unlock_read0_after_backfill();
                         backfill_res?;
@@ -2593,6 +2627,8 @@ impl Wal {
         mx_safe_frame: u32,
         sync_flags: Option<SyncFlags>,
         interrupt_flag: Option<&AtomicBool>,
+        mut lent: Option<&mut dyn sqliters_types::LentSql>,
+        malloc_failed: Option<&AtomicBool>,
     ) -> Result<()> {
         // March 2026 WAL-reset salt guard (`wal.c:2354-2355`):
         // verify live `WalIndexHdr.salt` in `-shm` still matches `self.hdr.salt` AFTER acquiring
@@ -2675,13 +2711,21 @@ impl Wal {
         }
 
         if cur_db_size < n_req {
-            let _ = db_file.size_hint(n_req);
+            // (sqlite3OsFileControlHint(pWal->pDbFd, SQLITE_FCNTL_SIZE_HINT), wal.c:2383)
+            let _ = match lent.as_deref_mut() {
+                Some(lent) => db_file.size_hint_lent(n_req, lent),
+                None => db_file.size_hint(n_req),
+            };
         }
 
         for (pgno, fno) in ordered_pages {
             if let Some(flag) = interrupt_flag
                 && flag.load(Ordering::SeqCst)
             {
+                // "rc = db->mallocFailed ? SQLITE_NOMEM_BKPT : SQLITE_INTERRUPT;" (wal.c:2397)
+                if malloc_failed.is_some_and(|failed| failed.load(Ordering::SeqCst)) {
+                    return Err(SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()));
+                }
                 return Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"));
             }
             if fno > mx_safe_frame || pgno > n_page {
@@ -2700,7 +2744,11 @@ impl Wal {
             sqliters_types::dtrace!("TR|ckpt|page|pg={} frame={} o=copy", pgno, fno);
             self.read_frame(fno, &mut buf)?;
             let db_off = u64::from(pgno - 1) * u64::from(sz_page);
-            db_file.write_at(&buf, db_off)?;
+            // (sqlite3OsWrite(pWal->pDbFd, zBuf, szPage, iOffset), wal.c:2409)
+            match lent.as_deref_mut() {
+                Some(lent) => db_file.write_at_lent(&buf, db_off, lent)?,
+                None => db_file.write_at(&buf, db_off)?,
+            }
         }
 
         // Full vs Partial backfill (`wal.c:2409-2421`):
@@ -2712,9 +2760,16 @@ impl Wal {
 
         if mx_safe_frame == live_mx_frame {
             let target_db_bytes = u64::from(n_page) * u64::from(sz_page);
-            db_file.truncate(target_db_bytes)?;
+            // (sqlite3OsTruncate / sqlite3OsSync(pWal->pDbFd), wal.c:2419-2421)
+            match lent.as_deref_mut() {
+                Some(lent) => db_file.truncate_lent(target_db_bytes, lent)?,
+                None => db_file.truncate(target_db_bytes)?,
+            }
             if let Some(sflags) = sync_flags {
-                db_file.sync(sflags)?;
+                match lent.as_deref_mut() {
+                    Some(lent) => db_file.sync_lent(sflags, lent)?,
+                    None => db_file.sync(sflags)?,
+                }
             }
         }
 

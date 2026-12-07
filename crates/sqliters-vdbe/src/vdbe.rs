@@ -264,6 +264,10 @@ pub trait VdbeHost {
     fn check_interrupt(&mut self) -> Result<()>;
     /// `sqlite3_interrupt(db)`
     fn interrupt_connection(&mut self) {}
+    /// `sqlite3OomFault(db)` (malloc.c:834) for a statement that is running (`db->nVdbeExec>0`):
+    /// `db->mallocFailed = 1` and `db->u1.isInterrupted = 1`. Both stay until the outermost
+    /// statement ends (`sqlite3OomClear`, malloc.c:861).
+    fn oom_fault(&mut self) {}
     /// `db->nProgressOps` when a progress handler is installed (`db->xProgress != 0`), else 0.
     fn progress_ops(&self) -> u64;
     /// `db->xProgress(db->pProgressArg)`: `true` asks for an interrupt.
@@ -3830,6 +3834,12 @@ impl Vdbe {
             u64::MAX
         };
         let mut r = self.exec_inner(host);
+        // no_mem: "sqlite3OomFault(db); sqlite3VdbeError(p, "out of memory"); rc = SQLITE_NOMEM_BKPT;"
+        // (vdbe.c:9716; also `sqlite3_result_error_nomem`, vdbeapi.c:736: every NOMEM of the
+        // statement's own allocations)
+        if matches!(&r, Err(e) if e.code == ErrorCode::NoMem) {
+            host.oom_fault();
+        }
         if r.is_err() && !self.not_halted {
             // abort_due_to_error: sqlite3VdbeHalt(p) runs before falling through to vdbe_return.
             #[cfg(sqliters_dtrace)]
