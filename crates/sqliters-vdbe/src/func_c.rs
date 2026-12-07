@@ -553,38 +553,35 @@ fn numeric_double(v: &Value) -> Option<f64> {
     }
 }
 
-/// The text of `quote(X)` / `unistr_quote(X)` (`sqlite3QuoteValue`).
-fn quote_value(v: &Value, escape: bool, enc: TextEncoding, limit: usize) -> Result<Vec<u8>> {
-    Ok(match v {
-        Value::Null => b"NULL".to_vec(),
-        Value::Integer(i) => i.to_string().into_bytes(),
+/// `quoteFunc` (func.c:1315-1324) with `sqlite3QuoteValue` (func.c:1146-1199): the literal is built in one `StrAccum`
+/// limited to `aLimit[SQLITE_LIMIT_LENGTH]` (`limit`); `sqlite3_result_str()` turns a TOOBIG accumulator into
+/// `sqlite3_result_error_toobig()`.
+pub(crate) fn quote_value(v: &Value, escape: bool, enc: TextEncoding, limit: usize) -> Result<Vec<u8>> {
+    use crate::printf::{StrAccum, str_vappendf};
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let _ = enc;
+    let mut str = StrAccum::new(0, limit);
+    match v {
+        Value::Null => str.append(b"NULL"),
+        Value::Integer(i) => str_vappendf(&mut str, b"%lld", &[Value::Integer(*i)]),
         // "%!0.17g": infinity is shown as 9.0e+999.
-        Value::Real(r) if r.is_infinite() => {
-            if *r > 0.0 {
-                b"9.0e+999".to_vec()
-            } else {
-                b"-9.0e+999".to_vec()
-            }
-        }
-        Value::Real(r) => sqliters_types::real_to_text(*r).into_bytes(),
+        Value::Real(r) => str_vappendf(&mut str, b"%!0.17g", &[Value::Real(*r)]),
         Value::Blob(b) => {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            let mut out = Vec::with_capacity(b.len() * 2 + 3);
-            out.extend_from_slice(b"X'");
-            for &c in b {
-                out.push(HEX[(c >> 4) as usize]);
-                out.push(HEX[(c & 0xf) as usize]);
+            // sqlite3StrAccumEnlarge(pStr, nBlob*2 + 4); if( pStr->accError==0 ){ write "X'...'" }
+            str.enlarge(b.len().saturating_mul(2).saturating_add(4));
+            if str.acc_error == 0 {
+                str.append(b"X'");
+                for &c in b {
+                    str.append(&[HEX[(c >> 4) as usize], HEX[(c & 0xf) as usize]]);
+                }
+                str.append(b"'");
             }
-            out.push(b'\'');
-            out
         }
         Value::Text(_) | Value::RawText(_) => {
-            let fmt: &[u8] = if escape { b"%#Q" } else { b"%Q" };
-            let _ = enc;
-            // func.c:1321: sqlite3StrAccumInit(&str, db, 0, 0, aLimit[SQLITE_LIMIT_LENGTH])
-            crate::printf::sqlite_printf_limited(fmt, std::slice::from_ref(v), limit).map_err(|_| too_big())?
+            str_vappendf(&mut str, if escape { b"%#Q" } else { b"%Q" }, std::slice::from_ref(v));
         }
-    })
+    }
+    str.finish().map_err(|_| too_big())
 }
 
 /// `struct compareInfo` (func.c): how LIKE or GLOB compares.

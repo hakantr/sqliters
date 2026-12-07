@@ -48,7 +48,7 @@ fn call_json(upper: &str, args: &[RuntimeValue]) -> Result<RuntimeValue> {
 use sqliters_types::{
     AggregateStepId, Collation, ErrorCode, FunctionFlags, Result, RuntimeValue, SQLITE_SOURCE_ID,
     SQLITE_VERSION, SqliteError, TextEncoding, Value, enforce_result_subtype_contract, extended,
-    format_sqlite_real, strip_unsubscribed_subtypes,
+    strip_unsubscribed_subtypes,
 };
 
 /// Connection-level execution metadata exposed to SQL functions (`last_insert_rowid()`, `changes()`,
@@ -282,9 +282,9 @@ pub fn eval_scalar_function_rt_with_strict(
 }
 
 /// SQLITE_LIMIT_LENGTH for the value a built-in function returns: `sqlite3_result_text()` /
-/// `_blob()` / `_zeroblob()` reject more than the limit, `contextMalloc()` (hex) counts the
-/// terminator, and the functions that build their result in a `StrAccum` (printf, format,
-/// quote) fail once it needs the limit's bytes with the terminator.
+/// `_blob()` / `_zeroblob()` reject more than the limit (`sqlite3VdbeMemTooBig`: `n>limit`) and
+/// `contextMalloc()` (hex) counts the terminator. The functions that build their result in a `StrAccum`
+/// (printf, format, quote, strftime) decide inside that accumulator and have no check here.
 fn check_function_result_length(
     upper: &str,
     value: &Value,
@@ -307,12 +307,6 @@ fn check_function_result_length(
             });
             n_in * 2 + 1 > limit
         }
-        // func.c:1174 quoteFunc: a BLOB argument asks the StrAccum for `nBlob*2 + 4` bytes in one
-        // `sqlite3StrAccumEnlarge()`; with nChar==0 that needs `szNew = nBlob*2 + 5 <= mxAlloc`
-        // (printf.c:1233-1243), independent of the allocator, so a result of `2*nBlob+3 >= limit-1`
-        // bytes is refused although it is shorter than the limit.
-        "QUOTE" if matches!(args.first().map(|a| &a.value), Some(Value::Blob(b)) if b.len().saturating_mul(2).saturating_add(5) > limit) => true,
-        "PRINTF" | "FORMAT" | "QUOTE" | "UNISTR_QUOTE" | "STRFTIME" => n >= limit,
         _ => n > limit,
     };
     if too_big {
@@ -826,34 +820,9 @@ fn eval_scalar_function_plain(
         }
         "QUOTE" => {
             check_arity(name, args, 1, 1)?;
-            let rendered = match &args[0] {
-                Value::Null => "NULL".to_owned(),
-                Value::Integer(i) => i.to_string(),
-                // "%!0.17g": infinity is shown as 9.0e+999.
-                Value::Real(r) if r.is_infinite() => {
-                    if *r > 0.0 { "9.0e+999" } else { "-9.0e+999" }.to_owned()
-                }
-                Value::Real(r) => format_sqlite_real(*r),
-                // func.c:1176 sqlite3QuoteValue: sqlite3_str_appendf(pStr, "%Q", zArg) in a
-                // StrAccum limited to SQLITE_LIMIT_LENGTH (printfTempBuf, printf.c:163-172)
-                v @ (Value::Text(_) | Value::RawText(_)) => {
-                    let lim = usize::try_from(ctx.effective_length_limit()).unwrap_or(0);
-                    match crate::printf::sqlite_printf_limited(b"%Q", std::slice::from_ref(v), lim) {
-                        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-                        Err(_) => return Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big")),
-                    }
-                }
-                Value::Blob(b) => {
-                    let mut hex = String::with_capacity(b.len() * 2 + 3);
-                    hex.push_str("X'");
-                    for byte in b {
-                        hex.push_str(&format!("{byte:02X}"));
-                    }
-                    hex.push('\'');
-                    hex
-                }
-            };
-            Ok(Value::Text(rendered))
+            let lim = usize::try_from(ctx.effective_length_limit()).unwrap_or(0);
+            let b = crate::func_c::quote_value(&args[0], false, TextEncoding::Utf8, lim)?;
+            Ok(Value::Text(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())))
         }
         "ZEROBLOB" => {
             check_arity(name, args, 1, 1)?;
@@ -2385,7 +2354,8 @@ pub struct AggregateAccumulator {
     count: i64,
     sum_ctx: SumCtx,
     best: Option<Value>,
-    concat_buf: String,
+    /// `GroupConcatCtx.str` (func.c:2270): a `StrAccum` whose `mxAlloc` is zero until the first step
+    concat_buf: crate::printf::StrAccum,
     concat_count: usize,
     concat_sep_lens: VecDeque<usize>,
     json_accum: Option<Box<JsonGroupAccum>>,
@@ -2438,7 +2408,7 @@ impl AggregateAccumulator {
             count: 0,
             sum_ctx: SumCtx::default(),
             best: None,
-            concat_buf: String::new(),
+            concat_buf: crate::printf::StrAccum::new(0, 0),
             concat_count: 0,
             concat_sep_lens: VecDeque::new(),
             json_accum,
@@ -2593,9 +2563,11 @@ impl AggregateAccumulator {
             AggregateKind::GroupConcat => {
                 // Match `groupConcatStep` (`sqlite/src/func.c:2206-2274`):
                 // 1-arg uses ","; 2-arg with NULL separator uses "" (`nSep = 0`).
+                // func.c:2299-2356: `firstTerm = str.mxAlloc==0; str.mxAlloc = aLimit[SQLITE_LIMIT_LENGTH]`; the separator
+                // and the value are appended to the accumulator, whose Enlarge decides TOOBIG
                 let text = value_to_text_in_encoding(first, self.encoding);
+                self.concat_buf.set_mx_alloc(usize::try_from(current_length_limit()).unwrap_or(0));
                 if self.concat_count == 0 {
-                    self.concat_buf.push_str(&text);
                     self.concat_count = 1;
                 } else {
                     let sep = match args.get(1) {
@@ -2604,10 +2576,15 @@ impl AggregateAccumulator {
                         Some(v) => value_to_text_in_encoding(v, self.encoding),
                     };
                     self.concat_sep_lens.push_back(sep.len());
-                    self.concat_buf.push_str(&sep);
-                    self.concat_buf.push_str(&text);
+                    // argc==1: sqlite3_str_appendchar(&str, 1, ','); argc==2: append(zSep, nSep) unless zSep is NULL
+                    if args.len() == 1 {
+                        self.concat_buf.append_char(1, b',');
+                    } else if !matches!(args.get(1), Some(Value::Null)) {
+                        self.concat_buf.append(sep.as_bytes());
+                    }
                     self.concat_count += 1;
                 }
+                self.concat_buf.append(text.as_bytes());
             }
             AggregateKind::JsonGroupArray
             | AggregateKind::JsonbGroupArray
@@ -2672,8 +2649,11 @@ impl AggregateAccumulator {
                 let val_len = value_to_text_in_encoding(first, self.encoding).len();
                 self.concat_count = self.concat_count.saturating_sub(1);
                 let sep_len = self.concat_sep_lens.pop_front().unwrap_or(0);
-                let remove_bytes = (val_len + sep_len).min(self.concat_buf.len());
-                self.concat_buf.drain(..remove_bytes);
+                // func.c:2390-2400 groupConcatInverse: nChar -= nVS (memmove); `if( nAccum==0 ) mxAlloc = 0`
+                self.concat_buf.remove_front(val_len + sep_len);
+                if self.concat_count == 0 {
+                    self.concat_buf.set_mx_alloc(0);
+                }
             }
             AggregateKind::Min | AggregateKind::Max => {
                 return Err(SqliteError::misuse(
@@ -2741,12 +2721,12 @@ impl AggregateAccumulator {
             AggregateKind::GroupConcat => {
                 if self.concat_count == 0 {
                     Ok(Value::Null)
-                } else if self.concat_buf.len() >= usize::try_from(current_length_limit()).unwrap_or(0) {
-                    // the StrAccum of groupConcatStep() is limited to SQLITE_LIMIT_LENGTH
-                    // bytes with its terminator
+                } else if self.concat_buf.acc_error != 0 {
+                    // sqlite3_result_str(): accError TOOBIG is sqlite3_result_error_toobig(), NOMEM is nomem
                     Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"))
                 } else {
-                    Ok(Value::Text(self.concat_buf.clone()))
+                    let b = self.concat_buf.value().to_vec();
+                    Ok(Value::Text(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())))
                 }
             }
             AggregateKind::JsonGroupArray
