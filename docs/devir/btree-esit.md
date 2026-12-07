@@ -2,6 +2,37 @@
 
 Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, yerel commit'ler, push yok. 1. tur taban `5f7ce207`; 2. tur taban `9ab2214e` (`tek-c-yolu`); 3. tur taban `55b331d4` (`tek-c-yolu`).
 
+# 10. tur (F2.12: 33 trunk commits, uzunluk sınırı envanterinin kapanışı, Y-38)
+
+Taban `5414f6e0` (`tek-c-yolu`, referans b5cfd9aa).
+
+## F2.12 karar tablosu (C commit -> karar, kanıt)
+
+| C commit | Karar | Kanıt |
+|---|---|---|
+| 64c6b83 `x IS NULL` ilk VALUES satırı | port edildi | `sqlite3_expr_list_is_constant` bNoIs kalktı, hep eCode 6 (expr.c:2805-2812; insert.c:609-619, 701-706); values.test 22.x geçer |
+| fd27955 XFER tüm indeks sütunları | port edildi | `xfer_compatible_index` döngüsü `n_column` (insert.c:3033); insert4.test 13.x geçer |
+| 0d8421c preupdate_new varsayılan | port edildi | `PreUpdate::column_default` (vdbeapi.c:2333-2375, 2564-2570); hook.test 14.x geçer; hook-3.5/3.7/3.8/3.10/5.2.1 eski bilinen düşenler |
+| f287777 Bloom süzgeci | port'ta var | modül zaten `u64` (`n*8`); yalnız 10MB assert'i eklendi (vdbe.c:9287, 9325); davranış değişmez |
+| c81af0a CLI güvenli kip | port edildi | `-safe` ilk geçişte `b_safe_mode`/`persist` (shell.c.in:15372-15377); `.safe` döngüsü p.db'yi zaten kapsıyor (`disable_unsafe_features`); shell2.test 3.1-3.3 geçer; safemode/shell-parse/fpdigits/shell-prompt clitest 0 hata (C ile aynı) |
+| 18fddd4 fts5_hash +1 bayt | geçerli değil | Rust `Fts5Hash` `HashMap`+`Vec` kullanır, `nAlloc` payı gözlenmez; `pnByte` yalnız `nData`'dan hesaplanır (fts5_hash.c:391) |
+| 8f1b2bc FTS5 OOM/rank poslist | port edildi / var | REQUIRE_INST bayrağı yalnız başarıda temizlenir (fts5_main.c:2495-2499); snippet döngüsü `rc==OK` koşulu (fts5_aux.c:492); `poslist_blob()` hatayı `?` ile taşır (kısmi blob yok); fts5faultI 397/397 (14.x dahil) |
+| 502f757 recover page_is_used | port edildi | bitmap yokken NULL (sqlite3recover.c:711-717); recover1.test 23.x geçer (recover1 139/141, eski 2 düşen aynı) |
+| 4682786 expert vtab | özellik gelince | CLI `.expert` ve expert1.test yok (`unsupported`) |
+| e48c8ca zipfile | özellik gelince | zipfile modülü yok (C CLI ile aynı "no such table: zipfile" yalnız güvenli kip/kurulumda; modül portu yok) |
+
+
+## 10. tur: uzunluk sınırı envanterinin kapanışı
+
+- Ayrıntı ve tablolar: `docs/tasarim/uzunluk-siniri.md` §8. Özet:
+  - #26 (OP_RowData) ve #30 (base64/base85/readfile/FTS5 highlight-snippet-sütun): ölçüldü, fark 0 (576 + 120 durum).
+  - #20: bağlantı hata iletisi > L saklanmaz (`c_errmsg`) kuralı `execute_batch/query/query_row` yollarına eklendi (lib.rs, 3 küçük yer); UNIQUE/rowid/NOT NULL iletisi ve OP_Halt `"%s"` için StrAccum'un D kısmı (yalnız ilk ek, zBase 70 / nAlloc 0) + printf.c:140 `sqlite3ErrorToParser(TOOBIG)` yazıldı (`printf::str_accum_first_append_too_big`, `build::sqlite3_error_to_parser_toobig`).
+  - R18'in `nAlloc=szNew` modeli bu yerlerde varsayılan lookaside'ta C'den fazla reddettiği için kullanılmadı.
+  - Kalan: `sqlite3NestedParse` D kısmı (parça dizisi API'si gerekir, 35 çağrı noktası), `select.c:2312/6735`, `auth.c:117` `%s.%s` iletileri ölçülmedi.
+- **Y-38:** Tcl düzeneği `create_collation` reddini artık bağlantı hata durumuna yazıyor (`record_collation_failure`, harness.rs). Çekirdek API'nin kendisi hata durumu tutmuyor (durum düzenekte); Y-13 bölünmesinden sonra gerekirse çekirdeğe taşınır.
+- **Doğrulama (10. tur):** Tcl (116 dosya: insert*/values/hook/notnull/conflict/check/e_*/sqllimits1/limit*/printf*/quote/misc*/fkey*/vtab*/capi3*...): koord-m8'e göre kötüleşen yok; hook 108/113 (14.x geçer, 5 eski düşen), insert4 104/104, values 138/138; vtab_err 147 (başlangıç commit ikilisinde de 147: bellek-sayi sapması, bu işten değil). FTS5/recover 39 dosya: fts5faultI 397/397, recover1 139/141 (eski 2 düşen), diğerleri eşit. CLI betikleri (run-sql): koord-m8 ile aynı. `cargo test --workspace`: d26-cargo-fails listesine göre yeni düşen yalnız `c_align_h7b_tests::fts5_auxiliary_functions_on_rowid_and_scan_cursors` idi: beklenen çıktı eski C'ye aitti (snippet() fraz yok imlecinde yeni C'de OOM verir, C ikilisiyle doğrulandı); test yeni C'ye göre yazıldı. Kalan liste = d26-cargo-fails.
+- Not: commit `ad0a8d0c` bu işin ilk (derlenmemiş) taslağını da içeriyor; son hâl sonraki commit'tedir.
+
 # 9. tur (Y-13 envanteri, uzunluk sınırı, adres bağımlı testler)
 
 Bu bölümü koordinatör R18'in raporundan yazdı: ajanın yazma araçları sınıflandırıcı hatasıyla düştü.
@@ -409,3 +440,50 @@ Dal `btree-esit`, worktree `/home/hakan/github/sqliters-wt`, taban `5f7ce207` (`
   - `phase7_gate_1`: `tests/sqlite_test_manifest.json` yeni referansın sha256 değerleriyle yeniden üretildi.
   - Kaynak-kimliği testleri (`c_reference_*`, `group46_65_*`, `test_*lock*`/`unix_suite::*`, `phase1_pager_journal_modes`): ana ağaçtaki `target/sqlite-ref/cbin` ikilileri eski referanstan (2026-12-01) derlendiği için düşüyor; kod değil ortam. Koordinatör cbin'i 9118365b'den yeniden derleyince geçer.
 - Y-28'in 5 testi artık geçiyor.
+
+## 11. tur: StrAccum portu, kapalı envanter, biçim denetimi, bant
+
+Ayrıntı ve tablolar: `docs/tasarim/uzunluk-siniri.md` §9.
+
+- Commit'ler: bcae43c8 (StrAccum portu; UNIQUE/rowid/NOT NULL/OP_Halt), 054dbbeb (NestedParse + ErrorMsg, %q/%w düzeltmeleri), a4935efd (kalan MPrintf yerleri), 6e1aa800 (OP_Halt NULL ileti = sqlite3ErrStr), docs commit, CREATE TABLE/INDEX metni (build.c:3026,4605).
+- `printf.rs`: `StrAccum` (zBase 70, nAlloc, mxAlloc, accError, printfFlags), Enlarge'ın üstel `szNew += nChar` kuralı, SetError+ErrorToParser, `%z` yeniden kullanımı, `%T`, `%c` döngüsü, printfTempBuf. Tek ayırıcı noktası: `enlarge` içinde `n_alloc = sz_new` (ve `%z` len+1). `str_accum_first_append_too_big` silindi.
+- Envanter: ErrorMsg 221, MPrintf 75, VMPrintf 10, VdbeError 24, NestedParse 39 (35 çağrı), StrAccumInit 29, str_new 61. Codegen'de hepsi dönüştürüldü; ErrorMsg+TOOBIG kullanıcıya "SQL logic error" gösterir (C ile doğrulandı).
+- Biçim denetimi: yalnız gerçek fark rtree.c:3684 `%q` ikilemesi (düzeltildi). Diğerleri C ile aynı.
+- Bant: allocator modeli (lookaside 128/1200 yuvası + malloc yuvarlama) geçici yamayla Rust'a takıldığında rowid/rowid2/unique2/notnull/nosuch*/dup/alter/drop/star aileleri C ile bire bir; kalanlar yalnız CREATE metni (build.c:3026/4605) idi, bu turda dönüştürüldü. Modelsiz ikiliyle kalan farklar (ör. CREATE UNIQUE INDEX L=180/181: C geçer, Rust TOOBIG) yalnız nAlloc'ın ayırma sonrası değerine bağlı; Rust nAlloc'ı en küçük (szNew) tuttuğundan Rust C'den ya eşit ya daha erken reddeder.
+- Performans (opt-level 2 mikro ölçüm): vmprintf("%s constraint failed") 111 ns/op vs format! 39 ns; SQL printf döngüsü 8.38 s vs 8.51 s (gürültü içinde); başarısız INSERT döngüsü dev derlemede +%4.
+
+### Kapsam bulguları
+- Dönüştürülmedi: sqliters-core (txn.rs savepoint iletileri, blob.rs vdbeblob.c iletileri, attach), vdbe.c işlev/vtab hata iletileri, ext (fts3/fts5/rtree/dbstat) iletileri, `sqlite3_expanded_sql`, rename.rs `renameEditSql` zQuot/`%.*s` MPrintf'leri (alter.c:347,1393,2451,2930,3338), analyze.c:1780,1842,1974 (sqlite_stat SQL metinleri).
+- `%S`/`%T` hata ofseti kayıtları `%s` + ayrı Token ile yapılıyor.
+- Where-explain metinleri (SQLITE_MAX_LENGTH StrAccum'ları) L'ye bağlı değil.
+- Model yaması (ZZMODEL) geri alındı; scratchpad `ref-v/bin6-sqliters-model` ve `u3.py` (MODEL=1) yeniden üretir.
+
+### 11. tur doğrulama
+- `cargo test --workspace --no-fail-fast -j 4` (son kod commit'inden sonra, PATH cbin): 1666 geçti / 63 başarısız; başarısız isimler d26-cargo-fails.txt ile (sıralı tekil) aynı, yeni düşen ve düzelen yok.
+- Tcl (271 dosya listesi, koord-m8'e göre): insert4 95 -> 104 (C ile aynı), vtab_err 159 -> 147 (bellek-sayi, iki tarafta pass; C 3227). Başka fark yok (schema3/tkt-5d863f876e/tkt-fc62af4523 ilk koşuda "No such file" verdi: bin dizinine `testfixture` kopyalanmamıştı, düzenek hatası; kopyalanınca taban ile aynı). Ek: func*, printf*, quote, limit, e_expr/e_select/e_resolve son ikiliyle taban ile aynı.
+- CLI betikleri (`run-sql.sh`): taban ikiliyle aynı tsv (C'den eksik olanlar önceden de vardı: fkey08/09, if, misc00x).
+- Performans: bkz. yukarıda; ölçümler `benchmarks/`'a yazılmadı (yasak alan), ham sayılar bu notta.
+
+
+## 12. tur: kapalı envanter, bant kanıtı (C ayırıcı modeli), performans
+
+Ayrıntı: `docs/tasarim/uzunluk-siniri.md` §9.2 (kapalı tablo) ve §9.5 (aile başına bant sayıları).
+
+- Commit'ler: 69ddb0ff (işlev/SQL-exec/vtab hata iletileri `sqlite3VMPrintf`+L, `db_message`), 2d158ce7 (ATTACH, blob open, şema zSql, `sqlite3VdbeExpandSql`, iç içe trace), 2b60e111 (strftime, ALTER add/drop constraint/column, `sqlite_check_type`, renameEditSql zQuot), 812c5397 (DETACH `sqlite3_snprintf(128)`: C 127 baytta keser), 71b3dac7 (PRAGMA `-%T`, ANALYZE metni), 8db8f860 (quote ve group_concat StrAccum'da; printf/format/quote/strftime sonrası `n>=L` denetimi silindi), 559891ab (`%s` doğrudan ekleme, `sqlite3_snprintf` portu), ve docs commit'i.
+- Model düzeltmesi: C referansı `nAlloc = ROUND8(szNew)` (mem1.c boyut başlığı, gdb ile doğrulandı), lookaside yalnız DDL dışında. R22 modeli (glibc usable size) yanlıştı.
+- Bant kanıtı: u3 83 248 durum, modelli 0 fark / modelsiz 2825; limscan 9 ayar x 767 durum, modelli 0 / modelsiz 2-6 aile (yalnız n=L). Model altında kalan farklar band DEĞİLDİ ve düzeltildi (printf/group_concat sonradan denetimi, quote, strftime, DETACH kesmesi).
+- Performans (release, 3 tekrar, başka yük altında; 8e1835a9 -> HEAD): 100 bin başarısız INSERT betiği 4.29/4.33/4.21 s -> 4.14/4.20/4.17 s; 500 bin satırlık `printf('%s-%d-%5.2f')` döngüsü 1.15/1.16/1.13 s -> 1.14/1.15/1.16 s (gürültü içinde eşit). Kazanç: `%s` doğrudan ekleme (ara kopya yok), vmprintf("%s constraint failed") ~107 ns -> ~77 ns (mikro ölçüm; format! 33 ns). `benchmarks/`'a yazılmadı.
+
+### Kapsam bulguları (12. tur)
+- vdbe.c:8916 OP_VColumn iletisi: Rust vtab hatası `sContext.isError` ile `zErrMsg`'yi ayıramıyor, dönüştürülmedi.
+- main.c:4187 "no such table column: %s.%s": `table_column_metadata_in` (core lib.rs) L'ye erişmiyor; imza değişikliği y13 alanı. C'de TOOBIG'de ileti "SQL logic error" olur.
+- Ext SQL kurucuları (rtree.c:3523,3587,3770; geopoly.c:392,420,1294; fts5_storage.c:379; dbstat.c:801; completion.c:241,275): L'ye erişim için `VTabHostContext::limit_length()` gerekir.
+- vdbemem.c:1803/1915 (`valueFromFunction`, `sqlite3ValueFromExpr`) Rust'ta port edilmemiş.
+- alter.c:625 `sqlite_altertab_%s` Rust'ta `format!` (C'de L sonradan düşürülürse tanımsız).
+- ATTACH: "database %s is already in use" + TOOBIG'de C hiç hata kurmaz (rc==0); Rust aynı (attach.rs).
+
+### 12. tur doğrulama
+- Tcl (271 dosya listesi, son ikili, etiket ref-x-full): d26'ya göre yalnız iyileşme: insert4 (99/104 -> 104/104), tkt-fc62af4523 (4/6 -> 6/6); koord-m8'e göre ek olarak vtab_err 159 -> 147 (bellek-sayi, iki tarafta pass). Kötüleşen yok.
+- CLI betikleri (`run-sql.sh`, etiket ref-x-sql): d26-sql.tsv ve koord-m8-sql.tsv ile aynı.
+- `cargo test --workspace --no-fail-fast -j 4` (son kod commit'inden sonra): 1666 geçti / 63 başarısız; sıralı tekil başarısız isimler d26-cargo-fails.txt ile aynı.
+

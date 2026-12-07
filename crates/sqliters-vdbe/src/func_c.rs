@@ -504,7 +504,14 @@ pub(crate) fn eval_text_register(
             out.flags = MEM_STR;
         } else if name.eq_ignore_ascii_case("quote") || name.eq_ignore_ascii_case("unistr_quote") {
             let Some(bytes) = value_text_register(arg) else { return Some(Ok(out)); };
-            out.z = crate::printf::quote_text_bytes(&bytes, name.eq_ignore_ascii_case("unistr_quote"));
+            // func.c:1176/1321: "%Q"/"%#Q" in a StrAccum limited to SQLITE_LIMIT_LENGTH
+            let fmt: &[u8] = if name.eq_ignore_ascii_case("unistr_quote") { b"%#Q" } else { b"%Q" };
+            out.z = match crate::printf::sqlite_printf_limited(
+                fmt, &[Value::RawText(bytes.to_vec())], limit_length.max(0) as usize,
+            ) {
+                Ok(z) => z,
+                Err(_) => return Some(Err(too_big())),
+            };
             out.flags = MEM_STR;
         } else if name.eq_ignore_ascii_case("octet_length") {
             let zeroes = if arg.flags & MEM_ZERO != 0 { arg.n_zero.max(0) } else { 0 };
@@ -546,37 +553,35 @@ fn numeric_double(v: &Value) -> Option<f64> {
     }
 }
 
-/// The text of `quote(X)` / `unistr_quote(X)` (`sqlite3QuoteValue`).
-fn quote_value(v: &Value, escape: bool, enc: TextEncoding) -> Result<Vec<u8>> {
-    Ok(match v {
-        Value::Null => b"NULL".to_vec(),
-        Value::Integer(i) => i.to_string().into_bytes(),
+/// `quoteFunc` (func.c:1315-1324) with `sqlite3QuoteValue` (func.c:1146-1199): the literal is built in one `StrAccum`
+/// limited to `aLimit[SQLITE_LIMIT_LENGTH]` (`limit`); `sqlite3_result_str()` turns a TOOBIG accumulator into
+/// `sqlite3_result_error_toobig()`.
+pub(crate) fn quote_value(v: &Value, escape: bool, enc: TextEncoding, limit: usize) -> Result<Vec<u8>> {
+    use crate::printf::{StrAccum, str_vappendf};
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let _ = enc;
+    let mut str = StrAccum::new(0, limit);
+    match v {
+        Value::Null => str.append(b"NULL"),
+        Value::Integer(i) => str_vappendf(&mut str, b"%lld", &[Value::Integer(*i)]),
         // "%!0.17g": infinity is shown as 9.0e+999.
-        Value::Real(r) if r.is_infinite() => {
-            if *r > 0.0 {
-                b"9.0e+999".to_vec()
-            } else {
-                b"-9.0e+999".to_vec()
-            }
-        }
-        Value::Real(r) => sqliters_types::real_to_text(*r).into_bytes(),
+        Value::Real(r) => str_vappendf(&mut str, b"%!0.17g", &[Value::Real(*r)]),
         Value::Blob(b) => {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            let mut out = Vec::with_capacity(b.len() * 2 + 3);
-            out.extend_from_slice(b"X'");
-            for &c in b {
-                out.push(HEX[(c >> 4) as usize]);
-                out.push(HEX[(c & 0xf) as usize]);
+            // sqlite3StrAccumEnlarge(pStr, nBlob*2 + 4); if( pStr->accError==0 ){ write "X'...'" }
+            str.enlarge(b.len().saturating_mul(2).saturating_add(4));
+            if str.acc_error == 0 {
+                str.append(b"X'");
+                for &c in b {
+                    str.append(&[HEX[(c >> 4) as usize], HEX[(c & 0xf) as usize]]);
+                }
+                str.append(b"'");
             }
-            out.push(b'\'');
-            out
         }
         Value::Text(_) | Value::RawText(_) => {
-            let fmt: &[u8] = if escape { b"%#Q" } else { b"%Q" };
-            let _ = enc;
-            crate::printf::sqlite_printf(fmt, std::slice::from_ref(v)).map_err(|_| too_big())?
+            str_vappendf(&mut str, if escape { b"%#Q" } else { b"%Q" }, std::slice::from_ref(v));
         }
-    })
+    }
+    str.finish().map_err(|_| too_big())
 }
 
 /// `struct compareInfo` (func.c): how LIKE or GLOB compares.
@@ -1175,7 +1180,7 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
             unistr_bytes(&full, false).map(text_value)
         }
         "QUOTE" | "UNISTR_QUOTE" if args.len() == 1 => {
-            quote_value(&args[0], upper == "UNISTR_QUOTE", enc).map(text_value)
+            quote_value(&args[0], upper == "UNISTR_QUOTE", enc, usize::try_from(ctx.effective_length_limit()).unwrap_or(0)).map(text_value)
         }
         _ => return None,
     })

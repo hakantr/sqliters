@@ -2,6 +2,7 @@
 //! `sqlite3CodeVerifySchema`, `sqlite3BeginWriteOperation`, `sqlite3MayAbort`) and the
 //! transaction-control statements (BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE).
 
+use sqliters_vdbe::pf;
 use sqliters_vdbe::opcodes::*;
 use sqliters_vdbe::vdbeaux::{MakeReady, P4, Program};
 
@@ -351,7 +352,7 @@ pub fn sqlite3_src_list_append(p: &mut Parse, list: SrcListId, table: Option<&To
     let list = if list.is_null() { p.new_src(SrcList::default()) } else { list };
     // sqlite3SrcListEnlarge(): "too many FROM clause terms, max: %d"
     if p.src(list).a.len() as i32 >= SQLITE_MAX_SRCLIST {
-        p.error_msg(format!("too many FROM clause terms, max: {SQLITE_MAX_SRCLIST}"));
+        p.error_msgf("too many FROM clause terms, max: %s", &pf![SQLITE_MAX_SRCLIST]);
         return SrcListId::NULL;
     }
     let database = match database {
@@ -429,7 +430,7 @@ pub fn sqlite3_src_list_append_from_term(
         && let Some(ou) = on_using
         && (ou.p_on.nn() || ou.p_using.nn())
     {
-        p.error_msg(format!("a JOIN clause is required before {}", if ou.p_on.nn() { "ON" } else { "USING" }));
+        p.error_msgf("a JOIN clause is required before %s", &pf![if ou.p_on.nn() { "ON" } else { "USING" }]);
         return SrcListId::NULL;
     }
     let list = sqlite3_src_list_append(p, list, table, database);
@@ -619,36 +620,69 @@ pub fn sqlite3_halt_constraint(p: &mut Parse, err_code: i32, on_error: i32, p4: 
 /// `sqlite3UniqueConstraint(pParse, onError, pIdx)`: code an OP_Halt due to UNIQUE or
 /// PRIMARY KEY constraint violation.
 pub fn sqlite3_unique_constraint(p: &mut Parse, on_error: i32, idx: IndexId) {
+    use sqliters_vdbe::printf::{ACC_TOOBIG, StrAccum, str_vappendf};
     let tab = p.idx(idx).p_table;
-    let mut err = String::new();
+    // build.c:5635 sqlite3StrAccumInit(&errMsg, db, 0, 0, aLimit[SQLITE_LIMIT_LENGTH])
+    let mx = usize::try_from(p.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0);
+    let mut err = StrAccum::new(0, mx);
     if p.idx(idx).a_col_expr.nn() {
-        err.push_str(&format!("index '{}'", p.idx(idx).z_name));
+        // sqlite3_str_appendf(&errMsg, "index '%q'", pIdx->zName)
+        str_vappendf(&mut err, b"index '%q'", &sqliters_vdbe::pf![p.idx(idx).z_name]);
     } else {
         for j in 0..p.idx(idx).n_key_col as usize {
             let c = p.idx(idx).ai_column[j] as usize;
             if j != 0 {
-                err.push_str(", ");
+                err.append(b", ");
             }
-            err.push_str(&p.tab(tab).z_name);
-            err.push('.');
-            err.push_str(&p.tab(tab).a_col[c].z_cn_name);
+            err.append(p.tab(tab).z_name.as_bytes());
+            err.append(b".");
+            err.append(p.tab(tab).a_col[c].z_cn_name.as_bytes());
         }
     }
+    // build.c:5650 sqlite3StrAccumFinish(): NULL after SQLITE_TOOBIG (sqlite3StrAccumSetError() ->
+    // sqlite3ErrorToParser(), printf.c:140), so OP_Halt has no P4 text
+    let p4 = match err.finish() {
+        Ok(z) => P4::Dynamic(z),
+        Err(e) => {
+            if e == ACC_TOOBIG {
+                sqlite3_error_to_parser_toobig(p);
+            }
+            P4::NotUsed
+        }
+    };
     let code = if p.idx(idx).is_primary_key() { SQLITE_CONSTRAINT_PRIMARYKEY } else { SQLITE_CONSTRAINT_UNIQUE };
-    sqlite3_halt_constraint(p, code, on_error, P4::dynamic(&err), P5_ConstraintUnique);
+    sqlite3_halt_constraint(p, code, on_error, p4, P5_ConstraintUnique);
+}
+
+/// `sqlite3ErrorToParser(db, SQLITE_TOOBIG)` (util.c:280-286), called by `sqlite3StrAccumSetError()`
+/// (printf.c:140): a StrAccum rejected while the connection is parsing fails the parse.
+pub fn sqlite3_error_to_parser_toobig(p: &mut Parse) {
+    p.rc = SQLITE_TOOBIG;
+    p.n_err += 1;
+}
+
+/// `sqlite3MPrintf(db, "%s.%s", z1, z2)`.
+pub fn sqlite3_mprintf_s_dot_s(p: &mut Parse, z1: &str, z2: &str) -> Option<Vec<u8>> {
+    p.vmprintf("%s.%s", &sqliters_vdbe::pf![z1, z2])
 }
 
 /// `sqlite3RowidConstraint(pParse, onError, pTab)`: code an OP_Halt due to non-unique rowid.
 pub fn sqlite3_rowid_constraint(p: &mut Parse, on_error: i32, tab: TableId) {
-    let (msg, rc) = {
+    let (z_name, pk_col) = {
         let t = p.tab(tab);
-        if t.i_p_key >= 0 {
-            (format!("{}.{}", t.z_name, t.a_col[t.i_p_key as usize].z_cn_name), SQLITE_CONSTRAINT_PRIMARYKEY)
-        } else {
-            (format!("{}.rowid", t.z_name), SQLITE_CONSTRAINT_ROWID)
-        }
+        (t.z_name.clone(), if t.i_p_key >= 0 { Some(t.a_col[t.i_p_key as usize].z_cn_name.clone()) } else { None })
     };
-    sqlite3_halt_constraint(p, rc, on_error, P4::dynamic(&msg), P5_ConstraintUnique);
+    let (msg, rc) = match pk_col {
+        // sqlite3MPrintf(db, "%s.%s", pTab->zName, pTab->aCol[pTab->iPKey].zCnName)
+        Some(c) => (sqlite3_mprintf_s_dot_s(p, &z_name, &c), SQLITE_CONSTRAINT_PRIMARYKEY),
+        // sqlite3MPrintf(db, "%s.rowid", pTab->zName)
+        None => (p.vmprintf("%s.rowid", &sqliters_vdbe::pf![z_name]), SQLITE_CONSTRAINT_ROWID),
+    };
+    let p4 = match msg {
+        Some(z) => P4::Dynamic(z),
+        None => P4::NotUsed,
+    };
+    sqlite3_halt_constraint(p, rc, on_error, p4, P5_ConstraintUnique);
 }
 
 /// `sqlite3WritableSchema(db)`: true if PRAGMA writable_schema=ON and not defensive.

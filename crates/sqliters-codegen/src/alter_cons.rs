@@ -151,7 +151,7 @@ fn skip_create_table(z: &[u8]) -> Result<usize, FuncOutcome> {
 ///
 /// Given an input CREATE TABLE statement, return a revised CREATE TABLE statement with a
 /// constraint removed. `deferred_fk_pending`: `db->nDeferredCons>0 || db->nDeferredImmCons>0`.
-pub fn sqlite_drop_constraint(argv: &[FuncArg], deferred_fk_pending: bool) -> FuncOutcome {
+pub fn sqlite_drop_constraint(argv: &[FuncArg], deferred_fk_pending: bool, limit: usize) -> FuncOutcome {
     let Some(z_sql_s) = argv[0].text.as_deref() else {
         return FuncOutcome::Null;
     };
@@ -258,7 +258,12 @@ pub fn sqlite_drop_constraint(argv: &[FuncArg], deferred_fk_pending: bool) -> Fu
     // If the constraint has not been found it is an error.
     if i_end <= 0 {
         if let Some(z) = z_cons {
-            FuncOutcome::Error(format!("no such constraint: {z}"))
+            // errorMPrintf(ctx, "no such constraint: %s", zCons) (alter.c:2918, :1213-1225): TOOBIG is NULL,
+            // which is sqlite3_result_error_nomem()
+            match sqliters_vdbe::printf::sqlite3_vmprintf(b"no such constraint: %s", &sqliters_vdbe::pf![z], limit) {
+                Ok(b) => FuncOutcome::Error(String::from_utf8_lossy(&b).into_owned()),
+                Err(_) => FuncOutcome::ErrorCode(7),
+            }
         } else {
             // SQLite follows postgres in that a DROP NOT NULL on a column that is not NOT NULL
             // is not an error. So just return the original SQL here.
@@ -277,10 +282,16 @@ pub fn sqlite_drop_constraint(argv: &[FuncArg], deferred_fk_pending: bool) -> Fu
                 i_start -= 1;
             }
         }
-        let mut out = z_sql[..i_start].to_vec();
-        out.extend_from_slice(z_space.as_bytes());
-        out.extend_from_slice(&z_sql[i_end.min(z_sql.len())..]);
-        FuncOutcome::Text(String::from_utf8_lossy(&out).into_owned())
+        // alter.c:2930 zNew = sqlite3MPrintf(db, "%.*s%s%s", iStart, zSql, zSpace, &zSql[iEnd]);
+        // sqlite3_result_text(ctx, zNew, -1, SQLITE_DYNAMIC): a TOOBIG result is NULL, so the result is NULL
+        match sqliters_vdbe::printf::sqlite3_vmprintf(
+            b"%.*s%s%s",
+            &sqliters_vdbe::pf![i_start as i64, z_sql[..i_start.min(z_sql.len())].to_vec(), z_space, z_sql[i_end.min(z_sql.len())..].to_vec()],
+            limit,
+        ) {
+            Ok(out) => FuncOutcome::Text(String::from_utf8_lossy(&out).into_owned()),
+            Err(_) => FuncOutcome::Null,
+        }
     }
 }
 
@@ -291,7 +302,7 @@ pub fn sqlite_drop_constraint(argv: &[FuncArg], deferred_fk_pending: bool) -> Fu
 /// SQL is a CREATE TABLE statement. Return a modified version of SQL that adds CONSTRAINT-TEXT
 /// at the end of the ICOL-th column definition (the left-most column definition is 0; a
 /// negative ICOL adds a table constraint).
-pub fn sqlite_add_constraint(argv: &[FuncArg]) -> FuncOutcome {
+pub fn sqlite_add_constraint(argv: &[FuncArg], limit: usize) -> FuncOutcome {
     let z_sql_s = argv[0].text.clone().unwrap_or_default();
     let z_cons = argv[1].text.clone().unwrap_or_default();
     let i_col = argv[2].int as i32;
@@ -325,14 +336,22 @@ pub fn sqlite_add_constraint(argv: &[FuncArg]) -> FuncOutcome {
 
     i_off += get_whitespace(z_sql, i_off);
 
-    let mut out = z_sql[..i_off.min(z_sql.len())].to_vec();
+    // alter.c:2975-2979: pNew = sqlite3_str_new(db) (mxAlloc = LIMIT_LENGTH); append(zSql, iOff); append(","); appendf(" %s%s");
+    // sqlite3_result_str(ctx, pNew, SQLITE_FINISH): a TOOBIG accumulator is sqlite3_result_error_toobig()
+    let mut acc = sqliters_vdbe::printf::StrAccum::str_new(Some(limit));
+    acc.append(&z_sql[..i_off.min(z_sql.len())]);
     if i_col < 0 {
-        out.push(b',');
+        acc.append(b",");
     }
-    out.push(b' ');
-    out.extend_from_slice(z_cons.as_bytes());
-    out.extend_from_slice(&z_sql[i_off.min(z_sql.len())..]);
-    FuncOutcome::Text(String::from_utf8_lossy(&out).into_owned())
+    sqliters_vdbe::printf::str_vappendf(
+        &mut acc,
+        b" %s%s",
+        &sqliters_vdbe::pf![z_cons.as_bytes().to_vec(), z_sql[i_off.min(z_sql.len())..].to_vec()],
+    );
+    match acc.finish() {
+        Ok(out) => FuncOutcome::Text(String::from_utf8_lossy(&out).into_owned()),
+        Err(e) => FuncOutcome::ErrorCode(i32::from(e)),
+    }
 }
 
 /// `findConstraintFunc(ctx, NotUsed, argv)`: the internal SQL function

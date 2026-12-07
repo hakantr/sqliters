@@ -10,6 +10,8 @@
 //! functions, and the authorizer callbacks (`sqlite3AuthRead`, `sqlite3AuthCheck`): the
 //! engine authorizes the statement itself.
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use crate::callback::*;
 use crate::consts::*;
 use crate::expr::*;
@@ -582,11 +584,11 @@ fn lookup_name(p: &mut Parse, z_db: Option<String>, z_tab: Option<String>, right
                     let z_as = z_as.unwrap_or_default();
                     let orig = p.l(e_list).a[j].p_expr;
                     if (p.nc(nc).nc_flags & NC_AllowAgg) == 0 && p.e(orig).has(EP_Agg) {
-                        p.error_msg(format!("misuse of aliased aggregate {z_as}"));
+                        p.error_msgf("misuse of aliased aggregate %s", &pf![z_as]);
                         return WRC_Abort;
                     }
                     if p.e(orig).has(EP_Win) && ((p.nc(nc).nc_flags & NC_AllowWin) == 0 || nc != top_nc) {
-                        p.error_msg(format!("misuse of aliased window function {z_as}"));
+                        p.error_msgf("misuse of aliased window function %s", &pf![z_as]);
                         return WRC_Abort;
                     }
                     if sqlite3_expr_vector_size(p, orig) != 1 {
@@ -688,13 +690,13 @@ fn lookup_name(p: &mut Parse, z_db: Option<String>, z_tab: Option<String>, right
         if cnt != 1 {
             let z_err = if cnt == 0 { "no such column" } else { "ambiguous column name" };
             let msg = if let Some(zdb) = z_db.as_deref() {
-                format!("{}: {}.{}.{}", z_err, zdb, z_tab.as_deref().unwrap_or(""), z_col)
+                pfmsg("%s: %s.%s.%s", pf![z_err, zdb, z_tab.as_deref().unwrap_or(""), z_col])
             } else if let Some(ztab) = z_tab.as_deref() {
-                format!("{z_err}: {ztab}.{z_col}")
+                pfmsg("%s: %s.%s", pf![z_err, ztab, z_col])
             } else if cnt == 0 && p.e(right).has(EP_DblQuoted) {
-                format!("{z_err}: \"{z_col}\" - should this be a string literal in single-quotes?")
+                pfmsg("%s: \"%s\" - should this be a string literal in single-quotes?", pf![z_err, z_col])
             } else {
-                format!("{z_err}: {z_col}")
+                pfmsg("%s: %s", pf![z_err, z_col])
             };
             p.error_msg(msg);
             p.record_error_offset_of_expr(e);
@@ -777,7 +779,7 @@ fn not_valid_impl(p: &mut Parse, nc: NcId, z_msg: &str, e: ExprId, error: ExprId
     } else {
         "partial index WHERE clauses"
     };
-    p.error_msg(format!("{z_msg} prohibited in {z_in}"));
+    p.error_msgf("%s prohibited in %s", &pf![z_msg, z_in]);
     if e.nn() {
         p.em(e).op = TK_NULL;
     }
@@ -1002,10 +1004,7 @@ fn resolve_expr_step(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
                             let prob = expr_probability(p, a1);
                             p.em(e).i_table = prob;
                             if prob < 0 {
-                                let msg = format!(
-                                    "second argument to {}() must be a constant between 0.0 and 1.0",
-                                    p.e(e).tok()
-                                );
+                                let msg = pfmsg("second argument to %s() must be a constant between 0.0 and 1.0", pf![p.e(e).tok()]);
                                 p.error_msg_expr(msg, e);
                                 p.ncm(nc).n_nc_err += 1;
                             }
@@ -1032,7 +1031,7 @@ fn resolve_expr_step(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
                         );
                         if auth != SQLITE_OK {
                             if auth == crate::auth::SQLITE_DENY {
-                                let msg = format!("not authorized to use function: {}", p.e(e).tok());
+                                let msg = pfmsg("not authorized to use function: %s", pf![p.e(e).tok()]);
                                 p.error_msg_expr(msg, e);
                                 p.ncm(nc).n_nc_err += 1;
                             }
@@ -1092,7 +1091,7 @@ fn resolve_expr_step(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
             if !p.in_rename_object() {
                 let d_is_window = def.as_ref().is_some_and(|d| (d.func_flags & SQLITE_FUNC_WINDOW) != 0);
                 if def.as_ref().is_some_and(|d| !d.x_value) && p_win.nn() {
-                    let msg = format!("{}() may not be used as a window function", p.e(e).tok());
+                    let msg = pfmsg("%s() may not be used as a window function", pf![p.e(e).tok()]);
                     p.error_msg_expr(msg, e);
                     p.ncm(nc).n_nc_err += 1;
                 } else if (is_agg && (p.nc(nc).nc_flags & NC_AllowAgg) == 0)
@@ -1100,7 +1099,7 @@ fn resolve_expr_step(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
                     || (is_agg && p_win.nn() && (p.nc(nc).nc_flags & NC_AllowWin) == 0)
                 {
                     let z_type = if d_is_window || p_win.nn() { "window" } else { "aggregate" };
-                    let msg = format!("misuse of {} function {}()", z_type, p.e(e).tok());
+                    let msg = pfmsg("misuse of %s function %s()", pf![z_type, p.e(e).tok()]);
                     p.error_msg_expr(msg, e);
                     p.ncm(nc).n_nc_err += 1;
                     is_agg = false;
@@ -1108,15 +1107,15 @@ fn resolve_expr_step(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
                     // Suppress "no such function" errors when reading the sqlite_schema table.
                     // Except, do raise the error if init.busy is 2, meaning the schema parse is
                     // due to an ALTER TABLE, and the function is an internal-use-only function.
-                    let msg = format!("no such function: {}", p.e(e).tok());
+                    let msg = pfmsg("no such function: %s", pf![p.e(e).tok()]);
                     p.error_msg_expr(msg, e);
                     p.ncm(nc).n_nc_err += 1;
                 } else if wrong_num_args {
-                    let msg = format!("wrong number of arguments to function {}()", p.e(e).tok());
+                    let msg = pfmsg("wrong number of arguments to function %s()", pf![p.e(e).tok()]);
                     p.error_msg_expr(msg, e);
                     p.ncm(nc).n_nc_err += 1;
                 } else if !is_agg && p.e(e).has(EP_WinFunc) {
-                    let msg = format!("FILTER may not be used with non-aggregate {}()", p.e(e).tok());
+                    let msg = pfmsg("FILTER may not be used with non-aggregate %s()", pf![p.e(e).tok()]);
                     p.error_msg_expr(msg, e);
                     p.ncm(nc).n_nc_err += 1;
                 } else if !is_agg && p.e(e).p_left.nn() {
@@ -1312,12 +1311,7 @@ fn ordinal(i: i32) -> String {
 /// `resolveOutOfRangeError(pParse, zType, i, mx, pError)`: generate an ORDER BY or GROUP BY
 /// term out-of-range error.
 fn resolve_out_of_range_error(p: &mut Parse, z_type: &str, i: i32, mx: i32, error: ExprId) {
-    p.error_msg(format!(
-        "{} {} BY term out of range - should be between 1 and {}",
-        ordinal(i),
-        z_type,
-        mx
-    ));
+    p.error_msgf("%s %s BY term out of range - should be between 1 and %s", &pf![ordinal(i), z_type, mx]);
     p.record_error_offset_of_expr(error);
 }
 
@@ -1433,10 +1427,7 @@ fn resolve_compound_order_by(p: &mut Parse, select: SelectId) -> i32 {
     }
     for i in 0..p.l(order_by).a.len() {
         if !p.l(order_by).a[i].done {
-            p.error_msg(format!(
-                "{} ORDER BY term does not match any column in the result set",
-                ordinal(i as i32 + 1)
-            ));
+            p.error_msgf("%s ORDER BY term does not match any column in the result set", &pf![ordinal(i as i32 + 1)]);
             return 1;
         }
     }
@@ -1454,7 +1445,7 @@ pub fn sqlite3_resolve_order_group_by(p: &mut Parse, select: SelectId, order_by:
         return 0;
     }
     if p.l(order_by).n_expr() > p.db.a_limit[SQLITE_LIMIT_COLUMN as usize] {
-        p.error_msg(format!("too many terms in {z_type} BY clause"));
+        p.error_msgf("too many terms in %s BY clause", &pf![z_type]);
         return 1;
     }
     let e_list = p.s(select).p_e_list;

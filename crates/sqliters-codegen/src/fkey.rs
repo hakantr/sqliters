@@ -3,6 +3,8 @@
 //! `sqlite3FkRequired`, `fkActionTrigger`, `sqlite3FkActions`). A foreign key is named by
 //! its child table (`FKey.pFrom`) and its index in that table's `p_fkey` list.
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use sqliters_vdbe::opcodes::*;
 use sqliters_vdbe::vdbeaux::P4;
 
@@ -148,7 +150,7 @@ pub fn sqlite3_fk_locate_index(p: &mut Parse, parent: TableId, f: FkRef, want_ai
 
     if found.is_null() {
         if !p.disable_triggers {
-            let msg = format!("foreign key mismatch - \"{}\" referencing \"{}\"", p.tab(f.0).z_name, fkey.z_to);
+            let msg = pfmsg("foreign key mismatch - \"%s\" referencing \"%s\"", pf![p.tab(f.0).z_name, fkey.z_to]);
             p.error_msg(msg);
         }
         return Err(());

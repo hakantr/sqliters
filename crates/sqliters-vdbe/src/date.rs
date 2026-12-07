@@ -12,7 +12,7 @@ use std::cell::Cell;
 use sqliters_types::{ErrorCode, Result, SqliteError, TextEncoding, Value};
 
 use crate::functions::VmRuntimeContext;
-use crate::printf::sqlite_printf;
+use crate::printf::{StrAccum, sqlite_printf, str_vappendf};
 
 thread_local! {
     /// `sqlite3GlobalConfig.bLocaltimeFault` (0, 1 or 2; 2 also installs the testfixture's
@@ -58,11 +58,13 @@ pub struct DateCtx<'a> {
     /// column" or "an index".
     pure_location: Option<&'a str>,
     error: Option<String>,
+    /// `sqlite3_result_error_toobig()`
+    toobig: bool,
 }
 
 impl<'a> DateCtx<'a> {
     pub fn new(rt: &'a VmRuntimeContext, func: &'a str, pure_location: Option<&'a str>) -> Self {
-        Self { rt, func, pure_location, error: None }
+        Self { rt, func, pure_location, error: None, toobig: false }
     }
 
     /// `sqlite3NotPureFunc(pCtx)`: false (with the error result set) when the function runs
@@ -87,6 +89,7 @@ impl<'a> DateCtx<'a> {
     fn finish(self, v: Value) -> Result<Value> {
         match self.error {
             Some(msg) => Err(SqliteError::new(ErrorCode::Error, msg)),
+            None if self.toobig => Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big")),
             None => Ok(v),
         }
     }
@@ -1256,12 +1259,17 @@ fn days_after_sunday(p_date: &DateTime) -> i32 {
 
 /// `appendYear(pStr, Y)` (trunk cc269bf): the year as at least 4 digits, preceded by "-" if
 /// negative, as date() and datetime() show it.
-fn append_year(out: &mut Vec<u8>, Y: i32) {
+fn append_year_acc(out: &mut StrAccum, Y: i32) {
     if Y < 0 {
-        appendf(out, "-%04d", &[Value::Integer(-i64::from(Y))]);
+        appendf_acc(out, "-%04d", &[Value::Integer(-i64::from(Y))]);
     } else {
-        appendf(out, "%04d", &[Value::Integer(i64::from(Y))]);
+        appendf_acc(out, "%04d", &[Value::Integer(i64::from(Y))]);
     }
+}
+
+/// `sqlite3_str_appendf(pRes, fmt, ...)` on an accumulator
+fn appendf_acc(out: &mut StrAccum, fmt: &str, args: &[Value]) {
+    str_vappendf(out, fmt.as_bytes(), args);
 }
 
 /// `strftime(FORMAT, TIMESTRING, MOD, MOD, ...)`
@@ -1275,7 +1283,8 @@ fn strftime_func(ctx: &mut DateCtx, argv: &[Value]) -> Value {
     if is_date(ctx, &argv[1..], &mut x) {
         return Value::Null;
     }
-    let mut p_res: Vec<u8> = Vec::new();
+    // date.c:1544 `pRes = sqlite3_str_new(db)`: mxAlloc = aLimit[SQLITE_LIMIT_LENGTH]
+    let mut p_res = StrAccum::str_new(Some(usize::try_from(ctx.rt.effective_length_limit()).unwrap_or(0)));
     let int = |v: i32| Value::Integer(i64::from(v));
 
     compute_jd(&mut x);
@@ -1288,24 +1297,24 @@ fn strftime_func(ctx: &mut DateCtx, argv: &[Value]) -> Value {
             continue;
         }
         if j < i {
-            p_res.extend_from_slice(&z_fmt[j..i]);
+            p_res.append(&z_fmt[j..i]);
         }
         i += 1;
         j = i + 1;
         let cf = at(&z_fmt, i);
         match cf {
-            b'd' | b'e' => appendf(&mut p_res, if cf == b'd' { "%02d" } else { "%2d" }, &[int(x.D)]),
+            b'd' | b'e' => appendf_acc(&mut p_res, if cf == b'd' { "%02d" } else { "%2d" }, &[int(x.D)]),
             b'f' => {
                 // Fractional seconds. (Non-standard)
                 let mut s = x.s;
                 if s > 59.999 {
                     s = 59.999;
                 }
-                appendf(&mut p_res, "%06.3f", &[Value::real(s)]);
+                appendf_acc(&mut p_res, "%06.3f", &[Value::real(s)]);
             }
             b'F' => {
-                append_year(&mut p_res, x.Y);
-                appendf(&mut p_res, "-%02d-%02d", &[int(x.M), int(x.D)]);
+                append_year_acc(&mut p_res, x.Y);
+                appendf_acc(&mut p_res, "-%02d-%02d", &[int(x.M), int(x.D)]);
             }
             b'G' | b'g' => {
                 let mut y = x;
@@ -1314,12 +1323,12 @@ fn strftime_func(ctx: &mut DateCtx, argv: &[Value]) -> Value {
                 y.validYMD = false;
                 compute_ymd(&mut y);
                 if cf == b'g' {
-                    appendf(&mut p_res, "%02d", &[int((if y.Y < 0 { -y.Y } else { y.Y }) % 100)]);
+                    appendf_acc(&mut p_res, "%02d", &[int((if y.Y < 0 { -y.Y } else { y.Y }) % 100)]);
                 } else {
-                    append_year(&mut p_res, y.Y);
+                    append_year_acc(&mut p_res, y.Y);
                 }
             }
-            b'H' | b'k' => appendf(&mut p_res, if cf == b'H' { "%02d" } else { "%2d" }, &[int(x.h)]),
+            b'H' | b'k' => appendf_acc(&mut p_res, if cf == b'H' { "%02d" } else { "%2d" }, &[int(x.h)]),
             b'I' | b'l' => {
                 let mut h = x.h;
                 if h > 12 {
@@ -1328,47 +1337,47 @@ fn strftime_func(ctx: &mut DateCtx, argv: &[Value]) -> Value {
                 if h == 0 {
                     h = 12;
                 }
-                appendf(&mut p_res, if cf == b'I' { "%02d" } else { "%2d" }, &[int(h)]);
+                appendf_acc(&mut p_res, if cf == b'I' { "%02d" } else { "%2d" }, &[int(h)]);
             }
             b'j' => {
                 // Day of year. Jan01==1, Jan02==2, and so forth
-                appendf(&mut p_res, "%03d", &[int(days_after_jan01(&x) + 1)]);
+                appendf_acc(&mut p_res, "%03d", &[int(days_after_jan01(&x) + 1)]);
             }
             b'J' => {
                 // Julian day number. (Non-standard)
-                appendf(&mut p_res, "%.16g", &[Value::real(x.iJD as f64 / 86_400_000.0)]);
+                appendf_acc(&mut p_res, "%.16g", &[Value::real(x.iJD as f64 / 86_400_000.0)]);
             }
-            b'm' => appendf(&mut p_res, "%02d", &[int(x.M)]),
-            b'M' => appendf(&mut p_res, "%02d", &[int(x.m)]),
+            b'm' => appendf_acc(&mut p_res, "%02d", &[int(x.M)]),
+            b'M' => appendf_acc(&mut p_res, "%02d", &[int(x.m)]),
             b'p' | b'P' => {
                 if x.h >= 12 {
-                    p_res.extend_from_slice(if cf == b'p' { b"PM" } else { b"pm" });
+                    p_res.append(if cf == b'p' { b"PM" } else { b"pm" });
                 } else {
-                    p_res.extend_from_slice(if cf == b'p' { b"AM" } else { b"am" });
+                    p_res.append(if cf == b'p' { b"AM" } else { b"am" });
                 }
             }
-            b'R' => appendf(&mut p_res, "%02d:%02d", &[int(x.h), int(x.m)]),
+            b'R' => appendf_acc(&mut p_res, "%02d:%02d", &[int(x.h), int(x.m)]),
             b's' => {
                 if x.useSubsec {
-                    appendf(&mut p_res, "%.3f", &[Value::real((x.iJD - 21_086_676 * 10_000_000) as f64 / 1000.0)]);
+                    appendf_acc(&mut p_res, "%.3f", &[Value::real((x.iJD - 21_086_676 * 10_000_000) as f64 / 1000.0)]);
                 } else {
                     let i_s = x.iJD / 1000 - 21_086_676 * 10_000;
-                    appendf(&mut p_res, "%lld", &[Value::Integer(i_s)]);
+                    appendf_acc(&mut p_res, "%lld", &[Value::Integer(i_s)]);
                 }
             }
-            b'S' => appendf(&mut p_res, "%02d", &[int(x.s as i32)]),
-            b'T' => appendf(&mut p_res, "%02d:%02d:%02d", &[int(x.h), int(x.m), int(x.s as i32)]),
+            b'S' => appendf_acc(&mut p_res, "%02d", &[int(x.s as i32)]),
+            b'T' => appendf_acc(&mut p_res, "%02d:%02d:%02d", &[int(x.h), int(x.m), int(x.s as i32)]),
             b'u' | b'w' => {
                 // Day of week. %u: 1 to 7, Monday==1, Sunday==7; %w: 0 to 6, Sunday==0
                 let mut c = (days_after_sunday(&x) as u8).wrapping_add(b'0');
                 if c == b'0' && cf == b'u' {
                     c = b'7';
                 }
-                p_res.push(c);
+                p_res.append(&[c]);
             }
             b'U' => {
                 // Week num. 00-53. First Sun of the year is week 01
-                appendf(&mut p_res, "%02d", &[int((days_after_jan01(&x) - days_after_sunday(&x) + 7) / 7)]);
+                appendf_acc(&mut p_res, "%02d", &[int((days_after_jan01(&x) - days_after_sunday(&x) + 7) / 7)]);
             }
             b'V' => {
                 // Week num. 01-53. First week with a Thur is week 01
@@ -1377,22 +1386,29 @@ fn strftime_func(ctx: &mut DateCtx, argv: &[Value]) -> Value {
                 y.iJD += i64::from(3 - days_after_monday(&x)) * 86_400_000;
                 y.validYMD = false;
                 compute_ymd(&mut y);
-                appendf(&mut p_res, "%02d", &[int(days_after_jan01(&y) / 7 + 1)]);
+                appendf_acc(&mut p_res, "%02d", &[int(days_after_jan01(&y) / 7 + 1)]);
             }
             b'W' => {
                 // Week num. 00-53. First Mon of the year is week 01
-                appendf(&mut p_res, "%02d", &[int((days_after_jan01(&x) - days_after_monday(&x) + 7) / 7)]);
+                appendf_acc(&mut p_res, "%02d", &[int((days_after_jan01(&x) - days_after_monday(&x) + 7) / 7)]);
             }
-            b'Y' => append_year(&mut p_res, x.Y),
-            b'%' => p_res.push(b'%'),
+            b'Y' => append_year_acc(&mut p_res, x.Y),
+            b'%' => p_res.append(b"%"),
             _ => return Value::Null,
         }
         i += 1;
     }
     if j < i {
-        p_res.extend_from_slice(&z_fmt[j..i]);
+        p_res.append(&z_fmt[j..i]);
     }
-    text(p_res)
+    // sqlite3_result_str(context, pRes, SQLITE_FINISH): accError TOOBIG is sqlite3_result_error_toobig()
+    match p_res.finish() {
+        Ok(b) => text(b),
+        Err(_) => {
+            ctx.toobig = true;
+            Value::Null
+        }
+    }
 }
 
 /// `timediff(DATE1, DATE2)`: the amount of time that must be added to DATE2 in order to

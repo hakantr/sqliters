@@ -13,6 +13,18 @@ use crate::{Connection, ConnectionShared, HandleId, HandleKind, PendingDrop, Sch
 
 /// Returns `true` if `name` is a built-in eponymous virtual table name in SQLite 3.54.1
 /// (`pragma_*`, `json_each`, `json_tree`, `generate_series`, `sqlite_dbpage`, `dbstat`).
+/// `sqlite3ErrorMsg(&sParse, fmt, ...)` / `sqlite3MPrintf(db, fmt, ...)` of `sqlite3_blob_open()` (vdbeblob.c:177-217),
+/// then `sqlite3ErrorWithMsg(db, rc, zErr ? "%s" : 0, zErr)` (vdbeblob.c:373): the text goes through
+/// `sqlite3VMPrintf()` under `aLimit[SQLITE_LIMIT_LENGTH]`; a TOOBIG result is NULL and the error text is
+/// `sqlite3ErrStr(SQLITE_ERROR)`. The `%s` of the second call can only fail where the first did.
+fn blob_msg(inner: &crate::ConnectionInner, fmt: &[u8], args: &[&str]) -> SqliteError {
+    let args: Vec<sqliters_types::Value> = args.iter().map(|a| sqliters_types::Value::RawText(a.as_bytes().to_vec())).collect();
+    SqliteError::new(
+        ErrorCode::Error,
+        sqliters_vdbe::printf::db_message(fmt, &args, inner.runtime.effective_length_limit(), ErrorCode::Error),
+    )
+}
+
 fn is_eponymous_vtab_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("pragma_")
@@ -103,19 +115,13 @@ impl Blob {
         if let Some(ref s) = qname.schema
             && inner.db_set.find_db_id(s).is_none()
         {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("no such table: {s}.{table_name}"),
-            ));
+            return Err(blob_msg(inner, b"no such table: %s.%s", &[s, table_name]));
         }
 
         // Resolve `(db_name, table_name)` across `db_set` (`sqlite3LocateTable` in `vdbeblob.c:162-194`).
         let (db_id, tbl) = match inner.db_set.find_relation_in_set(&qname)? {
             Some((_, ResolvedRelation::View(_))) => {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("cannot open view: {table_name}"),
-                ));
+                return Err(blob_msg(inner, b"cannot open view: %s", &[table_name]));
             }
             Some((id, ResolvedRelation::Table(t))) => (id, *t),
             None => {
@@ -125,46 +131,31 @@ impl Blob {
                         && slot.schema.find_virtual_table(table_name).is_some()
                 });
                 if declared_vtab || is_eponymous_vtab_name(table_name) {
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
-                        format!("cannot open virtual table: {table_name}"),
-                    ));
+                    return Err(blob_msg(inner, b"cannot open virtual table: %s", &[table_name]));
                 }
-                let full_name = if db_name.is_empty() {
-                    table_name.to_owned()
+                // sqlite3LocateTable() (build.c:`"no such table: %s.%s"` / `"no such table: %s"`)
+                return Err(if db_name.is_empty() {
+                    blob_msg(inner, b"no such table: %s", &[table_name])
                 } else {
-                    format!("{db_name}.{table_name}")
-                };
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("no such table: {full_name}"),
-                ));
+                    blob_msg(inner, b"no such table: %s.%s", &[db_name, table_name])
+                });
             }
         };
 
         // Virtual table check (`IsVirtual(pTab)` in `vdbeblob.c:163-166`).
         let raw_upper = tbl.raw_sql.trim_start().to_ascii_uppercase();
         if raw_upper.starts_with("CREATE VIRTUAL TABLE") {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("cannot open virtual table: {table_name}"),
-            ));
+            return Err(blob_msg(inner, b"cannot open virtual table: %s", &[table_name]));
         }
 
         // `WITHOUT ROWID` check (`!HasRowid(pTab)` in `vdbeblob.c:167-170`).
         if tbl.without_rowid {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("cannot open table without rowid: {table_name}"),
-            ));
+            return Err(blob_msg(inner, b"cannot open table without rowid: %s", &[table_name]));
         }
 
         // Generated column check (`(pTab->tabFlags & TF_HasGenerated) != 0` in `vdbeblob.c:171-175`).
         if tbl.columns.iter().any(|c| c.generated.is_some()) {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("cannot open table with generated columns: {table_name}"),
-            ));
+            return Err(blob_msg(inner, b"cannot open table with generated columns: %s", &[table_name]));
         }
 
         // Ensure `"temp"` is open if targeting `"temp"` (`vdbeblob.c:183-184`).
@@ -176,10 +167,8 @@ impl Blob {
 
         // Locate target column (`sqlite3ColumnIndex(pTab, zColumn)` in `vdbeblob.c:199-206`).
         let Some((col_idx, col_schema)) = tbl.find_column(column_name) else {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("no such column: \"{column_name}\""),
-            ));
+            // vdbeblob.c:217 sqlite3MPrintf(db, "no such column: \"%s\"", zColumn)
+            return Err(blob_msg(inner, b"no such column: \"%s\"", &[column_name]));
         };
         let canonical_col_name = col_schema.name.clone();
 

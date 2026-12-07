@@ -4,12 +4,14 @@
 //! (`sqlite_rename_table()`, …) that the nested statements below call; only the statements
 //! themselves are coded here.
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use sqliters_vdbe::opcodes::*;
 use sqliters_vdbe::vdbeaux::P4;
 
 use crate::build::*;
 use crate::consts::*;
-use crate::ddl::{LEGACY_SCHEMA_TABLE, pf_big_q, pf_q, pf_w, sqlite3_nested_parse};
+use crate::ddl::sqlite3_nested_parse;
 use crate::sqliteint::*;
 use crate::tk::*;
 use sqliters_types::Value;
@@ -32,7 +34,7 @@ fn is_alterable_table(p: &mut Parse, tab: TableId) -> bool {
         || ((t.tab_flags & TF_Shadow) != 0 && crate::ddl::sqlite3_read_only_shadow_tables(p))
     {
         let n = p.tab(tab).z_name.clone();
-        p.error_msg(format!("table {n} may not be altered"));
+        p.error_msgf("table %s may not be altered", &pf![n]);
         return true;
     }
     false
@@ -44,27 +46,9 @@ fn is_alterable_table(p: &mut Parse, tab: TableId) -> bool {
 /// that the schemas are valid.
 fn rename_test_schema(p: &mut Parse, z_db: &str, b_temp: bool, z_when: &str, b_no_dqs: i32) {
     p.col_names_set = true;
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "SELECT 1 FROM \"{}\".{LEGACY_SCHEMA_TABLE} WHERE name NOT LIKE 'sqliteX_%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%' AND sqlite_rename_test({}, sql, type, name, {}, {}, {})=NULL ",
-            pf_w(z_db),
-            pf_big_q(Some(z_db)),
-            b_temp as i32,
-            pf_big_q(Some(z_when)),
-            b_no_dqs
-        ),
-    );
+    sqlite3_nested_parse(p, "SELECT 1 FROM \"%w\".sqlite_master WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%%' AND sqlite_rename_test(%Q, sql, type, name, %d, %Q, %d)=NULL ", &pf![z_db, z_db, b_temp as i32, z_when, b_no_dqs]);
     if !b_temp {
-        sqlite3_nested_parse(
-            p,
-            format!(
-                "SELECT 1 FROM temp.{LEGACY_SCHEMA_TABLE} WHERE name NOT LIKE 'sqliteX_%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%' AND sqlite_rename_test({}, sql, type, name, 1, {}, {})=NULL ",
-                pf_big_q(Some(z_db)),
-                pf_big_q(Some(z_when)),
-                b_no_dqs
-            ),
-        );
+        sqlite3_nested_parse(p, "SELECT 1 FROM temp.sqlite_master WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%%' AND sqlite_rename_test(%Q, sql, type, name, 1, %Q, %d)=NULL ", &pf![z_db, z_when, b_no_dqs]);
     }
 }
 
@@ -72,21 +56,9 @@ fn rename_test_schema(p: &mut Parse, z_db: &str, b_temp: bool, z_when: &str, b_n
 /// strings (other than identifiers) in the schema of database zDb (and of "temp" unless
 /// bTemp) with single-quoted strings.
 fn rename_fix_quotes(p: &mut Parse, z_db: &str, b_temp: bool) {
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "UPDATE \"{}\".{LEGACY_SCHEMA_TABLE} SET sql = sqlite_rename_quotefix({}, sql)WHERE name NOT LIKE 'sqliteX_%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%'",
-            pf_w(z_db),
-            pf_big_q(Some(z_db))
-        ),
-    );
+    sqlite3_nested_parse(p, "UPDATE \"%w\".sqlite_master SET sql = sqlite_rename_quotefix(%Q, sql)WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%%'", &pf![z_db, z_db]);
     if !b_temp {
-        sqlite3_nested_parse(
-            p,
-            format!(
-                "UPDATE temp.{LEGACY_SCHEMA_TABLE} SET sql = sqlite_rename_quotefix('temp', sql)WHERE name NOT LIKE 'sqliteX_%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%'"
-            ),
-        );
+        sqlite3_nested_parse(p, "UPDATE temp.sqlite_master SET sql = sqlite_rename_quotefix('temp', sql)WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%%'", &pf![]);
     }
 }
 
@@ -129,9 +101,7 @@ pub fn sqlite3_alter_rename_table(p: &mut Parse, src: SrcListId, name: &Token) {
         || crate::build_tab::sqlite3_find_index(p, &z_name, Some(&z_db)).nn()
         || crate::vtab::sqlite3_is_shadow_table_of(p, tab, &z_name)
     {
-        p.error_msg(format!(
-            "there is already another table or index with this name: {z_name}"
-        ));
+        p.error_msgf("there is already another table or index with this name: %s", &pf![z_name]);
         return;
     }
 
@@ -145,7 +115,7 @@ pub fn sqlite3_alter_rename_table(p: &mut Parse, src: SrcListId, name: &Token) {
     }
     if p.tab(tab).is_view() {
         let n = p.tab(tab).z_name.clone();
-        p.error_msg(format!("view {n} may not be altered"));
+        p.error_msgf("view %s may not be altered", &pf![n]);
         return;
     }
     // Invoke the authorization callback.
@@ -184,45 +154,19 @@ pub fn sqlite3_alter_rename_table(p: &mut Parse, src: SrcListId, name: &Token) {
 
     // Rewrite all CREATE TABLE, INDEX, TRIGGER or VIEW statements in the schema to use the
     // new table name, and update the tbl_name and name columns as required.
-    let (q_db, q_tab, q_name) = (pf_big_q(Some(&z_db)), pf_big_q(Some(&z_tab_name)), pf_big_q(Some(&z_name)));
     let is_temp = (i_db == 1) as i32;
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "UPDATE \"{}\".{LEGACY_SCHEMA_TABLE} SET sql = CASE WHEN type='index' AND name LIKE 'sqliteX_autoindex%' ESCAPE 'X' THEN sql ELSE sqlite_rename_table({q_db}, type, name, sql, {q_tab}, {q_name}, {is_temp}) END, tbl_name = CASE WHEN tbl_name={q_tab} COLLATE nocase AND (type!='trigger' OR {is_temp}=0 OR   sqlite_rename_test({q_db}, sql, type, name, 1, 'after rename', 0)) THEN {q_name} ELSE tbl_name END, name = CASE WHEN type='table' AND tbl_name={q_tab} COLLATE nocase THEN {q_name} WHEN type='index' AND name LIKE 'sqliteX_autoindex%' ESCAPE 'X' THEN 'sqlite_autoindex_' || {q_name} || substr(name,{n_tab_name}+18) ELSE name END WHERE (type!='index' OR tbl_name={q_tab} COLLATE nocase) AND (name NOT LIKE 'sqliteX_%' ESCAPE 'X' OR (type='index' AND name LIKE 'sqliteX_autoindex%' ESCAPE 'X'))",
-            pf_w(&z_db),
-        ),
-    );
+    sqlite3_nested_parse(p, "UPDATE \"%w\".sqlite_master SET sql = CASE WHEN type='index' AND name LIKE 'sqliteX_autoindex%%' ESCAPE 'X' THEN sql ELSE sqlite_rename_table(%Q, type, name, sql, %Q, %Q, %d) END, tbl_name = CASE WHEN tbl_name=%Q COLLATE nocase AND (type!='trigger' OR %d=0 OR   sqlite_rename_test(%Q, sql, type, name, 1, 'after rename', 0)) THEN %Q ELSE tbl_name END, name = CASE WHEN type='table' AND tbl_name=%Q COLLATE nocase THEN %Q WHEN type='index' AND name LIKE 'sqliteX_autoindex%%' ESCAPE 'X' THEN 'sqlite_autoindex_' || %Q || substr(name,%d+18) ELSE name END WHERE (type!='index' OR tbl_name=%Q COLLATE nocase) AND (name NOT LIKE 'sqliteX_%%' ESCAPE 'X' OR (type='index' AND name LIKE 'sqliteX_autoindex%%' ESCAPE 'X'))", &pf![z_db, z_db, z_tab_name, z_name, is_temp, z_tab_name, is_temp, z_db, z_name, z_tab_name, z_name, z_name, n_tab_name, z_tab_name]);
 
     // If the sqlite_sequence table exists in this database, then update it with the new
     // table name.
     if crate::schema::sqlite3_find_table(p, "sqlite_sequence", Some(&z_db)).nn() {
-        sqlite3_nested_parse(
-            p,
-            format!(
-                "UPDATE \"{}\".sqlite_sequence set name = {} WHERE name = {}",
-                pf_w(&z_db),
-                pf_big_q(Some(&z_name)),
-                pf_big_q(Some(&z_tab_name))
-            ),
-        );
+        sqlite3_nested_parse(p, "UPDATE \"%w\".sqlite_sequence set name = %Q WHERE name = %Q", &pf![z_db, z_name, z_tab_name]);
     }
 
     // If the table being renamed is not itself part of the temp database, edit view and
     // trigger definitions within the temp database as required.
     if i_db != 1 {
-        sqlite3_nested_parse(
-            p,
-            format!(
-                "UPDATE sqlite_temp_schema SET sql = sqlite_rename_table({}, type, name, sql, {}, {}, 1), tbl_name = CASE WHEN tbl_name={} COLLATE nocase AND   sqlite_rename_test({}, sql, type, name, 1, 'after rename', 0) THEN {} ELSE tbl_name END WHERE type IN ('view', 'trigger')",
-                pf_big_q(Some(&z_db)),
-                pf_big_q(Some(&z_tab_name)),
-                pf_big_q(Some(&z_name)),
-                pf_big_q(Some(&z_tab_name)),
-                pf_big_q(Some(&z_db)),
-                pf_big_q(Some(&z_name)),
-            ),
-        );
+        sqlite3_nested_parse(p, "UPDATE sqlite_temp_schema SET sql = sqlite_rename_table(%Q, type, name, sql, %Q, %Q, 1), tbl_name = CASE WHEN tbl_name=%Q COLLATE nocase AND   sqlite_rename_test(%Q, sql, type, name, 1, 'after rename', 0) THEN %Q ELSE tbl_name END WHERE type IN ('view', 'trigger')", &pf![z_db, z_tab_name, z_name, z_tab_name, z_db, z_name]);
     }
 
     // If this is a virtual table, invoke the xRename() function if one is defined. The
@@ -251,22 +195,14 @@ pub fn sqlite3_alter_rename_table(p: &mut Parse, src: SrcListId, name: &Token) {
 /// `sqlite3ErrorIfNotEmpty(pParse, zDb, zTab, zErr)`: write code that will raise an error if
 /// the table described by zDb and zTab is not empty.
 fn sqlite3_error_if_not_empty(p: &mut Parse, z_db: &str, z_tab: &str, z_err: &str) {
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "SELECT sqlite_fail({}, 1) FROM \"{}\".\"{}\"",
-            pf_big_q(Some(z_err)),
-            pf_w(z_db),
-            pf_w(z_tab)
-        ),
-    );
+    sqlite3_nested_parse(p, "SELECT sqlite_fail(%Q, 1) FROM \"%w\".\"%w\"", &pf![z_err, z_db, z_tab]);
 }
 
 /// `isRowidAlias(pParse, pTab, zCol, zOp)`: if the column zCol of pTab is one of the names of
 /// the rowid (and the table has one), leave an error message and return true.
 fn is_rowid_alias(p: &mut Parse, tab: TableId, z_col: &str, z_op: &str) -> bool {
     if p.tab(tab).has_rowid() && crate::expr::sqlite3_is_rowid(z_col) {
-        p.error_msg(format!("cannot {z_op} rowid alias: {z_col}"));
+        p.error_msgf("cannot %s rowid alias: %s", &pf![z_op, z_col]);
         return true;
     }
     false
@@ -360,15 +296,7 @@ pub fn sqlite3_alter_finish_add_column(p: &mut Parse, col_def: &Token) {
     // substr() operations on characters, but addColOffset is in bytes. So we have to use
     // printf() to do the substr() operations.
     let off = p.tab(new).add_col_offset;
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "UPDATE \"{}\".{LEGACY_SCHEMA_TABLE} SET sql = printf('%.{off}s, ',sql) || {} || substr(sql,1+length(printf('%.{off}s',sql))) WHERE type = 'table' AND name = {}",
-            pf_w(&z_db),
-            pf_big_q(Some(&z_col)),
-            pf_big_q(Some(&z_tab)),
-        ),
-    );
+    sqlite3_nested_parse(p, "UPDATE \"%w\".sqlite_master SET sql = printf('%%.%ds, ',sql) || %Q || substr(sql,1+length(printf('%%.%ds',sql))) WHERE type = 'table' AND name = %Q", &pf![z_db, off, z_col, off, z_tab]);
 
     // Make sure the schema version is at least 3. But do not upgrade from less than 3 to 4,
     // as that will corrupt any preexisting DESC index entries.
@@ -404,27 +332,11 @@ pub fn sqlite3_alter_finish_add_column(p: &mut Parse, col_def: &Token) {
             || (is_strict && is_gen && col.e_c_type != COLTYPE_ANY as u8)
         {
             p.col_names_set = true;
-            sqlite3_nested_parse(
-                p,
-                format!(
-                    "SELECT CASE WHEN quick_check GLOB 'CHECK*' THEN sqlite_fail('CHECK constraint failed', 1) WHEN quick_check GLOB 'non-* value in*' THEN sqlite_fail('type mismatch on DEFAULT', 1) ELSE sqlite_fail('NOT NULL constraint failed', 1) END  FROM pragma_quick_check({},{}) WHERE quick_check GLOB 'CHECK*' OR quick_check GLOB 'NULL*' OR quick_check GLOB 'non-* value in*'",
-                    pf_big_q(Some(&z_tab)),
-                    pf_big_q(Some(&z_db)),
-                ),
-            );
+            sqlite3_nested_parse(p, "SELECT CASE WHEN quick_check GLOB 'CHECK*' THEN sqlite_fail('CHECK constraint failed', 1) WHEN quick_check GLOB 'non-* value in*' THEN sqlite_fail('type mismatch on DEFAULT', 1) ELSE sqlite_fail('NOT NULL constraint failed', 1) END  FROM pragma_quick_check(%Q,%Q) WHERE quick_check GLOB 'CHECK*' OR quick_check GLOB 'NULL*' OR quick_check GLOB 'non-* value in*'", &pf![z_tab, z_db]);
         } else if dflt.nn() && is_strict && col.e_c_type > COLTYPE_ANY as u8 {
             const AZ_TYPEOF: [&str; 6] = ["any", "blob", "integer", "integer", "real", "text"];
             p.col_names_set = true;
-            sqlite3_nested_parse(
-                p,
-                format!(
-                    "SELECT sqlite_fail('type mismatch on DEFAULT', 1) WHERE sqlite_check_type({}, {}, {}, {})",
-                    pf_big_q(Some(&z_db)),
-                    pf_big_q(Some(&z_tab)),
-                    pf_big_q(Some(&col.z_cn_name)),
-                    pf_big_q(Some(AZ_TYPEOF[col.e_c_type as usize - 1])),
-                ),
-            );
+            sqlite3_nested_parse(p, "SELECT sqlite_fail('type mismatch on DEFAULT', 1) WHERE sqlite_check_type(%Q, %Q, %Q, %Q)", &pf![z_db, z_tab, col.z_cn_name, AZ_TYPEOF[col.e_c_type as usize - 1]]);
         }
     }
 }
@@ -499,7 +411,7 @@ fn is_real_table(p: &mut Parse, tab: TableId, i_op: usize) -> bool {
             "edit constraints of",
         ];
         let n = p.tab(tab).z_name.clone();
-        p.error_msg(format!("cannot {} {z_type} \"{n}\"", AZ_MSG[i_op]));
+        p.error_msgf("cannot %s %s \"%s\"", &pf![AZ_MSG[i_op], z_type, n]);
         return true;
     }
     false
@@ -542,7 +454,7 @@ pub fn sqlite3_alter_rename_column(p: &mut Parse, src: SrcListId, old: &Token, n
     };
     let i_col = crate::resolve::sqlite3_column_index(p, tab, &z_old);
     if i_col < 0 {
-        let msg = format!("no such column: \"{}\"", p.tok_str(old));
+        let msg = pfmsg("no such column: \"%s\"", pf![p.tok_str(old)]);
         p.error_msg_tok(msg, old);
         return;
     }
@@ -572,30 +484,11 @@ pub fn sqlite3_alter_rename_column(p: &mut Parse, src: SrcListId, old: &Token, n
         0
     };
     let z_tab = p.tab(tab).z_name.clone();
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "UPDATE \"{}\".{LEGACY_SCHEMA_TABLE} SET sql = sqlite_rename_column(sql, type, name, {}, {}, {i_col}, {}, {b_quote}, {}) WHERE name NOT LIKE 'sqliteX_%' ESCAPE 'X'  AND (type != 'index' OR tbl_name = {})",
-            pf_w(&z_db),
-            pf_big_q(Some(&z_db)),
-            pf_big_q(Some(&z_tab)),
-            pf_big_q(Some(&z_new)),
-            (i_schema == 1) as i32,
-            pf_big_q(Some(&z_tab)),
-        ),
-    );
+    sqlite3_nested_parse(p, "UPDATE \"%w\".sqlite_master SET sql = sqlite_rename_column(sql, type, name, %Q, %Q, %d, %Q, %d, %d) WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X'  AND (type != 'index' OR tbl_name = %Q)", &pf![z_db, z_db, z_tab, i_col, z_new, b_quote, (i_schema == 1) as i32, z_tab]);
 
     // (trunk 5484850: not when the table itself is in the temp schema)
     if i_schema != 1 {
-        sqlite3_nested_parse(
-            p,
-            format!(
-                "UPDATE temp.{LEGACY_SCHEMA_TABLE} SET sql = sqlite_rename_column(sql, type, name, {}, {}, {i_col}, {}, {b_quote}, 1) WHERE type IN ('trigger', 'view')",
-                pf_big_q(Some(&z_db)),
-                pf_big_q(Some(&z_tab)),
-                pf_big_q(Some(&z_new)),
-            ),
-        );
+        sqlite3_nested_parse(p, "UPDATE temp.sqlite_master SET sql = sqlite_rename_column(sql, type, name, %Q, %Q, %d, %Q, %d, 1) WHERE type IN ('trigger', 'view')", &pf![z_db, z_tab, i_col, z_new, b_quote]);
     }
 
     // Drop and reload the database schema.
@@ -631,7 +524,7 @@ pub fn sqlite3_alter_drop_column(p: &mut Parse, src: SrcListId, name: &Token) {
     };
     let i_col = crate::resolve::sqlite3_column_index(p, tab, &z_col);
     if i_col < 0 {
-        let msg = format!("no such column: \"{}\"", p.tok_str(name));
+        let msg = pfmsg("no such column: \"%s\"", pf![p.tok_str(name)]);
         p.error_msg_tok(msg, name);
         return;
     }
@@ -648,15 +541,13 @@ pub fn sqlite3_alter_drop_column(p: &mut Parse, src: SrcListId, name: &Token) {
         } else {
             "UNIQUE"
         };
-        p.error_msg(format!("cannot drop {what} column: \"{z_col}\""));
+        p.error_msgf("cannot drop %s column: \"%s\"", &pf![what, z_col]);
         return;
     }
 
     // Do not allow the number of columns to go to zero
     if p.tab(tab).a_col.len() <= 1 {
-        p.error_msg(format!(
-            "cannot drop column \"{z_col}\": no other columns exist"
-        ));
+        p.error_msgf("cannot drop column \"%s\": no other columns exist", &pf![z_col]);
         return;
     }
 
@@ -673,14 +564,7 @@ pub fn sqlite3_alter_drop_column(p: &mut Parse, src: SrcListId, name: &Token) {
     rename_test_schema(p, &z_db, i_db == 1, "", 0);
     rename_fix_quotes(p, &z_db, i_db == 1);
     let z_tab = p.tab(tab).z_name.clone();
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "UPDATE \"{}\".{LEGACY_SCHEMA_TABLE} SET sql = sqlite_drop_column({i_db}, sql, {i_col}) WHERE (type=='table' AND tbl_name={} COLLATE nocase)",
-            pf_w(&z_db),
-            pf_big_q(Some(&z_tab)),
-        ),
-    );
+    sqlite3_nested_parse(p, "UPDATE \"%w\".sqlite_master SET sql = sqlite_drop_column(%d, sql, %d) WHERE (type=='table' AND tbl_name=%Q COLLATE nocase)", &pf![z_db, i_db, i_col, z_tab]);
 
     // Drop and reload the database schema.
     rename_reload_schema(p, i_db, INITFLAG_ALTER_DROP);
@@ -767,7 +651,7 @@ fn alter_find_col(p: &mut Parse, tab: TableId, col: &Token) -> Option<i32> {
     let z_name = sqlite3_name_from_token(p, Some(col))?;
     let i_col = crate::resolve::sqlite3_column_index(p, tab, &z_name);
     if i_col < 0 {
-        p.error_msg(format!("no such column: {z_name}"));
+        p.error_msgf("no such column: %s", &pf![z_name]);
         return None;
     }
     // "if( sqlite3AuthCheck(pParse, SQLITE_ALTER_TABLE, zDb, pTab->zName, zCol) ){ pTab = 0; }"
@@ -814,7 +698,8 @@ pub fn sqlite3_alter_drop_constraint(
     };
     let z_arg = if let Some(c) = cons {
         let z = sqlite3_name_from_token(p, Some(c));
-        pf_big_q(z.as_deref())
+        // alter.c:3086: zArg = sqlite3MPrintf(db, "%Q", z)
+        p.vmprintf("%Q", &pf![z]).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
     } else {
         let Some(i_col) = alter_find_col(p, tab, col.expect("column")) else {
             return;
@@ -824,14 +709,7 @@ pub fn sqlite3_alter_drop_constraint(
 
     // Edit the SQL for the named table.
     let z_tab = p.tab(tab).z_name.clone();
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "UPDATE \"{}\".{LEGACY_SCHEMA_TABLE} SET sql = sqlite_drop_constraint(sql, {z_arg}) WHERE type='table' AND tbl_name={} COLLATE nocase",
-            pf_w(&z_db),
-            pf_big_q(Some(&z_tab)),
-        ),
-    );
+    sqlite3_nested_parse(p, "UPDATE \"%w\".sqlite_master SET sql = sqlite_drop_constraint(sql, %s) WHERE type='table' AND tbl_name=%Q COLLATE nocase", &pf![z_db, z_arg, z_tab]);
 
     // Finally, reload the database schema.
     rename_reload_schema(p, i_db, INITFLAG_ALTER_DROP_CONS);
@@ -888,26 +766,10 @@ pub fn sqlite3_alter_set_not_null(p: &mut Parse, src: SrcListId, col: &Token, fi
 
     // Search for a NULL value in the column; if one exists, fail the statement
     let z_tab = p.tab(tab).z_name.clone();
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "SELECT sqlite_fail('constraint failed', {}) FROM {}.{} AS x WHERE x.{z_colname} IS NULL",
-            SQLITE_CONSTRAINT,
-            pf_big_q(Some(&z_db)),
-            pf_big_q(Some(&z_tab)),
-        ),
-    );
+    sqlite3_nested_parse(p, "SELECT sqlite_fail('constraint failed', %d) FROM %Q.%Q AS x WHERE x.%s IS NULL", &pf![SQLITE_CONSTRAINT, z_db, z_tab, z_colname]);
 
     // Edit the SQL for the named table.
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "UPDATE \"{}\".{LEGACY_SCHEMA_TABLE} SET sql = sqlite_add_constraint(sqlite_drop_constraint(sql, {i_col}), {}, {i_col}) WHERE type='table' AND tbl_name={} COLLATE nocase",
-            pf_w(&z_db),
-            pf_big_q(Some(&z_cons)),
-            pf_big_q(Some(&z_tab)),
-        ),
-    );
+    sqlite3_nested_parse(p, "UPDATE \"%w\".sqlite_master SET sql = sqlite_add_constraint(sqlite_drop_constraint(sql, %d), %.*Q, %d) WHERE type='table' AND tbl_name=%Q COLLATE nocase", &pf![z_db, i_col, n_cons, z_cons, i_col, z_tab]);
 
     // Finally, reload the database schema.
     rename_reload_schema(p, i_db, INITFLAG_ALTER_DROP_CONS);
@@ -936,17 +798,7 @@ pub fn sqlite3_alter_add_constraint(
     let z_tab = p.tab(tab).z_name.clone();
     if let Some(n) = name {
         let z_name = sqlite3_name_from_token(p, Some(n)).unwrap_or_default();
-        sqlite3_nested_parse(
-            p,
-            format!(
-                "SELECT sqlite_fail('constraint {} already exists', {}) FROM \"{}\".{LEGACY_SCHEMA_TABLE} WHERE type='table' AND tbl_name={} COLLATE nocase AND sqlite_find_constraint(sql, {})",
-                pf_q(&z_name),
-                SQLITE_ERROR,
-                pf_w(&z_db),
-                pf_big_q(Some(&z_tab)),
-                pf_big_q(Some(&z_name)),
-            ),
-        );
+        sqlite3_nested_parse(p, "SELECT sqlite_fail('constraint %q already exists', %d) FROM \"%w\".sqlite_master WHERE type='table' AND tbl_name=%Q COLLATE nocase AND sqlite_find_constraint(sql, %Q)", &pf![z_name, SQLITE_ERROR, z_db, z_tab, z_name]);
     }
 
     // No concurrent writers of the table being changed
@@ -956,15 +808,7 @@ pub fn sqlite3_alter_add_constraint(
     let b = p.z_sql.as_bytes();
     let expr_txt =
         String::from_utf8_lossy(&b[z_expr.0..(z_expr.0 + z_expr.1).min(b.len())]).into_owned();
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "SELECT sqlite_fail('constraint failed', {}) FROM {}.{} WHERE ({expr_txt}) IS FALSE",
-            SQLITE_CONSTRAINT,
-            pf_big_q(Some(&z_db)),
-            pf_big_q(Some(&z_tab)),
-        ),
-    );
+    sqlite3_nested_parse(p, "SELECT sqlite_fail('constraint failed', %d) FROM %Q.%Q WHERE (%s) IS FALSE", &pf![SQLITE_CONSTRAINT, z_db, z_tab, expr_txt]);
 
     // Edit the SQL for the named table.
     let b = p.z_sql.as_bytes();
@@ -972,15 +816,7 @@ pub fn sqlite3_alter_add_constraint(
     let cons = &b[first.z as usize..cons_end];
     let n_cons = alter_rtrim_fragment(cons);
     let z_cons = String::from_utf8_lossy(&cons[..n_cons]).into_owned();
-    sqlite3_nested_parse(
-        p,
-        format!(
-            "UPDATE \"{}\".{LEGACY_SCHEMA_TABLE} SET sql = sqlite_add_constraint(sql, {}, -1) WHERE type='table' AND tbl_name={} COLLATE nocase",
-            pf_w(&z_db),
-            pf_big_q(Some(&z_cons)),
-            pf_big_q(Some(&z_tab)),
-        ),
-    );
+    sqlite3_nested_parse(p, "UPDATE \"%w\".sqlite_master SET sql = sqlite_add_constraint(sql, %.*Q, -1) WHERE type='table' AND tbl_name=%Q COLLATE nocase", &pf![z_db, n_cons, z_cons, z_tab]);
 
     // Finally, reload the database schema.
     rename_reload_schema(p, i_db, INITFLAG_ALTER_DROP_CONS);

@@ -2907,7 +2907,13 @@ fn shell_main(argv: &[String]) -> i32 {
             }
             "-bail" => p.bail_on_error = true,
             "-unsafe-testing" | "-unsafe" => p.shell_flgs |= SHFLG_TESTING_MODE,
-            "-safe" => no_init = true, // --safe implies --noinit
+            "-safe" => {
+                no_init = true; // --safe implies --noinit
+                // Set safe mode now, as the database might be opened before the second pass
+                // (shell.c.in:15372-15377, trunk c81af0a).
+                p.b_safe_mode = true;
+                p.b_safe_mode_persist = true;
+            }
             "-v" => p.shell_flgs |= SHFLG_VERBOSE,
             "-runtests" => b_test_mode = true,
             "-test-parse" => p.b_test_parse = true,

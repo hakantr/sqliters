@@ -10,6 +10,7 @@
 //! of this port; a virtual table in a FROM clause is reported as unsupported before the
 //! planner is reached.
 
+use sqliters_vdbe::pf;
 use std::sync::Arc;
 
 use sqliters_vdbe::opcodes::*;
@@ -3035,8 +3036,8 @@ fn vtab_best_index(p: &mut Parse, w: &WhereInfo, tab: TableId, info: &mut IndexI
             p.error_msg("out of memory");
         } else {
             match z_err {
-                None => p.error_msg(crate::vtab::sqlite3_err_str(rc)),
-                Some(m) => p.error_msg(m),
+                None => p.error_msgf("%s", &pf![crate::vtab::sqlite3_err_str(rc)]),
+                Some(m) => p.error_msgf("%s", &pf![m]),
             }
         }
     }
@@ -3230,7 +3231,7 @@ fn where_loop_add_virtual_one(
             let t = if j >= 0 { term_from_where_clause(w, wc, j) } else { None };
             if i_term as usize >= n_constraint || t.is_none() || a_l_term[i_term as usize].is_some() || !info.a_constraint[i].usable {
                 let name = p.tab(tab).z_name.clone();
-                p.error_msg(format!("{name}.xBestIndex malfunction"));
+                p.error_msgf("%s.xBestIndex malfunction", &pf![name]);
                 alias_vtab_into_btree(&mut b.p_new);
                 return SQLITE_ERROR;
             }
@@ -3281,7 +3282,7 @@ fn where_loop_add_virtual_one(
         if a_l_term[i as usize].is_none() {
             // The non-zero argvIdx values must be contiguous. Raise an error if they are not
             let name = p.tab(tab).z_name.clone();
-            p.error_msg(format!("{name}.xBestIndex malfunction"));
+            p.error_msgf("%s.xBestIndex malfunction", &pf![name]);
             alias_vtab_into_btree(&mut b.p_new);
             return SQLITE_ERROR;
         }
@@ -4978,7 +4979,7 @@ pub fn sqlite3_where_begin(
 
     // The number of tables in the FROM clause is limited by the number of bits in a Bitmask
     if p.src(tab_list).n_src() > BMS {
-        p.error_msg(format!("at most {BMS} tables in a join"));
+        p.error_msgf("at most %s tables in a join", &pf![BMS]);
         return None;
     }
 

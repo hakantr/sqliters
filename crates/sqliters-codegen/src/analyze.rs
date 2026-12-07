@@ -2,6 +2,7 @@
 //! `analyzeOneTable`, `analyzeDatabase`, `analyzeTable`, `sqlite3Analyze`. The reference build
 //! has no SQLITE_ENABLE_STAT4 (`IsStat4` is 0): only `sqlite_stat1` is written.
 
+use sqliters_vdbe::pf;
 use std::sync::Arc;
 
 use sqliters_vdbe::opcodes::*;
@@ -9,7 +10,7 @@ use sqliters_vdbe::vdbeaux::{FuncDef, P4, P4Table};
 
 use crate::build::*;
 use crate::consts::*;
-use crate::ddl::{pf_big_q, sqlite3_nested_parse};
+use crate::ddl::sqlite3_nested_parse;
 use crate::sqliteint::*;
 
 /// `statInitFuncdef`, `statPushFuncdef`, `statGetFuncdef` (nArg 4, 2+IsStat4, 1+IsStat4)
@@ -68,14 +69,7 @@ fn open_stat_table(
                 // of the CREATE TABLE statement is to leave the rootpage of the new table in
                 // register pParse->regRoot. This is important because the OpenWrite opcode
                 // below will be needing it.
-                sqlite3_nested_parse(
-                    p,
-                    format!(
-                        "CREATE TABLE {}.{z_tab}({})",
-                        pf_big_q(Some(&z_db)),
-                        z_cols.unwrap_or("")
-                    ),
-                );
+                sqlite3_nested_parse(p, "CREATE TABLE %Q.%s(%s)", &pf![z_db, z_tab, z_cols.unwrap_or("")]);
                 a_root[i] = p.cr_reg_root;
                 a_create_tbl[i] = OPFLAG_P2ISREG as u16;
             }
@@ -85,16 +79,9 @@ fn open_stat_table(
             // table.
             a_root[i] = p.tab(stat).tnum as i32;
             if let Some(w) = z_where {
-                sqlite3_nested_parse(
-                    p,
-                    format!(
-                        "DELETE FROM {}.{z_tab} WHERE {z_where_type}={}",
-                        pf_big_q(Some(&z_db)),
-                        pf_big_q(Some(w))
-                    ),
-                );
+                sqlite3_nested_parse(p, "DELETE FROM %Q.%s WHERE %s=%Q", &pf![z_db, z_tab, z_where_type, w]);
             } else if sqliters_types::preupdate_hook_enabled() && p.db.x_preupdate_callback {
-                sqlite3_nested_parse(p, format!("DELETE FROM {}.{z_tab}", pf_big_q(Some(&z_db))));
+                sqlite3_nested_parse(p, "DELETE FROM %Q.%s", &pf![z_db, z_tab]);
             } else {
                 // The sqlite_stat[134] table already exists. Delete all rows.
                 p.v.add_op2(OP_Clear, a_root[i], i_db);

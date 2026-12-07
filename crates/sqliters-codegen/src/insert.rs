@@ -4,6 +4,8 @@
 //! `sqlite3CompleteInsertion`), table affinity (`sqlite3TableAffinity`) and generated
 //! columns (`sqlite3ComputeGeneratedColumns`).
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use sqliters_vdbe::opcodes::*;
 use sqliters_vdbe::vdbeaux::{VdbeOpList, P4};
 
@@ -193,7 +195,7 @@ pub fn sqlite3_compute_generated_columns(p: &mut Parse, i_reg_store: i32, tab: T
         }
     }
     if let Some(r) = redo {
-        let msg = format!("generated column loop on \"{}\"", p.tab(tab).a_col[r].z_cn_name);
+        let msg = pfmsg("generated column loop on \"%s\"", pf![p.tab(tab).a_col[r].z_cn_name]);
         p.error_msg(msg);
     }
     p.i_self_tab = 0;
@@ -466,7 +468,7 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
                     }
                     let cf = p.tab(tab).a_col[j as usize].col_flags;
                     if cf & (COLFLAG_STORED | COLFLAG_VIRTUAL) as u16 != 0 {
-                        let msg = format!("cannot INSERT into generated column \"{}\"", p.tab(tab).a_col[j as usize].z_cn_name);
+                        let msg = pfmsg("cannot INSERT into generated column \"%s\"", pf![p.tab(tab).a_col[j as usize].z_cn_name]);
                         p.error_msg(msg);
                         return;
                     }
@@ -474,7 +476,7 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
                     ipk_column = i as i32;
                     b_id_list_in_order = false;
                 } else {
-                    let msg = format!("table {} has no column named {}", crate::wherecode::src_item_name(p, tab_list, 0, false), name);
+                    let msg = pfmsg("table %s has no column named %s", pf![crate::wherecode::src_item_name(p, tab_list, 0, false), name]);
                     p.error_msg(msg);
                     p.check_schema = true;
                     return;
@@ -593,18 +595,13 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
                 }
             }
             if n_column != p.tab(tab).n_col() as i32 - n_hidden {
-                let msg = format!(
-                    "table {} has {} columns but {} values were supplied",
-                    crate::wherecode::src_item_name(p, tab_list, 0, false),
-                    p.tab(tab).n_col() as i32 - n_hidden,
-                    n_column
-                );
+                let msg = pfmsg("table %s has %s columns but %s values were supplied", pf![crate::wherecode::src_item_name(p, tab_list, 0, false), p.tab(tab).n_col() as i32 - n_hidden, n_column]);
                 p.error_msg(msg);
                 return;
             }
         }
         if column.nn() && n_column != p.a_idlist[column.ix()].a.len() as i32 {
-            let msg = format!("{} values for {} columns", n_column, p.a_idlist[column.ix()].a.len());
+            let msg = pfmsg("%s values for %s columns", pf![n_column, p.a_idlist[column.ix()].a.len()]);
             p.error_msg(msg);
             return;
         }
@@ -631,7 +628,7 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
         }
         if upsert.nn() {
             if p.tab(tab).is_virtual() {
-                let msg = format!("UPSERT not implemented for virtual table \"{}\"", p.tab(tab).z_name);
+                let msg = pfmsg("UPSERT not implemented for virtual table \"%s\"", pf![p.tab(tab).z_name]);
                 p.error_msg(msg);
                 return;
             }
@@ -1082,9 +1079,11 @@ pub fn sqlite3_generate_constraint_checks(
                         if on_error == OE_Abort {
                             sqlite3_may_abort(p);
                         }
-                        let msg = format!("{}.{}", p.tab(tab).z_name, p.tab(tab).a_col[i as usize].z_cn_name);
+                        // insert.c:2058: sqlite3MPrintf(db, "%s.%s", pTab->zName, pCol->zCnName)
+                        let (zt, zc) = (p.tab(tab).z_name.clone(), p.tab(tab).a_col[i as usize].z_cn_name.clone());
+                        let msg = crate::build::sqlite3_mprintf_s_dot_s(p, &zt, &zc);
                         p.v.add_op3(OP_HaltIfNull, SQLITE_CONSTRAINT_NOTNULL, on_error, i_reg);
-                        p.v.append_p4(P4::dynamic(&msg));
+                        p.v.append_p4(msg.map_or(P4::NotUsed, P4::Dynamic));
                         p.v.change_p5(P5_ConstraintNotNull as u16);
                     }
                     _ => {
@@ -1720,7 +1719,8 @@ fn xfer_compatible_index(p: &Parse, dest: IndexId, src: IndexId) -> bool {
     if d.on_error != s.on_error {
         return false; // Different conflict resolution strategies
     }
-    for i in 0..s.n_key_col as usize {
+    // insert.c:3033 (trunk fd27955): compare all nColumn columns, not only the key columns.
+    for i in 0..s.n_column as usize {
         if s.ai_column[i] != d.ai_column[i] {
             return false; // Different columns indexed
         }

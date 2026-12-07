@@ -3,6 +3,7 @@
 //! out to improve readability and editability. This file contains utility routines for
 //! analyzing Expr objects in the WHERE clause.
 
+use sqliters_vdbe::pf;
 use std::sync::Arc;
 
 use sqliters_vdbe::vdbeaux::CollSeq;
@@ -1601,7 +1602,7 @@ pub fn sqlite3_where_tab_func_args(p: &mut Parse, w: &mut WhereInfo, wc: WcId, s
         return;
     }
     if !p.tab(tab).is_virtual() {
-        p.error_msg(format!("'{name}' is not a function"));
+        p.error_msgf("'%s' is not a function", &pf![name]);
         return;
     }
     if args.is_null() {
@@ -1615,7 +1616,7 @@ pub fn sqlite3_where_tab_func_args(p: &mut Parse, w: &mut WhereInfo, wc: WcId, s
         }
         if k >= n_col {
             let tn = p.tab(tab).z_name.clone();
-            p.error_msg(format!("too many arguments on {tn}() - max {j}"));
+            p.error_msgf("too many arguments on %s() - max %s", &pf![tn, j]);
             return;
         }
         let col_ref = sqlite3_expr_alloc(p, TK_COLUMN, None, 0);

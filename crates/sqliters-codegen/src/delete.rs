@@ -4,6 +4,8 @@
 //! `sqlite3SrcListLookup`, `sqlite3IsReadOnly`, `sqlite3MaterializeView`,
 //! `sqlite3CodeChangeCount`.
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use sqliters_vdbe::opcodes::*;
 use sqliters_vdbe::vdbeaux::{COLNAME_NAME, P4};
 
@@ -59,7 +61,7 @@ fn vtab_is_read_only(p: &mut Parse, tab: TableId) -> bool {
     if (p.is_nested_trigger || (p.prep_flags & SQLITE_PREPARE_FROM_DDL as u8) != 0)
         && risk > ((p.db.flags & SQLITE_TrustedSchema) != 0) as u8
     {
-        let msg = format!("unsafe use of virtual table \"{}\"", p.tab(tab).z_name);
+        let msg = pfmsg("unsafe use of virtual table \"%s\"", pf![p.tab(tab).z_name]);
         p.error_msg(msg);
     }
     false
@@ -86,12 +88,12 @@ fn tab_is_read_only(p: &mut Parse, tab: TableId) -> bool {
 /// writable return 0.
 pub fn sqlite3_is_read_only(p: &mut Parse, tab: TableId, triggers: &[TriggerId]) -> bool {
     if tab_is_read_only(p, tab) {
-        let msg = format!("table {} may not be modified", p.tab(tab).z_name);
+        let msg = pfmsg("table %s may not be modified", pf![p.tab(tab).z_name]);
         p.error_msg(msg);
         return true;
     }
     if p.tab(tab).is_view() && (triggers.is_empty() || (p.trig(triggers[0]).b_returning && triggers.len() == 1)) {
-        let msg = format!("cannot modify {} because it is a view", p.tab(tab).z_name);
+        let msg = pfmsg("cannot modify %s because it is a view", pf![p.tab(tab).z_name]);
         p.error_msg(msg);
         return true;
     }

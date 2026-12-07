@@ -1177,6 +1177,26 @@ impl WriteHost<'_, '_> {
     /// DBFLAG_SchemaChange; p->expired = 0;". The rows of the schema table are read and checked
     /// as C's load parses them (`p5`, INITFLAG_Alter*, words the error); then the
     /// connection's catalogue is loaded again.
+    /// The `zSql` of `sqlite3InitOne()` (prepare.c:392) and `OP_ParseSchema` (vdbe.c:7468): `sqlite3MPrintf()` under
+    /// `aLimit[SQLITE_LIMIT_LENGTH]`; TOOBIG is NULL, which both callers turn into `SQLITE_NOMEM`.
+    fn schema_select_sql(&self, db_name: &str, z_where: Option<&str>) -> Result<String> {
+        use sqliters_vdbe::printf::sqlite3_vmprintf;
+        let name = Value::RawText(db_name.as_bytes().to_vec());
+        let lim = usize::try_from(self.limit_length()).unwrap_or(0);
+        let z = match z_where {
+            None => sqlite3_vmprintf(b"SELECT*FROM\"%w\".sqlite_master ORDER BY rowid", &[name], lim),
+            Some(w) => sqlite3_vmprintf(
+                b"SELECT*FROM\"%w\".sqlite_master WHERE %s ORDER BY rowid",
+                &[name, Value::RawText(w.as_bytes().to_vec())],
+                lim,
+            ),
+        };
+        match z {
+            Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+            Err(_) => Err(SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str())),
+        }
+    }
+
     fn parse_schema_reload(&mut self, i_db: usize, p5: u16) -> Result<()> {
         let (db_name, mx_page) = {
             let slot = self
@@ -1213,8 +1233,9 @@ impl WriteHost<'_, '_> {
                 ));
             }
         }
-        let escaped = db_name.replace('"', "\"\"");
-        let z_sql = format!("SELECT*FROM\"{escaped}\".sqlite_master ORDER BY rowid");
+        // prepare.c:392 sqlite3MPrintf(db, "SELECT*FROM\"%w\".%s ORDER BY rowid", zDbSName, zSchema); a TOOBIG
+        // result is NULL: "if( zSql==0 ){ rc = SQLITE_NOMEM_BKPT; }"
+        let z_sql = self.schema_select_sql(&db_name, None)?;
         let rows = match self.read_schema_table(&z_sql) {
             Ok(rows) => rows,
             Err(e) => {
@@ -1484,8 +1505,16 @@ impl WriteHost<'_, '_> {
         let (Some(z_db), Some(z_tab), Some(z_col), Some(z_type)) = (arg(0), arg(1), arg(2), arg(3)) else {
             return Ok(Mem::null());
         };
-        let w = |s: &str| s.replace('"', "\"\"");
-        let sql = format!("SELECT typeof(\"{}\") FROM \"{}\".\"{}\" LIMIT 1", w(&z_col), w(&z_db), w(&z_tab));
+        // alter.c:3338 zSql = sqlite3MPrintf(db, "SELECT typeof(\"%w\") FROM \"%w\".\"%w\" LIMIT 1", zCol, zDb, zTab);
+        // "if( zSql==0 ){ sqlite3_result_error_nomem(ctx); return; }" (TOOBIG is NULL)
+        let sql = match sqliters_vdbe::printf::sqlite3_vmprintf(
+            b"SELECT typeof(\"%w\") FROM \"%w\".\"%w\" LIMIT 1",
+            &sqliters_vdbe::pf![z_col, z_db, z_tab],
+            usize::try_from(self.limit_length()).unwrap_or(0),
+        ) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(_) => return Err(SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str())),
+        };
         let (res, _) = {
             let ctx = &*self.ctx;
             crate::cgen::prepare_nested(
@@ -2470,8 +2499,8 @@ impl VdbeHost for WriteHost<'_, '_> {
             let mx = slot.btree.as_ref().map_or(0, |bt| bt.pager().page_count());
             (slot.name.clone(), mx)
         };
-        let escaped = db_name.replace('"', "\"\"");
-        let z_sql = format!("SELECT*FROM\"{escaped}\".sqlite_master WHERE {where_sql} ORDER BY rowid");
+        // vdbe.c:7468 sqlite3MPrintf(db, "SELECT*FROM\"%w\".%s WHERE %s ORDER BY rowid", zDbSName, zSchema, p4.z)
+        let z_sql = self.schema_select_sql(&db_name, Some(where_sql))?;
         let no_host = sqliters_codegen::NoHost;
         let mut db = sqliters_codegen::Db::new(&no_host);
         db.enc = match self.encoding {
@@ -3593,11 +3622,19 @@ pub(crate) fn nested_trace_start(ctx: &mut ExecContext<'_>, sql: &str) -> Result
     *ctx.next_handle_id += 1;
     if ctx.trace_legacy {
         if let Some(cb) = ctx.trace_hook.as_mut() {
-            let z = crate::expand_sql(sql, &[], &std::collections::HashMap::new(), true);
+            let lim = usize::try_from(ctx.runtime.effective_length_limit()).unwrap_or(0);
+            let z = crate::expand_sql_z(sql, &[], &[], &std::collections::HashMap::new(), true, lim).unwrap_or_default();
             catch_infallible_callback_panic("trace_hook", || cb(&z))?;
         }
     } else {
-        let z = format!("-- {sql}");
+        // vdbe.c:9408 `z = sqlite3MPrintf(db, "-- %s", zTrace)`: a TOOBIG result is NULL (an empty text here)
+        let z = sqliters_vdbe::printf::sqlite3_vmprintf(
+            b"-- %s",
+            &[Value::RawText(sql.as_bytes().to_vec())],
+            usize::try_from(ctx.runtime.effective_length_limit()).unwrap_or(0),
+        )
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
         if let Some(cb) = ctx.trace_hook.as_mut() {
             catch_infallible_callback_panic("trace_hook", || cb(&z))?;
         }

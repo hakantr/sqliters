@@ -5,11 +5,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use sqliters_btree::{Btree};
 use sqliters_pager::{LockingMode, PagerOpenOptions, TransactionState};
-use sqliters_types::{DatabaseKind, ErrorCode, Result, SqliteError};
+use sqliters_types::{DatabaseKind, ErrorCode, Result, SqliteError, Value};
 use sqliters_vfs::{MemoryVfs, OpenFlags, Vfs};
 use crate::exec_ctx::*;
 use crate::uri::*;
 use crate::schema::{Schema};
+
+/// attach.c:292 `zErrDyn = sqlite3MPrintf(db, "unable to open database: %s", zFile)`, then
+/// `sqlite3_result_error_code(context, rc)`: a TOOBIG result leaves zErrDyn NULL and the message is
+/// `sqlite3ErrStr(SQLITE_CANTOPEN)`.
+fn unable_to_open(ctx: &ExecContext<'_>, z_file: &str) -> SqliteError {
+    SqliteError::new(
+        ErrorCode::CantOpen,
+        sqliters_vdbe::printf::db_message(
+            b"unable to open database: %s",
+            &[Value::RawText(z_file.as_bytes().to_vec())],
+            ctx.runtime.effective_length_limit(),
+            ErrorCode::CantOpen,
+        ),
+    )
+}
 
 /// `attachFunc(context, NotUsed, argv)` (attach.c): the SQL function `sqlite_attach(F, N, K)`
 /// that an ATTACH program calls: attach the database file `z_file` as `z_name`, then
@@ -26,10 +41,16 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
         ));
     }
     if ctx.db_set.find_db_id(&z_name).is_some() {
-        return Err(SqliteError::new(
-            ErrorCode::Error,
-            format!("database {z_name} is already in use"),
-        ));
+        // attach.c:179 `zErrDyn = sqlite3MPrintf(db, "database %s is already in use", zName); goto attach_error;`
+        // with `rc==0`: TOOBIG makes zErrDyn NULL, and attach_error then sets no error at all (attach.c:300-306).
+        return match sqliters_vdbe::printf::sqlite3_vmprintf(
+            b"database %s is already in use",
+            &[Value::RawText(z_name.as_bytes().to_vec())],
+            usize::try_from(ctx.runtime.effective_length_limit()).unwrap_or(0),
+        ) {
+            Ok(b) => Err(SqliteError::new(ErrorCode::Error, String::from_utf8_lossy(&b).into_owned())),
+            Err(_) => Ok(()),
+        };
     }
 
     let custom_vfs_name = Some(ctx.db_set.disk_vfs().name());
@@ -68,10 +89,7 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
         )
     } else if parsed.is_private_temp {
         if parsed.readonly && !parsed.create_if_missing {
-            Err(SqliteError::new(
-                ErrorCode::CantOpen,
-                format!("unable to open database: {z_file}"),
-            ))
+            Err(unable_to_open(ctx, &z_file))
         } else {
             let opts = PagerOpenOptions {
                 default_page_size: ctx.db_set.attach_page_size(),
@@ -131,10 +149,7 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
     let mut new_bt = match open_res {
         Ok(bt) => bt,
         Err(e) if e.code == ErrorCode::CantOpen => {
-            return Err(SqliteError::new(
-                ErrorCode::CantOpen,
-                format!("unable to open database: {z_file}"),
-            ));
+            return Err(unable_to_open(ctx, &z_file));
         }
         Err(e) => return Err(e),
     };
@@ -194,21 +209,21 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
     Ok(())
 }
 
+/// attach.c:338-348 `sqlite3_snprintf(sizeof(zErr), zErr, fmt, zName)` with `char zErr[128]`: the message is cut at 127 bytes.
+fn detach_msg(fmt: &[u8], z_name: &str) -> String {
+    let b = sqliters_vdbe::printf::sqlite3_snprintf(128, fmt, &[Value::RawText(z_name.as_bytes().to_vec())]);
+    String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// `detachFunc(context, NotUsed, argv)` (attach.c): the SQL function `sqlite_detach(D)` that a
 /// DETACH program calls.
 pub(crate) fn detach_func(ctx: &mut ExecContext<'_>, z_name: &str) -> Result<()> {
     let z_name = z_name.to_owned();
     let Some(db_id) = ctx.db_set.find_open_db_id_for_detach(&z_name) else {
-        return Err(SqliteError::new(
-            ErrorCode::Error,
-            format!("no such database: {z_name}"),
-        ));
+        return Err(SqliteError::new(ErrorCode::Error, detach_msg(b"no such database: %s", &z_name)));
     };
     if db_id.index() < 2 {
-        return Err(SqliteError::new(
-            ErrorCode::Error,
-            format!("cannot detach database {z_name}"),
-        ));
+        return Err(SqliteError::new(ErrorCode::Error, detach_msg(b"cannot detach database %s", &z_name)));
     }
 
     let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
@@ -222,16 +237,10 @@ pub(crate) fn detach_func(ctx: &mut ExecContext<'_>, z_name: &str) -> Result<()>
         .is_some_and(|bt| bt.transaction_state() != TransactionState::Open);
 
     if active_backups > 0 {
-        return Err(SqliteError::new(
-            ErrorCode::Locked,
-            format!("database {z_name} is locked"),
-        ));
+        return Err(SqliteError::new(ErrorCode::Locked, detach_msg(b"database %s is locked", &z_name)));
     }
     if in_tx || busy_by_lease {
-        return Err(SqliteError::new(
-            ErrorCode::Error,
-            format!("database {z_name} is locked"),
-        ));
+        return Err(SqliteError::new(ErrorCode::Error, detach_msg(b"database %s is locked", &z_name)));
     }
 
     let (detached_inst_id, _) = ctx.db_set.detach_slot(db_id)?;

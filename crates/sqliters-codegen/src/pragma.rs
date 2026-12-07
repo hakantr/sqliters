@@ -1,5 +1,6 @@
 //! SQLite 3.54.1 pragma.c. The registry is the reference build's generated pragma.h.
 //! An unavailable host value or an unported handler remains explicitly unsupported.
+use sqliters_vdbe::pf;
 use crate::build::*;
 use crate::build_tab::{sqlite3_column_expr, sqlite3_find_index, sqlite3_two_part_name};
 use crate::consts::*;
@@ -279,7 +280,11 @@ pub fn sqlite3_pragma(
     }
     let name = sqlite3_name_from_token(p, Some(&name_token)).unwrap_or_default();
     let right = if minus {
-        value.map(|t| format!("-{}", p.tok_str(t)))
+        // pragma.c:478 zRight = sqlite3MPrintf(db, "-%T", pValue); a TOOBIG result is NULL (no value)
+        value.and_then(|t| {
+            let tok = p.tok_str(t);
+            p.vmprintf("-%T", &pf![tok]).map(|b| String::from_utf8_lossy(&b).into_owned())
+        })
     } else {
         sqlite3_name_from_token(p, value)
     };
@@ -554,7 +559,7 @@ pub fn sqlite3_pragma(
                     if let Some(enc) = enc {
                         p.db.enc = enc;
                         p.db.host.note_pragma_effect(PrepareEffect::Encoding(enc));
-                    } else { p.error_msg(&format!("unsupported encoding: {z}")); }
+                    } else { p.error_msgf("unsupported encoding: %s", &pf![z]); }
                 }
             } else {
                 sqlite3_read_schema(p);
@@ -993,7 +998,8 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
         p.v.add_op4(OP_IntegrityCk, 1, cnt, 8, P4::IntArray(a_root));
         p.v.change_p5(i as u16);
         let addr = p.v.add_op1(OP_IsNull, 2);
-        let banner = format!("*** in database {} ***\n", p.db.a_db[i].z_db_s_name);
+        let z_db_t = p.db.a_db[i].z_db_s_name.clone();
+        let banner = p.mprintf_s("*** in database %s ***\n", &pf![z_db_t]);
         p.v.load_string(3, &banner);
         p.v.add_op3(OP_Concat, 2, 3, 3);
         integrity_check_result_row(&mut p.v, 0, -1);
@@ -1095,7 +1101,8 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                 let n_key_col = i32::from(p.idx(pk).n_key_col);
                 let a1 = p.v.add_op4_int(OP_IdxGT, i_data_cur, 0, r2, n_key_col);
                 p.v.add_op1(OP_IsNull, r2);
-                let z_err = format!("row not in PRIMARY KEY order for {}", p.tab(tab).z_name);
+                let z_name_t = p.tab(tab).z_name.clone();
+                let z_err = p.mprintf_s("row not in PRIMARY KEY order for %s", &pf![z_name_t]);
                 p.v.load_string(3, &z_err);
                 integrity_check_result_row(&mut p.v, i_data_cur, mx_col);
                 p.v.jump_here(a1);
@@ -1170,7 +1177,8 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                         sqlite3_column_default(p, tab, j as i32, 3);
                         p.v.add_op2(OP_NotNull, 3, label_ok)
                     };
-                    p.v.load_string(3, &format!("NULL value in {z_tab}.{z_col}"));
+                    let z = p.mprintf_s("NULL value in %s.%s", &pf![z_tab, z_col]);
+                    p.v.load_string(3, &z);
                     if do_type_check {
                         p.v.goto(label_error);
                         p.v.jump_here(jmp2);
@@ -1181,14 +1189,15 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                     // (2) Datatype must be exact for non-ANY columns in STRICT tables
                     p.v.add_op4_int(OP_IsType, p1, label_ok, p3, p4);
                     p.v.change_p5(A_STD_TYPE_MASK[e_c_type as usize - 1]);
-                    let z_err = format!("non-{} value in {z_tab}.{z_col}", STD_TYPE[e_c_type as usize - 1].0);
+                    let z_err = p.mprintf_s("non-%s value in %s.%s", &pf![STD_TYPE[e_c_type as usize - 1].0, z_tab, z_col]);
                     p.v.load_string(3, &z_err);
                 } else if !b_strict && affinity == SQLITE_AFF_TEXT {
                     // (3) Datatype for TEXT columns in non-STRICT tables must be NULL, TEXT,
                     // or BLOB.
                     p.v.add_op4_int(OP_IsType, p1, label_ok, p3, p4);
                     p.v.change_p5(0x1c); // NULL, TEXT, or BLOB
-                    p.v.load_string(3, &format!("NUMERIC value in {z_tab}.{z_col}"));
+                    let z = p.mprintf_s("NUMERIC value in %s.%s", &pf![z_tab, z_col]);
+                    p.v.load_string(3, &z);
                 } else if !b_strict && affinity >= SQLITE_AFF_NUMERIC {
                     // (4) Datatype for numeric columns in non-STRICT tables must not be a TEXT
                     // value that can be converted to numeric.
@@ -1200,7 +1209,8 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                     p.v.add_op4(OP_Affinity, 3, 1, 0, P4::Static("C"));
                     p.v.add_op4_int(OP_IsType, -1, label_ok, 3, p4);
                     p.v.change_p5(0x1c); // NULL, TEXT, or BLOB
-                    p.v.load_string(3, &format!("TEXT value in {z_tab}.{z_col}"));
+                    let z = p.mprintf_s("TEXT value in %s.%s", &pf![z_tab, z_col]);
+                    p.v.load_string(3, &z);
                 }
                 p.v.resolve_label(label_error);
                 integrity_check_result_row(&mut p.v, i_data_cur, mx_col);
@@ -1220,7 +1230,8 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                 sqlite3_expr_if_true(p, exprs[0], addr_ck_ok, SQLITE_JUMPIFNULL);
                 p.v.resolve_label(addr_ck_fault);
                 p.i_self_tab = 0;
-                let z_err = format!("CHECK constraint failed in {}", p.tab(tab).z_name);
+                let z_name_t = p.tab(tab).z_name.clone();
+                let z_err = p.mprintf_s("CHECK constraint failed in %s", &pf![z_name_t]);
                 p.v.load_string(3, &z_err);
                 integrity_check_result_row(&mut p.v, 0, -1);
                 p.v.resolve_label(addr_ck_ok);
@@ -1251,7 +1262,7 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                     p.v.add_op4_int(OP_Found, i_idx_cur + j, ck_uniq, r1, n_column);
                     let jmp2 = p.v.add_op3(OP_IFindKey, i_idx_cur + j, ck_uniq, r1);
                     p.v.change_p4(-1, p4_index_of(p, ix));
-                    let z_err = format!("index {z_idx} stores an imprecise floating-point value for row ");
+                    let z_err = p.mprintf_s("index %s stores an imprecise floating-point value for row ", &pf![z_idx]);
                     p.v.load_string(3, &z_err);
                     p.v.add_op3(OP_Concat, 7, 3, 3);
                     integrity_check_result_row(&mut p.v, 0, -1);
@@ -1559,11 +1570,14 @@ fn optimize(p: &mut Parse, first_db: i32, right: Option<&str>, z_db: Option<&str
             } else {
                 p.v.add_op2(OP_Rewind, cursor, dest);
             }
-            let sql = format!(
-                "ANALYZE \"{}\".\"{}\"",
-                p.db.a_db[i_db].z_db_s_name.replace('"', "\"\""),
-                table.z_name.replace('"', "\"\"")
-            );
+            // pragma.c:2663 zSubSql = sqlite3MPrintf(db, "ANALYZE \"%w\".\"%w\"", zDbSName, zName); NULL (TOOBIG) is
+            // coded as P4_DYNAMIC NULL, which OP_SqlExec runs as sqlite3_exec(db, NULL) = no statement
+            let z_db_name = p.db.a_db[i_db].z_db_s_name.clone();
+            let z_tab_name = table.z_name.clone();
+            let sql = p
+                .vmprintf("ANALYZE \"%w\".\"%w\"", &pf![z_db_name, z_tab_name])
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
             if mask & 1 != 0 {
                 let reg = crate::expr::sqlite3_get_temp_reg(p);
                 p.v.load_string(reg, &sql);

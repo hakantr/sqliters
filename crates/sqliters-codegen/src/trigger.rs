@@ -3,6 +3,7 @@
 //! (`sqlite3AddReturning` of build.c, `codeReturningTrigger`), `sqlite3CodeRowTrigger` and
 //! `sqlite3TriggerColmask`.
 
+use sqliters_vdbe::pf;
 use std::sync::Arc;
 
 use sqliters_vdbe::opcodes::*;
@@ -140,7 +141,7 @@ fn triggers_really_exist(p: &mut Parse, tab: TableId, op: u8, changes: ExprListI
                 if p.tab(tab).is_virtual() {
                     if op != TK_INSERT {
                         let what = if op == TK_DELETE { "DELETE" } else { "UPDATE" };
-                        p.error_msg(format!("{what} RETURNING is not available on virtual tables"));
+                        p.error_msgf("%s RETURNING is not available on virtual tables", &pf![what]);
                     }
                     p.trigm(t).tr_tm = TRIGGER_BEFORE as u8;
                 } else {
@@ -784,10 +785,7 @@ pub fn sqlite3_begin_trigger(
     }
     if !p.in_rename_object() && p.a_schema[i_db as usize].trig_hash.find(&z_name).is_some() {
         if !no_err {
-            p.error_msg_tok(
-                format!("trigger {} already exists", p.tok_str(&name)),
-                &name,
-            );
+            p.error_msgf_tok("trigger %s already exists", &pf![p.tok_str(&name)], &name);
         } else if p.db.init_busy {
             p.error_msg("");
         } else {
@@ -806,12 +804,12 @@ pub fn sqlite3_begin_trigger(
     if p.tab(tab).is_view() && tr_tm != TK_INSTEAD as i32 {
         let what = if tr_tm == TK_BEFORE as i32 { "BEFORE" } else { "AFTER" };
         let n = crate::wherecode::src_item_name(p, table_name, 0, false);
-        p.error_msg(format!("cannot create {what} trigger on view: {n}"));
+        p.error_msgf("cannot create %s trigger on view: %s", &pf![what, n]);
         return;
     }
     if !p.tab(tab).is_view() && tr_tm == TK_INSTEAD as i32 {
         let n = crate::wherecode::src_item_name(p, table_name, 0, false);
-        p.error_msg(format!("cannot create INSTEAD OF trigger on table: {n}"));
+        p.error_msgf("cannot create INSTEAD OF trigger on table: %s", &pf![n]);
         return;
     }
     if !p.in_rename_object() {
@@ -942,10 +940,7 @@ pub fn sqlite3_finish_trigger(p: &mut Parse, step_list: Vec<TriggerStep>, all: &
     trig.step_list = step_list;
     trig.n_select = p.n_select;
     if trig.step_list.len() as i32 > p.db.a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] {
-        p.error_msg(format!(
-            "trigger \"{}\" contains too many steps",
-            crate::ddl::pf_w(&z_name)
-        ));
+        p.error_msgf("trigger \"%w\" contains too many steps", &pf![z_name]);
         return;
     }
     if p.db.init_busy {
@@ -979,9 +974,7 @@ pub fn sqlite3_finish_trigger(p: &mut Parse, step_list: Vec<TriggerStep>, all: &
                 if st.p_src.nn() {
                     let zt = p.src(st.p_src).a[0].z_name.clone().unwrap_or_default();
                     if crate::vtab::sqlite3_shadow_table_name(p, &zt, z_db.as_deref()) {
-                        p.error_msg(format!(
-                            "trigger \"{z_name}\" may not write to shadow table \"{zt}\""
-                        ));
+                        p.error_msgf("trigger \"%s\" may not write to shadow table \"%s\"", &pf![z_name, zt]);
                         return;
                     }
                 }
@@ -993,20 +986,10 @@ pub fn sqlite3_finish_trigger(p: &mut Parse, step_list: Vec<TriggerStep>, all: &
         crate::build::sqlite3_begin_write_operation(p, false, i_db);
         let z = p.tok_str(all).to_owned();
         let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
-        use crate::ddl::{pf_big_q, pf_q};
-        crate::ddl::sqlite3_nested_parse(
-            p,
-            format!(
-                "INSERT INTO {}.sqlite_master VALUES('trigger',{},{},0,'CREATE TRIGGER {}')",
-                pf_big_q(Some(&z_db)),
-                pf_big_q(Some(&z_name)),
-                pf_big_q(Some(&trig.table)),
-                pf_q(&z)
-            ),
-        );
+        crate::ddl::sqlite3_nested_parse(p, "INSERT INTO %Q.sqlite_master VALUES('trigger',%Q,%Q,0,'CREATE TRIGGER %q')", &pf![z_db, z_name, trig.table, z]);
         crate::ddl::sqlite3_change_cookie(p, i_db);
-        let w = format!("type='trigger' AND name='{}'", pf_q(&z_name));
-        crate::ddl::sqlite3_vdbe_add_parse_schema_op(p, i_db, Some(&w), 0);
+        let w = p.vmprintf("type='trigger' AND name='%q'", &pf![z_name]).map(|b| String::from_utf8_lossy(&b).into_owned());
+        crate::ddl::sqlite3_vdbe_add_parse_schema_op(p, i_db, w.as_deref(), 0);
         return;
     }
     let same_schema = trig.i_schema == trig.i_tab_schema;
@@ -1260,7 +1243,8 @@ fn code_trigger_program(p: &mut Parse, steps: &[TriggerStep], orconf: i32) {
         // part of the trigger step.
         p.e_orconf = if orconf == OE_Default { st.orconf } else { orconf as u8 };
         if let Some(span) = &st.z_span {
-            p.v.add_op4(OP_Trace, 0x7fff_ffff, 1, 0, P4::dynamic(&format!("-- {span}")));
+            let z = p.mprintf_s("-- %s", &pf![span]);
+            p.v.add_op4(OP_Trace, 0x7fff_ffff, 1, 0, P4::dynamic(&z));
         }
         match st.op {
             TK_UPDATE => {
@@ -1339,7 +1323,8 @@ fn code_row_trigger(p: &mut Parse, trigger: TriggerId, tab: TableId, orconf: i32
     crate::select::sqlite3_get_vdbe(p);
     // (VdbeComment "Start: ...")
     if let Some(name) = p.trig(trigger).z_name.clone() {
-        p.v.change_p4(-1, P4::dynamic(&format!("-- TRIGGER {name}")));
+        let z = p.mprintf_s("-- TRIGGER %s", &pf![name]);
+        p.v.change_p4(-1, P4::dynamic(&z));
     }
 
     // If one was specified, code the WHEN clause. If it evaluates to false (or NULL) the

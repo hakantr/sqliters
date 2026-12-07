@@ -1257,8 +1257,12 @@ impl Recover {
                 Box::new(move |args| {
                     // `recoverPageIsUsed()`: SELECT page_is_used(<pgno>);
                     let pgno = args[0].value.to_integer_lossy();
-                    let r = lock(&used).as_ref().map_or(1, |b| b.query(pgno));
-                    Ok(RuntimeValue::plain(Value::Integer(i64::from(r))))
+                    // sqlite3recover.c:711-717 (trunk 502f757): NULL when called from SQL in the
+                    // schema being recovered before the lost-and-found bitmap exists.
+                    match lock(&used).as_ref() {
+                        None => Ok(RuntimeValue::plain(Value::Null)),
+                        Some(b) => Ok(RuntimeValue::plain(Value::Integer(i64::from(b.query(pgno))))),
+                    }
                 }),
             );
         }

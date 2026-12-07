@@ -10,6 +10,8 @@
 //! PRAGMA, …) set [`Parse::unsupported`]; the statement is then handled by the core's old
 //! code. Rules without an action in `parse.y` need none here either.
 
+use sqliters_vdbe::printf::pfmsg;
+use sqliters_vdbe::pf;
 use crate::build::*;
 use crate::consts::*;
 use crate::expr::*;
@@ -147,7 +149,7 @@ fn sqlite3_p_expr_is(p: &mut Parse, op: u8, p_left: ExprId, p_right: ExprId) -> 
 fn parser_add_expr_id_list_term(p: &mut Parse, prior: ExprListId, id_token: &Token, has_collate: i32, sort_order: i32) -> ExprListId {
     let l = sqlite3_expr_list_append(p, prior, ExprId::NULL);
     if (has_collate != 0 || sort_order != SQLITE_SO_UNDEFINED) && !p.db.init_busy {
-        let msg = format!("syntax error after column name \"{}\"", p.tok_str(id_token));
+        let msg = pfmsg("syntax error after column name \"%s\"", pf![p.tok_str(id_token)]);
         p.error_msg(msg);
     }
     sqlite3_expr_list_set_name(p, l, id_token, 1);
@@ -172,11 +174,7 @@ fn parser_double_link_select(p: &mut Parse, sel: SelectId) {
             }
             cnt += 1;
             if p.s(p_loop).p_order_by.nn() || p.s(p_loop).p_limit.nn() {
-                let msg = format!(
-                    "{} clause should come after {} not before",
-                    if p.s(p_loop).p_order_by.nn() { "ORDER BY" } else { "LIMIT" },
-                    sqlite3_select_op_name(p.s(p_next).op)
-                );
+                let msg = pfmsg("%s clause should come after %s not before", pf![if p.s(p_loop).p_order_by.nn() { "ORDER BY" } else { "LIMIT" }, sqlite3_select_op_name(p.s(p_next).op)]);
                 p.error_msg(msg);
                 break;
             }
@@ -280,7 +278,7 @@ impl YyParser {
                 // YYNOERRORRECOVERY: report the error and discard the token.
                 // %syntax_error
                 if yyminor.z != Token::NO_Z && (yyminor.z as usize) < p.z_sql.len() {
-                    let msg = format!("near \"{}\": syntax error", p.tok_str(&yyminor));
+                    let msg = pfmsg("near \"%s\": syntax error", pf![p.tok_str(&yyminor)]);
                     p.error_msg_tok(msg, &yyminor);
                 } else {
                     if std::env::var_os("SQLITERS_CG_PARSEDBG").is_some() {
@@ -835,7 +833,7 @@ impl YyParser {
                     // look like this:   #1 #2 ...  These terms refer to registers in the
                     // virtual machine.  #N is the N-th register.
                     if p.nested == 0 {
-                        let msg = format!("near \"{}\": syntax error", p.tok_str(&t));
+                        let msg = pfmsg("near \"%s\": syntax error", pf![p.tok_str(&t)]);
                         p.error_msg_tok(msg, &t);
                         m!(0).id = 0;
                     } else {
@@ -1363,7 +1361,7 @@ impl YyParser {
                     m!(-1).i = (TF_WithoutRowid | TF_NoVisibleRowid) as i32;
                 } else {
                     m!(-1).i = 0;
-                    let msg = format!("unknown table option: {}", p.tok_str(&t));
+                    let msg = pfmsg("unknown table option: %s", pf![p.tok_str(&t)]);
                     p.error_msg(msg);
                 }
             }
@@ -1374,7 +1372,7 @@ impl YyParser {
                     m!(0).i = TF_Strict as i32;
                 } else {
                     m!(0).i = 0;
-                    let msg = format!("unknown table option: {}", p.tok_str(&t));
+                    let msg = pfmsg("unknown table option: %s", pf![p.tok_str(&t)]);
                     p.error_msg(msg);
                 }
             }
