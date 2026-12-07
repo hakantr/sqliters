@@ -345,3 +345,26 @@ Kalan yer yok. Genel kural (R30): bir anahtarin alanlarindan biri **kapsamli** (
 ### 3. Deneyler (C = `configure --all --memsys5`, hata ayiklamasiz, ayri dizinde derlendi; testfixture'in kendisi `SQLITE_DEBUG`tur ve `vdbeRecordCompareDebug` ile her sifir olmayan karsilastirmada `xCmp`yi ikinci kez cagirir)
 - `y13b/e1.tcl` (kaydedilmis indeks imlecinin geri yuklenmesi + ic SQL), `e2.tcl` (UNIQUE/REPLACE/IGNORE/UPDATE/DELETE/join, ic SQL): sonuc ve karsilastirma **sirasi ve sayisi** C ile ayni (`diff` bos). Birim testi: `crates/sqliters-core/src/y13_collation_tests.rs` (beklenen sayilar C'den).
 - `e3.tcl` (ic SQL baska tabloya yazar, DROP, ROLLBACK, COMMIT, DROP INDEX, ayni indekse INSERT, VACUUM): COMMIT, baska tabloya yazma, VACUUM sonucu ve hata metni C ile ayni; `DROP`: C `database table is locked`, port ayni; `ROLLBACK` ve ayni indekse INSERT tanimsiz C davranisi icin tanimli hatadir.
+
+### 4. S4 (VFS geri cagrilari): sayilar ve kalan tasarim (yapilmadi)
+Ayrintili plan devir notu §24'tedir. Bu oturumun olcumu: pager+btree kutuphanesinde dosya yontemi cagri yeri sayisi (testler haric): `read_at` 31, `write_at` 42, `truncate` 34, `sync` 18, `file_size` 34, `lock`/`unlock` 115, `device_characteristics`/`sector_size` 12; yani `VfsFile` yontemlerine baglam parametresi eklemek ~300 cagri yerine dokunur ve her birinin ustundeki `&mut Pager`/`&mut Btree` zinciri, baglanti `ConnectionInner`i ile ayni nesne agacinda oldugundan (`inner.db_set` -> yuva -> btree -> pager) `&mut ConnectionInner`in odunc verilebilmesi icin calisan yuvanin `DatabaseSet`ten gecici ayrilmasini (`Option::take`) ve dis deyimin her yuva erisiminin bunu tolere etmesini ister. walvfs-3.2/3.2.2 ic ice deyimi (`SELECT hex(randomblob(4000))`) tablo ve sayfaya dokunmaz, yani U3 tanimli hatasi ile uyumludur; 3.2.2 ayrica `sqlite3_memdebug_fail` ister (belleklenmis N'inci ayirma basarisizligi: `membudget` enjeksiyonu, R+ karari). Ayni kapsamda U3 hatasi: ayrilan yuvaya dokunan her deyim `SQLITE_MISUSE` ("the database is being written by a VFS callback"). Bir oturumdan buyuk is; btree-esit dalinin pager/WAL degisiklikleri birlestikten sonra yapilmali.
+
+### 5. Y-44 (cok gecisli hazirlama): karar tablosu (kod degismedi)
+Ortak neden: cekirdegin eski on yuzu (`Stmt` AST'si, eski cozumleme ve dogrulama: `check_c_prepare_error` vb.) C boru hattindan once calisir; C ile ayni hata kodu/metni/ofseti gerektigi yerde C'nin kod uretecini ikinci kez calistirip yanitini ister (`c_prepare_diagnostic`). C'de bu kararlarin hepsi tek `sqlite3Prepare` gecisinde, kod uretimi sirasinda verilir.
+
+| Yer (lib.rs) | Ne karar veriyor | C'deki yeri | Hedef |
+|---|---|---|---|
+| 4842, 10882, 12440 `connect_vtab_misses` | hangi sanal tablolarin once baglanacagi (uretec bagli ornege salt okur bakar) | `sqlite3LocateTable` -> `sqlite3VtabCallConnect` (build.c/vtab.c), kod uretimi sirasinda | uretecin tablo aramasi bagli olmayan sanal tabloyu odunc baglantiyla (`with_lent_instance`, S3b) kendisi baglasin; tekrar hazirlama kalkar |
+| 8463 | gorunume DML'de `SQLITE_ERROR_MISSING_COLLSEQ` | `sqlite3ViewGetColumnNames`/resolve.c | on yuz denetimi silinince uretecin hatasi dogrudan |
+| 8778 | SELECT sutun adlari (makine yoksa) | `generateColumnNames` select.c | program zaten sutun adlarini tasir; on yuz yedegi silinir |
+| 9391 | ORDER BY'da toplama ("misuse of aggregate") | resolve.c `resolveOrderGroupBy`/`sqlite3ExprAnalyzeAggregates` | uretecin hatasi |
+| 9420, 9448, vdbe_host.rs:321 | "row value misused" / "sub-select returns N columns" (hangisi, nerede) | expr.c `sqlite3ExprCheckHeight`/resolve.c `resolveExprStep` | uretecin hatasi |
+| 9494, 9849 | "unknown database" (qualifier, ofset) | build.c `sqlite3TwoPartName` | uretecin hatasi |
+| 9517 | ALTER TABLE ... ofset | alter.c | uretecin hatasi |
+| 9590 | `no such function` / argüman sayisi | resolve.c `resolveExprStep` | uretecin hatasi |
+| 11088 | "Recursion limit" / ayristirici sinirlari | parse.y / `sqlite3ErrorMsg` | uretecin hatasi |
+| 11111-11128 `c_explain_tail` | cekirdegin ayristiricisi reddettigi deyimde C'nin mesaji/ofseti, EXPLAIN | parse.y, `sqlite3Prepare` | on yuz silinince tek gecis |
+| 11787 | sutun decltype'i (makine yoksa) | `generateColumnTypes` select.c | program tasir; yedek silinir |
+| cgen.rs:1686 `schema_probe` | sema yuklu degilken hata ofsetinin davranisi (karsi olgusal onbellek durumu) | `sqlite3Init` `EncodingFixed` (parse.y:523) | on yuz silinince gerekmez |
+
+Hepsi bagimsiz kararlar degil, ayni kok nedene (eski on yuz) bagli; tek tek tasimak yerine on yuzun hata uretimi Faz 1 ile kalkinca satir satir silinir. `BEST_INDEX_MEMO` (cgen.rs:214) tek gecise baglidir: `connect_vtab_misses` ve `prepare_program_in_session` ikinci gecisi kalkmadan silinemez (xBestIndex cagri sayisi C'den fazla olur).
