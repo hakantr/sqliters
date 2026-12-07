@@ -350,13 +350,20 @@ impl Changegroup {
             if rc == SQLITE_OK && self.p_list[ti].dflt_row.is_none() {
                 // sessionPrepareDfltStmt() + sqlite3_step()
                 let tab = &self.p_list[ti];
-                let mut z = String::from("SELECT");
+                // sessionPrepareDfltStmt() (line 2955)
+                let mut sql = SessionBuffer::new();
+                let mut rc = SQLITE_OK;
+                append_printf(&mut sql, &mut rc, "SELECT");
                 let mut sep = " ";
                 for ii in 0..tab.n_col {
-                    z.push_str(sep);
-                    z.push_str(tab.az_dflt[ii].as_deref().unwrap_or("NULL"));
+                    let z_dflt = tab.az_dflt[ii].as_deref().unwrap_or("NULL");
+                    append_printf(&mut sql, &mut rc, &format!("{sep}{z_dflt}"));
                     sep = ", ";
                 }
+                if rc != SQLITE_OK {
+                    return rc;
+                }
+                let z = String::from_utf8_lossy(&sql).into_owned();
                 let db = self.db.clone().expect("db");
                 match ConnSql(&db).rows(&z) {
                     Ok(mut rows) if !rows.is_empty() => self.p_list[ti].dflt_row = Some(rows.remove(0)),

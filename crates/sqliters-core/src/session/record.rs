@@ -1298,58 +1298,69 @@ pub fn session_select_sql(
     az_col: &[String],
     ab_pk: &[u8],
     err_msg_wanted: bool,
-) -> String {
-    let mut cols = String::new();
-    let mut nooptest = String::from(", 1");
-    let mut pkfield = String::new();
-    let mut pkvar = String::new();
-    let mut exact = String::new();
+) -> Result<String, i32> {
+    let mut rc = SQLITE_OK;
+    let mut cols = SessionBuffer::new();
+    let mut nooptest = SessionBuffer::new();
+    let mut pkfield = SessionBuffer::new();
+    let mut pkvar = SessionBuffer::new();
+    let mut exact = SessionBuffer::new();
     let mut z_sep = "";
+    append_str(&mut nooptest, ", 1", &mut rc);
     if z_tab.eq_ignore_ascii_case("sqlite_stat1") {
-        nooptest.push_str(" AND (?6 OR ?3 IS stat)");
-        pkfield.push_str("tbl, idx");
-        pkvar.push_str("?1, (CASE WHEN ?2=X'' THEN NULL ELSE ?2 END)");
-        cols.push_str("tbl, ?2, stat");
+        append_str(&mut nooptest, " AND (?6 OR ?3 IS stat)", &mut rc);
+        append_str(&mut pkfield, "tbl, idx", &mut rc);
+        append_str(&mut pkvar, "?1, (CASE WHEN ?2=X'' THEN NULL ELSE ?2 END)", &mut rc);
+        append_str(&mut cols, "tbl, ?2, stat", &mut rc);
     } else {
         for i in 0..n_col {
             if !cols.is_empty() {
-                cols.push_str(", ");
+                append_str(&mut cols, ", ", &mut rc);
             }
-            cols.push_str(&format!("\"{}\"", w(&az_col[i])));
+            append_ident(&mut cols, &az_col[i], &mut rc);
             if ab_pk[i] != 0 {
-                pkfield.push_str(z_sep);
-                pkvar.push_str(z_sep);
+                append_str(&mut pkfield, z_sep, &mut rc);
+                append_str(&mut pkvar, z_sep, &mut rc);
                 z_sep = ", ";
-                pkfield.push_str(&format!("\"{}\"", w(&az_col[i])));
-                pkvar.push_str(&format!("?{}", i + 1));
-                exact.push_str(&format!(
-                    " AND typeof(\"{}\")=typeof(?{}) AND \"{}\"=?{} COLLATE BINARY",
-                    w(&az_col[i]),
-                    i + 1,
-                    w(&az_col[i]),
-                    i + 1
-                ));
+                append_ident(&mut pkfield, &az_col[i], &mut rc);
+                append_printf(&mut pkvar, &mut rc, &format!("?{}", i + 1));
+                append_printf(
+                    &mut exact,
+                    &mut rc,
+                    &format!(
+                        " AND typeof(\"{}\")=typeof(?{}) AND \"{}\"=?{} COLLATE BINARY",
+                        w(&az_col[i]),
+                        i + 1,
+                        w(&az_col[i]),
+                        i + 1
+                    ),
+                );
             } else {
-                nooptest.push_str(&format!(
-                    " AND (?{} OR ?{} IS \"{}\".\"{}\")",
-                    i + 1 + n_col,
-                    i + 1,
-                    w(z_tab),
-                    w(&az_col[i])
-                ));
+                append_printf(
+                    &mut nooptest,
+                    &mut rc,
+                    &format!(" AND (?{} OR ?{} IS \"{}\".\"{}\")", i + 1 + n_col, i + 1, w(z_tab), w(&az_col[i])),
+                );
             }
         }
     }
-    format!(
+    if rc != SQLITE_OK {
+        return Err(rc);
+    }
+    let text = |b: &SessionBuffer| String::from_utf8_lossy(b).into_owned();
+    // zSql = sqlite3_mprintf("SELECT %s%s FROM %Q.%Q WHERE (%s) IS (%s)%s", ...) (line 2999)
+    let z_sql = format!(
         "SELECT {}{} FROM {}.{} WHERE ({}) IS ({}){}",
-        cols,
-        if b_ignore_noop { nooptest.as_str() } else { "" },
+        text(&cols),
+        if b_ignore_noop { text(&nooptest) } else { String::new() },
         big_q(z_db),
         big_q(z_tab),
-        pkfield,
-        pkvar,
-        if !err_msg_wanted && !exact.is_empty() { exact.as_str() } else { "" }
-    )
+        text(&pkfield),
+        text(&pkvar),
+        if !err_msg_wanted && !exact.is_empty() { text(&exact) } else { String::new() }
+    );
+    let (z_sql, _g) = mprintf(z_sql)?;
+    Ok(z_sql)
 }
 
 /// `sessionSelectBind()` (line 3059): the values to bind for the PK fields of the change.
@@ -1434,7 +1445,7 @@ impl SessionState {
                 // Build and compile a statement to execute:
                 let mut p_sel = None;
                 if rc == SQLITE_OK {
-                    let z = session_select_sql(
+                    match session_select_sql(
                         false,
                         &self.z_db,
                         &tab.name,
@@ -1442,10 +1453,12 @@ impl SessionState {
                         &tab.az_col,
                         tab.ab_pk.as_ref().expect("PK"),
                         false,
-                    );
-                    match conn.prepare(&z) {
-                        Ok(s) => p_sel = Some(s),
-                        Err(e) => rc = rc_of(&e),
+                    ) {
+                        Err(e) => rc = e,
+                        Ok(z) => match conn.prepare(&z) {
+                            Ok(s) => p_sel = Some(s),
+                            Err(e) => rc = rc_of(&e),
+                        },
                     }
                 }
                 let mut n_noop = buf.len() as i64;

@@ -286,6 +286,52 @@ pub fn append_table_hdr(buf: &mut SessionBuffer, b_patchset: bool, n_col: usize,
     append_blob(buf, &z, rc);
 }
 
+/// `sessionAppendStr()` (line 1493): the string and one byte for the NUL C writes after it
+/// (the buffer is grown by `strlen+1`; the NUL is not kept in the `Vec`).
+pub fn append_str(buf: &mut SessionBuffer, z: &str, rc: &mut i32) {
+    if !buf.grow(z.len() as i64 + 1, rc) {
+        buf.extend_from_slice(z.as_bytes());
+    }
+}
+
+/// `sessionAppendInteger()` (line 2607)
+pub fn append_integer(buf: &mut SessionBuffer, v: i32, rc: &mut i32) {
+    append_str(buf, &v.to_string(), rc);
+}
+
+/// `sessionAppendIdent()` (line 2626): `"` + the string with `"` doubled + `"`; grown by
+/// `2*strlen + 4` first.
+pub fn append_ident(buf: &mut SessionBuffer, z: &str, rc: &mut i32) {
+    if !buf.grow(z.len() as i64 * 2 + 2 + 2, rc) {
+        buf.push(b'"');
+        for &c in z.as_bytes() {
+            if c == b'"' {
+                buf.push(b'"');
+            }
+            buf.push(c);
+        }
+        buf.push(b'"');
+    }
+}
+
+/// `sessionAppendPrintf()` (line 1507): `zApp = sqlite3_vmprintf()` is the formatted string
+/// `z_app` (a real, budgeted buffer of `len+1` bytes while it is appended, `SQLITE_NOMEM` if
+/// it cannot be allocated), then `sessionAppendStr()`.
+pub fn append_printf(buf: &mut SessionBuffer, rc: &mut i32, z_app: &str) {
+    if *rc == SQLITE_OK {
+        match malloc64(z_app.len() + 1) {
+            Err(e) => *rc = e,
+            Ok(_g) => append_str(buf, z_app, rc),
+        }
+    }
+}
+
+/// `sqlite3_mprintf()` of session code: the formatted string, or `SQLITE_NOMEM`.
+pub fn mprintf(z: String) -> Result<(String, sqliters_types::membudget::MemGuard), i32> {
+    let g = malloc64(z.len() + 1)?;
+    Ok((z, g))
+}
+
 /// `sessionAppendCol()` (line 2659) / `sessionSerializeValue()` (line 423) for a value:
 /// the type byte, then the 8 bytes or the length varint and the data, each through its own
 /// `sessionBufferGrow()`.
