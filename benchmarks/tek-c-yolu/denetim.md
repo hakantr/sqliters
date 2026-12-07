@@ -440,3 +440,17 @@ Tam koşu, referans `b5cfd9aa`.
   - bestindex6/B/E/H ve returningfault geçiyor (R25 S3b);
   - interrupt, fts5interrupt, ctime: alt test sayısı C'ye yaklaştı (DEBUG kod üretimi; C 3098/438/89, port 3087/379/78).
 - **CLI betikleri:** koord-m10 ile aynı (misc003 düzeltmesi R27'de, koord-m11'in dondurulmasından sonra birleşti).
+
+### Birleştirme doğrulaması koord-m12 (`59eb65b`: koord-m11 + `y13` R27/R29 + `btree-esit` R28, 2026-12-07)
+
+Tam koşu, referans `b5cfd9aa`.
+
+- **`cargo test`** (517 sn): 63, koord-m11 ile aynı tekil adlar.
+- **Tcl** (4788 sn, JOBS=8): C ile tam eşit 1052 dosya (koord-m11: 1043). Sınıflar: eşit 1216, bilinçli sapma 2, kapsam eksik 81, fark 245. 15 dosya iyileşti: crash, crash2-4, crash6-9, walcrash, walcrash3, walcrash4, writecrash, savepoint4 (boş → 3566, C 3402), ioerr, pagerfault.
+- **İki zaman aşımı** (fts5aj, fts4merge): aynı yük altında iki ikili yan yana: fts4merge koord-m11 1277 sn, koord-m12 1280 sn (820/820); fts5aj ikisi de 1589 sn (52/52). Yavaşlama yok, sınır 1500 sn'ye yakın dosyalar yükte aşıyor.
+- **CLI betikleri:** misc003 2 → 0 hata, misc004 11 → 9.
+
+### Birleştirme doğrulaması: `y13` R31 (`dfef8d7f`) ve `btree-esit` R30 (`21245cc1`)
+
+- **R31:** tam `cargo test` 63 (= koord-m11); 482 dosya koord-m11'e göre 477 eşit, 5 iyi (çökme VFS'i birleşmesinden), kötü yok; CLI'de gerileme yok. Birleştirildi: `a9bdf73`.
+- **R30** (koordinatör, son ikili `r30-21245cc`, 488 dosya, koord-m11'e göre): 16 iyi; speed2 (betik hatası "cannot commit") ve walthread (1 alt test) bir kez kötü. İkisi de r30 ve koord-m12 ikilileriyle yan yana yeniden koşuda geçti (speed2 3/3, walthread 57/57); aralıklı, tekrarlanmadı. İlk koşu disk temizliğinden önce (~31 GB boş) ve yoğun yükte yapıldı. CLI: yalnız misc003/misc004 iyi. Tam `cargo test` iki geri almadan önceki kodla 63. Birleştirildi: `4da0d16`.
