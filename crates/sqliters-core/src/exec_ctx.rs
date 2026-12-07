@@ -4,12 +4,11 @@
 
 use std::collections::{HashMap};
 use std::rc::Rc;
-use sqliters_pager::{LockingMode, TransactionState};
+use sqliters_pager::TransactionState;
 use sqliters_syntax::SelectStmt;
 use sqliters_types::{DatabaseId, ErrorCode, Pgno, Result, RuntimeValue, SqliteError, TextEncoding, Value};
 use sqliters_vdbe::{VmRuntimeContext};
 use crate::txn::*;
-use crate::busy::*;
 use crate::SmallInstVec;
 use crate::db_set::{DatabaseSet, SchemaInstanceId};
 use crate::execution_context::{CollationRegistry, CommitCoordinatorHooks, FunctionRegistry, MutationPipeline, ProgressTracker};
@@ -273,56 +272,41 @@ pub struct AutoincCounter {
 }
 
 /// Mutable database state passed into statement execution.
+///
+/// The connection itself (`inner`, the `sqlite3 *db` of C) travels with the context instead of
+/// being taken apart into field borrows, so that every call-out site (function, collation, hook,
+/// authorizer, progress handler, virtual-table method) can lend the whole connection to the
+/// nested statements the callback runs, as C does with its recursive `db->mutex` (Y-13, design
+/// A+B, docs/tasarim/y13-yeniden-giris.md section 7). What a running statement owns apart from
+/// the connection stays here: its statement transaction (`stmt_tx`, C's per-VM `iStatement`),
+/// the activity summary of the other statements, and the function registry the statement was
+/// prepared with.
 pub struct ExecContext<'a> {
-    pub db_set: &'a mut DatabaseSet,
-    pub connection_encoding: &'a mut TextEncoding,
+    pub(crate) inner: &'a mut crate::ConnectionInner,
+    pub(crate) shared: &'a crate::ConnectionShared,
     pub uri_enabled: bool,
     pub is_connection_readonly: bool,
-    pub runtime: &'a mut VmRuntimeContext,
-    pub interrupt_flag: &'a std::sync::atomic::AtomicBool,
-    pub functions: &'a FunctionRegistry,
-    pub(crate) current_functions: &'a FunctionRegistry,
-    pub(crate) authorizer: &'a mut crate::driver::AuthorizerSlot,
-    pub collations: &'a CollationRegistry,
-    pub progress: &'a mut ProgressTracker,
-    pub commit_hooks: &'a mut CommitCoordinatorHooks,
-    pub mutation_pipeline: &'a mut MutationPipeline,
+    /// The registry the running statement was prepared with, when it is not the connection's
+    /// current one (see [`ctx_functions!`]).
+    pub(crate) prepared_functions: Option<FunctionRegistry>,
     pub strict_subtype: bool,
-    pub explicit_tx: &'a mut bool,
-    pub implicit_savepoint_tx: &'a mut bool,
-    pub in_user_btree_tx: &'a mut bool,
-    pub savepoints: &'a mut Vec<SqlSavepoint>,
-    pub schema_generation: &'a mut u64,
-    pub v1_expire_generation: &'a mut u64,
-    pub expire_self_only: &'a mut bool,
-    pub schema_changed_in_tx: &'a mut bool,
     pub activity: ActivitySummary,
     pub stmt_tx: &'a mut StmtTxTracker,
-    pub foreign_keys: &'a mut bool,
-    pub recursive_triggers: &'a mut bool,
-    pub legacy_alter_table: &'a mut bool,
-    pub count_changes: &'a mut bool,
-    pub wal_autocheckpoint_threshold: &'a mut i32,
-    pub default_locking_mode: &'a mut LockingMode,
-    pub writable_schema: &'a mut bool,
-    pub working_dir: &'a Option<std::path::PathBuf>,
-    pub busy_policy: &'a mut BusyPolicy,
-    pub rollback_count: &'a mut u64,
-    pub deferred_fk_suspects: &'a mut FkSuspects,
-    pub trace_hook: &'a mut Option<crate::TraceHookCallback>,
-    /// `sqlite3_trace_v2`: the event mask and the callback (`db->mTrace`, `db->trace.xV2`).
-    pub trace_v2: &'a mut Option<(u32, crate::TraceV2Callback)>,
+    pub expire_self_only: &'a mut bool,
     /// `db->mTrace & SQLITE_TRACE_LEGACY`: `trace_hook` is a legacy sqlite3_trace() callback
     pub trace_legacy: bool,
     /// `db->mTrace & SQLITE_TRACE_XPROFILE`
     pub trace_xprofile: bool,
-    /// `db->xProfile`
-    pub profile_hook: &'a mut Option<Box<dyn FnMut(&str, i64) + Send>>,
-    /// The connection's handle counter: a statement a running one prepares (OP_SqlExec, the
-    /// statement of an alter.c function or of a pragma table) takes its trace_v2 id from it.
-    pub next_handle_id: &'a mut u64,
-    pub publish_mirrors: &'a mut dyn FnMut(&VmRuntimeContext, bool, bool, u64),
 }
+
+/// The function registry a statement runs with: the one it was prepared with, else the
+/// connection's. A macro, not a method, so that the borrow covers only the two fields.
+macro_rules! ctx_functions {
+    ($c:expr) => {
+        $c.prepared_functions.as_ref().unwrap_or(&$c.inner.functions)
+    };
+}
+pub(crate) use ctx_functions;
 
 /// The part of an [`ExecContext`] that can be handed to ANY callback at any time (Y-13 design B,
 /// docs/tasarim/y13-yeniden-giris.md section 7): the registries callbacks are looked up in, the
@@ -374,31 +358,32 @@ impl<'a> ExecContext<'a> {
     /// copied or moved, so the call costs nothing at run time.
     #[inline]
     pub(crate) fn split(&mut self) -> (LendableCtx<'_>, StmtLendableCtx<'_>, CallerHeldCtx<'_>) {
+        let inner = &mut *self.inner;
         (
             LendableCtx {
-                functions: self.functions,
-                collations: self.collations,
-                interrupt_flag: self.interrupt_flag,
-                runtime: &mut *self.runtime,
-                authorizer: &mut *self.authorizer,
-                progress: &mut *self.progress,
-                commit_hooks: &mut *self.commit_hooks,
-                mutation_pipeline: &mut *self.mutation_pipeline,
-                trace_hook: &mut *self.trace_hook,
-                trace_v2: &mut *self.trace_v2,
-                profile_hook: &mut *self.profile_hook,
+                functions: self.prepared_functions.as_ref().unwrap_or(&inner.functions),
+                collations: &inner.collations,
+                interrupt_flag: &inner.active_interrupt_flag,
+                runtime: &mut inner.runtime,
+                authorizer: &mut inner.authorizer,
+                progress: &mut inner.progress,
+                commit_hooks: &mut inner.commit_hooks,
+                mutation_pipeline: &mut inner.mutation_pipeline,
+                trace_hook: &mut inner.trace_hook,
+                trace_v2: &mut inner.trace_v2,
+                profile_hook: &mut inner.profile_hook,
             },
             StmtLendableCtx {
                 activity: self.activity,
-                savepoints: &mut *self.savepoints,
+                savepoints: &mut inner.savepoints,
                 stmt_tx: &mut *self.stmt_tx,
-                explicit_tx: &mut *self.explicit_tx,
-                implicit_savepoint_tx: &mut *self.implicit_savepoint_tx,
-                in_user_btree_tx: &mut *self.in_user_btree_tx,
-                schema_changed_in_tx: &mut *self.schema_changed_in_tx,
-                rollback_count: &mut *self.rollback_count,
+                explicit_tx: &mut inner.explicit_tx,
+                implicit_savepoint_tx: &mut inner.implicit_savepoint_tx,
+                in_user_btree_tx: &mut inner.in_user_btree_tx,
+                schema_changed_in_tx: &mut inner.schema_changed_in_tx,
+                rollback_count: &mut inner.rollback_count,
             },
-            CallerHeldCtx { db_set: &mut *self.db_set },
+            CallerHeldCtx { db_set: &mut inner.db_set },
         )
     }
 }
@@ -407,20 +392,20 @@ impl ExecContext<'_> {
 
     #[inline]
     pub(crate) fn encoding(&self) -> TextEncoding {
-        if self.db_set.main_btree().pager().page_count() > 0 {
-            self.db_set.main_btree().encoding()
+        if self.inner.db_set.main_btree().pager().page_count() > 0 {
+            self.inner.db_set.main_btree().encoding()
         } else {
-            *self.connection_encoding
+            self.inner.connection_encoding
         }
     }
 
     #[inline]
     pub(crate) fn publish(&mut self) {
-        (self.publish_mirrors)(
-            self.runtime,
-            *self.explicit_tx,
-            *self.implicit_savepoint_tx,
-            *self.rollback_count,
+        self.shared.publish_mirrors(
+            &self.inner.runtime,
+            self.inner.explicit_tx,
+            self.inner.implicit_savepoint_tx,
+            self.inner.rollback_count,
         );
     }
 
@@ -429,18 +414,18 @@ impl ExecContext<'_> {
     pub(crate) fn ensure_read_db(&mut self, db_id: DatabaseId, check_schema: bool) -> Result<()> {
         let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
         self.stmt_tx.read_db_mask |= bit;
-        let autocommit = !*self.explicit_tx && !*self.implicit_savepoint_tx;
-        let Some(slot) = self.db_set.slot_mut(db_id) else {
+        let autocommit = !self.inner.explicit_tx && !self.inner.implicit_savepoint_tx;
+        let Some(slot) = self.inner.db_set.slot_mut(db_id) else {
             return Ok(());
         };
         let Some(ref mut bt) = slot.btree else {
             return Ok(());
         };
         if bt.transaction_state() == TransactionState::Open {
-            self.busy_policy.retry_btree(bt, |b| b.begin_read())?;
+            self.inner.busy_policy.retry_btree(bt, |b| b.begin_read())?;
             self.stmt_tx.started_read_mask |= bit;
             if !autocommit {
-                *self.in_user_btree_tx = true;
+                self.inner.in_user_btree_tx = true;
             }
         }
         let reloaded = if check_schema {
@@ -457,10 +442,10 @@ impl ExecContext<'_> {
         // database"; initone_error_out leaves the schema unloaded).
         if reloaded
             && db_id != DatabaseId::TEMP
-            && (db_id != DatabaseId::MAIN || self.db_set.c_encoding_fixed())
+            && (db_id != DatabaseId::MAIN || self.inner.db_set.c_encoding_fixed())
         {
             let conn_enc = self.encoding();
-            if let Some(slot) = self.db_set.slot_mut(db_id)
+            if let Some(slot) = self.inner.db_set.slot_mut(db_id)
                 && let Some(bt) = slot.btree.as_ref()
                 && bt.pager().page_count() > 0
                 && bt.encoding() != conn_enc
@@ -473,11 +458,11 @@ impl ExecContext<'_> {
             }
         }
         if reloaded {
-            let Some(slot) = self.db_set.slot_mut(db_id) else {
+            let Some(slot) = self.inner.db_set.slot_mut(db_id) else {
                 return Ok(());
             };
-            slot.schema.rebind_collations(self.collations);
-            self.db_set.reconcile_temp_triggers()?;
+            slot.schema.rebind_collations(&self.inner.collations);
+            self.inner.db_set.reconcile_temp_triggers()?;
         }
         Ok(())
     }
@@ -486,27 +471,27 @@ impl ExecContext<'_> {
     /// initializes any active SQL savepoints + statement subsavepoint on `db_id`'s pager.
     pub(crate) fn ensure_write_db(&mut self, db_id: DatabaseId, check_schema: bool) -> Result<()> {
         // OP_Transaction (P2 != 0): "if( pOp->p2 && (db->flags & SQLITE_QueryOnly)!=0 )"
-        if self.db_set.c_query_only() {
+        if self.inner.db_set.c_query_only() {
             return Err(SqliteError::new(ErrorCode::ReadOnly, "attempt to write a readonly database"));
         }
-        if db_id == DatabaseId::TEMP && !self.db_set.is_temp_open() {
+        if db_id == DatabaseId::TEMP && !self.inner.db_set.is_temp_open() {
             let enc = self.encoding();
-            self.db_set.ensure_temp_open(enc, *self.writable_schema)?;
+            self.inner.db_set.ensure_temp_open(enc, self.inner.writable_schema)?;
         }
         let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
         self.stmt_tx.write_db_mask |= bit;
         self.stmt_tx.read_db_mask |= bit;
-        let autocommit = !*self.explicit_tx && !*self.implicit_savepoint_tx;
+        let autocommit = !self.inner.explicit_tx && !self.inner.implicit_savepoint_tx;
         let required_depth = self.stmt_tx.stmt_sp_slot
-            .map_or(self.savepoints.len(), |slot| (slot + 1).max(self.savepoints.len()));
+            .map_or(self.inner.savepoints.len(), |slot| (slot + 1).max(self.inner.savepoints.len()));
         let tx_savepoint = self
-            .savepoints
+            .inner.savepoints
             .first()
             .is_some_and(|sp| sp.is_transaction_savepoint);
 
-        let in_cookie_scope = self.db_set.in_cookie_scope();
+        let in_cookie_scope = self.inner.db_set.in_cookie_scope();
         let slot = self
-            .db_set
+            .inner.db_set
             .slot_mut(db_id)
             .ok_or_else(|| SqliteError::new(ErrorCode::Error, "unknown database slot"))?;
         let bt = slot
@@ -519,7 +504,7 @@ impl ExecContext<'_> {
             bt.pager_mut().ensure_subsavepoints(required_depth)?;
         } else {
             bt.pager_mut().set_transaction_savepoint(tx_savepoint);
-            self.busy_policy.retry_btree(bt, |b| {
+            self.inner.busy_policy.retry_btree(bt, |b| {
                 b.pager_mut()
                     .begin_write_with_savepoint_depth(required_depth)
             })?;
@@ -530,7 +515,7 @@ impl ExecContext<'_> {
         }
         self.stmt_tx.touched_write_mask |= bit;
         if !autocommit {
-            *self.in_user_btree_tx = true;
+            self.inner.in_user_btree_tx = true;
         }
         let reloaded = if check_schema {
             let slot_name = slot.name.clone();
@@ -549,8 +534,8 @@ impl ExecContext<'_> {
             false
         };
         if reloaded {
-            slot.schema.rebind_collations(self.collations);
-            self.db_set.reconcile_temp_triggers()?;
+            slot.schema.rebind_collations(&self.inner.collations);
+            self.inner.db_set.reconcile_temp_triggers()?;
         }
         Ok(())
     }

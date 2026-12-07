@@ -43,7 +43,7 @@ pub(crate) fn vtab_cursor_key(db_name: &str, table_name: &str) -> u64 {
 /// `fts5ApiCallback`: runs auxiliary function `name` of FTS5 on the cursor its first
 /// argument names.
 pub(crate) fn call_fts5_aux(ctx: &mut ExecContext<'_>, name: &str, args: &[Value]) -> Result<Value> {
-    let aux = ctx.db_set.vtab_registry().fts5_aux_registry();
+    let aux = ctx.inner.db_set.vtab_registry().fts5_aux_registry();
     let Some(first) = args.first() else {
         return Err(SqliteError::new(
             ErrorCode::Error,
@@ -94,13 +94,13 @@ pub(crate) fn eval_rtreecheck(
     // function fails with that result code and no message of its own
     // (`sqlite3_result_error_code`), so the text is the one of SQLITE_ERROR.
     let logic_error = || SqliteError::new(ErrorCode::Error, "SQL logic error");
-    let Some(db_id) = ctx.db_set.find_db_id(&db_name) else {
+    let Some(db_id) = ctx.inner.db_set.find_db_id(&db_name) else {
         return Err(logic_error());
     };
     ctx.ensure_read_db(db_id, true)?;
     crate::vtab::vtab_flush_shadow_all(ctx)?;
     let column_count = |ctx: &mut ExecContext<'_>, name: &str| -> Option<i64> {
-        let slot = ctx.db_set.slot(db_id)?;
+        let slot = ctx.inner.db_set.slot(db_id)?;
         if let Some(t) = slot.schema.find_user_table(name) {
             return Some(t.columns.len() as i64);
         }
@@ -179,7 +179,7 @@ pub(crate) fn eval_rtreecheck(
 /// and the table is disconnected. The program removes it from the schema (OP_DropTable).
 pub(crate) fn vtab_call_destroy(ctx: &mut ExecContext<'_>, db_id: DatabaseId, table: &str) -> Result<()> {
     let db_name = ctx
-        .db_set
+        .inner.db_set
         .slot(db_id)
         .map(|s| s.name.clone())
         .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
@@ -189,16 +189,16 @@ pub(crate) fn vtab_call_destroy(ctx: &mut ExecContext<'_>, db_id: DatabaseId, ta
         return Err(SqliteError::new(ErrorCode::Locked, "database table is locked"));
     }
     crate::vtab::ensure_vtab_connected_unheld(ctx, db_id, table, false)?;
-    let mut vt = ctx.db_set.vtab_registry_mut().checkout_vtab_instance(&db_name, table)?;
+    let mut vt = ctx.inner.db_set.vtab_registry_mut().checkout_vtab_instance(&db_name, table)?;
     let destroy_res = {
         let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db_name, table);
         crate::vtab::catch_callback_panic("virtual table destroy", || vt.destroy(&mut host_ctx))
     };
     if let Err(e) = destroy_res {
-        ctx.db_set.vtab_registry_mut().restore_vtab(&db_name, table, vt);
+        ctx.inner.db_set.vtab_registry_mut().restore_vtab(&db_name, table, vt);
         return Err(e);
     }
-    ctx.db_set.vtab_registry_mut().remove_connected(&db_name, table);
+    ctx.inner.db_set.vtab_registry_mut().remove_connected(&db_name, table);
     Ok(())
 }
 
@@ -208,7 +208,7 @@ pub(crate) fn vtab_call_destroy(ctx: &mut ExecContext<'_>, db_id: DatabaseId, ta
 pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, table: &str) -> Result<()> {
     let (db_name, module_name, args) = {
         let slot = ctx
-            .db_set
+            .inner.db_set
             .slot(db_id)
             .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
         let def = slot
@@ -220,7 +220,7 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
         (slot.name.clone(), def.module_name.clone(), def.args.clone())
     };
     // "if( pMod==0 || pMod->pModule->xCreate==0 || pMod->pModule->xDestroy==0 )"
-    let module = match ctx.db_set.vtab_registry().get_module(&module_name) {
+    let module = match ctx.inner.db_set.vtab_registry().get_module(&module_name) {
         Some(m) if !m.is_eponymous_only() => m,
         _ => {
             return Err(SqliteError::new(
@@ -229,7 +229,7 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
             ));
         }
     };
-    ctx.db_set.vtab_registry_mut().begin_construct(&db_name, table)?;
+    ctx.inner.db_set.vtab_registry_mut().begin_construct(&db_name, table)?;
     let built = (|| {
         let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db_name, table);
         host_ctx.module_has_update = !module.is_read_only();
@@ -240,13 +240,13 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
         let declared = Arc::new(host_ctx.take_declared_schema()?);
         Ok::<_, SqliteError>((vt, declared))
     })();
-    ctx.db_set.vtab_registry_mut().end_construct();
+    ctx.inner.db_set.vtab_registry_mut().end_construct();
     let (vt, declared) = built?;
     // (the catalogue now holds the table and whatever xCreate added)
     if db_id == DatabaseId::TEMP {
-        ctx.db_set.reload_temp_schema_preserving_bindings()?;
+        ctx.inner.db_set.reload_temp_schema_preserving_bindings()?;
     } else {
-        ctx.db_set
+        ctx.inner.db_set
             .slot_mut(db_id)
             .ok_or_else(|| SqliteError::misuse("database slot closed"))?
             .reload_schema()?;
@@ -257,11 +257,11 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
         .map(|s| (*s).to_owned())
         .collect();
     let table_name = ctx
-        .db_set
+        .inner.db_set
         .slot(db_id)
         .and_then(|s| s.schema.virtual_tables.iter().find(|v| v.name.eq_ignore_ascii_case(table)).map(|v| v.name.clone()))
         .unwrap_or_else(|| table.to_owned());
-    ctx.db_set
+    ctx.inner.db_set
         .vtab_registry_mut()
         .insert_connected(crate::vtab::ConnectedVTabEntry {
             db_name: db_name.clone(),
@@ -283,11 +283,11 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
             unlock_pending: false,
         });
     // addToVTrans(): the new table joins the transaction without an xBegin call
-    ctx.db_set.vtab_registry_mut().mark_joined_tx(&db_name, &table_name);
-    ctx.db_set.rebind_all_collations(ctx.collations);
-    *ctx.schema_generation += 1;
-    *ctx.v1_expire_generation += 1;
-    *ctx.schema_changed_in_tx = true;
+    ctx.inner.db_set.vtab_registry_mut().mark_joined_tx(&db_name, &table_name);
+    ctx.inner.db_set.rebind_all_collations(&ctx.inner.collations);
+    ctx.inner.schema_generation += 1;
+    ctx.inner.v1_expire_generation += 1;
+    ctx.inner.schema_changed_in_tx = true;
     Ok(())
 }
 

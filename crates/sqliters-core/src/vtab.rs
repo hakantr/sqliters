@@ -1317,7 +1317,7 @@ impl CoreVTabHostContext<'_, '_, '_> {
     /// (and passes on) only the primary code of a nested statement's error.
     fn nested<T>(&self, r: Result<T>) -> Result<T> {
         r.map_err(|mut e| {
-            if !self.ctx.db_set.c_extended_result_codes {
+            if !self.ctx.inner.db_set.c_extended_result_codes {
                 e.extended_code = e.code as i32;
             }
             e
@@ -1327,19 +1327,19 @@ impl CoreVTabHostContext<'_, '_, '_> {
     fn execute_sync_write(&mut self, sql: &str, params: &[Value]) -> Result<()> {
         let ctx = &mut self.ctx;
         // The outer statement can already have a statement journal on some pagers.
-        let depth = ctx.db_set.slots().iter()
+        let depth = ctx.inner.db_set.slots().iter()
             .filter_map(|slot| slot.btree.as_ref())
             .map(|bt| bt.pager().subsavepoint_depth())
             .max()
             .unwrap_or_default()
-            .max(ctx.savepoints.len());
+            .max(ctx.inner.savepoints.len());
         let parent = std::mem::replace(ctx.stmt_tx, StmtTxTracker {
             stmt_sp_slot: Some(depth),
             ..StmtTxTracker::default()
         });
-        let deferred = ctx.deferred_fk_suspects.clone();
-        let mutation_count = ctx.mutation_pipeline.len();
-        let schema_generation = *ctx.schema_generation;
+        let deferred = ctx.inner.deferred_fk_suspects.clone();
+        let mutation_count = ctx.inner.mutation_pipeline.len();
+        let schema_generation = ctx.inner.schema_generation;
         let res = crate::vtab_sql::execute_internal_vtab_sql_counted(ctx, sql, params);
         let nested = std::mem::replace(ctx.stmt_tx, parent);
         ctx.stmt_tx.started_read_mask |= nested.started_read_mask;
@@ -1351,7 +1351,7 @@ impl CoreVTabHostContext<'_, '_, '_> {
                 || error.extended_code == sqliters_types::extended::SQLITE_CONSTRAINT_FOREIGNKEY
         });
         let close: Result<()> = (|| {
-            for (i, slot) in ctx.db_set.slots_mut().iter_mut().enumerate() {
+            for (i, slot) in ctx.inner.db_set.slots_mut().iter_mut().enumerate() {
                 let bit = 1_u16.checked_shl(i as u32).unwrap_or(0);
                 if nested.touched_write_mask & bit == 0 {
                     continue;
@@ -1366,11 +1366,11 @@ impl CoreVTabHostContext<'_, '_, '_> {
             Ok(())
         })();
         if rollback {
-            *ctx.deferred_fk_suspects = deferred;
-            ctx.mutation_pipeline.truncate(mutation_count);
+            ctx.inner.deferred_fk_suspects = deferred;
+            ctx.inner.mutation_pipeline.truncate(mutation_count);
             if let Err(error) = &res
                 && (error.conflict_effect == sqliters_types::ConflictResolutionEffect::Rollback
-                    || schema_generation != *ctx.schema_generation
+                    || schema_generation != ctx.inner.schema_generation
                     || matches!(error.code, ErrorCode::IoErr | ErrorCode::Full | ErrorCode::Interrupt | ErrorCode::Corrupt | ErrorCode::NoMem))
             {
                 self.sync_error = Some(error.clone());
@@ -1388,7 +1388,7 @@ impl CoreVTabHostContext<'_, '_, '_> {
     fn note_pragma_schema_error(&mut self, sql: &str, error: &SqliteError, offset: usize) {
         if error.extended_code == ErrorCode::Error as i32
             && self.table_name.eq_ignore_ascii_case("pragma_locking_mode")
-            && self.ctx.db_set.vtab_registry().has_automatic_pragma_module(self.table_name)
+            && self.ctx.inner.db_set.vtab_registry().has_automatic_pragma_module(self.table_name)
             && let Some(schema) = error.message.strip_prefix("unknown database ")
             // (C's message carries the qualifier token as written; the core's the name)
             && (sql == format!("{PRAGMA_SQL_PREFIX}{schema}.locking_mode")
@@ -1407,9 +1407,9 @@ impl CoreVTabHostContext<'_, '_, '_> {
     /// (`sqlite3VdbeSetChanges(db, 0)`). The VDBE of an incremental-blob handle counts nothing.
     #[inline]
     fn refuse_write_after_corruption(&mut self, counted: bool) -> Result<()> {
-        if self.ctx.db_set.corrupt_rdonly() {
+        if self.ctx.inner.db_set.corrupt_rdonly() {
             if counted {
-                self.ctx.runtime.last_changes = 0;
+                self.ctx.inner.runtime.last_changes = 0;
             }
             return Err(SqliteError::new(
                 ErrorCode::Corrupt,
@@ -1524,12 +1524,12 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn schema_generation(&self) -> u64 {
-        *self.ctx.schema_generation
+        self.ctx.inner.schema_generation
     }
 
     fn read_cursor_trips(&self) -> u64 {
         self.ctx
-            .db_set
+            .inner.db_set
             .slots()
             .iter()
             .filter_map(|slot| slot.btree.as_ref())
@@ -1538,26 +1538,26 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn defensive(&self) -> bool {
-        self.ctx.db_set.defensive()
+        self.ctx.inner.db_set.defensive()
     }
 
     fn find_db_name(&self, name: &str) -> Option<usize> {
-        self.ctx.db_set.find_db_id(name).map(|id| id.index())
+        self.ctx.inner.db_set.find_db_id(name).map(|id| id.index())
     }
 
     fn db_schema_name(&self, i_db: usize) -> Option<String> {
-        self.ctx.db_set.slot(DatabaseId(i_db)).map(|s| s.name.clone())
+        self.ctx.inner.db_set.slot(DatabaseId(i_db)).map(|s| s.name.clone())
     }
 
     fn db_page_geometry(&mut self, i_db: usize) -> Result<Option<(u32, u32, u32)>> {
         let db_id = DatabaseId(i_db);
-        if self.ctx.db_set.slot(db_id).is_none_or(|s| s.btree.is_none()) {
+        if self.ctx.inner.db_set.slot(db_id).is_none_or(|s| s.btree.is_none()) {
             return Ok(None);
         }
         // (the statement's transaction on the database: `OP_Transaction` for every schema,
         // `sqlite3VtabUsesAllSchemas`)
         self.ctx.ensure_read_db(db_id, false)?;
-        let Some(bt) = self.ctx.db_set.slot(db_id).and_then(|s| s.btree.as_ref()) else {
+        let Some(bt) = self.ctx.inner.db_set.slot(db_id).and_then(|s| s.btree.as_ref()) else {
             return Ok(None);
         };
         let pager = bt.pager();
@@ -1568,7 +1568,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         let db_id = DatabaseId(i_db);
         // (the statement's transaction on the database: sqlite3VtabUsesAllSchemas)
         self.ctx.ensure_read_db(db_id, false)?;
-        dbstat_btree_rows(self.ctx.db_set, db_id, root, is_agg)
+        dbstat_btree_rows(&mut self.ctx.inner.db_set, db_id, root, is_agg)
     }
 
     fn db_read_page(&mut self, i_db: usize, pgno: u32) -> Result<Vec<u8>> {
@@ -1576,7 +1576,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         self.ctx.ensure_read_db(db_id, false)?;
         let bt = self
             .ctx
-            .db_set
+            .inner.db_set
             .slot_mut(db_id)
             .and_then(|s| s.btree.as_mut())
             .ok_or_else(|| SqliteError::new(ErrorCode::Error, "database is not open"))?;
@@ -1589,9 +1589,9 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn db_begin_write_all(&mut self) -> Result<()> {
-        let n = self.ctx.db_set.slots().len();
+        let n = self.ctx.inner.db_set.slots().len();
         for i in 0..n {
-            if self.ctx.db_set.slot(DatabaseId(i)).is_some_and(|s| s.btree.is_some()) {
+            if self.ctx.inner.db_set.slot(DatabaseId(i)).is_some_and(|s| s.btree.is_some()) {
                 self.ctx.ensure_write_db(DatabaseId(i), false)?;
             }
         }
@@ -1601,7 +1601,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     fn db_write_page(&mut self, i_db: usize, pgno: u32, data: Option<&[u8]>) -> Result<()> {
         let bt = self
             .ctx
-            .db_set
+            .inner.db_set
             .slot_mut(DatabaseId(i_db))
             .and_then(|s| s.btree.as_mut())
             .ok_or_else(|| SqliteError::new(ErrorCode::Error, "database is not open"))?;
@@ -1611,7 +1611,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn db_truncate_image(&mut self, i_db: usize, pgno: u32) -> Result<()> {
-        let Some(bt) = self.ctx.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) else {
+        let Some(bt) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) else {
             return Ok(());
         };
         if pgno < bt.pager().page_count() {
@@ -1654,7 +1654,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         table: &str,
         column: &str,
     ) -> Result<(Option<String>, bool)> {
-        let m = crate::table_column_metadata_in(&self.ctx.db_set, db, table, Some(column))?;
+        let m = crate::table_column_metadata_in(&self.ctx.inner.db_set, db, table, Some(column))?;
         Ok((m.data_type, m.primary_key))
     }
 
@@ -1685,8 +1685,8 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             let ctx = &*self.ctx;
             crate::cgen::prepare_nested(
                 &crate::cgen::DbState::of_ctx(ctx),
-                ctx.current_functions,
-                ctx.collations,
+                &ctx.inner.functions,
+                &ctx.inner.collations,
                 sql,
                 false,
                 None,
@@ -1729,7 +1729,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn observes_progress(&self) -> bool {
-        self.ctx.progress.is_enabled() && !self.ctx.authorizer.is_some()
+        self.ctx.inner.progress.is_enabled() && !self.ctx.inner.authorizer.is_some()
     }
 
     fn observe_shadow_lookup(
@@ -1764,7 +1764,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
 
     fn execute_sync_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
         let locked = || SqliteError::new(ErrorCode::Locked, "database table is locked");
-        if !self.syncing || self.ctx.authorizer.is_some() || *self.ctx.writable_schema {
+        if !self.syncing || self.ctx.inner.authorizer.is_some() || self.ctx.inner.writable_schema {
             return Err(locked());
         }
         let (Some(stmt), tail) = parse_one(sql)? else {
@@ -1780,7 +1780,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             Stmt::Select(_) | Stmt::CreateTable(_) => None,
             _ => return Err(locked()),
         };
-        if write_target.is_some_and(|target| self.ctx.db_set.find_virtual_table_in_set(target).is_some()) {
+        if write_target.is_some_and(|target| self.ctx.inner.db_set.find_virtual_table_in_set(target).is_some()) {
             return Err(locked());
         }
         // (the module prepares it with SQLITE_PREPARE_NO_VTAB: C's generator refuses a virtual table)
@@ -1835,17 +1835,17 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
 
     fn sql_function_exists(&self, name: &str) -> bool {
-        self.ctx.functions.has_scalar_name(name)
-            || self.ctx.functions.has_aggregate_name(name)
+        crate::exec_ctx::ctx_functions!(self.ctx).has_scalar_name(name)
+            || crate::exec_ctx::ctx_functions!(self.ctx).has_aggregate_name(name)
             || sqliters_vdbe::builtin_scalar_flags(name, true).is_some()
     }
 
     fn last_insert_rowid(&mut self) -> i64 {
-        self.ctx.runtime.last_insert_rowid
+        self.ctx.inner.runtime.last_insert_rowid
     }
 
     fn set_last_insert_rowid(&mut self, rowid: i64) {
-        self.ctx.runtime.last_insert_rowid = rowid;
+        self.ctx.inner.runtime.last_insert_rowid = rowid;
     }
 
     fn vtab_cursor_positioned(&self) -> bool {
@@ -1902,7 +1902,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
 }
 
 /// Ensures that a persistent virtual table `(db_id, vt_def)` or an eponymous module is connected
-/// in `ctx.db_set.vtab_registry`, returning its [`VTabDeclaredSchema`] and effective [`VTabRiskFlags`].
+/// in `ctx.inner.db_set.vtab_registry`, returning its [`VTabDeclaredSchema`] and effective [`VTabRiskFlags`].
 #[allow(clippy::type_complexity)]
 pub fn ensure_vtab_connected(
     ctx: &mut ExecContext<'_>,
@@ -1913,17 +1913,17 @@ pub fn ensure_vtab_connected(
     // 1. Zero-alloc check if already connected in `(db_name, table_name)`
     {
         let db_name_ref = ctx
-            .db_set
+            .inner.db_set
             .slot(db_id)
             .map(|s| s.name.as_str())
             .unwrap_or("main");
         if let Some(entry) = ctx
-            .db_set
+            .inner.db_set
             .vtab_registry()
             .get_connected(db_name_ref, table_name)
         {
             let still_in_schema = ctx
-                .db_set
+                .inner.db_set
                 .slot(db_id)
                 .is_some_and(|s| s.schema.find_virtual_table(table_name).is_some());
             if still_in_schema || (allow_eponymous && entry.is_eponymous) {
@@ -1935,7 +1935,7 @@ pub fn ensure_vtab_connected(
                 ));
                 if !entry.is_eponymous {
                     let id = entry.instance_id;
-                    ctx.db_set.vtab_registry_mut().note_stmt_ref(id);
+                    ctx.inner.db_set.vtab_registry_mut().note_stmt_ref(id);
                 }
                 return Ok(found);
             }
@@ -1943,20 +1943,20 @@ pub fn ensure_vtab_connected(
     }
 
     let db_name = ctx
-        .db_set
+        .inner.db_set
         .slot(db_id)
         .map(|s| s.name.clone())
         .unwrap_or_else(|| "main".to_owned());
 
     // 2. Check if `(db_id, table_name)` is a persistent `VirtualTableDef` in `slot.schema`
     let vt_def_opt = ctx
-        .db_set
+        .inner.db_set
         .slot(db_id)
         .and_then(|s| s.schema.find_virtual_table(table_name).cloned());
 
     if let Some(vt_def) = vt_def_opt {
         let module = ctx
-            .db_set
+            .inner.db_set
             .vtab_registry()
             .get_module(&vt_def.module_name)
             .ok_or_else(|| {
@@ -1965,7 +1965,7 @@ pub fn ensure_vtab_connected(
                     format!("no such module: {}", vt_def.module_name),
                 )
             })?;
-        ctx.db_set.vtab_registry_mut().begin_construct(&db_name, &vt_def.name)?;
+        ctx.inner.db_set.vtab_registry_mut().begin_construct(&db_name, &vt_def.name)?;
         let built = (|| {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &vt_def.name);
             host_ctx.module_has_update = !module.is_read_only();
@@ -1979,7 +1979,7 @@ pub fn ensure_vtab_connected(
             let declared = Arc::new(host_ctx.take_declared_schema()?);
             Ok::<_, SqliteError>((vt_box, declared))
         })();
-        ctx.db_set.vtab_registry_mut().end_construct();
+        ctx.inner.db_set.vtab_registry_mut().end_construct();
         let (vt_box, declared) = built?;
         let effective_risk = declared
             .config_risk_flags
@@ -2008,7 +2008,7 @@ pub fn ensure_vtab_connected(
             stmt_refs: 0,
             unlock_pending: false,
         };
-        let registry = ctx.db_set.vtab_registry_mut();
+        let registry = ctx.inner.db_set.vtab_registry_mut();
         let id = registry.insert_connected(entry);
         if !module.is_eponymous() {
             registry.note_stmt_ref(id);
@@ -2019,7 +2019,7 @@ pub fn ensure_vtab_connected(
     // 3. Check if `table_name` matches an eponymous module
     if allow_eponymous {
         let module_opt = ctx
-            .db_set
+            .inner.db_set
             .vtab_registry_mut()
             .get_or_register_module(table_name)
             .filter(|m| m.is_eponymous());
@@ -2064,7 +2064,7 @@ pub fn ensure_vtab_connected(
                 stmt_refs: 0,
                 unlock_pending: false,
             };
-            ctx.db_set.vtab_registry_mut().insert_connected(entry);
+            ctx.inner.db_set.vtab_registry_mut().insert_connected(entry);
             return Ok(Some((db_name, mod_name, declared, effective_risk)));
         }
     }
@@ -2090,9 +2090,9 @@ pub(crate) fn without_stmt_refs<R>(
     ctx: &mut ExecContext<'_>,
     f: impl FnOnce(&mut ExecContext<'_>) -> R,
 ) -> R {
-    let prev = ctx.db_set.vtab_registry_mut().enter_stmt(None);
+    let prev = ctx.inner.db_set.vtab_registry_mut().enter_stmt(None);
     let result = f(ctx);
-    ctx.db_set.vtab_registry_mut().enter_stmt(prev);
+    ctx.inner.db_set.vtab_registry_mut().enter_stmt(prev);
     result
 }
 
@@ -2103,7 +2103,7 @@ pub(crate) fn without_stmt_refs<R>(
 #[inline]
 fn vtab_tx_savepoint_offset(ctx: &ExecContext<'_>) -> usize {
     usize::from(
-        ctx.savepoints
+        ctx.inner.savepoints
             .first()
             .is_some_and(|sp| sp.is_transaction_savepoint),
     )
@@ -2117,7 +2117,7 @@ pub fn vtab_begin_if_needed(
     table_name: &str,
 ) -> Result<()> {
     let already_in_tx = ctx
-        .db_set
+        .inner.db_set
         .vtab_registry()
         .get_connected(db_name, table_name)
         .is_some_and(|e| e.in_tx);
@@ -2127,10 +2127,10 @@ pub fn vtab_begin_if_needed(
     // vtab.c `sqlite3VtabBegin`: `iSvpt = db->nStatement + db->nSavepoint`; when it is not
     // zero the table is told about the innermost open savepoint only (`xSavepoint(iSvpt-1)`).
     // A transaction savepoint (SAVEPOINT in autocommit mode) is not counted in nSavepoint.
-    let active_sp_depth = ctx.savepoints.len() - vtab_tx_savepoint_offset(ctx)
+    let active_sp_depth = ctx.inner.savepoints.len() - vtab_tx_savepoint_offset(ctx)
         + usize::from(ctx.stmt_tx.stmt_sp_slot.is_some());
     let mut vt = ctx
-        .db_set
+        .inner.db_set
         .vtab_registry_mut()
         .checkout_vtab_instance(db_name, table_name)?;
     let res = {
@@ -2144,11 +2144,11 @@ pub fn vtab_begin_if_needed(
         }
         res
     };
-    ctx.db_set
+    ctx.inner.db_set
         .vtab_registry_mut()
         .restore_vtab(db_name, table_name, vt);
     res?;
-    ctx.db_set
+    ctx.inner.db_set
         .vtab_registry_mut()
         .mark_joined_tx(db_name, table_name);
     Ok(())
@@ -2187,7 +2187,7 @@ pub fn vtab_perform_update_with_nochange(
 ) -> Result<Option<i64>> {
     vtab_begin_if_needed(ctx, db_name, table_name)?;
     let mut vt = ctx
-        .db_set
+        .inner.db_set
         .vtab_registry_mut()
         .checkout_vtab_instance(db_name, table_name)?;
     let res = {
@@ -2196,7 +2196,7 @@ pub fn vtab_perform_update_with_nochange(
         host_ctx.nochange_cols = nochange_cols.to_vec();
         catch_callback_panic("vtab xUpdate", || vt.update(&mut host_ctx, op))
     };
-    ctx.db_set
+    ctx.inner.db_set
         .vtab_registry_mut()
         .restore_vtab(db_name, table_name, vt);
     res
@@ -2205,10 +2205,10 @@ pub fn vtab_perform_update_with_nochange(
 /// Invokes `VirtualTable::sync` on all virtual tables participating in the current transaction
 /// (retired instances included: `db->aVTrans` still holds them).
 pub fn vtab_sync_all(ctx: &mut ExecContext<'_>) -> Result<()> {
-    let active = ctx.db_set.vtab_registry().active_tx_instances();
+    let active = ctx.inner.db_set.vtab_registry().active_tx_instances();
     for (id, db_name, table_name) in active {
         let mut vt = ctx
-            .db_set
+            .inner.db_set
             .vtab_registry_mut()
             .checkout_vtab_by_id(id, &table_name)?;
         let res = {
@@ -2217,7 +2217,7 @@ pub fn vtab_sync_all(ctx: &mut ExecContext<'_>) -> Result<()> {
             let result = catch_callback_panic("vtab xSync", || vt.sync(&mut host_ctx));
             result.and_then(|()| host_ctx.sync_error.map_or(Ok(()), Err))
         };
-        ctx.db_set.vtab_registry_mut().restore_vtab_by_id(id, vt);
+        ctx.inner.db_set.vtab_registry_mut().restore_vtab_by_id(id, vt);
         res?;
     }
     Ok(())
@@ -2225,11 +2225,11 @@ pub fn vtab_sync_all(ctx: &mut ExecContext<'_>) -> Result<()> {
 
 /// Invokes `VirtualTable::commit` on all virtual tables participating in the current transaction.
 pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
-    let active = ctx.db_set.vtab_registry().active_tx_instances();
+    let active = ctx.inner.db_set.vtab_registry().active_tx_instances();
     let mut first_err: Option<SqliteError> = None;
     for (id, db_name, table_name) in active {
         let Ok(mut vt) = ctx
-            .db_set
+            .inner.db_set
             .vtab_registry_mut()
             .checkout_vtab_by_id(id, &table_name)
         else {
@@ -2239,7 +2239,7 @@ pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
             catch_callback_panic("vtab xCommit", || vt.commit(&mut host_ctx))
         };
-        let registry = ctx.db_set.vtab_registry_mut();
+        let registry = ctx.inner.db_set.vtab_registry_mut();
         registry.restore_vtab_by_id(id, vt);
         registry.leave_tx_by_id(id);
         if let Err(e) = res
@@ -2256,10 +2256,10 @@ pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
 
 /// Invokes `VirtualTable::rollback` on all virtual tables participating in the current transaction.
 pub fn vtab_rollback_all(ctx: &mut ExecContext<'_>) {
-    let active = ctx.db_set.vtab_registry().active_tx_instances();
+    let active = ctx.inner.db_set.vtab_registry().active_tx_instances();
     for (id, db_name, table_name) in active {
         let Ok(mut vt) = ctx
-            .db_set
+            .inner.db_set
             .vtab_registry_mut()
             .checkout_vtab_by_id(id, &table_name)
         else {
@@ -2269,7 +2269,7 @@ pub fn vtab_rollback_all(ctx: &mut ExecContext<'_>) {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
             let _ = catch_callback_panic("vtab xRollback", || vt.rollback(&mut host_ctx));
         }
-        let registry = ctx.db_set.vtab_registry_mut();
+        let registry = ctx.inner.db_set.vtab_registry_mut();
         registry.restore_vtab_by_id(id, vt);
         registry.leave_tx_by_id(id);
     }
@@ -2287,11 +2287,11 @@ fn vtab_savepoint_hook_error(mut e: sqliters_types::SqliteError) -> sqliters_typ
 /// Invokes `VirtualTable::savepoint` on all virtual tables participating in the current transaction.
 pub fn vtab_savepoint_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
     let idx = idx.wrapping_sub(vtab_tx_savepoint_offset(ctx));
-    let active = ctx.db_set.vtab_registry_mut().take_active_tx_vtabs();
+    let active = ctx.inner.db_set.vtab_registry_mut().take_active_tx_vtabs();
     let mut result = Ok(());
     for (_, id, db_name, table_name) in &active {
         let mut vt = match ctx
-            .db_set
+            .inner.db_set
             .vtab_registry_mut()
             .checkout_vtab_by_id(*id, table_name)
         {
@@ -2311,13 +2311,13 @@ pub fn vtab_savepoint_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
             catch_callback_panic("vtab xSavepoint", || vt.savepoint(&mut host_ctx, idx))
                 .map_err(vtab_savepoint_hook_error)
         };
-        ctx.db_set.vtab_registry_mut().restore_vtab_by_id(*id, vt);
+        ctx.inner.db_set.vtab_registry_mut().restore_vtab_by_id(*id, vt);
         if let Err(e) = res {
             result = Err(e);
             break;
         }
     }
-    ctx.db_set.vtab_registry_mut().recycle_tx_vtab_names(active);
+    ctx.inner.db_set.vtab_registry_mut().recycle_tx_vtab_names(active);
     result
 }
 
@@ -2329,11 +2329,11 @@ pub fn vtab_release_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
         ctx.stmt_tx.stmt_sp_slot = None;
     }
     let idx = idx.wrapping_sub(vtab_tx_savepoint_offset(ctx));
-    let active = ctx.db_set.vtab_registry_mut().take_active_tx_vtabs();
+    let active = ctx.inner.db_set.vtab_registry_mut().take_active_tx_vtabs();
     let mut result = Ok(());
     for (_, id, db_name, table_name) in &active {
         let mut vt = match ctx
-            .db_set
+            .inner.db_set
             .vtab_registry_mut()
             .checkout_vtab_by_id(*id, table_name)
         {
@@ -2353,23 +2353,23 @@ pub fn vtab_release_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
             catch_callback_panic("vtab xRelease", || vt.release(&mut host_ctx, idx))
                 .map_err(vtab_savepoint_hook_error)
         };
-        ctx.db_set.vtab_registry_mut().restore_vtab_by_id(*id, vt);
+        ctx.inner.db_set.vtab_registry_mut().restore_vtab_by_id(*id, vt);
         if let Err(e) = res {
             result = Err(e);
             break;
         }
     }
-    ctx.db_set.vtab_registry_mut().recycle_tx_vtab_names(active);
+    ctx.inner.db_set.vtab_registry_mut().recycle_tx_vtab_names(active);
     result
 }
 
 /// Invokes `VirtualTable::rollback_to` on all virtual tables participating in the current transaction.
 pub fn vtab_rollback_to_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()> {
     let idx = idx.wrapping_sub(vtab_tx_savepoint_offset(ctx));
-    let active = ctx.db_set.vtab_registry().active_tx_instances();
+    let active = ctx.inner.db_set.vtab_registry().active_tx_instances();
     for (id, db_name, table_name) in active {
         let mut vt = match ctx
-            .db_set
+            .inner.db_set
             .vtab_registry_mut()
             .checkout_vtab_by_id(id, &table_name)
         {
@@ -2383,7 +2383,7 @@ pub fn vtab_rollback_to_all(ctx: &mut ExecContext<'_>, idx: usize) -> Result<()>
             catch_callback_panic("vtab xRollbackTo", || vt.rollback_to(&mut host_ctx, idx))
                 .map_err(vtab_savepoint_hook_error)
         };
-        ctx.db_set.vtab_registry_mut().restore_vtab_by_id(id, vt);
+        ctx.inner.db_set.vtab_registry_mut().restore_vtab_by_id(id, vt);
         res?;
     }
     Ok(())
@@ -2403,7 +2403,7 @@ pub fn vtab_flush_shadow_all(_ctx: &mut ExecContext<'_>) -> Result<()> {
 pub fn vtab_flush_one(ctx: &mut ExecContext<'_>, target_db: &str, target_tbl: &str) -> Result<()> {
     // (With nothing pending the flush writes nothing; C still runs it on every cursor open.)
     if ctx
-        .db_set
+        .inner.db_set
         .vtab_registry()
         .get_connected(target_db, target_tbl)
         .is_none()
@@ -2411,7 +2411,7 @@ pub fn vtab_flush_one(ctx: &mut ExecContext<'_>, target_db: &str, target_tbl: &s
         return Ok(());
     }
     let Ok(mut vt) = ctx
-        .db_set
+        .inner.db_set
         .vtab_registry_mut()
         .checkout_vtab_instance(target_db, target_tbl)
     else {
@@ -2423,7 +2423,7 @@ pub fn vtab_flush_one(ctx: &mut ExecContext<'_>, target_db: &str, target_tbl: &s
             vt.flush_before_shadow_access(&mut host_ctx)
         })
     };
-    ctx.db_set
+    ctx.inner.db_set
         .vtab_registry_mut()
         .restore_vtab(target_db, target_tbl, vt);
     res
@@ -2433,7 +2433,7 @@ pub fn vtab_flush_one(ctx: &mut ExecContext<'_>, target_db: &str, target_tbl: &s
 /// directly touches a shadow table.
 pub fn vtab_on_user_shadow_access(ctx: &mut ExecContext<'_>) -> Result<()> {
     vtab_flush_shadow_all(ctx)?;
-    ctx.db_set
+    ctx.inner.db_set
         .vtab_registry_mut()
         .invalidate_all_shadow_caches();
     Ok(())

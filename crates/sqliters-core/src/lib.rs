@@ -582,9 +582,9 @@ pub trait ScopedScalarSql {
     }
 }
 
-struct ScopedScalarSession<'a> {
-    shared: &'a Arc<ConnectionShared>,
-    inner: &'a mut ConnectionInner,
+pub(crate) struct ScopedScalarSession<'a> {
+    pub(crate) shared: &'a Arc<ConnectionShared>,
+    pub(crate) inner: &'a mut ConnectionInner,
 }
 
 impl ScopedScalarSql for ScopedScalarSession<'_> {
@@ -665,7 +665,7 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
     }
 }
 
-fn call_scoped_scalar_in_session(
+pub(crate) fn call_scoped_scalar_in_session(
     shared: &Arc<ConnectionShared>,
     inner: &mut ConnectionInner,
     invocation: execution_context::ScopedScalarInvocation,
@@ -1533,6 +1533,9 @@ impl ThreadingMode {
 }
 
 pub(crate) struct ConnectionShared {
+    /// The `Arc` this lives in (set by `Arc::new_cyclic`): a nested statement a callback
+    /// prepares through the context needs an owning handle on the connection.
+    weak_self: std::sync::Weak<ConnectionShared>,
     pub(crate) conn_id: u64,
     /// `isThreadsafe` as recorded at open (main.c:3416-3423): informational, every mode serialises.
     pub(crate) is_threadsafe: AtomicBool,
@@ -1724,6 +1727,11 @@ impl ConnectionShared {
     /// Re-entry from the thread that already owns the connection is `SQLITE_MISUSE` for now: C's
     /// recursive mutex lets a callback run statements on its own connection, which needs the
     /// context hand-over of Y-13 steps S2/S3 (the owner holds `&mut ConnectionInner`).
+    /// The owning handle of this connection state (see `weak_self`).
+    pub(crate) fn arc(&self) -> Arc<ConnectionShared> {
+        self.weak_self.upgrade().expect("ConnectionShared lives in an Arc")
+    }
+
     pub(crate) fn enter(&self) -> Result<ConnSession<'_>> {
         if is_conn_active_on_current_thread(self.conn_id) {
             return Err(SqliteError::misuse(
@@ -3044,62 +3052,29 @@ impl ConnectionInner {
                 let mut expire_self_unused = false;
                 let mut stmt_tx_unused = StmtTxTracker::default();
                 let commit_res = {
-                    let mut publish_fn = |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
-                        shared.publish_mirrors(rt, exp, imp, rb);
-                    };
+                    let (c_strict, c_legacy, c_xprofile) = (self.strict_subtype, self.trace_legacy, self.trace_xprofile);
                     let mut ctx = ExecContext {
-                        db_set: &mut self.db_set,
-                        connection_encoding: &mut self.connection_encoding,
+                        inner: &mut *self,
+                        shared,
                         uri_enabled: shared.open_options.uri,
                         is_connection_readonly: shared.is_readonly,
-                        runtime: &mut self.runtime,
-                        interrupt_flag: &self.active_interrupt_flag,
-                        functions: &self.functions,
-                        current_functions: &self.functions,
-                        authorizer: &mut self.authorizer,
-                        collations: &self.collations,
-                        progress: &mut self.progress,
-                        commit_hooks: &mut self.commit_hooks,
-                        mutation_pipeline: &mut self.mutation_pipeline,
-                        strict_subtype: self.strict_subtype,
-                        explicit_tx: &mut self.explicit_tx,
-                        implicit_savepoint_tx: &mut self.implicit_savepoint_tx,
-                        in_user_btree_tx: &mut self.in_user_btree_tx,
-                        savepoints: &mut self.savepoints,
-                        schema_generation: &mut self.schema_generation,
-                        v1_expire_generation: &mut self.v1_expire_generation,
-                        expire_self_only: &mut expire_self_unused,
-                        schema_changed_in_tx: &mut self.schema_changed_in_tx,
+                        prepared_functions: None,
+                        strict_subtype: c_strict,
                         activity: summary,
                         stmt_tx: &mut stmt_tx_unused,
-                        foreign_keys: &mut self.foreign_keys,
-                        recursive_triggers: &mut self.recursive_triggers,
-                        legacy_alter_table: &mut self.legacy_alter_table,
-                        count_changes: &mut self.count_changes,
-                        wal_autocheckpoint_threshold: &mut self.wal_autocheckpoint_threshold,
-                        default_locking_mode: &mut self.default_locking_mode,
-                        writable_schema: &mut self.writable_schema,
-                        working_dir: &self.working_dir,
-                        busy_policy: &mut self.busy_policy,
-                        rollback_count: &mut self.rollback_count,
-                        deferred_fk_suspects: &mut self.deferred_fk_suspects,
-                        trace_hook: &mut self.trace_hook,
-                        trace_v2: &mut self.trace_v2,
-                        trace_legacy: self.trace_legacy,
-                        trace_xprofile: self.trace_xprofile,
-                        profile_hook: &mut self.profile_hook,
-                        next_handle_id: &mut self.next_handle_id,
-                        publish_mirrors: &mut publish_fn,
+                        expire_self_only: &mut expire_self_unused,
+                        trace_legacy: c_legacy,
+                        trace_xprofile: c_xprofile,
                     };
                     // vdbeaux.c `sqlite3VdbeHalt`: the statement commits (xSync of the virtual
                     // tables may step nested statements) and only then stores its own row count
                     // with `sqlite3VdbeSetChanges` — a DML statement's `changes()` is its own.
                     let dml_changes = (abort_snapshot.is_dml && pending_changes.is_none())
-                        .then_some(ctx.runtime.last_changes);
+                        .then_some(ctx.inner.runtime.last_changes);
                     match commit_all_databases(&mut ctx) {
                         Ok(()) => {
                             if let Some(n) = dml_changes {
-                                ctx.runtime.last_changes = n;
+                                ctx.inner.runtime.last_changes = n;
                             }
                             Ok(())
                         }
@@ -3107,7 +3082,7 @@ impl ConnectionInner {
                             // The statements `xSync` stepped stay counted; what is taken
                             // back below is the failed statement's own row count.
                             if let Some(n) = dml_changes {
-                                ctx.runtime.last_changes = n;
+                                ctx.inner.runtime.last_changes = n;
                             }
                             let rb_res = if disp == CommitFailureDisposition::LeaveOpen {
                                 rollback_all_databases(&mut ctx, false)
@@ -3285,52 +3260,19 @@ impl ConnectionInner {
         let mut expire_self_unused = false;
         let mut stmt_tx_unused = StmtTxTracker::default();
         let rb_res = {
-            let mut publish_fn = |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
-                shared.publish_mirrors(rt, exp, imp, rb);
-            };
+            let (c_strict, c_legacy, c_xprofile) = (self.strict_subtype, self.trace_legacy, self.trace_xprofile);
             let mut ctx = ExecContext {
-                db_set: &mut self.db_set,
-                connection_encoding: &mut self.connection_encoding,
+                inner: &mut *self,
+                shared,
                 uri_enabled: shared.open_options.uri,
                 is_connection_readonly: shared.is_readonly,
-                runtime: &mut self.runtime,
-                interrupt_flag: &self.active_interrupt_flag,
-                functions: &self.functions,
-                current_functions: &self.functions,
-                authorizer: &mut self.authorizer,
-                collations: &self.collations,
-                progress: &mut self.progress,
-                commit_hooks: &mut self.commit_hooks,
-                mutation_pipeline: &mut self.mutation_pipeline,
-                strict_subtype: self.strict_subtype,
-                explicit_tx: &mut self.explicit_tx,
-                implicit_savepoint_tx: &mut self.implicit_savepoint_tx,
-                in_user_btree_tx: &mut self.in_user_btree_tx,
-                savepoints: &mut self.savepoints,
-                schema_generation: &mut self.schema_generation,
-                v1_expire_generation: &mut self.v1_expire_generation,
-                expire_self_only: &mut expire_self_unused,
-                schema_changed_in_tx: &mut self.schema_changed_in_tx,
+                prepared_functions: None,
+                strict_subtype: c_strict,
                 activity: summary,
                 stmt_tx: &mut stmt_tx_unused,
-                foreign_keys: &mut self.foreign_keys,
-                recursive_triggers: &mut self.recursive_triggers,
-                legacy_alter_table: &mut self.legacy_alter_table,
-                count_changes: &mut self.count_changes,
-                wal_autocheckpoint_threshold: &mut self.wal_autocheckpoint_threshold,
-                default_locking_mode: &mut self.default_locking_mode,
-                writable_schema: &mut self.writable_schema,
-                working_dir: &self.working_dir,
-                busy_policy: &mut self.busy_policy,
-                rollback_count: &mut self.rollback_count,
-                deferred_fk_suspects: &mut self.deferred_fk_suspects,
-                trace_hook: &mut self.trace_hook,
-                trace_v2: &mut self.trace_v2,
-                trace_legacy: self.trace_legacy,
-                trace_xprofile: self.trace_xprofile,
-                profile_hook: &mut self.profile_hook,
-                next_handle_id: &mut self.next_handle_id,
-                publish_mirrors: &mut publish_fn,
+                expire_self_only: &mut expire_self_unused,
+                trace_legacy: c_legacy,
+                trace_xprofile: c_xprofile,
             };
             crate::txn::rollback_all_databases_trip(&mut ctx, false, trip_code)
         };
@@ -3494,65 +3436,31 @@ impl ConnectionInner {
                     let mut expire_self_unused = false;
                     let mut stmt_tx_unused = StmtTxTracker::default();
                     let commit_res = {
-                        let mut publish_fn =
-                            |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
-                                shared.publish_mirrors(rt, exp, imp, rb);
-                            };
+                        let (c_strict, c_legacy, c_xprofile) = (self.strict_subtype, self.trace_legacy, self.trace_xprofile);
                         let mut ctx = ExecContext {
-                            db_set: &mut self.db_set,
-                            connection_encoding: &mut self.connection_encoding,
+                            inner: &mut *self,
+                            shared,
                             uri_enabled: shared.open_options.uri,
                             is_connection_readonly: shared.is_readonly,
-                            runtime: &mut self.runtime,
-                            interrupt_flag: &self.active_interrupt_flag,
-                            functions: &self.functions,
-                            current_functions: &self.functions,
-                            authorizer: &mut self.authorizer,
-                            collations: &self.collations,
-                            progress: &mut self.progress,
-                            commit_hooks: &mut self.commit_hooks,
-                            mutation_pipeline: &mut self.mutation_pipeline,
-                            strict_subtype: self.strict_subtype,
-                            explicit_tx: &mut self.explicit_tx,
-                            implicit_savepoint_tx: &mut self.implicit_savepoint_tx,
-                            in_user_btree_tx: &mut self.in_user_btree_tx,
-                            savepoints: &mut self.savepoints,
-                            schema_generation: &mut self.schema_generation,
-                            v1_expire_generation: &mut self.v1_expire_generation,
-                            expire_self_only: &mut expire_self_unused,
-                            schema_changed_in_tx: &mut self.schema_changed_in_tx,
+                            prepared_functions: None,
+                            strict_subtype: c_strict,
                             activity: summary,
                             stmt_tx: &mut stmt_tx_unused,
-                            foreign_keys: &mut self.foreign_keys,
-                            recursive_triggers: &mut self.recursive_triggers,
-                            legacy_alter_table: &mut self.legacy_alter_table,
-                            count_changes: &mut self.count_changes,
-                            wal_autocheckpoint_threshold: &mut self.wal_autocheckpoint_threshold,
-                            default_locking_mode: &mut self.default_locking_mode,
-                            writable_schema: &mut self.writable_schema,
-                            working_dir: &self.working_dir,
-                            busy_policy: &mut self.busy_policy,
-                            rollback_count: &mut self.rollback_count,
-                            deferred_fk_suspects: &mut self.deferred_fk_suspects,
-                            trace_hook: &mut self.trace_hook,
-                            trace_v2: &mut self.trace_v2,
-                            trace_legacy: self.trace_legacy,
-                            trace_xprofile: self.trace_xprofile,
-                            profile_hook: &mut self.profile_hook,
-                            next_handle_id: &mut self.next_handle_id,
-                            publish_mirrors: &mut publish_fn,
+                            expire_self_only: &mut expire_self_unused,
+                            trace_legacy: c_legacy,
+                            trace_xprofile: c_xprofile,
                         };
-                        let dml_changes = snap.is_dml.then_some(ctx.runtime.last_changes);
+                        let dml_changes = snap.is_dml.then_some(ctx.inner.runtime.last_changes);
                         match commit_all_databases(&mut ctx) {
                             Ok(()) => {
                                 if let Some(n) = dml_changes {
-                                    ctx.runtime.last_changes = n;
+                                    ctx.inner.runtime.last_changes = n;
                                 }
                                 Ok(())
                             }
                             Err((cm_err, disp)) => {
                                 if let Some(n) = dml_changes {
-                                    ctx.runtime.last_changes = n;
+                                    ctx.inner.runtime.last_changes = n;
                                 }
                                 let rb_res = if disp == CommitFailureDisposition::LeaveOpen {
                                     // vdbeCommit() failed: "sqlite3RollbackAll(db, SQLITE_OK)"
@@ -4466,7 +4374,8 @@ impl Connection {
             panic_on_next_pending_drop: false,
         };
 
-        let shared = Arc::new(ConnectionShared {
+        let shared = Arc::new_cyclic(|weak_self| ConnectionShared {
+            weak_self: weak_self.clone(),
             conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
             db_path,
             database_kind,
@@ -9772,6 +9681,16 @@ fn is_noop_if_exists_ddl(stmt: &Stmt, db_set: &DatabaseSet) -> bool {
 }
 
 impl ConnectionInner {
+    /// The pager savepoint slot a statement that opens its statement journal now takes
+    /// (vdbe.c OP_Transaction: `p->iStatement = db->nSavepoint + db->nStatement`, then
+    /// `sqlite3BtreeBeginStmt(pBt, p->iStatement)` opens savepoint `iStatement-1`): above the SQL
+    /// savepoints and above every statement journal still open, so that a statement a callback
+    /// runs inside a running statement (tkt3718) rolls back only its own changes. The statement
+    /// journals still open are the pager savepoints beyond the SQL ones.
+    fn stmt_journal_slot(&self) -> usize {
+        self.savepoints.len().max(self.db_set.max_subsavepoint_depth())
+    }
+
     fn with_exec_ctx<R>(
         &mut self,
         shared: &ConnectionShared,
@@ -9781,54 +9700,21 @@ impl ConnectionInner {
         f: impl FnOnce(&mut ExecContext<'_>) -> R,
     ) -> R {
         self.runtime.text_encoding = self.effective_encoding();
-        let mut publish_fn = |rt: &VmRuntimeContext, exp: bool, imp: bool, rb: u64| {
-            shared.publish_mirrors(rt, exp, imp, rb);
-        };
         let prepared_functions = stmt_tx.prepared_function_generation
             .and_then(|generation| self.functions.function_registry_at(generation));
+        let (c_strict, c_legacy, c_xprofile) = (self.strict_subtype, self.trace_legacy, self.trace_xprofile);
         let mut ctx = ExecContext {
-            db_set: &mut self.db_set,
-            connection_encoding: &mut self.connection_encoding,
+            inner: &mut *self,
+            shared,
             uri_enabled: shared.open_options.uri,
             is_connection_readonly: shared.is_readonly,
-            runtime: &mut self.runtime,
-            interrupt_flag: &self.active_interrupt_flag,
-            functions: prepared_functions.as_ref().unwrap_or(&self.functions),
-            current_functions: &self.functions,
-            authorizer: &mut self.authorizer,
-            collations: &self.collations,
-            progress: &mut self.progress,
-            commit_hooks: &mut self.commit_hooks,
-            mutation_pipeline: &mut self.mutation_pipeline,
-            strict_subtype: self.strict_subtype,
-            explicit_tx: &mut self.explicit_tx,
-            implicit_savepoint_tx: &mut self.implicit_savepoint_tx,
-            in_user_btree_tx: &mut self.in_user_btree_tx,
-            savepoints: &mut self.savepoints,
-            schema_generation: &mut self.schema_generation,
-            v1_expire_generation: &mut self.v1_expire_generation,
-            expire_self_only,
-            schema_changed_in_tx: &mut self.schema_changed_in_tx,
+            prepared_functions,
+            strict_subtype: c_strict,
             activity: summary,
-            stmt_tx,
-            foreign_keys: &mut self.foreign_keys,
-            recursive_triggers: &mut self.recursive_triggers,
-            legacy_alter_table: &mut self.legacy_alter_table,
-            count_changes: &mut self.count_changes,
-            wal_autocheckpoint_threshold: &mut self.wal_autocheckpoint_threshold,
-            default_locking_mode: &mut self.default_locking_mode,
-            writable_schema: &mut self.writable_schema,
-            working_dir: &self.working_dir,
-            busy_policy: &mut self.busy_policy,
-            rollback_count: &mut self.rollback_count,
-            deferred_fk_suspects: &mut self.deferred_fk_suspects,
-            trace_hook: &mut self.trace_hook,
-            trace_v2: &mut self.trace_v2,
-            trace_legacy: self.trace_legacy,
-            trace_xprofile: self.trace_xprofile,
-            profile_hook: &mut self.profile_hook,
-            next_handle_id: &mut self.next_handle_id,
-            publish_mirrors: &mut publish_fn,
+            stmt_tx: stmt_tx,
+            expire_self_only: expire_self_only,
+            trace_legacy: c_legacy,
+            trace_xprofile: c_xprofile,
         };
         let res = f(&mut ctx);
         // (`PRAGMA count_changes` runs through this context: keep the lock-free copy current)
@@ -12896,7 +12782,7 @@ impl Statement {
                             if matches!(&stmt_clone, Stmt::Pragma { name, value: Some(_), .. }
                                 if sqliters_codegen::pragma::flag_mask(name).is_some())
                             {
-                                ctx.db_set.c_expire_all();
+                                ctx.inner.db_set.c_expire_all();
                             }
                             Ok((**out).clone())
                         } else if let Stmt::Pragma {
@@ -13450,7 +13336,7 @@ impl Statement {
                 };
 
                 let stmt_sp_slot = if !inner.is_autocommit() || pre_summary.other_writers > 0 {
-                    let sp_idx = inner.savepoints.len();
+                    let sp_idx = inner.stmt_journal_slot();
                     let ensure_res = inner
                         .db_set
                         .slot_mut(db_id)
@@ -13793,7 +13679,7 @@ impl Statement {
                 let machine_write_used = machine_write_ref.is_some();
                 // Open an anonymous statement subsavepoint whenever an outer tx or another writer exists!
                 let stmt_sp_slot = (!inner.is_autocommit() || pre_summary.other_writers > 0)
-                    .then_some(inner.savepoints.len());
+                    .then(|| inner.stmt_journal_slot());
                 // vdbe.c OP_Init of a sub-program without P4 traces p->zSql: expanded for the
                 // legacy trace (sqlite3VdbeExpandSql), as written for SQLITE_TRACE_STMT
                 let top_level_sql = if inner.trace_hook.is_some() && inner.trace_legacy {
@@ -13924,9 +13810,9 @@ impl Statement {
                     |ctx| {
                         if let Some(prog) = machine_write_ref {
                             // (test oracle: C's program for the statement, on the machine)
-                            if ctx.runtime.stmt_timestamp_ms.is_none() {
-                                ctx.runtime.stmt_timestamp_ms =
-                                    Some(ctx.db_set.main_btree().pager().vfs().current_unix_millis());
+                            if ctx.inner.runtime.stmt_timestamp_ms.is_none() {
+                                ctx.inner.runtime.stmt_timestamp_ms =
+                                    Some(ctx.inner.db_set.main_btree().pager().vfs().current_unix_millis());
                             }
                             if step_live_vm {
                                 let mut vm = Box::new(vdbe_host::begin_write_vm(

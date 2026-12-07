@@ -730,10 +730,17 @@ pub fn register_randomjson_extension(conn: &Connection) -> Result<()> {
     )
 }
 
-pub fn register_eval_extension(conn: &Connection, db_cmd_name: String) -> Result<()> {
+/// ext/misc/eval.c: `eval(X)` / `eval(X,Y)` run the SQL text X on the connection with
+/// `sqlite3_exec()` and return every column of every row as text, joined with the separator Y
+/// (a space by default). The nested statements are ordinary prepare/step calls on the
+/// connection the calling statement runs on (the session the call site lends).
+pub fn register_eval_extension(conn: &Connection, _db_cmd_name: String) -> Result<()> {
+    // sqlite3_get_clientdata(db, "eval-extension-depth"): the recursion depth of this connection
+    let depth = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
     for arity in [1i32, 2i32] {
-        let db_name = db_cmd_name.clone();
-        conn.create_scalar_function("eval", arity, FunctionFlags::DIRECTONLY, move |args| {
+        let depth = std::sync::Arc::clone(&depth);
+        conn.register_scoped_scalar_function("eval", arity, FunctionFlags::DIRECTONLY, move |args, scope| {
+            // (sqlite3_value_text() NULL: no result)
             if args[0].value.is_null() {
                 return Ok(RuntimeValue::plain(Value::Null));
             }
@@ -746,22 +753,48 @@ pub fn register_eval_extension(conn: &Connection, db_cmd_name: String) -> Result
             } else {
                 " ".to_string()
             };
-            let script = format!(
-                "{} eval {}",
-                format_list(std::slice::from_ref(&db_name)),
-                format_list(&[sql])
-            );
-            match eval_global_in_active_interp(&script) {
-                Some((Ok(res_list), _)) => {
-                    let items = parse_list(&res_list).unwrap_or_default();
-                    Ok(RuntimeValue::plain(Value::Text(items.join(&sep))))
-                }
-                Some((Err(ctrl), _)) => Err(SqliteError::new(ErrorCode::Error, ctrl.err_msg())),
-                None => Err(SqliteError::misuse("no active Tcl interpreter for eval()")),
+            let Some(scope) = scope else {
+                return Err(SqliteError::misuse("eval() has no SQL access here"));
+            };
+            let level = depth.load(std::sync::atomic::Ordering::Relaxed) + 1;
+            if level > 4 {
+                return Err(SqliteError::new(ErrorCode::Error, "eval() nested too deep"));
             }
+            depth.store(level, std::sync::atomic::Ordering::Relaxed);
+            let result = exec_collect(scope, &sql, &sep);
+            depth.store(level - 1, std::sync::atomic::Ordering::Relaxed);
+            result.map(|text| RuntimeValue::plain(Value::Text(text)))
         })?;
     }
     Ok(())
+}
+
+/// legacy.c `sqlite3_exec()` with eval.c's callback: each statement of `sql` is prepared and
+/// stepped; every column of every row is appended to the result, NULL as the empty string.
+fn exec_collect(scope: &mut dyn sqliters_core::ScopedScalarSql, sql: &str, sep: &str) -> Result<String> {
+    let mut out = String::new();
+    let mut used = false;
+    let mut rest = sql;
+    while !rest.is_empty() {
+        let (consumed, result) = scope.execute_one(rest, false, &mut |_| None)?;
+        for row in &result.rows {
+            for value in row.values() {
+                if used {
+                    out.push_str(sep);
+                }
+                used = true;
+                out.push_str(&match value {
+                    Value::Null => String::new(),
+                    other => value_as_tcl_text(other),
+                });
+            }
+        }
+        if consumed == 0 {
+            break;
+        }
+        rest = &rest[consumed..];
+    }
+    Ok(out)
 }
 
 // ============================================================================

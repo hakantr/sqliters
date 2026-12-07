@@ -66,8 +66,8 @@ impl WriteHost<'_, '_> {
             let ctx = &*self.ctx;
             crate::cgen::prepare_nested(
                 &crate::cgen::DbState::of_ctx(ctx),
-                ctx.functions,
-                ctx.collations,
+                crate::exec_ctx::ctx_functions!(ctx),
+                &ctx.inner.collations,
                 sql,
                 false,
                 None,
@@ -99,7 +99,7 @@ impl WriteHost<'_, '_> {
             }
             Ok(())
         })();
-        self.ctx.progress.add_ops(vm.n_vm_step);
+        self.ctx.inner.progress.add_ops(vm.n_vm_step);
         if vm.not_halted {
             vm.halt(self);
         }
@@ -110,7 +110,7 @@ impl WriteHost<'_, '_> {
     pub(crate) fn run_vacuum(&mut self, i_db: usize, into: Option<Value>) -> std::result::Result<(), VacuumFail> {
         use VacuumFail::Clean;
         // "if( !db->autoCommit )"
-        if *self.ctx.explicit_tx || *self.ctx.implicit_savepoint_tx {
+        if self.ctx.inner.explicit_tx || self.ctx.inner.implicit_savepoint_tx {
             return Err(Clean(SqliteError::new(ErrorCode::Error, "cannot VACUUM from within a transaction")));
         }
         // "if( db->nVdbeActive>1 )"
@@ -125,11 +125,11 @@ impl WriteHost<'_, '_> {
         let p_out = into.is_some();
 
         // vacuum.c:222-238: the flags and counters restored at `end_of_vacuum`
-        let saved_changes = (self.ctx.runtime.last_changes, self.ctx.runtime.total_changes);
-        let saved_next_page_size = self.ctx.db_set.next_page_size;
+        let saved_changes = (self.ctx.inner.runtime.last_changes, self.ctx.inner.runtime.total_changes);
+        let saved_next_page_size = self.ctx.inner.db_set.next_page_size;
         // "saved_mDbFlags = db->mDbFlags" (vacuum.c:194): DBFLAG_SchemaChange, which the CREATE
         // statements of the rebuild set, is not left behind ("db->mDbFlags = saved_mDbFlags", :400)
-        let saved_schema_change = *self.ctx.schema_changed_in_tx;
+        let saved_schema_change = self.ctx.inner.schema_changed_in_tx;
         let mut state = VacuumState {
             flags_set: SQLITE_WriteSchema | SQLITE_IgnoreChecks | SQLITE_Comments | SQLITE_AttachCreate
                 | SQLITE_AttachWrite,
@@ -138,24 +138,24 @@ impl WriteHost<'_, '_> {
             init_i_db: 0,
             open_rw: p_out,
         };
-        self.ctx.db_set.vacuum = Some(state);
+        self.ctx.inner.db_set.vacuum = Some(state);
         let r = self.vacuum_body(i_db, p_out, &z_out, &mut state);
         // end_of_vacuum:
-        self.ctx.db_set.vacuum = None;
-        self.ctx.runtime.last_changes = saved_changes.0;
-        self.ctx.runtime.total_changes = saved_changes.1;
+        self.ctx.inner.db_set.vacuum = None;
+        self.ctx.inner.runtime.last_changes = saved_changes.0;
+        self.ctx.inner.runtime.total_changes = saved_changes.1;
         let _ = saved_next_page_size;
-        *self.ctx.schema_changed_in_tx = saved_schema_change;
+        self.ctx.inner.schema_changed_in_tx = saved_schema_change;
         // "db->autoCommit = 1"
-        *self.ctx.explicit_tx = false;
-        *self.ctx.implicit_savepoint_tx = false;
-        *self.ctx.in_user_btree_tx = false;
+        self.ctx.inner.explicit_tx = false;
+        self.ctx.inner.implicit_savepoint_tx = false;
+        self.ctx.inner.in_user_btree_tx = false;
         self.ctx.publish();
         r
     }
 
     fn set_vacuum_state(&mut self, state: &VacuumState) {
-        self.ctx.db_set.vacuum = Some(*state);
+        self.ctx.inner.db_set.vacuum = Some(*state);
     }
 
     fn vacuum_body(
@@ -168,7 +168,7 @@ impl WriteHost<'_, '_> {
         use VacuumFail::{Clean, LockRecoveryPending};
         let main_id = DatabaseId(i_db);
         let (z_db_main, is_mem_db) = {
-            let Some(slot) = self.ctx.db_set.slot(main_id) else {
+            let Some(slot) = self.ctx.inner.db_set.slot(main_id) else {
                 return Err(Clean(SqliteError::misuse("vacuum slot closed")));
             };
             let Some(bt) = slot.btree.as_ref() else {
@@ -178,7 +178,7 @@ impl WriteHost<'_, '_> {
         };
         // "sqlite3_randomness(sizeof(iRandom),&iRandom); 'vacuum_%016llx'"
         let z_db_vacuum = format!("vacuum_{:016x}", sqliters_vfs::prng::random_i64() as u64);
-        let n_db = self.ctx.db_set.slot_count();
+        let n_db = self.ctx.inner.db_set.slot_count();
 
         // The pieces of C's `end_of_vacuum` that depend on how far the run got.
         let mut main_tx_open = false;
@@ -189,41 +189,41 @@ impl WriteHost<'_, '_> {
         );
 
         // "sqlite3BtreeClose(pDb->pBt)": the vacuum database goes away, its transaction with it.
-        let had_vacuum_db = self.ctx.db_set.slot_count() > n_db;
+        let had_vacuum_db = self.ctx.inner.db_set.slot_count() > n_db;
         if had_vacuum_db {
-            if let Some(bt) = self.ctx.db_set.slots_mut()[n_db].btree.as_mut()
+            if let Some(bt) = self.ctx.inner.db_set.slots_mut()[n_db].btree.as_mut()
                 && bt.transaction_state() != TransactionState::Open
             {
                 let _ = bt.rollback();
             }
-            if let Ok((inst, _)) = self.ctx.db_set.detach_slot(DatabaseId(n_db)) {
-                self.ctx.db_set.invalidate_blobs_for_instance(inst);
+            if let Ok((inst, _)) = self.ctx.inner.db_set.detach_slot(DatabaseId(n_db)) {
+                self.ctx.inner.db_set.invalidate_blobs_for_instance(inst);
             }
         }
         // "sqlite3ResetAllSchemasOfConnection(db)"
-        self.ctx.db_set.c_clear_all_schemas();
-        *self.ctx.schema_generation += 1;
-        *self.ctx.v1_expire_generation += 1;
+        self.ctx.inner.db_set.c_clear_all_schemas();
+        self.ctx.inner.schema_generation += 1;
+        self.ctx.inner.v1_expire_generation += 1;
 
         match res {
             Ok(()) => {
                 // the schema of the core's own catalogue is read again from the new file
                 let ctx = &mut *self.ctx;
                 if let Some(schema) = new_schema
-                    && let Some(slot) = ctx.db_set.slot_mut(main_id)
+                    && let Some(slot) = ctx.inner.db_set.slot_mut(main_id)
                 {
                     slot.schema = schema;
-                    slot.schema.rebind_collations(ctx.collations);
+                    slot.schema.rebind_collations(&ctx.inner.collations);
                 }
-                if let Some(inst) = ctx.db_set.slot(main_id).map(|s| s.schema_instance_id) {
-                    ctx.db_set.invalidate_blobs_for_instance(inst);
+                if let Some(inst) = ctx.inner.db_set.slot(main_id).map(|s| s.schema_instance_id) {
+                    ctx.inner.db_set.invalidate_blobs_for_instance(inst);
                 }
                 Ok(())
             }
             Err(e) => {
                 // the statement's halt rolls the main database back (sqlite3RollbackAll)
                 if main_tx_open
-                    && let Some(bt) = self.ctx.db_set.slot_mut(main_id).and_then(|s| s.btree.as_mut())
+                    && let Some(bt) = self.ctx.inner.db_set.slot_mut(main_id).and_then(|s| s.btree.as_mut())
                     && bt.transaction_state() != TransactionState::Open
                     && let Err(rb_err) = bt.rollback()
                 {
@@ -256,13 +256,13 @@ impl WriteHost<'_, '_> {
 
         // "rc = execSqlF(db, pzErrMsg, "ATTACH %Q AS %s", zOut, zDbVacuum);"
         self.vacuum_exec_sql(&format!("ATTACH {} AS {}", quote_q(z_out), z_db_vacuum)).map_err(wrap)?;
-        if self.ctx.db_set.slot_count() != n_db + 1 {
+        if self.ctx.inner.db_set.slot_count() != n_db + 1 {
             return Err(Clean(SqliteError::misuse("vacuum database not attached")));
         }
         let temp_id = DatabaseId(n_db);
         let mut n_res = self
             .ctx
-            .db_set
+            .inner.db_set
             .slot(main_id)
             .and_then(|s| s.btree.as_ref())
             .map_or(0, |bt| bt.requested_reserve());
@@ -274,7 +274,7 @@ impl WriteHost<'_, '_> {
             // "if( id->pMethods!=0 && (sqlite3OsFileSize(id, &sz)!=SQLITE_OK || sz>0) )"
             let exists = self
                 .ctx
-                .db_set
+                .inner.db_set
                 .slot(temp_id)
                 .and_then(|s| s.btree.as_ref())
                 .is_some_and(|bt| bt.pager().page_count() > 0);
@@ -285,11 +285,11 @@ impl WriteHost<'_, '_> {
             self.set_vacuum_state(state);
             synchronous = self
                 .ctx
-                .db_set
+                .inner.db_set
                 .slot(main_id)
                 .and_then(|s| s.btree.as_ref())
                 .map_or(0, |bt| bt.pager().synchronous());
-            let flags = self.ctx.db_set.c_flags_toggled();
+            let flags = self.ctx.inner.db_set.c_flags_toggled();
             full_sync = (
                 flags & sqliters_codegen::consts::SQLITE_FullFSync != 0,
                 flags & sqliters_codegen::consts::SQLITE_CkptFullFSync != 0,
@@ -313,11 +313,11 @@ impl WriteHost<'_, '_> {
             //  sqlite3BtreeSetSpillSize(pTemp, sqlite3BtreeSetSpillSize(pMain,0));
             //  sqlite3BtreeSetPagerFlags(pTemp, pgflags|PAGER_CACHESPILL);"
             let (cache_size, spill) = {
-                let bt = self.ctx.db_set.slot_mut(main_id).and_then(|s| s.btree.as_mut()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
+                let bt = self.ctx.inner.db_set.slot_mut(main_id).and_then(|s| s.btree.as_mut()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
                 (bt.cache_size(), bt.set_spill_size(0))
             };
-            let legacy = self.ctx.db_set.legacy_file_format();
-            let bt = self.ctx.db_set.slot_mut(temp_id).and_then(|s| s.btree.as_mut()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
+            let legacy = self.ctx.inner.db_set.legacy_file_format();
+            let bt = self.ctx.inner.db_set.slot_mut(temp_id).and_then(|s| s.btree.as_mut()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
             bt.set_cache_size(cache_size);
             bt.set_spill_size(spill);
             bt.pager_mut().set_synchronous(synchronous);
@@ -335,21 +335,21 @@ impl WriteHost<'_, '_> {
         self.vacuum_exec_sql("BEGIN").map_err(wrap)?;
         {
             let ctx = &mut *self.ctx;
-            let slot = ctx.db_set.slot_mut(main_id).ok_or_else(|| Clean(SqliteError::misuse("vacuum slot closed")))?;
+            let slot = ctx.inner.db_set.slot_mut(main_id).ok_or_else(|| Clean(SqliteError::misuse("vacuum slot closed")))?;
             let bt = slot.btree.as_mut().ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
             if p_out {
                 if bt.transaction_state() == TransactionState::Open {
-                    ctx.busy_policy.retry_btree(bt, |b| b.begin_read()).map_err(wrap)?;
+                    ctx.inner.busy_policy.retry_btree(bt, |b| b.begin_read()).map_err(wrap)?;
                 }
             } else {
-                ctx.busy_policy.retry_btree(bt, |b| b.begin_exclusive()).map_err(wrap)?;
+                ctx.inner.busy_policy.retry_btree(bt, |b| b.begin_exclusive()).map_err(wrap)?;
                 *main_tx_open = true;
             }
         }
 
         // "Do not attempt to change the page size for a WAL database"
         let (src_ps, orig_hdr, is_wal) = {
-            let bt = self.ctx.db_set.slot(main_id).and_then(|s| s.btree.as_ref()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
+            let bt = self.ctx.inner.db_set.slot(main_id).and_then(|s| s.btree.as_ref()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
             (
                 bt.pager().page_size(),
                 bt.pager().header().clone(),
@@ -357,16 +357,16 @@ impl WriteHost<'_, '_> {
             )
         };
         if is_wal && !p_out {
-            self.ctx.db_set.next_page_size = 0;
+            self.ctx.inner.db_set.next_page_size = 0;
         }
-        let next_ps = u32::try_from(self.ctx.db_set.next_page_size).ok();
+        let next_ps = u32::try_from(self.ctx.inner.db_set.next_page_size).ok();
         let target_autovac = {
-            let bt = self.ctx.db_set.slot(main_id).and_then(|s| s.btree.as_ref()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
-            self.ctx.db_set.next_auto_vacuum.unwrap_or_else(|| bt.auto_vacuum_mode())
+            let bt = self.ctx.inner.db_set.slot(main_id).and_then(|s| s.btree.as_ref()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
+            self.ctx.inner.db_set.next_auto_vacuum.unwrap_or_else(|| bt.auto_vacuum_mode())
         };
         let target_ps = effective_page_size(src_ps, if is_mem_db { None } else { next_ps }, n_res);
         {
-            let bt = self.ctx.db_set.slot_mut(temp_id).and_then(|s| s.btree.as_mut()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
+            let bt = self.ctx.inner.db_set.slot_mut(temp_id).and_then(|s| s.btree.as_mut()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
             bt.pager_mut().set_page_size(target_ps).map_err(wrap)?;
             bt.pager_mut().set_reserved_bytes(n_res).map_err(wrap)?;
             let _ = bt.set_configured_auto_vacuum(target_autovac);
@@ -407,7 +407,7 @@ impl WriteHost<'_, '_> {
         // The meta values of `aCopy[]`: the schema cookie plus one, the default cache size, the
         // text encoding, the user version, the application id.
         {
-            let bt = self.ctx.db_set.slot_mut(temp_id).and_then(|s| s.btree.as_mut()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
+            let bt = self.ctx.inner.db_set.slot_mut(temp_id).and_then(|s| s.btree.as_mut()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
             let fhdr = bt.pager_mut().header_mut().map_err(wrap)?;
             fhdr.schema_cookie = orig_hdr.schema_cookie.wrapping_add(1);
             fhdr.default_cache_size = orig_hdr.default_cache_size;
@@ -420,7 +420,7 @@ impl WriteHost<'_, '_> {
         if !p_out {
             // "rc = sqlite3BtreeCopyFile(pMain, pTemp);" (backup.c: the pages, then the commit
             // of the destination, whose failures keep their kind)
-            let (head, tail) = self.ctx.db_set.slots_mut().split_at_mut(n_db);
+            let (head, tail) = self.ctx.inner.db_set.slots_mut().split_at_mut(n_db);
             // (the core's own catalogue of the new file, read where the file is at hand)
             *new_schema = Some(Schema::load_for_schema(tail[0].btree.as_mut().ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?, Some(z_db_main)).map_err(wrap)?);
             let main_bt = head[main_id.index()].btree.as_mut().ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
@@ -460,7 +460,7 @@ impl WriteHost<'_, '_> {
         }
         // "rc = sqlite3BtreeCommit(pTemp);"
         {
-            let bt = self.ctx.db_set.slot_mut(temp_id).and_then(|s| s.btree.as_mut()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
+            let bt = self.ctx.inner.db_set.slot_mut(temp_id).and_then(|s| s.btree.as_mut()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
             bt.commit().map_err(wrap)?;
         }
         Ok(())

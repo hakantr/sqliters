@@ -1666,6 +1666,17 @@ impl DatabaseSet {
 
     /// Immutable slice of all slots (`0..nDb`).
     #[inline]
+    /// The most subsavepoints any open database's pager holds (the SQL savepoints plus the
+    /// statement journals of the statements running).
+    pub(crate) fn max_subsavepoint_depth(&self) -> usize {
+        self.slots()
+            .iter()
+            .filter_map(|slot| slot.btree.as_ref())
+            .map(|bt| bt.pager().subsavepoint_depth())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn slots(&self) -> &[DbSlot] {
         &self.slots
     }
