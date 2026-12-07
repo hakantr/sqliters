@@ -715,3 +715,11 @@ dalında kaynak sayfayı `backup_raw_staging`'e atıyor, `backup_finalize` (~558
    `sqlite3BtreeInsert` btree.c:~9200) farkı. Kanıt: `ref-p/s3/b27.c` (C `balance` girişleri) ve `b27.r` (port), `e27.c` ve `e27c.r` (S/J olayları).
 5. pager1-44.3 (`max_page_count` ROLLBACK'te yukarı ayarlanmıyor, 2022-03-01 forum gönderisi): d27 taban çizgisinde zaten düşüyor; pager.c
    `pager_end_transaction`/`sqlite3PagerRollback` ile `mxPgno` düzeltmesi port'ta yok (bu turda dokunulmadı).
+
+## 16. tur: ek kanıt (savepoint4 b-tree farkı)
+
+gdb (C, `ref-p/s3/gdbi`): delay 27 koşusunda C'de 7. sayfaya yalnız iki `dropCell` olur (nFree 9 -> 363, nCell 4 -> 3) ve 7. sayfada hiç
+taşma/balance yok; port aynı noktada 7. sayfaya `balance` girişi `free=115 ovf=1` yapıyor (hücre eklemesi taşıyor). Yani UPDATE'in
+yerine koyduğu hücrenin 7. yaprağa sığması C'de farklı karar veriyor (hücre boyu ya da nFree). Sonraki adım: C'de `sqlite3BtreeInsert`
+(btree.c ~9230-9330) girişinde `szNew`, `pPage->nFree`, `loc` ve port'taki `Btree::insert`/`replace` yolunda aynı değerleri yazdırıp ilk
+ayrılan satırı bulmak. Bu pager değil, `btree-esit` dalının b-tree işi.
