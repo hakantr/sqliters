@@ -16,6 +16,7 @@ mod normalize_ext;
 mod printf_cmds;
 pub mod regex;
 mod rtree_helpers;
+mod session_cmds;
 pub mod vtab_helpers;
 
 use std::fs;

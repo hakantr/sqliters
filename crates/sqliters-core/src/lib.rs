@@ -613,6 +613,11 @@ pub trait ScopedScalarSql {
         Err(SqliteError::misuse("no SQL access here"))
     }
 
+    /// `sqlite3_table_column_metadata()` from inside a callback.
+    fn table_column_metadata(&mut self, _db: Option<&str>, _table: &str, _column: Option<&str>) -> Result<ColumnMetadata> {
+        Err(SqliteError::misuse("no SQL access here"))
+    }
+
     /// Prepare the first statement of `sql`, step it ONCE and finalize it: the statement of
     /// test_func.c `test_eval()` (the first row's columns, or the error of the step/finalize).
     fn step_first(&mut self, _sql: &str) -> Result<ScopedQuery> {
@@ -854,6 +859,12 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
 
     fn reset_stmt(&mut self, stmt: &mut Statement) -> Result<()> {
         stmt.reset_lent(self.shared, self.inner)
+    }
+
+    fn table_column_metadata(&mut self, db: Option<&str>, table: &str, column: Option<&str>) -> Result<ColumnMetadata> {
+        self.inner.ensure_usable()?;
+        self.inner.ensure_schemas_loaded_for_prepare(false)?;
+        table_column_metadata_in(&self.inner.db_set, self.inner.runtime.effective_length_limit(), db, table, column)
     }
 
     fn blob_open(&mut self, db: &str, table: &str, column: &str, rowid: i64, rw: bool) -> Result<Blob> {
@@ -5891,6 +5902,13 @@ impl Connection {
             return Err(SqliteError::new(ErrorCode::Busy, "database is locked"));
         }
         Ok(())
+    }
+
+    /// The connection's identity (stable while it lives); the session extension keys its
+    /// per-connection list of sessions (`sqlite3_preupdate_hook`'s context) by it.
+    #[doc(hidden)]
+    pub fn conn_id(&self) -> u64 {
+        self.shared.conn_id
     }
 
     /// `sqlite3_table_column_metadata(db, zDbName, zTableName, zColumnName, ...)`: the declared

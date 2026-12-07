@@ -102,6 +102,10 @@ enum HostCmdTarget {
     Intck(u64),
     /// An object command (`sqlite_recoverN`) of test_recover.c's sqlite3_recover_init[_sql].
     Recover(u64),
+    /// A session object command (`sqlite3session CMD DB DBNAME`, test_session.c).
+    Session(u64),
+    /// A changeset iterator command (`csiterN`, test_session.c).
+    SessionIter(u64),
 }
 
 #[derive(Default, Clone)]
@@ -514,6 +518,12 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_pmasz", "sqlite3_config_pmasz"),
     ("sqlite3_config_cis", "sqlite3_config_cis"),
     ("sqlite3_intck", "sqlite3_intck"),
+    ("sqlite3session", "session_cmd"),
+    ("sqlite3changeset_start", "session_cmd"),
+    ("sqlite3session_foreach", "session_cmd"),
+    ("sqlite3changeset_invert", "session_cmd"),
+    ("sql_exec_changeset", "session_cmd"),
+    ("sqlite3session_config", "session_cmd"),
     ("sqlite3_recover_init", "sqlite3_recover_init"),
     ("sqlite3_recover_init_sql", "sqlite3_recover_init_sql"),
     ("sqlite3_dbdata_init", "sqlite3_dbdata_init"),
@@ -1908,6 +1918,8 @@ impl SqliteTestHost {
         sqliters_types::set_series_constraint_verify(true);
         // ... and with SQLITE_ENABLE_PREUPDATE_HOOK and SQLITE_ENABLE_SESSION.
         sqliters_types::set_session_options(true, true);
+        // SESSIONS_STRM_CHUNK_SIZE under SQLITE_TEST (sqlite3session.c:20-24)
+        sqliters_core::session::set_strm_chunk_size(64);
         // (a fresh testfixture process starts with sqlite3Config.bExtraSchemaChecks on)
         sqliters_core::set_extra_schema_checks(true);
         let mut cmd_table = HashMap::with_capacity(DEFAULT_HOST_BUILTINS.len() + 4);
@@ -2193,6 +2205,8 @@ pub(crate) fn delete_host_cmd_if_exists(host: &SharedHost, interp: &mut TclInter
     match target {
         Some(HostCmdTarget::Db(db_id)) => invoke_db_delete_hook(host, db_id),
         Some(HostCmdTarget::Backup(backup_id)) => invoke_backup_delete_hook(host, backup_id),
+        Some(HostCmdTarget::Session(id)) => crate::session_cmds::destroy_session(id),
+        Some(HostCmdTarget::SessionIter(id)) => crate::session_cmds::destroy_iter(id),
         Some(HostCmdTarget::Intck(id)) => {
             let ck = host.borrow_mut().intcks.remove(&id);
             if let Some((ck, conn)) = ck {
@@ -2201,6 +2215,14 @@ pub(crate) fn delete_host_cmd_if_exists(host: &SharedHost, interp: &mut TclInter
         }
         _ => {}
     }
+}
+
+pub(crate) fn register_session_cmd(host: &SharedHost, name: &str, id: u64) {
+    host.borrow_mut().cmd_table.insert(name.to_owned(), HostCmdTarget::Session(id));
+}
+
+pub(crate) fn register_session_iter_cmd(host: &SharedHost, name: &str, id: u64) {
+    host.borrow_mut().cmd_table.insert(name.to_owned(), HostCmdTarget::SessionIter(id));
 }
 
 pub(crate) fn rename_or_delete_host_cmd(
@@ -2235,6 +2257,8 @@ pub(crate) fn rename_or_delete_host_cmd(
             }
             // (the command has no delete proc: the handle stays)
             HostCmdTarget::Recover(_) => {}
+            HostCmdTarget::Session(id) => crate::session_cmds::destroy_session(id),
+            HostCmdTarget::SessionIter(id) => crate::session_cmds::destroy_iter(id),
             HostCmdTarget::Builtin(_) => {}
         }
     } else {
@@ -2938,6 +2962,8 @@ pub fn invoke_host_cmd(
         }
         HostCmdTarget::Intck(id) => Some(dispatch_intck_method(host, cmd, id, args)),
         HostCmdTarget::Recover(id) => Some(dispatch_recover_method(host, interp, cmd, id, args)),
+        HostCmdTarget::Session(id) => Some(crate::session_cmds::session_method(host, interp, cmd, id, args)),
+        HostCmdTarget::SessionIter(id) => Some(crate::session_cmds::iter_method(host, interp, cmd, id, args)),
         HostCmdTarget::Superlock(id) => {
             // superunlock_cmd: no arguments; the command deletes itself
             if !args.is_empty() {
@@ -3240,6 +3266,7 @@ fn dispatch_host_builtin(
         }
         "sorter_test_sort4_helper" => cmd_sorter_test_sort4_helper(host, args),
         "sqlite3_intck" => cmd_sqlite3_intck(host, args),
+        "session_cmd" => crate::session_cmds::dispatch_builtin(host, interp, invoked_name, args),
         "sqlite3_recover_init" | "sqlite3_recover_init_sql" => cmd_sqlite3_recover_init(host, invoked_name, args),
         "sqlite3_dbdata_init" => cmd_sqlite3_dbdata_init(host, invoked_name, args),
         "create_null_module" => {
@@ -12562,7 +12589,7 @@ fn cmd_get_table_printf(host: &SharedHost, interp: &mut TclInterp, builtin: &str
     }
 }
 
-fn resolve_db_conn_and_cmd_name(
+pub(crate) fn resolve_db_conn_and_cmd_name(
     host: &SharedHost,
     raw_token: &str,
 ) -> Result<(DbId, Rc<Connection>, String), TclControl> {

@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sqliters_types::Value;
 
+pub mod record;
+pub use record::Session;
+
 // sqlite3.h result codes the module returns (the C functions return `int`).
 pub const SQLITE_OK: i32 = 0;
 pub const SQLITE_NOMEM: i32 = 7;
