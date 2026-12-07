@@ -323,6 +323,10 @@ impl WriteHost<'_, '_> {
             bt.pager_mut().set_synchronous(synchronous);
             bt.pager_mut().set_full_sync_flags(full_sync.0, full_sync.1);
             bt.set_cache_spill(true);
+            if !p_out {
+                // (the private temporary database keeps no journal of original pages on disk)
+                bt.set_journal_mode(JournalMode::Memory).map_err(wrap)?;
+            }
             // (its CREATE statements run under the connection's SQLITE_LegacyFileFmt)
             bt.pager_mut().set_legacy_file_format(legacy);
         }
