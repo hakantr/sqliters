@@ -274,3 +274,26 @@ Sıra: S1 küçük ve bağımsızdır; S2 en büyük ve S3'ün önkoşuludur. S3
 - **Kancalar (C ile esit):** commit/rollback (vdbeaux.c:3508 -> main.c:1561 dahil, hook-5.2.1), update, preupdate (U1 tanimli hata), progress (`db progress` kanca icinden: progress-1.5-1.7), trace/trace_v2/profile; kanca icinden `prepare/step/reset/finalize`, `bind`, `db function`, `db collate`, `db incrblob`, `close CHAN`, `sqlite3_blob_close`, `preupdate count/depth/new/old`. bind2-1.2, fts5aa-16.2 (6 dosya), e_blobclose-2.3.5, e3-close-v2 (collation_needed) kapandi. e_blobclose-2.3.5 Y-13'tu: blob kapatma isleviyle baglantinin odunc verildigi yerde calismiyordu.
 - **Acik (S3 kalan):** authorizer (prepare, sema/islev/collation/yetkilendirici odunclarini tuttugu icin iç içe SQL baglanti degisebilir odunc ister: yapisal), busy (U4), xCmp (U6), Tcl vtab betikleri (bestindex6/B/E/H, returningfault-2: xBestIndex ve xConnect prepare sirasinda SQL calistirir; prepare ayni yapisal engele takilir), VFS xWrite (walvfs, S4). Ayrintilar ve kanit: `docs/devir/y13.md` "Oturum 2".
 
+
+### Adim durumu (oturum 19, `y13`, R24)
+- **S3b tamam** (prepare baglantiyi odunc verir). C'nin prepare sirasinda kullanici geri cagrilarini calistirdigi yerler: yetkilendirici
+  (`sqlite3AuthCheck`, auth.c:228), `xBestIndex` (where.c:1775, `vtabBestIndex`), `xConnect` (vtab.c:559 `vtabCallConstructor`),
+  `xFindFunction` (vtab.c:1241 `sqlite3VtabOverloadFunction`). Port: `cgen.rs` `CgenHost` bir `Source` tasir: `Refs` (calisan bir deyimin
+  icindeki ic ice prepare, yalniz okur) ya da `Lent` (`RefCell<&mut ConnectionInner>`: prepare baglantiyi `&mut` sahiplenir, her `Host`
+  cagrisi hucreyi kisa sure odunc alir, geri cagri sirasinda hicbir parca odunc alinmis degildir). RefCell yalniz prepare'de ve Host cagrisi
+  basina bir bayrak denetimidir; VDBE sicak yolunda yok. `c_prepare*`/`c_explain*` ve `vdbe_host::*_program` zinciri `&mut ConnectionInner` alir.
+  - Yetkilendirici: `AuthorizerSlot` iki tur tutar (`Plain` FnMut, `Scoped` `Arc<dyn Fn(&mut dyn ScopedScalarSql, ..)>`); kapsamli olan slottan
+    klonlanir (C'nin eski isaretcisi gibi; ic ice prepare yetkilendiriciyi yeniden cagirir). `LentHook::Authorizer`, `Connection::set_authorizer_scoped`.
+  - xBestIndex/xFindFunction: ornek kayit defterinden cikarilir (`checkout_vtab_instance`), `LazyLent` yalniz modul bir deyim calistirirken
+    baglantiyi alir (modul, generatorun `$hdl collation` gibi geri cagrilarini deyimler arasinda yapar). Ayni tabloyu adlandiran ic ice deyim
+    icin `busy_caps` (C'nin VTable'i yerinde kalir). `VirtualTable::best_index_lent/find_function_lent`, `VTabHostContext::with_lent_sql`
+    (xConnect), types'ta `LentSql` (execute_one + prepare/step/finalize/reset; Statement opak `Box<dyn Any>`).
+  - `db->pParse` zaten ayarli (aec92892): ic ice DDL "cannot change the schema while another statement is being prepared".
+  - Tcl: `$hdl constraints/orderby/mask` int nesneler dondurur (test_bestindex.c Tcl_NewIntObj): `$C(column)` INTEGER baglanir (bestindex6-1.2-1.4).
+- Matris: 45 -> 31 fark (authorizer 12 kapandi; kalan: collate/xCmp 12, busy 12 [U4 tanimli hata], progress sayi 5 [OP_Explain, Y-13 degil], U1 2).
+- **Yapilmadi:** xCmp (asagidaki not), S4, S5, S6, gercek WAL kancasi.
+- **xCmp bulgusu (kanitli):** `CollRt.cmp` (vdbemem.rs:62) bagimsiz bir `Fn(&[u8],&[u8])->i32` kapanisidir; uygulama collation cagrisi uc yoldan gelir:
+  (1) VDBE islem kodlari (`sqlite3_mem_compare`, vdbe.rs:2782/4525/4570/7305/7424/7440: host elde), (2) siralayici (vdbesort.rs `SorterComparator`,
+  coklu is parcacigi/PMA birlestirmesi, kopyalanabilir kapanis), (3) b-agaci indeks aramasi (`IdxKeyCompare`, btcursor.rs:80: arama `&mut Btree`
+  odunc alirken karsilastirma yapilir). Baglanti (3) ve (2) icin ancak karsilastirma adimlarini arama dongusunden cikaran bir API ile verilebilir
+  (arama dongusu cagirana "su anahtari karsilastir" diye doner); bu btcursor/vdbesort yeniden yazimidir, yapilmadi.
