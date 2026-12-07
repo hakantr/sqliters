@@ -689,3 +689,29 @@ Kanıt zinciri (scratchpad `ref-p/s3/`, gdb `gdbc*`, port tarafında geçici epr
    (`lib.rs:3727`/`btcursor.rs:2054` `n_free+sz+2 > usable*2/3` ve `try_delete_table_row_at` dönüşü `needs_balance`) ile
    `sqlite3BtreeDelete` (btree.c `balance()`, nFree>nMin) karşılaştırılmalı; dtrace derlemesi (`TR|bal|del`, cfg
    `sqliters_dtrace`) hazır. Betikler: `ref-p/sv/*.test` (sp4 yinelemeleri; `iter.c`/`iter.r`: ITER1 2 C 36, port 34).
+
+## Y-45 / Y-14 (backup.c sayfa boyutu değişimi): YAPILMADI
+
+Bağlam bütçesi savepoint4 ve memjournal'a gitti. Plan (sonraki ajan için): `Pager::backup_write_page` (lib.rs ~5470) `pgsz_src != pgsz_dest`
+dalında kaynak sayfayı `backup_raw_staging`'e atıyor, `backup_finalize` (~5580-5800) hepsini bellekte birleştirip `mark_page_writable` +
+`cache_put` ile yazıyor. C (backup.c:255-290 `backupOnePage`): her kaynak sayfa için `iOff=iEnd-nSrcPgsz; iOff<iEnd; iOff+=nDestPgsz`,
+`iDest=iOff/nDestPgsz+1`, kilit sayfası atlanır, `sqlite3PagerGet(dest)` + `sqlite3PagerWrite` + `memcpy(zOut, zIn, nCopy)` +
+`PagerUnref`; yani hedef sayfalar kopya sırasında tek tek yazılır, önbellek taşmaları (ve journal sync'leri) o sırada olur.
+`backup_finalize` ise backup.c:495-546'nın karşılığı olmalı (pgszSrc<pgszDest: `nDestTruncate`'dan `nDstPage`'e kadar `PagerWrite`,
+`CommitPhaseOne(0,1)`, kilit sayfasındaki fazla kaynak sayfaların `sqlite3OsWrite`'ı, `backupTruncateFile`, `PagerSync`). Hedef: crash VFS +
+`btree_set_cache_size 10` altında `PRAGMA page_size=512; VACUUM`: journal sync C 48, port 46; Y-14 yazma sayısı 1359'a karşı 1315.
+
+## Kapsam bulguları (16. tur)
+
+1. Journal modu MEMORY: C `sqlite3MemJournalOpen` ile günlüğü bellekte tutar (kayıtlar gerçek bir `jfd` içinde); port günlük dosyası açmaz,
+   kayıtlar `tx_preimages`'ta. Dosya sistemi/VFS'ten gözlenemez; `journal_file` hâlâ `None` olduğundan `sqlite3JournalIsInMemory(jfd)` kararları
+   (pager.c:1447, 1570, 2140, 2170) port'ta ayrı koşullarla (`journal_mode==Memory`) verilir.
+2. Sub-journal: yazma yolu C'nin yerinde (`subjournalPage`), ama kayıtlar geri okunmuyor (rollback `saved_pages` görüntülerinden). C'de
+   playback `sjfd`'den okur (pager.c:3578); bellek tüketimi C'den fazla (görüntüler hem `saved_pages`'te hem sjfd'de).
+3. `SQLITE_CONFIG_STMTJRNL_SPILL`: `memjournal::set_stmt_spill` var, Tcl/CLI/C-API yolu yok (test paketi kullanmıyor: `grep STMTJRNL sqlite/test sqlite/src/test*.c` boş).
+4. savepoint4 kalan farkı b-tree katmanında (yukarıdaki "Y-46 savepoint4" 3. madde): UPDATE sırasında yaprak 7'ye hücre eklerken port taşma
+   (`nOverflow=1`, `nFree=115`) üretip `balance`'a gidiyor, C aynı noktada taşma üretmiyor (C ilk taşmayı yaprak 13'te veriyor). Büyük olasılıkla
+   `insertCell`/`allocateSpace` (defragment ile yer açma) ya da `OP_Insert`'ün aynı boyutlu hücreyi yerinde yazma kararı (btreeOverwriteCell /
+   `sqlite3BtreeInsert` btree.c:~9200) farkı. Kanıt: `ref-p/s3/b27.c` (C `balance` girişleri) ve `b27.r` (port), `e27.c` ve `e27c.r` (S/J olayları).
+5. pager1-44.3 (`max_page_count` ROLLBACK'te yukarı ayarlanmıyor, 2022-03-01 forum gönderisi): d27 taban çizgisinde zaten düşüyor; pager.c
+   `pager_end_transaction`/`sqlite3PagerRollback` ile `mxPgno` düzeltmesi port'ta yok (bu turda dokunulmadı).
