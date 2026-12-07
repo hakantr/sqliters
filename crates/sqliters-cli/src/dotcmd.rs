@@ -4513,6 +4513,8 @@ fn meta_command_body(
         let mut nofollow = false;
         let mut deser = false;
         let mut hexdb = false;
+        let mut append = false;
+        let mut normal = false;
         // (--maxsize sets p->szMax, which .open then resets to 0 before it opens the
         // database: only the command line's -maxsize limits a --deserialize database)
         let mut sz_max: i64 = 0;
@@ -4522,8 +4524,7 @@ fn meta_command_body(
             if option_match(z, "new") {
                 new_flag = true;
             } else if option_match(z, "append") && !p.b_safe_mode {
-                ceprintln!("Error: the appendvfs is not supported by this shell");
-                return 1;
+                (deser, hexdb, append, normal) = (false, false, true, false);
             } else if option_match(z, "readonly") {
                 readonly = true;
                 create = false;
@@ -4533,11 +4534,11 @@ fn meta_command_body(
             } else if option_match(z, "nofollow") {
                 nofollow = true;
             } else if option_match(z, "deserialize") {
-                (deser, hexdb) = (true, false);
+                (deser, hexdb, append, normal) = (true, false, false, false);
             } else if option_match(z, "hexdb") {
-                (deser, hexdb) = (false, true);
+                (deser, hexdb, append, normal) = (false, true, false, false);
             } else if option_match(z, "normal") {
-                (deser, hexdb) = (false, false);
+                (deser, hexdb, append, normal) = (false, false, false, true);
             } else if option_match(z, "maxsize") && i_name + 1 < n_arg {
                 i_name += 1;
                 sz_max = crate::integer_value(&az[i_name]);
@@ -4565,6 +4566,7 @@ fn meta_command_body(
         p.open_nofollow = nofollow;
         p.open_deserialize = deser;
         p.open_hexdb = hexdb;
+        p.open_kind = if append { 2 } else { u8::from(normal) };
         let _ = sz_max;
         p.sz_max = 0;
         if z_fn.is_none() && hexdb {

@@ -76,6 +76,9 @@ pub mod shm;
 pub use sys::localtime::local_time_parts;
 #[cfg(unix)]
 mod fetch;
+/// `ext/misc/appendvfs.c`
+#[cfg(feature = "appendvfs")]
+pub mod appendvfs;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};

@@ -453,6 +453,10 @@ pub struct ShellState {
     pub open_flags_set: bool,
     pub open_nofollow: bool,
     pub open_deserialize: bool,
+    /// `p->openMode`: SHELL_OPEN_APPENDVFS (`-append`, `.open --append`): 2; an explicit
+    /// SHELL_OPEN_NORMAL (`.open --normal`): 1; SHELL_OPEN_UNSPEC (the type is deduced from the
+    /// file's content, deduceDatabaseType()): 0
+    pub open_kind: u8,
     /// `p->openMode==SHELL_OPEN_HEXDB`: the database is "dbtotxt" output (`.open --hexdb`).
     pub open_hexdb: bool,
     /// `szMax`: the --maxsize of a deserialized database (0: none)
@@ -1102,12 +1106,17 @@ impl ShellState {
                 }
                 res
             } else {
+                // "if( p->openMode==SHELL_OPEN_UNSPEC ) p->openMode = deduceDatabaseType(...)"
+                let unspec = self.open_kind == 0 && !self.open_deserialize;
+                let append = self.open_kind == 2
+                    || (unspec && name.as_deref().is_some_and(|n| !n.is_empty() && deduce_appendvfs(n)));
                 open_connection(
                     name.as_deref(),
                     self.open_readonly,
                     self.open_create,
                     self.open_nofollow,
                     self.open_deserialize,
+                    append,
                     self.sz_max,
                 )
             };
@@ -1204,6 +1213,21 @@ impl ShellState {
     }
 }
 
+/// `deduceDatabaseType()` (shell.c.in:5241), the part that decides on SHELL_OPEN_APPENDVFS: the
+/// file exists, is no ordinary database (no "SQLite format 3" header) and ends with the
+/// 25-byte "Start-Of-SQLite3-" append mark. (A file whose size is a multiple of 512 is never
+/// one with a mark: isDatabaseFile() / the header test decide it as an ordinary database.)
+fn deduce_appendvfs(name: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = File::open(name) else { return false };
+    let mut hdr = [0u8; 16];
+    if f.read_exact(&mut hdr).is_ok() && &hdr == b"SQLite format 3\0" {
+        return false;
+    }
+    let mut mark = [0u8; 25];
+    f.seek(SeekFrom::End(-25)).is_ok() && f.read_exact(&mut mark).is_ok() && &mark[..17] == b"Start-Of-SQLite3-"
+}
+
 /// `sqlite3_open_v2()` for the shell: `None` / "" = private temporary database, ":memory:" =
 /// in-memory database, anything else a file (or a `file:` URI).
 fn open_connection(
@@ -1212,6 +1236,7 @@ fn open_connection(
     create: bool,
     nofollow: bool,
     deserialize: bool,
+    append: bool,
     sz_max: i64,
 ) -> sqliters::Result<Connection> {
     match name {
@@ -1231,6 +1256,20 @@ fn open_connection(
                     }
                 }
                 return Ok(c);
+            }
+            if append {
+                // sqlite3_open_v2(zDbFilename, &p->db, p->openFlags, "apndvfs")
+                let flags = if readonly {
+                    OpenFlags::READONLY
+                } else if create {
+                    OpenFlags(OpenFlags::READWRITE.0 | OpenFlags::CREATE.0)
+                } else {
+                    OpenFlags::READWRITE
+                };
+                let disk: std::sync::Arc<dyn sqliters::Vfs> = std::sync::Arc::new(sqliters::OsVfs::new());
+                let vfs: std::sync::Arc<dyn sqliters::Vfs> =
+                    std::sync::Arc::new(sqliters::vfs::appendvfs::AppendVfs::new(disk));
+                return Connection::open_with_vfs(vfs, Some(std::path::Path::new(path)), flags);
             }
             let mut flags = if readonly {
                 OpenFlags::READONLY
@@ -2670,6 +2709,7 @@ fn shell_main(argv: &[String]) -> i32 {
         open_flags_set: false,
         open_nofollow: false,
         open_deserialize: false,
+        open_kind: 0,
         open_hexdb: false,
         sz_max: 0,
         b_safe_mode: false,
@@ -2840,7 +2880,16 @@ fn shell_main(argv: &[String]) -> i32 {
                     p.shell_flgs &= !SHFLG_LOOKASIDE;
                 }
             }
-            "-deserialize" => p.open_deserialize = true,
+            "-deserialize" => {
+                p.open_deserialize = true;
+                p.open_kind = 0;
+            }
+            // (the last of -append, -deserialize and -hexdb wins: p->openMode)
+            "-append" => {
+                p.open_kind = 2;
+                p.open_deserialize = false;
+                p.open_hexdb = false;
+            }
             "-maxsize" if i + 1 < argc => {
                 i += 1;
                 p.sz_max = integer_value(option_value!(i));

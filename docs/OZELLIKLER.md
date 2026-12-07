@@ -116,7 +116,7 @@ C'de bunlar kütüphanenin (`sqlite3.c`) parçası değildir; kabuk (`shell.c.in
 | Feature | C dosyası | CLI (`shell.c.in`) | tclsuite (testfixture) |
 |---|---|---|---|
 | `ext-sha` | `shathree.c`, `sha1.c` | açık | açık |
-| `ext-stmtrand`, `ext-diskused`, `ext-decimal`, `ext-ieee754`, `ext-regexp`, `ext-basexx` (`base64.c`, `base85.c`), `ext-tryeval`, `ext-fileio`, `ext-series` (`series.c`, `GenerateSeriesModule`) | aynı adlı dosya | açık | açık |
+| `ext-stmtrand`, `ext-diskused`, `ext-decimal`, `ext-ieee754`, `ext-regexp`, `ext-basexx` (`base64.c`, `base85.c`), `ext-tryeval`, `ext-fileio`, `ext-series` (`series.c`, `GenerateSeriesModule`), `ext-appendvfs` (`appendvfs.c`, `AppendVfs` kabuğu: `sqliters_vfs::appendvfs`) | aynı adlı dosya | açık | açık |
 | `ext-optname`, `ext-intck` (`ext/intck`), `ext-dbdata`, `ext-recover` (`ext/recover`) | `optname.c`, `sqlite3_intck.c`, `dbdata.c`, `sqlite3recover.c` | açık (`.recover` yine `dbpage-vtab` ister) | açık |
 | `ext-unionvtab`, `ext-amatch`, `ext-nextchar`, `ext-spellfix`, `ext-remember`, `ext-totype`, `ext-csv`, `ext-closure`, `ext-explain`, `ext-fuzzer`, `ext-prefixes` | aynı adlı dosya | kapalı (kabukta yok) | açık |
 
@@ -173,7 +173,7 @@ Bu uzantılar `sqliters-cli` (ve gerekirse `sqliters-ext`) içinde ayrı feature
 |---|---|---|---|
 | `qrf` (çıktı biçimleme) | var | `shathree`, `sha1` | var |
 | `uint`, `decimal`, `ieee754`, `base64`, `base85` | var (doğrulanacak) | `regexp`, `series`, `fileio`, `completion` | var |
-| `appendvfs` | doğrulanacak | `zipfile`, `sqlar` (`.archive`) | yok (zlib'in saf Rust portu gerekir) |
+| `appendvfs` | var (`sqliters-vfs/appendvfs` = kök `ext-appendvfs`; CLI ve `tclsuite` açar: `-append`, `.open --append`, `file:...?vfs=apndvfs`; CLI dosyayı sonundaki işaretle tanır, deduceDatabaseType) | `zipfile`, `sqlar` (`.archive`) | yok (zlib'in saf Rust portu gerekir) |
 | `expert` (`.expert`) | yok | `intck` (`.intck`) | var |
 | `stmtrand`, `diskused` | var | `vfstrace`, `memtrace`, `pcachetrace` | yok |
 | `recover`, `dbdata` (`.recover`) | yok | `tryeval` (trunk'ta yeni) | yok |

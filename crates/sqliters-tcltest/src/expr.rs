@@ -970,6 +970,22 @@ fn math_int_arg(arg: &ExprVal) -> Result<i128, String> {
     }
 }
 
+/// `::tcl::mathfunc::NAME arg ...`: the math function as a command (Tcl defines one per
+/// function); the arguments are read as numbers where they look like one.
+pub fn math_func_command(name: &str, args: &[String]) -> Result<ExprVal, String> {
+    let vals: Vec<ExprVal> = args
+        .iter()
+        .map(|a| match parse_tcl_int128(a.trim()) {
+            Some(i) => ExprVal::Int(i),
+            None => match parse_tcl_float(a.trim()) {
+                Some(f) => ExprVal::Float(f),
+                None => ExprVal::Str(a.clone()),
+            },
+        })
+        .collect();
+    eval_math_func(name, &vals)
+}
+
 fn eval_math_func(name: &str, args: &[ExprVal]) -> Result<ExprVal, String> {
     match name {
         "abs" => {

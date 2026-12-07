@@ -41,4 +41,4 @@ session = ["sqliters/session"]
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER
 # adds ext/recover and dbdata). They are not in the library, so the shell turns them on.
-sqliters = { path = "../..", features = ["ext-sha", "ext-stmtrand", "ext-decimal", "ext-basexx", "ext-regexp", "ext-ieee754", "ext-series", "ext-diskused", "ext-tryeval", "ext-fileio", "ext-optname", "ext-intck", "ext-dbdata", "ext-recover"] }
+sqliters = { path = "../..", features = ["ext-sha", "ext-stmtrand", "ext-decimal", "ext-basexx", "ext-regexp", "ext-ieee754", "ext-series", "ext-diskused", "ext-tryeval", "ext-fileio", "ext-optname", "ext-intck", "ext-dbdata", "ext-recover", "ext-appendvfs"] }

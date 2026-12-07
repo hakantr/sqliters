@@ -1912,6 +1912,18 @@ impl<'scope> TclInterp<'scope> {
             return res;
         }
 
+        // (Tcl defines each math function as a command too: ::tcl::mathfunc::srand ...)
+        if let Some(func) = cmd.strip_prefix("::").unwrap_or(cmd).strip_prefix("tcl::mathfunc::") {
+            let val = crate::expr::math_func_command(func, args).map_err(TclControl::Error)?;
+            self.last_result_is_bytearray = false;
+            self.last_result_rep = match val {
+                crate::expr::ExprVal::Int(_) => Rep::Int,
+                crate::expr::ExprVal::Float(_) => Rep::Double,
+                crate::expr::ExprVal::Str(_) => Rep::Lit,
+            };
+            return Ok(val.to_tcl_string());
+        }
+
         // 3. Built-in TCL commands (resolved through command-identity table)
         let Some(target) = self.builtins.get(cmd).copied() else {
             return Err(TclControl::Error(format!(

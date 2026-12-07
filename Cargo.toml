@@ -80,6 +80,8 @@ ext-tryeval = ["sqliters-core/ext-tryeval"]
 ext-remember = ["sqliters-core/ext-remember"]
 ext-fileio = ["sqliters-core/ext-fileio"]
 ext-series = ["sqliters-core/ext-series"]
+# ext/misc/appendvfs.c: the "apndvfs" VFS shim (built into the shell)
+ext-appendvfs = ["sqliters-vfs/appendvfs"]
 ext-csv = ["sqliters-core/ext-csv"]
 ext-closure = ["sqliters-core/ext-closure"]
 ext-explain = ["sqliters-core/ext-explain"]

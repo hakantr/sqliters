@@ -1578,6 +1578,8 @@ pub struct SqliteTestHost {
     clock_seconds: Arc<AtomicI32>,
     disk_vfs: Arc<dyn Vfs>,
     named_vfs: HashMap<String, Arc<HarnessVfs>>,
+    /// "apndvfs" (ext/misc/appendvfs.c), registered by `load_static_extension db appendvfs`
+    apnd_vfs: Option<Arc<dyn Vfs>>,
     default_test_vfs: Option<String>,
     /// test_multiplex.c: the "multiplex" VFS (`crate::multiplex::current()`) is the default VFS.
     multiplex_default: bool,
@@ -1884,6 +1886,7 @@ impl SqliteTestHost {
             clock_seconds,
             disk_vfs,
             named_vfs: HashMap::new(),
+            apnd_vfs: None,
             default_test_vfs: None,
             multiplex_default: false,
             quota_default: false,
@@ -4918,6 +4921,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
             Some("multiplex") if crate::multiplex::current().is_some() => {
                 crate::multiplex::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
             }
+            Some("apndvfs") if h.apnd_vfs.is_some() => h.apnd_vfs.clone().expect("checked"),
             Some(name) => h.named_vfs.get(name).map(|vfs| vfs.clone() as Arc<dyn Vfs>)
                 .ok_or_else(|| TclControl::Error(format!("no such vfs: {name}")))?,
         };
@@ -7333,6 +7337,7 @@ fn cmd_superlock(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> 
         let vfs = match vfs_name.as_deref() {
             None => h.disk_vfs(),
             Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
+            Some("apndvfs") if h.apnd_vfs.is_some() => h.apnd_vfs.clone().expect("checked"),
             Some(n) => match h.named_vfs.get(n) {
                 Some(v) => v.clone() as Arc<dyn Vfs>,
                 None => return Err(TclControl::Error("unknown error".to_owned())),
@@ -12157,13 +12162,27 @@ fn cmd_load_static_extension(
             "wrong # args: should be \"{invoked_name} db NAME ...\""
         )));
     }
-    let (_db_id, conn, db_cmd_name) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+    // (getDbPointer() reads a name that is no db command as a pointer, here NULL; the init of
+    // appendvfs ignores its db argument, the others need a connection)
+    let resolved = resolve_db_conn_and_cmd_name(host, &args[0]);
     for raw_ext in &args[1..] {
         let base = Path::new(raw_ext.trim())
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(raw_ext.trim())
             .to_ascii_lowercase();
+        if base == "appendvfs" {
+            // sqlite3_appendvfs_init(): "apndvfs" over the default VFS, not the default
+            let mut h = host.borrow_mut();
+            let orig = h.disk_vfs();
+            h.apnd_vfs = Some(Arc::new(sqliters_vfs::appendvfs::AppendVfs::new(orig)));
+            h.register_vfs_name("apndvfs", false);
+            continue;
+        }
+        let (_db_id, conn, db_cmd_name) = match &resolved {
+            Ok(r) => r.clone(),
+            Err(e) => return Err(e.clone()),
+        };
         let res: sqliters_types::Result<()> = match base.as_str() {
             "wholenumber" => conn.register_module(Arc::new(crate::vtab_helpers::WholenumberModule)),
             "qpvtab" => conn.register_module(Arc::new(crate::vtab_helpers::QpVtabModule)),
