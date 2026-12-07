@@ -21,7 +21,7 @@ Makine tarafından okunan tam liste `tools/c-ref/sapmalar.tsv`'dedir (dosya baş
 
 | Dosyalar | Tür | İzin verilen fark | Gerekçe | Eklendiği commit |
 |---|---|---|---|---|
-| **geçici** — 81 `*fault*`/`malloc*` dosyası (liste: `sapmalar.tsv`; ör. `exprfault`, `indexfault`, `fts5fault1..I`, `recoverfault`, `wherefault`, `windowfault`) | `bellek-sayi` | Her iki tarafta `pass`, başarısız alt test yok; yalnız `do_faultsim_test` alt test toplamı C'den az | Port'un bütçeli ayırma noktaları yalnız sayfa önbelleği sayfaları, pager/btree geçici sayfası ve sıralayıcı kayıtlarıdır (`membudget.rs`). C her `sqlite3Malloc`'ta hata enjekte eder; küçük sabit ayırmalar kararlı güvenli Rust'ta hata dönemez (AGENTS.md "Bilinen sınır", Faz G). Sayı uydurulmaz. | 4fb1f319 |
+| **geçici** — 84 `*fault*`/`malloc*` dosyası (liste: `sapmalar.tsv`; ör. `exprfault`, `indexfault`, `fts5fault1..I`, `recoverfault`, `wherefault`, `windowfault`, `sessionfault*`: session'ın bütün ayırma noktaları bağlı, kalan fark çekirdekte; R35 C çağıran kaydı) | `bellek-sayi` | Her iki tarafta `pass`, başarısız alt test yok; yalnız `do_faultsim_test` alt test toplamı C'den az | Port'un bütçeli ayırma noktaları yalnız sayfa önbelleği sayfaları, pager/btree geçici sayfası ve sıralayıcı kayıtlarıdır (`membudget.rs`). C her `sqlite3Malloc`'ta hata enjekte eder; küçük sabit ayırmalar kararlı güvenli Rust'ta hata dönemez (AGENTS.md "Bilinen sınır", Faz G). Sayı uydurulmaz. | 4fb1f319 |
 
 Bir dosya bu listeye ancak şu üç koşul birlikte sağlanırsa girer: (1) iki tarafta `pass`, (2) başarısız alt test yok, (3) Rust toplamı C'nin altında ve dosya enjeksiyon kullanıyor. Bu koşullardan biri bozulursa dosya "fark" olarak raporlanır ve incelenir.
 

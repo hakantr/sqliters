@@ -474,3 +474,8 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 
 - Koordinatör, son ikili `r34-c329154`, 53 dosya (session, preupdate, hook, sqldiff1, avfs, expert1, recover): koord-r33'e göre 5 iyi (changesetfuzz1 ve sessiondiff boş, sessionfault* sayıları arttı), kötü yok; d27'ye göre 44 iyi, kötü yok; 44 dosya C ile tam eşit. CLI betikleri d27 ile aynı.
 - R34: 480 session dışı dosya kötüsüz; son kod değişikliğinden sonra tam `cargo test` d27'nin 63 adı içinde. Not: dört adım tek commit'te (c3291544), "her adım ayrı commit" kuralına aykırı; R35'e açıkça yazıldı. Birleştirildi: `f773ab5`.
+
+### Birleştirme doğrulaması: `session` R35 (`913a8fef`)
+
+- Koordinatör, son ikili `r35-913a8fe`, aynı 53 dosya: koord-r34'e göre 3 iyi (sessionfault/2/3 1826/291/163 → 2469/852/411, hepsi geçiyor), kötü yok; 44 dosya C ile tam eşit. CLI betikleri d27 ile aynı. R35'in tam `cargo test`'inde d27'nin 63 adına ek olarak düşen `c_align_h2_tests::file_without_rowid_update_and_replace_in_place_512` tek başına 3 kez geçti (yük kaynaklı).
+- C'deki farkın kaynağı: yamalı C testfixture her başarısız malloc'un çağıranını yazdı; C'nin ilk-hata olaylarının ~%65-90'ı çekirdek ayırmaları. sessionfault* `sapmalar.tsv`'ye geçici (kapsam eksik) olarak eklendi. Birleştirildi: `55e7347`.
