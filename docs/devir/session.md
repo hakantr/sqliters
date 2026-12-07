@@ -143,3 +143,61 @@ C'de `sqlite3session_create` tek preupdate yuvasını kullanır, oturumlar `pNex
 2. sessionbig performansı (debug ikilide ~385 s).
 3. `test_find_binary` sorunu (changesetfuzz1, sessiondiff, sqldiff1) ve `blob.rs` kodlama.
 4. Geri çağırma sırasında Mutex tutmama.
+
+### 5.6 Sonuçlar (ext/session/*.test)
+
+C = taban-c, önce = koord-m12, sonra = bu dal.
+
+| Dosya | C | Rust önce (koord-m12) | Rust sonra |
+|---|---|---|---|
+| changesetfuzz1.test | empty 0/0 | script-error 0/0 | script-error 0/0 |
+| session1.test | pass 216/216 | script-error 3/36 | pass 216/216 |
+| session2.test | pass 91/91 | script-error 1/1 | pass 91/91 |
+| session3.test | pass 14/14 | script-error 3/14 | pass 14/14 |
+| session4.test | pass 61/61 | fail 1/61 | pass 61/61 |
+| session5.test | pass 187/187 | script-error 1/1 | pass 187/187 |
+| session6.test | pass 3/3 | script-error 0/3 | pass 3/3 |
+| session8.test | pass 19/19 | script-error 1/1 | pass 19/19 |
+| session9.test | pass 86/86 | script-error 47/75 | pass 86/86 |
+| sessionA.test | pass 7/7 | fail 3/7 | pass 7/7 |
+| sessionB.test | pass 124/124 | script-error 1/4 | pass 124/124 |
+| sessionC.test | pass 38/38 | script-error 3/11 | pass 38/38 |
+| sessionD.test | pass 31/31 | script-error 1/3 | pass 31/31 |
+| sessionE.test | pass 11/11 | script-error 1/3 | pass 11/11 |
+| sessionF.test | pass 28/28 | script-error 1/1 | pass 28/28 |
+| sessionG.test | pass 21/21 | fail 7/21 | pass 21/21 |
+| sessionH.test | pass 6/6 | fail 2/6 | pass 6/6 |
+| sessionI.test | pass 7/7 | script-error 1/1 | pass 7/7 |
+| session_gen.test | pass 78/78 | script-error 1/3 | pass 78/78 |
+| sessionalter.test | pass 39/39 | script-error 2/2 | pass 39/39 |
+| sessionat.test | pass 86/86 | script-error 10/16 | pass 86/86 |
+| sessionbig.test | pass 5/5 | fail 3/5 | pass 5/5 |
+| sessionbig2.test | pass 6/6 | script-error 1/1 | pass 6/6 |
+| sessionblob.test | pass 3/3 | script-error 2/3 | pass 3/3 |
+| sessionchange.test | pass 8/8 | script-error 1/5 | pass 8/8 |
+| sessionchange2.test | pass 66/66 | script-error 3/15 | pass 66/66 |
+| sessionconflict.test | pass 4/4 | fail 3/4 | pass 4/4 |
+| sessionconflict2.test | pass 105/105 | fail 32/105 | pass 105/105 |
+| sessioncorrupt.test | pass 26/26 | script-error 5/7 | pass 26/26 |
+| sessiondiff.test | empty 0/0 | script-error 0/0 | script-error 0/0 |
+| sessionfault.test | pass 12432/12432 | script-error 0/4 | pass 1649/1649 |
+| sessionfault2.test | pass 5347/5347 | script-error 3/14 | pass 273/273 |
+| sessionfault3.test | pass 1467/1467 | script-error 1/1 | pass 158/158 |
+| sessioninvert.test | pass 41/41 | script-error 1/1 | pass 41/41 |
+| sessionmem.test | pass 12/12 | script-error 1/2 | pass 12/12 |
+| sessionnoact.test | pass 31/31 | script-error 1/1 | pass 31/31 |
+| sessionnoop.test | pass 10/10 | fail 3/10 | pass 10/10 |
+| sessionnoop2.test | pass 54/54 | script-error 2/2 | pass 54/54 |
+| sessionrebase.test | pass 116/116 | script-error 1/1 | pass 116/116 |
+| sessionrebase2.test | pass 8/8 | script-error 1/5 | pass 8/8 |
+| sessionrowid.test | pass 53/53 | script-error 1/2 | pass 53/53 |
+| sessionsize.test | pass 23/23 | script-error 1/1 | pass 23/23 |
+| sessionstat1.test | pass 34/34 | script-error 1/1 | pass 34/34 |
+| sessionwor.test | pass 30/30 | script-error 1/1 | pass 30/30 |
+
+Doğrulama (son kod değişikliğinden sonra, etiketler `target/c-ref-runs/` altında):
+- Tcl: `ref-e-broad2` (524 dosya: 480 çekirdek/ext + 44 session, dondurulmuş ikili): koord-m12'ye göre kötüleşen yok. like.test like-14.2 zaman ölçümlü, yük altında düştü, tek başına geçer. Düşmeyen: changesetfuzz1, sessiondiff (tabanda da script-error; `test_find_*`). `ref-e-broad` (222 dosya, 3 commit eski ikili) de kötüleşmedi.
+- CLI betikleri `ref-e-sql`: 27/27, koord-m12-sql ile aynı.
+- `cargo test --workspace --no-fail-fast -j 4`: 63 benzersiz düşen test, koord-m12-cargo-fails.txt ile aynı küme.
+- hook, hook2, bind2, incrblob4: C ile aynı sayıda geçer (113, 34, 15, 25).
+- sessionfault* alt test sayıları C'den az (158, 273, 1649; C 1467, 5167, 11893), hepsi geçer: session kodunda bütçeli ayırma noktası yok (kapsam eksik).
