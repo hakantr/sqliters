@@ -201,3 +201,56 @@ Doğrulama (son kod değişikliğinden sonra, etiketler `target/c-ref-runs/` alt
 - `cargo test --workspace --no-fail-fast -j 4`: 63 benzersiz düşen test, koord-m12-cargo-fails.txt ile aynı küme.
 - hook, hook2, bind2, incrblob4: C ile aynı sayıda geçer (113, 34, 15, 25).
 - sessionfault* alt test sayıları C'den az (158, 273, 1649; C 1467, 5167, 11893), hepsi geçer: session kodunda bütçeli ayırma noktası yok (kapsam eksik).
+
+
+## 6. 3. tur
+
+Dal `session`, taban fbbfba42. Etiketler `target/c-ref-runs/` altında: `ref-e3-i1` (madde 1), `ref-e3-s1` (44 session, 2. tur ikilisi), `ref-e3-s2` (madde 1-3 sonrası ikili `bin/ref-e3-b`), `ref-e3-s3` (bütçe sonrası). Liste dosyaları `scratchpad/ref-e/*.lst`.
+
+### 6.1 Madde 1: test_find_*
+Neden: ext/* betiklerinde `sqlite_test_dir` betik dizinidir, tester.tcl orada yok, yordamlar tanımlanmıyordu (`harness.rs` bootstrap, kaynak köklerinden aranır). tester.tcl:2529-2596 aynen dosyadan alınır; `test_binary_name` yalnız `sqlite3`->`sqliters` eşlemesiyle geçersiz kılınır (önceden vardı). Önce/sonra (C / Rust): changesetfuzz1 empty/empty (önce script-error), sessiondiff empty/empty (önce script-error), sqldiff1 empty/empty (önce script-error), recover pass 20/20 (C: no-result), shell2 28/28, rbudiff/expert1 atlanır. avfs: C 18/18, Rust 13/18 (avfs-3.x "TCL Error: unknown error"); önceki ikiliyle (r33-eb41c29) de aynı: bu işin bozduğu değil, ayrı iş.
+Commit c130d315.
+
+### 6.2 Madde 2: geri çağırma sırasında kilit
+Geri çağırma envanteri (C): xTableFilter 1945 (`sessionFindTable`, DML içinde, ayrıca `sqlite3session_diff` 2250 `bAutoAttach++`), xOutput 3234/3255, 4359/4371, 6761/6786, 7280; xConflict 5026/5035; xFilter 5812/xFilterIter; xInput 3536. test_session.c yalnız 193 (table filter), 602/625 (apply filter), 775 (conflict) satırlarında Tcl çalıştırır; stream giriş/çıkış geri çağırmaları (testStreamInput/Output) betik çalıştırmaz.
+- Table filter: oturum kilidi bırakılarak çağrılır (`record.rs` `find_table(&Mutex<SessionState>, ..)`, `x_pre_update` ve `Session::diff`); `TableFilter = Arc<dyn Fn + Send + Sync>`. Deney (`scratchpad/ref-e/x/zz_reent.test`): filtre içinde `S enable/indirect/isempty/memory_used/attach`: C ve Rust aynı sonuç (önceden Rust kilitlenip zaman aşımı). Conflict/filter işleyicisi içinde `S2 changeset`, `G add/output`: C ve Rust aynı; apply kilit tutmaz.
+- xOutput: oturum durumu kilitli; kendi xOutput'unda oturum çağrısı kilitlenme yerine tanımlı sonuç: rc dönenler SQLITE_MISUSE, `enable/indirect` 0, `isempty` false, `memory_used/changeset_size` 0 (`Session::s()` None, `IN_OUTPUT`). C'de bu çağrının sonucu tanımsız (tablo değiştiren) ya da pratikte denenmemiş; test_session.c xOutput'u betik çalıştırmadığı için hiçbir test bunu gerektirmiyor. Birim test `xoutput_may_call_the_session`.
+- KAPSAM BULGUSU: filtre içinden `S changeset` (SQL çalıştıran çağrı): C `SQLITE_BUSY` (SAVEPOINT, yürüyen deyim var), Rust `SQLITE_MISUSE` (çekirdek yeniden-giriş korumasından, `enter()`); bu çekirdek/Y-13 işi (bağlantı geri çağırmada yeniden girişe izin vermiyor), session kodunda düzeltilmez.
+- Filtre içinde `S delete`: C'de serbest bırakılmış bellek kullanımı (tanımsız); Rust'ta oturum `Arc` ile yaşar, tanımlı.
+
+### 6.3 Madde 3: SESSION_MAX_BUFFER_SZ
+`mod.rs`: `buffer_grow` (1433-1455: nBuf+nByte > sınır -> NOMEM, `*pRc` hatalıysa hiç iş yapmaz), `append_byte/varint/blob/value/table_hdr` (2566-2700, 3123), `max_buffer_sz/set_max_buffer_sz` (C'de sabit; yalnız birim test için ayar). Uygulanan yerler (C satırı): invert çıktısı 4276-4317; changegroup çıktısı 6776-6778 + `sessionAppendTableHdr`; changeset üretimi 3211-3214, 2735-2808 (`session_append_update/delete` rc döner); rebase çıktısı 7196-7263 + `sessionAppendRecordMerge` 7050 + `sessionAppendPartialUpdate` 7099; `sessionRebaseAdd` 4919-4932; apply `constraints` 5009; `sessionChangesetExtendRecord` 6448-6513; `checkChangeParams` 7490 (`change_*` nReq); akış girişi `sessionInputBuffer` 3535. Birim test `buffers_stop_at_the_limit` (sınır küçültülerek: invert, changegroup output, rebase, change_blob). Uygulanmayan: SQL metni tamponları (2944-3019, 4538-4740, 5486-5504): Rust'ta `String` ile kuruluyor, veriye bağlı büyümüyor. Tam 2 GB testi yalnız sessionbig (changeset üretimi) ile yapılır; apply/changegroup/rebaser için 2 GB testi pratik değil, sınır birim testle denendi.
+
+### 6.4 Madde 4: R+ bütçe noktaları (kısmen)
+Bağlananlar (`record.rs`, `malloc64` = sqlite3_malloc64 karşılığı, koruma RAII `SessionState.guards`):
+| C | Rust | durum |
+|---|---|---|
+| 2392 sqlite3session_create | `Session::create` (Result) | bağlı |
+| 1006 sessionGrowHash (apNew) | `grow_hash` (başarısızlıkta tablo büyümez; nChange==0 ise ERROR) | bağlı |
+| 1146 sessionTableInfo pAlloc | `init_table` | bağlı |
+| 1368 sessionUpdateOneChange pNew | `update_one_change` (rc döner, eski serbest) | bağlı |
+| 1861 sessionPreupdateOneChange pC | `preupdate_one_change_body` (nEntry++ C gibi önce) | bağlı |
+| 2513 sqlite3session_attach pTab | `attach` | bağlı |
+Bağlanmayanlar: 1457 sessionBufferGrow realloc64 (hit sayısı C'nin nAlloc ikiye katlamasına bağlı; Rust `Vec<u8>`'de nAlloc yok: `SessionBuffer{buf,n_alloc,guard}` yapısı gerekir, mekanik ama ~100 çağrı yeri), 3447 iter, 3592 sessionValueSetStr (Value yükünde koruma yuvası yok), 4307 apVal, 4478 aUpdateMask, 4527 SessionUpdate, 5464 aUnique, 6245/6279/6346 changegroup değişiklikleri, 6556 tablo, 6807 changegroup, 7301 rebaser, 7427 cd.aBuf, mprintf (1106-3000) ve prepare çekirdek noktaları (çekirdeğin işi). sessionfault* sayıları: bkz. sonuç tablosu (6.5). C sayıları çekirdeğin prepare/step ayırmalarını da içerdiğinden session noktaları tek başına eşliği sağlamaz; sayı uydurulmadı.
+
+### 6.5 Sonuçlar
+C (taban-c) / Rust sonra (ref-e3-s2: madde 1-3; ref-e3-s3: bütçe + blob.rs). Önceki (koord-r33/2. tur sonu) Rust: changesetfuzz1, sessiondiff script-error; diğer 42 session dosyası C ile eşit.
+| Dosya | C | Rust önce | Rust sonra |
+|---|---|---|---|
+| changesetfuzz1.test | empty | script-error | empty |
+| sessiondiff.test | empty | script-error | empty |
+| sqldiff1.test | empty | script-error | empty |
+| sessionfault.test | pass 12432 | pass 1649 | pass 1826 |
+| sessionfault2.test | pass 5347 | pass 273 | pass 291 |
+| sessionfault3.test | pass 1467 | pass 158 | pass 163 |
+| incrblob4 / hook / bind2 | pass 25 / 113 / 15 | aynı | aynı |
+Kalan 41 session dosyası ref-e3-s2'de C ile eşit. avfs (13/18) ve expert1 (atlanır) bu işten önce de farklıydı.
+
+### 6.6 Madde 5: blob.rs
+`Blob::write_at` preupdate kaydını artık veritabanının metin kodlamasında verir (`with_encoding(inner.effective_encoding())`, blob.rs ~790). core/lib.rs'e dokunulmadı.
+
+### 6.7 Kalan işler
+1. `SessionBuffer{buf,n_alloc,guard}` ile 1457 realloc64 noktaları ve 6.4'teki bağlanmamış noktalar (sessionfault sayıları C'ye yaklaşır; tam eşlik çekirdek prepare/step ayırma noktalarına da bağlı).
+2. Filtre içinden SQL çalıştıran çağrıda BUSY/MISUSE farkı (çekirdek yeniden girişi, Y-13).
+3. avfs-3.x "unknown error" (session dışı).
+4. sessionbig süresi (Faz 7).

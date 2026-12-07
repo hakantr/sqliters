@@ -789,7 +789,10 @@ impl Blob {
                     rec,
                     Vec::new(),
                     Vec::new(),
-                );
+                )
+                // the record is read in the encoding of the database (vdbeblob.c:499 passes
+                // the VdbeCursor, whose values carry db->enc)
+                .with_encoding(inner.effective_encoding());
                 inner.call_preupdate_hook(&self.shared, &db_name, &tname, &pu)?;
             }
         }

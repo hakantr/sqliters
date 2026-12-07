@@ -9,9 +9,18 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use sqliters_types::membudget::MemGuard;
 use sqliters_types::{PreUpdate, SqliteError, Value};
 
 use super::*;
+
+thread_local! {
+    /// Sessions whose `xOutput` callback this thread is running (see `Session::s`).
+    static IN_OUTPUT: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `xTableFilter` + `pFilterCtx` of `sqlite3session_table_filter()` (line 2431)
+pub type TableFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 use crate::{Connection, ScopedScalarSql, StepResult};
 
 pub const SQLITE_ERROR: i32 = 1;
@@ -83,7 +92,7 @@ fn big_q(s: &str) -> String {
     format!("'{}'", q(s))
 }
 
-fn varint_len(n: usize) -> usize {
+pub(super) fn varint_len(n: usize) -> usize {
     let mut v = Vec::new();
     session_varint_put(&mut v, n as i32);
     v.len()
@@ -302,8 +311,11 @@ pub struct SessionState {
     pub b_auto_attach: i32,
     pub b_implicit_pk: bool,
     pub rc: i32,
-    pub x_table_filter: Option<Box<dyn FnMut(&str) -> bool + Send>>,
+    pub x_table_filter: Option<TableFilter>,
     pub n_malloc: i64,
+    /// The budget share of every `sessionMalloc64()` allocation that is alive (the guard
+    /// gives it back when dropped; `sessionFree()` drops the one of that size).
+    guards: Vec<(usize, MemGuard)>,
     pub n_max_changeset_size: i64,
     pub tables: Vec<SessionTable>,
 }
@@ -673,6 +685,12 @@ fn session_update_max_size(
     SQLITE_OK
 }
 
+/// The number of buckets `sessionGrowHash()` (line 1001) allocates, 0 if the table is not grown.
+pub fn session_grow_hash_size(tab: &SessionTable) -> usize {
+    let (n_change, n_entry) = (tab.n_change(), tab.n_entry as usize);
+    if n_change == 0 || n_entry >= n_change / 2 { 2 * if n_change != 0 { n_change } else { 128 } } else { 0 }
+}
+
 /// `sessionGrowHash()` (line 996) without the memory accounting: if required, grow the hash
 /// table of `tab`; returns the old and the new number of buckets when it grew.
 pub fn session_grow_hash(tab: &mut SessionTable, b_patchset: bool) -> Option<(usize, usize)> {
@@ -712,28 +730,51 @@ impl SessionState {
             rc: 0,
             x_table_filter: None,
             n_malloc: 0,
+            guards: Vec::new(),
             n_max_changeset_size: 0,
             tables: Vec::new(),
         }
     }
 
     /// `sessionMalloc64()` (line 481): the allocation counter
-    fn malloc(&mut self, n: usize) {
-        self.n_malloc += ((n + 7) & !7) as i64;
+    /// Returns `SQLITE_NOMEM` when `sqlite3_malloc64()` fails (a failed budgeted allocation,
+    /// `sessionMalloc64()` returns 0 and `nMalloc` is not changed).
+    fn malloc(&mut self, n: usize) -> i32 {
+        match malloc64(n) {
+            Ok(g) => {
+                self.guards.push((n, g));
+                self.n_malloc += ((n + 7) & !7) as i64;
+                SQLITE_OK
+            }
+            Err(rc) => rc,
+        }
     }
 
     /// `sessionFree()` (line 492)
     fn free(&mut self, n: usize) {
+        if let Some(i) = self.guards.iter().rposition(|(sz, _)| *sz == n) {
+            self.guards.swap_remove(i);
+        }
         self.n_malloc -= ((n + 7) & !7) as i64;
     }
 
     /// `sessionGrowHash()` (line 996)
     fn grow_hash(&mut self, b_patchset: bool, ti: usize) -> i32 {
-        if let Some((n_old, n_new)) = session_grow_hash(&mut self.tables[ti], b_patchset) {
-            self.malloc(8 * n_new);
-            if n_old > 0 {
-                self.free(8 * n_old);
-            }
+        let tab = &self.tables[ti];
+        let n_new = session_grow_hash_size(tab);
+        if n_new == 0 {
+            return SQLITE_OK;
+        }
+        let n_old = tab.n_change();
+        // apNew = sessionMalloc64(...): "It is possible that a non-fatal OOM error occurs in
+        // this function. In that case the hash-table does not grow, but SQLITE_OK is returned
+        // anyway."
+        if self.malloc(8 * n_new) != SQLITE_OK {
+            return if n_old == 0 { SQLITE_ERROR } else { SQLITE_OK };
+        }
+        let _ = session_grow_hash(&mut self.tables[ti], b_patchset);
+        if n_old > 0 {
+            self.free(8 * n_old);
         }
         SQLITE_OK
     }
@@ -748,7 +789,12 @@ impl SessionState {
             match session_table_info(sql, &self.z_db, &name, self.b_implicit_pk) {
                 Ok(info) => {
                     let n_bytes = info.az_col.iter().map(|s| s.len() + 1).sum::<usize>() + info.n_col * 22;
-                    self.malloc(n_bytes);
+                    let r = self.malloc(n_bytes);
+                    if r != SQLITE_OK {
+                        // sessionTableInfo() (line 1146): "rc = SQLITE_NOMEM"
+                        self.rc = r;
+                        return true;
+                    }
                     let tab = &mut self.tables[ti];
                     tab.n_col = info.n_col;
                     tab.n_total_col = info.n_total_col;
@@ -820,26 +866,37 @@ impl SessionState {
 
     /// `sessionUpdateOneChange()` (line 1335): the old.* record of the change in bucket
     /// `b`, position `pos` gets the default values of the fields it is missing.
-    fn update_one_change(&mut self, ti: usize, b: usize, pos: usize, n_col: usize, dflt: &[Value]) {
+    fn update_one_change(&mut self, ti: usize, b: usize, pos: usize, n_col: usize, dflt: &[Value]) -> i32 {
         loop {
             let old_size;
             let n_incr;
             {
                 let c = &mut self.tables[ti].ap_change[b][pos];
                 if c.n_record_field >= n_col {
-                    return;
+                    return SQLITE_OK;
                 }
                 old_size = c.heap_size();
                 let field = c.n_record_field;
                 let v = dflt.get(field).cloned().unwrap_or(Value::Null);
-                let before = c.record.len();
-                session_append_value(&mut c.record, Some(&v));
-                n_incr = (c.record.len() - before) as i64;
+                // nByte = nIncr + (sizeof(SessionChange) + pOld->nRecord); pNew =
+                // sessionMalloc64(pSession, nByte) (line 1368)
+                let mut tmp = Vec::new();
+                session_append_value(&mut tmp, Some(&v));
+                let n_byte = old_size as usize + tmp.len();
+                let r = self.malloc(n_byte);
+                if r != SQLITE_OK {
+                    return r;
+                }
+                let c = &mut self.tables[ti].ap_change[b][pos];
+                c.record.extend_from_slice(&tmp);
+                n_incr = tmp.len() as i64;
                 c.n_record_field += 1;
                 c.n_max_size += n_incr;
             }
             let new_size = self.tables[ti].ap_change[b][pos].heap_size();
-            self.n_malloc += ((new_size + 7) & !7) - ((old_size + 7) & !7);
+            // sessionFree(pSession, pOld)
+            self.free(old_size as usize);
+            let _ = new_size;
             self.n_max_changeset_size += n_incr;
         }
     }
@@ -866,7 +923,10 @@ impl SessionState {
                         // from the head of the chain: the last element first
                         for pos in (0..self.tables[ti].ap_change[b].len()).rev() {
                             if self.tables[ti].ap_change[b][pos].n_record_field != n_col {
-                                self.update_one_change(ti, b, pos, n_col, row);
+                                let r = self.update_one_change(ti, b, pos, n_col, row);
+                                if r != SQLITE_OK {
+                                    rc = r;
+                                }
                             }
                         }
                     }
@@ -978,7 +1038,12 @@ impl SessionState {
                 let n_col = tab.n_col;
                 let change = SessionChange { op, b_indirect, n_record_field: n_col, n_max_size: 0, record };
                 let n = change.heap_size() as usize;
-                self.malloc(n);
+                // pC = sessionMalloc64(pSession, nByte) (line 1861); nEntry was counted at 1833
+                // and stays counted when the allocation fails
+                let r = self.malloc(n);
+                if r != SQLITE_OK {
+                    return r;
+                }
                 let bucket = &mut self.tables[ti].ap_change[i_hash];
                 bucket.push(change);
                 bucket.len() - 1
@@ -1012,7 +1077,11 @@ impl SessionState {
                 if !self.tables.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
                     // The new object is linked onto the end of the list, so that tables
                     // appear in the correct order when a changeset is generated.
-                    self.malloc(128 + name.len() + 1);
+                    // pTab = sessionMalloc64(pSession, sizeof(SessionTable) + nName + 1) (line 2513)
+                    let r = self.malloc(128 + name.len() + 1);
+                    if r != SQLITE_OK {
+                        return r;
+                    }
                     self.tables.push(SessionTable { name: name.to_owned(), ..SessionTable::default() });
                 }
             }
@@ -1020,25 +1089,50 @@ impl SessionState {
         SQLITE_OK
     }
 
-    /// `sessionFindTable()` (line 1927)
-    pub fn find_table(&mut self, z_name: &str) -> (i32, Option<usize>) {
-        let mut ret = self.tables.iter().position(|t| t.name.eq_ignore_ascii_case(z_name));
-        let mut rc = SQLITE_OK;
-        if ret.is_none() && self.b_auto_attach != 0 {
-            // If there is a table-filter configured, invoke it. If it returns 0, do not
-            // automatically add the new table.
-            let pass = match self.x_table_filter.as_mut() {
-                None => true,
-                Some(f) => f(z_name),
-            };
-            if pass {
-                rc = self.attach(Some(z_name));
-                if rc == SQLITE_OK {
-                    ret = Some(self.tables.len() - 1);
-                }
-            }
+    /// The lookup half of `sessionFindTable()` (line 1927, loop at 1934-1937).
+    fn lookup_table(&self, z_name: &str) -> Option<usize> {
+        self.tables.iter().position(|t| t.name.eq_ignore_ascii_case(z_name))
+    }
+
+    /// The auto-attach tail of `sessionFindTable()` (lines 1939-1957) once `xTableFilter` has
+    /// said yes: `sqlite3session_attach()` and the new last table.
+    fn attach_found(&mut self, z_name: &str) -> (i32, Option<usize>) {
+        let rc = self.attach(Some(z_name));
+        if rc == SQLITE_OK { (rc, Some(self.tables.len() - 1)) } else { (rc, None) }
+    }
+}
+
+/// `sessionFindTable()` (line 1927). The table filter (a Tcl script in test_session.c, line
+/// 183) is called with no lock held on the session: in C a session has no lock of its own,
+/// only `db->mutex`, so the callback may use the same session (`enable`, `attach`, ...).
+pub(crate) fn find_table(session: &Mutex<SessionState>, z_name: &str) -> (i32, Option<usize>) {
+    let filter = {
+        let s = lock(session);
+        if let Some(i) = s.lookup_table(z_name) {
+            return (SQLITE_OK, Some(i));
         }
-        (rc, ret)
+        if s.b_auto_attach == 0 {
+            return (SQLITE_OK, None);
+        }
+        s.x_table_filter.clone()
+    };
+    // If there is a table-filter configured, invoke it. If it returns 0, do not
+    // automatically add the new table.
+    let pass = match filter {
+        None => true,
+        Some(f) => f(z_name),
+    };
+    if !pass {
+        return (SQLITE_OK, None);
+    }
+    let mut s = lock(session);
+    // (a callback that attached the table itself: `sqlite3session_attach()` ignores a table
+    // that exists and C then takes the last table of the list, which is that table unless the
+    // callback attached more tables after it, where C's assert at 1953 fails; here the table is
+    // looked up by name)
+    match s.lookup_table(z_name) {
+        Some(i) => (SQLITE_OK, Some(i)),
+        None => s.attach_found(z_name),
     }
 }
 
@@ -1053,13 +1147,14 @@ fn session_append_update(
     row: &[Value],
     p: &SessionChange,
     ab_pk: &[u8],
-) {
+) -> i32 {
+    let mut rc = SQLITE_OK;
     let mut buf2: Vec<u8> = Vec::new();
     let mut b_noop = true;
     let n_rewind = buf.len();
     let mut csr = 0usize;
-    buf.push(SQLITE_UPDATE);
-    buf.push(p.b_indirect as u8);
+    append_byte(buf, SQLITE_UPDATE, &mut rc);
+    append_byte(buf, p.b_indirect as u8, &mut rc);
     for (i, col) in row.iter().enumerate() {
         let mut b_changed = false;
         let n_advance;
@@ -1102,32 +1197,34 @@ fn session_append_update(
         // generating a patchset.
         if !b_patchset {
             if b_changed || ab_pk[i] != 0 {
-                buf.extend_from_slice(&p.record[csr..csr + n_advance]);
+                append_blob(buf, &p.record[csr..csr + n_advance], &mut rc);
             } else {
-                buf.push(0);
+                append_byte(buf, 0, &mut rc);
             }
         }
         // Add a field to the new.* record. Or the only record if currently generating a patchset.
         if b_changed || (b_patchset && ab_pk[i] != 0) {
-            session_append_value(&mut buf2, Some(col));
+            append_value(&mut buf2, Some(col), &mut rc);
         } else {
-            buf2.push(0);
+            append_byte(&mut buf2, 0, &mut rc);
         }
         csr += n_advance;
     }
     if b_noop {
         buf.truncate(n_rewind);
     } else {
-        buf.extend_from_slice(&buf2);
+        append_blob(buf, &buf2, &mut rc);
     }
+    rc
 }
 
 /// `sessionAppendDelete()` (line 2799)
-fn session_append_delete(buf: &mut Vec<u8>, b_patchset: bool, p: &SessionChange, n_col: usize, ab_pk: &[u8]) {
-    buf.push(SQLITE_DELETE);
-    buf.push(p.b_indirect as u8);
+fn session_append_delete(buf: &mut Vec<u8>, b_patchset: bool, p: &SessionChange, n_col: usize, ab_pk: &[u8]) -> i32 {
+    let mut rc = SQLITE_OK;
+    append_byte(buf, SQLITE_DELETE, &mut rc);
+    append_byte(buf, p.b_indirect as u8, &mut rc);
     if !b_patchset {
-        buf.extend_from_slice(&p.record);
+        append_blob(buf, &p.record, &mut rc);
     } else {
         let mut a = 0usize;
         for i in 0..n_col {
@@ -1143,10 +1240,11 @@ fn session_append_delete(buf: &mut Vec<u8>, b_patchset: bool, p: &SessionChange,
                 }
             }
             if ab_pk[i] != 0 {
-                buf.extend_from_slice(&p.record[start..a]);
+                append_blob(buf, &p.record[start..a], &mut rc);
             }
         }
     }
+    rc
 }
 
 /// `sessionSelectStmt()` (line 2905): the SQL text. `err_msg_wanted` is `pzErrmsg!=0`.
@@ -1290,14 +1388,8 @@ impl SessionState {
                     rc = self.update_changes(ti, &mut ConnSql(conn));
                 }
                 let tab = &self.tables[ti];
-                // Write a table header (sessionAppendTableHdr(), line 3096)
-                if rc == SQLITE_OK {
-                    buf.push(if b_patchset { b'P' } else { b'T' });
-                    session_varint_put(&mut buf, tab.n_col as i32);
-                    buf.extend_from_slice(&tab.ab_pk.as_ref().expect("PK")[..tab.n_col]);
-                    buf.extend_from_slice(tab.name.as_bytes());
-                    buf.push(0);
-                }
+                // Write a table header
+                append_table_hdr(&mut buf, b_patchset, tab.n_col, tab.ab_pk.as_ref().expect("PK"), &tab.name, &mut rc);
                 // Build and compile a statement to execute:
                 let mut p_sel = None;
                 if rc == SQLITE_OK {
@@ -1344,13 +1436,16 @@ impl SessionState {
                         match step {
                             Ok(StepResult::Row(row)) => {
                                 if p.op == SQLITE_INSERT {
-                                    buf.push(SQLITE_INSERT);
-                                    buf.push(p.b_indirect as u8);
+                                    append_byte(&mut buf, SQLITE_INSERT, &mut rc);
+                                    append_byte(&mut buf, p.b_indirect as u8, &mut rc);
                                     for iv in 0..n_col {
-                                        session_append_value(&mut buf, row.get(iv));
+                                        append_value(&mut buf, row.get(iv), &mut rc);
                                     }
                                 } else {
-                                    session_append_update(&mut buf, b_patchset, row.values(), p, &ab_pk);
+                                    let r = session_append_update(&mut buf, b_patchset, row.values(), p, &ab_pk);
+                                    if rc == SQLITE_OK {
+                                        rc = r;
+                                    }
                                 }
                             }
                             other => {
@@ -1358,14 +1453,12 @@ impl SessionState {
                                     step_rc = rc_of(&e);
                                 }
                                 if p.op != SQLITE_INSERT {
-                                    session_append_delete(&mut buf, b_patchset, p, n_col, &ab_pk);
+                                    let r = session_append_delete(&mut buf, b_patchset, p, n_col, &ab_pk);
+                                    if rc == SQLITE_OK {
+                                        rc = r;
+                                    }
                                 }
                             }
-                        }
-                        // sessionBufferGrow() (line 1433): a buffer never grows past
-                        // SESSION_MAX_BUFFER_SZ, the limit of sqlite3_realloc64()
-                        if buf.len() as i64 > SESSION_MAX_BUFFER_SZ {
-                            rc = SQLITE_NOMEM;
                         }
                         if rc == SQLITE_OK {
                             rc = match sel.reset() {
@@ -1412,18 +1505,12 @@ impl SessionState {
     }
 
     /// `sqlite3session_diff()` (line 2250)
-    pub fn diff(&mut self, conn: &Connection, z_from: &str, z_tbl: &str) -> (i32, Option<String>) {
+    /// `located` is the result of `sessionFindTable()` for the target table (`Session::diff`
+    /// runs it first, outside the lock, with `bAutoAttach` raised).
+    fn diff(&mut self, conn: &Connection, z_from: &str, z_tbl: &str, located: (i32, Option<usize>)) -> (i32, Option<String>) {
         let z_db = self.z_db.clone();
-        let mut rc = self.rc;
         let mut err_msg = None;
-        if rc != SQLITE_OK {
-            return (rc, None);
-        }
-        // Locate and if necessary initialize the target table object
-        self.b_auto_attach += 1;
-        let (frc, p_to) = self.find_table(z_tbl);
-        rc = frc;
-        self.b_auto_attach -= 1;
+        let (mut rc, p_to) = located;
         let Some(ti) = p_to else { return (rc, None) };
         if self.init_table(ti, &mut ConnSql(conn)) {
             return (self.rc, None);
@@ -1653,7 +1740,7 @@ fn x_pre_update(
 ) {
     let sessions: Vec<Arc<Mutex<SessionState>>> = lock(chain).clone();
     for session in sessions {
-        let mut s = lock(&session);
+        let s = lock(&session);
         // If this session is attached to a different database ("main", "temp" etc.), or if
         // it is not currently enabled, there is nothing to do.
         if !s.b_enable {
@@ -1665,7 +1752,9 @@ fn x_pre_update(
         if !z_db.eq_ignore_ascii_case(&s.z_db) {
             continue;
         }
-        let (rc, p_tab) = s.find_table(z_name);
+        drop(s);
+        let (rc, p_tab) = find_table(&session, z_name);
+        let mut s = lock(&session);
         s.rc = rc;
         if let Some(ti) = p_tab {
             let mut src = PreUpdateSource(pu);
@@ -1695,19 +1784,51 @@ impl Session {
     /// `sqlite3session_create()` (line 2330): adds the session to the list of the connection
     /// and installs the shared pre-update hook (`sqlite3_preupdate_hook()` returns the
     /// previous list, which becomes `pNext`).
-    pub fn create(conn: &Connection, z_db: &str) -> Session {
-        let state = Arc::new(Mutex::new(SessionState::new(z_db)));
+    pub fn create(conn: &Connection, z_db: &str) -> Result<Session, i32> {
+        let mut st = SessionState::new(z_db);
+        // pNew = sqlite3_malloc64(sizeof(sqlite3_session) + nDb + 1) (line 2392)
+        st.guards.push((0, malloc64(std::mem::size_of::<SessionState>() + z_db.len() + 1)?));
+        let state = Arc::new(Mutex::new(st));
         let chain = {
             let mut map = lock(chains());
             Arc::clone(map.entry(conn.conn_id()).or_insert_with(|| Arc::new(Mutex::new(Vec::new()))))
         };
         lock(&chain).insert(0, Arc::clone(&state));
         install_hook(conn, &chain);
-        Session { state }
+        Ok(Session { state })
     }
 
-    fn s(&self) -> MutexGuard<'_, SessionState> {
-        lock(&self.state)
+    fn key(&self) -> usize {
+        Arc::as_ptr(&self.state) as usize
+    }
+
+    /// The state of the session, or `None` while this thread is inside the `xOutput` callback
+    /// of the session's own `sqlite3session_changeset_strm()`, which keeps the state locked.
+    /// C has no lock of its own, so a callback may call the session: `enable()`, `attach()` and
+    /// the like are defined there only because `sessionGenerateChangeset()` (line 3111) reads
+    /// the state again after the callback; a call that would change the tables being written
+    /// is undefined in C. Here such a call is `SQLITE_MISUSE` (the calls that return no
+    /// result code return 0 / false), not a deadlock. No test of C relies on it: the stream
+    /// callbacks of test_session.c (`testStreamOutput`, line 119) run no script.
+    fn s(&self) -> Option<MutexGuard<'_, SessionState>> {
+        let key = self.key();
+        if IN_OUTPUT.with(|v| v.borrow().contains(&key)) { None } else { Some(lock(&self.state)) }
+    }
+
+    fn output_scope<R>(&self, f: impl FnOnce(&mut SessionState) -> R) -> R {
+        let key = self.key();
+        let mut st = lock(&self.state);
+        IN_OUTPUT.with(|v| v.borrow_mut().push(key));
+        struct Pop;
+        impl Drop for Pop {
+            fn drop(&mut self) {
+                IN_OUTPUT.with(|v| {
+                    v.borrow_mut().pop();
+                });
+            }
+        }
+        let _pop = Pop;
+        f(&mut st)
     }
 
     /// `sqlite3session_delete()` (line 2397): unlinks the session from the list of the
@@ -1730,20 +1851,20 @@ impl Session {
     }
 
     /// `sqlite3session_table_filter()` (line 2431)
-    pub fn table_filter(&self, filter: Option<Box<dyn FnMut(&str) -> bool + Send>>) {
-        let mut s = self.s();
+    pub fn table_filter(&self, filter: Option<TableFilter>) {
+        let Some(mut s) = self.s() else { return };
         s.b_auto_attach = 1;
         s.x_table_filter = filter;
     }
 
     /// `sqlite3session_attach()`
     pub fn attach(&self, z_name: Option<&str>) -> i32 {
-        self.s().attach(z_name)
+        self.s().map_or(SQLITE_MISUSE, |mut s| s.attach(z_name))
     }
 
     /// `sqlite3session_enable()` (line 3330)
     pub fn enable(&self, b_enable: i32) -> i32 {
-        let mut s = self.s();
+        let Some(mut s) = self.s() else { return 0 };
         if b_enable >= 0 {
             s.b_enable = b_enable != 0;
         }
@@ -1752,7 +1873,7 @@ impl Session {
 
     /// `sqlite3session_indirect()` (line 3345)
     pub fn indirect(&self, b_indirect: i32) -> i32 {
-        let mut s = self.s();
+        let Some(mut s) = self.s() else { return 0 };
         if b_indirect >= 0 {
             s.b_indirect = b_indirect != 0;
         }
@@ -1761,22 +1882,22 @@ impl Session {
 
     /// `sqlite3session_isempty()` (line 3359)
     pub fn isempty(&self) -> bool {
-        !self.s().tables.iter().any(|t| t.n_entry > 0)
+        self.s().is_some_and(|s| !s.tables.iter().any(|t| t.n_entry > 0))
     }
 
     /// `sqlite3session_memory_used()` (line 3376)
     pub fn memory_used(&self) -> i64 {
-        self.s().n_malloc
+        self.s().map_or(0, |s| s.n_malloc)
     }
 
     /// `sqlite3session_changeset_size()` (line 3434)
     pub fn changeset_size(&self) -> i64 {
-        self.s().n_max_changeset_size
+        self.s().map_or(0, |s| s.n_max_changeset_size)
     }
 
     /// `sqlite3session_object_config()` (line 3384): the result code; `arg` is `*pArg`.
     pub fn object_config(&self, op: i32, arg: &mut i32) -> i32 {
-        let mut s = self.s();
+        let Some(mut s) = self.s() else { return SQLITE_MISUSE };
         let mut rc = SQLITE_OK;
         match op {
             SQLITE_SESSION_OBJCONFIG_SIZE => {
@@ -1806,7 +1927,7 @@ impl Session {
 
     /// `sqlite3session_changeset()` (line 3241)
     pub fn changeset(&self, conn: &Connection) -> Result<Vec<u8>, i32> {
-        match self.s().generate_changeset(conn, false, None) {
+        match self.s().map_or((SQLITE_MISUSE, Vec::new()), |mut s| s.generate_changeset(conn, false, None)) {
             (SQLITE_OK, buf) => Ok(buf),
             (rc, _) => Err(rc),
         }
@@ -1814,7 +1935,7 @@ impl Session {
 
     /// `sqlite3session_patchset()` (line 3283)
     pub fn patchset(&self, conn: &Connection) -> Result<Vec<u8>, i32> {
-        match self.s().generate_changeset(conn, true, None) {
+        match self.s().map_or((SQLITE_MISUSE, Vec::new()), |mut s| s.generate_changeset(conn, true, None)) {
             (SQLITE_OK, buf) => Ok(buf),
             (rc, _) => Err(rc),
         }
@@ -1822,16 +1943,27 @@ impl Session {
 
     /// `sqlite3session_changeset_strm()` (line 3255)
     pub fn changeset_strm(&self, conn: &Connection, x_output: XOutput<'_>) -> i32 {
-        self.s().generate_changeset(conn, false, Some(x_output)).0
+        self.output_scope(|s| s.generate_changeset(conn, false, Some(x_output)).0)
     }
 
     /// `sqlite3session_patchset_strm()` (line 3269)
     pub fn patchset_strm(&self, conn: &Connection, x_output: XOutput<'_>) -> i32 {
-        self.s().generate_changeset(conn, true, Some(x_output)).0
+        self.output_scope(|s| s.generate_changeset(conn, true, Some(x_output)).0)
     }
 
     /// `sqlite3session_diff()`: the result code and the error message
     pub fn diff(&self, conn: &Connection, z_from: &str, z_tbl: &str) -> (i32, Option<String>) {
-        self.s().diff(conn, z_from, z_tbl)
+        // Locate and if necessary initialize the target table object
+        {
+            let Some(mut s) = self.s() else { return (SQLITE_MISUSE, None) };
+            if s.rc != SQLITE_OK {
+                return (s.rc, None);
+            }
+            s.b_auto_attach += 1;
+        }
+        let located = find_table(&self.state, z_tbl);
+        let Some(mut s) = self.s() else { return (SQLITE_MISUSE, None) };
+        s.b_auto_attach -= 1;
+        s.diff(conn, z_from, z_tbl, located)
     }
 }

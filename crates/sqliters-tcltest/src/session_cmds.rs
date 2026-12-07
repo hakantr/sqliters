@@ -250,7 +250,10 @@ fn cmd_sqlite3session(host: &SharedHost, cmd: &str, args: &[String]) -> TclResul
         return wrong_args(cmd, "CMD DB-HANDLE DB-NAME");
     };
     let conn = db_conn(host, db)?;
-    let session = Session::create(&conn, z_db);
+    let session = match Session::create(&conn, z_db) {
+        Ok(s) => s,
+        Err(rc) => return test_session_error(rc, None),
+    };
     // Query the SQLITE_SESSION_OBJCONFIG_SIZE option to ensure that it is clear by default.
     // Then set it.
     let mut i_arg = -1;
@@ -376,7 +379,7 @@ pub(crate) fn session_method(
                 }
             });
             with_session(id, |s, _| {
-                s.table_filter(Some(Box::new(move |z_tbl: &str| test_table_filter(&script, z_tbl))))
+                s.table_filter(Some(std::sync::Arc::new(move |z_tbl: &str| test_table_filter(&script, z_tbl))))
             });
             Ok(String::new())
         }
@@ -564,7 +567,10 @@ fn cmd_sql_exec_changeset(host: &SharedHost, interp: &mut TclInterp, cmd: &str, 
         return wrong_args(cmd, "DB SQL");
     };
     let conn = db_conn(host, db)?;
-    let session = Session::create(&conn, "main");
+    let session = match Session::create(&conn, "main") {
+        Ok(s) => s,
+        Err(rc) => return test_session_error(rc, None),
+    };
     let mut val = 1;
     session.object_config(SQLITE_SESSION_OBJCONFIG_ROWID, &mut val);
     let mut rc = session.attach(None);

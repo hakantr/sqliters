@@ -124,6 +124,106 @@ pub fn session_append_value(buf: &mut Vec<u8>, v: Option<&Value>) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// SessionBuffer appenders (lines 1433-1700, 2549-2700)
+// ---------------------------------------------------------------------------------------------
+
+/// `sqlite3_malloc64()` for a buffer the session module keeps: the budget share (a
+/// `SQLITE_NOMEM` when the allocation is refused, as `sqlite3_malloc64()` returns 0).
+pub(crate) fn malloc64(n: usize) -> Result<sqliters_types::membudget::MemGuard, i32> {
+    sqliters_types::membudget::charge(n.max(1), sqliters_types::membudget::Kind::Heap).map_err(|_| SQLITE_NOMEM)
+}
+
+static MAX_BUFFER_SZ: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(record::SESSION_MAX_BUFFER_SZ);
+
+/// `SESSION_MAX_BUFFER_SZ` (line 1434), the limit `sessionBufferGrow()` enforces.
+pub fn max_buffer_sz() -> i64 {
+    MAX_BUFFER_SZ.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Replaces the limit and returns the previous one. `SESSION_MAX_BUFFER_SZ` is a constant in C
+/// (the `sqlite3_realloc64()` limit, 2 GB); tests that cover the limit with small buffers
+/// (`tests` below) set it here.
+pub fn set_max_buffer_sz(n: i64) -> i64 {
+    MAX_BUFFER_SZ.swap(n, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `sessionBufferGrow()` (line 1433) for a buffer holding `n_buf` bytes that is about to grow
+/// by `n_byte`: returns true, with `*rc` set to `SQLITE_NOMEM`, if the buffer would be larger
+/// than `SESSION_MAX_BUFFER_SZ` (1449-1454; `nAlloc` never exceeds the limit, so `nReq >
+/// nAlloc` is implied), or if `*rc` is already an error (1436: the whole function is a no-op).
+pub fn buffer_grow(n_buf: usize, n_byte: i64, rc: &mut i32) -> bool {
+    if *rc == SQLITE_OK && n_buf as i64 + n_byte > max_buffer_sz() {
+        *rc = SQLITE_NOMEM;
+    }
+    *rc != SQLITE_OK
+}
+
+/// `sessionAppendByte()` (line 2566)
+pub fn append_byte(buf: &mut Vec<u8>, v: u8, rc: &mut i32) {
+    if !buffer_grow(buf.len(), 1, rc) {
+        buf.push(v);
+    }
+}
+
+/// `sessionAppendVarint()` (line 2579): the buffer is grown by 9 bytes.
+pub fn append_varint(buf: &mut Vec<u8>, v: i32, rc: &mut i32) {
+    if !buffer_grow(buf.len(), 9, rc) {
+        session_varint_put(buf, v);
+    }
+}
+
+/// `sessionAppendBlob()` (line 2592)
+pub fn append_blob(buf: &mut Vec<u8>, data: &[u8], rc: &mut i32) {
+    if !data.is_empty() && !buffer_grow(buf.len(), data.len() as i64, rc) {
+        buf.extend_from_slice(data);
+    }
+}
+
+/// `sessionAppendTableHdr()` (line 3123): 'P' or 'T', the number of columns, the PK flags and the
+/// nul-terminated table name.
+pub fn append_table_hdr(buf: &mut Vec<u8>, b_patchset: bool, n_col: usize, ab_pk: &[u8], name: &str, rc: &mut i32) {
+    append_byte(buf, if b_patchset { b'P' } else { b'T' }, rc);
+    append_varint(buf, n_col as i32, rc);
+    append_blob(buf, &ab_pk[..n_col], rc);
+    let mut z = name.as_bytes().to_vec();
+    z.push(0);
+    append_blob(buf, &z, rc);
+}
+
+/// `sessionAppendCol()` (line 2659) / `sessionSerializeValue()` (line 423) for a value:
+/// the type byte, then the 8 bytes or the length varint and the data, each through its own
+/// `sessionBufferGrow()`.
+pub fn append_value(buf: &mut Vec<u8>, v: Option<&Value>, rc: &mut i32) {
+    match v {
+        None => append_byte(buf, 0, rc),
+        Some(Value::Null) => append_byte(buf, SQLITE_NULL, rc),
+        Some(Value::Integer(i)) => {
+            append_byte(buf, SQLITE_INTEGER, rc);
+            append_blob(buf, &i.to_be_bytes(), rc);
+        }
+        Some(Value::Real(r)) => {
+            append_byte(buf, SQLITE_FLOAT, rc);
+            append_blob(buf, &r.to_bits().to_be_bytes(), rc);
+        }
+        Some(Value::Text(s)) => {
+            append_byte(buf, SQLITE_TEXT, rc);
+            append_varint(buf, s.len() as i32, rc);
+            append_blob(buf, s.as_bytes(), rc);
+        }
+        Some(Value::RawText(b)) => {
+            append_byte(buf, SQLITE_TEXT, rc);
+            append_varint(buf, b.len() as i32, rc);
+            append_blob(buf, b, rc);
+        }
+        Some(Value::Blob(b)) => {
+            append_byte(buf, SQLITE_BLOB, rc);
+            append_varint(buf, b.len() as i32, rc);
+            append_blob(buf, b, rc);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // SessionInput (struct at line 270) and its buffering functions (lines 3476-3525)
 // ---------------------------------------------------------------------------------------------
 
@@ -175,6 +275,10 @@ impl SessionInput {
                 let n_new = strm_chunk_size();
                 if !self.b_no_discard {
                     self.discard_data();
+                }
+                // sessionBufferGrow() (line 3535)
+                if buffer_grow(self.buf.len(), n_new as i64, &mut rc) {
+                    break;
                 }
                 let at = self.buf.len();
                 self.buf.resize(at + n_new, 0);
@@ -725,8 +829,11 @@ pub fn session_changeset_invert(p_input: &mut SessionInput, mut x_output: Option
                 let (nc, n_var) = session_varint_get(&p_input.buf[p_input.i_next..]);
                 n_col = nc.max(0) as usize;
                 ab_pk = p_input.buf[p_input.i_next + n_var..p_input.i_next + n_var + n_col].to_vec();
-                s_out.push(e_type);
-                s_out.extend_from_slice(&p_input.buf[p_input.i_next..p_input.i_next + n_byte]);
+                append_byte(&mut s_out, e_type, &mut rc);
+                append_blob(&mut s_out, &p_input.buf[p_input.i_next..p_input.i_next + n_byte], &mut rc);
+                if rc != SQLITE_OK {
+                    break 'outer;
+                }
                 p_input.i_next += n_byte;
             }
             SQLITE_INSERT | SQLITE_DELETE => {
@@ -735,20 +842,21 @@ pub fn session_changeset_invert(p_input: &mut SessionInput, mut x_output: Option
                 p_input.i_next += 2;
                 let mut n_byte = 0;
                 rc = session_changeset_buffer_record(p_input, n_col, &mut n_byte);
-                s_out.push(e_type2);
-                s_out.push(b_indirect);
+                append_byte(&mut s_out, e_type2, &mut rc);
+                append_byte(&mut s_out, b_indirect, &mut rc);
                 if rc == SQLITE_OK {
-                    s_out.extend_from_slice(&p_input.buf[p_input.i_next..p_input.i_next + n_byte]);
+                    append_blob(&mut s_out, &p_input.buf[p_input.i_next..p_input.i_next + n_byte], &mut rc);
                     p_input.i_next += n_byte;
-                } else {
+                }
+                if rc != SQLITE_OK {
                     break 'outer;
                 }
             }
             SQLITE_UPDATE => {
                 let mut ap_val: Vec<Option<Value>> = vec![None; n_col * 2];
                 // Write the header for the new UPDATE change. Same as the original.
-                s_out.push(e_type);
-                s_out.push(p_input.buf[p_input.i_next + 1]);
+                append_byte(&mut s_out, e_type, &mut rc);
+                append_byte(&mut s_out, p_input.buf[p_input.i_next + 1], &mut rc);
                 // Read the old.* and new.* records for the update change.
                 p_input.i_next += 2;
                 rc = session_read_record(p_input, n_col, None, &mut ap_val[..n_col], None);
@@ -760,13 +868,16 @@ pub fn session_changeset_invert(p_input: &mut SessionInput, mut x_output: Option
                 if rc == SQLITE_OK {
                     for i_col in 0..n_col {
                         let v = &ap_val[i_col + if ab_pk[i_col] != 0 { 0 } else { n_col }];
-                        session_append_value(&mut s_out, v.as_ref());
+                        append_value(&mut s_out, v.as_ref(), &mut rc);
                     }
                     // Write the new new.* record: a copy of all values from the original
                     // old.* record, except for the PK columns, which are "undefined".
                     for i_col in 0..n_col {
                         let v = if ab_pk[i_col] != 0 { None } else { ap_val[i_col].as_ref() };
-                        session_append_value(&mut s_out, v);
+                        append_value(&mut s_out, v, &mut rc);
+                    }
+                    if rc != SQLITE_OK {
+                        break 'outer;
                     }
                 } else {
                     break 'outer;
@@ -820,6 +931,35 @@ pub fn changeset_invert_strm(x_input: XInput, x_output: XOutput<'_>) -> i32 {
 mod tests {
     use super::*;
 
+    /// `SESSION_MAX_BUFFER_SZ` is process-wide: every test that fills a session buffer holds this.
+    fn limit_guard() -> std::sync::MutexGuard<'static, ()> {
+        static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        L.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sets `SESSION_MAX_BUFFER_SZ` for the life of the value.
+    struct Limit(i64);
+    impl Limit {
+        fn set(n: i64) -> Limit {
+            Limit(set_max_buffer_sz(n))
+        }
+    }
+    impl Drop for Limit {
+        fn drop(&mut self) {
+            set_max_buffer_sz(self.0);
+        }
+    }
+
+    /// `T t1(a PK, b)` with one INSERT (1, zeroblob(n)).
+    fn big_insert(n: usize) -> Vec<u8> {
+        let mut c = vec![b'T', 2, 1, 0];
+        c.extend_from_slice(b"t1\0");
+        c.extend_from_slice(&[SQLITE_INSERT, 0]);
+        session_append_value(&mut c, Some(&Value::Integer(1)));
+        session_append_value(&mut c, Some(&Value::Blob(vec![0; n])));
+        c
+    }
+
     /// A one-table changeset: INSERT (1,'a'); UPDATE (1,'a')->(1,'b'); DELETE (2,'c').
     fn sample() -> Vec<u8> {
         let mut c = vec![b'T', 2, 1, 0];
@@ -840,6 +980,7 @@ mod tests {
 
     #[test]
     fn iterates_a_changeset() {
+        let _g = limit_guard();
         let c = sample();
         let mut it = ChangesetIter::start_bytes(&c);
         assert_eq!(it.next(), SQLITE_ROW);
@@ -859,6 +1000,7 @@ mod tests {
 
     #[test]
     fn inverts_and_streams() {
+        let _g = limit_guard();
         let c = sample();
         let inv = changeset_invert(&c).unwrap();
         // inverting twice gives the original back (the UPDATE's undefined PK is preserved)
@@ -881,5 +1023,60 @@ mod tests {
         assert_eq!(out, inv);
         // a truncated changeset is corrupt
         assert_eq!(changeset_invert(&c[..c.len() - 3]), Err(SQLITE_CORRUPT));
+    }
+
+    /// A session called from its own `xOutput` callback gets a defined answer, not a deadlock
+    /// (C has no session lock; see `Session::s`).
+    #[test]
+    fn xoutput_may_call_the_session() {
+        let _g = limit_guard();
+        sqliters_types::set_session_options(true, true);
+        let conn = crate::Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE t1(a PRIMARY KEY, b)").unwrap();
+        let s = Session::create(&conn, "main").unwrap();
+        assert_eq!(s.attach(None), SQLITE_OK);
+        conn.execute("INSERT INTO t1 VALUES(1, 2)").unwrap();
+        let mut seen = Vec::new();
+        let rc = s.changeset_strm(&conn, &mut |_d: &[u8]| {
+            seen.push((s.enable(0), s.isempty(), s.attach(Some("t2")), s.changeset(&conn).err()));
+            SQLITE_OK
+        });
+        assert_eq!(rc, SQLITE_OK);
+        assert_eq!(seen, vec![(0, false, SQLITE_MISUSE, Some(SQLITE_MISUSE))]);
+        // outside the callback it works again
+        assert_eq!(s.enable(0), 0);
+        s.delete(&conn);
+    }
+
+    /// Every `SessionBuffer` of C stops at `SESSION_MAX_BUFFER_SZ` (sqlite3session.c:1433-1455)
+    /// with `SQLITE_NOMEM`: the inverted changeset (4276-4297), the changegroup output (6776),
+    /// the rebased changeset (7196-7263) and a change under construction (7490).
+    #[test]
+    fn buffers_stop_at_the_limit() {
+        let _g = limit_guard();
+        let c = big_insert(150);
+        let inv_ok = changeset_invert(&c).unwrap();
+        let mut grp = changegroup::Changegroup::new();
+        assert_eq!(grp.add(&c), SQLITE_OK);
+        let reb = rebaser::Rebaser::default();
+        {
+            // the changeset is 170 bytes; each output buffer needs the header, the type, the
+            // indirect flag and the record, 4 bytes more than the record alone
+            let _l = Limit::set(165);
+            assert_eq!(changeset_invert(&c), Err(SQLITE_NOMEM));
+            assert_eq!(grp.output(None).0, SQLITE_NOMEM);
+            assert_eq!(reb.rebase_bytes(&c).0, SQLITE_NOMEM);
+        }
+        {
+            let _l = Limit::set(100);
+            assert_eq!(grp.change_begin(SQLITE_INSERT, "t1", false, false).0, SQLITE_OK);
+            assert_eq!(grp.change_blob(true, 1, &[0; 99]), SQLITE_NOMEM);
+            assert_eq!(grp.change_blob(true, 1, &[0; 90]), SQLITE_OK);
+            assert_eq!(grp.change_finish(true).0, SQLITE_OK);
+        }
+        // the same calls pass under the default limit
+        assert_eq!(changeset_invert(&c).unwrap().len(), inv_ok.len());
+        assert_eq!(grp.output(None).0, SQLITE_OK);
+        assert_eq!(reb.rebase_bytes(&c).0, SQLITE_OK);
     }
 }

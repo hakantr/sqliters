@@ -6,7 +6,10 @@ use super::record::{SQLITE_ERROR, SQLITE_SCHEMA, session_change_equal, session_c
 use super::*;
 
 /// `sessionAppendRecordMerge()` (line 7036)
-fn append_record_merge(out: &mut Vec<u8>, n_col: usize, a1: &[u8], a2: &[u8]) {
+fn append_record_merge(out: &mut Vec<u8>, n_col: usize, a1: &[u8], a2: &[u8], rc: &mut i32) {
+    if buffer_grow(out.len(), (a1.len() + a2.len()) as i64, rc) {
+        return;
+    }
     let (mut p1, mut p2) = (0usize, 0usize);
     for _ in 0..n_col {
         let nn1 = if p1 < a1.len() { session_serial_len(&a1[p1..]) } else { 0 };
@@ -22,7 +25,10 @@ fn append_record_merge(out: &mut Vec<u8>, n_col: usize, a1: &[u8], a2: &[u8]) {
 }
 
 /// `sessionAppendPartialUpdate()` (line 7076)
-fn append_partial_update(out: &mut Vec<u8>, it: &ChangesetIter, a_rec: &[u8], a_change: &[u8]) {
+fn append_partial_update(out: &mut Vec<u8>, it: &ChangesetIter, a_rec: &[u8], a_change: &[u8], rc: &mut i32) {
+    if buffer_grow(out.len(), (2 + a_rec.len() + a_change.len()) as i64, rc) {
+        return;
+    }
     let start = out.len();
     out.push(SQLITE_UPDATE);
     out.push(it.b_indirect as u8);
@@ -108,11 +114,7 @@ impl Rebaser {
                     rc = SQLITE_SCHEMA;
                 }
                 if rc == SQLITE_OK {
-                    s_out.push(if it.b_patchset { b'P' } else { b'T' });
-                    session_varint_put(&mut s_out, it.n_col as i32);
-                    s_out.extend_from_slice(&it.ab_pk[..it.n_col]);
-                    s_out.extend_from_slice(z_tab.as_bytes());
-                    s_out.push(0);
+                    append_table_hdr(&mut s_out, it.b_patchset, it.n_col, &it.ab_pk, &z_tab, &mut rc);
                 }
             }
             let mut p_change = None;
@@ -133,10 +135,10 @@ impl Rebaser {
                         if c.op == SQLITE_INSERT {
                             b_done = true;
                             if !c.b_indirect {
-                                s_out.push(SQLITE_UPDATE);
-                                s_out.push(it.b_indirect as u8);
-                                s_out.extend_from_slice(&c.record);
-                                s_out.extend_from_slice(&a_rec);
+                                append_byte(&mut s_out, SQLITE_UPDATE, &mut rc);
+                                append_byte(&mut s_out, it.b_indirect as u8, &mut rc);
+                                append_blob(&mut s_out, &c.record, &mut rc);
+                                append_blob(&mut s_out, &a_rec, &mut rc);
                             }
                         }
                     }
@@ -145,28 +147,28 @@ impl Rebaser {
                         if c.op == SQLITE_DELETE {
                             if !c.b_indirect {
                                 let off = session_skip_record(&a_rec, it.n_col);
-                                s_out.push(SQLITE_INSERT);
-                                s_out.push(it.b_indirect as u8);
-                                append_record_merge(&mut s_out, it.n_col, &a_rec[off..], &c.record);
+                                append_byte(&mut s_out, SQLITE_INSERT, &mut rc);
+                                append_byte(&mut s_out, it.b_indirect as u8, &mut rc);
+                                append_record_merge(&mut s_out, it.n_col, &a_rec[off..], &c.record, &mut rc);
                             }
                         } else {
-                            append_partial_update(&mut s_out, it, &a_rec, &c.record);
+                            append_partial_update(&mut s_out, it, &a_rec, &c.record, &mut rc);
                         }
                     }
                     _ => {
                         b_done = true;
                         if c.op == SQLITE_INSERT {
-                            s_out.push(SQLITE_DELETE);
-                            s_out.push(it.b_indirect as u8);
-                            append_record_merge(&mut s_out, it.n_col, &c.record, &a_rec);
+                            append_byte(&mut s_out, SQLITE_DELETE, &mut rc);
+                            append_byte(&mut s_out, it.b_indirect as u8, &mut rc);
+                            append_record_merge(&mut s_out, it.n_col, &c.record, &a_rec, &mut rc);
                         }
                     }
                 }
             }
             if !b_done {
-                s_out.push(it.op);
-                s_out.push(it.b_indirect as u8);
-                s_out.extend_from_slice(&a_rec);
+                append_byte(&mut s_out, it.op, &mut rc);
+                append_byte(&mut s_out, it.b_indirect as u8, &mut rc);
+                append_blob(&mut s_out, &a_rec, &mut rc);
             }
             if rc == SQLITE_OK
                 && let Some(out) = x_output.as_mut()
