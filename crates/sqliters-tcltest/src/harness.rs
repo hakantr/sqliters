@@ -2961,7 +2961,16 @@ pub fn bootstrap_tester(
     interp.eval(TESTER_TCL_PRELUDE)?;
     // The CLI helpers of tester.tcl (shell*.test): taken from the file itself. The shell under
     // test is this build's own, `sqliters`, next to the test executable.
-    let tester = host.borrow().sqlite_test_dir.join("tester.tcl");
+    // (ext/*/ scripts run with their own directory as `sqlite_test_dir`; tester.tcl is then found
+    // through the source roots, where `source $testdir/tester.tcl` finds it too)
+    let tester = {
+        let h = host.borrow();
+        std::iter::once(h.sqlite_test_dir.clone())
+            .chain(h.source_roots.iter().cloned())
+            .map(|d| d.join("tester.tcl"))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| h.sqlite_test_dir.join("tester.tcl"))
+    };
     if let Ok(text) = std::fs::read_to_string(&tester) {
         for name in ["catchcmd", "catchsafecmd", "catchcmdex", "test_find_binary", "test_find_cli",
             "test_cli_invocation", "test_find_sqldiff", "do_test_with_ansi_output"]
