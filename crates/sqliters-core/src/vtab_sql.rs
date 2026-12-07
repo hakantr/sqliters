@@ -253,9 +253,26 @@ pub fn query_internal_vtab_sql(
             // pragmaVtabFilter prepares this statement against the current
             // connection, outside the authorization context of its caller.
             use crate::driver::{AuthorizerAction, AuthorizerResult};
-            let decision = ctx.inner.authorizer.check(
-                AuthorizerAction::Pragma, Some(name), None, None, None,
-            )?;
+            // (auth.c:228: the call is made under the recursive db->mutex, so a scoped
+            // authorizer is lent the connection as it is at prepare time)
+            let decision = match ctx.inner.authorizer.scoped() {
+                Some(cb) => {
+                    let shared = ctx.shared.arc();
+                    ctx.inner.publish(&shared);
+                    let outcome = crate::execution_context::catch_infallible_callback_panic("authorizer", || {
+                        cb(
+                            &mut crate::ScopedScalarSession { shared: &shared, inner: &mut *ctx.inner },
+                            AuthorizerAction::Pragma,
+                            Some(name),
+                            None,
+                            None,
+                            None,
+                        )
+                    });
+                    crate::driver::AuthorizerSlot::decision(Some(outcome))?
+                }
+                None => ctx.inner.authorizer.check(AuthorizerAction::Pragma, Some(name), None, None, None)?,
+            };
             if decision == AuthorizerResult::Ignore {
                 return Ok(Vec::new());
             }
