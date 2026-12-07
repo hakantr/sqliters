@@ -769,8 +769,11 @@ impl SessionApplyCtx<'_> {
                 break;
             }
             if rc == SQLITE_OK {
+                // (C: `cons = pApply->constraints`, the buffer is kept by the first `app` when
+                // there was no constraint failure, so a later ROLLBACK can restore it)
+                cons = self.constraints.clone();
                 if b_constraint {
-                    cons = std::mem::take(&mut self.constraints);
+                    self.constraints.clear();
                 }
                 while rc == SQLITE_OK && !self.constraints.is_empty() {
                     let app = std::mem::take(&mut self.constraints);

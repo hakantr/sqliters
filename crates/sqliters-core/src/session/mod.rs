@@ -563,6 +563,11 @@ impl ChangesetIter {
                     out.b_empty = empty;
                 }
                 track_empty = false;
+                // All fields of an INSERT record must be defined (sqlite3session.c:3956).
+                if self.op == SQLITE_INSERT && self.ap_value[new_off..new_off + n_col].iter().any(Option::is_none) {
+                    self.rc = SQLITE_CORRUPT;
+                    return self.rc;
+                }
             }
             let _ = track_empty;
 
