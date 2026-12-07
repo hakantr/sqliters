@@ -5102,13 +5102,19 @@ impl Vdbe {
                                 } else {
                                     "BLOB"
                                 };
-                                let msg = format!(
-                                    "cannot store {} value in {} column {}.{}",
-                                    ty,
-                                    STD_TYPE[(usize::from(col.e_ctype)).clamp(1, 6) - 1],
-                                    tab.name,
-                                    col.name
-                                );
+                                // vdbe.c:3540 sqlite3VdbeError(): sqlite3VMPrintf (zBase 70, mxAlloc = LIMIT_LENGTH)
+                                let msg = crate::printf::sqlite3_vmprintf(
+                                    b"cannot store %s value in %s column %s.%s",
+                                    &[
+                                        Value::Text(ty.to_owned()),
+                                        Value::Text(STD_TYPE[(usize::from(col.e_ctype)).clamp(1, 6) - 1].to_owned()),
+                                        Value::RawText(tab.name.as_bytes().to_vec()),
+                                        Value::RawText(col.name.as_bytes().to_vec()),
+                                    ],
+                                    usize::try_from(limit_length).unwrap_or(0),
+                                )
+                                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                .unwrap_or_default();
                                 // rc = SQLITE_CONSTRAINT_DATATYPE
                                 let mut e = SqliteError::with_extended(3091, msg);
                                 e.code = ErrorCode::Constraint;
@@ -5324,7 +5330,11 @@ impl Vdbe {
                         // Find the named savepoint. If there is no such savepoint, then an
                         // an error is returned to the user.
                         let Some(k) = host.savepoint_find(&z_name) else {
-                            return Err(SqliteError::new(ErrorCode::Error, format!("no such savepoint: {z_name}")));
+                            // vdbe.c:4091 sqlite3VdbeError(p, "no such savepoint: %s", zName)
+                            let msg = crate::printf::sqlite3_vmprintf(b"no such savepoint: %s", &[Value::RawText(z_name.as_bytes().to_vec())], usize::try_from(limit_length).unwrap_or(0))
+                                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                .unwrap_or_default();
+                            return Err(SqliteError::new(ErrorCode::Error, msg));
                         };
                         if host.n_vdbe_write() > 0 && p1 == SAVEPOINT_RELEASE {
                             return Err(SqliteError::new(

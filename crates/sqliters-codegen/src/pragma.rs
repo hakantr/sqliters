@@ -994,7 +994,8 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
         p.v.add_op4(OP_IntegrityCk, 1, cnt, 8, P4::IntArray(a_root));
         p.v.change_p5(i as u16);
         let addr = p.v.add_op1(OP_IsNull, 2);
-        let banner = format!("*** in database {} ***\n", p.db.a_db[i].z_db_s_name);
+        let z_db_t = p.db.a_db[i].z_db_s_name.clone();
+        let banner = p.mprintf_s("*** in database %s ***\n", &pf![z_db_t]);
         p.v.load_string(3, &banner);
         p.v.add_op3(OP_Concat, 2, 3, 3);
         integrity_check_result_row(&mut p.v, 0, -1);
@@ -1096,7 +1097,8 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                 let n_key_col = i32::from(p.idx(pk).n_key_col);
                 let a1 = p.v.add_op4_int(OP_IdxGT, i_data_cur, 0, r2, n_key_col);
                 p.v.add_op1(OP_IsNull, r2);
-                let z_err = format!("row not in PRIMARY KEY order for {}", p.tab(tab).z_name);
+                let z_name_t = p.tab(tab).z_name.clone();
+                let z_err = p.mprintf_s("row not in PRIMARY KEY order for %s", &pf![z_name_t]);
                 p.v.load_string(3, &z_err);
                 integrity_check_result_row(&mut p.v, i_data_cur, mx_col);
                 p.v.jump_here(a1);
@@ -1171,7 +1173,8 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                         sqlite3_column_default(p, tab, j as i32, 3);
                         p.v.add_op2(OP_NotNull, 3, label_ok)
                     };
-                    p.v.load_string(3, &format!("NULL value in {z_tab}.{z_col}"));
+                    let z = p.mprintf_s("NULL value in %s.%s", &pf![z_tab, z_col]);
+                    p.v.load_string(3, &z);
                     if do_type_check {
                         p.v.goto(label_error);
                         p.v.jump_here(jmp2);
@@ -1182,14 +1185,15 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                     // (2) Datatype must be exact for non-ANY columns in STRICT tables
                     p.v.add_op4_int(OP_IsType, p1, label_ok, p3, p4);
                     p.v.change_p5(A_STD_TYPE_MASK[e_c_type as usize - 1]);
-                    let z_err = format!("non-{} value in {z_tab}.{z_col}", STD_TYPE[e_c_type as usize - 1].0);
+                    let z_err = p.mprintf_s("non-%s value in %s.%s", &pf![STD_TYPE[e_c_type as usize - 1].0, z_tab, z_col]);
                     p.v.load_string(3, &z_err);
                 } else if !b_strict && affinity == SQLITE_AFF_TEXT {
                     // (3) Datatype for TEXT columns in non-STRICT tables must be NULL, TEXT,
                     // or BLOB.
                     p.v.add_op4_int(OP_IsType, p1, label_ok, p3, p4);
                     p.v.change_p5(0x1c); // NULL, TEXT, or BLOB
-                    p.v.load_string(3, &format!("NUMERIC value in {z_tab}.{z_col}"));
+                    let z = p.mprintf_s("NUMERIC value in %s.%s", &pf![z_tab, z_col]);
+                    p.v.load_string(3, &z);
                 } else if !b_strict && affinity >= SQLITE_AFF_NUMERIC {
                     // (4) Datatype for numeric columns in non-STRICT tables must not be a TEXT
                     // value that can be converted to numeric.
@@ -1201,7 +1205,8 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                     p.v.add_op4(OP_Affinity, 3, 1, 0, P4::Static("C"));
                     p.v.add_op4_int(OP_IsType, -1, label_ok, 3, p4);
                     p.v.change_p5(0x1c); // NULL, TEXT, or BLOB
-                    p.v.load_string(3, &format!("TEXT value in {z_tab}.{z_col}"));
+                    let z = p.mprintf_s("TEXT value in %s.%s", &pf![z_tab, z_col]);
+                    p.v.load_string(3, &z);
                 }
                 p.v.resolve_label(label_error);
                 integrity_check_result_row(&mut p.v, i_data_cur, mx_col);
@@ -1221,7 +1226,8 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                 sqlite3_expr_if_true(p, exprs[0], addr_ck_ok, SQLITE_JUMPIFNULL);
                 p.v.resolve_label(addr_ck_fault);
                 p.i_self_tab = 0;
-                let z_err = format!("CHECK constraint failed in {}", p.tab(tab).z_name);
+                let z_name_t = p.tab(tab).z_name.clone();
+                let z_err = p.mprintf_s("CHECK constraint failed in %s", &pf![z_name_t]);
                 p.v.load_string(3, &z_err);
                 integrity_check_result_row(&mut p.v, 0, -1);
                 p.v.resolve_label(addr_ck_ok);
@@ -1252,7 +1258,7 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
                     p.v.add_op4_int(OP_Found, i_idx_cur + j, ck_uniq, r1, n_column);
                     let jmp2 = p.v.add_op3(OP_IFindKey, i_idx_cur + j, ck_uniq, r1);
                     p.v.change_p4(-1, p4_index_of(p, ix));
-                    let z_err = format!("index {z_idx} stores an imprecise floating-point value for row ");
+                    let z_err = p.mprintf_s("index %s stores an imprecise floating-point value for row ", &pf![z_idx]);
                     p.v.load_string(3, &z_err);
                     p.v.add_op3(OP_Concat, 7, 3, 3);
                     integrity_check_result_row(&mut p.v, 0, -1);

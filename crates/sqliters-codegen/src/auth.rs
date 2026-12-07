@@ -72,11 +72,13 @@ pub fn sqlite3_auth_read_col(p: &mut Parse, z_tab: &str, z_col: &str, i_db: usiz
         p.z_auth_context.as_deref(),
     );
     if rc == SQLITE_DENY {
-        let mut z = format!("{z_tab}.{z_col}");
+        // auth.c:117-119: sqlite3_mprintf("%s.%s"), sqlite3_mprintf("%s.%z"), sqlite3ErrorMsg("access to %z is prohibited")
+        use sqliters_vdbe::printf::sqlite3_mprintf;
+        let mut z = sqlite3_mprintf(b"%s.%s", &pf![z_tab, z_col]);
         if p.db.a_db.len() > 2 || i_db != 0 {
-            z = format!("{z_db}.{z}");
+            z = sqlite3_mprintf(b"%s.%z", &pf![z_db, z]);
         }
-        p.error_msgf("access to %s is prohibited", &pf![z]);
+        p.error_msgf("access to %z is prohibited", &pf![z]);
         p.rc = SQLITE_AUTH;
     } else if rc != SQLITE_IGNORE && rc != SQLITE_OK {
         sqlite_auth_bad_return_code(p);

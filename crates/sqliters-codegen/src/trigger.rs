@@ -1243,7 +1243,8 @@ fn code_trigger_program(p: &mut Parse, steps: &[TriggerStep], orconf: i32) {
         // part of the trigger step.
         p.e_orconf = if orconf == OE_Default { st.orconf } else { orconf as u8 };
         if let Some(span) = &st.z_span {
-            p.v.add_op4(OP_Trace, 0x7fff_ffff, 1, 0, P4::dynamic(&format!("-- {span}")));
+            let z = p.mprintf_s("-- %s", &pf![span]);
+            p.v.add_op4(OP_Trace, 0x7fff_ffff, 1, 0, P4::dynamic(&z));
         }
         match st.op {
             TK_UPDATE => {
@@ -1322,7 +1323,8 @@ fn code_row_trigger(p: &mut Parse, trigger: TriggerId, tab: TableId, orconf: i32
     crate::select::sqlite3_get_vdbe(p);
     // (VdbeComment "Start: ...")
     if let Some(name) = p.trig(trigger).z_name.clone() {
-        p.v.change_p4(-1, P4::dynamic(&format!("-- TRIGGER {name}")));
+        let z = p.mprintf_s("-- TRIGGER %s", &pf![name]);
+        p.v.change_p4(-1, P4::dynamic(&z));
     }
 
     // If one was specified, code the WHEN clause. If it evaluates to false (or NULL) the

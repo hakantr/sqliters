@@ -255,10 +255,9 @@ pub fn sqlite3_vtab_finish_parse(p: &mut Parse, _end: Option<&Token>) {
         if let Some(end) = _end {
             p.s_name_token.n = end.z - p.s_name_token.z + end.n;
         }
-        let z_stmt = format!(
-            "CREATE VIRTUAL TABLE {}",
-            p.tok_str(&p.s_name_token.clone())
-        );
+        // vtab.c:478: zStmt = sqlite3MPrintf(db, "CREATE VIRTUAL TABLE %T", &pParse->sNameToken)
+        let z_name_tok = p.tok_str(&p.s_name_token.clone()).to_owned();
+        let z_stmt = p.mprintf_s("CREATE VIRTUAL TABLE %T", &pf![z_name_tok]);
 
         // A slot for the record has already been allocated in the schema table. We just need
         // to update that slot with all the information we've collected.
@@ -330,7 +329,7 @@ fn vtab_call_constructor(p: &mut Parse, tab: TableId, module: &VtabModule) -> (i
     // Check that the virtual-table is not already being initialized
     if p.vtab_ctx.contains(&tab) {
         let name = p.tab(tab).z_name.clone();
-        return (SQLITE_LOCKED, Some(format!("vtable constructor called recursively: {name}")));
+        return (SQLITE_LOCKED, Some(p.mprintf_s("vtable constructor called recursively: %s", &pf![name])));
     }
     let z_module_name = p.tab(tab).z_name.clone();
 
@@ -355,14 +354,14 @@ fn vtab_call_constructor(p: &mut Parse, tab: TableId, module: &VtabModule) -> (i
         }
         VtabConnect::Err(rc, z_err) => {
             if z_err.is_empty() {
-                (rc, Some(format!("vtable constructor failed: {z_module_name}")))
+                (rc, Some(p.mprintf_s("vtable constructor failed: %s", &pf![z_module_name])))
             } else {
-                (rc, Some(z_err))
+                (rc, Some(p.mprintf_s("%s", &pf![z_err])))
             }
         }
         VtabConnect::Ok { vtab, declare } => {
             let Some(text) = declare else {
-                return (SQLITE_ERROR, Some(format!("vtable constructor did not declare schema: {z_module_name}")));
+                return (SQLITE_ERROR, Some(p.mprintf_s("vtable constructor did not declare schema: %s", &pf![z_module_name])));
             };
             // sqlite3_declare_vtab(), called by the constructor
             if !sqlite3_declare_vtab(p, tab, &text) {

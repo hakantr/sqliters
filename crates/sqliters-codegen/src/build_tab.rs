@@ -1491,7 +1491,9 @@ pub fn sqlite3_create_index(
         // be distinct from normal automatic index names: "if( IN_SPECIAL_PARSE ) zName[7]++;"
         // turns "sqlite_autoindex..." into "sqlite_butoindex...".
         let prefix = if p.e_parse_mode != PARSE_MODE_NORMAL as u8 { "sqlite_butoindex" } else { "sqlite_autoindex" };
-        z_name = format!("{prefix}_{}_{}", p.tab(tab).z_name, n);
+        let z_t = p.tab(tab).z_name.clone();
+        // build.c:4255: sqlite3MPrintf(db, "sqlite_autoindex_%s_%d", pTab->zName, n) ("butoindex" in a special parse)
+        z_name = p.mprintf_s(if prefix == "sqlite_butoindex" { "sqlite_butoindex_%s_%d" } else { "sqlite_autoindex_%s_%d" }, &pf![z_t, n]);
     }
 
     // Check for authorization to create an index.
@@ -2481,25 +2483,32 @@ fn analysis_load_rows(p: &mut Parse, i_db: usize, rows: &[(String, Option<String
 /// `corruptSchema(pData, azObj, zExtra)` of a checking load: the first error is kept.
 fn corrupt_schema(p: &mut Parse, row: &SchemaRow, z_extra: Option<&str>) {
     let write_schema = p.db.flags & SQLITE_WriteSchema != 0;
-    let Some(ck) = p.init_check.as_mut() else { return };
+    let Some(ck) = p.init_check.as_ref() else { return };
     if ck.err.is_some() {
         // A error message has already been generated. Do not overwrite it
         return;
     }
-    if i32::from(ck.m_init_flags) & INITFLAG_AlterMask != 0 {
+    let m_init_flags = i32::from(ck.m_init_flags);
+    // prepare.c:39-51: sqlite3MPrintf(db, "error in %s %s after %s: %s" / "malformed database schema (%s)" / "%z - %s")
+    let (err, rc) = if m_init_flags & INITFLAG_AlterMask != 0 {
         const AZ_ALTER_TYPE: [&str; 4] = ["rename", "drop column", "add column", "drop constraint"];
-        let k = (i32::from(ck.m_init_flags) & INITFLAG_AlterMask) as usize - 1;
-        ck.err = Some(format!("error in {} {} after {}: {}", row.ty, row.name, AZ_ALTER_TYPE[k], z_extra.unwrap_or("")));
-        ck.rc = crate::sqliteint::SQLITE_ERROR;
+        let k = (m_init_flags & INITFLAG_AlterMask) as usize - 1;
+        let z = p.mprintf_s("error in %s %s after %s: %s", &pf![row.ty, row.name, AZ_ALTER_TYPE[k], z_extra.unwrap_or("")]);
+        (Some(z), crate::sqliteint::SQLITE_ERROR)
     } else if write_schema {
-        ck.rc = SQLITE_CORRUPT;
+        (None, SQLITE_CORRUPT)
     } else {
-        let mut z = format!("malformed database schema ({})", row.name);
+        let mut z = p.vmprintf("malformed database schema (%s)", &pf![row.name]);
         if let Some(x) = z_extra.filter(|x| !x.is_empty()) {
-            z = format!("{z} - {x}");
+            z = p.vmprintf("%z - %s", &pf![z, x]);
         }
-        ck.err = Some(z);
-        ck.rc = SQLITE_CORRUPT;
+        (Some(z.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()), SQLITE_CORRUPT)
+    };
+    if let Some(ck) = p.init_check.as_mut() {
+        if err.is_some() {
+            ck.err = err;
+        }
+        ck.rc = rc;
     }
 }
 

@@ -2290,6 +2290,10 @@ impl<'a> Parse<'a> {
         let z = self.vmprintf(fmt, args);
         self.error_msg_set(z);
     }
+    /// `sqlite3MPrintf(db, zFormat, ...)` as text; the empty text stands for C's NULL after TOOBIG.
+    pub fn mprintf_s(&mut self, fmt: &str, args: &[Value]) -> String {
+        self.vmprintf(fmt, args).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+    }
     /// `sqlite3ErrorMsg(pParse, zFormat, ...)` (util.c:249-273). A `&'static str` is a format without
     /// conversions: one text chunk (printf.c: the literal run is one `sqlite3_str_append`).
     pub fn error_msg(&mut self, msg: impl ErrMsg) {

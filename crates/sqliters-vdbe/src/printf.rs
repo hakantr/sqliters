@@ -45,7 +45,9 @@ impl StrAccum {
     /// `sqlite3StrAccumInit(p, db, zBase, n, mx)`: `n` is the size of the initial buffer `zBase`.
     pub fn new(n_base: usize, mx_alloc: usize) -> StrAccum {
         StrAccum {
-            z_text: Vec::with_capacity(n_base),
+            // (the Rust buffer starts with room for the first small appends; `n_alloc` stays C's
+            // `n`, so no decision of printf.c depends on this capacity)
+            z_text: Vec::with_capacity(n_base.max(48)),
             n_alloc: n_base,
             mx_alloc,
             acc_error: 0,
@@ -214,6 +216,11 @@ impl PfArg for Vec<u8> {
     }
 }
 impl PfArg for Option<String> {
+    fn pf(&self) -> Value {
+        self.as_ref().map_or(Value::Null, |s| s.pf())
+    }
+}
+impl PfArg for Option<Vec<u8>> {
     fn pf(&self) -> Value {
         self.as_ref().map_or(Value::Null, |s| s.pf())
     }
@@ -449,6 +456,14 @@ pub fn sqlite3_vmprintf(fmt: &[u8], args: &[Value], limit_length: usize) -> Resu
     let mut acc = StrAccum::for_vmprintf(limit_length);
     str_vappendf(&mut acc, fmt, args);
     acc.finish()
+}
+
+/// `sqlite3_mprintf(zFormat, ...)` (printf.c:1519-1535): `zBase[70]`, `mxAlloc = SQLITE_MAX_LENGTH`, no
+/// internal conversions; `None` is C's NULL.
+pub fn sqlite3_mprintf(fmt: &[u8], args: &[Value]) -> Option<Vec<u8>> {
+    let mut acc = StrAccum::for_mprintf();
+    str_vappendf(&mut acc, fmt, args);
+    acc.finish().ok()
 }
 
 /// `sqlite3_str_vappendf(pAccum, zFormat, ap)` (printf.c:420-1160): the text rendered into `acc`.

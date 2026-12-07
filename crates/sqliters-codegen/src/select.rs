@@ -1280,8 +1280,10 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                             let r = sqlite3_expr(p, TK_ID, Some(&z_u_name));
                             sqlite3_expr_set_error_offset(p, r, i_err_ofst);
                             new_list = sqlite3_expr_list_append(p, new_list, r);
+                            // select.c:6623: sqlite3MPrintf(db, "..%s", zUName)
+                            let z_e = p.vmprintf("..%s", &pf![z_u_name]).map(|b| String::from_utf8_lossy(&b).into_owned());
                             let x = p.lm(new_list).a.last_mut().expect("item");
-                            x.z_e_name = Some(format!("..{z_u_name}"));
+                            x.z_e_name = z_e;
                             x.e_e_name = ENAME_TAB as u8;
                             x.b_using_term = true;
                         }
@@ -1382,20 +1384,32 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                             || (using.nn() && crate::build::sqlite3_id_list_index(p, using, &z_name) >= 0)
                             || (j < n_col && (p.tab(tab).a_col[j].col_flags & COLFLAG_NOEXPAND as u16) != 0);
                         let in_rename = p.in_rename_object();
+                        // select.c:6724/6735: sqlite3MPrintf(db, "%s.%s.%s" / "%s.%s", ...) (NULL on TOOBIG)
+                        let z_e_mprintf: Option<String> = if (sel_flags & SF_NestedFrom) != 0 && !in_rename {
+                            if nested_from.nn() {
+                                None
+                            } else {
+                                p.vmprintf("%s.%s.%s", &pf![z_schema_name.as_deref().unwrap_or(""), z_tab_name, z_name])
+                                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                            }
+                        } else if long_names {
+                            p.vmprintf("%s.%s", &pf![z_tab_name, z_name]).map(|b| String::from_utf8_lossy(&b).into_owned())
+                        } else {
+                            None
+                        };
                         let x = p.lm(new_list).a.last_mut().expect("item");
                         if (sel_flags & SF_NestedFrom) != 0 && !in_rename {
                             if nested_from.nn() {
                                 x.z_e_name = nested_name;
                             } else {
-                                x.z_e_name =
-                                    Some(format!("{}.{}.{}", z_schema_name.as_deref().unwrap_or(""), z_tab_name, z_name));
+                                x.z_e_name = z_e_mprintf;
                             }
                             x.e_e_name = if j == n_col { ENAME_ROWID as u8 } else { ENAME_TAB as u8 };
                             if b_no_expand {
                                 x.b_no_expand = true;
                             }
                         } else if long_names {
-                            x.z_e_name = Some(format!("{z_tab_name}.{z_name}"));
+                            x.z_e_name = z_e_mprintf;
                             x.e_e_name = ENAME_NAME as u8;
                         } else {
                             x.z_e_name = Some(z_name);
@@ -1521,7 +1535,14 @@ pub fn sqlite3_columns_from_expr_list(p: &mut Parse, e_list: ExprListId) -> Vec<
                 }
             }
             cnt += 1;
-            z_name = format!("{}:{}", &z_name[..n_name], cnt);
+            // select.c: zName = sqlite3MPrintf(db, "%.*z:%u", nName, zName, ++cnt); NULL ends the loop
+            match p.vmprintf("%.*z:%u", &pf![n_name, &z_name[..n_name], cnt]) {
+                Some(b) => z_name = String::from_utf8_lossy(&b).into_owned(),
+                None => {
+                    z_name = String::new();
+                    break;
+                }
+            }
             // (if( cnt>3 ) sqlite3_randomness(sizeof(cnt), &cnt): C switches to random
             // suffixes after the third collision; such a name cannot be referred to.)
         }
@@ -1925,7 +1946,9 @@ pub fn sqlite3_generate_column_names(p: &mut Parse, select: SelectId) {
                 i_col = tab.i_p_key as i32;
             }
             let z_col = if i_col < 0 { "rowid".to_owned() } else { tab.a_col[i_col as usize].z_cn_name.clone() };
-            name = if full_name { format!("{}.{}", tab.z_name, z_col) } else { z_col };
+            // select.c:2312: zName = sqlite3MPrintf(db, "%s.%s", pTab->zName, zCol)
+            let (tn, zc) = (tab.z_name.clone(), z_col);
+            name = if full_name { p.vmprintf("%s.%s", &pf![tn, zc]).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() } else { zc };
         } else {
             name = match z_e_name {
                 None => format!("column{}", i + 1),
