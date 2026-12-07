@@ -316,6 +316,8 @@ pub struct SessionState {
     /// The budget share of every `sessionMalloc64()` allocation that is alive (the guard
     /// gives it back when dropped; `sessionFree()` drops the one of that size).
     guards: Vec<(usize, MemGuard)>,
+    /// `pZeroBlob` (line 1800): the `sqlite3ValueNew()` kept by the first sqlite_stat1 change
+    zero_blob: Option<MemGuard>,
     pub n_max_changeset_size: i64,
     pub tables: Vec<SessionTable>,
 }
@@ -731,6 +733,7 @@ impl SessionState {
             x_table_filter: None,
             n_malloc: 0,
             guards: Vec::new(),
+            zero_blob: None,
             n_max_changeset_size: 0,
             tables: Vec::new(),
         }
@@ -972,6 +975,16 @@ impl SessionState {
         if self.grow_hash(false, ti) != 0 {
             self.rc = SQLITE_NOMEM;
             return;
+        }
+        if self.tables[ti].b_stat1 && self.zero_blob.is_none() {
+            // sqlite3ValueNew(0) (line 1800)
+            match malloc64(std::mem::size_of::<Value>()) {
+                Ok(g) => self.zero_blob = Some(g),
+                Err(rc) => {
+                    self.rc = rc;
+                    return;
+                }
+            }
         }
         let mut stat1;
         let src: &mut dyn RowSource = if self.tables[ti].b_stat1 {

@@ -390,6 +390,16 @@ impl SessionInput {
     }
 }
 
+/// The budget shares of one `sqlite3_value` read by `sessionReadRecord()`: the object
+/// (`sqlite3ValueNew()`, 3647) and, for text and blobs, the copy of the payload
+/// (`sessionValueSetStr()`, 3592). Both are given back where C frees the value
+/// (`sqlite3ValueFree()`), i.e. when the guard is reset or dropped.
+#[derive(Default)]
+pub struct ValueGuard {
+    _obj: Option<sqliters_types::membudget::MemGuard>,
+    _data: Option<sqliters_types::membudget::MemGuard>,
+}
+
 /// `sessionSkipRecord()` (line 3525) is not needed by the code ported so far.
 
 /// `sessionReadRecord()` (line 3592): deserialize a single record from the input into
@@ -401,6 +411,7 @@ pub fn session_read_record(
     n_col: usize,
     ab_pk: Option<&[u8]>,
     ap_out: &mut [Option<Value>],
+    ap_guard: &mut [ValueGuard],
     mut pb_empty: Option<&mut bool>,
 ) -> i32 {
     let mut rc = SQLITE_OK;
@@ -427,7 +438,14 @@ pub fn session_read_record(
                     if let Some(e) = pb_empty.as_deref_mut() {
                         *e = false;
                     }
-                    ap_out[i] = Some(Value::Null);
+                    // apOut[i] = sqlite3ValueNew(0) (3647)
+                    match malloc64(std::mem::size_of::<Value>()) {
+                        Ok(g) => {
+                            ap_guard[i]._obj = Some(g);
+                            ap_out[i] = Some(Value::Null);
+                        }
+                        Err(e) => rc = e,
+                    }
                 }
             }
         }
@@ -441,6 +459,13 @@ pub fn session_read_record(
                     if n_byte < 0 || i64::from(n_byte) > p_in.n_data() as i64 - p_in.i_next as i64 {
                         rc = SQLITE_CORRUPT;
                     } else {
+                        // sessionValueSetStr(): sqlite3_malloc64(nData+1) (3592)
+                        match malloc64(n_byte as usize) {
+                            Ok(g) => ap_guard[i]._data = Some(g),
+                            Err(e) => rc = e,
+                        }
+                    }
+                    if rc == SQLITE_OK {
                         let data = p_in.buf[p_in.i_next..p_in.i_next + n_byte as usize].to_vec();
                         ap_out[i] = Some(if e_type == SQLITE_TEXT {
                             match String::from_utf8(data) {
@@ -564,6 +589,8 @@ pub struct ChangesetIter {
     pub ab_pk: Vec<u8>,
     /// `apValue[]`: `2*nCol` values, old.* then new.*; `None` is an undefined value
     pub ap_value: Vec<Option<Value>>,
+    /// The budget shares of the values in `ap_value` (same length)
+    ap_guard: Vec<ValueGuard>,
     /// `tblhdr` (line 100): the buffer C keeps `apValue[]`, `abPK` and `zTab` in. The pointer
     /// part is zeroed; the PK flags and the name are copied into it as in C (3837-3843).
     tblhdr: SessionBuffer,
@@ -607,6 +634,7 @@ impl ChangesetIter {
             z_tab: None,
             ab_pk: Vec::new(),
             ap_value: Vec::new(),
+            ap_guard: Vec::new(),
             tblhdr: SessionBuffer::new(),
             b_patchset: false,
             b_invert,
@@ -625,6 +653,7 @@ impl ChangesetIter {
 
     /// `sessionRetryIterInit()` (5302): `sessionBufferGrow(&pRet->tblhdr, 2*nCol*sizeof(sqlite3_value*))`
     pub fn grow_tblhdr_for_retry(&mut self, n_col: usize) -> i32 {
+        self.ap_guard = (0..2 * n_col).map(|_| ValueGuard::default()).collect();
         let mut rc = SQLITE_OK;
         let n_byte = 2 * n_col * std::mem::size_of::<usize>();
         if !self.tblhdr.grow(n_byte as i64, &mut rc) {
@@ -684,6 +713,7 @@ impl ChangesetIter {
             self.z_tab = Some(String::from_utf8_lossy(name).into_owned());
             self.in_.i_next += n_copy;
             self.ap_value = vec![None; self.n_col * 2];
+            self.ap_guard = (0..self.n_col * 2).map(|_| ValueGuard::default()).collect();
         }
         self.rc = rc;
         rc
@@ -699,6 +729,9 @@ impl ChangesetIter {
         // Free the current contents of p->apValue[], if any.
         for v in self.ap_value.iter_mut() {
             *v = None;
+        }
+        for g in self.ap_guard.iter_mut() {
+            *g = ValueGuard::default();
         }
         // Make sure the buffer contains at least 2 bytes of input data, or all remaining data
         // if there are less than 2 bytes available.
@@ -781,6 +814,7 @@ impl ChangesetIter {
                     n_col,
                     ab_pk.as_deref(),
                     &mut self.ap_value[old_off..old_off + n_col],
+                    &mut self.ap_guard[old_off..old_off + n_col],
                     None,
                 );
                 if self.rc != SQLITE_OK {
@@ -791,7 +825,14 @@ impl ChangesetIter {
             if self.op != SQLITE_DELETE {
                 let mut empty = false;
                 let pe = if track_empty { Some(&mut empty) } else { None };
-                self.rc = session_read_record(&mut self.in_, n_col, None, &mut self.ap_value[new_off..new_off + n_col], pe);
+                self.rc = session_read_record(
+                    &mut self.in_,
+                    n_col,
+                    None,
+                    &mut self.ap_value[new_off..new_off + n_col],
+                    &mut self.ap_guard[new_off..new_off + n_col],
+                    pe,
+                );
                 if self.rc != SQLITE_OK {
                     return self.rc;
                 }
@@ -935,7 +976,7 @@ pub fn session_changeset_invert(p_input: &mut SessionInput, mut x_output: Option
     let mut n_col = 0usize;
     let mut s_pk = SessionBuffer::new();
     // `apVal` (line 4228): allocated by the first UPDATE of a table, freed at the next header.
-    let mut ap_val: Option<(Vec<Option<Value>>, sqliters_types::membudget::MemGuard)> = None;
+    let mut ap_val: Option<(Vec<Option<Value>>, sqliters_types::membudget::MemGuard, Vec<ValueGuard>)> = None;
     let mut rc;
     'outer: loop {
         // Test for EOF.
@@ -992,7 +1033,7 @@ pub fn session_changeset_invert(p_input: &mut SessionInput, mut x_output: Option
                 // sqlite3_malloc64(sizeof(apVal[0])*nCol*2) (line 4307)
                 if ap_val.is_none() {
                     match malloc64(std::mem::size_of::<usize>() * n_col * 2) {
-                        Ok(g) => ap_val = Some((vec![None; n_col * 2], g)),
+                        Ok(g) => ap_val = Some((vec![None; n_col * 2], g, (0..n_col * 2).map(|_| ValueGuard::default()).collect())),
                         Err(e) => {
                             rc = e;
                             break 'outer;
@@ -1000,15 +1041,15 @@ pub fn session_changeset_invert(p_input: &mut SessionInput, mut x_output: Option
                     }
                 }
                 let ab_pk: &[u8] = &s_pk;
-                let ap_val = &mut ap_val.as_mut().expect("apVal").0;
+                let (ap_val, _, ap_guard) = ap_val.as_mut().expect("apVal");
                 // Write the header for the new UPDATE change. Same as the original.
                 append_byte(&mut s_out, e_type, &mut rc);
                 append_byte(&mut s_out, p_input.buf[p_input.i_next + 1], &mut rc);
                 // Read the old.* and new.* records for the update change.
                 p_input.i_next += 2;
-                rc = session_read_record(p_input, n_col, None, &mut ap_val[..n_col], None);
+                rc = session_read_record(p_input, n_col, None, &mut ap_val[..n_col], &mut ap_guard[..n_col], None);
                 if rc == SQLITE_OK {
-                    rc = session_read_record(p_input, n_col, None, &mut ap_val[n_col..], None);
+                    rc = session_read_record(p_input, n_col, None, &mut ap_val[n_col..], &mut ap_guard[n_col..], None);
                 }
                 // Write the new old.* record: the PK columns from the original old.* record,
                 // and the other values from the original new.* record.
@@ -1023,10 +1064,15 @@ pub fn session_changeset_invert(p_input: &mut SessionInput, mut x_output: Option
                         let v = if ab_pk[i_col] != 0 { None } else { ap_val[i_col].as_ref() };
                         append_value(&mut s_out, v, &mut rc);
                     }
-                    if rc != SQLITE_OK {
-                        break 'outer;
-                    }
-                } else {
+                }
+                // for(iCol=0; iCol<nCol*2; iCol++) sqlite3ValueFree(apVal[iCol]); memset(...)
+                for v in ap_val.iter_mut() {
+                    *v = None;
+                }
+                for g in ap_guard.iter_mut() {
+                    *g = ValueGuard::default();
+                }
+                if rc != SQLITE_OK {
                     break 'outer;
                 }
             }
@@ -1129,7 +1175,7 @@ mod tests {
     fn iterates_a_changeset() {
         let _g = limit_guard();
         let c = sample();
-        let mut it = ChangesetIter::start_bytes(&c);
+        let mut it = ChangesetIter::start_bytes(&c).expect("iterator");
         assert_eq!(it.next(), SQLITE_ROW);
         assert_eq!(it.op(), ("t1", 2, SQLITE_INSERT, false));
         assert_eq!(it.new_value(1).unwrap(), Some(&Value::Text("a".into())));
