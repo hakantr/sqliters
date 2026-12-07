@@ -8,7 +8,7 @@ pub const SQLITE_VERSION: &str = "3.55.0";
 pub const SQLITE_VERSION_NUMBER: u32 = 3_055_000;
 
 /// Canonical Fossil check-in identifier from `sqlite/manifest.uuid`.
-pub const SQLITE_SOURCE_ID: &str = "2026-12-07 00:13:51 49390d534d319afa518491282a688640e65ef61649772cf2eb89979acb31ad75 (sqliters)";
+pub const SQLITE_SOURCE_ID: &str = "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985 (sqliters)";
 
 /// 16-byte magic header at offset 0 of every SQLite 3 database file.
 pub const SQLITE_FILE_HEADER: &[u8; 16] = b"SQLite format 3\0";

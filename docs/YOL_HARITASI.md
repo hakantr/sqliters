@@ -244,6 +244,10 @@ Değişen satır sayısıyla `src/` dosyaları:
     - `--rbu` configure bayrağı (95b400a).
   - **Geçerli değil:** a61a2b0, ad9465d (uyarılar); f83cc78 (OMIT_CTES/OMIT_FLOATING_POINT derlemeleri; o seçenekler port'ta feature değil); b697ee7, 6d2324c (test düzenlemeleri, yeni testler koşuyla gelir).
   - **Durum (R20, birleştirme `271889f`):** çekirdek 64c6b83, fd27955, 0d8421c (5d539c2); f287777 port'ta vardı (10MB `debug_assert` eklendi); CLI c81af0a (da17095); FTS5 8f1b2bc ve recover 502f757 (ad0a8d0); 18fddd4 geçerli değil (fts5_hash'in `nAlloc` payı Rust'ta gözlenmiyor); 4682786 ve e48c8ca özellik gelince (`.expert` ve zipfile port'ta yok, K-01). values, insert4, shell2 ve hook-14.x C ile eşit; hook'ta kalan 3.x ve 5.2.1 Y-13 işiydi (R23, 2c770c75).
+- [x] **F2.13 Trunk `b5cfd9aa` → `65ceee7c` (3 commit, 2026-12-07, d27 öncesi).** Sınıflar: port'ta var / port edilecek / özellik gelince / geçerli değil.
+  - 65ceee7 3.55.0 sürüm check-in'i: yalnız kaynak kimliği değişti; `SQLITE_SOURCE_ID` ve FTS5 sürüm dizesi güncellendi.
+  - a8226b4 `SQLITE_DBCONFIG_FP_DIGITS` belgesi: geçerli değil (kod değişikliği yok).
+  - e4c80d3 vec1'de RDTSCP denetimi (vec1.c, vec1config.test): özellik gelince (F4.10).
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`
