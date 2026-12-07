@@ -3926,16 +3926,19 @@ impl Vdbe {
                     self.pc = pc as i32;
                     if op.p1 != 0 {
                         // p->rc = pOp->p1: the error of the program
-                        // `sqlite3VdbeError()` / `sqlite3MPrintf()` run `sqlite3VMPrintf()`: a StrAccum
-                        // with `zBase[70]` and `mxAlloc = aLimit[SQLITE_LIMIT_LENGTH]` (printf.c:1460-1488).
-                        // A message that does not fit leaves `p->zErrMsg` NULL (vdbe.c:1391-1411).
-                        let mx = usize::try_from(limit_length).unwrap_or(0);
-                        let vm_printf = |parts: &[&[u8]]| -> Vec<u8> {
-                            let mut acc = crate::printf::StrAccum::new(70, mx);
-                            for part in parts {
-                                acc.append(part);
+                        // `sqlite3VdbeError(p, "%s", z)` is `sqlite3VMPrintf()`: a StrAccum with `zBase[70]`
+                        // and `mxAlloc = aLimit[SQLITE_LIMIT_LENGTH]`, one append of the whole text
+                        // (printf.c:1460-1488, 1280-1302): from 70 bytes on, a text of `mxAlloc` bytes or
+                        // more is TOOBIG and `p->zErrMsg` stays NULL (vdbe.c:1391-1411). (The constraint
+                        // branch builds its text with `%z`, which reuses an allocation whose size is the
+                        // allocator's: the band of docs/tasarim/uzunluk-siniri.md.)
+                        let vm_printf_s = |z: &[u8]| -> Vec<u8> {
+                            // (a single append: `szNew = N+1 > mxAlloc` is TOOBIG, `zErrMsg` NULL)
+                            if z.len() >= 70 && crate::printf::str_accum_first_append_too_big(70, z.len(), usize::try_from(limit_length).unwrap_or(0)) {
+                                Vec::new()
+                            } else {
+                                z.to_vec()
                             }
-                            acc.finish().unwrap_or_default()
                         };
                         let msg = if op.p3 > 0 && !op.p4.is_used() {
                             let m = &self.a_mem[op.p3 as usize];
@@ -3945,20 +3948,16 @@ impl Vdbe {
                             }
                             // sqlite3ValueText requests UTF-8 before reporting the error.
                             t.change_encoding(sqliters_types::TextEncoding::Utf8 as u8);
-                            String::from_utf8_lossy(&vm_printf(&[&t.z])).into_owned()
+                            String::from_utf8_lossy(&vm_printf_s(&t.z)).into_owned()
                         } else if op.p5 != 0 {
                             const AZ: [&str; 4] = ["NOT NULL", "UNIQUE", "CHECK", "FOREIGN KEY"];
-                            let az = AZ[(op.p5 as usize - 1).min(3)].as_bytes();
-                            let head = vm_printf(&[az, b" constraint failed"]);
-                            match p4_text(&op.p4) {
-                                // sqlite3MPrintf(db, "%z: %s", p->zErrMsg, pOp->p4.z)
-                                Some(z) if !head.is_empty() => String::from_utf8_lossy(&vm_printf(&[&head, b": ", z])).into_owned(),
-                                Some(_) => String::new(),
-                                None => String::from_utf8_lossy(&head).into_owned(),
+                            let mut s = format!("{} constraint failed", AZ[(op.p5 as usize - 1).min(3)]);
+                            if let Some(z) = p4_text(&op.p4) {
+                                s = format!("{s}: {}", String::from_utf8_lossy(z));
                             }
+                            s
                         } else {
-                            let z = p4_text(&op.p4).unwrap_or(&[]);
-                            String::from_utf8_lossy(&vm_printf(&[z])).into_owned()
+                            p4_text(&op.p4).map(|z| String::from_utf8_lossy(&vm_printf_s(z)).into_owned()).unwrap_or_default()
                         };
                         let code = (op.p1 & 0xff) as u8;
                         let ec = error_code_of(code);

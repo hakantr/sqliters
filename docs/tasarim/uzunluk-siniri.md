@@ -1,6 +1,6 @@
 # SQLITE_LIMIT_LENGTH: karar noktaları envanteri, C/Rust ölçümü ve `limit-uzunluk-ayirici` bandı
 
-Durum: 9. tur (`btree-esit`). Kullanıcı kararı (2026-12-07, `docs/DURUM.md`): yeni sapma türü `limit-uzunluk-ayirici`; C kuralının ayırıcıdan
+Durum: 10. tur (`btree-esit`; envanter kapatıldı, bkz. §8). Kullanıcı kararı (2026-12-07, `docs/DURUM.md`): yeni sapma türü `limit-uzunluk-ayirici`; C kuralının ayırıcıdan
 bağımsız her kısmı port edilir, yalnız ayırıcı-bağımlı bant taklit edilmez (hayalet bayt yasak).
 
 ## 1. Mekanik envanter
@@ -36,17 +36,17 @@ Sınıflar: **D** = deterministik, tam port edilmeli; **A** = ayırıcı-bağım
 | 17 | `sqlite3VdbeMemSetStr`/`SetText` | vdbemem.c:1331-1358, 1442-1451 | `nByte>aLimit[LENGTH]` → TOOBIG | D | eşit |
 | 18 | `sqlite3VdbeMemTooBig` | vdbemem.c:1168-1174 | `n(+nZero)>aLimit[LENGTH]` | D | eşit |
 | 19 | `sqlite3NestedParse` metni | build.c:312-323 | `sqlite3VMPrintf` (zBase 70, mx=L) sıfır dönerse `rc=TOOBIG` | **A** (kanıt §4) | **bant**; Rust metni hiç sınırlamıyor |
-| 20 | `sqlite3UniqueConstraint` ileti | build.c:5636 | `errMsg` StrAccum mx=L | D+A | uygulanmadı: ileti uzunluğu L'den küçük kalmadıkça görünmez (ölçülmedi) |
+| 20 | `sqlite3UniqueConstraint` ileti; `sqlite3RowidConstraint`, NOT NULL iletisi (`sqlite3MPrintf "%s.%s"`); OP_Halt iletisi | build.c:5628-5654, 5669-5680; insert.c:2058; vdbe.c:1391-1411 | `errMsg` StrAccum nAlloc=0, mx=L; `sqlite3VMPrintf` zBase[70], mx=L; sığmayan ileti `zErrMsg=NULL` ("constraint failed") | D (ilk Enlarge zBase 70'te belirli; son ekleme tek parça) | **düzeltildi** (10. tur, §8) |
 | 21 | sonuç yazma | vdbeapi.c:405-440 (`setResultStrOrError`), 449-467, 691-693 (`result_zeroblob64`), 717-723 | `n>aLimit[LENGTH]` → TOOBIG | D | eşit |
 | 22 | bind | vdbeapi.c:1810 (`bindText`), 2038 (`bind_zeroblob64`) | `nData>aLimit[LENGTH]` → TOOBIG | D | eşit (`.parameter set`) |
 | 23 | OP_String8 | vdbe.c:1486-1501 | `p1>aLimit[LENGTH]` → too_big | D | eşit |
 | 24 | OP_MakeRecord | vdbe.c:3863 | `nByte+nZero>aLimit[LENGTH]` → too_big | D | eşit (insert-* ölçüldü) |
 | 25 | OP_Column / `vdbeColumnFromOverflow` | vdbe.c:756, 3352, 3395 | `len>aLimit[LENGTH]` → TOOBIG | D | eşit |
-| 26 | OP_Rowid? (`n>aLimit`) | vdbe.c:6347 | `n>(u32)aLimit[LENGTH]` | D | ölçülmedi |
+| 26 | OP_RowData | vdbe.c:6347 | `n>(u32)aLimit[LENGTH]` → too_big | D | eşit (10. tur ölçüldü, §8) |
 | 27 | `sqlite3_limit` | main.c:3076-3104 | LENGTH alt sınır `SQLITE_MIN_LENGTH`=30 | D | eşit (limit.test) |
 | 28 | SQL uzunluğu | prepare.c:808, tokenize.c:649 (`SQLITE_LIMIT_SQL_LENGTH`) | `nBytes>mxSqlLen` → "statement too long" | D | eşit (ölçüldü) |
 | 29 | VDBE `halt` TOOBIG | vdbeaux.c:3394-3442 | TOOBIG geri almayı atlar (salt-okunur) | D | `take_length_limit_hit` yolu var |
-| 30 | uzantılar | fileio.c:243-262 (`readfile`), base64/base85.c:231/291 (`SQLITE_LIMIT_LENGTH` kullanır), spellfix.c:2495/2809, amatch.c:1327, fts3_expr.c:790/876/1076 | kendi kuralları, `StrAccum` yok | D | ölçülmedi (uzantı betikleri gerekir) |
+| 30 | uzantılar | fileio.c:243-262 (`readfile`), base64/base85.c:231/291 (`SQLITE_LIMIT_LENGTH` kullanır), spellfix.c:2495/2809, amatch.c:1327, fts3_expr.c:790/876/1076 | kendi kuralları, `StrAccum` yok | D | eşit (10. tur ölçüldü, §8); spellfix/amatch yok, fts3_expr TOOBIG ifade derinliğidir (uzunluk değil) |
 | 31 | `sqlite3_str_*` C API | printf.c:1471 (`sqlite3_str_new`), vdbeapi.c:783-789 | yalnız C'den erişilir (CLI'dan değil) | D+A | CLI'dan sınanamaz; kural #1-2 ile aynı kod |
 | 32 | CLI | shell.c.in | `StrAccum` kullanmaz; `ShellText` kendi kuralı | - | n/a |
 
@@ -142,6 +142,39 @@ Yani: Y-29'un bildirdiği iki fark (printf T==L; json_group_object) Tcl'de gör�
 ## 7. Y-29 iş kalemleri (bu turdan sonra)
 
 1. (kapalı) printf T≥L / `%0Nd` / `%N.1f` D kuralları, `quote(blob)`, `json_group_object` NULL penceresi.
-2. (açık, düşük) `sqlite3NestedParse` metni parçalı biçimlenerek D kuralının (ilk Enlarge ön eki ≥ L) yazılması; ardından #20 (`sqlite3UniqueConstraint` iletisi, `build.c:5636`).
-3. (açık, ölçüm) vdbe.c:6347 (#26), uzantılar (#30) için betik taraması.
+2. (açık, düşük) `sqlite3NestedParse` metni parçalı biçimlenerek D kuralının (ilk Enlarge) yazılması: 35 çağrı noktası önceden biçimlenmiş `String` veriyor; parça dizisi API'si gerekir (bkz. §8.4).
+3. (kapalı, 10. tur) #20, #26, #30: §8.
 4. Skaler JSON işlevlerinde `jsonStringGrow` sınırı (şimdi sonuç denetimiyle eşit; yalnız T∈{L+1,L+2} pencerelerinde C ile hata farkı olmadığı 59 aile taramasıyla doğrulandı).
+
+## 8. 10. tur: kalan noktaların ölçümü ve kapanış
+
+Düzenek (scratch `ref-s/`): `u2.py` (UNIQUE/PRIMARY KEY WITHOUT ROWID/ifade indeksi/NOT NULL; ad uzunluğu 8/20/35, 1/2/4 anahtar sütunu; L=30..329 tek oturumda; lookaside varsayılan ve `0 0`; stdout+stderr birleşik), `r1.py` (OP_RowData), `ext1.py` (uzantılar; C: `sqlite3_ext`).
+
+### 8.1 Bulgular
+
+- **OP_RowData (#26, vdbe.c:6347):** xfer en iyilemesinde BINARY olmayan indeks (`COLLATE NOCASE`) OP_RowData yolunu kullanır (insert.c:3506; OP_RowData ancak PREUPDATE_HOOK derlemesinde tabloda da, insert.c:3444). Payload n ∈ [L-14, L+5], L ∈ {100,300,1000}, lookaside iki ayar: **fark 0** (C ve Rust n=97'den itibaren "string or blob too big").
+- **Uzantılar (#30):** base64/base85 (encode/decode, ext/misc/base64.c:231, base85.c:291), `readfile` (fileio.c:243-262), FTS5 `highlight`/`snippet`/sütun okuma (sonuç `sqlite3_result_text`: #21), T ∈ [L-4, L+4], L ∈ {100,200,500,1000}, lookaside iki ayar: **576 durum, fark 0**. R-Tree ve FTS5 kendi `Fts5Buffer`/düğüm tamponlarında `SQLITE_LIMIT_LENGTH` kullanmaz; fts3_expr.c:790/876/1076'daki TOOBIG ifade derinliğidir (uzunluk değil); amatch/spellfix/session Rust'ta yok.
+- **İleti uzunluğu (#20):** C'de bağlantı hata iletisi `sqlite3ValueSetStr` ile (vdbemem.c:1331-1358) L altında saklanır; uzun ileti saklanmaz ve `sqlite3_errmsg()` hata kodunun metnini ("constraint failed") verir. Bu kural Rust'ta `ConnectionShared::c_errmsg` olarak vardı ama `Connection::execute_batch/query/query_row` (CLI'nin düz deyim yolu) uygulamıyordu: **düzeltildi** (D). Örnek: UNIQUE iletisi "UNIQUE constraint failed: <3 sütun>" 96 bayt, L=80: C "constraint failed", Rust (eski) tam metin.
+- **StrAccum'un D kısmı gerçekte yalnız ilk ektir:** `sqlite3UniqueConstraint`/`sqlite3RowidConstraint`/NOT NULL iletisi/OP_Halt `sqlite3VdbeError("%s")` ilk `append`'de `nChar+N>=nAlloc` ise Enlarge çağırır ve `szNew=N+1>mxAlloc` reddeder (printf.c:1233-1250); sonraki Enlarge'lar `nAlloc=sqlite3DbMallocSize()` (lookaside yuvası 128 B ya da `malloc_usable_size`, printf.c:1256) yüzünden atlanabilir. R18'in `nAlloc=szNew` modeli bu üç yerde varsayılan lookaside'ta C'den **fazla** reddederdi (deneyle görüldü: L=30..41'de C "constraint failed", model "UNIQUE constraint failed"); bu yüzden yalnız ilk-ek kuralı yazıldı (`printf::str_accum_first_append_too_big`).
+- `%z` iyileştirmesi (printf.c:858-870): `sqlite3MPrintf("%z: %s", zErrMsg, p4)` zErrMsg'in ayırmasını yeniden kullanır, `nAlloc=sqlite3DbMallocSize(zErrMsg)`: OP_Halt'ın kısıt iletisi (vdbe.c:1405-1409) tümüyle **A** (bant).
+
+### 8.2 Yapılan düzeltmeler (D)
+
+| Nokta | C | Rust |
+|---|---|---|
+| bağlantı hata iletisi > L saklanmaz | vdbemem.c:1331-1358 | `execute_batch/query/query_row` → `c_errmsg` |
+| OP_Halt `"%s"` (p3 ya da p4 iletisi) | vdbe.c:1391-1411, printf.c:1233-1250, zBase 70 | `vm_printf_s` (T ≥ 70 ve T ≥ L → boş ileti) |
+| `sqlite3UniqueConstraint` | build.c:5628-5654; printf.c:140 | ilk ek (tablo adı) ≥ L → P4 yok **ve** `sqlite3ErrorToParser(TOOBIG)`: prepare "string or blob too big" |
+| `sqlite3RowidConstraint`, NOT NULL iletisi | build.c:5669-5680, insert.c:2058; printf.c:140 | zBase 70'te ilk ek ≥ max(70,L) → P4 yok ve aynı parse hatası |
+
+### 8.3 Bant (değişmedi, yalnız ayırıcı bağımlı)
+
+printf T==L ailesi (§3), OP_Halt kısıt iletisi (`%z` yeniden kullanımı), çok parçalı ileti ekleri (anahtar sütunu sayısı ≥ 2), `-lookaside 0 0` ve lookaside açıkken `nAlloc` farkı. Bu satırlar `u2.py` taramasında kalan farkların tümünü açıklar (bkz. 8.5).
+
+### 8.4 Kapatılamayan: `sqlite3NestedParse` D kısmı
+
+Deterministik kural (zBase 70'te ilk ek ≥ max(70,L) ise TOOBIG) için 35 çağrı noktasının ilk `append` parçasının bilinmesi gerekir; port `ddl.rs:62` önceden biçimlenmiş `String` alıyor. Parça dizisi API'si (`Part::Lit/Str/Q`) ayrı bir iş olarak bırakıldı; L<175 DDL'ine sınırlı etki (§4), Tcl testi etkilenmiyor.
+
+### 8.5 Doğrulama
+
+`u2.py` (16254 durum; L=30..329): düzeltmelerden sonra kalan fark yalnızca band: (a) varsayılan lookaside'ta yalnız ad=35, 4 anahtar sütunu, L=36..155 ve 184 (ileti 158 bayt; ikinci Enlarge lookaside yuvasını (128) aşınca C prepare'da TOOBIG verir, Rust çalışma anında "constraint failed"; `nAlloc` yuva boyutudur); (b) `-lookaside 0 0`'da `malloc_usable_size` yuvarlaması: T==L civarında tek L'lik farklar ve küçük L'de çok parçalı iletiler. Hiçbiri `nAlloc=szNew` varsayımının dışında bir neden taşımaz.

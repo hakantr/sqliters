@@ -22,6 +22,16 @@ Taban `5414f6e0` (`tek-c-yolu`, referans b5cfd9aa).
 | e48c8ca zipfile | özellik gelince | zipfile modülü yok (C CLI ile aynı "no such table: zipfile" yalnız güvenli kip/kurulumda; modül portu yok) |
 
 
+## 10. tur: uzunluk sınırı envanterinin kapanışı
+
+- Ayrıntı ve tablolar: `docs/tasarim/uzunluk-siniri.md` §8. Özet:
+  - #26 (OP_RowData) ve #30 (base64/base85/readfile/FTS5 highlight-snippet-sütun): ölçüldü, fark 0 (576 + 120 durum).
+  - #20: bağlantı hata iletisi > L saklanmaz (`c_errmsg`) kuralı `execute_batch/query/query_row` yollarına eklendi (lib.rs, 3 küçük yer); UNIQUE/rowid/NOT NULL iletisi ve OP_Halt `"%s"` için StrAccum'un D kısmı (yalnız ilk ek, zBase 70 / nAlloc 0) + printf.c:140 `sqlite3ErrorToParser(TOOBIG)` yazıldı (`printf::str_accum_first_append_too_big`, `build::sqlite3_error_to_parser_toobig`).
+  - R18'in `nAlloc=szNew` modeli bu yerlerde varsayılan lookaside'ta C'den fazla reddettiği için kullanılmadı.
+  - Kalan: `sqlite3NestedParse` D kısmı (parça dizisi API'si gerekir, 35 çağrı noktası), `select.c:2312/6735`, `auth.c:117` `%s.%s` iletileri ölçülmedi.
+- **Y-38:** Tcl düzeneği `create_collation` reddini artık bağlantı hata durumuna yazıyor (`record_collation_failure`, harness.rs). Çekirdek API'nin kendisi hata durumu tutmuyor (durum düzenekte); Y-13 bölünmesinden sonra gerekirse çekirdeğe taşınır.
+- Not: commit `ad0a8d0c` bu işin ilk (derlenmemiş) taslağını da içeriyor; son hâl sonraki commit'tedir.
+
 # 9. tur (Y-13 envanteri, uzunluk sınırı, adres bağımlı testler)
 
 Bu bölümü koordinatör R18'in raporundan yazdı: ajanın yazma araçları sınıflandırıcı hatasıyla düştü.

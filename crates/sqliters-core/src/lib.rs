@@ -4733,8 +4733,10 @@ impl Connection {
                 Ok(())
             })();
             let fin_res = stmt.finalize_in_session(&self.shared, session.inner_mut());
-            step_res?;
-            fin_res?;
+            // sqlite3ErrorWithMsg()/sqlite3VdbeTransferError(): the message is stored with
+            // sqlite3ValueSetStr() under SQLITE_LIMIT_LENGTH (main.c; vdbemem.c:1331-1358)
+            step_res.map_err(|e| self.shared.c_errmsg(e))?;
+            fin_res.map_err(|e| self.shared.c_errmsg(e))?;
             if next_tail_len == cur_len {
                 break;
             }
@@ -4763,8 +4765,8 @@ impl Connection {
             })
         })();
         let fin_res = stmt.finalize_in_session(&self.shared, session.inner_mut());
-        let out = res?;
-        fin_res?;
+        let out = res.map_err(|e| self.shared.c_errmsg(e))?;
+        fin_res.map_err(|e| self.shared.c_errmsg(e))?;
         Ok(out)
     }
 
@@ -4782,8 +4784,8 @@ impl Connection {
             }
         })();
         let fin_res = stmt.finalize_in_session(&self.shared, session.inner_mut());
-        let out = res?;
-        fin_res?;
+        let out = res.map_err(|e| self.shared.c_errmsg(e))?;
+        fin_res.map_err(|e| self.shared.c_errmsg(e))?;
         Ok(out)
     }
 

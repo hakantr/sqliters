@@ -1082,9 +1082,13 @@ pub fn sqlite3_generate_constraint_checks(
                         if on_error == OE_Abort {
                             sqlite3_may_abort(p);
                         }
-                        let msg = format!("{}.{}", p.tab(tab).z_name, p.tab(tab).a_col[i as usize].z_cn_name);
+                        // insert.c:2058: sqlite3MPrintf(db, "%s.%s", pTab->zName, pCol->zCnName)
+                        let msg = crate::build::sqlite3_mprintf_s_dot_s(p, &p.tab(tab).z_name, &p.tab(tab).a_col[i as usize].z_cn_name);
+                        if msg.is_none() {
+                            crate::build::sqlite3_error_to_parser_toobig(p);
+                        }
                         p.v.add_op3(OP_HaltIfNull, SQLITE_CONSTRAINT_NOTNULL, on_error, i_reg);
-                        p.v.append_p4(P4::dynamic(&msg));
+                        p.v.append_p4(msg.map_or(P4::NotUsed, P4::Dynamic));
                         p.v.change_p5(P5_ConstraintNotNull as u16);
                     }
                     _ => {

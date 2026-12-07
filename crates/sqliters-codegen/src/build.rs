@@ -619,51 +619,80 @@ pub fn sqlite3_halt_constraint(p: &mut Parse, err_code: i32, on_error: i32, p4: 
 /// `sqlite3UniqueConstraint(pParse, onError, pIdx)`: code an OP_Halt due to UNIQUE or
 /// PRIMARY KEY constraint violation.
 pub fn sqlite3_unique_constraint(p: &mut Parse, on_error: i32, idx: IndexId) {
-    use sqliters_vdbe::printf::StrAccum;
     let tab = p.idx(idx).p_table;
-    // build.c:5628: sqlite3StrAccumInit(&errMsg, db, 0, 0, aLimit[SQLITE_LIMIT_LENGTH])
+    // build.c:5628: sqlite3StrAccumInit(&errMsg, db, 0, 0, aLimit[SQLITE_LIMIT_LENGTH]); the first
+    // append of a key-column index is the table name (build.c:5642), the one of an expression index
+    // the 7 bytes "index '" (always below SQLITE_MIN_LENGTH)
     let mx = usize::try_from(p.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0);
-    let z_err: Option<Vec<u8>> = if p.idx(idx).a_col_expr.nn() {
-        // sqlite3_str_appendf(&errMsg, "index '%q'", pIdx->zName)
-        sqliters_vdbe::printf::sqlite_printf_limited(
-            b"index '%q'",
-            &[sqliters_types::Value::Text(p.idx(idx).z_name.clone().into())],
-            mx,
-        )
-        .ok()
+    let mut err = String::new();
+    if p.idx(idx).a_col_expr.nn() {
+        err.push_str(&format!("index '{}'", p.idx(idx).z_name));
     } else {
-        let mut acc = StrAccum::new(0, mx);
         for j in 0..p.idx(idx).n_key_col as usize {
             let c = p.idx(idx).ai_column[j] as usize;
             if j != 0 {
-                acc.append(b", ");
+                err.push_str(", ");
             }
-            acc.append(p.tab(tab).z_name.as_bytes());
-            acc.append(b".");
-            acc.append(p.tab(tab).a_col[c].z_cn_name.as_bytes());
+            err.push_str(&p.tab(tab).z_name);
+            err.push('.');
+            err.push_str(&p.tab(tab).a_col[c].z_cn_name);
         }
-        acc.finish()
-    };
+    }
     // build.c:5650: sqlite3StrAccumFinish() is NULL after SQLITE_TOOBIG, so OP_Halt has no P4 text
-    let p4 = match z_err {
-        Some(z) => P4::Dynamic(z),
-        None => P4::NotUsed,
+    let first_len = if p.idx(idx).a_col_expr.nn() { 7 } else { p.tab(tab).z_name.len() };
+    let p4 = if sqliters_vdbe::printf::str_accum_first_append_too_big(0, first_len, mx) {
+        sqlite3_error_to_parser_toobig(p);
+        P4::NotUsed
+    } else {
+        P4::dynamic(&err)
     };
     let code = if p.idx(idx).is_primary_key() { SQLITE_CONSTRAINT_PRIMARYKEY } else { SQLITE_CONSTRAINT_UNIQUE };
     sqlite3_halt_constraint(p, code, on_error, p4, P5_ConstraintUnique);
 }
 
+/// `sqlite3ErrorToParser(db, SQLITE_TOOBIG)` (util.c:280-286), called by `sqlite3StrAccumSetError()`
+/// (printf.c:140): a StrAccum rejected while the connection is parsing fails the parse.
+pub fn sqlite3_error_to_parser_toobig(p: &mut Parse) {
+    p.rc = SQLITE_TOOBIG;
+    p.n_err += 1;
+}
+
+/// `sqlite3MPrintf(db, "%s.%s", z1, z2)`: `sqlite3VMPrintf()` runs a StrAccum with `zBase[70]` and
+/// `mxAlloc = aLimit[SQLITE_LIMIT_LENGTH]` (printf.c:1460-1488); `None` when the first append is
+/// rejected (`SQLITE_TOOBIG`; see `str_accum_first_append_too_big`).
+pub fn sqlite3_mprintf_s_dot_s(p: &Parse, z1: &str, z2: &str) -> Option<Vec<u8>> {
+    let mx = usize::try_from(p.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0);
+    if sqliters_vdbe::printf::str_accum_first_append_too_big(70, z1.len(), mx) {
+        return None;
+    }
+    Some(format!("{z1}.{z2}").into_bytes())
+}
+
 /// `sqlite3RowidConstraint(pParse, onError, pTab)`: code an OP_Halt due to non-unique rowid.
 pub fn sqlite3_rowid_constraint(p: &mut Parse, on_error: i32, tab: TableId) {
+    // sqlite3MPrintf(db, "%s.%s" / "%s.rowid", pTab->zName, ...)
     let (msg, rc) = {
         let t = p.tab(tab);
         if t.i_p_key >= 0 {
-            (format!("{}.{}", t.z_name, t.a_col[t.i_p_key as usize].z_cn_name), SQLITE_CONSTRAINT_PRIMARYKEY)
+            (sqlite3_mprintf_s_dot_s(p, &t.z_name, &t.a_col[t.i_p_key as usize].z_cn_name), SQLITE_CONSTRAINT_PRIMARYKEY)
         } else {
-            (format!("{}.rowid", t.z_name), SQLITE_CONSTRAINT_ROWID)
+            let mx = usize::try_from(p.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0);
+            let m = if sqliters_vdbe::printf::str_accum_first_append_too_big(70, t.z_name.len(), mx) {
+                None
+            } else {
+                Some(format!("{}.rowid", t.z_name).into_bytes())
+            };
+            (m, SQLITE_CONSTRAINT_ROWID)
         }
     };
-    sqlite3_halt_constraint(p, rc, on_error, P4::dynamic(&msg), P5_ConstraintUnique);
+    let p4 = match msg {
+        Some(z) => P4::Dynamic(z),
+        None => {
+            sqlite3_error_to_parser_toobig(p);
+            P4::NotUsed
+        }
+    };
+    sqlite3_halt_constraint(p, rc, on_error, p4, P5_ConstraintUnique);
 }
 
 /// `sqlite3WritableSchema(db)`: true if PRAGMA writable_schema=ON and not defensive.

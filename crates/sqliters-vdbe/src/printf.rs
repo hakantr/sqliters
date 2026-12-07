@@ -70,24 +70,15 @@ impl Acc {
     }
 }
 
-/// A `StrAccum` that callers outside printf.c drive with `sqlite3_str_append()` (printf.c:1280-1302)
-/// for a fixed format: `new(70, L)` is `sqlite3VMPrintf`'s accumulator (`zBase[70]`, `mxAlloc =
-/// aLimit[SQLITE_LIMIT_LENGTH]`, printf.c:1460-1488), `new(0, L)` is
-/// `sqlite3StrAccumInit(&acc, db, 0, 0, aLimit[SQLITE_LIMIT_LENGTH])`.
-pub struct StrAccum(Acc);
-
-impl StrAccum {
-    pub fn new(n_alloc: usize, mx_alloc: usize) -> Self {
-        StrAccum(Acc { out: Vec::new(), too_big: false, mx_alloc, n_alloc })
-    }
-    /// `sqlite3_str_append(p, z, N)`
-    pub fn append(&mut self, z: &[u8]) {
-        self.0.append(z);
-    }
-    /// `sqlite3StrAccumFinish()`: `None` after `SQLITE_TOOBIG` (`sqlite3_str_reset()` freed the text).
-    pub fn finish(self) -> Option<Vec<u8>> {
-        if self.0.too_big { None } else { Some(self.0.out) }
-    }
+/// The deterministic part of a `StrAccum` whose first append is `first_len` bytes: `StrAccum` starts
+/// with `nAlloc = n_alloc` (`zBase[70]` for `sqlite3VMPrintf`, 0 for `sqlite3StrAccumInit(.., 0, 0, mx)`) and
+/// `sqlite3_str_append()` calls `sqlite3StrAccumEnlarge()` when `nChar+N >= nAlloc` (printf.c:1280-1302);
+/// with `nChar == 0` that call rejects (`SQLITE_TOOBIG`, text freed) when `szNew = N+1 > mxAlloc`
+/// (printf.c:1233-1250). Later appends depend on `nAlloc = sqlite3DbMallocSize()` (lookaside slot or
+/// `malloc_usable_size`, printf.c:1256) and belong to the band `limit-uzunluk-ayirici`
+/// (docs/tasarim/uzunluk-siniri.md).
+pub fn str_accum_first_append_too_big(n_alloc: usize, first_len: usize, mx_alloc: usize) -> bool {
+    first_len >= n_alloc && first_len.saturating_add(1) > mx_alloc
 }
 
 struct Args<'a> {
