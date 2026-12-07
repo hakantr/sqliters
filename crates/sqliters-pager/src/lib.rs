@@ -2738,12 +2738,16 @@ impl Pager {
         } else {
             self.page_count
         };
-        if self.db_hint_size < db_size
+        // pager.c:4533-4540: "szFile = pPager->pageSize * (sqlite3_int64)pPager->dbSize" with
+        // `dbHintSize<dbSize && (pList->pDirty || pList->pgno>dbHintSize)`; `Pager.dbSize` is
+        // the pager's own size, not the b-tree's image (`page_count`).
+        let hint_size = self.db_size;
+        if self.db_hint_size < hint_size
             && pgnos.first().is_some_and(|&pgno| pgnos.len() > 1 || pgno > self.db_hint_size)
             && let Some(file) = self.file.as_ref()
         {
-            let _ = file.size_hint(u64::from(db_size) * ps);
-            self.db_hint_size = db_size;
+            let _ = file.size_hint(u64::from(hint_size) * ps);
+            self.db_hint_size = hint_size;
         }
         for &pgno in pgnos {
             let Some(slot) = self.cache.slot_of(pgno) else {
