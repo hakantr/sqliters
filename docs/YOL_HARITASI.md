@@ -223,6 +223,26 @@ Değişen satır sayısıyla `src/` dosyaları:
   - Durum (2026-12-05): çekirdek 50 commit tabloya döküldü ve eksikler port edildi (R1, `btree-esit`, c9cd5d8 → 3f05f71; tablo `docs/devir/btree-esit.md`). Özellik gelince: SORTER_REFERENCES (07c55dd), bytecode vtab (694d904, ebf9188), sandbox (a87eb97, 97e9560). Kalan: iç içe yazma (misc003-1990, misc004-211/2100, misc8-1.x), shellB fp_digits, backup5-4.x (paylaşımlı önbellek).
   - Uzantı 35 commit tabloya döküldü (R2, `uzanti`, 01d51b8; tablo `docs/devir/uzanti.md`): 14 port edildi, 2 var, 10 geçerli değil (sızıntı, OOM, Apple testi), ~12 özellik gelince (session ad06758, rbu, vec1, VFS shim, zipfile, amatch/btreeinfo/spellfix, fossildelta).
 - [ ] **F2.11 Referans güncellemesi `9118365b` → `bb144c77` (2026-12-05, d25 öncesi):** 6 commit. Çekirdek: bb144c7 (alt sorgular `SQLITE_LIMIT_EXPR_DEPTH`'e sayılır), 1a9b057 (json.c uzunluk sınırı), 00f330b ve cd8fdd9 (date.c), 258e9f7 (CLI heredoc). Uzantı: 033e67e (kvvfs; port'ta var mı bakılacak).
+- [ ] **F2.12 Trunk `bb144c77` → `b5cfd9aa` (33 commit, 2026-12-07, d26 öncesi).** Sınıflar: port'ta var / port edilecek / özellik gelince / geçerli değil.
+  - **Port edilecek (çekirdek):**
+    - 64c6b83: çok satırlı VALUES'un ilk satırında `x IS NULL` (expr.c, insert.c, sqliteInt.h; values.test);
+    - fd27955: XFER iyileştirmesi indeksin bütün sütunlarını karşılaştırır (insert.c; insert4.test);
+    - 0d8421c: XFER ile kopyalanan, ADD COLUMN öncesi yazılmış kayıtta `sqlite3_preupdate_new()` varsayılan değeri döner (vdbeapi.c; hook.test);
+    - f287777: Bloom filtresi işlem kodlarında küçük kod düzenlemesi (vdbe.c; davranış farkı denetlenecek).
+  - **Port edilecek (CLI):** c81af0a: CLI var olan veritabanını açmadan önce güvenli kipe geçer; `.safe` güvensiz işlevleri ve sanal tabloları da kaldırır (shell.c.in; shell2.test, safemode.clitest).
+  - **Port edilecek (uzantılar):**
+    - 18fddd4: fts5_hash poslist için bir bayt fazla ayırma;
+    - 8f1b2bc: FTS5 sıralama blob'unda OOM bildirimi, `snippet()` hatası;
+    - 502f757: recover `page_is_used()` bitmap yokken NULL;
+    - 4682786: expert sanal tablosu yalnız kendi tablosuna bağlanır (CLI `.expert`);
+    - e48c8ca: zipfile arşiv boyutu alınamazsa hata (zipfile.test).
+  - **Özellik gelince:**
+    - session (5e030c4, ad17e1e, e06d075, 3989006): Y-13 S6;
+    - fossildelta (9bff0f4, fossildelta.clitest);
+    - vec1 (b5cfd9a, 2e92e83, b891cbb, e6b89af, 5fdad6c, ce6ee3d, 217d9a2): yüklenebilir uzantı, amalgamation'da yok; testleri C'de de boş;
+    - kvvfs (8e9a86f, 9621574; F4.13);
+    - `--rbu` configure bayrağı (95b400a).
+  - **Geçerli değil:** a61a2b0, ad9465d (uyarılar); f83cc78 (OMIT_CTES/OMIT_FLOATING_POINT derlemeleri; o seçenekler port'ta feature değil); b697ee7, 6d2324c (test düzenlemeleri, yeni testler koşuyla gelir).
 - [ ] F2.1 Kod üretici:
   - `alter.c` 645, `where.c` 586, `fkey.c` 451, `select.c` 427, `expr.c` 376, `wherecode.c` 176, `build.c` 162, `pragma.c` 145, `trigger.c` 118, `window.c` 113, `whereexpr.c` 111, `resolve.c` 85
   - `insert.c`, `update.c`, `delete.c`, `upsert.c`, `walker.c`, `prepare.c`, `parse.y`, `whereInt.h`, `sqliteInt.h` 186, `sqliteLimit.h`

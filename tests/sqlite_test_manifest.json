@@ -1614,7 +1614,7 @@
       "source_root": "sqlite/ext/fts5/test",
       "relative_path": "fts5faultI.test",
       "source_path": "sqlite/ext/fts5/test/fts5faultI.test",
-      "sha256": "7fdf519d18fda158b062765570723ba6b1805192486abf22c58b3976d7cb8c2a",
+      "sha256": "7237544b789f5d85f3249eb08f28232939624b375772405aa7da9397a77f176c",
       "wrapper_path": "tests/sqlite_test/fts5_ext_fts5faultI.rs",
       "module_name": "fts5_ext_fts5faultI",
       "test_fn": "test_fts5_ext_fts5faultI",
