@@ -487,3 +487,44 @@ Ayrıntı: `docs/tasarim/uzunluk-siniri.md` §9.2 (kapalı tablo) ve §9.5 (aile
 - CLI betikleri (`run-sql.sh`, etiket ref-x-sql): d26-sql.tsv ve koord-m8-sql.tsv ile aynı.
 - `cargo test --workspace --no-fail-fast -j 4` (son kod commit'inden sonra): 1666 geçti / 63 başarısız; sıralı tekil başarısız isimler d26-cargo-fails.txt ile aynı.
 
+
+
+## 13. tur: rtreedoc3/fts5aj hızı, DEBUG'a bağlı kod üretimi kararları, uyarılar
+
+Commit'ler (btree-esit): 73f7ab7b (Tcl yorumlayıcısı), 36393e50 (uyarılar), 23618d1d (DEBUG kararları), 0d6348e2 (TableLock + sharable), ve bu not.
+
+### Y-36 rtreedoc3 ve fts5aj: neden yavaşlardı
+- Çıkarım: ikisi de SQL motorundan çok **Tcl yorumlayıcısının** (`sqliters-tcltest`) maliyeti. rtreedoc3'te Tcl'de ~4000 girdilik bir "öncelik kuyruğu" listesi her çıkarmada `llength`/`lindex` ile baştan sona taranır (C Tcl'de liste nesnesi öğeleri ayrıştırılmış tutar, `lindex` O(1); burada değerler düz dizgedir, her çağrı tüm listeyi `Vec<String>`e ayrıştırıyordu). Ölçüm: callgrind (valgrind kuruldu: `sudo apt-get install valgrind`, `docs/REFERANS_C.md`'ye yazılmalı).
+  - Neden 1 (5x): `target/debug/tclsuite` içindeki yorumlayıcı opt-level 0 derleniyordu (jenerik std kodu: Vec/HashMap/iteratörler). `Cargo.toml`: `[profile.dev.package.sqliters-tcltest] opt-level = 3`.
+  - Neden 2 (~1.7x): `llength` ve `lindex` her öğeyi kurup dizi olarak döndürüyordu. `list.rs` `scan_list`/`list_len`: yalnız istenen öğe kurulur, hatalı liste hatası aynı kalır (liste her yerinde doğrulanır).
+- Süreler (tek başına, aynı makine): rtreedoc3 ~1450-1490 s -> 213 s (C 2-3 s). fts5aj: m8 ikilisi 309 s, d26 ikilisi 309 s (aynı), şimdi 233 s (C 53 s). m8 ile d26 arasında **gerileme yok**: "1046 s / >1500 s" değerleri yük altında (JOBS=3 + öbür işler) ölçülmüştü; aynı dosya tek başına 309 s.
+- Kalan fark ve nedeni (Kapsam bulgusu): rtreedoc3'te yorumlayıcı hâlâ O(liste uzunluğu) iş yapar (değişken okuma `String` kopyası + tarama); C'nin liste nesnesi gibi önbelleğe alınmış ayrıştırma ancak değerlerin `Rc` ile paylaşılmasıyla (`TclScalar.text`, `parse_word` `String` döndürüyor) mümkün; yorumlayıcı Tcl nesne temsilini dizgeler üzerinde taklit ediyor (`Rep`, `lit_reps`, `numeric_reps`...) ve bu yeniden yazım ayrı bir iş. fts5aj'nin kalan 4.4x'i SQL motorunun dev profilinde opt-level 0 olması: `profile.dev.opt-level=1` ölçümü aşağıda.
+
+### OP_Explain ve öbür DEBUG kararları (Y-13 progress satırları dahil)
+- Seçenekler: `sqliters-types` `debug_enabled()`/`set_debug_option` (Cargo özelliği `debug`) ve `stmt_scanstatus_enabled()` (özellik `stmt-scanstatus`); `compile_options`'ta `DEBUG`. `tclsuite`/`testfixture` başta `set_debug_option(true)` der (testfixture `--debug`), CLI açmaz (referans CLI'de DEBUG yok: `pragma compile_options` ve `EXPLAIN` yorum sütunu boş). Çalışma zamanı seçeneği, çünkü `cargo test --workspace` özellikleri birleştirir.
+- Port edilen C kararları (hepsi C'nin yerinde ve aynı koşulla):
+  - `sqlite3VdbeExplain` vdbeaux.c:513-519, `sqlite3WhereAddExplainText` wherecode.c:124, `sqlite3WhereExplainOneScan` wherecode.c:252: `DEBUG || explain==2 || IS_STMT_SCANSTATUS(db)` (`build.rs` `explain_opcodes_wanted`). select.c:7127/7159'daki çift `explain==2` korumaları kaldırıldı.
+  - `sqlite3VdbeVerifyAbortable` (vdbeaux.c:1139): fkey.c:336,915; insert.c:2119,2357,2582,3422; build.c:3965; upsert.c:347.
+  - `sqlite3VdbeReleaseRegisters` (vdbeaux.c:1532): insert.c:1376,2524, insert.c:1655 (Goto p5), expr.c:5913, `sqlite3ReleaseTempReg/Range` expr.c:8093,8122.
+  - `VdbeNoopComment` (DEBUG, EXPLAIN_COMMENTS'i açar: sqliteInt.h:486): insert.c:2356,2473; expr.c:4436; upsert.c:326,368; select.c:3836,3845,3858,3875,8636,8851. (wherecode.c:2868 WHERETRACE_ENABLED + `sqlite3WhereTrace` çalışma zamanı: port edilmedi.)
+  - `OPFLAG_NOCHNG_MAGIC` p5: select.c:1430, update.c:1352 (select.c:3380 `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`: seçenek yok).
+  - btree.c:2684-2690: DEBUG'da her kalıcı veritabanı "sharable"; böylece `sqlite3TableLock` (build.c:87) kaydeder ve `codeTableLocks` (build.c:103/245) `OP_TableLock` yazar. `schema.rs` `sqlite3_table_lock` artık gerçek; eklenen yerler build.c:1005,3927, analyze.c:227,1052, pragma.c:1592,1601; cgen.rs `sharable` DEBUG ve bellek-dışı pager'dan.
+  - (DEBUG değil, trunk) select.c:8591-8601: gerçekleştirilmiş CTE'yi yeniden kullanırken `OP_Once` + `OP_NullRow`.
+- Doğrulama:
+  - 78 deyimlik EXPLAIN bataryası (DML/DDL/join/CTE/bileşik/pencere/tetikleyici/upsert/FK/RETURNING), bellek ve dosya veritabanı, testfixture ile tclsuite: işlem kodu dizisi, p1-p5 ve EQP satırları özdeş (yalnız yorum sütunu hariç). Betik: scratchpad `ref-z/ex/gen.py`, `ops.py`.
+  - `progress` geri çağrı sayıları: 6 deyim biçiminde eşit; iç içe (geri çağrıda başka deyim) dosya veritabanında 17/170 = C.
+  - 168 dosya (EXPLAIN/progress/stmt_status geçenler), d26'ya göre: progress, schemareset, values, vtab1 C'ye eşitlendi (önceden düşüyordu); interrupt 2568->3078 (C 3098), fts5interrupt 322->360 (C 438); gerileme yok.
+- Port edilmeyenler (Kapsam bulguları):
+  - EXPLAIN **yorum sütunu** (`VdbeComment`, `sqlite3VdbeDisplayComment`, vdbeaux.c:1745-1871): testfixture'da dolu, port'ta boş. Yalnız `EXPLAIN` çıktısının 8. sütununu etkiler.
+  - `sqlite3_stmt_scanstatus*`, `OP_Explain` sayaçları, `explainAutomaticIndex` (where.c:1014; yalnız `ENABLE_STMT_SCANSTATUS`, hiçbir C referansında açık değil), `PRAGMA vdbe_trace/addoptrace`.
+  - vtab.c:1236 `vtabLockShadowTables` (trunk'ın yeni işlevi; DEBUG'da `OP_TableLock` yazar) ve insert.c:38/2977 `db->noSharedCache` koşulu (port'ta `within_rj_subrtn==0`; btmutex.c:198 `sqlite3BtreeEnterAll` `skipOk` hesabı): trunk farkı, koordinatörün tablosuna.
+  - `sqlite3VdbeNoJumpsOutsideSubrtn`, `sqlite3VdbeVerifyNoMallocRequired`: yalnız iddia, kod üretmez.
+
+### Küçük uzunluk-sınırı kalemleri
+- alter.c:625 yapıldı (`sqlite3MPrintf`, TOOBIG'de C `goto exit_begin_add_column`).
+- Yapılmadı (neden): ext oluşturucuları (rtree.c:3523,3587,3770; geopoly.c:392,420,1294; fts5_storage.c:379; dbstat.c:801; completion.c:241,275): bunlar `sqlite3_str_new(db)` (StrAccum, mxAlloc=db->aLimit[LENGTH]) kullanıyor; `sqliters-ext` `sqliters-vdbe`'ye bağlı değil, `StrAccum` `sqliters-vdbe/src/printf.rs`'de. Önkoşul: `StrAccum`'u `sqliters-types`'a taşımak (ya da bağımlılık eklemek) + `VTabHostContext::limit_length()` (tek gerçekleme `CoreVTabHostContext`, vtab.rs:1423) + geopoly SQL işlevleri için işlev bağlamından sınır. TOOBIG'de C'nin sonucu NULL → rtree xCreate `SQLITE_NOMEM`. Gözlenebilir yalnız çok küçük `SQLITE_LIMIT_LENGTH` ile.
+- vdbe.c:8916 OP_VColumn: port'ta vtab hatası `isError`/`zErrMsg` ayrımını taşımıyor (önceki not).
+- vdbemem.c:1803/1915 (`valueFromFunction`, `sqlite3ValueFromExpr`): port edilmedi; çağıranlar (`ALTER ... ADD COLUMN` varsayılan değer denetimi, stat4) başka yoldan çalışıyor.
+
+### Uyarılar
+- 36393e50: kullanılmayan import/değişken/işlev, yinelenen `#[cold]`, `fetch_update` -> `try_update` (23618d1d içinde). Kalan: `sqliters-core` `exec_ctx.rs` (`v1_expire_gen_at_open`, `split`) ve `vdbe_host.rs` (`prog`, 3 kullanılmayan `catch_infallible_callback_panic` içe aktarımı): Y-13'ün prepare yeniden yapılandırması alanı, dokunulmadı.
