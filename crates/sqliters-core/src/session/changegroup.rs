@@ -271,7 +271,13 @@ struct ChangeData {
     a_buf: Vec<SessionBuffer>,
     /// The `sqlite3_realloc()` of the `aBuf` array (7427)
     a_buf_guard: Option<MemGuard>,
-    record: Vec<u8>,
+    record: SessionBuffer,
+}
+
+/// `sqlite3_mprintf()` of an error message of the change API: `zErr` stays 0 if the allocation
+/// is refused (the return code is the same either way).
+fn err_msg(z: String) -> Option<String> {
+    malloc64(z.len() + 1).ok().map(|_| z)
 }
 
 /// `sqlite3_changegroup` (line 6197)
@@ -670,19 +676,19 @@ impl Changegroup {
                     for ii in 0..n_buf {
                         if ab_pk[ii] != 0 {
                             if a_buf[ii].len() <= 1 {
-                                z_err = Some(format!(
+                                z_err = err_msg(format!(
                                     "invalid change: {} value in PK of old.* record",
                                     if a_buf[ii].len() == 1 { "null" } else { "undefined" }
                                 ));
                                 rc = SQLITE_ERROR;
                                 break;
                             } else if !a_buf[ii + n_buf].is_empty() {
-                                z_err = Some("invalid change: defined value in PK of new.* record".to_owned());
+                                z_err = err_msg("invalid change: defined value in PK of new.* record".to_owned());
                                 rc = SQLITE_ERROR;
                                 break;
                             }
                         } else if !self.b_patch && a_buf[ii].is_empty() != a_buf[ii + n_buf].is_empty() {
-                            z_err = Some(format!(
+                            z_err = err_msg(format!(
                                 "invalid change: column {} - old.* value is {}defined but new.* is {}defined",
                                 ii,
                                 if a_buf[ii].is_empty() { "un" } else { "" },
@@ -700,12 +706,12 @@ impl Changegroup {
                     for ii in 0..n_buf {
                         let is_pk = ab_pk[ii] != 0;
                         if (self.cd.e_op == SQLITE_INSERT || !self.b_patch || is_pk) && a_buf[ii].is_empty() {
-                            z_err = Some(format!("invalid change: column {ii} is undefined"));
+                            z_err = err_msg(format!("invalid change: column {ii} is undefined"));
                             rc = SQLITE_ERROR;
                             break;
                         }
                         if a_buf[ii].len() == 1 && is_pk {
-                            z_err = Some("invalid change: null value in PK".to_owned());
+                            z_err = err_msg("invalid change: null value in PK".to_owned());
                             rc = SQLITE_ERROR;
                             break;
                         }
@@ -722,17 +728,19 @@ impl Changegroup {
                             continue;
                         }
                     }
-                    let p = self.cd.a_buf[pi].clone();
-                    if !p.is_empty() {
-                        self.cd.record.extend_from_slice(&p);
-                    } else {
-                        self.cd.record.push(e_undef);
+                    let n = self.cd.a_buf[pi].len();
+                    if !self.cd.record.grow(if n != 0 { n as i64 } else { 1 }, &mut rc) {
+                        if n != 0 {
+                            let p = self.cd.a_buf[pi].to_vec();
+                            self.cd.record.extend_from_slice(&p);
+                        } else {
+                            self.cd.record.push(e_undef);
+                        }
                     }
                 }
                 if rc == SQLITE_OK {
-                    let rec = std::mem::take(&mut self.cd.record);
+                    let rec = self.cd.record.to_vec();
                     rc = self.one_change_to_hash(ti, self.cd.e_op, self.cd.b_indirect, n_tab_col, &rec, false);
-                    self.cd.record = rec;
                 }
             }
             let mut n_zero = n_tab_col;
