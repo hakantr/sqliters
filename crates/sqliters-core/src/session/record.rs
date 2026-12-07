@@ -250,13 +250,15 @@ impl RowSource for Stat1Source<'_> {
 // ---------------------------------------------------------------------------------------------
 
 /// `struct SessionChange` (line 311). `nRecord` is `record.len()`.
-#[derive(Clone)]
 pub struct SessionChange {
     pub op: u8,
     pub b_indirect: bool,
     pub n_record_field: usize,
     pub n_max_size: i64,
     pub record: Vec<u8>,
+    /// The budget share of a change a changegroup built (`sqlite3_malloc64(sizeof(SessionChange)
+    /// + nRec)`, 6245/6279/6346); changes of a session are counted in `SessionState::guards`.
+    pub guard: Option<MemGuard>,
 }
 
 impl SessionChange {
@@ -284,8 +286,12 @@ pub struct SessionTable {
     /// changegroup table the budget share of it
     pub alloc_bytes: usize,
     pub info_guard: Option<MemGuard>,
+    /// The `SessionTable` object of a changegroup (`sqlite3_malloc64`, 6556)
+    pub obj_guard: Option<MemGuard>,
     pub n_entry: i32,
     pub ap_change: Vec<Vec<SessionChange>>,
+    /// The budget share of the `apChange` array of a changegroup table (1006)
+    pub hash_guard: Option<MemGuard>,
 }
 
 impl SessionTable {
@@ -1071,7 +1077,7 @@ impl SessionState {
                 }
                 let b_indirect = self.b_indirect || src.depth() != 0;
                 let n_col = tab.n_col;
-                let change = SessionChange { op, b_indirect, n_record_field: n_col, n_max_size: 0, record };
+                let change = SessionChange { op, b_indirect, n_record_field: n_col, n_max_size: 0, record, guard: None };
                 let n = change.heap_size() as usize;
                 // pC = sessionMalloc64(pSession, nByte) (line 1861); nEntry was counted at 1833
                 // and stays counted when the allocation fails

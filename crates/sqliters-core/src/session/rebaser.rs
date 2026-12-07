@@ -74,12 +74,15 @@ fn append_partial_update(out: &mut SessionBuffer, it: &ChangesetIter, a_rec: &[u
 #[derive(Default)]
 pub struct Rebaser {
     grp: Changegroup,
+    /// The `sqlite3_malloc(sizeof(sqlite3_rebaser))` of `sqlite3rebaser_create()` (7301)
+    _guard: Option<sqliters_types::membudget::MemGuard>,
 }
 
 impl Rebaser {
     /// `sqlite3rebaser_create()` (line 7297)
-    pub fn new() -> Rebaser {
-        Rebaser::default()
+    pub fn new() -> Result<Rebaser, i32> {
+        let guard = malloc64(std::mem::size_of::<Rebaser>())?;
+        Ok(Rebaser { _guard: Some(guard), ..Rebaser::default() })
     }
 
     /// `sqlite3rebaser_configure()` (line 7314)

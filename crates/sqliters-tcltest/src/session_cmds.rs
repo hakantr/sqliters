@@ -831,8 +831,12 @@ fn cmd_sqlite3changegroup(host: &SharedHost, cmd: &str, args: &[String]) -> TclR
     let [name] = args else {
         return wrong_args(cmd, "CMD");
     };
+    let grp = match Changegroup::new() {
+        Ok(g) => g,
+        Err(rc) => return test_session_error(rc, None),
+    };
     let id = next_id();
-    GROUPS.with(|g| g.borrow_mut().insert(id, Changegroup::new()));
+    GROUPS.with(|g| g.borrow_mut().insert(id, grp));
     crate::harness::register_changegroup_cmd(host, name, id);
     Ok(name.clone())
 }
@@ -1015,8 +1019,12 @@ fn cmd_rebaser_create(host: &SharedHost, cmd: &str, args: &[String]) -> TclResul
     let [name] = args else {
         return wrong_args(cmd, "NAME");
     };
+    let reb = match Rebaser::new() {
+        Ok(r) => r,
+        Err(rc) => return test_session_error(rc, None),
+    };
     let id = next_id();
-    REBASERS.with(|r| r.borrow_mut().insert(id, Rebaser::new()));
+    REBASERS.with(|r| r.borrow_mut().insert(id, reb));
     crate::harness::register_rebaser_cmd(host, name, id);
     Ok(name.clone())
 }

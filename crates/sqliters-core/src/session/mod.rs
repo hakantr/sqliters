@@ -1249,7 +1249,7 @@ mod tests {
         let _g = limit_guard();
         let c = big_insert(150);
         let inv_ok = changeset_invert(&c).unwrap();
-        let mut grp = changegroup::Changegroup::new();
+        let mut grp = changegroup::Changegroup::new().expect("changegroup");
         assert_eq!(grp.add(&c), SQLITE_OK);
         let reb = rebaser::Rebaser::default();
         {
