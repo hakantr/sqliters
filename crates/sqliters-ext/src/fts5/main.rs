@@ -897,10 +897,9 @@ impl CsrCore {
         idx_str: Option<&str>,
         ap_val: &[Value],
     ) -> Result<()> {
-        // ("int bPrefixInsttoken = pConfig->bPrefixInsttoken;" ... restored at filter_out)
-        let b_prefix_insttoken = self.lock_state().index.config.b_prefix_insttoken;
         let r = self.filter_inner(ctx, idx_num, idx_str, ap_val);
-        self.lock_state().index.config.b_prefix_insttoken = b_prefix_insttoken;
+        // filter_out: pConfig->bInsttokenQuery = 0 (fts5_main.c:1674)
+        self.lock_state().index.config.b_insttoken_query = false;
         self.arg_subtypes.clear();
         sqliters_types::dtrace!(
             "TR|f5q|filter|plan={} desc={} err={} eof={}",
@@ -964,7 +963,7 @@ impl CsrCore {
                         let z_text = &z_text[..z_text.iter().position(|&b| b == 0).unwrap_or(z_text.len())];
                         if self.arg_subtypes.get(i_arg) == Some(&FTS5_INSTTOKEN_SUBTYPE) {
                             // sqlite3_value_subtype(apVal[i])==FTS5_INSTTOKEN_SUBTYPE
-                            self.lock_state().index.config.b_prefix_insttoken = true;
+                            self.lock_state().index.config.b_insttoken_query = true;
                         }
                         if z_text.first() == Some(&b'*') {
                             // The user has issued a query of the form "MATCH '*...'". This

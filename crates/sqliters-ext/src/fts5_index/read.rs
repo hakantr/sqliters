@@ -1550,7 +1550,7 @@ impl Fts5Index {
             ..PrefixSetupCtx::default()
         };
         let mut n_buf = 32usize;
-        if i_idx == 0 && self.config.detail == Detail::Full && self.config.b_prefix_insttoken {
+        if i_idx == 0 && self.config.detail == Detail::Full && (self.config.b_insttoken || self.config.b_insttoken_query) {
             s.p_t = Some(Box::default());
         }
         if self.config.detail != Detail::None {

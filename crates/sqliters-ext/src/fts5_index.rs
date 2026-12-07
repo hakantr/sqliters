@@ -817,8 +817,10 @@ pub(crate) struct IndexConfig {
     pub(crate) rank: Option<String>,
     /// `bTokendata` (`tokendata=1`).
     pub(crate) b_tokendata: bool,
-    /// `bPrefixInsttoken` (the 'insttoken' configuration value).
-    pub(crate) b_prefix_insttoken: bool,
+    /// `bInsttoken`: the 'insttoken' configuration value (fts5_config.c:1049).
+    pub(crate) b_insttoken: bool,
+    /// `bInsttokenQuery`: set for the length of one xFilter (fts5_main.c:1532, 1674).
+    pub(crate) b_insttoken_query: bool,
 }
 
 impl IndexConfig {
@@ -844,7 +846,8 @@ impl IndexConfig {
             i_cookie: 0,
             rank: None,
             b_tokendata: false,
-            b_prefix_insttoken: false,
+            b_insttoken: false,
+            b_insttoken_query: false,
         }
     }
 
@@ -856,6 +859,10 @@ impl IndexConfig {
         self.n_crisis_merge = 16;
         self.n_hash_size = 1024 * 1024;
         self.n_delete_merge = 10;
+        // fts5_config.c:1065-1070: zRank, zRankArgs, bSecureDelete, bInsttoken
+        self.rank = None;
+        self.secure_delete = false;
+        self.b_insttoken = false;
     }
 }
 
@@ -1920,7 +1927,7 @@ pub(crate) fn config_set_value(cfg: &mut IndexConfig, key: &str, val: &Value) ->
         if b < 0 {
             ok = false;
         } else {
-            cfg.b_prefix_insttoken = b != 0;
+            cfg.b_insttoken = b != 0;
         }
     } else {
         ok = false;
