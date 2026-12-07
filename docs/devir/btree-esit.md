@@ -30,6 +30,7 @@ Taban `5414f6e0` (`tek-c-yolu`, referans b5cfd9aa).
   - R18'in `nAlloc=szNew` modeli bu yerlerde varsayılan lookaside'ta C'den fazla reddettiği için kullanılmadı.
   - Kalan: `sqlite3NestedParse` D kısmı (parça dizisi API'si gerekir, 35 çağrı noktası), `select.c:2312/6735`, `auth.c:117` `%s.%s` iletileri ölçülmedi.
 - **Y-38:** Tcl düzeneği `create_collation` reddini artık bağlantı hata durumuna yazıyor (`record_collation_failure`, harness.rs). Çekirdek API'nin kendisi hata durumu tutmuyor (durum düzenekte); Y-13 bölünmesinden sonra gerekirse çekirdeğe taşınır.
+- **Doğrulama (10. tur):** Tcl (116 dosya: insert*/values/hook/notnull/conflict/check/e_*/sqllimits1/limit*/printf*/quote/misc*/fkey*/vtab*/capi3*...): koord-m8'e göre kötüleşen yok; hook 108/113 (14.x geçer, 5 eski düşen), insert4 104/104, values 138/138; vtab_err 147 (başlangıç commit ikilisinde de 147: bellek-sayi sapması, bu işten değil). FTS5/recover 39 dosya: fts5faultI 397/397, recover1 139/141 (eski 2 düşen), diğerleri eşit. CLI betikleri (run-sql): koord-m8 ile aynı. `cargo test --workspace`: d26-cargo-fails listesine göre yeni düşen yalnız `c_align_h7b_tests::fts5_auxiliary_functions_on_rowid_and_scan_cursors` idi: beklenen çıktı eski C'ye aitti (snippet() fraz yok imlecinde yeni C'de OOM verir, C ikilisiyle doğrulandı); test yeni C'ye göre yazıldı. Kalan liste = d26-cargo-fails.
 - Not: commit `ad0a8d0c` bu işin ilk (derlenmemiş) taslağını da içeriyor; son hâl sonraki commit'tedir.
 
 # 9. tur (Y-13 envanteri, uzunluk sınırı, adres bağımlı testler)

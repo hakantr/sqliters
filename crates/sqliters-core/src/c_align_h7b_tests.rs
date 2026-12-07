@@ -674,9 +674,16 @@ fn fts5_auxiliary_functions_on_rowid_and_scan_cursors() {
             "INSERT INTO f1(rowid, a, b) SELECT rowid, a, b FROM ft;",
             "SELECT rowid, highlight(f1, 0, '[', ']'), printf('%.9g', bm25(f1)) FROM f1 WHERE rowid = 7;",
         ],
-        "7|alpha0 beta gamma1|delta 2 epsilon\n8|alpha1 beta..|alpha1 beta gamma2\n9|0|0\n9|\n10|0\n3|alpha3 beta gamma0|0\n5|alpha5 beta gamma2|0\n7|\n8|alpha1 beta gamma2\n58|delta 3 epsilon|0\n59|delta 4 epsilon|0\n60|delta 0 epsilon|0\n4|alpha4 beta gamma1\n3|alpha3 beta gamma0\n2|alpha2 beta gamma2\n1|0\n2|0\n3|0\n60|delta 0 epsilon\n59|delta 4 epsilon\n58|delta 3 epsilon\n7|alpha0 beta gamma1\n7|alpha0 beta gamma1\n8|alpha1 beta gamma2\n200|alpha9 beta|0\n200|alpha9 beta|zeta\n1\n7||0\n7|\n7|alpha0 beta gamma1|0\n7|alpha0 beta gamma1|0\n7|delta 2..\n7|alpha0 beta gamma1|0\n",
+        "7|alpha0 beta gamma1|delta 2 epsilon\n9|0|0\n9|\n10|0\n3|alpha3 beta gamma0|0\n5|alpha5 beta gamma2|0\n7|\n58|delta 3 epsilon|0\n59|delta 4 epsilon|0\n60|delta 0 epsilon|0\n4|alpha4 beta gamma1\n3|alpha3 beta gamma0\n2|alpha2 beta gamma2\n1|0\n2|0\n3|0\n7|alpha0 beta gamma1\n7|alpha0 beta gamma1\n8|alpha1 beta gamma2\n200|alpha9 beta|0\n200|alpha9 beta|zeta\n1\n7||0\n7|alpha0 beta gamma1|0\n7|alpha0 beta gamma1|0\n7|alpha0 beta gamma1|0\n",
+        // trunk 8f1b2bc (fts5_aux.c:492): snippet() on a cursor without phrases (rowid lookup, scan) keeps
+        // the SQLITE_NOMEM of `sqlite3_malloc64(0)`; before it the first column API call overwrote it
         &[
+            "out of memory",
             "wrong number of arguments to function highlight()",
+            "out of memory",
+            "out of memory",
+            "out of memory",
+            "out of memory",
             "out of memory",
         ],
     );
