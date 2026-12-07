@@ -5588,7 +5588,7 @@ fn dispatch_db_method(
             db_collate_cmd(host, db_name, db_id, &args[1..])
         }
         "busy" => db_busy_cmd(host, db_name, db_id, &args[1..]),
-        "progress" => db_progress_cmd(host, db_name, db_id, &args[1..]),
+        "progress" => db_progress_cmd(host, db_name, db_id, &args[1..], None),
         "authorizer" | "auth" => db_authorizer_cmd(host, db_name, db_id, &args[1..]),
         "update_hook" => db_update_hook_cmd(host, db_name, db_id, &args[1..]),
         "preupdate" => db_preupdate_cmd(host, db_name, db_id, &args[1..]),
@@ -10086,6 +10086,9 @@ impl ScopedTclCommand for ScopedScalarDb<'_> {
         {
             return dispatch_db_method(&self.host, interp, name, self.db_id, args);
         }
+        if args.first().is_some_and(|m| m == "progress") && args.len() != 2 {
+            return db_progress_cmd(&self.host, name, self.db_id, &args[1..], Some(&mut *self.sql));
+        }
         let [method, sql] = args else {
             if let [method] = args
                 && matches!(method.as_str(), "changes" | "total_changes" | "last_insert_rowid" | "errorcode" | "nullvalue" | "close")
@@ -10490,6 +10493,7 @@ fn db_progress_cmd(
     db_name: &str,
     db_id: DbId,
     args: &[String],
+    mut scope: Option<&mut dyn ScopedScalarSql>,
 ) -> TclResult<String> {
     // tclsqlite.c DB_PROGRESS: "db progress" (objc==2) or "db progress N CALLBACK" (objc==4)
     if args.len() == 1 || args.len() > 2 {
@@ -10507,7 +10511,11 @@ fn db_progress_cmd(
     if args.is_empty() {
         // (returns the callback, then "sqlite3_progress_handler(pDb->db, 0, 0, 0)")
         let cur = cb_meta.borrow().progress.clone();
-        conn.progress_handler(0, None).map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+        match scope.as_mut() {
+            Some(scope) => scope.set_hook(sqliters_core::LentHook::Progress(0, None)),
+            None => conn.progress_handler(0, None),
+        }
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
         return Ok(cur);
     }
     let n_ops = parse_tcl_int(args[0].trim())
@@ -10516,13 +10524,14 @@ fn db_progress_cmd(
     let proc_str = args[1].clone();
     if proc_str.is_empty() || n_ops <= 0 {
         cb_meta.borrow_mut().progress.clear();
-        conn.progress_handler(0, None)
-            .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+        match scope.as_mut() {
+            Some(scope) => scope.set_hook(sqliters_core::LentHook::Progress(0, None)),
+            None => conn.progress_handler(0, None),
+        }
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     } else {
         cb_meta.borrow_mut().progress = proc_str.clone();
-        conn.progress_handler_scoped(
-            n_ops,
-            Some(std::sync::Arc::new(move |sql: &mut dyn ScopedScalarSql| {
+        let callback: std::sync::Arc<dyn Fn(&mut dyn ScopedScalarSql) -> bool + Send + Sync> = std::sync::Arc::new(move |sql: &mut dyn ScopedScalarSql| {
                 let Some((eval_res, _)) = eval_tcl_scalar(&proc_str, db_id, Some(sql), None) else {
                     return false;
                 };
@@ -10530,8 +10539,11 @@ fn db_progress_cmd(
                     Ok(s) => parse_tcl_int(s.trim()).unwrap_or(0) != 0,
                     Err(_) => true,
                 }
-            })),
-        )
+            });
+        match scope.as_mut() {
+            Some(scope) => scope.set_hook(sqliters_core::LentHook::Progress(n_ops, Some(callback))),
+            None => conn.progress_handler_scoped(n_ops, Some(callback)),
+        }
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     }
     Ok(String::new())
