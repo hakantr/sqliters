@@ -528,3 +528,6 @@ Commit'ler (btree-esit): 73f7ab7b (Tcl yorumlayıcısı), 36393e50 (uyarılar), 
 
 ### Uyarılar
 - 36393e50: kullanılmayan import/değişken/işlev, yinelenen `#[cold]`, `fetch_update` -> `try_update` (23618d1d içinde). Kalan: `sqliters-core` `exec_ctx.rs` (`v1_expire_gen_at_open`, `split`) ve `vdbe_host.rs` (`prog`, 3 kullanılmayan `catch_infallible_callback_panic` içe aktarımı): Y-13'ün prepare yeniden yapılandırması alanı, dokunulmadı.
+
+### fts5aj ve dev profili (ölçüm)
+`--config profile.dev.opt-level=1` (tüm çalışma alanı) ile aj4000 (fts5aj'nin 4000 yinelemesi): 3.65 s; mevcut dev (opt 0): 15.3 s; C 2.28 s. Yani kalan fts5aj farkı dev profilinin opt-level 0 olmasından; `[profile.dev] opt-level = 1` tek satır, karar koordinatörün (derleme süresi/hata ayıklama etkisi).
