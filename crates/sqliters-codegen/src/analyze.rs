@@ -78,6 +78,7 @@ fn open_stat_table(
             // with the table zWhere. If zWhere is NULL, delete the entire contents of the
             // table.
             a_root[i] = p.tab(stat).tnum as i32;
+            crate::schema::sqlite3_table_lock(p, i_db, a_root[i] as u32, 1, z_tab); // analyze.c:227
             if let Some(w) = z_where {
                 sqlite3_nested_parse(p, "DELETE FROM %Q.%s WHERE %s=%Q", &pf![z_db, z_tab, z_where_type, w]);
             } else if sqliters_types::preupdate_hook_enabled() && p.db.x_preupdate_callback {
@@ -180,6 +181,10 @@ fn analyze_one_table(
     // Establish a read-lock on the table at the shared-cache level. Open a read-only cursor
     // on the table. Also allocate a cursor number to use for scanning indexes (iIdxCur). No
     // index cursor is opened at this point.
+    {
+        let (tt, tn) = (p.tab(tab).tnum, p.tab(tab).z_name.clone());
+        crate::schema::sqlite3_table_lock(p, i_db, tt, 0, &tn); // analyze.c:1052
+    }
     let i_tab_cur = i_tab;
     i_tab += 1;
     let i_idx_cur = i_tab;

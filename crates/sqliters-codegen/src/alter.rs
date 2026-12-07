@@ -377,9 +377,15 @@ pub fn sqlite3_alter_begin_add_column(p: &mut Parse, src: SrcListId) {
     // Put a copy of the Table struct in Parse.pNewTable for the sqlite3AddColumn() function
     // and others that modify the new column. The copy carries the columns, the default list
     // and addColOffset (C copies nothing else).
+    // (alter.c:625: sqlite3MPrintf(db, "sqlite_altertab_%s", pTab->zName); a TOOBIG result is
+    // NULL and `if( !pNew->aCol || !pNew->zName ) goto exit_begin_add_column` follows)
+    let tab_name = p.tab(tab).z_name.clone();
+    let Some(new_name) = p.vmprintf("sqlite_altertab_%s", &sqliters_vdbe::pf![tab_name]) else {
+        return;
+    };
     let t = p.tab(tab);
     let new = Table {
-        z_name: format!("sqlite_altertab_{}", t.z_name),
+        z_name: String::from_utf8_lossy(&new_name).into_owned(),
         a_col: t.a_col.clone(),
         n_tab_ref: 1,
         i_db,

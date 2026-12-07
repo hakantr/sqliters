@@ -452,9 +452,26 @@ pub fn sqlite3_vdbe_set_p4_key_info(p: &mut Parse, idx: IndexId) {
 }
 
 /// `sqlite3TableLock(pParse, iDb, iTab, isWriteLock, zName)`: record the fact that we want to
-/// lock a table at run-time. Shared-cache mode only: no btree of the core is sharable, so
-/// nothing is recorded (`if( !sqlite3BtreeSharable(pBtree) ) return`).
-pub fn sqlite3_table_lock(_p: &mut Parse, _i_db: i32, _i_tab: u32, _is_write_lock: u8, _z_name: &str) {}
+/// lock a table at run-time (build.c:87-96). Only a sharable btree needs it
+/// (`if( !sqlite3BtreeSharable(pBtree) ) return`): with shared cache or, in a SQLITE_DEBUG
+/// build, any persistent database (btree.c:2684-2690).
+pub fn sqlite3_table_lock(p: &mut Parse, i_db: i32, i_tab: u32, is_write_lock: u8, z_name: &str) {
+    if i_db == 1 {
+        return;
+    }
+    if !p.db.a_db[i_db as usize].sharable {
+        return;
+    }
+    // lockTable() (build.c:55-85)
+    debug_assert!(i_db >= 0);
+    for l in p.a_table_lock.iter_mut() {
+        if l.i_db == i_db && l.i_tab == i_tab {
+            l.is_write_lock = l.is_write_lock || is_write_lock != 0;
+            return;
+        }
+    }
+    p.a_table_lock.push(TableLock { i_db, i_tab, is_write_lock: is_write_lock != 0, z_lock_name: z_name.to_owned() });
+}
 
 /// `sqlite3OpenTable(pParse, iCur, iDb, pTab, opcode)`: generate code that will open cursor
 /// number `i_cur` for a table `tab` in database `i_db` for reading (`OP_OpenRead`) or writing

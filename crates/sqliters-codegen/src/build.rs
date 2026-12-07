@@ -88,7 +88,14 @@ pub fn sqlite3_finish_coding(p: &mut Parse) {
         p.v.add_op4(OP_VBegin, 0, 0, 0, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name })));
     }
     p.ap_vtab_lock.clear();
-    // (codeTableLocks: shared-cache table locks are not used by the core)
+    // Once all the cookies have been verified and transactions opened, obtain the required
+    // table-locks. This is a no-op unless the shared-cache feature is enabled. (build.c:245;
+    // codeTableLocks, build.c:103)
+    if !p.a_table_lock.is_empty() {
+        for l in std::mem::take(&mut p.a_table_lock) {
+            p.v.add_op4(OP_TableLock, l.i_db, l.i_tab as i32, l.is_write_lock as i32, P4::dynamic(&l.z_lock_name));
+        }
+    }
 
     // Initialize any AUTOINCREMENT data structures required.
     if p.uses_ainc {
