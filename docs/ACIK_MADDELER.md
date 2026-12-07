@@ -237,6 +237,10 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
   - decimal.test (C 599, port 85): `do_faultsim_test 8400`'ün 316 OOM alt testi; decimal'da bütçeli ayırma noktası yok (kapsam eksiği, bellek-sayi).
 - [ ] **Y-30 `ext/misc` portları Cargo feature'ına bağlı değil.** unionvtab, spellfix, amatch, tryeval, remember, next_char ve önceki misc_ext modülleri (`crates/sqliters-core/src/misc_ext/`) her derlemede kütüphanede. C'de bunlar kütüphanenin parçası değil; testfixture ve kabuk kendileri kaydeder. İkili boyutu hedefi (≤ C) ve OZELLIKLER.md ilkesi için her biri bir feature'a alınmalı; testfixture ve CLI profilleri C'deki gibi açar.
 
+- [ ] **Y-31 geopoly/carray feature anlamı (koordinatör, 2026-12-06).** R11'in 9650a83 commit'i ENABLE_GEOPOLY/ENABLE_CARRAY bitlerini Cargo feature'ından ayırıp yalnız `set_geopoly_option`/`set_carray_option` çağrısına bağladı. Amaç, workspace'te feature birleşmesinden doğan 5 test başarısızlığını önlemekti. Sonuç C'nin modeline aykırı: feature'ı açan kullanıcı kodu alıyor, modülü göremiyor; C'de `SQLITE_ENABLE_GEOPOLY` modülü doğrudan kullanılabilir yapar. Çözüm: kodu derleyen feature ile C'nin derleme seçeneğine karşılık gelen (kod + varsayılan açık bit) feature ayrılır; tclsuite bitleri fts3/fts5 gibi çalışma anında açar. `ext-*` feature'ları da aynı açıdan denetlenir. R14 2c00dd8'de uyguladı, doğrulama bekliyor.
+
+- [ ] **Y-32 misc8-2.1 gerilemesi (koord-m7, 2026-12-06).** SELECT içinde `eval()` ile aynı bağlantıda `DELETE FROM t2 …` çalışıyor. C ve koord-m6 10 satır dönüyor, koord-m7 4 satır. Gerileme R8, R9 ya da R10/R12'den birinden geliyor.
+
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 
 - [ ] **M-01** VM sayaçları: `stmt_status` VM_STEP/SORT/AUTOINDEX, `sqlite_search_count`, `sqlite_found_count`, FULLSCAN_STEP. Testler: where, where9, autoindex1, fkey2-15, interrupt, notnull2, nulls1, pushdown, incrblob-2.x.9, rowid-4.5, like-9.2/10.x.
