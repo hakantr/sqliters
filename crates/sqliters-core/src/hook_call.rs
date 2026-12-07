@@ -218,14 +218,24 @@ impl ConnectionInner {
     /// `doWalCallbacks(db)` (vdbeapi.c:816), run where `sqlite3Step` ends a statement that
     /// committed (vdbeapi.c:955): for each database that wrote frames, in order,
     /// `db->xWalCallback(db->pWalArg, db, zDbSName, nEntry)` while the result is still
-    /// SQLITE_OK. The default hook of `sqlite3_wal_autocheckpoint` (main.c:2509) runs in
-    /// `maybe_run_wal_autocheckpoint`; only a hook of `sqlite3_wal_hook` runs here, with the
-    /// connection lent to it. A non-zero result is the statement's error.
+    /// SQLITE_OK. `sqlite3PagerWalCallback` is read (and reset) for every database whether or
+    /// not a hook is set (vdbeapi.c:824). With no hook of `sqlite3_wal_hook`, the default hook
+    /// `sqlite3_wal_autocheckpoint` installs (`sqlite3WalDefaultHook`, main.c:2509) runs here,
+    /// and only here (C has no other place that checkpoints automatically); a hook of
+    /// `sqlite3_wal_hook` replaces it (main.c:2556) and gets the connection lent. A non-zero
+    /// result is the statement's error.
     pub(crate) fn do_wal_callbacks(&mut self, shared: &Arc<ConnectionShared>) -> Result<()> {
+        let events = self.db_set.take_wal_callback_counts();
         let Some(cb) = self.wal_hook.clone() else {
+            if self.wal_autocheckpoint_threshold > 0 {
+                for (db_name, n_entry) in events {
+                    self.db_set.default_wal_hook(&db_name, n_entry, self.wal_autocheckpoint_threshold, |_, instance| {
+                        self.activity.has_active_tx_on_instance(instance)
+                    });
+                }
+            }
             return Ok(());
         };
-        let events = self.db_set.take_wal_callback_counts();
         let mut rc = 0;
         for (db_name, n_entry) in events {
             if rc != 0 {

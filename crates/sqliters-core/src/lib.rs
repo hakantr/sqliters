@@ -3032,17 +3032,6 @@ impl ConnectionInner {
         Ok(temp_cookie_changed)
     }
 
-    fn maybe_run_wal_autocheckpoint(&mut self) {
-        // (a hook of sqlite3_wal_hook replaces the default one, main.c:2556; it runs where
-        // sqlite3Step ends the statement, `do_wal_callbacks`)
-        if !self.is_autocommit() || self.wal_hook.is_some() {
-            return;
-        }
-        self.db_set.process_wal_commits(self.wal_autocheckpoint_threshold, |_, instance| {
-            self.activity.has_active_tx_on_instance(instance)
-        });
-    }
-
     fn wal_checkpoint_internal(
         &mut self,
         db_name: Option<&str>,
@@ -3149,7 +3138,6 @@ impl ConnectionInner {
             Ok(())
         };
         let cleanup = self.finish_activity(hid, ActivityFinish::ExplainHalted, shared);
-        self.maybe_run_wal_autocheckpoint();
         result.and(cleanup)
     }
 
@@ -3436,7 +3424,6 @@ impl ConnectionInner {
                     self.set_halt_changes(n);
                 }
                 self.publish(shared);
-                self.maybe_run_wal_autocheckpoint();
                 Ok(())
             }
         }
@@ -3683,7 +3670,6 @@ impl ConnectionInner {
             }
 
             ConflictResolutionEffect::Fail => {
-                let mut committed_autocommit = false;
                 if !self.is_autocommit() || summary.other_writers > 0 {
                     if let Some(sp_slot) = snap.stmt_sp_slot
                         && sp_slot != ELIDED_STMT_SP
@@ -3809,12 +3795,8 @@ impl ConnectionInner {
                     }
                     self.schema_changed_in_tx = false;
                     self.deferred_fk_suspects.clear();
-                    committed_autocommit = true;
                 }
                 self.publish(shared);
-                if committed_autocommit {
-                    self.maybe_run_wal_autocheckpoint();
-                }
                 err.clone()
             }
 
@@ -13051,7 +13033,6 @@ impl Statement {
         match res {
             Ok(()) => {
                 inner.activity.remove(hid);
-                inner.maybe_run_wal_autocheckpoint();
                 self.lifecycle = StatementLifecycle::Halted { last_error: None };
                 Ok(StepResult::Done)
             }
@@ -13190,7 +13171,6 @@ impl Statement {
                 match res {
                     Ok(()) => {
                         inner.activity.remove(hid);
-                        inner.maybe_run_wal_autocheckpoint();
                         self.lifecycle = StatementLifecycle::Halted { last_error: None };
                         Ok(StepResult::Done)
                     }
@@ -13378,7 +13358,6 @@ impl Statement {
                             Ok(StepResult::Done)
                         } else {
                             let _ = inner.finish_activity(hid, ActivityFinish::NoLock, shared);
-                            inner.maybe_run_wal_autocheckpoint();
                             self.lifecycle = StatementLifecycle::Halted { last_error: None };
                             Ok(StepResult::Done)
                         }
@@ -13495,7 +13474,6 @@ impl Statement {
                             self.compiled_v1_expire_generation = inner.v1_expire_generation;
                             self.compiled_slot_cookies = inner.snapshot_slot_cookies();
                         }
-                        inner.maybe_run_wal_autocheckpoint();
                         self.lifecycle = StatementLifecycle::Halted { last_error: None };
                         Ok(StepResult::Done)
                     }
@@ -14797,7 +14775,6 @@ impl Statement {
                     Ok(StepResult::Done)
                 } else {
                     let _ = inner.finish_activity(hid, ActivityFinish::NoLock, shared);
-                    inner.maybe_run_wal_autocheckpoint();
                     self.lifecycle = StatementLifecycle::Halted { last_error: None };
                     Ok(StepResult::Done)
                 }
@@ -14976,7 +14953,6 @@ impl Statement {
                 match res {
                     Ok(()) => {
                         inner.activity.remove(hid);
-                        inner.maybe_run_wal_autocheckpoint();
                         self.lifecycle = StatementLifecycle::Halted { last_error: None };
                         Ok(StepResult::Done)
                     }
