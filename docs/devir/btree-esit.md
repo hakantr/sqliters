@@ -658,3 +658,34 @@ C çağrı yerleri (kapalı envanter: `grep -n "sqlite3JournalOpen\|sqlite3MemJo
 memjrnlCreateFile), `is_in_memory` (sqlite3JournalIsInMemory), `stmt_spill`/`set_stmt_spill`.
 vacuum.rs'te geçici veritabanına zorlanan `journal_mode=memory` kaldırıldı (820e4cca'nın niyeti): vacuum5-3.2 geçer,
 VACUUM akışı 8+4+4 bayt (`prngchk/v.tcl` çıktısı C testfixture ile özdeş).
+
+## Y-46 SIZE_HINT (commit 5e4cbf8c)
+
+`pager_write_pagelist`: ipucu `pageSize * Pager.dbSize` (pager.c:4533-4540; koşul `dbHintSize<dbSize &&
+(pList->pDirty || pList->pgno>dbHintSize)` zaten `pgnos.len()>1 || pgno>db_hint_size` olarak vardı). Port `db_size.max(page_count)`
+veriyordu. R30'un "database disk image is malformed"i bu ağaçta üretilmedi: pager1 1371/1372 (tek düşen d27'deki
+pager1-44.3, ilgisiz), `unixFileControl` karşılığı (`sqliters-vfs/src/fetch.rs size_hint`) os_unix.c fcntlSizeHint ile
+aynı (yalnız `szChunk>0` iken genişletir, `ftruncate` yalnız mmap açık ve szChunk<=0). tx5.tcl ile crash VFS ipucu değerleri
+C'nin 262,274,285,296,307 sayfası; csl (gecikme 1..45) bayt bayt C ile aynı.
+
+## Y-46 savepoint4 (ikinci deneme)
+
+Kanıt zinciri (scratchpad `ref-p/s3/`, gdb `gdbc*`, port tarafında geçici eprintln, kaldırıldı):
+1. `pagerStress` kurban sırası (gecikme 16): `sqlite3PcacheFetchStress`/`pSynced` karar mantığı DOĞRUYDU. Sapma:
+   `pagerWriteLargeSector` (pager.c:6283-6304) `sqlite3PagerLookup` + `sqlite3PagerUnrefNotNull` yapar; Unref, referansı
+   sıfırlanan kirli sayfayı kirli listenin önüne alır (pcache.c:555-558, PCACHE_DIRTYLIST_FRONT). Port `mark_sector_writable`
+   yalnız `slot_of` bakıyordu. Düzeltildi (`sector_lookup_unref`, `sector_set_need_sync`). Sonuç: kirli liste sırası C ile birebir
+   (iz karşılaştırması: 150 taşma, `nRef` hariç özdeş), savepoint4 3566 -> 3440.
+2. Kalan fark: C'nin sub-journal'ı 64 KB'ı aşınca gerçek dosyaya taşıyor (`openSubJournal`, pager.c:4601-4616; yazma listesinde
+   "(null)" adlı 386 kayıt, `W (null) 0 64768`), port'ta sub-journal dosyası hiç yoktu (görüntüler `saved_pages` bellekte). Bu,
+   crash VFS yazma listesini ve `sqlite3_randomness` tüketimini değiştirir. `Pager.sjfd` eklendi (`subjournal_write`:
+   openSubJournal bayrakları SUBJOURNAL|READWRITE|CREATE|EXCLUSIVE|DELETEONCLOSE, nSpill = nStmtSpill ya da -1 (journal_mode=memory
+   ya da `subjInMemory` = `sqlite3TempInMemory`, db_set.rs `apply_subj_in_memory`), kayıt = 4 bayt pgno + sayfa, `rec*(4+pageSize)`
+   konumunda; `release_all_savepoints` = pager.c:1850-1865; in-memory sub-journal release'te kesilir pager.c:7147-7152).
+   Okuma (playback) hâlâ `saved_pages`'ten: sjfd yazma aynasıdır (kapsam bulgusu 2).
+3. Kalan (kapanmadı): delay 27'de (db = `DBCD.1.26`) C ve port yazma listesi 512. girişte ayrılıyor. Olay izi (`S` taşma, `J` sub-journal):
+   C `J 5 J 6 J 7 J 8 J 10 J 11 J 13 J 136`, port `J 5 J 6 J 7 J 136 J 8 J 1 J 9 J 12 J 10 J 11`. Yani DELETE sırasında port yaprak
+   7'den sonra ana sayfayı (136) yazıyor (dengeleme), C 13'ten sonra. Pager değil b-tree katmanı: `Btree` silme yolu
+   (`lib.rs:3727`/`btcursor.rs:2054` `n_free+sz+2 > usable*2/3` ve `try_delete_table_row_at` dönüşü `needs_balance`) ile
+   `sqlite3BtreeDelete` (btree.c `balance()`, nFree>nMin) karşılaştırılmalı; dtrace derlemesi (`TR|bal|del`, cfg
+   `sqliters_dtrace`) hazır. Betikler: `ref-p/sv/*.test` (sp4 yinelemeleri; `iter.c`/`iter.r`: ITER1 2 C 36, port 34).
