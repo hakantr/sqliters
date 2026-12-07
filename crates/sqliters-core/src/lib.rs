@@ -10057,7 +10057,7 @@ impl Statement {
                 MachineStart::Stepped(fin_res.map(|()| StepResult::Done))
             }
             Err(e) if self.mode == PrepareMode::V1 && !no_lock && e.code == ErrorCode::Schema
-                && !vm.has_sort_callback_error() && !self.legacy_app_aggregate_error(&vm, &e) =>
+                && !vm.has_sort_callback_error() && vm.has_schema_mismatch() =>
             {
                 // vdbe.c OP_Transaction: "p->expired = 1; rc = SQLITE_SCHEMA". A statement of
                 // sqlite3_prepare() is not prepared again (sqlite3_step reprepares only for
@@ -10076,7 +10076,7 @@ impl Statement {
                 MachineStart::Stepped(Err(self.finish_read_machine_error(inner, e, pragma_schema_error_offset)))
             }
             Err(e) if !no_lock && e.code == ErrorCode::Schema && !vm.has_sort_callback_error()
-                && !self.legacy_app_aggregate_error(&vm, &e) =>
+                && (vm.has_schema_mismatch() || self.mode != PrepareMode::V1) =>
             {
                 // SQLITE_SCHEMA from OP_Transaction (the schema cookie or generation is not the
                 // one the program was generated for): sqlite3Reprepare, then run again — once.
@@ -10117,13 +10117,6 @@ impl Statement {
         }
     }
 
-    fn legacy_app_aggregate_error(&self, vm: &sqliters_vdbe::vdbe::Vdbe, error: &SqliteError) -> bool {
-        self.mode == PrepareMode::V1
-            && self.category == Some(StmtCategory::Read)
-            && matches!(error.code, ErrorCode::Error | ErrorCode::Busy | ErrorCode::Schema)
-            && vm.has_app_aggregate_callback_error()
-    }
-
     fn finish_read_machine_error(
         &mut self,
         inner: &mut ConnectionInner,
@@ -10134,12 +10127,6 @@ impl Statement {
         self.lifecycle = StatementLifecycle::Halted {
             last_error: Some(error.clone()),
         };
-        if self.c_machine_vm.as_ref().is_some_and(|vm| self.legacy_app_aggregate_error(vm, &error)) {
-            // The V1 sqlite3_step boundary returns SQLITE_ERROR without
-            // transferring the retained execution diagnostic yet.
-            inner.c_connection_diagnostic_code = ErrorCode::Error;
-            return inner.legacy_c_step_error();
-        }
         if self.mode == PrepareMode::V1 && let Some(offset) = pragma_schema_error_offset {
             error.offset = Some(offset);
             // pragma.c pragmaVtabFilter: the nested `sqlite3_prepare_v2()` failed on this connection,
@@ -12274,6 +12261,15 @@ impl Statement {
             {
                 inner.c_connection_diagnostic_code = ErrorCode::Error;
                 Err(inner.legacy_c_step_error().with_conflict_effect(error.conflict_effect))
+            }
+            // sqlite3Step keeps BUSY (vdbe.c abort_due_to_error: "(rc&0xff)!=SQLITE_BUSY"), but a
+            // legacy statement does not transfer the statement's message to the connection
+            // (vdbeapi.c:940-952): the message of sqlite3_errmsg() is that of the code
+            Err(mut error) if self.mode == PrepareMode::V1 && error.code == ErrorCode::Busy
+                && error.message != ErrorCode::Busy.as_str() =>
+            {
+                error.message = ErrorCode::Busy.as_str().into();
+                Err(error)
             }
             result => result,
         }

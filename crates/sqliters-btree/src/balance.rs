@@ -1328,7 +1328,11 @@ impl Btree {
             Ok(())
         })();
         self.bal_give_buf(cbuf);
-        res?;
+        if let Err(e) = res {
+            // balance_deeper: "if( rc ){ *ppChild = 0; releasePage(pChild); }"
+            self.unpin(child);
+            return Err(e);
+        }
         if self.dtrace_persistent() {
             sqliters_types::dtrace!(
                 "TR|bal|deeper|ctx={} root={} child={}",
@@ -1367,10 +1371,18 @@ impl Btree {
         let o = page_ovfl.off[0] as usize;
         let sz_cell = cell_size(&kind, usable as u32, &page_ovfl.space, o);
         if o + sz_cell > page_ovfl.space.len() || sz_cell + 10 > usable {
+            self.unpin(pgno_new);
             return Err(corrupt("overflow cell out of range in balance_quick"));
         }
         let mut nbuf = self.bal_take_buf(page_size);
-        nbuf.copy_from_slice(self.pager.read_page(pgno_new)?);
+        match self.pager.read_page(pgno_new) {
+            Ok(d) => nbuf.copy_from_slice(d),
+            Err(e) => {
+                self.bal_give_buf(nbuf);
+                self.unpin(pgno_new);
+                return Err(e);
+            }
+        }
         zero_page(&mut nbuf, 0, 0x0d, usable, secure);
         // rebuildPage(&b, 0, 1, pNew)
         let p_data = usable - sz_cell;
@@ -1380,8 +1392,16 @@ impl Btree {
         put2(&mut nbuf, 3, 1);
         put2(&mut nbuf, 5, p_data);
         nbuf[7] = 0;
-        self.pager.write_page(pgno_new)?.copy_from_slice(&nbuf);
+        // (the page stays referenced until "releasePage(pNew)" below, also on an error)
+        let wrote = match self.pager.write_page(pgno_new) {
+            Ok(d) => {
+                d.copy_from_slice(&nbuf);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
         let res = (|| -> Result<OvflCells> {
+            wrote?;
             if self.is_auto_vacuum() {
                 self.ptrmap_put(pgno_new, PtrmapType::BtreeNode, parent)?;
                 if sz_cell as u32 > kind.min_local {

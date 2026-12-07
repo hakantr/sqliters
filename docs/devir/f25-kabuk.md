@@ -496,3 +496,32 @@ Kalan: yazma/DDL adımlarının başındaki benzer AST tabanlı ön-işlem (`Stm
   * `c_v1_expired_before_run` -> C modeli (READY + rc=SCHEMA, pc<0): okuyucular lib.rs 11223-11250, 11736-11830, 12207, 12260, 12426-12431, 12583; harness.rs 8576; tests/phase2 9 yer.
   * journal_mode V1 blogu (lib.rs ~12275): ayni ERROR/BUSY ayrimi.
   * C-32 baslanmadi.
+
+## Oturum 15 (q-serisi): legacy_app_aggregate_error, ioerr (Y-33)
+
+Kapsam degisikligi (koordinator): yalniz gorev 1 ve 2; `c_v1_expired_before_run`, journal_mode V1 blogu ve C-32 BASLANMADI (Y-13 ayni dosyalari yeniden yapilandiracak).
+
+### Gorev 1: legacy_app_aggregate_error (5ee9ddd8)
+- C'de olculdu (scratch C programi, xStep'te `sqlite3_result_error_code`): legacy `sqlite3_step` BUSY donen callback icin BUSY ("database is locked"), ERROR ve SCHEMA icin ERROR doner; reset callback'in kodunu doner (vdbe.c:9660 `(rc&0xff)!=SQLITE_BUSY -> SQLITE_ERROR`). Eski ozel durum BUSY'yi de ERROR yapiyordu (C degil); test (group65_v1_machine_retains_application_aggregate_callback_error) C'ye gore yeniden yazildi.
+- `legacy_app_aggregate_error`, `app_aggregate_callback_error` ve uc `inspect_err` silindi. Yerine vdbe.rs'te `schema_mismatch` bayragi: OP_Transaction (vdbe.c:4376) ve abort_due_to_expired (9727) kurar; lib.rs SCHEMA kollari `e.code==Schema` yerine `vm.has_schema_mismatch()` (V2'de her SCHEMA: C'de SAVESQL'de p->rc==SCHEMA reprepare ettirir) kullanir.
+- V1 sarmalayicisi (`step_in_session`): BUSY'nin mesaji genel "database is locked" (legacy step baglantiya mesaj aktarmaz, vdbeapi.c:940-952).
+- BUSY'nin `vdbe_return` ile cikisi icin `not_halted` bayragi zaten OP_Transaction/OP_AutoCommit/OP_Savepoint'te; journal_mode blogu ayri (gorev 3, yapilmadi).
+
+### Gorev 2: ioerr (Y-33)
+Sonuc: `ioerr.test` 10585 gecen + 70 dusen -> **10513/10513 gecer** (C 10884/10884). Kalan fark 371 alt test = I/O islem SAYISI farki (asagida), dusen alt test yok.
+
+Yontem (tekrarlanabilir): C testfixture'ta (`SQLITE_DEBUG` derlemesi) her `SimulateIOError` satirina gdb kesme noktasi (`break sqlite3.c:<satir> if sqlite3_io_error_pending>100000`, satirlar `target/sqlite-ref/amalg/sqlite3.c`'de) ve govde oncesi `sqlite_io_error_pending 1000000` ile C'nin islem dizisi (ACC R W SY FSZ DEL ...) alindi; Rust'ta ayni dizi `check_io_fault`'a gecici eprintln+backtrace ile. Fark bulunan yerler:
+1. Tcl harness (`crates/sqliters-tcltest/src/harness.rs`, 01a0a034): xOpen sayilmiyor (C yalniz `unixGetTempname`'de sayar, VFS O_TMPFILE kullanir); xTruncate (3966) ve xCheckReservedLock (1682...) sayiliyor; SQLITE_DEBUG'da `unixWrite` degisim sayacini okur (3676, `SimulateIOErrorBenign`) -> `in_normal_write` (unixLock 2079 / posixUnlock 2154).
+2. Pager `dbFileSize` (e33189b7): commit'te `dbSize>dbFileSize` ise (pager.c:6758) ve `pager_end_transaction`'da `dbFileSize>dbSize` ise (2212) dosya boyutu sorulur; once her commit'te `file_size()` cagriliyordu (iki fazladan FSZ islemi, her n bir kayiyordu).
+3. Gercek hatalar (1eb473bb, 70 dusen alt testin nedeni): I/O hatasinda sayfa referansi/kilit sizintisi (`.4` nRef!=0, `.5` pager durumu!=0). allocateBtreePage (leaf `sqlite3PagerWrite` hatasi `releasePage(*ppPage)`; dongu icindeki `?` donusleri `end_allocate_page`'e gitmiyordu), fillInCell (pOvfl/pToRelease), balance_deeper (`releasePage(pChild)`), balance_quick (pNew). Ayrica `disable_simulated_io_errors`/`enable_simulated_io_errors` (pager.c:3952; vdbeCommit 3203-3212 ve sqlite3PagerClose 4261/4302) `test-diagnostics` ozelligiyle sqliters-pager'da, sayac `sqliters_types::test_diagnostics::simulated_io_errors_disabled`.
+
+### Oturum 15 sonu: dogrulama, kalanlar, ertelenenler
+Dogrulama (taban ref-q-b1 ile): broad Tcl listesi (293 dosya, `ref-q-b3`): yalniz ioerr ailesi degisti; ioerr.test fail -> pass (10513/10513); ioerr2 2637->2541, ioerr3 177->171, savepointfault 99->93, vtab_err 159->147 alt test (hepsi pass; sayi dususu = I/O islem sayisi farki, asagida). `cargo test --workspace --no-fail-fast -j 4`: dusen benzersiz isimler koord-m7 listesindeki 63 ile ayni. CLI betikleri (`ref-q-sql`) koord-m7-sql ile ayni.
+
+Kalan (ioerr, dusen alt test yok; `bellek-sayi` PAYI SIFIR: bunlar ayirma degil I/O islem sayisi farki, sapma sayilmaz, acik is):
+- ioerr-1: C 91 alt test, Rust 76; ioerr-6 (C 53, Rust seri listesinde yok), ioerr-10 (42 vs 27), ioerr-16 (40 vs 50), ioerr-12 (35 vs 38), ioerr-2 (179 vs 181). Siralama farki 23. islemden baslar (`$S/t15.test`): C ACC,READ,ACC,FSTAT,... (rollback sonrasi `hasHotJournal`/`pager_playback` okumalari), Rust araya journal WRITE koyuyor -> rollback/journal-header yolunda islem sirasi farki (`pager_playback` readSuperJournal/readJournalHdr okuma sayisi ve `pager_end_transaction` delete konumu). Gdb komutlari `gdbcmds6` (sqlite3.c satirlari: unixRead 45336, unixWrite 45568, fsync 45792, truncate 45826, filesize 45877, tmpname 48176, delete 48714, access 48762).
+- ioerr3/ioerr2/savepointfault/vtab_err: onbellek tasma (spill) politikasi farki (cache_size kucukken `pcache` `xStress` cagri noktalari).
+
+Ertelenenler (Y-13 nedeniyle, ConnectionInner/step yollari yeniden yapilacak):
+- Gorev 3 `c_v1_expired_before_run` -> C modeli: Ready durumu + `p_rc: Option<SqliteError>`; okuyucu noktalar lib.rs ~11217/11237/11723/11740/11802/11812/12194/12256/12422/12579, harness.rs ~8583, tests/phase2 icinde 9-10 test; journal_mode V1 blogu (lib.rs ~12279): ayni ERROR/BUSY ayrimi (`abort_due_to_error`: BUSY degilse ERROR) ve `not_halted`.
+- Gorev 4 C-32: `sqlite3PagerOkToChangeJournalMode` (pager.c) ve pragma.c journal_mode yolu.

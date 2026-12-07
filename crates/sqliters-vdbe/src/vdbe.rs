@@ -1084,7 +1084,11 @@ pub struct Vdbe {
     rt_ready: bool,
     /// The first comparison failure from the checked application sort.
     sort_callback_error: Option<SortCallbackError>,
-    app_aggregate_callback_error: bool,
+    /// The program itself raised SQLITE_SCHEMA (vdbe.c OP_Transaction:4376 `rc = SQLITE_SCHEMA`,
+    /// 9727 `abort_due_to_expired`), as opposed to a callback (application function) returning
+    /// that code: `sqlite3_step` treats both alike once `p->rc` is SQLITE_SCHEMA, the Rust
+    /// caller needs the origin only to know that the schema was reset by the opcode.
+    schema_mismatch: bool,
     /// Scratch buffers
     scratch: Vec<u8>,
     u_temp: Vec<u32>,
@@ -2971,7 +2975,7 @@ impl Vdbe {
             rt: vec![OpRt::None; n_op],
             rt_ready: false,
             sort_callback_error,
-            app_aggregate_callback_error: false,
+            schema_mismatch: false,
             scratch: Vec::new(),
             u_temp: Vec::new(),
             min_write_file_format: mwf,
@@ -3547,7 +3551,7 @@ impl Vdbe {
         self.err_pc = usize::MAX;
         self.not_halted = false;
         self.halt_rc = None;
-        self.app_aggregate_callback_error = false;
+        self.schema_mismatch = false;
         if let Some(error) = &self.sort_callback_error {
             *error.lock().unwrap() = None;
         }
@@ -3563,10 +3567,11 @@ impl Vdbe {
         self.sort_callback_error.as_ref().is_some_and(|error| error.lock().unwrap().is_some())
     }
 
-    /// Whether this step stopped in an application aggregate/window callback.
+    /// Whether this step stopped with the SQLITE_SCHEMA the program itself raised (OP_Transaction's
+    /// cookie/generation check, vdbe.c:4376, or an expired statement, vdbe.c:9727).
     #[doc(hidden)]
-    pub fn has_app_aggregate_callback_error(&self) -> bool {
-        self.app_aggregate_callback_error
+    pub fn has_schema_mismatch(&self) -> bool {
+        self.schema_mismatch
     }
 
     /// `sqlite3_stmt_status(pStmt, op, resetFlag)` for the counters the machine keeps
@@ -3659,7 +3664,7 @@ impl Vdbe {
         // statement to end; it must not fail this statement.
         let _ = sqliters_types::membudget::take_malloc_failed();
         self.reset_schema_on_fault = 0;
-        self.app_aggregate_callback_error = false;
+        self.schema_mismatch = false;
         self.unpark_cursors(host);
         // "if( db->xProgress ){ iPrior = p->aCounter[SQLITE_STMTSTATUS_VM_STEP];
         //   nProgressLimit = db->nProgressOps - (iPrior % db->nProgressOps); }"
@@ -5284,6 +5289,7 @@ impl Vdbe {
                     };
                     if op.p5 != 0 && (i_meta as i32 != op.p3 || i_gen != p4) {
                         host.schema_mismatch(op.p1 as usize, i_meta);
+                        self.schema_mismatch = true;
                         return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
                     }
                 }
@@ -6836,6 +6842,7 @@ impl Vdbe {
                     };
                     if self.expired {
                         // abort_due_to_expired
+                        self.schema_mismatch = true;
                         return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
                     }
                     let ci = op.p1 as usize;
@@ -7194,9 +7201,7 @@ impl Vdbe {
                             let id = *a;
                             let args: Vec<RuntimeValue> = self.a_mem[p2..p2 + argc].iter().map(Mem::to_runtime_value).collect();
                             let result = if op.p1 != 0 { host.agg_inverse(id, &args) } else { host.agg_step(id, &args) };
-                            result.inspect_err(|_| {
-                                self.app_aggregate_callback_error = func.func_flags & SQLITE_FUNC_BUILTIN == 0;
-                            })?;
+                            result?;
                         }
                         Some(AggCtx::Win(w)) => {
                             // (pCtx->isError: "sqlite3VdbeError(p, "%s", sqlite3_value_text(pCtx->pOut))")
@@ -7238,16 +7243,12 @@ impl Vdbe {
                         Some(AggCtx::Host(a)) => {
                             let v = if is_value {
                                 match *a {
-                                    Some(id) => host.agg_value(id).inspect_err(|_| {
-                                        self.app_aggregate_callback_error = func.func_flags & SQLITE_FUNC_BUILTIN == 0;
-                                    })?,
+                                    Some(id) => host.agg_value(id)?,
                                     None => RuntimeValue::plain(Value::Null),
                                 }
                             } else {
                                 match a.take() {
-                                    Some(id) => host.agg_finalize(id).inspect_err(|_| {
-                                        self.app_aggregate_callback_error = func.func_flags & SQLITE_FUNC_BUILTIN == 0;
-                                    })?,
+                                    Some(id) => host.agg_finalize(id)?,
                                     None => RuntimeValue::plain(Value::Null),
                                 }
                             };

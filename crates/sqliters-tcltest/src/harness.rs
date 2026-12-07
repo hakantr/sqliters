@@ -843,7 +843,8 @@ impl HarnessVfsCounters {
         let mut fault = self.io_fault.lock().unwrap_or_else(|error| error.into_inner());
         let failed = if fault.persist != 0 && fault.hit != 0 {
             true
-        } else if fault.pending > 0 {
+        } else if fault.pending > 0 && !sqliters_types::test_diagnostics::simulated_io_errors_disabled() {
+            // (disable_simulated_io_errors, pager.c:3952, sets the counter to -1: nothing counts)
             fault.pending -= 1;
             fault.pending == 0
         } else {
@@ -877,6 +878,8 @@ struct HarnessVfsFile {
     inner: Box<dyn VfsFile>,
     counters: Arc<HarnessVfsCounters>,
     pending_dir_sync: AtomicBool,
+    /// os_unix.c `unixFile.inNormalWrite` (SQLITE_DEBUG): set by the SHARED -> RESERVED lock
+    in_normal_write: AtomicBool,
     closed: AtomicBool,
     pragma_path: Option<PathBuf>,
     io_version: i32,
@@ -1166,6 +1169,13 @@ impl VfsFile for HarnessVfsFile {
             check_test_vfs_full_fault(script)?;
             test_vfs_ioerr_fault(script, TestVfsEvent::Write, ErrorCode::IoErr as i32)?;
         }
+        // os_unix.c unixWrite (SQLITE_DEBUG, the reference testfixture): a normal write that covers
+        // the change counter (bytes 24..27) first reads it, "SimulateIOErrorBenign(1);
+        // rc = seekAndRead(pFile, 24, oldCntr, 4); SimulateIOErrorBenign(0);" - a counted
+        // operation whose failure is ignored and not a hard hit
+        if self.in_normal_write.load(Ordering::Acquire) && offset <= 24 && offset + buf.len() as u64 >= 27 {
+            let _ = self.counters.check_io_fault(extended::SQLITE_IOERR_READ, false);
+        }
         self.counters.check_io_fault(extended::SQLITE_IOERR_WRITE, true)?;
         self.counters.check_diskfull()?;
         self.inner.write_at(buf, offset)
@@ -1176,6 +1186,8 @@ impl VfsFile for HarnessVfsFile {
             let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
             TestVfsEvent::Truncate.call(script, &[&name, &self.file_id])?;
         }
+        // os_unix.c unixTruncate: SimulateIOError( return SQLITE_IOERR_TRUNCATE; )
+        self.counters.check_io_fault(extended::SQLITE_IOERR_TRUNCATE, true)?;
         self.inner.truncate(size)
     }
 
@@ -1219,7 +1231,14 @@ impl VfsFile for HarnessVfsFile {
             let _ = TestVfsEvent::Lock.call(script, &[&name, &(level as i32).to_string()]);
             test_vfs_ioerr_fault(script, TestVfsEvent::Lock, extended::SQLITE_IOERR_LOCK)?;
         }
-        self.inner.lock(level)
+        let before = self.inner.lock_level();
+        self.inner.lock(level)?;
+        // os_unix.c unixLock (SQLITE_DEBUG): "if( rc==SQLITE_OK && pFile->eFileLock<=SHARED_LOCK
+        // && eFileLock==RESERVED_LOCK ){ ... pFile->inNormalWrite = 1; }"
+        if before <= LockLevel::Shared && level == LockLevel::Reserved {
+            self.in_normal_write.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     fn unlock(&self, level: LockLevel) -> sqliters_types::Result<()> {
@@ -1228,6 +1247,10 @@ impl VfsFile for HarnessVfsFile {
             let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
             let _ = TestVfsEvent::Unlock.call(script, &[&name, &(level as i32).to_string()]);
             test_vfs_ioerr_fault(script, TestVfsEvent::Unlock, extended::SQLITE_IOERR_UNLOCK)?;
+        }
+        // posixUnlock: "if( pFile->eFileLock>SHARED_LOCK ){ ... pFile->inNormalWrite = 0; }"
+        if self.inner.lock_level() > LockLevel::Shared {
+            self.in_normal_write.store(false, Ordering::Release);
         }
         self.inner.unlock(level)
     }
@@ -1238,6 +1261,9 @@ impl VfsFile for HarnessVfsFile {
             let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
             let _ = TestVfsEvent::CheckReservedLock.call(script, &[&name]);
         }
+        // os_unix.c unixCheckReservedLock (and the other lock styles):
+        // SimulateIOError( return SQLITE_IOERR_CHECKRESERVEDLOCK; )
+        self.counters.check_io_fault(extended::SQLITE_IOERR_CHECKRESERVEDLOCK, true)?;
         self.inner.check_reserved_lock()
     }
 
@@ -1456,7 +1482,9 @@ impl Vfs for HarnessVfs {
         } else {
             String::new()
         };
-        self.counters.check_io_fault(ErrorCode::IoErr as i32, true)?;
+        // (os_unix.c unixOpen simulates an I/O error only in unixGetTempname, which a temporary
+        // file reaches when O_TMPFILE is unavailable; the VFS opens its temporary files with
+        // O_TMPFILE, so an open is not a counted operation)
         let file = self.inner.open(path, flags)?;
         self.counters
             .open_file_count
@@ -1478,6 +1506,7 @@ impl Vfs for HarnessVfs {
             inner: file,
             counters: Arc::clone(&self.counters),
             pending_dir_sync: AtomicBool::new(needs_dir_sync),
+            in_normal_write: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             pragma_path: self.script.as_ref().and(path).map(Path::to_path_buf),
             io_version: self.io_version,

@@ -1226,6 +1226,16 @@ impl Btree {
             let mut pin_prev: Pgno = 0;
 
             let res: Result<Pgno> = 'alloc: loop {
+                // an error leaves through `end_allocate_page`: "releasePage(pTrunk);
+                // releasePage(pPrevTrunk);" (btree.c)
+                macro_rules! alloc_try {
+                    ($e:expr) => {
+                        match $e {
+                            Ok(v) => v,
+                            Err(e) => break 'alloc Err(e),
+                        }
+                    };
+                }
                 if n_search > total_free {
                     break 'alloc Err(crate::corrupt_bkpt("cycle detected in freelist trunks"));
                 }
@@ -1257,7 +1267,7 @@ impl Btree {
                     trunk_bytes[7],
                 ]);
                 if k > max_possible_k {
-                    return Err(crate::corrupt_bkpt(format!(
+                    break 'alloc Err(crate::corrupt_bkpt(format!(
                         "freelist trunk {cur_trunk} leaf count {k} out of bounds"
                     )));
                 }
@@ -1265,13 +1275,13 @@ impl Btree {
                 if k == 0 && !search_list {
                     debug_assert_eq!(prev_trunk, 0);
                     {
-                        let hdr = self.pager.header_mut()?;
+                        let hdr = alloc_try!(self.pager.header_mut());
                         hdr.first_freelist_trunk_page = next_trunk;
                         hdr.total_freelist_pages = hdr.total_freelist_pages.saturating_sub(1);
                     }
                     // The trunk itself becomes the allocated page; C only makes it writable
                     // (`sqlite3PagerWrite(pTrunk->pDbPage)`), its bytes stay.
-                    self.pager.write_page(cur_trunk)?;
+                    alloc_try!(self.pager.write_page(cur_trunk));
                     if self.dtrace_persistent() {
                         sqliters_types::dtrace!("TR|alloc|page|pg={} o=empty-trunk", cur_trunk);
                     }
@@ -1289,13 +1299,13 @@ impl Btree {
                 if trunk_matches {
                     if k == 0 {
                         if prev_trunk == 0 {
-                            let hdr = self.pager.header_mut()?;
+                            let hdr = alloc_try!(self.pager.header_mut());
                             hdr.first_freelist_trunk_page = next_trunk;
                             hdr.total_freelist_pages = hdr.total_freelist_pages.saturating_sub(1);
                         } else {
-                            self.pager.write_page(prev_trunk)?[0..4]
+                            alloc_try!(self.pager.write_page(prev_trunk))[0..4]
                                 .copy_from_slice(&next_trunk.to_be_bytes());
-                            let hdr = self.pager.header_mut()?;
+                            let hdr = alloc_try!(self.pager.header_mut());
                             hdr.total_freelist_pages = hdr.total_freelist_pages.saturating_sub(1);
                         }
                     } else {
@@ -1305,7 +1315,7 @@ impl Btree {
                             trunk_bytes[10],
                             trunk_bytes[11],
                         ]);
-                        validate_free_pg(new_trunk)?;
+                        alloc_try!(validate_free_pg(new_trunk));
                         let rem_leaves = k - 1;
                         let rem_bytes_len = (rem_leaves as usize) * 4;
                         {
@@ -1313,8 +1323,16 @@ impl Btree {
                             // the rest of that page is not cleared.)
                             // btreeGetUnusedPage(pBt, iNewTrunk, &pNewTrunk, 0) ..
                             // releasePage(pNewTrunk)
-                            self.pin(new_trunk)?;
-                            let nt_buf = self.pager.write_page(new_trunk)?;
+                            alloc_try!(self.pin(new_trunk));
+                            // "rc = sqlite3PagerWrite(pNewTrunk->pDbPage); if( rc!=SQLITE_OK ){
+                            // releasePage(pNewTrunk); goto end_allocate_page; }"
+                            let nt_buf = match self.pager.write_page(new_trunk) {
+                                Ok(buf) => buf,
+                                Err(e) => {
+                                    self.unpin(new_trunk);
+                                    break 'alloc Err(e);
+                                }
+                            };
                             nt_buf[0..4].copy_from_slice(&next_trunk.to_be_bytes());
                             nt_buf[4..8].copy_from_slice(&rem_leaves.to_be_bytes());
                             if rem_bytes_len > 0 {
@@ -1324,17 +1342,17 @@ impl Btree {
                         }
                         self.unpin(new_trunk);
                         if prev_trunk == 0 {
-                            let hdr = self.pager.header_mut()?;
+                            let hdr = alloc_try!(self.pager.header_mut());
                             hdr.first_freelist_trunk_page = new_trunk;
                             hdr.total_freelist_pages = hdr.total_freelist_pages.saturating_sub(1);
                         } else {
-                            self.pager.write_page(prev_trunk)?[0..4]
+                            alloc_try!(self.pager.write_page(prev_trunk))[0..4]
                                 .copy_from_slice(&new_trunk.to_be_bytes());
-                            let hdr = self.pager.header_mut()?;
+                            let hdr = alloc_try!(self.pager.header_mut());
                             hdr.total_freelist_pages = hdr.total_freelist_pages.saturating_sub(1);
                         }
                     }
-                    self.pager.write_page(cur_trunk)?;
+                    alloc_try!(self.pager.write_page(cur_trunk));
                     if self.dtrace_persistent() {
                         sqliters_types::dtrace!(
                             "TR|alloc|page|pg={} o=searched-trunk k={}",
@@ -1382,7 +1400,7 @@ impl Btree {
                                 trunk_bytes[off + 2],
                                 trunk_bytes[off + 3],
                             ]);
-                            validate_free_pg(lp)?;
+                            alloc_try!(validate_free_pg(lp));
                             let matches_leaf = match mode {
                                 AllocMode::Exact(nb) => lp == nb,
                                 AllocMode::Le(nb) => lp <= nb,
@@ -1404,12 +1422,12 @@ impl Btree {
                             trunk_bytes[off + 2],
                             trunk_bytes[off + 3],
                         ]);
-                        validate_free_pg(leaf_pgno)?;
+                        alloc_try!(validate_free_pg(leaf_pgno));
                         let last_idx = (k - 1) as usize;
                         let last_off = 8 + 4 * last_idx;
                         let new_k = k - 1;
                         {
-                            let w = self.pager.write_page(cur_trunk)?;
+                            let w = alloc_try!(self.pager.write_page(cur_trunk));
                             if ci < last_idx {
                                 let last_bytes = [
                                     trunk_bytes[last_off],
@@ -1423,7 +1441,7 @@ impl Btree {
                             w[4..8].copy_from_slice(&new_k.to_be_bytes());
                         }
                         {
-                            let hdr = self.pager.header_mut()?;
+                            let hdr = alloc_try!(self.pager.header_mut());
                             hdr.total_freelist_pages = hdr.total_freelist_pages.saturating_sub(1);
                         }
                         // `btreeGetUnusedPage(.., noContent)`: a leaf that was put on the free
@@ -1432,11 +1450,16 @@ impl Btree {
                         // (`PAGER_GET_NOCONTENT`).
                         // (The reference stays with the caller.)
                         if self.has_content_get(leaf_pgno) {
-                            self.pin(leaf_pgno)?;
+                            alloc_try!(self.pin(leaf_pgno));
                         } else {
-                            self.pager.page_ref_nocontent(leaf_pgno)?;
+                            alloc_try!(self.pager.page_ref_nocontent(leaf_pgno));
                         }
-                        self.pager.write_page(leaf_pgno)?;
+                        // "rc = sqlite3PagerWrite((*ppPage)->pDbPage); if( rc!=SQLITE_OK ){
+                        // releasePage(*ppPage); *ppPage = 0; }"
+                        if let Err(e) = self.pager.write_page(leaf_pgno) {
+                            self.unpin(leaf_pgno);
+                            break 'alloc Err(e);
+                        }
                         if self.dtrace_persistent() {
                             sqliters_types::dtrace!(
                                 "TR|alloc|page|pg={} o=leaf idx={} k={} trunk={} near={}",
@@ -1490,7 +1513,14 @@ impl Btree {
             // pBt->pageSize); }" (trunk bbe31d3: the page may hold content an incremental
             // vacuum step vacated earlier in this transaction)
             if self.zero_freed_cells() {
-                self.pager.write_page(allocated)?.fill(0);
+                match self.pager.write_page(allocated) {
+                    Ok(buf) => buf.fill(0),
+                    Err(e) => {
+                        // "releasePage(*ppPage)" on a failed sqlite3PagerWrite
+                        self.unpin(allocated);
+                        return Err(e);
+                    }
+                }
             }
             if self.dtrace_persistent() {
                 sqliters_types::dtrace!("TR|alloc|page|pg={} o=extend", allocated);
@@ -6535,10 +6565,14 @@ pub fn commit_btrees_two_phase(
 
     vfs.delete(Path::new(&z_super), true)?;
 
+    // vdbeaux.c:3203-3212: "disable_simulated_io_errors(); ... sqlite3BtreeCommitPhaseTwo(pBt, 1);
+    // ... enable_simulated_io_errors();"
+    sqliters_pager::disable_simulated_io_errors();
     for (i, bt) in btrees.iter_mut().enumerate() {
         let retain = retain_reads.get(i).copied().unwrap_or(false);
         let _ = bt.commit_phase_two(retain, true);
     }
+    sqliters_pager::enable_simulated_io_errors();
 
     Ok(())
 }

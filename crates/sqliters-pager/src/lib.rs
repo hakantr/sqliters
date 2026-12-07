@@ -323,6 +323,20 @@ struct SqlJournalModeTransition {
 /// `SQLITE_MEMDB_DEFAULT_MAXSIZE`: the default `sqlite3GlobalConfig.mxMemdbSize`.
 const MEMDB_DEFAULT_MAXSIZE: i64 = 1_073_741_824;
 
+/// pager.c:3952 `disable_simulated_io_errors` (compiled only with SQLITE_TEST; here the
+/// `test-diagnostics` feature): "These routines are used to avoid simulated errors in places
+/// where we do not care about errors."
+pub fn disable_simulated_io_errors() {
+    #[cfg(feature = "test-diagnostics")]
+    sqliters_types::test_diagnostics::set_simulated_io_errors_disabled(true);
+}
+
+/// pager.c:3956 `enable_simulated_io_errors`.
+pub fn enable_simulated_io_errors() {
+    #[cfg(feature = "test-diagnostics")]
+    sqliters_types::test_diagnostics::set_simulated_io_errors_disabled(false);
+}
+
 pub struct Pager {
     /// `Pager.pTmpSpace` (`sqlite3PagerSetPagesize()`: `sqlite3PageMalloc(pageSize+8)`,
     /// `pager.c:3872`): the buffer `writeJournalHdr()` builds the journal header in.
@@ -461,6 +475,9 @@ pub struct Pager {
 
     /// Transaction-level undo state for atomic rollback
     tx_orig_page_count: Pgno,
+    /// pager.c `Pager.dbFileSize`: pages in the database file; valid in a write transaction
+    /// (`sqlite3PagerBegin`, pager.c:6063; grown by pager_write_pagelist, pager.c:4571)
+    db_file_size: Pgno,
     tx_orig_header: DatabaseHeader,
     tx_orig_auto_vacuum: AutoVacuumMode,
     tx_journaled: Bitvec,
@@ -823,6 +840,7 @@ impl Pager {
             n_read: 0,
             state: TransactionState::Open,
             tx_orig_page_count: 0,
+            db_file_size: 0,
             tx_orig_header: DatabaseHeader::default(),
             tx_orig_auto_vacuum: AutoVacuumMode::None,
             tx_journaled: Bitvec::new(64),
@@ -2768,6 +2786,10 @@ impl Pager {
                 }
                 self.a_stat[PAGER_STAT_WRITE] += 1;
                 write_result?;
+                // "if( pgno>pPager->dbFileSize ){ pPager->dbFileSize = pgno; }" (pager.c:4571)
+                if pgno > self.db_file_size {
+                    self.db_file_size = pgno;
+                }
                 if self.tracks_backup_publications() {
                     Self::publish_backup_page(
                         &mut self.backup_trackers, pgno, self.cache.entry_data(slot),
@@ -4456,6 +4478,8 @@ impl Pager {
         }
 
         self.tx_orig_page_count = self.page_count;
+        // "pPager->dbFileSize = pPager->dbSize;" (pager.c:6063)
+        self.db_file_size = self.page_count;
         self.tx_orig_header = self.header.clone();
         self.tx_orig_auto_vacuum = self.configured_auto_vacuum;
         self.tx_journaled = Bitvec::new(self.page_count.max(64));
@@ -6270,13 +6294,18 @@ impl Pager {
                     self.page_count
                 };
                 let target_size = u64::from(effective_disk_pages) * ps;
-                let file = self.db_file()?;
-                let current_size = file.file_size()?;
-                if current_size < target_size {
-                    if target_size - current_size >= ps {
-                        let _ = file.size_hint(target_size);
+                // "if( pPager->dbSize>pPager->dbFileSize ){ ... rc = pager_truncate(pPager, nNew);"
+                // (pager.c:6758): the size of the file is asked only then
+                if self.page_count > self.db_file_size {
+                    let file = self.db_file()?;
+                    let current_size = file.file_size()?;
+                    if current_size < target_size {
+                        if target_size - current_size >= ps {
+                            let _ = file.size_hint(target_size);
+                        }
+                        file.truncate(target_size)?;
+                        self.db_file_size = effective_disk_pages;
                     }
-                    file.truncate(target_size)?;
                 }
             }
 
@@ -6606,7 +6635,10 @@ impl Pager {
             };
             let target_size =
                 u64::from(effective_disk_pages) * u64::from(self.header.page_size);
-            if let Some(f) = self.file.as_deref()
+            // "else if( rc==SQLITE_OK && bCommit && pPager->dbFileSize>pPager->dbSize )"
+            // (pager.c:2212)
+            if self.db_file_size > self.page_count
+                && let Some(f) = self.file.as_deref()
                 && f.best_effort_file_size().is_ok_and(|sz| sz > target_size)
                 && let Err(error) = f.truncate(target_size)
             {
@@ -7503,6 +7535,9 @@ impl Pager {
                 if pgno != lock_byte {
                     let offset = u64::from(pgno - 1) * ps;
                     self.db_file()?.write_at(img, offset)?;
+                    if pgno > self.db_file_size {
+                        self.db_file_size = pgno;
+                    }
                     if self.tracks_backup_publications() {
                         Self::publish_backup_page(&mut self.backup_trackers, pgno, img);
                     }
@@ -7633,6 +7668,21 @@ impl Pager {
         if self.closed {
             return Ok(());
         }
+        // sqlite3PagerClose (pager.c:4261, 4302): "disable_simulated_io_errors(); ...
+        // enable_simulated_io_errors();"
+        struct SimulatedIoErrorsOff;
+        impl SimulatedIoErrorsOff {
+            fn new() -> Self {
+                disable_simulated_io_errors();
+                Self
+            }
+        }
+        impl Drop for SimulatedIoErrorsOff {
+            fn drop(&mut self) {
+                enable_simulated_io_errors();
+            }
+        }
+        let _simulated_io_errors_off = SimulatedIoErrorsOff::new();
 
         let idle_rollback = self.state == TransactionState::Open
             && !self.uses_temp_file_semantics()

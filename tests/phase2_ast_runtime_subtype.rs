@@ -3426,8 +3426,16 @@ fn group65_v1_machine_retains_application_aggregate_callback_error() {
                     assert!(matches!(statement.step().unwrap(), StepResult::Row(_)));
                 }
                 let step = statement.step().unwrap_err();
-                assert_eq!(step.code, ErrorCode::Error);
-                assert_eq!(step.message, "SQL logic error");
+                // vdbe.c abort_due_to_error (9660): "if( (rc&0xff)!=SQLITE_BUSY ){ rc = SQLITE_ERROR; }";
+                // measured in C: a legacy step returns BUSY ("database is locked") for a callback
+                // that returned BUSY, ERROR ("SQL logic error") for every other code
+                if code == ErrorCode::Busy {
+                    assert_eq!(step.code, ErrorCode::Busy);
+                    assert_eq!(step.message, "database is locked");
+                } else {
+                    assert_eq!(step.code, ErrorCode::Error);
+                    assert_eq!(step.message, "SQL logic error");
+                }
                 assert_eq!(calls.load(AtomicOrdering::Relaxed), fail_on);
                 assert_eq!(statement.c_reprepare_status().0, 0);
                 if reset {

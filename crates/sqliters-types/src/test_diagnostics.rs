@@ -19,6 +19,8 @@ enum WalAllocationFault {
 }
 
 thread_local! {
+    /// pager.c `disable_simulated_io_errors` (SQLITE_TEST): "sqlite3_io_error_pending = -1"
+    static SIMULATED_IO_ERRORS_DISABLED: Cell<bool> = const { Cell::new(false) };
     static WAL_ALLOCATION: Cell<WalAllocationFault> =
         const { Cell::new(WalAllocationFault::Idle) };
 }
@@ -141,4 +143,15 @@ pub fn set_fault_sim_callback(callback: Option<FaultSimCallback>) {
 pub fn fault_sim(i_test: i32) -> i32 {
     let callback = FAULT_SIM.with(|slot| slot.borrow().clone());
     callback.map_or(0, |cb| cb(i_test))
+}
+
+/// pager.c:3952 `disable_simulated_io_errors`: the operation counter of the simulated I/O
+/// error stops counting (an already persistent error keeps failing).
+pub fn set_simulated_io_errors_disabled(disabled: bool) {
+    SIMULATED_IO_ERRORS_DISABLED.with(|state| state.set(disabled));
+}
+
+/// Whether `disable_simulated_io_errors` is in effect.
+pub fn simulated_io_errors_disabled() -> bool {
+    SIMULATED_IO_ERRORS_DISABLED.with(Cell::get)
 }
