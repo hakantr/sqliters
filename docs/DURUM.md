@@ -104,6 +104,7 @@ Koordinasyon kuralları `AGENTS.md` → "Çalışma düzeni ve kararlar" bölüm
   - bağlam pager→btree→vdbe zincirinde açık parametre olarak taşınır;
   - `ConnectionInner`/`DatabaseSet` çağıranın tuttuğu parça ile geri çağrıya verilebilen parça olarak bölünür.
   - Geri çağrının kendi çağıranının pager'ına dokunması tanımlı bir hata olur; C'de bu durum zaten güvenilir değil.
+  - Bu kısıt yalnız pager'ın kendi G/Ç'si sırasındaki geri çağrı (VFS, tasarım notu §1 madde 1) içindir. VDBE düzeyindeki geri çağrılarda (uygulama işlevi, sanal tablo, preupdate hook) iç deyim C'deki gibi aynı veritabanını, taranan tabloyu bile kullanabilir (misc8-2.1). Sınırları C'nin kendi denetimleri çizer: `nVdbeRead`/`nVdbeWrite` sayaçları (vdbeapi.c:892-894), OP_Destroy "database table is locked" (vdbe.c:7199), OP_Savepoint/OP_AutoCommit "SQL statements in progress", "cannot change the schema while another statement is being prepared" (vdbe.c:9737).
   - Reddedilenler: C (`RefCell` ile içsel değişkenlik) ve D (ertelenmiş yürütme).
   - Uygulama, notun adım planıyla çekirdek hattında, R17'nin turundan sonra (aynı dosyalara dokunuyor).
   - **Engellediği işler (2026-12-05, S1 bulgusu ile genişledi):**
