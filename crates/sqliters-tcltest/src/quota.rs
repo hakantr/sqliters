@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use sqliters_types::{ErrorCode, LockGeometry, Result, SqliteError};
@@ -131,10 +131,9 @@ impl Quota {
 /// `::piLimit_N` holding the current limit; the variable's value afterwards is the new limit.
 fn tcl_quota_callback(script: &str, filename: &str, limit: &mut i64, size: i64) {
     use crate::harness::eval_global_in_active_interp as eval;
-    static COUNTER: AtomicU32 = AtomicU32::new(0x2545_f491);
-    let mut rnd = [0u8; 4];
-    rnd.copy_from_slice(&COUNTER.fetch_add(0x9e37_79b9, Ordering::Relaxed).to_le_bytes());
-    let var = format!("::piLimit_{}", u32::from_le_bytes(rnd) & 0x7fff_ffff);
+    // test_quota.c:1309: sqlite3_randomness(sizeof(rnd), &rnd) (4 bytes from the stream)
+    let rnd = sqliters_types::prng::random_u32();
+    let var = format!("::piLimit_{}", rnd & 0x7fff_ffff);
     let _ = eval(&format_list(&["set", &var, &limit.to_string()]));
     let mut words = parse_list(script).unwrap_or_else(|_| vec![script.to_owned()]);
     words.extend([filename.to_owned(), var.clone(), size.to_string()]);

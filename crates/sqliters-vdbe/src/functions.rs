@@ -877,9 +877,8 @@ fn eval_scalar_function_plain(
                 n += (r as usize) % (i_max + 1 - i_min);
             }
             let mut buf = vec![0u8; n];
-            if n > 0 {
-                sqliters_vfs::prng::randomness(&mut buf);
-            }
+            // test_func.c:68: sqlite3_randomness(n, zBuf) with n==0 resets the generator
+            sqliters_vfs::prng::randomness(&mut buf);
             Ok(Value::Text(buf.iter().map(|&b| Z_SRC[(b as usize) % Z_SRC.len()] as char).collect()))
         }
         "ROUND" => {
