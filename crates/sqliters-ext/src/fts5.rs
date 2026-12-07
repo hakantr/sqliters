@@ -2919,6 +2919,7 @@ impl VirtualTable for Fts5Table {
             } else if usable {
                 let pattern_ok = i_col >= 0
                     && i_col < n_col
+                    && !self.cfg.unindexed.get(i_col as usize).copied().unwrap_or(false)
                     && matches!(op, VTabConstraintOp::Like | VTabConstraintOp::Glob)
                     && match self.cfg.tokenizer.pattern() {
                         // `fts5UsePatternMatch`: a case-insensitive trigram tokenizer without
@@ -2941,8 +2942,9 @@ impl VirtualTable for Fts5Table {
                     idx_str.push('=');
                     b_seen_eq = true;
                     i_cons += 1;
+                    // (fts5_main.c:75-78: the rowid constraint is not omitted, so the core
+                    // still checks it: `rowid='abc'` matches nothing)
                     info.constraint_usage[i].argv_index = i_cons;
-                    info.constraint_usage[i].omit = true;
                 }
             }
         }
