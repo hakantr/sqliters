@@ -12967,7 +12967,13 @@ impl Statement {
             StmtCategory::Read => {
                 // (see the Write branch: the read transaction work before a program runs is not
                 // the core's execution)
-                let mut read_instances = SmallInstVec::new();
+                // sqlite3Step: "if( p->bIsReader ) db->nVdbeRead++" before the program runs, and
+                // `p->btreeMask` (sqlite3VdbeUsesBtree) names the databases it reads: the
+                // statement is a reader of them from its first step, so a statement a function of
+                // it runs (sqlite3_exec from an xFunc) that commits only downgrades their
+                // transactions (btree.c btreeEndTransaction: "db->nVdbeRead>1").
+                let mut read_instances = self.c_machine.as_ref()
+                    .map_or_else(SmallInstVec::new, |prog| mask_to_instances(&inner.db_set, prog.btree_mask as u16));
 
                 // If any virtual table has buffered in-tx writes, flush them before a `Read`
                 // statement executes so direct shadow-table queries or VDBE reads see fresh rows.
