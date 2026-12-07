@@ -121,7 +121,8 @@ pub(crate) fn rollback_before_autocommit(ctx: &mut ExecContext<'_>) -> Result<()
     ctx.deferred_fk_suspects.clear();
     ctx.mutation_pipeline.clear();
     ctx.publish();
-    ctx.commit_hooks.invoke_rollback_hook()
+    // (the rollback hook is called with the lendable part of the context: Y-13 design B)
+    ctx.split().0.commit_hooks.invoke_rollback_hook()
 }
 
 /// Whether the commit error leaves the transaction open or already caused a rollback.
@@ -143,7 +144,8 @@ fn rollback_failed_commit(ctx: &mut ExecContext<'_>) -> Result<()> {
     ctx.savepoints.clear();
     *ctx.rollback_count += 1;
     ctx.publish();
-    ctx.commit_hooks.invoke_rollback_hook()
+    // (the rollback hook is called with the lendable part of the context: Y-13 design B)
+    ctx.split().0.commit_hooks.invoke_rollback_hook()
 }
 
 fn pager_commit_failure(

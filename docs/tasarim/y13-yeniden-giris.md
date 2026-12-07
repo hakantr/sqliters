@@ -252,3 +252,7 @@ Seçenekler ve gerekçeler önceki nottan aynen geçerli:
 
 Sıra: S1 küçük ve bağımsızdır; S2 en büyük ve S3'ün önkoşuludur. S3'ün ölçüsü: `bat1.tcl`/`bat2.tcl` matrisinin Rust ile C'ye eşitlenmesi
 (`diff` boş), U1 hücreleri hariç.
+
+### Adim durumu (oturum 16, `f25-kabuk`)
+- **S1 tamam** (5dc07597): `enter` ve el birakma bekler; modlar kaydedilir; testler `tests/y35_thread_entry.rs`, `tests/phase1_core_ownership_and_lifecycle.rs` group3, `backup_locking_tests`.
+- **S2 kismi:** `ExecContext::split()` (uc ayrik odunc gorunumu) eklendi; tam bolunme icin devir notundaki "Kapsam bulgulari" 1-4 (iki ic-ice SQL mekanizmasi, kanca saklama, xCmp btree icinde) karar bekliyor.
