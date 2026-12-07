@@ -9,6 +9,13 @@ use std::rc::Rc;
 
 use sqliters_core::Connection;
 use sqliters_core::session::{
+    changegroup::{Changegroup, SQLITE_CHANGEGROUP_CONFIG_PATCHSET, changeset_concat, changeset_concat_strm},
+    apply::{
+        SQLITE_CHANGESET_ABORT, SQLITE_CHANGESET_CONFLICT, SQLITE_CHANGESET_CONSTRAINT, SQLITE_CHANGESET_DATA,
+        SQLITE_CHANGESET_FOREIGN_KEY, SQLITE_CHANGESET_NOTFOUND, SQLITE_CHANGESET_OMIT, SQLITE_CHANGESET_REPLACE,
+        SQLITE_CHANGESETAPPLY_FKNOACTION, SQLITE_CHANGESETAPPLY_IGNORENOOP, SQLITE_CHANGESETAPPLY_INVERT,
+        SQLITE_CHANGESETAPPLY_NOSAVEPOINT, SQLITE_CHANGESETAPPLY_NOUPDATELOOP, changeset_apply_v23,
+    },
     ChangesetIter, Session, SessionInput, XInput, changeset_invert, session_changeset_invert,
     record::{SQLITE_SESSION_OBJCONFIG_ROWID, SQLITE_SESSION_OBJCONFIG_SIZE},
 };
@@ -37,6 +44,7 @@ struct TestChangeIter {
 }
 
 thread_local! {
+    static GROUPS: RefCell<HashMap<u64, Changegroup>> = RefCell::new(HashMap::new());
     static SESSIONS: RefCell<HashMap<u64, TestSession>> = RefCell::new(HashMap::new());
     static ITERS: RefCell<HashMap<u64, TestChangeIter>> = RefCell::new(HashMap::new());
     static NEXT_ID: Cell<u64> = const { Cell::new(1) };
@@ -210,6 +218,12 @@ pub(crate) fn dispatch_builtin(
         "sqlite3changeset_invert" => cmd_changeset_invert(interp, cmd, args),
         "sql_exec_changeset" => cmd_sql_exec_changeset(host, interp, cmd, args),
         "sqlite3session_config" => cmd_session_config(cmd, args),
+        "sqlite3changegroup" => cmd_sqlite3changegroup(host, cmd, args),
+        "sqlite3changeset_concat" => cmd_changeset_concat(interp, cmd, args),
+        "sqlite3changeset_apply" => cmd_changeset_apply(host, interp, cmd, 1, args),
+        "sqlite3changeset_apply_v2" => cmd_changeset_apply(host, interp, cmd, 2, args),
+        "sqlite3changeset_apply_v3" => cmd_changeset_apply(host, interp, cmd, 3, args),
+        "sqlite3changeset_apply_replace_all" => cmd_apply_replace_all(host, cmd, args),
         _ => err(format!("invalid command name \"{cmd}\"")),
     }
 }
@@ -576,4 +590,339 @@ fn cmd_session_config(cmd: &str, args: &[String]) -> TclResult<String> {
         return test_session_error(sqliters_core::session::SQLITE_MISUSE, None);
     }
     Ok(i_val.to_string())
+}
+
+/// `testStreamInput()`-backed input or an in-memory one, as `testSqlite3changesetApply()` picks
+fn test_input(data: Vec<u8>, n_stream: i32) -> SessionInput {
+    if n_stream == 0 {
+        SessionInput::from_bytes(&data)
+    } else {
+        SessionInput::from_stream(test_stream_input(data, n_stream))
+    }
+}
+
+/// `test_filter_handler()` (line 589)
+fn test_filter_handler(script: &str, z_tab: &str) -> bool {
+    let mut words = parse_list(script).unwrap_or_else(|_| vec![script.to_owned()]);
+    words.push(z_tab.to_owned());
+    match eval_global_in_active_interp(&format_list(&words)) {
+        Some((Ok(r), _)) => crate::expr::parse_tcl_int(r.trim()).map(|v| v as i32).unwrap_or(1) != 0,
+        _ => true,
+    }
+}
+
+/// `test_filter_v3_handler()` (line 612)
+fn test_filter_v3_handler(script: &str, it: &ChangesetIter) -> bool {
+    let mut words = parse_list(script).unwrap_or_else(|_| vec![script.to_owned()]);
+    words.push(test_iter_data(it));
+    match eval_global_in_active_interp(&format_list(&words)) {
+        Some((Ok(r), _)) => crate::expr::parse_tcl_int(r.trim()).map(|v| v as i32).unwrap_or(1) != 0,
+        _ => true,
+    }
+}
+
+/// `test_conflict_handler()` (line 635)
+fn test_conflict_handler(script: &str, e_conf: i32, it: &ChangesetIter) -> i32 {
+    let mut words = parse_list(script).unwrap_or_else(|_| vec![script.to_owned()]);
+    let (z_tab, n_col, op, _) = it.op();
+    if e_conf == SQLITE_CHANGESET_FOREIGN_KEY {
+        words.push("FOREIGN_KEY".to_owned());
+        words.push(it.fk_conflicts().unwrap_or(0).to_string());
+    } else {
+        words.push(
+            match op {
+                sqliters_core::session::SQLITE_INSERT => "INSERT",
+                sqliters_core::session::SQLITE_UPDATE => "UPDATE",
+                _ => "DELETE",
+            }
+            .to_owned(),
+        );
+        words.push(z_tab.to_owned());
+        words.push(
+            match e_conf {
+                SQLITE_CHANGESET_DATA => "DATA",
+                SQLITE_CHANGESET_NOTFOUND => "NOTFOUND",
+                SQLITE_CHANGESET_CONFLICT => "CONFLICT",
+                SQLITE_CHANGESET_CONSTRAINT => "CONSTRAINT",
+                _ => "",
+            }
+            .to_owned(),
+        );
+        if op != sqliters_core::session::SQLITE_INSERT {
+            let mut old = Vec::new();
+            for i in 0..n_col {
+                test_append_value(&mut old, it.old(i as i32).ok().flatten());
+            }
+            words.push(format_list(&old));
+        }
+        if op != sqliters_core::session::SQLITE_DELETE {
+            let mut new = Vec::new();
+            for i in 0..n_col {
+                test_append_value(&mut new, it.new_value(i as i32).ok().flatten());
+            }
+            words.push(format_list(&new));
+        }
+        // If this is a CHANGESET_DATA or CHANGESET_CONFLICT conflict, append the conflicting row.
+        if e_conf == SQLITE_CHANGESET_DATA || e_conf == SQLITE_CHANGESET_CONFLICT {
+            let mut c = Vec::new();
+            for i in 0..n_col {
+                test_append_value(&mut c, it.conflict_value(i as i32).ok().flatten());
+            }
+            words.push(format_list(&c));
+        }
+    }
+    match eval_global_in_active_interp(&format_list(&words)) {
+        Some((Ok(r), _)) => match r.as_str() {
+            "OMIT" | "" => SQLITE_CHANGESET_OMIT,
+            "REPLACE" => SQLITE_CHANGESET_REPLACE,
+            "ABORT" => SQLITE_CHANGESET_ABORT,
+            other => crate::expr::parse_tcl_int(other.trim()).map(|v| v as i32).unwrap_or(0),
+        },
+        _ => 0,
+    }
+}
+
+/// `testSqlite3changesetApply()` (line 882)
+fn cmd_changeset_apply(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    cmd: &str,
+    i_version: i32,
+    args: &[String],
+) -> TclResult<String> {
+    let n_stream = test_tcl_integer(interp, SESSION_STREAM_TCL_VAR);
+    let mut flags = 0;
+    let mut args = args;
+    if i_version == 2 || i_version == 3 {
+        while let Some(z1) = args.first() {
+            let n = z1.len();
+            let l = z1.to_ascii_lowercase();
+            if n > 3 && n <= 12 && "-nosavepoint".starts_with(&l) {
+                flags |= SQLITE_CHANGESETAPPLY_NOSAVEPOINT;
+            } else if n > 3 && n <= 9 && "-noaction".starts_with(&l) {
+                flags |= SQLITE_CHANGESETAPPLY_FKNOACTION;
+            } else if n > 2 && n <= 7 && "-invert".starts_with(&l) {
+                flags |= SQLITE_CHANGESETAPPLY_INVERT;
+            } else if n > 2 && n <= 11 && "-ignorenoop".starts_with(&l) {
+                flags |= SQLITE_CHANGESETAPPLY_IGNORENOOP;
+            } else if n > 3 && n <= 13 && "-noupdateloop".starts_with(&l) {
+                flags |= SQLITE_CHANGESETAPPLY_NOUPDATELOOP;
+            } else {
+                break;
+            }
+            args = &args[1..];
+        }
+    }
+    if args.len() != 3 && args.len() != 4 {
+        let z_msg = if i_version == 2 || i_version == 3 {
+            "?-nosavepoint? ?-inverse? ?-ignorenoop? DB CHANGESET CONFLICT-SCRIPT ?FILTER-SCRIPT?"
+        } else {
+            "DB CHANGESET CONFLICT-SCRIPT ?FILTER-SCRIPT?"
+        };
+        return wrong_args(cmd, z_msg);
+    }
+    let conn = db_conn(host, &args[0])?;
+    let data = bytes_of(&args[1]);
+    let conflict_script = args[2].clone();
+    let filter_script = args.get(3).cloned();
+    let mut x_conflict = |e: i32, it: &ChangesetIter| test_conflict_handler(&conflict_script, e, it);
+    let mut f_tab;
+    let mut f_iter;
+    let (x_filter, x_filter_iter): (
+        Option<&mut dyn FnMut(&str) -> bool>,
+        Option<&mut dyn FnMut(&ChangesetIter) -> bool>,
+    ) = match (&filter_script, i_version) {
+        (Some(fs), 3) => {
+            f_iter = |it: &ChangesetIter| test_filter_v3_handler(fs, it);
+            (None, Some(&mut f_iter))
+        }
+        (Some(fs), _) => {
+            f_tab = |t: &str| test_filter_handler(fs, t);
+            (Some(&mut f_tab), None)
+        }
+        (None, _) => (None, None),
+    };
+    let (rc, rebase) = {
+        // (the conflict and filter scripts run in this interpreter)
+        let _scope = crate::harness::enter_interp_scope(interp);
+        changeset_apply_v23(
+            &conn,
+            test_input(data, n_stream),
+            x_filter,
+            x_filter_iter,
+            &mut x_conflict,
+            i_version == 2 || i_version == 3,
+            flags,
+        )
+    };
+    if rc != SQLITE_OK {
+        return test_session_error(rc, None);
+    }
+    if let Some(r) = rebase
+        && (i_version == 2 || i_version == 3)
+    {
+        interp.last_result_is_bytearray = true;
+        return Ok(tcl_bytes(&r));
+    }
+    Ok(String::new())
+}
+
+/// `test_sqlite3changeset_apply_replace_all()` (line 1050) with `replace_handler()` (line 802)
+fn cmd_apply_replace_all(host: &SharedHost, cmd: &str, args: &[String]) -> TclResult<String> {
+    let [db, cs] = args else {
+        return wrong_args(cmd, "DB CHANGESET");
+    };
+    let conn = db_conn(host, db)?;
+    let mut x_conflict = |e: i32, _it: &ChangesetIter| {
+        if e == SQLITE_CHANGESET_DATA { SQLITE_CHANGESET_REPLACE } else { SQLITE_CHANGESET_OMIT }
+    };
+    let (rc, _) = changeset_apply_v23(
+        &conn,
+        SessionInput::from_bytes(&bytes_of(cs)),
+        None,
+        None,
+        &mut x_conflict,
+        false,
+        0,
+    );
+    if rc != SQLITE_OK {
+        return test_session_error(rc, None);
+    }
+    Ok(String::new())
+}
+
+/// `test_sqlite3changegroup()` (line 1916)
+fn cmd_sqlite3changegroup(host: &SharedHost, cmd: &str, args: &[String]) -> TclResult<String> {
+    let [name] = args else {
+        return wrong_args(cmd, "CMD");
+    };
+    let id = next_id();
+    GROUPS.with(|g| g.borrow_mut().insert(id, Changegroup::new()));
+    crate::harness::register_changegroup_cmd(host, name, id);
+    Ok(name.clone())
+}
+
+/// The destructor `test_changegroup_del()` (line 1590)
+pub(crate) fn destroy_changegroup(id: u64) {
+    GROUPS.with(|g| g.borrow_mut().remove(&id));
+}
+
+/// `test_changegroup_cmd()` (line 1613)
+pub(crate) fn changegroup_method(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    cmd: &str,
+    id: u64,
+    args: &[String],
+) -> TclResult<String> {
+    const SUBS: &[(&str, usize, &str)] = &[
+        ("schema", 2, "DB DBNAME"),
+        ("add", 1, "CHANGESET"),
+        ("output", 0, ""),
+        ("delete", 0, ""),
+        ("add_change", 1, "ITERATOR"),
+        ("change_begin", 3, "TYPE TABLE INDIRECT"),
+        ("change_int64", 3, "[new|old] ICOL VALUE"),
+        ("change_null", 2, "[new|old] ICOL"),
+        ("change_double", 3, "[new|old] ICOL VALUE"),
+        ("change_text", 3, "[new|old] ICOL VALUE"),
+        ("change_blob", 3, "[new|old] ICOL VALUE"),
+        ("change_finish", 1, "BDISCARD"),
+        ("change_finishne", 1, "BDISCARD"),
+        ("config", 2, "OPTION INTVAL"),
+        ("change_text-1", 3, "[new|old] ICOL VALUE"),
+        ("change_begin_ne", 3, "TYPE TABLE INDIRECT"),
+    ];
+    let Some(sub) = args.first() else {
+        return wrong_args(cmd, "SUBCOMMAND ...");
+    };
+    let names: Vec<&str> = SUBS.iter().map(|s| s.0).collect();
+    let i_sub = get_index(sub, &names, "sub-command")?;
+    if args.len() != 1 + SUBS[i_sub].1 {
+        return wrong_args(&format!("{cmd} {sub}"), SUBS[i_sub].2);
+    }
+    let a = &args[1..];
+    match i_sub {
+        1 => {
+            let rc = GROUPS.with(|g| g.borrow_mut().get_mut(&id).map(|g| g.add(&bytes_of(&a[0]))));
+            match rc {
+                Some(SQLITE_OK) => Ok(String::new()),
+                Some(rc) => test_session_error(rc, None),
+                None => err("no such changegroup".to_owned()),
+            }
+        }
+        2 => {
+            let r = GROUPS.with(|g| g.borrow().get(&id).map(|g| g.output(None)));
+            match r {
+                Some((SQLITE_OK, b)) => {
+                    interp.last_result_is_bytearray = true;
+                    Ok(tcl_bytes(&b))
+                }
+                Some((rc, _)) => test_session_error(rc, None),
+                None => err("no such changegroup".to_owned()),
+            }
+        }
+        3 => {
+            crate::harness::delete_host_cmd_if_exists(host, interp, cmd);
+            Ok(String::new())
+        }
+        4 => {
+            let Some(iid) = crate::harness::session_iter_id(host, &a[0]) else {
+                return err(format!("no such iter: {}", a[0]));
+            };
+            let rc = ITERS.with(|its| {
+                let mut its = its.borrow_mut();
+                let it = its.get_mut(&iid).and_then(|t| t.iter.as_mut())?;
+                GROUPS.with(|g| g.borrow_mut().get_mut(&id).map(|g| g.add_change(it)))
+            });
+            match rc {
+                Some(SQLITE_OK) => Ok(String::new()),
+                Some(rc) => test_session_error(rc, None),
+                None => err("no such iter".to_owned()),
+            }
+        }
+        13 => {
+            let opt = get_index(&a[0], &["patchset"], "option")?;
+            let _ = opt;
+            let mut i_arg = get_int(&a[1])?;
+            let rc = GROUPS.with(|g| {
+                g.borrow_mut().get_mut(&id).map(|g| g.config(SQLITE_CHANGEGROUP_CONFIG_PATCHSET, &mut i_arg))
+            });
+            match rc {
+                Some(SQLITE_OK) => Ok(i_arg.to_string()),
+                Some(rc) => test_session_error(rc, None),
+                None => err("no such changegroup".to_owned()),
+            }
+        }
+        _ => err(format!("not ported: sqlite3changegroup {}", SUBS[i_sub].0)),
+    }
+}
+
+/// `test_sqlite3changeset_concat()` (line 1144)
+fn cmd_changeset_concat(interp: &mut TclInterp, cmd: &str, args: &[String]) -> TclResult<String> {
+    let [left, right] = args else {
+        return wrong_args(cmd, "LEFT RIGHT");
+    };
+    let (l, r) = (bytes_of(left), bytes_of(right));
+    let n_stream = test_tcl_integer(interp, SESSION_STREAM_TCL_VAR);
+    let res = if n_stream > 0 {
+        let mut out = Vec::new();
+        let rc = {
+            let mut f = |d: &[u8]| {
+                out.extend_from_slice(d);
+                SQLITE_OK
+            };
+            changeset_concat_strm(test_stream_input(l, n_stream), test_stream_input(r, n_stream), &mut f)
+        };
+        if rc == SQLITE_OK { Ok(out) } else { Err(rc) }
+    } else {
+        changeset_concat(&l, &r)
+    };
+    match res {
+        Ok(b) => {
+            interp.last_result_is_bytearray = true;
+            Ok(tcl_bytes(&b))
+        }
+        Err(rc) => test_session_error(rc, None),
+    }
 }

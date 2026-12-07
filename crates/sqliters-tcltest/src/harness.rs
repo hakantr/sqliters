@@ -106,6 +106,8 @@ enum HostCmdTarget {
     Session(u64),
     /// A changeset iterator command (`csiterN`, test_session.c).
     SessionIter(u64),
+    /// A changegroup object command (`sqlite3changegroup CMD`, test_session.c).
+    Changegroup(u64),
 }
 
 #[derive(Default, Clone)]
@@ -524,6 +526,12 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3changeset_invert", "session_cmd"),
     ("sql_exec_changeset", "session_cmd"),
     ("sqlite3session_config", "session_cmd"),
+    ("sqlite3changeset_apply", "session_cmd"),
+    ("sqlite3changegroup", "session_cmd"),
+    ("sqlite3changeset_concat", "session_cmd"),
+    ("sqlite3changeset_apply_v2", "session_cmd"),
+    ("sqlite3changeset_apply_v3", "session_cmd"),
+    ("sqlite3changeset_apply_replace_all", "session_cmd"),
     ("sqlite3_recover_init", "sqlite3_recover_init"),
     ("sqlite3_recover_init_sql", "sqlite3_recover_init_sql"),
     ("sqlite3_dbdata_init", "sqlite3_dbdata_init"),
@@ -2207,6 +2215,7 @@ pub(crate) fn delete_host_cmd_if_exists(host: &SharedHost, interp: &mut TclInter
         Some(HostCmdTarget::Backup(backup_id)) => invoke_backup_delete_hook(host, backup_id),
         Some(HostCmdTarget::Session(id)) => crate::session_cmds::destroy_session(id),
         Some(HostCmdTarget::SessionIter(id)) => crate::session_cmds::destroy_iter(id),
+        Some(HostCmdTarget::Changegroup(id)) => crate::session_cmds::destroy_changegroup(id),
         Some(HostCmdTarget::Intck(id)) => {
             let ck = host.borrow_mut().intcks.remove(&id);
             if let Some((ck, conn)) = ck {
@@ -2219,6 +2228,18 @@ pub(crate) fn delete_host_cmd_if_exists(host: &SharedHost, interp: &mut TclInter
 
 pub(crate) fn register_session_cmd(host: &SharedHost, name: &str, id: u64) {
     host.borrow_mut().cmd_table.insert(name.to_owned(), HostCmdTarget::Session(id));
+}
+
+pub(crate) fn register_changegroup_cmd(host: &SharedHost, name: &str, id: u64) {
+    host.borrow_mut().cmd_table.insert(name.to_owned(), HostCmdTarget::Changegroup(id));
+}
+
+/// The iterator behind the command `name` (`Tcl_GetCommandInfo`)
+pub(crate) fn session_iter_id(host: &SharedHost, name: &str) -> Option<u64> {
+    match host.borrow().cmd_table.get(name) {
+        Some(HostCmdTarget::SessionIter(id)) => Some(*id),
+        _ => None,
+    }
 }
 
 pub(crate) fn register_session_iter_cmd(host: &SharedHost, name: &str, id: u64) {
@@ -2259,6 +2280,7 @@ pub(crate) fn rename_or_delete_host_cmd(
             HostCmdTarget::Recover(_) => {}
             HostCmdTarget::Session(id) => crate::session_cmds::destroy_session(id),
             HostCmdTarget::SessionIter(id) => crate::session_cmds::destroy_iter(id),
+            HostCmdTarget::Changegroup(id) => crate::session_cmds::destroy_changegroup(id),
             HostCmdTarget::Builtin(_) => {}
         }
     } else {
@@ -2964,6 +2986,7 @@ pub fn invoke_host_cmd(
         HostCmdTarget::Recover(id) => Some(dispatch_recover_method(host, interp, cmd, id, args)),
         HostCmdTarget::Session(id) => Some(crate::session_cmds::session_method(host, interp, cmd, id, args)),
         HostCmdTarget::SessionIter(id) => Some(crate::session_cmds::iter_method(host, interp, cmd, id, args)),
+        HostCmdTarget::Changegroup(id) => Some(crate::session_cmds::changegroup_method(host, interp, cmd, id, args)),
         HostCmdTarget::Superlock(id) => {
             // superunlock_cmd: no arguments; the command deletes itself
             if !args.is_empty() {

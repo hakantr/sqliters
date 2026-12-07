@@ -1,6 +1,6 @@
 # Devir notu: dal `session` (F4.2: preupdate hook, ardından session eklentisi)
 
-Çalışma ağacı: `/home/hakan/github/sqliters-fts3`, dal `session` (taban 6bc82f4d = `tek-c-yolu`).
+Çalışma ağacı: `/home/hakan/github/sqliters-wt` (eski yol `sqliters-fts3` artık yok), dal `session` (2. tur tabanı 4004aef5 = `tek-c-yolu`).
 Bu not tek başına yeterli olacak şekilde yazıldı. Önce `AGENTS.md`, `docs/OZELLIKLER.md` (satırlar `SESSION`, `PREUPDATE_HOOK`) okunur.
 
 ## 1. Yapılanlar

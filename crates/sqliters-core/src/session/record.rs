@@ -668,6 +668,28 @@ fn session_update_max_size(
     SQLITE_OK
 }
 
+/// `sessionGrowHash()` (line 996) without the memory accounting: if required, grow the hash
+/// table of `tab`; returns the old and the new number of buckets when it grew.
+pub fn session_grow_hash(tab: &mut SessionTable, b_patchset: bool) -> Option<(usize, usize)> {
+    let (n_change, n_entry) = (tab.n_change(), tab.n_entry as usize);
+    if n_change == 0 || n_entry >= n_change / 2 {
+        let n_new = 2 * if n_change != 0 { n_change } else { 128 };
+        let old = std::mem::take(&mut tab.ap_change);
+        let mut ap_new: Vec<Vec<SessionChange>> = (0..n_new).map(|_| Vec::new()).collect();
+        for bucket in old.into_iter() {
+            // from the head of the C chain to its tail
+            for p in bucket.into_iter().rev() {
+                let b_pk_only = p.op == SQLITE_DELETE && b_patchset;
+                let i_hash = session_change_hash(tab, b_pk_only, &p.record, n_new);
+                ap_new[i_hash].push(p);
+            }
+        }
+        tab.ap_change = ap_new;
+        return Some((n_change, n_new));
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------------------------
 // The session object (lines 1000-2470)
 // ---------------------------------------------------------------------------------------------
@@ -702,24 +724,10 @@ impl SessionState {
 
     /// `sessionGrowHash()` (line 996)
     fn grow_hash(&mut self, b_patchset: bool, ti: usize) -> i32 {
-        let (n_change, n_entry) = (self.tables[ti].n_change(), self.tables[ti].n_entry as usize);
-        if n_change == 0 || n_entry >= n_change / 2 {
-            let n_new = 2 * if n_change != 0 { n_change } else { 128 };
+        if let Some((n_old, n_new)) = session_grow_hash(&mut self.tables[ti], b_patchset) {
             self.malloc(8 * n_new);
-            let tab = &mut self.tables[ti];
-            let old = std::mem::take(&mut tab.ap_change);
-            let mut ap_new: Vec<Vec<SessionChange>> = (0..n_new).map(|_| Vec::new()).collect();
-            for bucket in old.into_iter() {
-                // from the head of the C chain to its tail
-                for p in bucket.into_iter().rev() {
-                    let b_pk_only = p.op == SQLITE_DELETE && b_patchset;
-                    let i_hash = session_change_hash(tab, b_pk_only, &p.record, n_new);
-                    ap_new[i_hash].push(p);
-                }
-            }
-            tab.ap_change = ap_new;
-            if n_change > 0 {
-                self.free(8 * n_change);
+            if n_old > 0 {
+                self.free(8 * n_old);
             }
         }
         SQLITE_OK

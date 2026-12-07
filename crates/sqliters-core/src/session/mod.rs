@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sqliters_types::Value;
 
+pub mod apply;
+pub mod changegroup;
 pub mod record;
 pub use record::Session;
 
@@ -367,6 +369,9 @@ pub struct ChangesetIter {
     pub b_invert: bool,
     /// `bSkipEmpty`
     pub b_skip_empty: bool,
+    /// `pConflict`: the row the apply conflict handler is told about (one value per column of
+    /// the conflict statement, a snapshot of `sqlite3_column_value()`)
+    pub conflict: Option<Vec<Value>>,
 }
 
 /// What `sessionChangesetNextOne()` found besides the return code.
@@ -395,6 +400,7 @@ impl ChangesetIter {
             b_patchset: false,
             b_invert,
             b_skip_empty,
+            conflict: None,
         }
     }
 
@@ -647,6 +653,27 @@ impl ChangesetIter {
             return Err(SQLITE_RANGE);
         }
         Ok(self.ap_value[self.n_col + i_val as usize].as_ref())
+    }
+
+    /// `sqlite3changeset_conflict()` (line 4165): `Err(SQLITE_MISUSE/SQLITE_RANGE)`, else the
+    /// value of the conflicting row.
+    pub fn conflict_value(&self, i_val: i32) -> Result<Option<&Value>, i32> {
+        let Some(row) = self.conflict.as_ref() else {
+            return Err(SQLITE_MISUSE);
+        };
+        if i_val < 0 || i_val as usize >= self.n_col {
+            return Err(SQLITE_RANGE);
+        }
+        Ok(row.get(i_val as usize))
+    }
+
+    /// `sqlite3changeset_fk_conflicts()` (line 4188): the number of foreign key violations
+    /// (`nCol` of the iterator passed to the conflict handler for `CHANGESET_FOREIGN_KEY`).
+    pub fn fk_conflicts(&self) -> Result<i32, i32> {
+        if self.conflict.is_some() || !self.ap_value.is_empty() {
+            return Err(SQLITE_MISUSE);
+        }
+        Ok(self.n_col as i32)
     }
 
     /// `sqlite3changeset_finalize()` (line 4167): the iterator's final result code.
