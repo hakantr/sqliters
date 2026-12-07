@@ -2717,7 +2717,9 @@ impl Fts5Index {
                 if (flags & FTS5INDEX_QUERY_DESC) != 0 {
                     it.flags |= FTS5_SEGITER_REVERSE;
                 }
-                if b_dlidx {
+                // fts5_index.c:2791: the doclist-index belongs to the term only if the term
+                // starts on the leaf page the %_idx lookup gave
+                if b_dlidx && i_pg == it.i_term_leaf_pgno {
                     self.seg_iter_load_dlidx(ctx, it)?;
                 }
                 if (flags & FTS5INDEX_QUERY_DESC) != 0 {
