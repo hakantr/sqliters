@@ -3957,7 +3957,7 @@ impl Vdbe {
                         // TOOBIG leaves p->zErrMsg NULL: sqlite3_errmsg() is then sqlite3ErrStr(rc)
                         // (vdbeaux.c sqlite3VdbeTransferError -> sqlite3Error(db, rc); main.c sqlite3_errmsg)
                         let msg = msg.unwrap_or_else(|| error_code_of((op.p1 & 0xff) as u8).as_str().as_bytes().to_vec());
-                        let msg = String::from_utf8_lossy(&msg).into_owned();
+                        let msg = String::from_utf8(msg).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
                         let code = (op.p1 & 0xff) as u8;
                         let ec = error_code_of(code);
                         let mut e = SqliteError::with_extended(op.p1, msg);

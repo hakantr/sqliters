@@ -33,6 +33,7 @@ pub const SQLITE_PRINTF_INTERNAL: u8 = 0x01;
 /// the lookaside slot or of `malloc_usable_size()`. Here [`StrAccum::enlarge`] sets
 /// `n_alloc = szNew`, the size really reserved by `try_reserve_exact()`; nothing else about the
 /// allocator is imitated.
+#[derive(Debug, Clone)]
 pub struct StrAccum {
     z_text: Vec<u8>,
     n_alloc: usize,
@@ -71,6 +72,19 @@ impl StrAccum {
     }
     pub fn n_char(&self) -> usize {
         self.z_text.len()
+    }
+    /// `p->mxAlloc = n` (groupConcatStep, func.c:2304; groupConcatInverse, func.c:2397).
+    pub fn set_mx_alloc(&mut self, n: usize) {
+        self.mx_alloc = n;
+    }
+    /// groupConcatInverse (func.c:2390-2395): drop `n` bytes at the front of the text
+    /// (`nChar = 0` when `n >= nChar`, else `nChar -= n; memmove`); `nAlloc` and `accError` stay.
+    pub fn remove_front(&mut self, n: usize) {
+        if n >= self.z_text.len() {
+            self.z_text.clear();
+        } else {
+            self.z_text.drain(..n);
+        }
     }
     pub fn n_alloc(&self) -> usize {
         self.n_alloc
@@ -464,9 +478,20 @@ pub fn sqlite3_vmprintf(fmt: &[u8], args: &[Value], limit_length: usize) -> Resu
 /// `sqlite3ErrStr(rc)` (`sqlite3VdbeTransferError`, `sqlite3_errmsg`). Returns the message as text.
 pub fn db_message(fmt: &[u8], args: &[Value], limit_length: i32, code: sqliters_types::ErrorCode) -> String {
     match sqlite3_vmprintf(fmt, args, usize::try_from(limit_length).unwrap_or(0)) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Ok(b) => String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
         Err(_) => code.as_str().to_owned(),
     }
+}
+
+/// `sqlite3_snprintf(n, zBuf, zFormat, ...)` (printf.c:1613-1631): `StrAccum` over a fixed `n`-byte buffer with
+/// `mxAlloc==0`, so output beyond `n-1` bytes is cut (the accumulator stops at `nAlloc-1`, printf.c:1241-1246).
+pub fn sqlite3_snprintf(n: usize, fmt: &[u8], args: &[Value]) -> Vec<u8> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut acc = StrAccum::new(n, 0);
+    str_vappendf(&mut acc, fmt, args);
+    acc.finish().unwrap_or_default()
 }
 
 /// `sqlite3_mprintf(zFormat, ...)` (printf.c:1519-1535): `zBase[70]`, `mxAlloc = SQLITE_MAX_LENGTH`, no
@@ -1000,7 +1025,17 @@ pub fn str_vappendf(acc: &mut StrAccum, fmt: &[u8], args: &[Value]) {
                     z.len()
                 };
                 adjust_width_for_utf8(altform2, &mut width, &z[..length]);
-                body = z[..length].to_vec();
+                // printf.c:1146-1160 (the common tail): the padding and `sqlite3_str_append(pAccum, bufpt, length)`
+                // straight from the argument, no intermediate copy
+                let pad = width - length as i64;
+                if pad > 0 && !left_justify {
+                    acc.append_char(pad, b' ');
+                }
+                acc.append(&z[..length]);
+                if pad > 0 && left_justify {
+                    acc.append_char(pad, b' ');
+                }
+                continue 'outer;
             }
             Et::EscJ | Et::EscBigJ => {
                 let t = a.text();
