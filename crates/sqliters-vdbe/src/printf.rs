@@ -17,68 +17,230 @@ const MX_ALLOC: usize = 1_000_000_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrintfTooBig;
 
-/// `StrAccum` (printf.c:1221-1256): `mx_alloc` is `mxAlloc`; `n_alloc` is `nAlloc` as the C
-/// code would see it from an allocator that returns exactly the requested size. C's
-/// `nAlloc = sqlite3DbMallocSize()` (printf.c:1256) is the real block size (lookaside slot or
-/// `malloc_usable_size`), which only matters for a result exactly at the limit; it is not
-/// modelled (`docs/tasarim/uzunluk-siniri.md`, band `limit-uzunluk-ayirici`).
-struct Acc {
-    out: Vec<u8>,
-    too_big: bool,
-    mx_alloc: usize,
+/// `SQLITE_TOOBIG`, `SQLITE_NOMEM` as stored in `StrAccum.accError`.
+pub const ACC_TOOBIG: u8 = 18;
+pub const ACC_NOMEM: u8 = 7;
+/// `SQLITE_PRINT_BUF_SIZE`: size of the stack buffer `zBase` of `sqlite3VMPrintf`/`sqlite3_mprintf`.
+pub const SQLITE_PRINT_BUF_SIZE: usize = 70;
+/// `SQLITE_PRINTF_INTERNAL` (printf.c: enables `%T`, `%S`).
+pub const SQLITE_PRINTF_INTERNAL: u8 = 0x01;
+
+/// `StrAccum` / `sqlite3_str` (sqliteInt.h, printf.c:1221-1330): `z_text` holds `zText[0..nChar]`
+/// (`nChar` is its length), `n_alloc` is `nAlloc`, `mx_alloc` is `mxAlloc`, `acc_error` is `accError`.
+///
+/// THE ONE ALLOCATOR-DEPENDENT POINT (`limit-uzunluk-ayirici`, docs/tasarim/uzunluk-siniri.md): after
+/// the allocation C runs `p->nAlloc = sqlite3DbMallocSize(p->db, zNew)` (printf.c:1256), the size of
+/// the lookaside slot or of `malloc_usable_size()`. Here [`StrAccum::enlarge`] sets
+/// `n_alloc = szNew`, the size really reserved by `try_reserve_exact()`; nothing else about the
+/// allocator is imitated.
+pub struct StrAccum {
+    z_text: Vec<u8>,
     n_alloc: usize,
+    mx_alloc: usize,
+    pub acc_error: u8,
+    pub printf_flags: u8,
 }
 
-impl Acc {
-    /// `sqlite3_str_append()` & co. (printf.c:1280-1302): `nChar+N >= nAlloc` calls
-    /// `sqlite3StrAccumEnlarge()` whose size rule is printf.c:1233-1250.
-    fn room(&mut self, n: usize) -> bool {
-        if self.too_big {
-            return false;
+impl StrAccum {
+    /// `sqlite3StrAccumInit(p, db, zBase, n, mx)`: `n` is the size of the initial buffer `zBase`.
+    pub fn new(n_base: usize, mx_alloc: usize) -> StrAccum {
+        StrAccum {
+            z_text: Vec::with_capacity(n_base),
+            n_alloc: n_base,
+            mx_alloc,
+            acc_error: 0,
+            printf_flags: 0,
         }
-        let n_char = self.out.len();
-        if n_char.saturating_add(n) < self.n_alloc {
+    }
+    /// `sqlite3_str_new(db)` (printf.c:1467): `mxAlloc` = `aLimit[SQLITE_LIMIT_LENGTH]`, no `zBase`.
+    pub fn str_new(limit_length: Option<usize>) -> StrAccum {
+        StrAccum::new(0, limit_length.unwrap_or(1_000_000_000))
+    }
+    /// `sqlite3VMPrintf` / `sqlite3MPrintf` (printf.c:1479-1488): `zBase[70]`,
+    /// `mxAlloc = aLimit[SQLITE_LIMIT_LENGTH]`, `SQLITE_PRINTF_INTERNAL`.
+    pub fn for_vmprintf(limit_length: usize) -> StrAccum {
+        let mut a = StrAccum::new(SQLITE_PRINT_BUF_SIZE, limit_length);
+        a.printf_flags = SQLITE_PRINTF_INTERNAL;
+        a
+    }
+    /// `sqlite3_mprintf` (printf.c:1529): `zBase[70]`, `mxAlloc = SQLITE_MAX_LENGTH`, no internal conversions.
+    pub fn for_mprintf() -> StrAccum {
+        StrAccum::new(SQLITE_PRINT_BUF_SIZE, MX_ALLOC)
+    }
+    pub fn n_char(&self) -> usize {
+        self.z_text.len()
+    }
+    pub fn n_alloc(&self) -> usize {
+        self.n_alloc
+    }
+    pub fn mx_alloc(&self) -> usize {
+        self.mx_alloc
+    }
+    /// `sqlite3_str_value()`
+    pub fn value(&self) -> &[u8] {
+        &self.z_text
+    }
+    /// `sqlite3_str_errcode()`
+    pub fn errcode(&self) -> u8 {
+        self.acc_error
+    }
+    /// printfTempBuf() (printf.c:163-172): a temporary buffer of `n` bytes is refused (TOOBIG) when
+    /// `n>nAlloc && n>mxAlloc`; true when the rendering must stop.
+    fn temp_buf_too_big(&mut self, n: u64) -> bool {
+        if self.acc_error != 0 {
             return true;
+        }
+        if n > self.n_alloc as u64 && n > self.mx_alloc as u64 {
+            self.set_error(ACC_TOOBIG);
+            return true;
+        }
+        false
+    }
+    /// `sqlite3_str_reset()` (printf.c): free the text, `nAlloc = nChar = 0`.
+    pub fn reset(&mut self) {
+        self.n_alloc = 0;
+        self.z_text = Vec::new();
+    }
+    /// `sqlite3StrAccumSetError()` (printf.c:138-143). `sqlite3ErrorToParser()` (util.c:280) is the
+    /// caller's part: it needs the `Parse` (see `acc_error == ACC_TOOBIG`).
+    pub fn set_error(&mut self, e_error: u8) {
+        self.acc_error = e_error;
+        if self.mx_alloc != 0 {
+            self.reset();
+        }
+    }
+    /// `sqlite3StrAccumEnlarge(p, N)` (printf.c:1221-1264): returns the number of bytes that can be
+    /// accepted after the attempted enlargement (possibly zero).
+    pub fn enlarge(&mut self, n: usize) -> usize {
+        if self.acc_error != 0 {
+            return 0;
+        }
+        let n_char = self.z_text.len();
+        if self.mx_alloc == 0 {
+            self.set_error(ACC_TOOBIG);
+            return self.n_alloc.saturating_sub(n_char + 1);
         }
         let mut sz_new = n_char.saturating_add(n).saturating_add(1);
         if sz_new.saturating_add(n_char) <= self.mx_alloc {
-            // Force exponential buffer size growth as long as it does not overflow.
+            // Force exponential buffer size growth as long as it does not overflow, to avoid
+            // having to call this routine too often.
             sz_new += n_char;
         }
         if sz_new > self.mx_alloc {
-            self.too_big = true;
-            self.out = Vec::new();
-            return false;
+            self.reset();
+            self.set_error(ACC_TOOBIG);
+            return 0;
         }
+        if self.z_text.try_reserve_exact(sz_new - n_char).is_err() {
+            self.reset();
+            self.set_error(ACC_NOMEM);
+            return 0;
+        }
+        // printf.c:1256 `p->nAlloc = sqlite3DbMallocSize(p->db, zNew)`: the only allocator-dependent
+        // line; the block really reserved has `szNew` bytes (see the type documentation).
         self.n_alloc = sz_new;
-        true
+        n
     }
-    fn append(&mut self, z: &[u8]) {
-        if self.room(z.len()) {
-            self.out.extend_from_slice(z);
+    /// `sqlite3_str_append(p, z, N)` (printf.c:1280-1302), also `sqlite3StrAppend64`.
+    #[inline]
+    pub fn append(&mut self, z: &[u8]) {
+        let n = z.len();
+        if self.z_text.len().saturating_add(n) >= self.n_alloc {
+            let got = self.enlarge(n);
+            if got > 0 {
+                self.z_text.extend_from_slice(&z[..got.min(n)]);
+            }
+        } else {
+            self.z_text.extend_from_slice(z);
         }
     }
-    fn append_char(&mut self, n: i64, c: u8) {
+    /// `sqlite3_str_appendchar(p, N, c)` / `sqlite3StrAppendchar64`.
+    pub fn append_char(&mut self, n: i64, c: u8) {
         if n <= 0 {
             return;
         }
-        let n = usize::try_from(n).unwrap_or(usize::MAX);
-        if self.room(n) {
-            let len = self.out.len();
-            self.out.resize(len + n, c);
+        let mut n = usize::try_from(n).unwrap_or(usize::MAX);
+        if self.z_text.len().saturating_add(n) >= self.n_alloc {
+            n = self.enlarge(n);
+            if n == 0 {
+                return;
+            }
         }
+        let len = self.z_text.len();
+        self.z_text.resize(len + n, c);
+    }
+    /// `sqlite3StrAccumEnlargeIfNeeded(p, N)` (printf.c:1268-1272), used before direct writes.
+    /// Returns true when the accumulator is in its error state.
+    pub fn enlarge_if_needed(&mut self, n: usize) -> bool {
+        if n.saturating_add(self.z_text.len()) >= self.n_alloc {
+            self.enlarge(n);
+        }
+        self.acc_error != 0
+    }
+    /// `sqlite3StrAccumFinish(p)` (printf.c:1354-1365): the text, or `Err(accError)` when C
+    /// returns NULL because the accumulator failed (`sqlite3_str_reset` freed the text; with
+    /// `mxAlloc==0` the truncated text stays).
+    pub fn finish(mut self) -> Result<Vec<u8>, u8> {
+        if self.acc_error != 0 && self.mx_alloc != 0 {
+            return Err(self.acc_error);
+        }
+        Ok(std::mem::take(&mut self.z_text))
     }
 }
 
-/// The deterministic part of a `StrAccum` whose first append is `first_len` bytes: `StrAccum` starts
-/// with `nAlloc = n_alloc` (`zBase[70]` for `sqlite3VMPrintf`, 0 for `sqlite3StrAccumInit(.., 0, 0, mx)`) and
-/// `sqlite3_str_append()` calls `sqlite3StrAccumEnlarge()` when `nChar+N >= nAlloc` (printf.c:1280-1302);
-/// with `nChar == 0` that call rejects (`SQLITE_TOOBIG`, text freed) when `szNew = N+1 > mxAlloc`
-/// (printf.c:1233-1250). Later appends depend on `nAlloc = sqlite3DbMallocSize()` (lookaside slot or
-/// `malloc_usable_size`, printf.c:1256) and belong to the band `limit-uzunluk-ayirici`
-/// (docs/tasarim/uzunluk-siniri.md).
-pub fn str_accum_first_append_too_big(n_alloc: usize, first_len: usize, mx_alloc: usize) -> bool {
-    first_len >= n_alloc && first_len.saturating_add(1) > mx_alloc
+/// A variadic argument of an internal `sqlite3MPrintf`/`sqlite3ErrorMsg` call: text for `%s %q %Q %w %T %z`,
+/// an integer for `%d %u %c`.
+pub trait PfArg {
+    fn pf(&self) -> Value;
+}
+impl PfArg for str {
+    fn pf(&self) -> Value {
+        Value::RawText(self.as_bytes().to_vec())
+    }
+}
+impl PfArg for String {
+    fn pf(&self) -> Value {
+        Value::RawText(self.as_bytes().to_vec())
+    }
+}
+impl PfArg for [u8] {
+    fn pf(&self) -> Value {
+        Value::RawText(self.to_vec())
+    }
+}
+impl PfArg for Vec<u8> {
+    fn pf(&self) -> Value {
+        Value::RawText(self.clone())
+    }
+}
+impl PfArg for Option<String> {
+    fn pf(&self) -> Value {
+        self.as_ref().map_or(Value::Null, |s| s.pf())
+    }
+}
+impl PfArg for Option<&str> {
+    fn pf(&self) -> Value {
+        self.map_or(Value::Null, |s| s.pf())
+    }
+}
+impl PfArg for Value {
+    fn pf(&self) -> Value {
+        self.clone()
+    }
+}
+macro_rules! pf_int {
+    ($($t:ty),*) => {$(impl PfArg for $t { fn pf(&self) -> Value { Value::Integer(*self as i64) } })*};
+}
+pf_int!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+impl<T: PfArg + ?Sized> PfArg for &T {
+    fn pf(&self) -> Value {
+        (**self).pf()
+    }
+}
+/// `pf![a, b]`: the argument array of an internal printf call.
+#[macro_export]
+macro_rules! pf {
+    ($($a:expr),* $(,)?) => { [$($crate::printf::PfArg::pf(&$a)),*] };
 }
 
 struct Args<'a> {
@@ -124,6 +286,20 @@ impl<'a> Args<'a> {
             None => 0.0,
         }
     }
+    /// The argument's bytes without cutting at a NUL (`%T`: `pToken->n` bytes).
+    fn raw(&mut self) -> Option<std::borrow::Cow<'a, [u8]>> {
+        match self.args.get(self.used) {
+            Some(Value::Text(s)) => {
+                self.used += 1;
+                Some(std::borrow::Cow::Borrowed(s.as_bytes()))
+            }
+            Some(Value::Blob(b)) | Some(Value::RawText(b)) => {
+                self.used += 1;
+                Some(std::borrow::Cow::Borrowed(&b[..]))
+            }
+            _ => self.text(),
+        }
+    }
     fn text(&mut self) -> Option<std::borrow::Cow<'a, [u8]>> {
         match self.args.get(self.used) {
             Some(v) => {
@@ -143,6 +319,8 @@ enum Et {
     Generic,
     Size,
     Str,
+    DynStr,
+    Token,
     Percent,
     CharX,
     EscQ,
@@ -178,7 +356,9 @@ fn fmt_info(c: u8) -> (Et, u64, bool, bool, &'static [u8]) {
         b'X' => (Et::Radix, 16, false, true, b"0X"),
         b'%' => (Et::Percent, 0, false, true, b""),
         b'r' => (Et::Ordinal, 10, true, true, b""),
-        b's' | b'z' => (Et::Str, 0, false, true, b""),
+        b's' => (Et::Str, 0, false, true, b""),
+        b'z' => (Et::DynStr, 0, false, true, b""),
+        b'T' => (Et::Token, 0, false, true, b""),
         b'c' => (Et::CharX, 0, false, true, b""),
         // 'S' and 'T' are internal-only conversions: they end the rendering like an
         // unknown conversion does.
@@ -247,6 +427,23 @@ pub fn sqlite_printf(fmt: &[u8], args: &[Value]) -> Result<Vec<u8>, PrintfTooBig
 /// [`sqlite_printf`] with the accumulator limit `mx_alloc` (func.c:329 `printfFunc`:
 /// `sqlite3StrAccumInit(&str, db, 0, 0, db->aLimit[SQLITE_LIMIT_LENGTH])`).
 pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Result<Vec<u8>, PrintfTooBig> {
+    let mut acc = StrAccum::new(0, mx_alloc);
+    str_vappendf(&mut acc, fmt, args);
+    acc.finish().map_err(|_| PrintfTooBig)
+}
+
+/// `sqlite3VMPrintf(db, zFormat, ...)` / `sqlite3MPrintf` (printf.c:1479-1498) with `args` standing for
+/// the variadic arguments: internal conversions (`%q %Q %w %T %S %z`), `zBase[70]`,
+/// `mxAlloc = aLimit[SQLITE_LIMIT_LENGTH]`. `Err(ACC_TOOBIG)` is C's NULL result after
+/// `sqlite3StrAccumSetError(TOOBIG)`; the caller owes `sqlite3ErrorToParser(db, SQLITE_TOOBIG)`.
+pub fn sqlite3_vmprintf(fmt: &[u8], args: &[Value], limit_length: usize) -> Result<Vec<u8>, u8> {
+    let mut acc = StrAccum::for_vmprintf(limit_length);
+    str_vappendf(&mut acc, fmt, args);
+    acc.finish()
+}
+
+/// `sqlite3_str_vappendf(pAccum, zFormat, ap)` (printf.c:420-1160): the text rendered into `acc`.
+pub fn str_vappendf(acc: &mut StrAccum, fmt: &[u8], args: &[Value]) {
     const DIGITS_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     const DIGITS_LOWER: &[u8; 16] = b"0123456789abcdef";
     let fmt = match fmt.iter().position(|&c| c == 0) {
@@ -255,12 +452,6 @@ pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Res
     };
     let n = fmt.len();
     let at = |i: usize| -> u8 { if i < n { fmt[i] } else { 0 } };
-    let mut acc = Acc {
-        out: Vec::with_capacity(n + 16),
-        too_big: false,
-        mx_alloc,
-        n_alloc: 0,
-    };
     let mut a = Args { args, used: 0 };
     let mut i = 0usize;
     'outer: while i < n {
@@ -431,9 +622,9 @@ pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Res
                     if thousand {
                         need += precision as u64 / 3;
                     }
-                    // `n>pAccum->nAlloc && n>pAccum->mxAlloc` (printf.c:171).
-                    if need > acc.n_alloc as u64 && need > acc.mx_alloc as u64 {
-                        return Err(PrintfTooBig);
+                    // printfTempBuf(): `n>pAccum->nAlloc && n>pAccum->mxAlloc` (printf.c:171).
+                    if acc.temp_buf_too_big(need) {
+                        return;
                     }
                 }
                 // Digits, least significant first.
@@ -562,9 +753,13 @@ pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Res
                     if thousand && e2 > 0 {
                         need += (e2 + 2) / 3;
                     }
-                    if !acc.room(usize::try_from(need).unwrap_or(usize::MAX)) {
-                        // C: the conversion is dropped, the accumulator is in its error state.
-                        continue 'outer;
+                    // printf.c:657-669: `szBufNeeded + nChar >= nAlloc` enlarges; a short result drops the
+                    // conversion (`width = length = 0; break`), the accumulator is in its error state.
+                    {
+                        let need_u = usize::try_from(need).unwrap_or(usize::MAX);
+                        if acc.n_char().saturating_add(need_u) >= acc.n_alloc && acc.enlarge(need_u) < need_u {
+                            continue 'outer;
+                        }
                     }
                     let mut z: Vec<u8> =
                         Vec::with_capacity(usize::try_from(need.min(4096)).unwrap_or(64));
@@ -690,25 +885,63 @@ pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Res
                     _ => buf.push(0),
                 }
                 if precision > 1 {
+                    // printf.c:723-750
+                    let mut n_prior: i64 = 1;
                     width -= precision - 1;
                     if width > 1 && !left_justify {
                         acc.append_char(width - 1, b' ');
                         width = 0;
                     }
-                    let copies = precision - 1;
-                    let total = (buf.len() as i64).saturating_mul(copies);
-                    if acc.room(usize::try_from(total).unwrap_or(usize::MAX)) {
-                        for _ in 0..copies {
-                            acc.out.extend_from_slice(&buf);
+                    acc.append(&buf);
+                    precision -= 1;
+                    while precision > 1 {
+                        if n_prior > precision - 1 {
+                            n_prior = precision - 1;
                         }
+                        let n_copy = usize::try_from((buf.len() as i64).saturating_mul(n_prior)).unwrap_or(usize::MAX);
+                        if acc.n_char().saturating_add(n_copy) >= acc.n_alloc {
+                            acc.enlarge(n_copy);
+                        }
+                        if acc.acc_error != 0 {
+                            break;
+                        }
+                        let len = acc.z_text.len();
+                        acc.z_text.extend_from_within(len - n_copy..len);
+                        precision -= n_prior;
+                        n_prior *= 2;
                     }
                 }
                 adjust_width_for_utf8(true, &mut width, &buf);
                 body = buf;
             }
-            Et::Str => {
+            Et::Token => {
+                // printf.c:1088-1108: `%T` appends `pToken->n` bytes, `%#T` `pExpr->u.zToken`
+                // (`sqlite3_str_appendall`); only with SQLITE_PRINTF_INTERNAL, else the rendering ends.
+                if acc.printf_flags & SQLITE_PRINTF_INTERNAL == 0 {
+                    return;
+                }
+                let raw = a.raw();
+                if let Some(z) = raw.as_deref() {
+                    if alternate {
+                        let z = z.iter().position(|&c| c == 0).map_or(z, |p| &z[..p]);
+                        acc.append(z);
+                    } else if !z.is_empty() {
+                        acc.append(z);
+                    }
+                }
+                continue 'outer;
+            }
+            Et::Str | Et::DynStr => {
                 let t = a.text();
                 let z: &[u8] = t.as_deref().unwrap_or(b"");
+                if xtype == Et::DynStr && t.is_some() && acc.n_char() == 0 && acc.mx_alloc != 0 && width == 0 && precision < 0 && acc.acc_error == 0 {
+                    // printf.c:868-877: `%z` as the first conversion reuses the argument's allocation;
+                    // `nAlloc = sqlite3DbMallocSize(bufpt)`: here the size of the text's block (the
+                    // allocator-dependent point, see `StrAccum`).
+                    acc.z_text = z.to_vec();
+                    acc.n_alloc = z.len() + 1;
+                    continue 'outer;
+                }
                 let length = if precision >= 0 {
                     if altform2 {
                         let mut p = 0usize;
@@ -736,7 +969,7 @@ pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Res
             }
             Et::EscJ | Et::EscBigJ => {
                 let t = a.text();
-                let i_start = acc.out.len();
+                let i_start = acc.z_text.len();
                 match t.as_deref() {
                     None => {
                         if xtype == Et::EscBigJ {
@@ -798,11 +1031,11 @@ pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Res
                         }
                     }
                 }
-                if width > 0 && !acc.too_big {
-                    let nn = (acc.out.len() - i_start) as i64;
+                if width > 0 && acc.acc_error == 0 {
+                    let nn = (acc.z_text.len() - i_start) as i64;
                     let mut len = nn;
                     if altform2 && nn > 0 {
-                        for &b in &acc.out[i_start..] {
+                        for &b in &acc.z_text[i_start..] {
                             if b & 0xc0 == 0x80 {
                                 len -= 1;
                             }
@@ -810,14 +1043,10 @@ pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Res
                     }
                     if width > len {
                         let sp = width - len;
-                        if !left_justify && nn > 0 {
-                            if acc.room(sp as usize) {
-                                let tail = acc.out.split_off(i_start);
-                                acc.out.resize(i_start + sp as usize, b' ');
-                                acc.out.extend_from_slice(&tail);
-                            }
-                        } else {
-                            acc.append_char(sp, b' ');
+                        // printf.c:962-976: append `sp` spaces, then move the text behind them
+                        acc.append_char(sp, b' ');
+                        if !left_justify && nn > 0 && acc.acc_error == 0 {
+                            acc.z_text[i_start..].rotate_right(sp as usize);
                         }
                     }
                 }
@@ -870,6 +1099,24 @@ pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Res
                         alternate = false;
                     }
                 }
+                // printf.c:1020-1045: the size of the temporary buffer is checked (printfTempBuf)
+                {
+                    let mut n = esc[..used].iter().filter(|&&b| b == q).count() as u64;
+                    if alternate {
+                        let n_back = esc[..used].iter().filter(|&&b| b == b'\\').count() as u64;
+                        let n_ctrl = esc[..used].iter().filter(|&&b| b != b'\\' && b <= 0x1f).count() as u64;
+                        if n_ctrl > 0 || xtype == Et::EscQ {
+                            n += n_back + 5 * n_ctrl;
+                            if xtype == Et::EscBigQ {
+                                n += 10;
+                            }
+                        }
+                    }
+                    n += used as u64 + 3;
+                    if n > 70 && acc.temp_buf_too_big(n) {
+                        return;
+                    }
+                }
                 let z = escape_sql_bytes(&esc[..used], q, need_quote, alternate);
                 adjust_width_for_utf8(altform2, &mut width, &z);
                 body = z;
@@ -889,10 +1136,6 @@ pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Res
             acc.append(&body);
         }
     }
-    if acc.too_big {
-        return Err(PrintfTooBig);
-    }
-    Ok(acc.out)
 }
 
 #[cfg(test)]

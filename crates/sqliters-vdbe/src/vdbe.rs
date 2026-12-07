@@ -3926,21 +3926,13 @@ impl Vdbe {
                     self.pc = pc as i32;
                     if op.p1 != 0 {
                         // p->rc = pOp->p1: the error of the program
-                        // `sqlite3VdbeError(p, "%s", z)` is `sqlite3VMPrintf()`: a StrAccum with `zBase[70]`
-                        // and `mxAlloc = aLimit[SQLITE_LIMIT_LENGTH]`, one append of the whole text
-                        // (printf.c:1460-1488, 1280-1302): from 70 bytes on, a text of `mxAlloc` bytes or
-                        // more is TOOBIG and `p->zErrMsg` stays NULL (vdbe.c:1391-1411). (The constraint
-                        // branch builds its text with `%z`, which reuses an allocation whose size is the
-                        // allocator's: the band of docs/tasarim/uzunluk-siniri.md.)
-                        let vm_printf_s = |z: &[u8]| -> Vec<u8> {
-                            // (a single append: `szNew = N+1 > mxAlloc` is TOOBIG, `zErrMsg` NULL)
-                            if z.len() >= 70 && crate::printf::str_accum_first_append_too_big(70, z.len(), usize::try_from(limit_length).unwrap_or(0)) {
-                                Vec::new()
-                            } else {
-                                z.to_vec()
-                            }
-                        };
-                        let msg = if op.p3 > 0 && !op.p4.is_used() {
+                        // `sqlite3VdbeError()` is `sqlite3VMPrintf()` (printf.c:1479-1488): `zBase[70]`,
+                        // `mxAlloc = aLimit[SQLITE_LIMIT_LENGTH]`; a TOOBIG result is NULL (`zErrMsg`
+                        // stays NULL, vdbe.c:1391-1411). At run time `db->pParse` is NULL, so
+                        // `sqlite3ErrorToParser()` has nothing to do.
+                        let lim = usize::try_from(limit_length).unwrap_or(0);
+                        let vm = |fmt: &[u8], args: &[Value]| -> Option<Vec<u8>> { crate::printf::sqlite3_vmprintf(fmt, args, lim).ok() };
+                        let msg: Vec<u8> = if op.p3 > 0 && !op.p4.is_used() {
                             let m = &self.a_mem[op.p3 as usize];
                             let mut t = m.clone();
                             if t.flags & (MEM_STR | MEM_BLOB) == 0 && t.flags & MEM_NULL == 0 {
@@ -3948,17 +3940,21 @@ impl Vdbe {
                             }
                             // sqlite3ValueText requests UTF-8 before reporting the error.
                             t.change_encoding(sqliters_types::TextEncoding::Utf8 as u8);
-                            String::from_utf8_lossy(&vm_printf_s(&t.z)).into_owned()
+                            vm(b"%s", &[Value::RawText(t.z.to_vec())]).unwrap_or_default()
                         } else if op.p5 != 0 {
                             const AZ: [&str; 4] = ["NOT NULL", "UNIQUE", "CHECK", "FOREIGN KEY"];
-                            let mut s = format!("{} constraint failed", AZ[(op.p5 as usize - 1).min(3)]);
+                            let first = vm(b"%s constraint failed", &[Value::Text(AZ[(op.p5 as usize - 1).min(3)].to_owned())]);
                             if let Some(z) = p4_text(&op.p4) {
-                                s = format!("{s}: {}", String::from_utf8_lossy(z));
+                                // p->zErrMsg = sqlite3MPrintf(db, "%z: %s", p->zErrMsg, pOp->p4.z)
+                                let zf = first.map_or(Value::Null, |f| Value::RawText(f));
+                                vm(b"%z: %s", &[zf, Value::RawText(z.to_vec())]).unwrap_or_default()
+                            } else {
+                                first.unwrap_or_default()
                             }
-                            s
                         } else {
-                            p4_text(&op.p4).map(|z| String::from_utf8_lossy(&vm_printf_s(z)).into_owned()).unwrap_or_default()
+                            p4_text(&op.p4).and_then(|z| vm(b"%s", &[Value::RawText(z.to_vec())])).unwrap_or_default()
                         };
+                        let msg = String::from_utf8_lossy(&msg).into_owned();
                         let code = (op.p1 & 0xff) as u8;
                         let ec = error_code_of(code);
                         let mut e = SqliteError::with_extended(op.p1, msg);

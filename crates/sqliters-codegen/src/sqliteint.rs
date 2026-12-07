@@ -10,6 +10,7 @@
 #![allow(non_upper_case_globals)]
 
 use std::sync::Arc;
+use sqliters_types::Value;
 
 use sqliters_vdbe::vdbeaux::{CollSeq, FuncDef, VList, Vdbe};
 
@@ -2254,6 +2255,47 @@ impl<'a> Parse<'a> {
         }
     }
 
+    /// `sqlite3VMPrintf(db, zFormat, ...)` / `sqlite3MPrintf` (printf.c:1479-1498) for this parse: `None` is
+    /// C's NULL (TOOBIG or NOMEM). A TOOBIG StrAccum calls `sqlite3ErrorToParser(db, SQLITE_TOOBIG)`
+    /// (printf.c:140, util.c:280-286: `db->pParse->rc = errCode; nErr++`).
+    pub fn vmprintf(&mut self, fmt: &[u8], args: &[Value]) -> Option<Vec<u8>> {
+        let lim = usize::try_from(self.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0);
+        match sqliters_vdbe::printf::sqlite3_vmprintf(fmt, args, lim) {
+            Ok(z) => Some(z),
+            Err(e) => {
+                if e == sqliters_vdbe::printf::ACC_TOOBIG {
+                    self.rc = SQLITE_TOOBIG;
+                    self.n_err += 1;
+                }
+                None
+            }
+        }
+    }
+    /// `sqlite3ErrorMsg(pParse, zFormat, ...)` (util.c:249-273): the message is `sqlite3VMPrintf()`'s;
+    /// when that is NULL (TOOBIG) `zErrMsg` stays NULL and `rc` is `SQLITE_ERROR` (the user sees
+    /// "SQL logic error"). `tok_ofs` is the byte offset recorded by a `%T`/`%#T` conversion.
+    pub fn error_msgf(&mut self, fmt: &[u8], args: &[Value]) {
+        self.error_msgf_ofs(fmt, args, -1);
+    }
+    pub fn error_msgf_tok(&mut self, fmt: &[u8], args: &[Value], t: &Token) {
+        let ofs = if t.z != Token::NO_Z && t.n != 0 && (t.z as usize) < self.z_sql.len() { t.z as i32 } else { -1 };
+        self.error_msgf_ofs(fmt, args, ofs);
+    }
+    pub fn error_msgf_expr(&mut self, fmt: &[u8], args: &[Value], e: ExprId) {
+        self.error_msgf_ofs(fmt, args, -1);
+        self.record_error_offset_of_expr(e);
+    }
+    fn error_msgf_ofs(&mut self, fmt: &[u8], args: &[Value], ofs: i32) {
+        self.err_byte_offset = ofs;
+        let z = self.vmprintf(fmt, args);
+        if self.suppress_err {
+            return;
+        }
+        self.n_err += 1;
+        self.z_err_msg = z.map(|b| String::from_utf8_lossy(&b).into_owned());
+        self.rc = SQLITE_ERROR;
+        self.p_with = WithId::NULL;
+    }
     /// `sqlite3ErrorMsg(pParse, zFormat, ...)` with an already formatted message and no token
     /// argument: the error has no byte offset.
     pub fn error_msg(&mut self, msg: impl Into<String>) {
