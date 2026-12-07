@@ -116,6 +116,7 @@ Dal `session`, taban 4004aef5. Her commit derlenir, yeni uyarı yok. Dosya/satı
 | b96fcda3 | tcltest: `reset_db` artık `db cache size 3` uygular (tester.tcl:135); C'nin LRU çıkarması olmadan "DELETE FROM t1" truncate programı önbellekte kalıyordu |
 | (sonraki) | preupdate: kayıtlar veritabanı metin kodlamasında çözülür (`PreUpdate::with_encoding`), UTF-16 veritabanında oturum boş kalıyordu |
 | (sonraki) | tcltest: `faultsim_test_result_strict` |
+| (sonraki) | `SESSION_MAX_BUFFER_SZ` sınırı (changeset üretimi) |
 
 ### 5.2 C -> Rust eşlemesi (özet)
 - `crates/sqliters-core/src/session/record.rs`: sqlite3session.c 42-2470 (sessionTableInfo 1063, hash 567-1000, sessionInitTable 1230, UpdateOneChange 1335, PreupdateOneChange 1744, xPreUpdate 1967, attach 2455, generateChangeset 3111, diff 2250+, append update/delete 2700/2799, select SQL 2905).
@@ -131,14 +132,14 @@ C'de `sqlite3session_create` tek preupdate yuvasını kullanır, oturumlar `pNex
 - `sqlite3_log` iletileri yalnız apply'daki üç şema uyuşmazlığı için var; başka `sqlite3_log` yok.
 - Geri çağırmalar (table_filter, conflict) oturum `Mutex`'i tutulurken Tcl çalıştırır; aynı oturumu geri çağırma içinde kullanmak kilitlenir (C'de serbest).
 - `nMalloc` (memory_used) yaklaşık: boyutlar 8'e yuvarlanır; sessionmem yalnız tek yönlü ilişkileri sınar.
-- `SESSION_MAX_BUFFER_SZ` (1434) sınırı yok. sessionbig.test (15 x 100 MB zeroblob) debug ikilide zaman aşımına uğruyor; performans fazında (Faz 7) yeniden bakılmalı.
+- `SESSION_MAX_BUFFER_SZ` (1434) yalnız `generate_changeset`'te uygulanıyor (sessionbig 5/5 geçer, ~6 dk debug); changegroup/rebaser/apply tamponlarında yok. sessionbig'in süresi performans fazında (Faz 7) yeniden bakılmalı.
 - OOM: session kodunda bütçeli ayırma noktası yok; sessionfault 1649/11893, sessionfault2 273/5167, sessionfault3 158/1453 alt test (hepsi geçiyor, sayı farkı `bellek-sayi` türünde ama kapsam eksik olduğu için "geçici (kapsam eksik)" olmalı; SAPMALAR'a koordinatör işler).
 - `changesetfuzz1.test`, `sessiondiff.test`: `test_find_binary`/`test_find_sqldiff` tcltest'te tanımlı değil (koord-m12'de de script-error; C'de "empty"). tester.tcl yordamları `host.sqlite_test_dir` ile yükleniyor; ext/session'dan çalışınca bulunamıyor, nedeni incelenmedi.
 - `blob.rs` incrblob yazması `PreUpdate`'e kodlama vermiyor (UTF-16 veritabanında metin sütunu için yanlış olur).
 - Tcl `sqlite3changeset_apply` bayrakları (`-nosavepoint`, `-noaction`, `-invert`, `-ignorenoop`, `-noupdateloop`) C'deki önek kuralıyla.
 
 ### 5.5 Kalan işler
-1. Session koduna R+ bütçe noktaları (sessionfault* sayı eşliği), `SESSION_MAX_BUFFER_SZ`.
-2. sessionbig performansı.
+1. Session koduna R+ bütçe noktaları (sessionfault* sayı eşliği), `SESSION_MAX_BUFFER_SZ` öbür tamponlarda.
+2. sessionbig performansı (debug ikilide ~385 s).
 3. `test_find_binary` sorunu (changesetfuzz1, sessiondiff, sqldiff1) ve `blob.rs` kodlama.
 4. Geri çağırma sırasında Mutex tutmama.
