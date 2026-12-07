@@ -1534,7 +1534,7 @@ pub fn sqlite3_columns_from_expr_list(p: &mut Parse, e_list: ExprListId) -> Vec<
                     n_name = j;
                 }
             }
-            cnt += 1;
+            cnt = cnt.wrapping_add(1);
             // select.c: zName = sqlite3MPrintf(db, "%.*z:%u", nName, zName, ++cnt); NULL ends the loop
             match p.vmprintf("%.*z:%u", &pf![n_name, &z_name[..n_name], cnt]) {
                 Some(b) => z_name = String::from_utf8_lossy(&b).into_owned(),
@@ -1543,8 +1543,13 @@ pub fn sqlite3_columns_from_expr_list(p: &mut Parse, e_list: ExprListId) -> Vec<
                     break;
                 }
             }
-            // (if( cnt>3 ) sqlite3_randomness(sizeof(cnt), &cnt): C switches to random
-            // suffixes after the third collision; such a name cannot be referred to.)
+            // select.c:2429: after the third collision C switches to random suffixes
+            // (cnt = 4 bytes from the sqlite3_randomness stream).
+            if cnt > 3 {
+                let mut r = [0u8; 4];
+                sqliters_types::prng::randomness(&mut r);
+                cnt = u32::from_ne_bytes(r);
+            }
         }
         col.z_cn_name = z_name.clone();
         if b_no_expand {
