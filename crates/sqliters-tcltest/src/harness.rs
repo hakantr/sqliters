@@ -481,6 +481,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_db_readonly", "sqlite3_db_readonly"),
     ("sqlite3_autovacuum_pages", "sqlite3_autovacuum_pages"),
     ("btree_from_db", "btree_from_db"),
+    ("btree_set_cache_size", "btree_set_cache_size"),
     ("btree_pager_stats", "btree_pager_stats"),
     ("btree_ismemdb", "btree_ismemdb"),
     ("sqlite3_limit", "sqlite3_limit"),
@@ -529,6 +530,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sorter_test_fakeheap", "sorter_test_fakeheap"),
     ("sorter_test_sort4_helper", "sorter_test_sort4_helper"),
     ("sqlite3_simulate_device", "sqlite3_simulate_device"),
+    ("sqlite3_crash_enable", "sqlite3_crash_enable"),
+    ("sqlite3_crashparams", "sqlite3_crashparams"),
+    ("sqlite3_crash_now", "sqlite3_crash_now"),
     ("test_sqlite3_log", "test_sqlite3_log"),
     ("test_wal_recovery_alloc_fail", "test_wal_recovery_alloc_fail"),
     ("test_wal_checkpoint_alloc_fail", "test_wal_checkpoint_alloc_fail"),
@@ -647,6 +651,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("complete", true),
     ("compound", true),
     ("conflict", true),
+    ("crashtest", true),
     ("cte", true),
     ("curdir", true),
     ("datetime", true),
@@ -1614,6 +1619,8 @@ pub struct SqliteTestHost {
     multiplex_default: bool,
     /// test_quota.c: the "quota" VFS (`crate::quota::current()`) is the default VFS.
     quota_default: bool,
+    /// test6.c: the "crash" VFS (`crate::crash::current()`) is the default VFS.
+    crash_default: bool,
     /// The registered VFS names in `sqlite3_vfs_find(0)->pNext` order (the default first).
     vfs_order: Vec<String>,
     /// `sqlite3_memdebug_vfs_oom_test` (os.c:65), initially 1.
@@ -1951,6 +1958,7 @@ impl SqliteTestHost {
             default_test_vfs: None,
             multiplex_default: false,
             quota_default: false,
+            crash_default: false,
             vfs_order: ["unix", "memdb", "unix-excl", "unix-dotfile", "unix-none"]
                 .map(str::to_owned)
                 .to_vec(),
@@ -2019,6 +2027,11 @@ impl SqliteTestHost {
     }
 
     fn disk_vfs(&self) -> Arc<dyn Vfs> {
+        if self.crash_default
+            && let Some(vfs) = crate::crash::current()
+        {
+            return vfs as Arc<dyn Vfs>;
+        }
         if self.quota_default
             && let Some(vfs) = crate::quota::current()
         {
@@ -2684,6 +2697,7 @@ pub(crate) fn set_pending_byte_str(host: &SharedHost, raw: &str) -> Result<u64, 
         device: None,
         max_pathname: 512,
     });
+    crate::crash::rebase(Arc::clone(&h.disk_vfs) as Arc<dyn Vfs>);
     Ok(old)
 }
 
@@ -3295,6 +3309,16 @@ fn dispatch_host_builtin(
             Ok("SQLITE_OK".to_owned())
         }
         "sqlite3_simulate_device" => cmd_simulate_device(host, args),
+        "sqlite3_crash_enable" => cmd_crash_enable(host, invoked_name, args),
+        "sqlite3_crashparams" => cmd_crashparams(args),
+        "sqlite3_crash_now" => {
+            // test6.c crashNowCmd: writeListSync(0, 1) never returns
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name}\"")));
+            }
+            crate::crash::crash_now();
+            Ok(String::new())
+        }
         "unregister_devsim" => {
             // test6.c dsUnregisterObjCmd -> devsym_unregister(): sqlite3_vfs_unregister() of the
             // devsym VFS (open connections keep using it); its device settings go back to 0
@@ -4171,6 +4195,7 @@ fn dispatch_host_builtin(
         "sqlite3_db_readonly" => cmd_db_readonly(host, args),
         "sqlite3_autovacuum_pages" => cmd_autovacuum_pages(host, args),
         "btree_from_db" => cmd_btree_from_db(host, args),
+        "btree_set_cache_size" => cmd_btree_set_cache_size(host, args),
         "btree_pager_stats" => cmd_btree_pager_stats(host, args),
         "btree_ismemdb" => cmd_btree_ismemdb(host, args),
         "sqlite3_limit" => cmd_sqlite3_limit(host, invoked_name, args),
@@ -5002,6 +5027,9 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
                 crate::multiplex::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
             }
             Some("apndvfs") if h.apnd_vfs.is_some() => h.apnd_vfs.clone().expect("checked"),
+            Some("crash") if crate::crash::current().is_some() => {
+                crate::crash::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
+            }
             Some(name) => h.named_vfs.get(name).map(|vfs| vfs.clone() as Arc<dyn Vfs>)
                 .ok_or_else(|| TclControl::Error(format!("no such vfs: {name}")))?,
         };
@@ -5075,7 +5103,9 @@ fn is_supported_default_vfs_name(name: &str) -> bool {
     }
 }
 
-fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> {
+/// test6.c processDevSymArgs: `-sectorsize N` and `-characteristics LIST` pairs; the settings
+/// the arguments gave (`setSectorsize` / `setDeviceChar`).
+fn process_devsym_args(args: &[String]) -> TclResult<(Option<i32>, Option<i32>)> {
     const CHARACTERISTICS: &[(&str, i32)] = &[
         ("atomic", 0x01),
         ("atomic512", 0x02),
@@ -5091,8 +5121,8 @@ fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> 
         ("powersafe_overwrite", sqliters_vfs::IOCAP_POWERSAFE_OVERWRITE as i32),
         ("batch-atomic", 0x4000),
     ];
-    let mut sector_size = 512;
-    let mut characteristics = 0;
+    let mut sector_size = None;
+    let mut characteristics = None;
     for option in args.chunks(2) {
         let [flag, value] = option else {
             return Err(TclControl::Error(format!(
@@ -5103,30 +5133,103 @@ fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> 
             let size = parse_tcl_int(value)
                 .and_then(|size| i32::try_from(size).ok())
                 .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{value}\"")))?;
-            sector_size = if size >= 0 { size } else { 512 };
+            sector_size = Some(size);
         } else if flag.len() >= 2 && "-characteristics".starts_with(flag) {
+            let mut bits = 0;
             for name in parse_list(value).map_err(TclControl::Error)? {
                 let lowercase = name.to_ascii_lowercase();
                 if let Some((_, bit)) = CHARACTERISTICS.iter().find(|(name, _)| *name == lowercase) {
-                    characteristics |= *bit;
+                    bits |= *bit;
                     continue;
                 }
                 let mut candidates = CHARACTERISTICS
                     .iter()
                     .filter(|(name, _)| name.starts_with(&lowercase));
                 match (candidates.next(), candidates.next()) {
-                    (Some((_, bit)), None) => characteristics |= *bit,
+                    (Some((_, bit)), None) => bits |= *bit,
                     _ => {
                         return Err(TclControl::Error(format!("invalid device characteristic: {name}")));
                     }
                 }
             }
+            characteristics = Some(bits);
         } else {
             return Err(TclControl::Error(format!(
                 "Bad option: \"{flag}\" - must be \"-characteristics\" or \"-sectorsize\""
             )));
         }
     }
+    Ok((sector_size, characteristics))
+}
+
+/// test6.c crashParamsObjCmd: `sqlite3_crashparams ?OPTIONS? DELAY CRASHFILE`.
+fn cmd_crashparams(args: &[String]) -> TclResult<String> {
+    if args.len() < 2 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_crashparams ?OPTIONS? DELAY CRASHFILE\"".to_owned(),
+        ));
+    }
+    let crash_file = &args[args.len() - 1];
+    if crash_file.len() >= 500 {
+        return Err(TclControl::Error(format!("Filename is too long: \"{crash_file}\"")));
+    }
+    let delay = &args[args.len() - 2];
+    let delay = parse_tcl_int(delay)
+        .and_then(|d| i32::try_from(d).ok())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{delay}\"")))?;
+    let (sector_size, characteristics) = process_devsym_args(&args[..args.len() - 2])?;
+    crate::crash::set_params(
+        characteristics.unwrap_or(-1),
+        sector_size.unwrap_or(-1),
+        delay,
+        crash_file,
+    )
+    .map_err(TclControl::Error)?;
+    Ok(String::new())
+}
+
+/// test6.c crashEnableCmd: `sqlite3_crash_enable ENABLE ?DEFAULT?`.
+fn cmd_crash_enable(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclResult<String> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{cmd_name} ENABLE ?DEFAULT?\""
+        )));
+    }
+    let bool_arg = |value: &String| {
+        parse_tcl_bool(value)
+            .map_err(|_| TclControl::Error(format!("expected boolean value but got \"{value}\"")))
+    };
+    let enable = bool_arg(&args[0])?;
+    let make_default = match args.get(1) {
+        Some(value) => bool_arg(value)?,
+        None => false,
+    };
+    let mut h = host.borrow_mut();
+    // (sqlite3_vfs_find(0): the default VFS at the time of enabling)
+    let orig = h.disk_vfs();
+    match crate::crash::enable(enable, || orig) {
+        Some(true) => {
+            h.register_vfs_name("crash", make_default);
+            if make_default {
+                h.crash_default = true;
+            }
+        }
+        Some(false) => {
+            h.vfs_order.retain(|n| n != "crash");
+            h.crash_default = false;
+        }
+        None => {}
+    }
+    Ok(String::new())
+}
+
+fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let (sector_size, characteristics) = process_devsym_args(args)?;
+    let sector_size = match sector_size {
+        Some(size) if size >= 0 => size,
+        _ => 512,
+    };
+    let characteristics = characteristics.unwrap_or(0);
     let mut host = host.borrow_mut();
     if let Some(device) = host
         .named_vfs
@@ -7427,6 +7530,9 @@ fn cmd_superlock(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> 
             None => h.disk_vfs(),
             Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
             Some("apndvfs") if h.apnd_vfs.is_some() => h.apnd_vfs.clone().expect("checked"),
+            Some("crash") if crate::crash::current().is_some() => {
+                crate::crash::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
+            }
             Some(n) => match h.named_vfs.get(n) {
                 Some(v) => v.clone() as Arc<dyn Vfs>,
                 None => return Err(TclControl::Error("unknown error".to_owned())),
@@ -8045,6 +8151,29 @@ fn cmd_btree_from_db(host: &SharedHost, args: &[String]) -> TclResult<String> {
     let instance = conn.test_btree_instance(DatabaseId(index as usize))
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     Ok(instance.map_or_else(|| "0".to_owned(), |id| format!("btree:{}:{}", db_id.0, id.0)))
+}
+
+/// test3.c btree_set_cache_size ID NCACHE
+fn cmd_btree_set_cache_size(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [handle, n_cache] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"btree_set_cache_size BT NCACHE\"".to_owned(),
+        ));
+    };
+    let invalid = || TclControl::Error("invalid B-tree handle".to_owned());
+    let (db_id, instance) = handle.strip_prefix("btree:")
+        .and_then(|pair| pair.split_once(':'))
+        .ok_or_else(invalid)?;
+    let db_id = DbId(db_id.parse().map_err(|_| invalid())?);
+    let instance = SchemaInstanceId(instance.parse().map_err(|_| invalid())?);
+    let n_cache = parse_tcl_int(n_cache)
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{n_cache}\"")))?;
+    let (conn, _) = checkout_db_conn(host, db_id).map_err(|_| invalid())?;
+    conn.test_btree_set_cache_size(instance, n_cache)
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?
+        .ok_or_else(invalid)?;
+    Ok(String::new())
 }
 
 /// test3.c btree_pager_stats ID
@@ -14020,6 +14149,97 @@ proc oom_injectstop {} {
 # visible side effect is kept: every iteration starts from a fresh test.db (malloc_common.tcl
 # "Remove all traces of database files test.db and test2.db"), so later tests of the file see
 # an empty database.
+# tester.tcl crashsql (the child runs crash.tcl in a new testfixture)
+proc crashsql {args} {
+
+  set blocksize ""
+  set crashdelay 1
+  set prngseed 0
+  set opendb { sqlite3 db test.db -vfs crash }
+  set tclbody {}
+  set crashfile ""
+  set dc ""
+  set dfltvfs 0
+  set sql [lindex $args end]
+
+  for {set ii 0} {$ii < [llength $args]-1} {incr ii 2} {
+    set z [lindex $args $ii]
+    set n [string length $z]
+    set z2 [lindex $args [expr $ii+1]]
+
+    if     {$n>1 && [string first $z -delay]==0}     {set crashdelay $z2} \
+    elseif {$n>1 && [string first $z -opendb]==0}    {set opendb $z2} \
+    elseif {$n>1 && [string first $z -seed]==0}      {set prngseed $z2} \
+    elseif {$n>1 && [string first $z -file]==0}      {set crashfile $z2}  \
+    elseif {$n>1 && [string first $z -tclbody]==0}   {set tclbody $z2}  \
+    elseif {$n>1 && [string first $z -blocksize]==0} {set blocksize "-s $z2" } \
+    elseif {$n>1 && [string first $z -characteristics]==0} {set dc "-c {$z2}" }\
+    elseif {$n>1 && [string first $z -dfltvfs]==0} {set dfltvfs $z2 }\
+    else   { error "Unrecognized option: $z" }
+  }
+
+  if {$crashfile eq ""} {
+    error "Compulsory option -file missing"
+  }
+
+  # $crashfile gets compared to the native filename in
+  # cfSync(), which can be different then what TCL uses by
+  # default, so here we force it to the "nativename" format.
+  set cfile [string map {\\ \\\\} [file nativename [file join [get_pwd] $crashfile]]]
+
+  set f [open crash.tcl w]
+  puts $f "sqlite3_initialize ; sqlite3_shutdown"
+  puts $f "catch { install_malloc_faultsim 1 }"
+  puts $f "sqlite3_crash_enable 1 $dfltvfs"
+  puts $f "sqlite3_crashparams $blocksize $dc $crashdelay $cfile"
+  puts $f "sqlite3_test_control_pending_byte $::sqlite_pending_byte"
+  puts $f "autoinstall_test_functions"
+
+  # This block sets the cache size of the main database to 10
+  # pages. This is done in case the build is configured to omit
+  # "PRAGMA cache_size".
+  if {$opendb!=""} {
+    puts $f $opendb 
+    puts $f {db eval {SELECT * FROM sqlite_master;}}
+    puts $f {set bt [btree_from_db db]}
+    puts $f {btree_set_cache_size $bt 10}
+  }
+
+  if {$prngseed} {
+    set seed [expr {$prngseed%10007+1}]
+    # puts seed=$seed
+    puts $f "db eval {SELECT randomblob($seed)}"
+  }
+
+  if {[string length $tclbody]>0} {
+    puts $f $tclbody
+  }
+  if {[string length $sql]>0} {
+    puts $f "db eval {"
+    puts $f   "$sql"
+    puts $f "}"
+  }
+  close $f
+  set r [catch {
+    exec [info nameofexec] crash.tcl >@stdout 2>@stdout
+  } msg]
+
+  # Windows/ActiveState TCL returns a slightly different
+  # error message.  We map that to the expected message
+  # so that we don't have to change all of the test
+  # cases.
+  if {$::tcl_platform(platform) eq "windows"} {
+    if {$msg=="child killed: unknown signal"} {
+      set msg "child process exited abnormally"
+    }
+  }
+  if {$r && [string match {*ERROR: LeakSanitizer*} $msg]} {
+    set msg "child process exited abnormally"
+  }
+
+  lappend r $msg
+}
+
 proc do_select_test {name sql result} {
   uplevel [list doPassiveTest 0 $name $sql [list 0 [list {*}$result]]]
 }
@@ -14687,6 +14907,9 @@ fn api_open_impl(
         let vfs = match wanted.as_deref() {
             None | Some("") | Some("memdb") => h.disk_vfs(),
             Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
+            Some("crash") if crate::crash::current().is_some() => {
+                crate::crash::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
+            }
             Some(n) => match h.named_vfs.get(n) {
                 Some(v) => v.clone() as Arc<dyn Vfs>,
                 None => {
