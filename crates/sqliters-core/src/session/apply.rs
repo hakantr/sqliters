@@ -46,6 +46,8 @@ const SESSION_UPDATE_CACHE_SZ: usize = 12;
 struct SessionUpdate {
     stmt: Statement,
     mask: Vec<u32>,
+    /// The `sqlite3_malloc(nByte)` of the entry (line 4527)
+    _guard: sqliters_types::membudget::MemGuard,
 }
 
 /// `struct SessionApplyCtx` (line 4455)
@@ -63,6 +65,8 @@ struct SessionApplyCtx<'a> {
     tab_guard: Option<sqliters_types::membudget::MemGuard>,
     /// `pUp`: the cache of UPDATE statements, most recently used first
     p_up: VecDeque<SessionUpdate>,
+    /// `aUpdateMask` (line 4441): the allocation of `sessionUpdateFind()`
+    a_update_mask: Option<sqliters_types::membudget::MemGuard>,
     b_stat1: bool,
     b_defer_constraints: bool,
     b_invert_constraints: bool,
@@ -144,6 +148,10 @@ impl SessionApplyCtx<'_> {
     fn update_find(&mut self, it: &ChangesetIter, b_patchset: bool) -> Result<(), i32> {
         let n_col = it.n_col;
         let n_u32 = (n_col + 33) / 32;
+        // p->aUpdateMask = sqlite3_malloc(nU32*sizeof(u32)) (line 4478), once per table
+        if self.a_update_mask.is_none() {
+            self.a_update_mask = Some(super::malloc64(n_u32 * 4)?);
+        }
         let mut mask = vec![0u32; n_u32];
         let mut rc = SQLITE_CORRUPT;
         for ii in 0..n_col {
@@ -166,6 +174,8 @@ impl SessionApplyCtx<'_> {
         if self.p_up.len() >= SESSION_UPDATE_CACHE_SZ {
             self.p_up.pop_back();
         }
+        // pUp = sqlite3_malloc(nByte), nByte = sizeof(SessionUpdate) * nU32*sizeof(u32) (line 4526)
+        let guard = super::malloc64(std::mem::size_of::<SessionUpdate>() * n_u32 * 4)?;
         let z_tab = it.z_tab.as_deref().unwrap_or("");
         let b_stat1 = z_tab.eq_ignore_ascii_case("sqlite_stat1");
         let mut buf = String::from("UPDATE main.");
@@ -195,8 +205,14 @@ impl SessionApplyCtx<'_> {
             }
         }
         let stmt = session_prepare(self.db, Some(&mut self.z_err), &buf)?;
-        self.p_up.push_front(SessionUpdate { stmt, mask });
+        self.p_up.push_front(SessionUpdate { stmt, mask, _guard: guard });
         Ok(())
+    }
+
+    /// `sessionUpdateFree()` (line 4604)
+    fn update_free(&mut self) {
+        self.p_up.clear();
+        self.a_update_mask = None;
     }
 
     /// `sessionDeleteRow()` (line 4612)
@@ -653,6 +669,11 @@ impl SessionApplyCtx<'_> {
     /// `sessionUpdateToUpdate()` (line 5370): the UPDATE that sets the final values, after an
     /// UPDATE that sets random values for UNIQUE columns.
     fn update_to_update(&mut self, z_tab: &str, p_up: &ChangesetIter) -> (i32, Option<Statement>) {
+        // aUnique = sqlite3_malloc64(pApply->nCol) (line 5464); freed when the function returns
+        let _a_unique_guard = match super::malloc64(self.n_col) {
+            Ok(g) => g,
+            Err(rc) => return (rc, None),
+        };
         let a_unique = match self.unique_columns(z_tab) {
             Ok(a) => a,
             Err(rc) => return (rc, None),
@@ -898,6 +919,7 @@ pub fn changeset_apply(
         tab_guard: None,
         ab_pk: Vec::new(),
         p_up: VecDeque::new(),
+        a_update_mask: None,
         b_stat1: false,
         b_defer_constraints: false,
         b_invert_constraints: flags & SQLITE_CHANGESETAPPLY_INVERT != 0,
@@ -940,7 +962,7 @@ pub fn changeset_apply(
             if rc != SQLITE_OK {
                 break;
             }
-            s.p_up.clear();
+            s.update_free();
             s.p_delete = None;
             s.p_insert = None;
             s.p_select = None;
