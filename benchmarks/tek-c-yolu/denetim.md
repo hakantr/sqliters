@@ -375,3 +375,22 @@ Tam koşu, referans `bb144c77`.
   - misc8 5/16 → 4/16. misc8-2.1 artık düşüyor: SELECT içinde `eval()` ile aynı bağlantıda DELETE; 10 satır yerine 4 satır dönüyor. Birleşen dallardan birinden gelen gerçek gerileme, incelenecek.
 - **CLI betikleri:** koord-m6 ile aynı.
 - **`cargo test`** (554 sn): 63 başarısızlık (koord-m6: 70). 8 test düzeldi. Tek "yeni" ad libversion doctest'i: aynı başarısızlık, yalnız satır numarası 91'den 93'e kaydı.
+
+### Birleştirme doğrulaması koord-m8 (`b7544e6`: koord-m7 + R13/R15 + R11/R14/R16, 2026-12-07)
+
+Tam koşu, referans `bb144c77`.
+
+- **Tcl** (5405 sn): C ile tam eşit 1026 dosya (koord-m7: 1021). Sınıflar: eşit 1189, bilinçli sapma 2, kapsam eksik 81, fark 271 (koord-m7: 276; utf16align artık `bellek-adres` sapması).
+- koord-m7'ye göre 11 dosya iyileşti. Kötüleşen görünen 3 dosya:
+  - avfs: betik hatasından 13/18'e çıktı; kalanı Y-34.
+  - ioerr: betik hatasından 10585/10655'e çıktı; kalanı R17'de kapandı.
+  - rtreedoc3: zaman aşımı. Gerileme değil, var olan hız sorunu: C 2 sn, Rust koord-m7'de 1449 sn (sınır 1500), tek başına koşuda da 1200 sn'yi geçiyor (Y-36).
+- **CLI betikleri:** koord-m7 ile aynı.
+- **`cargo test`:** 63, koord-m7 ile aynı.
+
+### Birleştirme doğrulaması koord-m9 (`f269b46`: koord-m8 + R17 + R18, 2026-12-07)
+
+- **`cargo test`:** 63, koord-m8 ile birebir aynı; yeni düşen yok.
+- **Tcl:** R17'nin 293 dosyalık listesinde yalnız ioerr ailesi değişti: ioerr geçiyor (10513/10513), kötüleşen yok.
+  - Alt test toplamları G/Ç işlem sayısı farkı yüzünden C'den farklı: ioerr2 2541 (C 2619), ioerr3 171 (C 165), savepointfault 93 (C 855), vtab_err 147 (C 3227); Y-33 kalanı.
+- R18'in printf/quote/JSON uzunluk sınırı düzeltmeleri C CLI ile doğrulandı; ilgili Tcl dosyaları koord-m7 ile aynı.

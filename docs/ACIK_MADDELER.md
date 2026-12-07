@@ -229,6 +229,10 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
 - [ ] **Y-07 `tests/sqlite_test/*.rs` gömülü test kopyaları 3.54.1'den.** `sqlite_test_suite` 562 `.test` dosyasının uyarlanmış eski metnini gömüyor (`run_test_script(name, r#"..."#)`). Trunk'ta değişen testler (ör. date2-330 artık `COVERING INDEX t3b1`, with1 "too many FROM clause terms") bu kopyalarda eski beklentiyle kalıyor: tclsuite C ile eşitken cargo test başarısız oluyor (d13: date2, index6, with1). Yapılacak: kopyaları trunk `sqlite/test`'ten yeniden üretmek ya da bu düzeneği `tools/c-ref` koşucusuna bırakmak (F2.9).
 - [ ] **Y-29 Yeni referans turlarında bulunan küçük çekirdek açıkları (R3, R5; 2026-12-05).**
   - JSON/printf `SQLITE_LIMIT_LENGTH` sınırı (C 1a9b057 sonrası): **Karar (kullanıcı, 2026-12-07):** ayırıcı payı bandındaki fark `limit-uzunluk-ayirici` sapmasıdır. Ayırıcıdan bağımsız kısımlar port edilir: tek eklemede `N+1>mxAlloc`, sınırda `json_group_object` NULL. tam sınırda `json_group_object` C'de NULL, port "too big"; `printf` sonucu tam `LIMIT_LENGTH` uzunluğundayken C geçiriyor (sqlite3_str büyüme adımına bağlı), port "too big". Yalnız küçük `.limit length`'te görünür.
+    - **Durum (R18, `f269b46`):** envanter `docs/tasarim/uzunluk-siniri.md`: 32 karar noktası, D/A sınıfları, bant tanımı.
+      - Düzeltildi: printf genişlik ve kesinlik kuralları (printf.c:171, 508-514, 659-669), `quote(blob)` (func.c:1174), `json_group_*` (json.c:586-604, 5144, 5278).
+      - Ölçülmedi: `sqlite3UniqueConstraint` (build.c:5636), vdbe.c:6347, uzantılar.
+      - nested-parse'ın D kısmı kaldı.
   - spellfix-7.4.2.3.3 / 7.5.2.3.3: sanal tablonun içinden çalışan `INSERT OR ROLLBACK` dış işlemi geri almalı.
   - tabfunc01-600: `a IN generate_series(...)` (IN'in sağında tablo değerli fonksiyon) port'ta sözdizimi hatası.
   - tabfunc01-1370: `generate_series(0,0,0)` testfixture'da `{}`, port 0 dönüyor; nedeni bulunmadı.
@@ -243,9 +247,44 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
   - Neden: baf98d2 (R8). `prepared_read_roots` kalkınca okuma deyimi, programı çalışmadan önce okuyucu olarak kaydolmuyordu. İç DELETE commit edince okuma işlemini indirmek yerine bitiriyordu.
   - C'nin karşılığı: vdbeapi.c `sqlite3Step` `if( p->bIsReader ) db->nVdbeRead++` ve `p->btreeMask`; btree.c `btreeEndTransaction` `db->nVdbeRead>1`.
 
-- [ ] **Y-33 ioerr.test'in görünür hale gelen 70 alt test düşüşü (R15, 2026-12-07).** C-14 kapanınca ioerr.test sonuna kadar koşuyor: 10585/10655, C 10884/10884. Düşenler arasında ioerr-3.165-167.4/5, 5.47.3, 5.49.3, 12.10-12.12.4/5, 13.10, 16.22.5 var. Toplam farkın (229) ne kadarının bütçeli ayırma noktası sayısından geldiği de ayrıca belirlenecek.
+- [x] **Y-33 ioerr.test'in görünür hale gelen 70 alt test düşüşü (R15, 2026-12-07).** C-14 kapanınca ioerr.test sonuna kadar koşuyor: 10585/10655, C 10884/10884. Düşenler arasında ioerr-3.165-167.4/5, 5.47.3, 5.49.3, 12.10-12.12.4/5, 13.10, 16.22.5 var. Toplam farkın (229) ne kadarının bütçeli ayırma noktası sayısından geldiği de ayrıca belirlenecek.
+  - **Kapandı (R17, `afd34c2`):** ioerr 10513/10513, düşen alt test yok.
+    - Sayfa referansı ve kilit sızıntıları: btree.c `allocateBtreePage` `end_allocate_page`, `fillInCell`, `balance_deeper`, `balance_quick`.
+    - Tcl düzeneğinin G/Ç işlem sayımı C'ye göre düzeltildi.
+    - pager `dbFileSize` (pager.c:2212, 4571, 6063, 6758).
+    - `disable_simulated_io_errors` noktaları (pager.c:3952, vdbeaux.c:3203).
+  - `bellek-sayi` payı sıfır: kalan fark ayırma noktası değil, G/Ç işlem sayısı.
+
+- [ ] **Y-33b G/Ç işlem sayısı farkları (R17, 2026-12-07).** Durum `pass`, ama alt test toplamları C'den farklı:
+
+  | Dosya / seri | C | Rust |
+  |---|---|---|
+  | ioerr | 10884 | 10513 |
+  | ioerr-1 | 91 | 76 |
+  | ioerr-10 | 42 | 27 |
+  | ioerr-16 | 40 | 50 |
+  | ioerr2 | 2619 | 2541 |
+  | ioerr3 | 165 | 171 |
+  | savepointfault | 855 | 93 |
+  | vtab_err | 3227 | 147 |
+
+  - Nedenler: geri alma ve journal başlığı yolunda işlem sırası (ioerr-1'de 23. işlemden itibaren) ve sayfa önbelleği taşma (spill) politikası.
+  - ioerr-6 serisi (C 53) Rust'ta görünmüyor.
+  - Yöntem ve gdb satırları: `docs/devir/f25-kabuk.md` Oturum 15.
 
 - [ ] **Y-34 İç içe PRAGMA programı temp b-tree'yi bulamıyor (R16, 2026-12-07).** `SELECT * FROM pragma_integrity_check` ve `pragma_quick_check` CLI'da ve Tcl'de "unknown error" veriyor; düz `PRAGMA integrity_check` çalışıyor. İç içe çalışan PRAGMA programı OP_IntegrityCk için temp veritabanını (P5=1) istiyor. `WriteHost::btree(1)` (vdbe_host.rs, `vtab.rs query_pragma`) temp b-tree'yi açık bulmuyor; vdbe.rs:4624 "IntegrityCk without its b-tree" veriyor. avfs-3.1..3.5 buna bağlı.
+
+- [ ] **Y-35 Başka iş parçacığından bağlantıya giriş (2026-12-07).** Port, bağlantı başka bir iş parçacığında kullanılırken beklemeden `SQLITE_BUSY` "database connection is busy" döndürüyor (`lib.rs` `enter`); bu metin C'de yok.
+  - C (varsayılan serileştirilmiş kip, FULLMUTEX): ikinci iş parçacığı `db->mutex`'te bekler (main.c:3416-3463).
+  - Port'ta açma bayrakları (`NOMUTEX`/`FULLMUTEX`) ve `sqlite3_config` kipleri hiç işlenmiyor.
+  - Başka iş parçacığında düşen `Statement`/`Blob` kuyruğa atılıyor (`has_pending_drops`); C'de `sqlite3_finalize` bekler.
+  - Y-13 S1'de yapılır. `tests/phase1_core_ownership_and_lifecycle.rs` 854-881 C'ye çevrilir.
+
+- [ ] **Y-36 rtreedoc3 hızı (koord-m8, 2026-12-07).** C 2 sn, Rust 1449 sn (koord-m7); koord-m8'de 1500 sn sınırını aşıp zaman aşımına düştü. Gerileme değil, var olan bir karmaşıklık sorunu. Sonuç üretmeyen test açık sayılır.
+
+- [ ] **Y-37 Tcl iş parçacığı testleri koşmuyor (R18, 2026-12-07).** thread001-005, thread1-3, walthread ve shared*.test C'de geçiyor, Rust'ta 0 alt test ("empty"). Nedenler: Tcl iş parçacığı eklentisi (`sqlthread`, test_thread.c) ve paylaşımlı önbellek (C-49) yok. İş parçacığı davranışı Tcl düzeyinde sınanmıyor.
+
+- [ ] **Y-38 Harmanlama kaydı reddinde bağlantı hata durumu (R18, 2026-12-07).** Etkin deyim varken `create_collation` reddedilince C hata durumunu yazar: "unable to delete/modify collation sequence due to active statements", BUSY (main.c `createCollation` → `sqlite3Error`). Port'ta bağlantı hata durumu değişmiyor ("another row available"); Tcl düzeneği reddi `let _ =` ile yutuyor (harness.rs ~4213). Envanter: `docs/tasarim/adres-bagimli-testler.md`.
 
 ## M — Motor hattına özgü farklar (Faz 1.6'da C yolunda yeniden ölçülecek)
 
