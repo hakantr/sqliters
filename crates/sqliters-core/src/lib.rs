@@ -1477,8 +1477,65 @@ impl BindingSettings {
     }
 }
 
+/// The process-wide threading mode, `sqlite3_config(SQLITE_CONFIG_SINGLETHREAD / MULTITHREAD /
+/// SERIALIZED)` (main.c:470-495): the pair `bCoreMutex`/`bFullMutex` of `sqlite3GlobalConfig`.
+/// The default is serialized (`SQLITE_THREADSAFE=1`, sqlite3.c `sqlite3Config` initialiser).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadingMode {
+    /// `bCoreMutex=0, bFullMutex=0` (main.c:473-474).
+    SingleThread,
+    /// `bCoreMutex=1, bFullMutex=0` (main.c:482-483).
+    MultiThread,
+    /// `bCoreMutex=1, bFullMutex=1` (main.c:491-492).
+    Serialized,
+}
+
+static GLOBAL_THREADING_MODE: AtomicU8 = AtomicU8::new(2);
+
+impl ThreadingMode {
+    /// `sqlite3_config(SQLITE_CONFIG_SINGLETHREAD | MULTITHREAD | SERIALIZED)`: sets the mode
+    /// connections opened afterwards use. The caller (the `sqlite3_config` entry) has already
+    /// refused the call while the library is initialized (main.c:`sqlite3_config`).
+    pub fn set_global(mode: Self) {
+        let v = match mode {
+            Self::SingleThread => 0,
+            Self::MultiThread => 1,
+            Self::Serialized => 2,
+        };
+        GLOBAL_THREADING_MODE.store(v, Ordering::Relaxed);
+    }
+
+    /// The current process-wide mode.
+    pub fn global() -> Self {
+        match GLOBAL_THREADING_MODE.load(Ordering::Relaxed) {
+            0 => Self::SingleThread,
+            1 => Self::MultiThread,
+            _ => Self::Serialized,
+        }
+    }
+
+    /// `isThreadsafe` of `openDatabase` (main.c:3416-3423): whether the connection gets a
+    /// `db->mutex` (`sqlite3MutexAlloc(SQLITE_MUTEX_RECURSIVE)`, main.c:3458-3463) for the given
+    /// open flags. When `false`, C's `sqlite3_mutex_enter(db->mutex)` is a no-op and concurrent
+    /// use from several threads is undefined; the port serialises such use anyway (note U2).
+    pub fn is_threadsafe(flags: OpenFlags) -> bool {
+        let g = Self::global();
+        if g == Self::SingleThread {
+            false
+        } else if flags.contains(OpenFlags::NOMUTEX) {
+            false
+        } else if flags.contains(OpenFlags::FULLMUTEX) {
+            true
+        } else {
+            g == Self::Serialized
+        }
+    }
+}
+
 pub(crate) struct ConnectionShared {
     pub(crate) conn_id: u64,
+    /// `isThreadsafe` as recorded at open (main.c:3416-3423): informational, every mode serialises.
+    pub(crate) is_threadsafe: AtomicBool,
     pub(crate) db_path: Option<PathBuf>,
     pub(crate) database_kind: DatabaseKind,
     pub(crate) is_readonly: bool,
@@ -1637,7 +1694,8 @@ impl ConnectionShared {
     }
 
     /// Acquires the gate for one half of a two-connection entry: waits for another thread to
-    /// leave when `may_wait`, otherwise fails with `SQLITE_BUSY` like [`Self::enter`].
+    /// leave when `may_wait`, otherwise fails with `SQLITE_BUSY` (the caller is inside another connection's gate, see
+    /// [`Self::enter_dual`]).
     #[inline]
     fn acquire_gate_for_dual(&self, may_wait: bool) -> Result<()> {
         if self.try_acquire_gate() {
@@ -1653,21 +1711,27 @@ impl ConnectionShared {
         Ok(())
     }
 
+    /// Enters the connection: the counterpart of `sqlite3_mutex_enter(db->mutex)` at every C API
+    /// entry point (`sqlite3_step` vdbeapi.c:1000, `sqlite3_exec` legacy.c:46, ...).
+    ///
+    /// A thread that finds the connection inside another thread **waits** for it, like C's
+    /// recursive `db->mutex` in serialized mode (main.c:3458-3463); `SQLITE_BUSY` is not a result C
+    /// gives here (C experiment in docs/tasarim/y13-yeniden-giris.md section 5). In C the mutex
+    /// exists only when `isThreadsafe` (main.c:3416-3423, [`ThreadingMode`]); concurrent use of one
+    /// connection from several threads is undefined in the other modes, and here it is serialised
+    /// in every mode (note U2).
+    ///
+    /// Re-entry from the thread that already owns the connection is `SQLITE_MISUSE` for now: C's
+    /// recursive mutex lets a callback run statements on its own connection, which needs the
+    /// context hand-over of Y-13 steps S2/S3 (the owner holds `&mut ConnectionInner`).
     pub(crate) fn enter(&self) -> Result<ConnSession<'_>> {
         if is_conn_active_on_current_thread(self.conn_id) {
             return Err(SqliteError::misuse(
                 "reentrant call into active Connection on the same thread",
             ));
         }
-        if self
-            .gate_busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return Err(SqliteError::new(
-                ErrorCode::Busy,
-                "database connection is busy",
-            ));
+        if !self.try_acquire_gate() {
+            self.acquire_gate_blocking();
         }
 
         let mut gate_unwind = GateReleaseOnUnwind {
@@ -1717,11 +1781,14 @@ impl ConnectionShared {
     /// momentary use of either connection by another thread never surfaces as `SQLITE_BUSY`
     /// (C has no such result for these calls) and no wait cycle can form:
     ///
-    /// * [`Self::enter`] and the deferred-drop path never wait for a gate;
     /// * a thread that is already inside some connection's gate (it is running in a callback)
-    ///   does not wait here either, it gets `SQLITE_BUSY` at once; so
-    /// * the only waits are those of threads that own nothing but (possibly) the lower-numbered
-    ///   gate of their own pair, and such waits are ordered by `conn_id`.
+    ///   does not wait here, it gets `SQLITE_BUSY` at once; so
+    /// * the waits of backups are those of threads that own nothing but (possibly) the
+    ///   lower-numbered gate of their own pair, and such waits are ordered by `conn_id`.
+    ///
+    /// [`Self::enter`] and the release of handles wait for a gate too (Y-35), so a callback that
+    /// uses a second connection can close a wait cycle with another thread exactly as in C
+    /// (ABBA on the two `db->mutex`); backups themselves stay cycle-free.
     ///
     /// Re-entry from the thread that owns one of the two gates is `SQLITE_MISUSE`, as for
     /// [`Self::enter`].
@@ -1822,19 +1889,31 @@ impl ConnectionShared {
         Ok(session)
     }
 
+    /// Releases a handle (`Statement`, `Blob`, backup) of this connection.
+    ///
+    /// C's `sqlite3_finalize`/`sqlite3_blob_close`/`sqlite3_backup_finish` take `db->mutex` and so
+    /// wait for a thread that is inside the connection (vdbeapi.c:105-130): from a thread that owns
+    /// no connection this waits for the gate and releases the handle itself. A thread that owns
+    /// this connection (the drop runs inside one of its callbacks) cannot take a second `&mut` to
+    /// it, so the item is queued and the owner releases it on leaving (Y-13 step S3 makes this a
+    /// direct call). A thread inside another connection's gate keeps the non-waiting rule of
+    /// [`Self::enter_dual`] (queue, or release at once when the gate happens to be free).
     pub(crate) fn enqueue_or_run_drop(&self, item: PendingDrop) {
-        let claimed = {
+        let may_wait = !is_any_conn_active_on_current_thread();
+        {
             let mut pq = self.lock_pending_drops();
             pq.push(item);
             self.has_pending_drops.store(true, Ordering::SeqCst);
-            self.gate_busy
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        };
-        if claimed {
-            let _stack_guard = ActiveConnStackGuard::push(self.conn_id);
-            self.drain_and_release_gate();
         }
+        if !self.try_acquire_gate() {
+            if !may_wait {
+                // the owner (another thread, or this thread's own callback) drains on release
+                return;
+            }
+            self.acquire_gate_blocking();
+        }
+        let _stack_guard = ActiveConnStackGuard::push(self.conn_id);
+        self.drain_and_release_gate();
     }
 
     fn drain_and_release_gate(&self) {
@@ -3995,6 +4074,11 @@ impl Connection {
         Self::from_btree_with_disk_vfs(btree, disk_vfs, options, false)
     }
 
+    /// `isThreadsafe` recorded when the connection was opened ([`ThreadingMode::is_threadsafe`]).
+    pub fn is_threadsafe(&self) -> bool {
+        self.shared.is_threadsafe.load(Ordering::Relaxed)
+    }
+
     /// Opens an isolated private temporary database (`""`, [`DatabaseKind::PrivateTemporary`]).
     pub fn open_private_temporary() -> Result<Self> {
         Self::open_private_temporary_with_options(ConnectionOpenOptions::default())
@@ -4044,7 +4128,18 @@ impl Connection {
         flags: OpenFlags,
         options: ConnectionOpenOptions,
     ) -> Result<Self> {
-        let p = path.as_ref();
+        let conn = Self::open_with_options_impl(path.as_ref(), flags, options)?;
+        conn.shared
+            .is_threadsafe
+            .store(ThreadingMode::is_threadsafe(flags), Ordering::Relaxed);
+        Ok(conn)
+    }
+
+    fn open_with_options_impl(
+        p: &Path,
+        flags: OpenFlags,
+        options: ConnectionOpenOptions,
+    ) -> Result<Self> {
         let uri_enabled = flags.contains(OpenFlags::URI) || options.uri;
         let mut effective_options = options;
         if flags.contains(OpenFlags::URI) {
@@ -4151,6 +4246,9 @@ impl Connection {
         options: ConnectionOpenOptions,
     ) -> Result<Self> {
         let conn = Self::open_with_vfs_and_options_impl(vfs, path, flags, options)?;
+        conn.shared
+            .is_threadsafe
+            .store(ThreadingMode::is_threadsafe(flags), Ordering::Relaxed);
         if flags.contains(OpenFlags::NOFOLLOW) {
             // (db->openFlags keeps SQLITE_OPEN_NOFOLLOW for ATTACH)
             let mut session = conn.shared.enter()?;
@@ -4376,6 +4474,7 @@ impl Connection {
             open_options,
             interrupt_flag,
             has_external_interrupt: AtomicBool::new(false),
+            is_threadsafe: AtomicBool::new(ThreadingMode::is_threadsafe(OpenFlags(0))),
             gate_busy: AtomicBool::new(false),
             gate_waiters: AtomicU32::new(0),
             conn_state: AtomicU8::new(CONN_STATE_OPEN),

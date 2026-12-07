@@ -3162,7 +3162,17 @@ fn dispatch_host_builtin(
                     "bad flag \"{option}\": must be singlethread, multithread, or serialized"
                 )));
             }
-            Ok(if host.borrow().sqlite_initialized { "SQLITE_MISUSE" } else { "SQLITE_OK" }.to_owned())
+            if host.borrow().sqlite_initialized {
+                return Ok("SQLITE_MISUSE".to_owned());
+            }
+            // main.c:470-495: the three options set bCoreMutex/bFullMutex
+            match option.as_str() {
+                "singlethread" => sqliters_core::ThreadingMode::set_global(sqliters_core::ThreadingMode::SingleThread),
+                "multithread" => sqliters_core::ThreadingMode::set_global(sqliters_core::ThreadingMode::MultiThread),
+                "serialized" => sqliters_core::ThreadingMode::set_global(sqliters_core::ThreadingMode::Serialized),
+                _ => {}
+            }
+            Ok("SQLITE_OK".to_owned())
         }
         "sorter_test_fakeheap" => {
             // test1.c: sets or clears sqlite3GlobalConfig.pHeap, which the 3.54 sorter does not
