@@ -17858,6 +17858,8 @@ mod c_align_h3_tests;
 #[cfg(test)]
 mod c_align_h4_tests;
 #[cfg(test)]
+mod y13_collation_tests;
+#[cfg(test)]
 mod c_align_h5_tests;
 #[cfg(test)]
 mod c_align_h6_tests;

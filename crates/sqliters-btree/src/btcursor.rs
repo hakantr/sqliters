@@ -103,113 +103,109 @@ pub trait IdxKeyCompare {
 }
 
 /// How a probe of `sqlite3BtreeIndexMoveto` compares the cell key with the search key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IndexProbeKind {
     /// `xRecordCompare(nCell, pCell, pIdxKey)` on a record lying on the page: the compare
     /// may read the page bytes that follow the `n_key` of the record.
     OnPage(usize),
     /// `sqlite3VdbeRecordCompare` of a record that was read from overflow pages
+    #[default]
     General,
 }
 
-/// A probe `bc_index_moveto` needs compared by the caller.
-#[derive(Clone, Debug)]
+/// A probe of `sqlite3BtreeIndexMoveto` the caller compares (see [`IndexSeek::lent`]).
+#[derive(Clone, Debug, Default)]
 pub struct IndexProbe {
     pub kind: IndexProbeKind,
     /// The cell key; for `OnPage` the rest of the page from the start of the key.
     pub bytes: Vec<u8>,
 }
 
-impl IndexProbe {
-    fn key_bytes(&self) -> &[u8] {
-        match self.kind {
-            IndexProbeKind::OnPage(n_key) => &self.bytes[..n_key],
-            IndexProbeKind::General => &self.bytes,
-        }
-    }
+/// Where `sqlite3BtreeIndexMoveto` is, between two comparisons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SeekPhase {
+    /// the beginning: the "skip a lot of work" check at the last cell
+    #[default]
+    Start,
+    /// the comparison with the last cell of the leaf is being made by the caller
+    AwaitLast,
+    /// `c` is the result of that comparison (or 99): decide, then try the first cell of the leaf
+    AfterLast,
+    /// the comparison with the first cell of the leaf is being made by the caller
+    AwaitFirst,
+    /// `c` is the result of that comparison (or 99)
+    AfterFirst,
+    /// `moveToRoot`
+    Root,
+    /// a new page of the descent
+    PageTop,
+    /// the next probe of the binary search of the page
+    Probe,
+    /// the comparison of the probe is being made by the caller
+    AwaitCell,
+    /// the leaf or interior page is searched through
+    PageEnd,
 }
 
-/// An index search whose comparisons the caller makes (a collating function that may run
-/// SQL needs the connection, which the b-tree being searched is part of): the search runs
-/// again from the cursor's starting state each time the caller has answered one more probe,
-/// the answers so far being replayed, so the one `bc_index_moveto` is the only search.
+/// The state of one `sqlite3BtreeIndexMoveto`: the search of an index b-tree as a state
+/// machine, so that it can stop at each comparison, let the caller make the comparison, and
+/// go on from where it stopped ([`Btree::bc_index_seek`]). That is how a collating function
+/// that runs SQL gets the connection (which the b-tree being searched is part of) lent to it:
+/// no borrow of the b-tree is held while the comparison runs. The decisions, and their order,
+/// are those of `sqlite3BtreeIndexMoveto` (btree.c).
 #[derive(Debug, Default)]
-pub struct IndexSeekReplay {
-    start: Option<BtCursor>,
-    /// The answers so far: (probe, `xRecordCompare` result, `pIdxKey->errCode != 0`).
-    memo: Vec<(IndexProbe, i32, bool)>,
-    pending: Option<IndexProbe>,
-    restarts: u32,
+pub struct IndexSeek {
+    /// the caller makes the comparisons (an application collation is involved)
+    lent: bool,
+    phase: SeekPhase,
+    m: PageMeta,
+    lwr: i32,
+    upr: i32,
+    idx: i32,
+    c: i32,
+    bypass: bool,
+    answer: Option<i32>,
+    /// the probe of the comparison the caller makes (its buffer is reused by the next probe)
+    probe: IndexProbe,
 }
 
-/// Where an [`IndexSeekReplay`] stands.
+/// Where an [`IndexSeek`] stands.
 #[derive(Debug)]
 pub enum IndexSeekStep {
     /// `sqlite3BtreeIndexMoveto`'s `*pRes`
     Done(i32),
-    /// Compare this probe, then call [`IndexSeekReplay::answer`] and step again.
-    Compare(IndexProbe),
+    /// Compare [`IndexSeek::probe`], give the result to [`IndexSeek::answer`] and step again.
+    Compare,
 }
 
-impl IndexSeekReplay {
+impl IndexSeek {
+    /// A search that makes its comparisons itself (`key` compares).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// The result of comparing the probe [`IndexSeekStep::Compare`] returned.
-    pub fn answer(&mut self, result: i32, has_error: bool) {
-        if let Some(probe) = self.pending.take() {
-            self.memo.push((probe, result, has_error));
-        }
+    /// A search that stops at every comparison and returns [`IndexSeekStep::Compare`].
+    pub fn lent() -> Self {
+        IndexSeek { lent: true, ..Self::default() }
+    }
+
+    /// The result of comparing the probe [`IndexSeekStep::Compare`] returned
+    /// (`xRecordCompare`).
+    pub fn answer(&mut self, result: i32) {
+        self.answer = Some(result);
+    }
+
+    /// The comparison the last [`IndexSeekStep::Compare`] asked for.
+    pub fn probe(&self) -> &IndexProbe {
+        &self.probe
     }
 }
 
-/// The key of a replayed search: answers the probes it has an answer for, stops the search
-/// at the first one it has not (the result of the stopped search is discarded).
-struct ReplayKey<'a> {
-    memo: &'a [(IndexProbe, i32, bool)],
-    pos: usize,
-    last_err: bool,
-    pending: Option<IndexProbe>,
-    mismatch: bool,
-}
-
-impl ReplayKey<'_> {
-    fn probe(&mut self, kind: IndexProbeKind, bytes: &[u8]) -> i32 {
-        let probe = IndexProbe { kind, bytes: bytes.to_vec() };
-        if self.pending.is_some() || self.mismatch {
-            return 0;
-        }
-        if let Some((known, result, err)) = self.memo.get(self.pos) {
-            if known.kind == kind && known.key_bytes() == probe.key_bytes() {
-                self.pos += 1;
-                self.last_err = *err;
-                return *result;
-            }
-            self.mismatch = true;
-            return 0;
-        }
-        self.pending = Some(probe);
-        0
-    }
-}
-
-impl IdxKeyCompare for ReplayKey<'_> {
-    fn compare(&mut self, cell_key: &[u8]) -> i32 {
-        self.probe(IndexProbeKind::OnPage(cell_key.len()), cell_key)
-    }
-    fn compare_on_page(&mut self, page_tail: &[u8], n_key: usize) -> i32 {
-        self.probe(IndexProbeKind::OnPage(n_key), page_tail)
-    }
-    fn compare_general(&mut self, cell_key: &[u8]) -> i32 {
-        self.probe(IndexProbeKind::General, cell_key)
-    }
-    fn has_error(&self) -> bool {
-        self.last_err
-    }
-    fn clear_error(&mut self) {
-        self.last_err = false;
-    }
+/// A comparison the search makes: its result, or a stop for the caller to make it
+/// ([`IndexSeek::probe`]).
+enum Cmp {
+    Value(i32),
+    Suspend,
 }
 
 /// `struct BtCursor`.
@@ -1169,17 +1165,31 @@ impl Btree {
         }
     }
 
+    /// `xRecordCompare(nKey, tail, pIdxKey)` of a record lying on the page, or, for a search
+    /// the caller makes the comparisons of, the probe for it.
+    fn bc_probe_on_page(st: &mut IndexSeek, key: &mut dyn IdxKeyCompare, tail: &[u8], n_key: usize) -> Result<Cmp> {
+        if st.lent {
+            st.probe.kind = IndexProbeKind::OnPage(n_key);
+            st.probe.bytes.clear();
+            st.probe.bytes.extend_from_slice(tail);
+            return Ok(Cmp::Suspend);
+        }
+        let order = key.compare_on_page(tail, n_key);
+        key.check_callback_error()?;
+        Ok(Cmp::Value(order))
+    }
+
     /// `indexCellCompare`: 99 when the cell does not lie entirely on the page.
-    fn bc_index_cell_compare(&mut self, m: PageMeta, idx: usize, key: &mut dyn IdxKeyCompare) -> Result<i32> {
+    fn bc_index_cell_compare(&mut self, m: PageMeta, idx: usize, key: &mut dyn IdxKeyCompare, st: &mut IndexSeek) -> Result<Cmp> {
         let d = self.pager.pinned_page(m.pgno, m.source)?;
         let cell = Self::bc_find_cell(d, &m, idx) + usize::from(m.child_ptr_size);
         if cell + 2 > d.len() {
-            return Ok(99);
+            return Ok(Cmp::Value(99));
         }
         let mut n_cell = usize::from(d[cell]);
         let (start, n_key) = if n_cell <= usize::from(m.max1byte_payload) {
             if cell + n_cell >= d.len() {
-                return Ok(99);
+                return Ok(Cmp::Value(99));
             }
             (cell + 1, n_cell)
         } else if d[cell + 1] & 0x80 == 0 && {
@@ -1187,15 +1197,13 @@ impl Btree {
             n_cell <= usize::from(m.max_local)
         } {
             if cell + n_cell >= d.len() {
-                return Ok(99);
+                return Ok(Cmp::Value(99));
             }
             (cell + 2, n_cell)
         } else {
-            return Ok(99);
+            return Ok(Cmp::Value(99));
         };
-        let order = key.compare_on_page(&d[start..], n_key);
-        key.check_callback_error()?;
-        Ok(order)
+        Self::bc_probe_on_page(st, key, &d[start..], n_key)
     }
 
     /// `cursorOnLastPage`
@@ -1211,148 +1219,217 @@ impl Btree {
     /// `sqlite3BtreeIndexMoveto(pCur, pIdxKey, &res)`. The caller checks the error state of
     /// the key afterwards where C does.
     pub fn bc_index_moveto(&mut self, cur: &mut BtCursor, key: &mut dyn IdxKeyCompare) -> Result<i32> {
-        key.clear_error();
-        let mut bypass = false;
-        // Check to see if we can skip a lot of work.
-        if cur.e_state == CURSOR_VALID && self.bc_live(cur) && cur.pg().leaf && Self::bc_cursor_on_last_page(cur) {
-            let m = *cur.pg();
-            if cur.ix == m.n_cell - 1 {
-                let c = self.bc_index_cell_compare(m, usize::from(cur.ix), key)?;
-                if c <= 0 && !key.has_error() {
-                    return Ok(c);
-                }
-            }
-            if cur.i_page > 0 && self.bc_index_cell_compare(m, 0, key)? <= 0 && !key.has_error() {
-                cur.cur_flags &= !(BTCF_VALID_OVFL | BTCF_AT_LAST);
-                bypass = true;
-            } else {
-                key.clear_error();
-            }
-        }
-        if !bypass && !self.bc_move_to_root(cur)? {
-            return Ok(-1);
-        }
-        loop {
-            let m = *cur.pg();
-            let mut lwr: i32 = 0;
-            let mut upr: i32 = i32::from(m.n_cell) - 1;
-            let mut idx: i32 = upr >> 1;
-            let mut c: i32;
-            loop {
-                // Some(c): compared on the page; None: the record flows over onto overflow
-                // pages.
-                let on_page: Option<i32> = {
-                    let d = self.pager.pinned_page(m.pgno, m.source)?;
-                    let cell = Self::bc_find_cell(d, &m, idx as usize) + usize::from(m.child_ptr_size);
-                    if cell + 2 > d.len() {
-                        cur.info.n_size = 0;
-                        return Err(corrupt());
-                    }
-                    let mut n_cell = usize::from(d[cell]);
-                    if n_cell <= usize::from(m.max1byte_payload) {
-                        if cell + n_cell >= d.len() {
-                            cur.info.n_size = 0;
-                            return Err(corrupt());
-                        }
-                        Some(key.compare_on_page(&d[cell + 1..], n_cell))
-                    } else if d[cell + 1] & 0x80 == 0
-                        && {
-                            n_cell = ((n_cell & 0x7f) << 7) + usize::from(d[cell + 1]);
-                            n_cell <= usize::from(m.max_local)
-                        }
-                        && cell + n_cell < d.len()
-                    {
-                        Some(key.compare_on_page(&d[cell + 2..], n_cell))
-                    } else {
-                        None
-                    }
-                };
-                c = match on_page {
-                    Some(c) => c,
-                    None => {
-                        cur.info = match self.bc_parse_cell(m, idx as usize) {
-                            Ok(i) => i,
-                            Err(e) => {
-                                cur.info.n_size = 0;
-                                return Err(e);
-                            }
-                        };
-                        let n_cell = cur.info.n_key;
-                        let usable = i64::from(self.pager.usable_size());
-                        if n_cell < 2 || n_cell / usable > i64::from(self.pager.page_count()) {
-                            cur.info.n_size = 0;
-                            return Err(corrupt());
-                        }
-                        let mut cell_key = vec![0u8; n_cell as usize];
-                        cur.ix = idx as u16;
-                        let rc = self.bc_access_payload(cur, 0, &mut cell_key);
-                        cur.cur_flags &= !BTCF_VALID_OVFL;
-                        if let Err(e) = rc {
-                            cur.info.n_size = 0;
-                            return Err(e);
-                        }
-                        key.compare_general(&cell_key)
-                    }
-                };
-                key.check_callback_error()?;
-                if c < 0 {
-                    lwr = idx + 1;
-                } else if c > 0 {
-                    upr = idx - 1;
-                } else {
-                    cur.ix = idx as u16;
-                    cur.info.n_size = 0;
-                    if key.has_error() {
-                        return Err(corrupt());
-                    }
-                    return Ok(0);
-                }
-                if lwr > upr {
-                    break;
-                }
-                idx = (lwr + upr) >> 1;
-            }
-            if m.leaf {
-                cur.ix = idx as u16;
-                cur.info.n_size = 0;
-                return Ok(c);
-            }
-            let chld = self.bc_child(m, lwr as usize)?;
-            // (an in-lined moveToChild with aiIdx = lwr)
-            cur.ix = lwr as u16;
-            if let Err(e) = self.bc_move_to_child(cur, chld) {
-                cur.info.n_size = 0;
-                return Err(e);
-            }
+        let mut st = IndexSeek::new();
+        match self.bc_index_seek(cur, &mut st, key)? {
+            IndexSeekStep::Done(c) => Ok(c),
+            IndexSeekStep::Compare => Err(corrupt()),
         }
     }
 
-    /// `sqlite3BtreeIndexMoveto` with the comparisons made by the caller (see
-    /// [`IndexSeekReplay`]). The caller checks the key's error state after each answer where
-    /// C checks `pIdxKey->errCode`.
-    pub fn bc_index_moveto_replay(&mut self, cur: &mut BtCursor, st: &mut IndexSeekReplay) -> Result<IndexSeekStep> {
+    /// `sqlite3BtreeIndexMoveto(pCur, pIdxKey, &res)` as a state machine: runs from where `st`
+    /// stands up to the end of the search or, for a [`IndexSeek::lent`] search, to the next
+    /// comparison, which the caller makes (`key` still holds the error state and is what the
+    /// caller compares against). The cursor must not be touched between the steps.
+    pub fn bc_index_seek(&mut self, cur: &mut BtCursor, st: &mut IndexSeek, key: &mut dyn IdxKeyCompare) -> Result<IndexSeekStep> {
         loop {
-            match &st.start {
-                Some(start) => *cur = start.clone(),
-                None => st.start = Some(cur.clone()),
-            }
-            let mut key = ReplayKey { memo: &st.memo, pos: 0, last_err: false, pending: None, mismatch: false };
-            let result = self.bc_index_moveto(cur, &mut key);
-            if key.mismatch {
-                // The cursor was not in the same state (the callback ran SQL): the answers
-                // of the old search do not belong to this one.
-                st.memo.clear();
-                st.restarts += 1;
-                if st.restarts > 8 {
-                    return Err(corrupt());
+            match st.phase {
+                SeekPhase::Start => {
+                    key.clear_error();
+                    st.bypass = false;
+                    // Check to see if we can skip a lot of work.
+                    if cur.e_state == CURSOR_VALID && self.bc_live(cur) && cur.pg().leaf && Self::bc_cursor_on_last_page(cur) {
+                        let m = *cur.pg();
+                        st.m = m;
+                        st.c = 99;
+                        st.phase = SeekPhase::AfterLast;
+                        if cur.ix == m.n_cell - 1 {
+                            match self.bc_index_cell_compare(m, usize::from(cur.ix), key, st)? {
+                                Cmp::Suspend => {
+                                    st.phase = SeekPhase::AwaitLast;
+                                    return Ok(IndexSeekStep::Compare);
+                                }
+                                Cmp::Value(c) => st.c = c,
+                            }
+                        }
+                    } else {
+                        st.phase = SeekPhase::Root;
+                    }
                 }
-                continue;
+                SeekPhase::AwaitLast => {
+                    st.c = st.answer.take().ok_or_else(corrupt)?;
+                    key.check_callback_error()?;
+                    st.phase = SeekPhase::AfterLast;
+                }
+                SeekPhase::AfterLast => {
+                    // "pCur->ix==pCur->pPage->nCell-1 && (c = indexCellCompare(...))<=0 &&
+                    // pIdxKey->errCode==SQLITE_OK"
+                    if st.c <= 0 && !key.has_error() {
+                        return Ok(IndexSeekStep::Done(st.c));
+                    }
+                    st.c = 99;
+                    st.phase = SeekPhase::AfterFirst;
+                    if cur.i_page > 0 {
+                        match self.bc_index_cell_compare(st.m, 0, key, st)? {
+                            Cmp::Suspend => {
+                                st.phase = SeekPhase::AwaitFirst;
+                                return Ok(IndexSeekStep::Compare);
+                            }
+                            Cmp::Value(c) => st.c = c,
+                        }
+                    }
+                }
+                SeekPhase::AwaitFirst => {
+                    st.c = st.answer.take().ok_or_else(corrupt)?;
+                    key.check_callback_error()?;
+                    st.phase = SeekPhase::AfterFirst;
+                }
+                SeekPhase::AfterFirst => {
+                    // "if( pCur->iPage>0 && indexCellCompare(pCur, 0, ...)<=0 && errCode==SQLITE_OK )
+                    // { pCur->curFlags &= ~(BTCF_ValidOvfl|BTCF_AtLast); goto bypass_moveto_root; }
+                    // pIdxKey->errCode = SQLITE_OK;"
+                    if cur.i_page > 0 && st.c <= 0 && !key.has_error() {
+                        cur.cur_flags &= !(BTCF_VALID_OVFL | BTCF_AT_LAST);
+                        st.bypass = true;
+                    } else {
+                        key.clear_error();
+                    }
+                    st.phase = SeekPhase::Root;
+                }
+                SeekPhase::Root => {
+                    if !st.bypass && !self.bc_move_to_root(cur)? {
+                        return Ok(IndexSeekStep::Done(-1));
+                    }
+                    st.phase = SeekPhase::PageTop;
+                }
+                SeekPhase::PageTop => {
+                    let m = *cur.pg();
+                    st.m = m;
+                    st.lwr = 0;
+                    st.upr = i32::from(m.n_cell) - 1;
+                    st.idx = st.upr >> 1;
+                    st.phase = SeekPhase::Probe;
+                }
+                SeekPhase::Probe => {
+                    let m = st.m;
+                    let idx = st.idx;
+                    // Some: compared on the page; None: the record flows over onto overflow pages.
+                    let on_page: Option<Cmp> = {
+                        let d = self.pager.pinned_page(m.pgno, m.source)?;
+                        let cell = Self::bc_find_cell(d, &m, idx as usize) + usize::from(m.child_ptr_size);
+                        if cell + 2 > d.len() {
+                            cur.info.n_size = 0;
+                            return Err(corrupt());
+                        }
+                        let mut n_cell = usize::from(d[cell]);
+                        if n_cell <= usize::from(m.max1byte_payload) {
+                            if cell + n_cell >= d.len() {
+                                cur.info.n_size = 0;
+                                return Err(corrupt());
+                            }
+                            Some(Self::bc_probe_on_page(st, key, &d[cell + 1..], n_cell)?)
+                        } else if d[cell + 1] & 0x80 == 0
+                            && {
+                                n_cell = ((n_cell & 0x7f) << 7) + usize::from(d[cell + 1]);
+                                n_cell <= usize::from(m.max_local)
+                            }
+                            && cell + n_cell < d.len()
+                        {
+                            Some(Self::bc_probe_on_page(st, key, &d[cell + 2..], n_cell)?)
+                        } else {
+                            None
+                        }
+                    };
+                    let cmp = match on_page {
+                        Some(c) => c,
+                        None => {
+                            cur.info = match self.bc_parse_cell(m, idx as usize) {
+                                Ok(i) => i,
+                                Err(e) => {
+                                    cur.info.n_size = 0;
+                                    return Err(e);
+                                }
+                            };
+                            let n_cell = cur.info.n_key;
+                            let usable = i64::from(self.pager.usable_size());
+                            if n_cell < 2 || n_cell / usable > i64::from(self.pager.page_count()) {
+                                cur.info.n_size = 0;
+                                return Err(corrupt());
+                            }
+                            let mut cell_key = vec![0u8; n_cell as usize];
+                            cur.ix = idx as u16;
+                            let rc = self.bc_access_payload(cur, 0, &mut cell_key);
+                            cur.cur_flags &= !BTCF_VALID_OVFL;
+                            if let Err(e) = rc {
+                                cur.info.n_size = 0;
+                                return Err(e);
+                            }
+                            if st.lent {
+                                st.probe.kind = IndexProbeKind::General;
+                                st.probe.bytes = cell_key;
+                                Cmp::Suspend
+                            } else {
+                                let c = key.compare_general(&cell_key);
+                                key.check_callback_error()?;
+                                Cmp::Value(c)
+                            }
+                        }
+                    };
+                    match cmp {
+                        Cmp::Value(c) => {
+                            st.c = c;
+                            st.phase = SeekPhase::AwaitCell;
+                            st.answer = Some(c);
+                        }
+                        Cmp::Suspend => {
+                            st.phase = SeekPhase::AwaitCell;
+                            return Ok(IndexSeekStep::Compare);
+                        }
+                    }
+                }
+                SeekPhase::AwaitCell => {
+                    let c = st.answer.take().ok_or_else(corrupt)?;
+                    // (a lent comparison's callback failure is checked as the inline one is)
+                    if st.lent {
+                        key.check_callback_error()?;
+                    }
+                    st.c = c;
+                    let idx = st.idx;
+                    if c < 0 {
+                        st.lwr = idx + 1;
+                    } else if c > 0 {
+                        st.upr = idx - 1;
+                    } else {
+                        cur.ix = idx as u16;
+                        cur.info.n_size = 0;
+                        if key.has_error() {
+                            return Err(corrupt());
+                        }
+                        return Ok(IndexSeekStep::Done(0));
+                    }
+                    if st.lwr > st.upr {
+                        st.phase = SeekPhase::PageEnd;
+                    } else {
+                        st.idx = (st.lwr + st.upr) >> 1;
+                        st.phase = SeekPhase::Probe;
+                    }
+                }
+                SeekPhase::PageEnd => {
+                    let m = st.m;
+                    if m.leaf {
+                        cur.ix = st.idx as u16;
+                        cur.info.n_size = 0;
+                        return Ok(IndexSeekStep::Done(st.c));
+                    }
+                    let chld = self.bc_child(m, st.lwr as usize)?;
+                    // (an in-lined moveToChild with aiIdx = lwr)
+                    cur.ix = st.lwr as u16;
+                    if let Err(e) = self.bc_move_to_child(cur, chld) {
+                        cur.info.n_size = 0;
+                        return Err(e);
+                    }
+                    st.phase = SeekPhase::PageTop;
+                }
             }
-            if let Some(probe) = key.pending.take() {
-                st.pending = Some(probe.clone());
-                return Ok(IndexSeekStep::Compare(probe));
-            }
-            return result.map(IndexSeekStep::Done);
         }
     }
 
@@ -1566,7 +1643,7 @@ impl Btree {
     }
 
     /// `btreeRestoreCursorPosition` for a table cursor; an index cursor is restored by the
-    /// machine through [`Self::bc_restore_index_with`], which has the key comparator.
+    /// machine through [`Self::bc_restore_index_begin`], which has the key comparator.
     fn bc_restore_cursor_position(&mut self, cur: &mut BtCursor) -> Result<()> {
         if cur.e_state < CURSOR_REQUIRESEEK {
             return Ok(());
@@ -1592,28 +1669,32 @@ impl Btree {
         Ok(())
     }
 
-    /// `btreeRestoreCursorPosition` of an index cursor: `moveto` runs
-    /// `sqlite3BtreeIndexMoveto` for the saved key (the owner of the cursor has the `KeyInfo`
-    /// to unpack it with: `btreeMoveto`).
-    pub fn bc_restore_index_with(
-        &mut self,
-        cur: &mut BtCursor,
-        moveto: &mut dyn FnMut(&mut Btree, &mut BtCursor, &[u8]) -> Result<i32>,
-    ) -> Result<()> {
+    /// The first half of `btreeRestoreCursorPosition` of an index cursor in `CURSOR_REQUIRESEEK`:
+    /// the saved key to seek with (`btreeMoveto`; the owner of the cursor has the `KeyInfo` to
+    /// unpack it with), the cursor left `CURSOR_INVALID`; [`Self::bc_restore_index_end`]
+    /// follows. `Ok(None)`: not an index cursor with a saved key (restored here, or nothing to do).
+    pub fn bc_restore_index_begin(&mut self, cur: &mut BtCursor) -> Result<Option<Vec<u8>>> {
         if cur.e_state < CURSOR_REQUIRESEEK {
-            return Ok(());
+            return Ok(None);
         }
         if cur.e_state == CURSOR_FAULT {
             return Err(fault(cur.skip_next));
         }
         let Some(k) = cur.p_key.take() else {
-            return self.bc_restore_cursor_position(cur);
+            self.bc_restore_cursor_position(cur)?;
+            return Ok(None);
         };
         cur.e_state = CURSOR_INVALID;
-        let skip_next = match moveto(self, cur, &k) {
+        Ok(Some(k))
+    }
+
+    /// The second half: `moved` is what `sqlite3BtreeIndexMoveto` of `key` (from
+    /// [`Self::bc_restore_index_begin`]) returned (`*pRes` of `btreeMoveto`).
+    pub fn bc_restore_index_end(&mut self, cur: &mut BtCursor, key: Vec<u8>, moved: Result<i32>) -> Result<()> {
+        let skip_next = match moved {
             Ok(r) => r,
             Err(e) => {
-                cur.p_key = Some(k);
+                cur.p_key = Some(key);
                 cur.e_state = CURSOR_REQUIRESEEK;
                 return Err(e);
             }
@@ -1628,7 +1709,7 @@ impl Btree {
     }
 
     /// `sqlite3BtreeCursorRestore(pCur, &differentRow)` of a table cursor (see
-    /// [`Self::bc_restore_index_with`] for index cursors): returns `*pDifferentRow`.
+    /// [`Self::bc_restore_index_begin`] for index cursors): returns `*pDifferentRow`.
     pub fn bc_cursor_restore(&mut self, cur: &mut BtCursor) -> Result<bool> {
         self.bc_restore_cursor_position(cur)?;
         Ok(cur.e_state != CURSOR_VALID)
@@ -1780,7 +1861,24 @@ impl Btree {
         seek_result: i32,
         key: Option<&mut dyn IdxKeyCompare>,
     ) -> Result<()> {
-        let res = self.bc_insert_inner(cur, n_key, payload, flags, seek_result, key);
+        let res = self.bc_insert_inner(cur, n_key, payload, flags, seek_result, key, false);
+        self.pay_zero = 0;
+        res
+    }
+
+    /// [`Self::bc_insert`] of an index key whose cursor the caller has already positioned with
+    /// `sqlite3BtreeIndexMoveto` (`seek_result` is its `*pRes`): `sqlite3BtreeInsert`'s own
+    /// `btreeMoveto` (btree.c "if( loc==0 && (flags & BTREE_SAVEPOSITION)==0 )") has run, with
+    /// the connection lent to the application collation the key compares with.
+    pub fn bc_insert_positioned(
+        &mut self,
+        cur: &mut BtCursor,
+        n_key: i64,
+        payload: &[u8],
+        flags: u8,
+        seek_result: i32,
+    ) -> Result<()> {
+        let res = self.bc_insert_inner(cur, n_key, payload, flags, seek_result, None, true);
         self.pay_zero = 0;
         res
     }
@@ -1793,6 +1891,7 @@ impl Btree {
         flags: u8,
         seek_result: i32,
         key: Option<&mut dyn IdxKeyCompare>,
+        positioned: bool,
     ) -> Result<()> {
         let mut loc = seek_result;
         let root = cur.pgno_root;
@@ -1831,7 +1930,7 @@ impl Btree {
             if self.dtrace_persistent() {
                 sqliters_types::dtrace!("TR|w|ins|root={} len={}", root, payload.len());
             }
-            if loc == 0 && flags & BTREE_SAVEPOSITION == 0 {
+            if loc == 0 && flags & BTREE_SAVEPOSITION == 0 && !positioned {
                 let Some(key) = key else {
                     return Err(corrupt());
                 };

@@ -243,11 +243,11 @@ impl<'a> UnpackedRecord<'a> {
         }
     }
 
-    /// `true` when a field of the key compares with an application collation, which may
-    /// need the connection (`xCmp` running SQL).
+    /// `true` when a field of the key compares with an application collation whose `xCmp`
+    /// takes the connection (it may run SQL).
     #[inline]
     pub fn has_custom_collation(&self) -> bool {
-        self.key_info.a_coll.iter().any(|c| c.as_ref().is_some_and(|c| c.custom.is_some()))
+        self.key_info.a_coll.iter().any(|c| c.as_ref().is_some_and(|c| c.custom.is_some() && c.scoped))
     }
 
     /// [`sqlite3_vdbe_record_compare_with_skip`] of `key1` with an application collation run
@@ -275,11 +275,10 @@ impl<'a> UnpackedRecord<'a> {
     }
 
     /// The answer to a probe of a search the caller makes the comparisons of
-    /// ([`sqliters_btree::btcursor::IndexSeekReplay`]): the result and whether the compare
+    /// ([`sqliters_btree::btcursor::IndexSeek::lent`]): the result and whether the compare
     /// found the record corrupt (`pIdxKey->errCode`).
     pub fn answer_probe(&mut self, probe: &sqliters_btree::btcursor::IndexProbe, host: crate::vdbemem::CollHostRef<'_, '_>) -> (i32, bool) {
         use sqliters_btree::btcursor::IndexProbeKind;
-        self.err_code = 0;
         let rc = match probe.kind {
             IndexProbeKind::OnPage(n_key) => self.compare_with_host(&probe.bytes, n_key, host),
             IndexProbeKind::General => {

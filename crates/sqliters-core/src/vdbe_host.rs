@@ -743,7 +743,9 @@ macro_rules! host_common {
         }
 
         fn find_collation(&mut self, name: &str) -> Option<CollRt> {
-            self.colls().get_custom(name).map(CollRt::from_custom)
+            let mut collation = self.colls().get_custom(name).map(CollRt::from_custom)?;
+            collation.scoped = self.colls().get_scoped(name).is_some();
+            Some(collation)
         }
 
         fn index_search_enter(&mut self, i_db: usize, root: u32) {
@@ -752,6 +754,16 @@ macro_rules! host_common {
 
         fn index_search_leave(&mut self) {
             self.dbs().index_searches.pop();
+        }
+
+        fn index_search_rollback_conflict(&mut self) -> Result<()> {
+            if self.dbs().index_searches.is_empty() {
+                return Ok(());
+            }
+            Err(SqliteError::new(
+                ErrorCode::Misuse,
+                "cannot roll back while a collating function is running in an index search",
+            ))
         }
 
         fn index_search_conflict(&mut self, i_db: usize, root: u32) -> Result<()> {
@@ -1095,7 +1107,10 @@ impl VdbeHost for MachineHost<'_> {
                 .then(|| crate::ActiveConnStackGuard::push(conn_id));
             compare(left, right)
         });
-        Some(CollRt::from_custom(collation))
+        let scoped = self.inner.collations.get_scoped(name).is_some();
+        let mut rt = CollRt::from_custom(collation);
+        rt.scoped = scoped;
+        Some(rt)
     }
 
     fn limit_length(&self) -> i32 {
@@ -2398,6 +2413,9 @@ impl VdbeHost for WriteHost<'_, '_> {
             e.conflict_effect = sqliters_types::ConflictResolutionEffect::Abort;
             return Err(e);
         }
+        // (a statement inside an application collation: U6, after C's own LOCKED check, which
+        // an active outer statement always trips)
+        self.index_search_conflict(i_db, i_table)?;
         let slot = self
             .ctx
             .inner.db_set
