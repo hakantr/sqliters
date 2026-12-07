@@ -16,6 +16,9 @@ use crate::fts5_index::{
 // The `Fts5Storage.aStmt[]` statements prepared lazily and kept until xDisconnect
 // (fts5StorageGetStmt). A failed preparation of INSERT_CONTENT .. REPLACE_CONFIG is
 // SQLITE_CORRUPT; SCAN keeps its error.
+/// `SQLITE_PREPARE_FROM_DDL` (sqlite3.h): fts5_storage.c:202, fts5_main.c:1221.
+const PREPARE_FROM_DDL: u32 = 0x20;
+
 const STG_STMT_INSERT_CONTENT: usize = 0;
 const STG_STMT_REPLACE_CONTENT: usize = 1;
 const STG_STMT_DELETE_CONTENT: usize = 2;
@@ -1952,7 +1955,8 @@ impl Fts5Table {
                     cols.join(", ")
                 );
                 let _lock = self.cfg.lock_guard();
-                let mut rows = ctx.query_sql(&sql, &[Value::Integer(rowid)])?;
+                // fts5_storage.c:202: LOOKUP / LOOKUP2 are prepared with FROM_DDL.
+                let mut rows = ctx.query_sql_flags(&sql, &[Value::Integer(rowid)], PREPARE_FROM_DDL)?;
                 Ok(rows.pop())
             }
         }

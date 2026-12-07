@@ -655,7 +655,8 @@ impl CsrCore {
     fn find_rank_function(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         let z_rank = self.z_rank.clone().unwrap_or_else(|| FTS5_DEFAULT_RANK.to_owned());
         if let Some(args) = self.z_rank_args.clone() {
-            let rows = ctx.query_sql(&format!("SELECT {args}"), &[]).map_err(rc_only)?;
+            // fts5_main.c:1221: PERSISTENT|FROM_DDL
+            let rows = ctx.query_sql_flags(&format!("SELECT {args}"), &[], PREPARE_FROM_DDL).map_err(rc_only)?;
             if let Some(r) = rows.into_iter().next() {
                 self.ap_rank_arg = r;
             }
@@ -768,7 +769,8 @@ impl CsrCore {
                     cols.join(", ")
                 );
                 let _lock = cfg.lock_guard();
-                let mut rows = ctx.query_sql(&sql, std::slice::from_ref(rowid))?;
+                // fts5_storage.c:202: SQLITE_PREPARE_PERSISTENT|SQLITE_PREPARE_FROM_DDL (no NO_VTAB for LOOKUP)
+                let mut rows = ctx.query_sql_flags(&sql, std::slice::from_ref(rowid), PREPARE_FROM_DDL)?;
                 Ok(if rows.is_empty() { None } else { Some(rows.swap_remove(0)) })
             }
             _ => {
@@ -881,7 +883,8 @@ impl CsrCore {
         {
             return Ok(rows.into());
         }
-        let rows = ctx.query_sql(&sql, &bounds)?;
+        // fts5_storage.c:202: SCAN_ASC / SCAN_DESC are prepared with FROM_DDL (select.c:6477).
+        let rows = ctx.query_sql_flags(&sql, &bounds, PREPARE_FROM_DDL)?;
         Ok(rows.into())
     }
 
