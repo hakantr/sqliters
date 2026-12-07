@@ -5683,6 +5683,20 @@ impl Connection {
             .map(|btree| !btree.pager().backing_file_is_open()))
     }
 
+    /// test3.c `btree_set_cache_size`: `sqlite3BtreeSetCacheSize(pBt, nCache)` on the b-tree
+    /// of a schema instance. `None` when the instance has no b-tree.
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn test_btree_set_cache_size(&self, instance: SchemaInstanceId, n_cache: i32) -> Result<Option<()>> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        Ok(inner.db_set.slots_mut().iter_mut()
+            .find(|slot| slot.schema_instance_id == instance)
+            .and_then(|slot| slot.btree.as_mut())
+            .map(|btree| btree.pager_mut().set_cache_size(n_cache)))
+    }
+
     /// `sqlite3_test_control(SQLITE_TESTCTRL_GETOPT)`: the mask of the optimizations that
     /// `SQLITE_TESTCTRL_OPTIMIZATIONS` disabled (`db->dbOptFlags`).
     pub fn test_optimization_mask(&self) -> Result<u64> {
