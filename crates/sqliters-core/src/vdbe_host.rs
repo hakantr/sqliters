@@ -1505,8 +1505,16 @@ impl WriteHost<'_, '_> {
         let (Some(z_db), Some(z_tab), Some(z_col), Some(z_type)) = (arg(0), arg(1), arg(2), arg(3)) else {
             return Ok(Mem::null());
         };
-        let w = |s: &str| s.replace('"', "\"\"");
-        let sql = format!("SELECT typeof(\"{}\") FROM \"{}\".\"{}\" LIMIT 1", w(&z_col), w(&z_db), w(&z_tab));
+        // alter.c:3338 zSql = sqlite3MPrintf(db, "SELECT typeof(\"%w\") FROM \"%w\".\"%w\" LIMIT 1", zCol, zDb, zTab);
+        // "if( zSql==0 ){ sqlite3_result_error_nomem(ctx); return; }" (TOOBIG is NULL)
+        let sql = match sqliters_vdbe::printf::sqlite3_vmprintf(
+            b"SELECT typeof(\"%w\") FROM \"%w\".\"%w\" LIMIT 1",
+            &sqliters_vdbe::pf![z_col, z_db, z_tab],
+            usize::try_from(self.limit_length()).unwrap_or(0),
+        ) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(_) => return Err(SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str())),
+        };
         let (res, _) = {
             let ctx = &*self.ctx;
             crate::cgen::prepare_nested(

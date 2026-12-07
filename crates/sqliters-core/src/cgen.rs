@@ -1294,9 +1294,9 @@ fn run_alter_function_on(
     if name.eq_ignore_ascii_case("sqlite_fail") {
         alter_cons::sqlite_fail(argv)
     } else if name.eq_ignore_ascii_case("sqlite_drop_constraint") {
-        alter_cons::sqlite_drop_constraint(argv, deferred_fk_pending)
+        alter_cons::sqlite_drop_constraint(argv, deferred_fk_pending, usize::try_from(db.a_limit[sqliters_codegen::consts::SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0))
     } else if name.eq_ignore_ascii_case("sqlite_add_constraint") {
-        alter_cons::sqlite_add_constraint(argv)
+        alter_cons::sqlite_add_constraint(argv, usize::try_from(db.a_limit[sqliters_codegen::consts::SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0))
     } else if name.eq_ignore_ascii_case("sqlite_find_constraint") {
         alter_cons::sqlite_find_constraint(argv)
     } else if name.eq_ignore_ascii_case("sqlite_check_type") {

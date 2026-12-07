@@ -441,10 +441,17 @@ fn rename_parse_sql(p: &mut Parse, z_db: &str, b_temp: bool) -> i32 {
 /// each token of the RenameCtx with the text of `z_new`. If `b_quote` is true, then `z_new`
 /// is always quoted first. With no `z_new`, each token (a double-quoted string) is replaced
 /// by a single-quoted version of itself.
-fn rename_edit_sql(ctx: &mut RenameCtx, z_sql: &str, z_new: Option<&str>, b_quote: bool) -> String {
+fn rename_edit_sql(ctx: &mut RenameCtx, z_sql: &str, z_new: Option<&str>, b_quote: bool, limit: usize) -> FuncOutcome {
     let sql = z_sql.as_bytes();
     // zQuot: a quoted copy of the identifier zNew, followed by a space
-    let z_quot = z_new.map(|z| format!("\"{}\" ", z.replace('"', "\"\"")));
+    // alter.c:1393 `zQuot = sqlite3MPrintf(db, "\"%w\" ", zNew); if( zQuot==0 ) return SQLITE_NOMEM;` (TOOBIG is NULL)
+    let z_quot = match z_new {
+        None => None,
+        Some(z) => match sqliters_vdbe::printf::sqlite3_vmprintf(b"\"%w\" ", &sqliters_vdbe::pf![z], limit) {
+            Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+            Err(_) => return FuncOutcome::ErrorCode(7),
+        },
+    };
     let mut out = sql.to_vec();
     while !ctx.p_list.is_empty() {
         let best = rename_column_token_next(ctx);
@@ -474,7 +481,7 @@ fn rename_edit_sql(ctx: &mut RenameCtx, z_sql: &str, z_new: Option<&str>, b_quot
     if let Some(nul) = out.iter().position(|&c| c == 0) {
         out.truncate(nul);
     }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    FuncOutcome::Text(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// `renameSetENames(pEList, val)`: set all `e_e_name` fields of the expression-list to `val`.
@@ -818,7 +825,7 @@ pub fn sqlite_rename_column(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
             return FuncOutcome::Error(e);
         }
         let mut ctx = std::mem::take(&mut p.rename_ctx);
-        return FuncOutcome::Text(rename_edit_sql(&mut ctx, z_sql, Some(z_new), b_quote));
+        return rename_edit_sql(&mut ctx, z_sql, Some(z_new), b_quote, usize::try_from(p.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0));
     }
 
     // renameColumnFunc_done:
@@ -972,7 +979,7 @@ pub fn sqlite_rename_table(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
     }
     if rc == SQLITE_OK {
         let mut ctx = std::mem::take(&mut p.rename_ctx);
-        return FuncOutcome::Text(rename_edit_sql(&mut ctx, z_input, Some(z_new), b_quote));
+        return rename_edit_sql(&mut ctx, z_input, Some(z_new), b_quote, usize::try_from(p.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0));
     }
     if rc == SQLITE_ERROR && crate::build::sqlite3_writable_schema(&p) {
         FuncOutcome::Arg(3)
@@ -1040,7 +1047,7 @@ pub fn sqlite_rename_quotefix(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
         }
         if rc == SQLITE_OK {
             let mut ctx = std::mem::take(&mut p.rename_ctx);
-            out = FuncOutcome::Text(rename_edit_sql(&mut ctx, z_input, None, false));
+            out = rename_edit_sql(&mut ctx, z_input, None, false, usize::try_from(p.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0));
         }
     }
     if let Some(why) = p.unsupported {
@@ -1215,9 +1222,17 @@ pub fn sqlite_drop_column(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
             return FuncOutcome::Unsupported(why);
         }
         let b = z_sql.as_bytes();
-        let mut out = b[..col_z.min(b.len())].to_vec();
-        out.extend_from_slice(&b[z_end.min(b.len())..]);
-        return FuncOutcome::Text(String::from_utf8_lossy(&out).into_owned());
+        // alter.c:2451 zNew = sqlite3MPrintf(db, "%.*s%s", pCol->t.z-zSql, zSql, zEnd); sqlite3_result_text(context, zNew, ...):
+        // a TOOBIG result is NULL, so the result is NULL
+        let lim = usize::try_from(p.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0);
+        return match sqliters_vdbe::printf::sqlite3_vmprintf(
+            b"%.*s%s",
+            &sqliters_vdbe::pf![col_z as i64, b[..col_z.min(b.len())].to_vec(), b[z_end.min(b.len())..].to_vec()],
+            lim,
+        ) {
+            Ok(out) => FuncOutcome::Text(String::from_utf8_lossy(&out).into_owned()),
+            Err(_) => FuncOutcome::Null,
+        };
     }
     if let Some(why) = p.unsupported {
         return FuncOutcome::Unsupported(why);
