@@ -1049,6 +1049,25 @@ impl Btree {
             .wal_checkpoint_with_hook(mode, busy_handler, interrupt_ref, after_read_hdr_hook)
     }
 
+    /// Makes every request of this b-tree's pager fail with `error` (the pager error state,
+    /// pager.c `pPager->errCode`): a stand-in for a b-tree that is out of its slot.
+    pub fn set_unavailable(&mut self, error: SqliteError) {
+        self.pager.set_unavailable(error);
+    }
+
+    /// [`Self::wal_checkpoint`] with the connection lent to the VFS callbacks of the database
+    /// file I/O (Y-13 S4).
+    pub fn wal_checkpoint_lent(
+        &mut self,
+        mode: WalCheckpointMode,
+        busy_handler: Option<&mut dyn FnMut(u32) -> bool>,
+        lent: &mut dyn sqliters_types::LentSql,
+        malloc_failed: &AtomicBool,
+    ) -> Result<WalCheckpointResult> {
+        let interrupt_ref = self.interrupt_flag.as_deref();
+        self.pager.wal_checkpoint_lent(mode, busy_handler, interrupt_ref, None, Some(lent), Some(malloc_failed))
+    }
+
     /// Spills currently dirty cache pages to `<db>-wal` as uncommitted frames (`is_commit = false`).
     pub fn spill_dirty_pages_to_wal(&mut self) -> Result<usize> {
         // (a statement boundary: no cursor holds a page; `sqlite3PagerFlush` writes the dirty

@@ -643,6 +643,15 @@ impl<'a> MachineHost<'a> {
         &self.inner.active_interrupt_flag
     }
 
+    /// `db->mallocFailed = 1` (`sqlite3OomFault`, malloc.c:834-839) and, as a statement is
+    /// running (`db->nVdbeExec>0`), `db->u1.isInterrupted = 1`.
+    fn set_malloc_failed(&self) {
+        if let Some(shared) = self.scoped_connection {
+            shared.malloc_failed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.intr().store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn fts5_aux(&mut self, name: &str, _args: &[RuntimeValue]) -> Result<RuntimeValue> {
         // (a program with virtual tables runs on WriteHost)
         Err(SqliteError::new(ErrorCode::Error, format!("unable to use function {name} in the requested context")))
@@ -930,6 +939,10 @@ macro_rules! host_common {
 
         fn interrupt_connection(&mut self) {
             self.intr().store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn oom_fault(&mut self) {
+            self.set_malloc_failed();
         }
 
         fn progress_ops(&self) -> u64 {
@@ -1458,6 +1471,12 @@ impl WriteHost<'_, '_> {
 
     fn intr(&self) -> &std::sync::atomic::AtomicBool {
         &self.ctx.inner.active_interrupt_flag
+    }
+
+    /// `db->mallocFailed = 1` and `db->u1.isInterrupted = 1` (`sqlite3OomFault`, malloc.c:834-839).
+    fn set_malloc_failed(&self) {
+        self.ctx.shared.malloc_failed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.intr().store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn call_scoped_function(

@@ -223,6 +223,11 @@ pub(crate) fn sqlite3_checkpoint(
             }
             return Err(SqliteError::misuse("database slot closed"));
         };
+        // (a checkpoint a VFS callback runs on the database that is being checkpointed: its
+        // b-tree is out of the slot, see `checkpoint_with_lent_connection`)
+        if let Some(error) = bt.pager().unavailable() {
+            return Err(error.clone());
+        }
         if bt.pager().db_kind() == DatabaseKind::NamedDisk
             && (!bt.pager().is_header_loaded()
                 || (bt.pager().journal_mode() == JournalMode::Wal
@@ -244,7 +249,7 @@ pub(crate) fn sqlite3_checkpoint(
             WalCheckpointResult::not_wal()
         } else {
             // sqlite3Checkpoint: "if( rc==SQLITE_BUSY ){ bBusy = 1; rc = SQLITE_OK; }"
-            match ctx.inner.busy_policy.checkpoint_btree(bt, mode, &mut busy) {
+            match checkpoint_with_lent_connection(ctx, db_id, mode, &mut busy) {
                 Ok(c) => c,
                 Err(e) if e.extended_code == ErrorCode::Busy as i32 => {
                     res.busy = true;
@@ -263,3 +268,46 @@ pub(crate) fn sqlite3_checkpoint(
     Ok(res)
 }
 
+
+/// `sqlite3BtreeCheckpoint(db->aDb[iDb].pBt, ...)` (btree.c:11443) with the connection lent to
+/// the VFS callbacks of the database file's I/O (Y-13 S4).
+///
+/// C runs the callbacks (`xWrite`, `xTruncate`, `xSync`, SIZE_HINT; wal.c:2383-2421) under the
+/// recursive `db->mutex`, so a callback may run SQL on the connection that is checkpointing.
+/// The b-tree being checkpointed is borrowed by the checkpoint, so it is taken out of its slot
+/// for the duration and an unusable one stands in (its pager answers every request with the
+/// pager error, pager.c `pPager->errCode`): a statement a callback runs that needs this
+/// database's pager gets a defined error (U3), one that does not (`SELECT hex(randomblob(4000))`)
+/// runs. The connection's busy handler is held by the checkpoint (it is called from the
+/// checkpoint's lock waits), so the statement a callback runs has none.
+fn checkpoint_with_lent_connection(
+    ctx: &mut ExecContext<'_>,
+    db_id: DatabaseId,
+    mode: WalCheckpointMode,
+    busy: &mut CheckpointBusy,
+) -> Result<WalCheckpointResult> {
+    let shared = ctx.shared.arc();
+    let mut stand_in = Btree::open_in_memory()?;
+    stand_in.set_unavailable(SqliteError::misuse(
+        "the database is being checkpointed by a statement that runs a VFS callback",
+    ));
+    let slot = ctx
+        .inner.db_set
+        .slot_mut(db_id)
+        .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+    let mut bt = slot
+        .btree
+        .replace(stand_in)
+        .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+    let mut policy = std::mem::take(&mut ctx.inner.busy_policy);
+    ctx.inner.publish(&shared);
+    let result = {
+        let mut session = crate::ScopedScalarSession { shared: &shared, inner: &mut *ctx.inner };
+        policy.checkpoint_btree(&mut bt, mode, busy, Some((&mut session, &shared.malloc_failed)))
+    };
+    ctx.inner.busy_policy = policy;
+    if let Some(slot) = ctx.inner.db_set.slot_mut(db_id) {
+        slot.btree = Some(bt);
+    }
+    result
+}

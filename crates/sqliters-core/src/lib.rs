@@ -828,6 +828,10 @@ impl sqliters_types::LentSql for ScopedScalarSession<'_> {
         };
         ScopedScalarSql::reset_stmt(self, stmt)
     }
+
+    fn connection_id(&self) -> u64 {
+        self.shared.conn_id
+    }
 }
 
 impl ScopedScalarSql for ScopedScalarSession<'_> {
@@ -1821,6 +1825,9 @@ pub(crate) struct ConnectionShared {
     pub(crate) is_readonly: bool,
     pub(crate) open_options: ConnectionOpenOptions,
     pub(crate) interrupt_flag: Arc<AtomicBool>,
+    /// `db->mallocFailed` (malloc.c:834): set by `sqlite3OomFault`, cleared by
+    /// `sqlite3OomClear` (malloc.c:861) once no statement is running.
+    pub(crate) malloc_failed: AtomicBool,
     pub(crate) has_external_interrupt: AtomicBool,
     pub(crate) gate_busy: AtomicBool,
     /// Number of threads parked in [`ConnectionShared::acquire_gate_blocking`] waiting for THIS
@@ -2578,6 +2585,7 @@ impl ConnectionInner {
     fn clear_idle_interrupt(&self, shared: &ConnectionShared) {
         if self.activity.leases.is_empty() && self.uses_default_interrupt_flag(shared) {
             shared.interrupt_flag.store(false, Ordering::SeqCst);
+            shared.malloc_failed.store(false, Ordering::SeqCst);
         }
     }
 
@@ -3088,7 +3096,7 @@ impl ConnectionInner {
             if bt.pager().wal().is_none() {
                 continue;
             }
-            let r = self.busy_policy.checkpoint_btree(bt, mode, &mut busy)?;
+            let r = self.busy_policy.checkpoint_btree(bt, mode, &mut busy, None)?;
             final_res.busy |= r.busy;
             if final_res.n_log < 0 {
                 final_res.n_log = r.n_log;
@@ -3611,6 +3619,7 @@ impl ConnectionInner {
         let halting = self.activity.remove(hid).map(|lease| (hid, lease));
         if self.activity.leases.is_empty() {
             shared.interrupt_flag.store(false, Ordering::SeqCst);
+            shared.malloc_failed.store(false, Ordering::SeqCst);
         }
         let summary = self.activity.summary_excluding(hid, &self.db_set);
         if summary.other_active == 0 {
@@ -4216,6 +4225,13 @@ pub struct Connection {
     shared: Arc<ConnectionShared>,
 }
 
+impl Connection {
+    /// The identity of this connection (`sqliters_types::LentSql::connection_id`).
+    pub fn connection_id(&self) -> u64 {
+        self.shared.conn_id
+    }
+}
+
 impl fmt::Debug for Connection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connection")
@@ -4673,6 +4689,7 @@ impl Connection {
             is_readonly,
             open_options,
             interrupt_flag,
+            malloc_failed: AtomicBool::new(false),
             has_external_interrupt: AtomicBool::new(false),
             is_threadsafe: AtomicBool::new(ThreadingMode::is_threadsafe(OpenFlags(0))),
             gate_busy: AtomicBool::new(false),

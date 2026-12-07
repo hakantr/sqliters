@@ -95,11 +95,14 @@ impl BusyPolicy {
     }
 
     /// Runs `btree.wal_checkpoint`, passing `busy_handler` only when `mode > Passive` (`pager.c:7608`, `wal.c:4408`).
+    /// `lent`, when given, is the connection the VFS callbacks of the database file I/O may run
+    /// SQL on (Y-13 S4).
     pub(crate) fn checkpoint_btree(
         &mut self,
         btree: &mut Btree,
         mode: WalCheckpointMode,
         busy: &mut CheckpointBusy,
+        lent: Option<(&mut dyn sqliters_types::LentSql, &std::sync::atomic::AtomicBool)>,
     ) -> Result<WalCheckpointResult> {
         if mode > WalCheckpointMode::Passive && self.has_handler() {
             let mut panic_err: Option<SqliteError> = None;
@@ -112,15 +115,20 @@ impl BusyPolicy {
                         false
                     }
                 };
-                btree.wal_checkpoint(mode, Some(&mut cb))
+                match lent {
+                    Some((lent, failed)) => btree.wal_checkpoint_lent(mode, Some(&mut cb), lent, failed),
+                    None => btree.wal_checkpoint(mode, Some(&mut cb)),
+                }
             };
             if let Some(pe) = panic_err {
                 return Err(pe);
             }
             res
         } else {
-            btree.wal_checkpoint(mode, None)
+            match lent {
+                Some((lent, failed)) => btree.wal_checkpoint_lent(mode, None, lent, failed),
+                None => btree.wal_checkpoint(mode, None),
+            }
         }
     }
 }
-
