@@ -646,10 +646,12 @@ impl<'a> MachineHost<'a> {
     /// `db->mallocFailed = 1` (`sqlite3OomFault`, malloc.c:834-839) and, as a statement is
     /// running (`db->nVdbeExec>0`), `db->u1.isInterrupted = 1`.
     fn set_malloc_failed(&self) {
-        if let Some(shared) = self.scoped_connection {
+        if let Some(shared) = self.scoped_connection
+            && shared.in_vfs_callback.load(std::sync::atomic::Ordering::SeqCst)
+        {
             shared.malloc_failed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.intr().store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        self.intr().store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn fts5_aux(&mut self, name: &str, _args: &[RuntimeValue]) -> Result<RuntimeValue> {
@@ -1475,8 +1477,10 @@ impl WriteHost<'_, '_> {
 
     /// `db->mallocFailed = 1` and `db->u1.isInterrupted = 1` (`sqlite3OomFault`, malloc.c:834-839).
     fn set_malloc_failed(&self) {
-        self.ctx.shared.malloc_failed.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.intr().store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.ctx.shared.in_vfs_callback.load(std::sync::atomic::Ordering::SeqCst) {
+            self.ctx.shared.malloc_failed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.intr().store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     fn call_scoped_function(

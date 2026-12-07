@@ -1826,6 +1826,9 @@ pub(crate) struct ConnectionShared {
     /// `db->mallocFailed` (malloc.c:834): set by `sqlite3OomFault`, cleared by
     /// `sqlite3OomClear` (malloc.c:861) once no statement is running.
     pub(crate) malloc_failed: AtomicBool,
+    /// A VFS callback of a checkpoint runs SQL on the connection (`db->nVdbeExec>0` of the
+    /// outer statement): only then does an OOM interrupt the statement that is running.
+    pub(crate) in_vfs_callback: AtomicBool,
     pub(crate) has_external_interrupt: AtomicBool,
     pub(crate) gate_busy: AtomicBool,
     /// Number of threads parked in [`ConnectionShared::acquire_gate_blocking`] waiting for THIS
@@ -4688,6 +4691,7 @@ impl Connection {
             open_options,
             interrupt_flag,
             malloc_failed: AtomicBool::new(false),
+            in_vfs_callback: AtomicBool::new(false),
             has_external_interrupt: AtomicBool::new(false),
             is_threadsafe: AtomicBool::new(ThreadingMode::is_threadsafe(OpenFlags(0))),
             gate_busy: AtomicBool::new(false),

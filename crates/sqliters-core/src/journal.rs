@@ -301,10 +301,12 @@ fn checkpoint_with_lent_connection(
         .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
     let mut policy = std::mem::take(&mut ctx.inner.busy_policy);
     ctx.inner.publish(&shared);
+    shared.in_vfs_callback.store(true, std::sync::atomic::Ordering::SeqCst);
     let result = {
         let mut session = crate::ScopedScalarSession { shared: &shared, inner: &mut *ctx.inner };
         policy.checkpoint_btree(&mut bt, mode, busy, Some((&mut session, &shared.malloc_failed)))
     };
+    shared.in_vfs_callback.store(false, std::sync::atomic::Ordering::SeqCst);
     ctx.inner.busy_policy = policy;
     if let Some(slot) = ctx.inner.db_set.slot_mut(db_id) {
         slot.btree = Some(bt);
