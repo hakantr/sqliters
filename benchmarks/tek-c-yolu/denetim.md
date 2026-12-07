@@ -469,3 +469,8 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 - **Rust Tcl** (6323 sn, JOBS=5, C ile paralel): C ile tam eşit 1053 dosya (d26: 1019, koord-m12: 1052). Sınıflar: eşit 1217, bilinçli sapma 2, kapsam eksik 81, fark 244 (d26: 278). d26'ya göre 45 dosya iyi, kötü yok; koord-m12'ye göre fts4merge (yükte zaman aşımı → geçiş) ve tempfault (+1) iyi, kötü yok.
 - **CLI betikleri:** koord-m12 ile aynı: misc001 2, misc004 9, misc005 1 hata; sandbox1 ve zipfile3 abort.
 - **Not:** koordinatörün scratchpad'deki `cmp.py`'si bir ajan tarafından ezildi (21:33). Ezilmiş sürümle yapılan R33 "koord-m12'ye göre" satırı geçersizdi. Aynı koşudaki C'ye karşı dosya dosya liste (44/49 eşit, kalan 5 koord-m12'de de başarısız) sonucu değiştirmedi. Karşılaştırma betikleri artık `scratchpad/koord/` altında.
+
+### Birleştirme doğrulaması: `session` R34 (`c3291544`)
+
+- Koordinatör, son ikili `r34-c329154`, 53 dosya (session, preupdate, hook, sqldiff1, avfs, expert1, recover): koord-r33'e göre 5 iyi (changesetfuzz1 ve sessiondiff boş, sessionfault* sayıları arttı), kötü yok; d27'ye göre 44 iyi, kötü yok; 44 dosya C ile tam eşit. CLI betikleri d27 ile aynı.
+- R34: 480 session dışı dosya kötüsüz; son kod değişikliğinden sonra tam `cargo test` d27'nin 63 adı içinde. Not: dört adım tek commit'te (c3291544), "her adım ayrı commit" kuralına aykırı; R35'e açıkça yazıldı. Birleştirildi: `f773ab5`.
