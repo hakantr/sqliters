@@ -8687,6 +8687,8 @@ fn cmd_reset_db(host: &SharedHost, interp: &mut TclInterp) -> TclResult<String> 
 
     interp.remove_non_host_cmd("db");
     let (new_db_id, ptr_token) = host.borrow_mut().register_new_db("db".to_string(), conn);
+    // (reset_db opens `db` through tester.tcl's sqlite3 proc: "db cache size 3")
+    set_tester_eval_cache(host, "db");
     let _ = interp.set_var("::DB", ptr_token);
 
     if let Ok(setup) = interp.get_var("::SETUP_SQL")
