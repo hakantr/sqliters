@@ -48,7 +48,7 @@ fn trace(what: &str, sql: &str) {
 /// engine's execution path (always, when the switch is off); `Err`: C's compile error (the
 /// error of `sqlite3_prepare`, as for a statement that writes).
 pub(crate) fn machine_program(
-    inner: &ConnectionInner,
+    inner: &mut ConnectionInner,
     stmt: Option<&Stmt>,
     raw_sql: &str,
     n_param: usize,
@@ -57,7 +57,7 @@ pub(crate) fn machine_program(
 }
 
 pub(crate) fn machine_program_with_prepare(
-    inner: &ConnectionInner,
+    inner: &mut ConnectionInner,
     stmt: Option<&Stmt>,
     raw_sql: &str,
     n_param: usize,
@@ -218,7 +218,7 @@ pub(crate) fn machine_owns_without_rowid_seek(
 /// checked program with no Btree use. An empty path containing only control
 /// flow and integer initialization also works in UTF-16 without text operations.
 pub(crate) fn schema_free_read_program(
-    inner: &ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, n_param: usize,
+    inner: &mut ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, n_param: usize,
 ) -> Result<Option<Arc<Program>>> {
     read_machine_program(inner, stmt, raw_sql, n_param, None, None)
 }
@@ -230,7 +230,7 @@ pub(crate) fn schema_free_read_program(
 /// value itself. A statement it compiles runs its program, which keeps the subquery's
 /// registers, collation and ResultRow boundaries together, including on UTF-16 databases.
 pub(crate) fn refused_read_program(
-    inner: &ConnectionInner,
+    inner: &mut ConnectionInner,
     stmt: &Stmt,
     sql: &str,
     n_param: usize,
@@ -246,7 +246,7 @@ pub(crate) fn refused_read_program(
 /// its columns keep the qualifiers of their tables and its USING columns are not expanded
 /// twice, which the legacy executor's derived table does not model, so C's program runs.
 pub(crate) fn nested_from_read_program(
-    inner: &ConnectionInner,
+    inner: &mut ConnectionInner,
     stmt: &Stmt,
     sql: &str,
     n_param: usize,
@@ -262,7 +262,7 @@ pub(crate) fn nested_from_read_program(
 /// (exprCodeInlineFunction). The legacy executor has no resolved expressions, so a read
 /// that uses them runs C's program.
 pub(crate) fn internal_test_function_read_program(
-    inner: &ConnectionInner,
+    inner: &mut ConnectionInner,
     stmt: &Stmt,
     sql: &str,
     n_param: usize,
@@ -334,7 +334,7 @@ fn read_codegen_blocker(_inner: &ConnectionInner) -> Option<&'static str> {
 }
 
 fn read_machine_program(
-    inner: &ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, _n_param: usize, bound_values: Option<&[Value]>,
+    inner: &mut ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, _n_param: usize, bound_values: Option<&[Value]>,
     precompiled: Option<Box<Program>>,
 ) -> Result<Option<Arc<Program>>> {
     // (a SELECT, or a pragma whose program only reads: integrity_check, page_count,
@@ -411,7 +411,7 @@ pub(crate) enum WriteRoute {
 /// databases, programs the machine runs); one it refuses fails with C's error; `None` leaves
 /// the core's error.
 pub(crate) fn refused_write_program(
-    inner: &ConnectionInner,
+    inner: &mut ConnectionInner,
     stmt: Option<&Stmt>,
     raw_sql: &str,
 ) -> Result<Option<Arc<Program>>> {
@@ -460,7 +460,7 @@ pub(crate) fn is_optimize_pragma(stmt: Option<&Stmt>) -> bool {
 }
 
 pub(crate) fn machine_write_program(
-    inner: &ConnectionInner,
+    inner: &mut ConnectionInner,
     stmt: Option<&Stmt>,
     raw_sql: &str,
     bound_values: Option<&[Value]>,

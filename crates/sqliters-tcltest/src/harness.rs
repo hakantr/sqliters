@@ -5598,7 +5598,7 @@ fn dispatch_db_method(
         }
         "busy" => db_busy_cmd(host, db_name, db_id, &args[1..]),
         "progress" => db_progress_cmd(host, db_name, db_id, &args[1..], None),
-        "authorizer" | "auth" => db_authorizer_cmd(host, db_name, db_id, &args[1..]),
+        "authorizer" | "auth" => db_authorizer_cmd(host, db_name, db_id, &args[1..], None),
         "update_hook" => db_update_hook_cmd(host, db_name, db_id, &args[1..]),
         "preupdate" => db_preupdate_cmd(host, db_name, db_id, &args[1..]),
         "commit_hook" => db_commit_hook_cmd(host, db_name, db_id, &args[1..]),
@@ -10134,6 +10134,9 @@ impl ScopedTclCommand for ScopedScalarDb<'_> {
         if args.first().is_some_and(|m| m == "incrblob") {
             return db_incrblob_cmd(&self.host, name, self.db_id, &args[1..], Some(&mut *self.sql));
         }
+        if args.first().is_some_and(|m| matches!(m.as_str(), "authorizer" | "auth")) {
+            return db_authorizer_cmd(&self.host, name, self.db_id, &args[1..], Some(&mut *self.sql));
+        }
         if args.first().is_some_and(|m| m == "progress") && args.len() != 2 {
             return db_progress_cmd(&self.host, name, self.db_id, &args[1..], Some(&mut *self.sql));
         }
@@ -10246,6 +10249,56 @@ fn eval_tcl_scalar(
         interp.set_frame_idx_internal(saved_frame);
         Some((result, is_bytearray))
     }).flatten()
+}
+
+/// A lent connection (see [`sqliters_types::LentSql`]) as the SQL access of a Tcl callback.
+struct LentAsScoped<'a>(&'a mut dyn sqliters_types::LentSql);
+
+impl ScopedScalarSql for LentAsScoped<'_> {
+    fn execute_one(
+        &mut self,
+        sql: &str,
+        first_row_only: bool,
+        binding: &mut dyn FnMut(&str) -> Option<sqliters_types::Value>,
+    ) -> sqliters_types::Result<(usize, sqliters_core::QueryResult)> {
+        let (consumed, column_names, rows) = self.0.execute_one(sql, first_row_only, binding)?;
+        Ok((consumed, sqliters_core::QueryResult {
+            column_names,
+            rows: rows.into_iter().map(sqliters_core::Row::new).collect(),
+        }))
+    }
+
+    fn prepare_stmt(&mut self, sql: &str, mode: PrepareMode, flags: u32) -> sqliters_types::Result<Statement> {
+        let stmt = self.0.prepare_stmt(sql, mode == PrepareMode::V2, flags)?;
+        stmt.downcast::<Statement>()
+            .map(|s| *s)
+            .map_err(|_| SqliteError::misuse("not a statement"))
+    }
+
+    fn finalize_stmt(&mut self, stmt: Statement) -> sqliters_types::Result<()> {
+        self.0.finalize_stmt(Box::new(stmt))
+    }
+
+    fn step_stmt(&mut self, stmt: &mut Statement) -> sqliters_types::Result<sqliters_core::StepResult> {
+        Ok(match self.0.step_stmt(stmt)? {
+            Some(row) => sqliters_core::StepResult::Row(sqliters_core::Row::new(row)),
+            None => sqliters_core::StepResult::Done,
+        })
+    }
+
+    fn reset_stmt(&mut self, stmt: &mut Statement) -> sqliters_types::Result<()> {
+        self.0.reset_stmt(stmt)
+    }
+}
+
+/// Runs `script` in the global frame with `sql` (the connection `db_id` the prepare lends to a
+/// virtual-table callback) as the connection of its `db` commands.
+pub(crate) fn eval_global_lent(
+    script: &str,
+    db_id: DbId,
+    sql: &mut dyn sqliters_types::LentSql,
+) -> Option<(TclResult<String>, bool)> {
+    eval_tcl_scalar(script, db_id, Some(&mut LentAsScoped(sql)), None)
 }
 
 /// [`eval_tcl_scalar`] that also tracks which result strings have a numeric Tcl
@@ -10636,6 +10689,7 @@ fn db_authorizer_cmd(
     db_name: &str,
     db_id: DbId,
     args: &[String],
+    mut scope: Option<&mut dyn ScopedScalarSql>,
 ) -> TclResult<String> {
     if args.len() > 1 {
         return Err(TclControl::Error(format!(
@@ -10654,39 +10708,45 @@ fn db_authorizer_cmd(
     };
     if proc_arg.is_empty() {
         cb_meta.borrow_mut().auth.clear();
-        conn.clear_authorizer()
-            .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+        match scope.as_mut() {
+            Some(scope) => scope.set_hook(sqliters_core::LentHook::Authorizer(None)),
+            None => conn.clear_authorizer(),
+        }
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     } else {
         cb_meta.borrow_mut().auth = proc_arg.clone();
         let proc_str = proc_arg.clone();
-        conn.set_authorizer(Some(Box::new(move |action, a1, a2, a3, a4| {
-            let code_str = action.as_tcl_str();
-            let mut words = parse_list(&proc_str).unwrap_or_else(|_| vec![proc_str.clone()]);
-            words.push(code_str.to_string());
-            words.push(a1.unwrap_or("").to_string());
-            words.push(a2.unwrap_or("").to_string());
-            words.push(a3.unwrap_or("").to_string());
-            if let Some(trig_or_view) = a4 {
-                words.push(trig_or_view.to_string());
-            } else {
-                words.push(String::new());
-            }
-            let call_line = format_list(&words);
-            let Some((eval_res, _)) = eval_global_in_active_interp(&call_line) else {
-                return AuthorizerResult::Ok;
-            };
-            let ret = match eval_res {
-                Ok(s) => s,
-                Err(TclControl::Return { code, value }) if code == 0 || code == 2 => value,
-                Err(_) => return AuthorizerResult::Deny,
-            };
-            match ret.trim() {
-                "SQLITE_OK" | "0" | "" => AuthorizerResult::Ok,
-                "SQLITE_DENY" | "1" => AuthorizerResult::Deny,
-                "SQLITE_IGNORE" | "2" => AuthorizerResult::Ignore,
-                _ => panic!("authorizer malfunction"),
-            }
-        })))
+        // (tclsqlite.c auth_callback: the script runs on the connection the prepare lends)
+        let callback: sqliters_core::ScopedAuthorizerCallback = std::sync::Arc::new(
+            move |sql: &mut dyn ScopedScalarSql, action: sqliters_core::AuthorizerAction, a1: Option<&str>, a2: Option<&str>, a3: Option<&str>, a4: Option<&str>| {
+                let code_str = action.as_tcl_str();
+                let mut words = parse_list(&proc_str).unwrap_or_else(|_| vec![proc_str.clone()]);
+                words.push(code_str.to_string());
+                words.push(a1.unwrap_or("").to_string());
+                words.push(a2.unwrap_or("").to_string());
+                words.push(a3.unwrap_or("").to_string());
+                words.push(a4.unwrap_or("").to_string());
+                let call_line = format_list(&words);
+                let Some((eval_res, _)) = eval_tcl_scalar(&call_line, db_id, Some(sql), None) else {
+                    return AuthorizerResult::Ok;
+                };
+                let ret = match eval_res {
+                    Ok(s) => s,
+                    Err(TclControl::Return { code, value }) if code == 0 || code == 2 => value,
+                    Err(_) => return AuthorizerResult::Deny,
+                };
+                match ret.trim() {
+                    "SQLITE_OK" | "0" | "" => AuthorizerResult::Ok,
+                    "SQLITE_DENY" | "1" => AuthorizerResult::Deny,
+                    "SQLITE_IGNORE" | "2" => AuthorizerResult::Ignore,
+                    _ => panic!("authorizer malfunction"),
+                }
+            },
+        );
+        match scope.as_mut() {
+            Some(scope) => scope.set_hook(sqliters_core::LentHook::Authorizer(Some(callback))),
+            None => conn.set_authorizer_scoped(Some(callback)),
+        }
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     }
     Ok(String::new())
@@ -12559,10 +12619,11 @@ fn cmd_register_tcl_module(
             "wrong # args: should be \"{invoked_name} DB ?DEFAULT-CMD?\""
         )));
     }
-    let (_id, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+    let (db_id, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
     let module = crate::vtab_helpers::TclVtabTestModule {
         default_cmd: args.get(1).cloned(),
         allow_update: args.len() == 2,
+        db_id,
     };
     conn.register_module(Arc::new(module))
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;

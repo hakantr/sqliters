@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 
+use std::sync::Arc;
+
 use sqliters_types::{ErrorCode, Result, SqliteError};
 
 use crate::execution_context::catch_infallible_callback_panic;
@@ -168,12 +170,34 @@ pub type AuthorizerCallback = Box<
         + Send,
 >;
 
-/// Connection-owned slot holding an optional [`AuthorizerCallback`]. The callback sits behind
+/// An authorizer that is lent the connection while the statement is being prepared: it can
+/// prepare, step and finalize statements of its own, as C's `xAuth` can (`db->mutex` is
+/// recursive; sqlite3AuthCheck, auth.c:228). The statement it runs may call the authorizer
+/// again, which is why this is an `Fn` that is cloned out of its slot for the call.
+pub type ScopedAuthorizerCallback = std::sync::Arc<
+    dyn Fn(
+            &mut dyn crate::ScopedScalarSql,
+            AuthorizerAction,
+            Option<&str>,
+            Option<&str>,
+            Option<&str>,
+            Option<&str>,
+        ) -> AuthorizerResult
+        + Send
+        + Sync,
+>;
+
+enum AuthorizerFn {
+    Plain(AuthorizerCallback),
+    Scoped(ScopedAuthorizerCallback),
+}
+
+/// Connection-owned slot holding an optional authorizer callback. The callback sits behind
 /// a lock so that the code generator, which sees the connection read-only, can call it
 /// (`db->xAuth`).
 #[derive(Default)]
 pub struct AuthorizerSlot {
-    callback: std::sync::Mutex<Option<AuthorizerCallback>>,
+    callback: std::sync::Mutex<Option<AuthorizerFn>>,
     /// The error of a callback that panicked during [`Self::call`] (other than with "authorizer
     /// malfunction"): the prepare fails with it.
     panicked: std::sync::Mutex<Option<SqliteError>>,
@@ -197,7 +221,48 @@ impl AuthorizerSlot {
     /// Installs or clears the authorizer callback.
     #[inline]
     pub fn set(&mut self, callback: Option<AuthorizerCallback>) {
-        *self.callback.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = callback;
+        *self.callback.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = callback.map(AuthorizerFn::Plain);
+    }
+
+    /// Installs or clears an authorizer that is lent the connection (see
+    /// [`ScopedAuthorizerCallback`]).
+    pub fn set_scoped(&mut self, callback: Option<ScopedAuthorizerCallback>) {
+        *self.callback.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = callback.map(AuthorizerFn::Scoped);
+    }
+
+    /// The authorizer, if it is one that is lent the connection.
+    pub(crate) fn scoped(&self) -> Option<ScopedAuthorizerCallback> {
+        match self.callback.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+            Some(AuthorizerFn::Scoped(cb)) => Some(Arc::clone(cb)),
+            _ => None,
+        }
+    }
+
+    /// Runs the authorizer, with `session` as the connection a scoped authorizer is lent.
+    fn run(
+        &self,
+        session: Option<&mut dyn crate::ScopedScalarSql>,
+        action: AuthorizerAction,
+        arg1: Option<&str>,
+        arg2: Option<&str>,
+        arg3: Option<&str>,
+        auth_context: Option<&str>,
+    ) -> Option<Result<AuthorizerResult>> {
+        let scoped = {
+            let mut guard = self.callback.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.as_mut()? {
+                AuthorizerFn::Plain(cb) => {
+                    return Some(catch_infallible_callback_panic("authorizer", || {
+                        cb(action, arg1, arg2, arg3, auth_context)
+                    }));
+                }
+                AuthorizerFn::Scoped(cb) => Arc::clone(cb),
+            }
+        };
+        Some(catch_infallible_callback_panic("authorizer", || match session {
+            Some(session) => scoped(session, action, arg1, arg2, arg3, auth_context),
+            None => scoped(&mut crate::hook_call::NoScopedSql, action, arg1, arg2, arg3, auth_context),
+        }))
     }
 
     /// `db->xAuth(db->pAuthArg, code, zArg1, zArg2, zArg3, zAuthContext)` as the code generator
@@ -207,21 +272,26 @@ impl AuthorizerSlot {
     /// that is none of them.
     pub fn call(
         &self,
+        session: Option<&mut dyn crate::ScopedScalarSql>,
         code: i32,
         arg1: Option<&str>,
         arg2: Option<&str>,
         arg3: Option<&str>,
         auth_context: Option<&str>,
     ) -> i32 {
-        const BAD_RETURN_CODE: i32 = -1;
         let Some(action) = AuthorizerAction::from_code(code) else {
-            return BAD_RETURN_CODE;
+            return -1;
         };
-        let mut guard = self.callback.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(cb) = guard.as_mut() else {
+        let Some(outcome) = self.run(session, action, arg1, arg2, arg3, auth_context) else {
             return 0;
         };
-        match catch_infallible_callback_panic("authorizer", || cb(action, arg1, arg2, arg3, auth_context)) {
+        self.answer(outcome)
+    }
+
+    /// The C return code of a callback's outcome (see [`Self::call`]).
+    pub(crate) fn answer(&self, outcome: Result<AuthorizerResult>) -> i32 {
+        const BAD_RETURN_CODE: i32 = -1;
+        match outcome {
             Ok(r) => r as i32,
             Err(e) => {
                 if e.message != "authorizer malfunction" {
@@ -251,13 +321,10 @@ impl AuthorizerSlot {
         db_name: Option<&str>,
         auth_context: Option<&str>,
     ) -> Result<AuthorizerResult> {
-        let mut guard = self.callback.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(cb) = guard.as_mut() else {
+        let Some(res) = self.run(None, action, arg1, arg2, db_name, auth_context) else {
             return Ok(AuthorizerResult::Ok);
         };
-        let res = catch_infallible_callback_panic("authorizer", || {
-            cb(action, arg1, arg2, db_name, auth_context)
-        })?;
+        let res = res?;
         if res == AuthorizerResult::Deny {
             return Err(SqliteError::new(ErrorCode::Auth, "not authorized"));
         }
@@ -273,19 +340,17 @@ impl AuthorizerSlot {
         has_attached_or_non_main: bool,
         auth_context: Option<&str>,
     ) -> Result<AuthorizerResult> {
-        let mut guard = self.callback.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(cb) = guard.as_mut() else {
+        let Some(res) = self.run(
+            None,
+            AuthorizerAction::Read,
+            Some(table_name),
+            Some(column_name),
+            Some(db_name),
+            auth_context,
+        ) else {
             return Ok(AuthorizerResult::Ok);
         };
-        let res = catch_infallible_callback_panic("authorizer", || {
-            cb(
-                AuthorizerAction::Read,
-                Some(table_name),
-                Some(column_name),
-                Some(db_name),
-                auth_context,
-            )
-        })?;
+        let res = res?;
         if res == AuthorizerResult::Deny {
             let target = if has_attached_or_non_main {
                 format!("{db_name}.{table_name}.{column_name}")
@@ -299,4 +364,21 @@ impl AuthorizerSlot {
         }
         Ok(res)
     }
+}
+
+/// Runs a scoped authorizer on the connection `session` lends it (`db->xAuth`, auth.c:228).
+pub(crate) fn run_scoped_authorizer(
+    cb: &ScopedAuthorizerCallback,
+    session: &mut dyn crate::ScopedScalarSql,
+    code: i32,
+    arg1: Option<&str>,
+    arg2: Option<&str>,
+    arg3: Option<&str>,
+    auth_context: Option<&str>,
+) -> Result<AuthorizerResult> {
+    let Some(action) = AuthorizerAction::from_code(code) else {
+        // (not a code C's callback could be asked: the caller treats it as a bad return code)
+        return Err(SqliteError::new(ErrorCode::Misuse, "authorizer malfunction"));
+    };
+    catch_infallible_callback_panic("authorizer", || cb(session, action, arg1, arg2, arg3, auth_context))
 }
