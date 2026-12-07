@@ -5105,8 +5105,9 @@ impl Vdbe {
                                 } else {
                                     "BLOB"
                                 };
-                                // vdbe.c:3540 sqlite3VdbeError(): sqlite3VMPrintf (zBase 70, mxAlloc = LIMIT_LENGTH)
-                                let msg = crate::printf::sqlite3_vmprintf(
+                                // vdbe.c:3540 sqlite3VdbeError(): sqlite3VMPrintf (zBase 70, mxAlloc = LIMIT_LENGTH); TOOBIG
+                                // leaves zErrMsg NULL and the message is sqlite3ErrStr(rc)
+                                let msg = crate::printf::db_message(
                                     b"cannot store %s value in %s column %s.%s",
                                     &[
                                         Value::Text(ty.to_owned()),
@@ -5114,10 +5115,9 @@ impl Vdbe {
                                         Value::RawText(tab.name.as_bytes().to_vec()),
                                         Value::RawText(col.name.as_bytes().to_vec()),
                                     ],
-                                    usize::try_from(limit_length).unwrap_or(0),
-                                )
-                                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                                .unwrap_or_default();
+                                    limit_length,
+                                    ErrorCode::Constraint,
+                                );
                                 // rc = SQLITE_CONSTRAINT_DATATYPE
                                 let mut e = SqliteError::with_extended(3091, msg);
                                 e.code = ErrorCode::Constraint;
@@ -5334,9 +5334,7 @@ impl Vdbe {
                         // an error is returned to the user.
                         let Some(k) = host.savepoint_find(&z_name) else {
                             // vdbe.c:4091 sqlite3VdbeError(p, "no such savepoint: %s", zName)
-                            let msg = crate::printf::sqlite3_vmprintf(b"no such savepoint: %s", &[Value::RawText(z_name.as_bytes().to_vec())], usize::try_from(limit_length).unwrap_or(0))
-                                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                                .unwrap_or_default();
+                            let msg = crate::printf::db_message(b"no such savepoint: %s", &[Value::RawText(z_name.as_bytes().to_vec())], limit_length, ErrorCode::Error);
                             return Err(SqliteError::new(ErrorCode::Error, msg));
                         };
                         if host.n_vdbe_write() > 0 && p1 == SAVEPOINT_RELEASE {
@@ -5540,7 +5538,8 @@ impl Vdbe {
                     // (zErr || rc: "sqlite3VdbeError(p, "%s", zErr); goto abort_due_to_error;" -
                     // the nested statement's error)
                     let sql = p4_text(&op.p4).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
-                    host.sql_exec(op.p1, op.p2, &sql)?;
+                    // vdbe.c:7397 sqlite3VdbeError(p, "%s", zErr)
+                    host.sql_exec(op.p1, op.p2, &sql).map_err(|e| vdbe_error_s(e, limit_length))?;
                 }
 
                 OP_DbLock => {
@@ -7224,12 +7223,12 @@ impl Vdbe {
                             let id = *a;
                             let args: Vec<RuntimeValue> = self.a_mem[p2..p2 + argc].iter().map(Mem::to_runtime_value).collect();
                             let result = if op.p1 != 0 { host.agg_inverse(id, &args) } else { host.agg_step(id, &args) };
-                            result?;
+                            result.map_err(|e| vdbe_error_s(e, limit_length))?;
                         }
                         Some(AggCtx::Win(w)) => {
                             // (pCtx->isError: "sqlite3VdbeError(p, "%s", sqlite3_value_text(pCtx->pOut))")
                             if let Err(msg) = w.step(op.p1 != 0, &mut self.a_mem[p2..p2 + argc]) {
-                                return Err(SqliteError::new(ErrorCode::Error, msg));
+                                return Err(vdbe_error_s(SqliteError::new(ErrorCode::Error, msg), limit_length));
                             }
                         }
                         _ => return Err(internal("aggregate context lost")),
@@ -7266,12 +7265,12 @@ impl Vdbe {
                         Some(AggCtx::Host(a)) => {
                             let v = if is_value {
                                 match *a {
-                                    Some(id) => host.agg_value(id)?,
+                                    Some(id) => host.agg_value(id).map_err(|e| vdbe_error_s(e, limit_length))?,
                                     None => RuntimeValue::plain(Value::Null),
                                 }
                             } else {
                                 match a.take() {
-                                    Some(id) => host.agg_finalize(id)?,
+                                    Some(id) => host.agg_finalize(id).map_err(|e| vdbe_error_s(e, limit_length))?,
                                     None => RuntimeValue::plain(Value::Null),
                                 }
                             };
@@ -7302,28 +7301,28 @@ impl Vdbe {
                     let mut out: Mem;
                     if func.user_data == crate::analyze_c::ANALYZE_STAT_FUNC {
                         // statInitFuncdef / statPushFuncdef / statGetFuncdef (analyze.c)
-                        out = mem_from_runtime(crate::analyze_c::call(&func.name, &self.a_mem[p2..p2 + argc])?);
+                        out = mem_from_runtime(crate::analyze_c::call(&func.name, &self.a_mem[p2..p2 + argc]).map_err(|e| vdbe_error_s(e, limit_length))?);
                     } else if func.user_data == crate::attach_c::ATTACH_FUNC {
                         // attachFunc: "zFile = sqlite3_value_text(argv[0]); zName =
                         // sqlite3_value_text(argv[1]); if( zFile==0 ) zFile = ""; ..."
                         let z_file = crate::attach_c::value_text(&self.a_mem[p2]).unwrap_or_default();
                         let z_name = crate::attach_c::value_text(&self.a_mem[p2 + 1]).unwrap_or_default();
-                        host.attach(&z_file, &z_name)?;
+                        host.attach(&z_file, &z_name).map_err(|e| vdbe_error_s(e, limit_length))?;
                         out = Mem::null();
                     } else if func.user_data == crate::attach_c::DETACH_FUNC {
                         // detachFunc: "const char *zName = (const char *)sqlite3_value_text(argv[0]);
                         // if( zName==0 ) zName = "";"
                         let z_name = crate::attach_c::value_text(&self.a_mem[p2]).unwrap_or_default();
-                        host.detach(&z_name)?;
+                        host.detach(&z_name).map_err(|e| vdbe_error_s(e, limit_length))?;
                         out = Mem::null();
                     } else if crate::alter_c::is_alter_function(func) {
                         // renameColumnFunc, renameTableFunc, renameTableTest, dropColumnFunc,
                         // renameQuotefixFunc (alter.c)
-                        out = host.alter_function(&func.name, &self.a_mem[p2..p2 + argc])?;
+                        out = host.alter_function(&func.name, &self.a_mem[p2..p2 + argc]).map_err(|e| vdbe_error_s(e, limit_length))?;
                     } else if let Some(callback) = &func.vtab_scalar {
                         let args: Vec<RuntimeValue> = self.a_mem[p2..p2 + argc]
                             .iter().map(Mem::to_runtime_value).collect();
-                        out = mem_from_runtime(host.vtab_scalar_call(callback, &args)?);
+                        out = mem_from_runtime(host.vtab_scalar_call(callback, &args).map_err(|e| vdbe_error_s(e, limit_length))?);
                     } else if func.func_flags & SQLITE_FUNC_NEEDCOLL != 0 {
                         let coll = self.func_coll_seq(pc);
                         let argv = &self.a_mem[p2..p2 + argc];
@@ -7366,7 +7365,7 @@ impl Vdbe {
                             &func.name, &self.a_mem[p2..p2 + argc], host.text_encoding(), limit_length,
                         )
                     {
-                        out = value?;
+                        out = value.map_err(|e| vdbe_error_s(e, limit_length))?;
                     } else {
                         let args: Vec<RuntimeValue> = self.a_mem[p2..p2 + argc].iter().map(Mem::to_runtime_value).collect();
                         // C keeps every cursor in BtShared.pCursor, so a statement the function
@@ -7380,7 +7379,7 @@ impl Vdbe {
                             &mut self.function_aux_data.for_call(pc, op.p1 as u32),
                         );
                         self.unpark_cursors(host);
-                        out = mem_from_runtime(rv?);
+                        out = mem_from_runtime(rv.map_err(|e| vdbe_error_s(e, limit_length))?);
                     }
                     // vdbeapi.c:sqlite3_result_text/value stores text in pCtx->enc; OP_Function:
                     // "if( pOut->flags & (MEM_Str|MEM_Blob) ) sqlite3VdbeChangeEncoding(pOut,
@@ -7760,6 +7759,17 @@ fn key_sort_orders(k: &KeyInfoRt) -> Vec<KeySortOrder> {
             }
         })
         .collect()
+}
+
+/// `sqlite3VdbeError(p, "%s", sqlite3_value_text(pOut))` of a function that set an error
+/// (vdbe.c:8254 OP_AggStep1, 8318 OP_AggFinal/OP_AggValue, 9209 OP_Function): the message passes through
+/// `sqlite3VMPrintf` under `aLimit[SQLITE_LIMIT_LENGTH]`; TOOBIG leaves it NULL, so the error text is
+/// `sqlite3ErrStr(rc)`. Below `SQLITE_PRINT_BUF_SIZE` (zBase) the accumulator never enlarges.
+fn vdbe_error_s(mut e: SqliteError, limit_length: i32) -> SqliteError {
+    if e.message.len() >= crate::printf::SQLITE_PRINT_BUF_SIZE {
+        e.message = crate::printf::db_message(b"%s", &[Value::RawText(e.message.as_bytes().to_vec())], limit_length, e.code);
+    }
+    e
 }
 
 /// The primary result code as the core's `ErrorCode`.

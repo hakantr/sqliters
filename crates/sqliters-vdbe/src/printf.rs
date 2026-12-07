@@ -458,6 +458,17 @@ pub fn sqlite3_vmprintf(fmt: &[u8], args: &[Value], limit_length: usize) -> Resu
     acc.finish()
 }
 
+/// `sqlite3VdbeError(p, fmt, ...)` / `sqlite3ErrorWithMsg(db, rc, fmt, ...)` / `sqlite3MPrintf(db, ...)` for the
+/// runtime and the API (vdbeaux.c:59-65, util.c:197-212): the message is `sqlite3VMPrintf()` of `fmt` under
+/// `limit_length` (`aLimit[SQLITE_LIMIT_LENGTH]`); TOOBIG leaves it NULL and the error text is then
+/// `sqlite3ErrStr(rc)` (`sqlite3VdbeTransferError`, `sqlite3_errmsg`). Returns the message as text.
+pub fn db_message(fmt: &[u8], args: &[Value], limit_length: i32, code: sqliters_types::ErrorCode) -> String {
+    match sqlite3_vmprintf(fmt, args, usize::try_from(limit_length).unwrap_or(0)) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(_) => code.as_str().to_owned(),
+    }
+}
+
 /// `sqlite3_mprintf(zFormat, ...)` (printf.c:1519-1535): `zBase[70]`, `mxAlloc = SQLITE_MAX_LENGTH`, no
 /// internal conversions; `None` is C's NULL.
 pub fn sqlite3_mprintf(fmt: &[u8], args: &[Value]) -> Option<Vec<u8>> {
