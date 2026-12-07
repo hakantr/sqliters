@@ -277,6 +277,7 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 - [ ] F4.9 Tanı: `debug` (`vdbe_trace`, `parser_trace`, iddialar), `api-armor`, `treetrace`/`wheretrace`/`iotrace`/`sqllog`.
 - [ ] F4.10 `vec1` (trunk'taki vektör uzantısı).
 - [ ] F4.11 testfixture'a gömülü `ext/misc` uzantıları; sıra, onları kullanan test dosyası sayısına göre. `cksumvfs` öncelikli (C açığı).
+  - **Durum (2026-12-07, `5854b7d`):** GEOPOLY ve carray (af2a8f2, Y-31 2c00dd8), carray bütçe noktaları (c71a167: carrayfault 17 → 49, C 181; kalan fark open/prepare/VFS ayırmalarında), appendvfs (6f5ad2b, `ext-appendvfs`; CLI `-append`, port'un ürettiği dosya C kabuğununkiyle bayt bayt aynı; avfs 13/18, kalanı Y-34). Kalan: swarmvtab, cksumvfs.
 - [ ] F4.13 `kvvfs` (`SQLITE_OS_KV`, ext/wasm dışında `os_kv.c`): port'ta yok. Trunk 033e67e (bozuk sayfalarda bellek taşması) bu madde gelince ele alınır.
 - [ ] F4.12 "Karar" maddeleri (`icu`, `memsys3/5`, `load-extension`), kullanıcı kararına göre.
 
