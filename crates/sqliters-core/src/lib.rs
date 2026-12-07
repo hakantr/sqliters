@@ -11183,7 +11183,8 @@ impl Statement {
     /// `sqlite3_expanded_sql(pStmt)` as a trace_v2 callback reads it (the text itself when no
     /// parameter is bound).
     fn trace_expanded_sql(&self) -> std::borrow::Cow<'_, str> {
-        if self.params.is_empty() {
+        // (vdbetrace.c:104 appends the text through the `StrAccum`: C's NULL for a text of `aLimit[LENGTH]` bytes or more)
+        if self.params.is_empty() && self.raw_sql.len() < self.connection_length_limit() {
             std::borrow::Cow::Borrowed(self.raw_sql.as_str())
         } else {
             std::borrow::Cow::Owned(self.expanded_sql().unwrap_or_default())

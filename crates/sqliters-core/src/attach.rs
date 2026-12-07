@@ -209,21 +209,21 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
     Ok(())
 }
 
+/// attach.c:338-348 `sqlite3_snprintf(sizeof(zErr), zErr, fmt, zName)` with `char zErr[128]`: the message is cut at 127 bytes.
+fn detach_msg(fmt: &[u8], z_name: &str) -> String {
+    let b = sqliters_vdbe::printf::sqlite3_snprintf(128, fmt, &[Value::RawText(z_name.as_bytes().to_vec())]);
+    String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// `detachFunc(context, NotUsed, argv)` (attach.c): the SQL function `sqlite_detach(D)` that a
 /// DETACH program calls.
 pub(crate) fn detach_func(ctx: &mut ExecContext<'_>, z_name: &str) -> Result<()> {
     let z_name = z_name.to_owned();
     let Some(db_id) = ctx.db_set.find_open_db_id_for_detach(&z_name) else {
-        return Err(SqliteError::new(
-            ErrorCode::Error,
-            format!("no such database: {z_name}"),
-        ));
+        return Err(SqliteError::new(ErrorCode::Error, detach_msg(b"no such database: %s", &z_name)));
     };
     if db_id.index() < 2 {
-        return Err(SqliteError::new(
-            ErrorCode::Error,
-            format!("cannot detach database {z_name}"),
-        ));
+        return Err(SqliteError::new(ErrorCode::Error, detach_msg(b"cannot detach database %s", &z_name)));
     }
 
     let bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
@@ -237,16 +237,10 @@ pub(crate) fn detach_func(ctx: &mut ExecContext<'_>, z_name: &str) -> Result<()>
         .is_some_and(|bt| bt.transaction_state() != TransactionState::Open);
 
     if active_backups > 0 {
-        return Err(SqliteError::new(
-            ErrorCode::Locked,
-            format!("database {z_name} is locked"),
-        ));
+        return Err(SqliteError::new(ErrorCode::Locked, detach_msg(b"database %s is locked", &z_name)));
     }
     if in_tx || busy_by_lease {
-        return Err(SqliteError::new(
-            ErrorCode::Error,
-            format!("database {z_name} is locked"),
-        ));
+        return Err(SqliteError::new(ErrorCode::Error, detach_msg(b"database %s is locked", &z_name)));
     }
 
     let (detached_inst_id, _) = ctx.db_set.detach_slot(db_id)?;
