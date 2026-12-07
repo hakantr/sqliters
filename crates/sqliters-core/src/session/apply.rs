@@ -46,6 +46,8 @@ const SESSION_UPDATE_CACHE_SZ: usize = 12;
 struct SessionUpdate {
     stmt: Statement,
     mask: Vec<u32>,
+    /// The `sqlite3_malloc(nByte)` of the entry (line 4527)
+    _guard: sqliters_types::membudget::MemGuard,
 }
 
 /// `struct SessionApplyCtx` (line 4455)
@@ -59,13 +61,17 @@ struct SessionApplyCtx<'a> {
     n_col: usize,
     az_col: Vec<String>,
     ab_pk: Vec<u8>,
+    /// The block `sessionTableInfo()` allocated for `az_col` (`sqlite3_free(sApply.azCol)`)
+    tab_guard: Option<sqliters_types::membudget::MemGuard>,
     /// `pUp`: the cache of UPDATE statements, most recently used first
     p_up: VecDeque<SessionUpdate>,
+    /// `aUpdateMask` (line 4441): the allocation of `sessionUpdateFind()`
+    a_update_mask: Option<sqliters_types::membudget::MemGuard>,
     b_stat1: bool,
     b_defer_constraints: bool,
     b_invert_constraints: bool,
-    constraints: Vec<u8>,
-    rebase: Vec<u8>,
+    constraints: SessionBuffer,
+    rebase: SessionBuffer,
     b_rebase_started: bool,
     b_rebase: bool,
     b_ignore_noop: bool,
@@ -74,17 +80,14 @@ struct SessionApplyCtx<'a> {
     z_err: Option<String>,
 }
 
-fn ident(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
 /// `sessionPrepare()` (line 2864)
 fn session_prepare(db: &Connection, z_err: Option<&mut Option<String>>, sql: &str) -> Result<Statement, i32> {
     match db.prepare(sql) {
         Ok(s) => Ok(s),
         Err(e) => {
             if let Some(z) = z_err {
-                *z = Some(e.message.clone());
+                // *pzErrmsg = sqlite3_mprintf("%s", sqlite3_errmsg(db)) (line 2877): left 0 if refused
+                *z = super::malloc64(e.message.len() + 1).is_ok().then(|| e.message.clone());
             }
             Err(rc_of(&e))
         }
@@ -142,6 +145,10 @@ impl SessionApplyCtx<'_> {
     fn update_find(&mut self, it: &ChangesetIter, b_patchset: bool) -> Result<(), i32> {
         let n_col = it.n_col;
         let n_u32 = (n_col + 33) / 32;
+        // p->aUpdateMask = sqlite3_malloc(nU32*sizeof(u32)) (line 4478), once per table
+        if self.a_update_mask.is_none() {
+            self.a_update_mask = Some(super::malloc64(n_u32 * 4)?);
+        }
         let mut mask = vec![0u32; n_u32];
         let mut rc = SQLITE_CORRUPT;
         for ii in 0..n_col {
@@ -164,66 +171,100 @@ impl SessionApplyCtx<'_> {
         if self.p_up.len() >= SESSION_UPDATE_CACHE_SZ {
             self.p_up.pop_back();
         }
+        // pUp = sqlite3_malloc(nByte), nByte = sizeof(SessionUpdate) * nU32*sizeof(u32) (line 4526)
+        let guard = super::malloc64(std::mem::size_of::<SessionUpdate>() * n_u32 * 4)?;
         let z_tab = it.z_tab.as_deref().unwrap_or("");
         let b_stat1 = z_tab.eq_ignore_ascii_case("sqlite_stat1");
-        let mut buf = String::from("UPDATE main.");
-        buf.push_str(&ident(z_tab));
-        buf.push_str(" SET ");
+        let mut rc = SQLITE_OK;
+        let mut buf = SessionBuffer::new();
+        append_str(&mut buf, "UPDATE main.", &mut rc);
+        append_ident(&mut buf, z_tab, &mut rc);
+        append_str(&mut buf, " SET ", &mut rc);
+        // Create the assignments part of the UPDATE
         let mut z_sep = "";
         for ii in 0..n_col {
             if self.ab_pk[ii] == 0 && it.ap_value[n_col + ii].is_some() {
-                buf.push_str(z_sep);
-                buf.push_str(&ident(&self.az_col[ii]));
-                buf.push_str(&format!(" = ?{}", ii * 2 + 1));
+                append_str(&mut buf, z_sep, &mut rc);
+                append_ident(&mut buf, &self.az_col[ii], &mut rc);
+                append_str(&mut buf, " = ?", &mut rc);
+                append_integer(&mut buf, (ii * 2 + 1) as i32, &mut rc);
                 z_sep = ", ";
             }
         }
+        // Create the WHERE clause part of the UPDATE
         z_sep = "";
-        buf.push_str(" WHERE ");
+        append_str(&mut buf, " WHERE ", &mut rc);
         for ii in 0..n_col {
             if self.ab_pk[ii] != 0 || (!b_patchset && it.ap_value[ii].is_some()) {
-                buf.push_str(z_sep);
+                append_str(&mut buf, z_sep, &mut rc);
                 if b_stat1 && ii == 1 {
-                    buf.push_str("idx IS CASE WHEN length(?4)=0 AND typeof(?4)='blob' THEN NULL ELSE ?4 END ");
+                    append_str(
+                        &mut buf,
+                        "idx IS CASE WHEN length(?4)=0 AND typeof(?4)='blob' THEN NULL ELSE ?4 END ",
+                        &mut rc,
+                    );
                 } else {
-                    buf.push_str(&ident(&self.az_col[ii]));
-                    buf.push_str(&format!(" IS ?{}", ii * 2 + 2));
+                    append_ident(&mut buf, &self.az_col[ii], &mut rc);
+                    append_str(&mut buf, " IS ?", &mut rc);
+                    append_integer(&mut buf, (ii * 2 + 2) as i32, &mut rc);
                 }
                 z_sep = " AND ";
             }
         }
+        if rc != SQLITE_OK {
+            return Err(rc);
+        }
+        let buf = String::from_utf8_lossy(&buf).into_owned();
         let stmt = session_prepare(self.db, Some(&mut self.z_err), &buf)?;
-        self.p_up.push_front(SessionUpdate { stmt, mask });
+        self.p_up.push_front(SessionUpdate { stmt, mask, _guard: guard });
         Ok(())
+    }
+
+    /// `sessionUpdateFree()` (line 4604)
+    fn update_free(&mut self) {
+        self.p_up.clear();
+        self.a_update_mask = None;
     }
 
     /// `sessionDeleteRow()` (line 4612)
     fn delete_row(&mut self, z_tab: &str) -> i32 {
-        let mut buf = format!("DELETE FROM main.{} WHERE ", ident(z_tab));
+        let mut rc = SQLITE_OK;
+        let mut buf = SessionBuffer::new();
+        append_str(&mut buf, "DELETE FROM main.", &mut rc);
+        append_ident(&mut buf, z_tab, &mut rc);
+        append_str(&mut buf, " WHERE ", &mut rc);
         let mut z_sep = "";
         let mut n_pk = 0;
         for i in 0..self.n_col {
             if self.ab_pk[i] != 0 {
                 n_pk += 1;
-                buf.push_str(z_sep);
-                buf.push_str(&ident(&self.az_col[i]));
-                buf.push_str(&format!(" = ?{}", i + 1));
+                append_str(&mut buf, z_sep, &mut rc);
+                append_ident(&mut buf, &self.az_col[i], &mut rc);
+                append_str(&mut buf, " = ?", &mut rc);
+                append_integer(&mut buf, (i + 1) as i32, &mut rc);
                 z_sep = " AND ";
             }
         }
         if n_pk < self.n_col {
-            buf.push_str(&format!(" AND (?{} OR ", self.n_col + 1));
+            append_str(&mut buf, " AND (?", &mut rc);
+            append_integer(&mut buf, (self.n_col + 1) as i32, &mut rc);
+            append_str(&mut buf, " OR ", &mut rc);
             z_sep = "";
             for i in 0..self.n_col {
                 if self.ab_pk[i] == 0 {
-                    buf.push_str(z_sep);
-                    buf.push_str(&ident(&self.az_col[i]));
-                    buf.push_str(&format!(" IS ?{}", i + 1));
+                    append_str(&mut buf, z_sep, &mut rc);
+                    append_ident(&mut buf, &self.az_col[i], &mut rc);
+                    append_str(&mut buf, " IS ?", &mut rc);
+                    append_integer(&mut buf, (i + 1) as i32, &mut rc);
                     z_sep = "AND ";
                 }
             }
-            buf.push(')');
+            append_str(&mut buf, ")", &mut rc);
         }
+        if rc != SQLITE_OK {
+            return rc;
+        }
+        let buf = String::from_utf8_lossy(&buf).into_owned();
         match session_prepare(self.db, Some(&mut self.z_err), &buf) {
             Ok(s) => {
                 self.p_delete = Some(s);
@@ -235,7 +276,10 @@ impl SessionApplyCtx<'_> {
 
     /// `sessionSelectRow()` (line 4658)
     fn select_row_stmt(&mut self, z_tab: &str) -> i32 {
-        let sql = session_select_sql(self.b_ignore_noop, "main", z_tab, self.n_col, &self.az_col, &self.ab_pk, true);
+        let sql = match session_select_sql(self.b_ignore_noop, "main", z_tab, self.n_col, &self.az_col, &self.ab_pk, true) {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
         match session_prepare(self.db, Some(&mut self.z_err), &sql) {
             Ok(s) => {
                 self.p_select = Some(s);
@@ -247,18 +291,26 @@ impl SessionApplyCtx<'_> {
 
     /// `sessionInsertRow()` (line 4672)
     fn insert_row(&mut self, z_tab: &str) -> i32 {
-        let mut buf = format!("INSERT INTO main.{}(", ident(z_tab));
+        let mut rc = SQLITE_OK;
+        let mut buf = SessionBuffer::new();
+        append_str(&mut buf, "INSERT INTO main.", &mut rc);
+        append_ident(&mut buf, z_tab, &mut rc);
+        append_str(&mut buf, "(", &mut rc);
         for i in 0..self.n_col {
             if i != 0 {
-                buf.push_str(", ");
+                append_str(&mut buf, ", ", &mut rc);
             }
-            buf.push_str(&ident(&self.az_col[i]));
+            append_ident(&mut buf, &self.az_col[i], &mut rc);
         }
-        buf.push_str(") VALUES(?");
+        append_str(&mut buf, ") VALUES(?", &mut rc);
         for _ in 1..self.n_col {
-            buf.push_str(", ?");
+            append_str(&mut buf, ", ?", &mut rc);
         }
-        buf.push(')');
+        append_str(&mut buf, ")", &mut rc);
+        if rc != SQLITE_OK {
+            return rc;
+        }
+        let buf = String::from_utf8_lossy(&buf).into_owned();
         match session_prepare(self.db, Some(&mut self.z_err), &buf) {
             Ok(s) => {
                 self.p_insert = Some(s);
@@ -557,15 +609,20 @@ impl SessionApplyCtx<'_> {
     }
 
     /// `sessionRetryIterInit()` (line 5240)
-    fn retry_iter_init(&self, retry: &[u8], b_patchset: bool, z_tab: &str) -> ChangesetIter {
+    fn retry_iter_init(&self, retry: &[u8], b_patchset: bool, z_tab: &str) -> Result<ChangesetIter, i32> {
         let mut it =
-            ChangesetIter::start(SessionInput::from_bytes(retry), self.b_invert_constraints, true);
+            ChangesetIter::start(SessionInput::from_bytes(retry), self.b_invert_constraints, true)?;
         it.b_patchset = b_patchset;
         it.z_tab = Some(z_tab.to_owned());
         it.n_col = self.n_col;
         it.ab_pk = self.ab_pk.clone();
+        let rc = it.grow_tblhdr_for_retry(self.n_col);
+        if rc != SQLITE_OK {
+            it.finalize();
+            return Err(rc);
+        }
         it.ap_value = vec![None; 2 * self.n_col];
-        it
+        Ok(it)
     }
 
     /// `sessionApplyRetryBuffer()` (line 5282)
@@ -577,7 +634,10 @@ impl SessionApplyCtx<'_> {
         z_tab: &str,
         x_conflict: XConflict<'_>,
     ) -> i32 {
-        let mut it = self.retry_iter_init(retry, b_patchset, z_tab);
+        let mut it = match self.retry_iter_init(retry, b_patchset, z_tab) {
+            Ok(it) => it,
+            Err(rc) => return rc,
+        };
         let mut rc = SQLITE_OK;
         let mut ii: i64 = 0;
         while rc == SQLITE_OK && it.next() == SQLITE_ROW {
@@ -643,20 +703,29 @@ impl SessionApplyCtx<'_> {
     /// `sessionUpdateToUpdate()` (line 5370): the UPDATE that sets the final values, after an
     /// UPDATE that sets random values for UNIQUE columns.
     fn update_to_update(&mut self, z_tab: &str, p_up: &ChangesetIter) -> (i32, Option<Statement>) {
+        // aUnique = sqlite3_malloc64(pApply->nCol) (line 5464); freed when the function returns
+        let _a_unique_guard = match super::malloc64(self.n_col) {
+            Ok(g) => g,
+            Err(rc) => return (rc, None),
+        };
         let a_unique = match self.unique_columns(z_tab) {
             Ok(a) => a,
             Err(rc) => return (rc, None),
         };
-        let mut randset = String::new();
-        let mut upset = String::new();
-        let mut where_ = String::new();
+        let mut rc = SQLITE_OK;
+        let mut randset = SessionBuffer::new();
+        let mut upset = SessionBuffer::new();
+        let mut where_ = SessionBuffer::new();
         for ii in 0..self.n_col {
+            if rc != SQLITE_OK {
+                break;
+            }
             if self.ab_pk[ii] != 0 {
                 if !where_.is_empty() {
-                    where_.push_str(" AND ");
+                    append_str(&mut where_, " AND ", &mut rc);
                 }
-                where_.push_str(&ident(&self.az_col[ii]));
-                where_.push_str(&format!(" IS ?{}", ii + 1));
+                append_ident(&mut where_, &self.az_col[ii], &mut rc);
+                append_printf(&mut where_, &mut rc, &format!(" IS ?{}", ii + 1));
             } else if let Some(p_new) = p_up.ap_value[p_up.n_col + ii].as_ref() {
                 if a_unique[ii] != 0 {
                     let z_rand = match p_new {
@@ -666,40 +735,55 @@ impl SessionApplyCtx<'_> {
                         _ => "random()",
                     };
                     if !randset.is_empty() {
-                        randset.push_str(", ");
+                        append_str(&mut randset, ", ", &mut rc);
                     }
-                    randset.push_str(&ident(&self.az_col[ii]));
-                    randset.push_str(" = ");
-                    randset.push_str(z_rand);
+                    append_ident(&mut randset, &self.az_col[ii], &mut rc);
+                    append_str(&mut randset, " = ", &mut rc);
+                    append_str(&mut randset, z_rand, &mut rc);
                 }
                 if !upset.is_empty() {
-                    upset.push_str(", ");
+                    append_str(&mut upset, ", ", &mut rc);
                 }
-                upset.push_str(&ident(&self.az_col[ii]));
-                upset.push_str(&format!(" = ?{}", ii + 1));
+                append_ident(&mut upset, &self.az_col[ii], &mut rc);
+                append_printf(&mut upset, &mut rc, &format!(" = ?{}", ii + 1));
             }
         }
-        if randset.is_empty() {
-            return (SQLITE_CONSTRAINT, None);
+        if rc == SQLITE_OK && randset.is_empty() {
+            // None of the columns modified by this change are part of a UNIQUE constraint.
+            rc = SQLITE_CONSTRAINT;
         }
+        // sessionPrepareMprintf(&rc, db, &pRand, &zErr, "UPDATE main.\"%w\" SET %s WHERE %s", ...)
         let z_w = z_tab.replace('"', "\"\"");
-        let mut p_rand = match session_prepare(
-            self.db,
-            Some(&mut self.z_err),
-            &format!("UPDATE main.\"{z_w}\" SET {randset} WHERE {where_}"),
-        ) {
-            Ok(s) => s,
-            Err(rc) => return (rc, None),
+        let text = |b: &SessionBuffer| String::from_utf8_lossy(b).into_owned();
+        let prepare_mprintf = |this: &mut Self, rc: &mut i32, set: &SessionBuffer| -> Option<Statement> {
+            if *rc != SQLITE_OK {
+                return None;
+            }
+            let z_sql = format!("UPDATE main.\"{z_w}\" SET {} WHERE {}", text(set), text(&where_));
+            match super::mprintf(z_sql) {
+                Err(e) => {
+                    *rc = e;
+                    None
+                }
+                Ok((z_sql, _g)) => match session_prepare(this.db, Some(&mut this.z_err), &z_sql) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        *rc = e;
+                        None
+                    }
+                },
+            }
         };
-        let mut p_ret = match session_prepare(
-            self.db,
-            Some(&mut self.z_err),
-            &format!("UPDATE main.\"{z_w}\" SET {upset} WHERE {where_}"),
-        ) {
-            Ok(s) => s,
-            Err(rc) => return (rc, None),
-        };
-        let mut rc = session_bind_row(p_up, true, self.n_col, Some(&self.ab_pk), &mut p_rand);
+        let p_rand = prepare_mprintf(self, &mut rc, &randset);
+        let p_ret = prepare_mprintf(self, &mut rc, &upset);
+        if rc != SQLITE_OK {
+            if let Some(s) = p_rand {
+                let _ = s.finalize();
+            }
+            return (rc, None);
+        }
+        let (mut p_rand, mut p_ret) = (p_rand.expect("pRand"), p_ret.expect("pRet"));
+        rc = session_bind_row(p_up, true, self.n_col, Some(&self.ab_pk), &mut p_rand);
         if rc == SQLITE_OK {
             rc = session_bind_row(p_up, true, self.n_col, Some(&self.ab_pk), &mut p_ret);
         }
@@ -741,11 +825,17 @@ impl SessionApplyCtx<'_> {
         }
         // If there are still constraint failures, try ordering the UPDATE operations.
         while rc == SQLITE_OK && !self.constraints.is_empty() && !self.b_no_update_loop {
-            let mut cons: Vec<u8> = Vec::new();
+            let mut cons = SessionBuffer::new();
             let mut p_update: Option<Statement> = None;
             let mut i_skip: i64 = 0;
             let mut b_constraint = false;
-            let mut p_up = self.retry_iter_init(&self.constraints.clone(), b_patchset, tab);
+            let mut p_up = match self.retry_iter_init(&self.constraints.to_vec(), b_patchset, tab) {
+                Ok(it) => it,
+                Err(e) => {
+                    rc = e;
+                    break;
+                }
+            };
             let mut i_this: i64 = -1;
             while p_up.next() == SQLITE_ROW {
                 if p_up.op == SQLITE_UPDATE {
@@ -775,9 +865,11 @@ impl SessionApplyCtx<'_> {
             if rc == SQLITE_OK {
                 // (C: `cons = pApply->constraints`, the buffer is kept by the first `app` when
                 // there was no constraint failure, so a later ROLLBACK can restore it)
-                cons = self.constraints.clone();
-                if b_constraint {
-                    self.constraints.clear();
+                // `cons` owns the buffer; without a constraint failure `pApply->constraints`
+                // keeps aliasing it (same aBuf, no allocation of its own).
+                cons = std::mem::take(&mut self.constraints);
+                if !b_constraint {
+                    self.constraints = cons.share();
                 }
                 while rc == SQLITE_OK && !self.constraints.is_empty() {
                     let app = std::mem::take(&mut self.constraints);
@@ -877,13 +969,15 @@ pub fn changeset_apply(
         select_row: None,
         n_col: 0,
         az_col: Vec::new(),
+        tab_guard: None,
         ab_pk: Vec::new(),
         p_up: VecDeque::new(),
+        a_update_mask: None,
         b_stat1: false,
         b_defer_constraints: false,
         b_invert_constraints: flags & SQLITE_CHANGESETAPPLY_INVERT != 0,
-        constraints: Vec::new(),
-        rebase: Vec::new(),
+        constraints: SessionBuffer::new(),
+        rebase: SessionBuffer::new(),
         b_rebase_started: false,
         b_rebase: want_rebase,
         b_ignore_noop: flags & SQLITE_CHANGESETAPPLY_IGNORENOOP != 0,
@@ -921,24 +1015,33 @@ pub fn changeset_apply(
             if rc != SQLITE_OK {
                 break;
             }
-            s.p_up.clear();
+            s.update_free();
             s.p_delete = None;
             s.p_insert = None;
             s.p_select = None;
             s.select_row = None;
             s.n_col = 0;
             s.az_col = Vec::new();
+            s.tab_guard = None;
             s.ab_pk = Vec::new();
             s.b_stat1 = false;
             s.b_defer_constraints = true;
             s.b_rebase_started = false;
             s.b_rowid = false;
-            s.constraints = Vec::new();
+            s.constraints.free();
 
             // If an xFilter() callback was specified, invoke it now. If the xFilter callback
             // returns zero, skip this table. If it returns non-zero, proceed.
             schema_mismatch = x_filter.as_mut().is_some_and(|f| !f(&z_new));
             if schema_mismatch {
+                // zTab = sqlite3_mprintf("%s", zNew) (line 5814)
+                match super::malloc64(z_new.len() + 1) {
+                    Ok(g) => s.tab_guard = Some(g),
+                    Err(e) => {
+                        rc = e;
+                        break;
+                    }
+                }
                 z_tab = Some(z_new.clone());
             } else {
                 let mut n_min_col = 0;
@@ -949,6 +1052,7 @@ pub fn changeset_apply(
                         break;
                     }
                     Ok(info) => {
+                        s.tab_guard = Some(info.guard);
                         s.n_col = info.n_col;
                         s.az_col = info.az_col;
                         s.ab_pk = info.ab_pk;
@@ -1025,7 +1129,7 @@ pub fn changeset_apply(
     if rc == SQLITE_OK {
         let n_fk = db.db_status64(SQLITE_DBSTATUS_DEFERRED_FKS, false).map(|r| r.0).unwrap_or(0);
         if n_fk != 0 {
-            let mut s_iter = ChangesetIter::start(SessionInput::from_bytes(&[]), false, false);
+            let mut s_iter = ChangesetIter::local(SessionInput::from_bytes(&[]));
             s_iter.n_col = n_fk as usize;
             let res = x_conflict(SQLITE_CHANGESET_FOREIGN_KEY, &s_iter);
             if res != SQLITE_CHANGESET_OMIT {
@@ -1048,7 +1152,7 @@ pub fn changeset_apply(
     }
     let mut rebase = None;
     if rc == SQLITE_OK && !b_patchset && s.b_rebase {
-        rebase = Some(std::mem::take(&mut s.rebase));
+        rebase = Some(std::mem::take(&mut s.rebase).into_vec());
     }
     if flags & SQLITE_CHANGESETAPPLY_FKNOACTION != 0 && !saved_fk_no_action {
         // (line 5940)
@@ -1071,6 +1175,9 @@ pub fn changeset_apply_v23(
     flags: i32,
 ) -> (i32, Option<Vec<u8>>, Option<String>) {
     let b_inverse = flags & SQLITE_CHANGESETAPPLY_INVERT != 0;
-    let it = ChangesetIter::start(input, b_inverse, true);
+    let it = match ChangesetIter::start(input, b_inverse, true) {
+        Ok(it) => it,
+        Err(rc) => return (rc, None, None),
+    };
     changeset_apply(db, it, x_filter, x_filter_iter, x_conflict, want_rebase, flags)
 }
