@@ -7,6 +7,8 @@ mod sys {
     #[cfg(target_os = "macos")]
     pub(crate) mod macos;
     #[cfg(unix)]
+    pub(crate) mod syscall;
+    #[cfg(unix)]
     pub(crate) mod unix;
     #[cfg(windows)]
     pub(crate) mod windows;
@@ -72,6 +74,11 @@ mod sys {
 
 pub use sqliters_types::prng;
 pub mod shm;
+
+#[cfg(unix)]
+pub use sys::syscall::{
+    SyscallHook, next_system_call, set_system_call, system_call_exists,
+};
 
 pub use sys::localtime::local_time_parts;
 #[cfg(unix)]
@@ -2112,6 +2119,8 @@ struct UnixInodeInfo {
     shm_node: Option<Arc<UnixShmNode>>,
     shm_init_lock: Arc<Mutex<()>>,
     has_active_shm_node: bool,
+    /// `unixInodeInfo.bProcessLock`: a `unix-excl` file holds the process-wide exclusive lock.
+    b_process_lock: bool,
 }
 
 #[cfg(unix)]
@@ -2632,6 +2641,10 @@ thread_local! {
 struct OsFile {
     file: Option<File>,
     path: Option<PathBuf>,
+    /// The locking style of the VFS the file was opened with (`pLockingStyle`).
+    style: UnixLockStyle,
+    /// `pFile->lockingContext` of `dotlockIoMethods`: `<db>.lock`.
+    dot_lock_path: Option<PathBuf>,
     delete_on_close: bool,
     readonly: bool,
     persist_wal: AtomicBool,
@@ -2668,6 +2681,116 @@ impl OsFile {
         self.file
             .as_ref()
             .ok_or_else(|| SqliteError::misuse("file handle already closed"))
+    }
+}
+
+#[cfg(unix)]
+impl OsFile {
+    /// `unixFileLock()` (os_unix.c:1803-1845): a `unix-excl` file that is not read-only takes
+    /// one process-wide write lock on the shared range instead of the byte-range lock asked
+    /// for; the later calls do nothing. Any other file passes the request to `fcntl()`.
+    fn posix_lock(
+        &self,
+        inode: &mut UnixInodeInfo,
+        fd: std::os::fd::RawFd,
+        l_type: i16,
+        l_start: i64,
+        l_len: i64,
+        fallback_ioerr: i32,
+    ) -> Result<()> {
+        if self.style == UnixLockStyle::Excl && !self.readonly {
+            if !inode.b_process_lock {
+                sys::unix::set_posix_lock(
+                    fd,
+                    sys::unix::F_WRLCK,
+                    self.lock_geometry.shared_first_offset() as i64,
+                    self.lock_geometry.shared_size() as i64,
+                    fallback_ioerr,
+                )?;
+                inode.b_process_lock = true;
+                inode.n_lock += 1;
+            }
+            return Ok(());
+        }
+        sys::unix::set_posix_lock(fd, l_type, l_start, l_len, fallback_ioerr)
+    }
+}
+
+#[cfg(unix)]
+impl OsFile {
+    /// `dotlockLock()` (os_unix.c:2504-2550): "With dotfile locking, we really only support
+    /// state (4): EXCLUSIVE. But we track the other locking levels internally."
+    fn dotlock_lock(&self, level: LockLevel) -> Result<()> {
+        let Some(lock_file) = self.dot_lock_path.as_deref() else {
+            return Ok(());
+        };
+        let mut cur = self
+            .lock_level
+            .lock()
+            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned file lock"))?;
+        // "If we have any lock, then the lock file already exists. All we have to do is adjust
+        // our internal record of the lock level."
+        if *cur > LockLevel::NoLock {
+            *cur = level;
+            return Ok(());
+        }
+        // "grab an exclusive lock": osMkdir(zLockFile, 0777)
+        match sys::unix::dotlock_mkdir(lock_file) {
+            Ok(()) => {
+                *cur = level;
+                Ok(())
+            }
+            Err(e) => {
+                if e.raw_os_error() == Some(17) {
+                    // EEXIST
+                    return Err(SqliteError::new(ErrorCode::Busy, "database is locked"));
+                }
+                // sqliteErrorFromPosixError(tErrno, SQLITE_IOERR_LOCK)
+                Err(match e.raw_os_error() {
+                    Some(13 | 11 | 110 | 16 | 4 | 37) => {
+                        SqliteError::new(ErrorCode::Busy, "database is locked")
+                    }
+                    Some(1) => SqliteError::new(ErrorCode::Perm, "access permission denied"),
+                    _ => {
+                        store_last_errno(&e);
+                        SqliteError::with_extended(extended::SQLITE_IOERR_LOCK, ErrorCode::IoErr.as_str())
+                    }
+                })
+            }
+        }
+    }
+
+    /// `dotlockUnlock()` (os_unix.c:2562-2607): to downgrade to SHARED only the internal
+    /// level changes; to NO_LOCK the lock directory is removed.
+    fn dotlock_unlock(&self, target: LockLevel) -> Result<()> {
+        let Some(lock_file) = self.dot_lock_path.as_deref() else {
+            return Ok(());
+        };
+        let mut cur = self
+            .lock_level
+            .lock()
+            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned file lock"))?;
+        if *cur == target {
+            return Ok(());
+        }
+        if target == LockLevel::Shared {
+            *cur = LockLevel::Shared;
+            return Ok(());
+        }
+        // osRmdir(zLockFile)
+        match sys::unix::dotlock_rmdir(lock_file) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(2) => return Ok(()),
+            Err(e) => {
+                store_last_errno(&e);
+                return Err(SqliteError::with_extended(
+                    extended::SQLITE_IOERR_UNLOCK,
+                    ErrorCode::IoErr.as_str(),
+                ));
+            }
+        }
+        *cur = LockLevel::NoLock;
+        Ok(())
     }
 }
 
@@ -3020,18 +3143,36 @@ impl VfsFile for OsFile {
 
     fn file_size(&self) -> Result<u64> {
         let meta = self
-            .file_ref()?
-            .metadata()
+            .file_ref()
+            .and_then(|f| {
+                #[cfg(unix)]
+                {
+                    Ok(sys::unix::fstat(f))
+                }
+                #[cfg(not(unix))]
+                {
+                    Ok(f.metadata())
+                }
+            })?
             .map_err(|e| {
                 store_last_errno(&e);
                 SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, ErrorCode::IoErr.as_str())
             })?;
-        Ok(meta.len())
+        // unixFileSize() (os_unix.c:4018-4034): "*pSize = buf.st_size; ... if( *pSize==1 )
+        // *pSize = 0;" (a one-byte file counts as empty, ticket #3260)
+        Ok(if meta.len() == 1 { 0 } else { meta.len() })
     }
 
     fn lock(&self, level: LockLevel) -> Result<()> {
         if level == LockLevel::NoLock {
             return Ok(());
+        }
+        #[cfg(unix)]
+        match self.style {
+            // nolockLock(): "return SQLITE_OK"
+            UnixLockStyle::None => return Ok(()),
+            UnixLockStyle::Dotfile => return self.dotlock_lock(level),
+            UnixLockStyle::Posix | UnixLockStyle::Excl => {}
         }
         #[cfg(unix)]
         {
@@ -3101,7 +3242,7 @@ impl VfsFile for OsFile {
                 } else {
                     sys::unix::F_WRLCK
                 };
-                sys::unix::set_posix_lock(
+                self.posix_lock(&mut inode, 
                     fd,
                     l_type,
                     pending_byte,
@@ -3115,14 +3256,14 @@ impl VfsFile for OsFile {
             }
 
             if level == LockLevel::Shared {
-                let shared_res = sys::unix::set_posix_lock(
+                let shared_res = self.posix_lock(&mut inode, 
                     fd,
                     sys::unix::F_RDLCK,
                     shared_first,
                     shared_size,
                     extended::SQLITE_IOERR_LOCK,
                 );
-                let unlock_pending_res = sys::unix::set_posix_lock(
+                let unlock_pending_res = self.posix_lock(&mut inode, 
                     fd,
                     sys::unix::F_UNLCK,
                     pending_byte,
@@ -3149,7 +3290,7 @@ impl VfsFile for OsFile {
                 LockLevel::Exclusive => (shared_first, shared_size),
                 LockLevel::NoLock | LockLevel::Shared => unreachable!(),
             };
-            sys::unix::set_posix_lock(
+            self.posix_lock(&mut inode, 
                 fd,
                 sys::unix::F_WRLCK,
                 start,
@@ -3281,6 +3422,13 @@ impl VfsFile for OsFile {
     fn unlock(&self, level: LockLevel) -> Result<()> {
         let target = level.min(LockLevel::Shared);
         #[cfg(unix)]
+        match self.style {
+            // nolockUnlock(): "return SQLITE_OK"
+            UnixLockStyle::None => return Ok(()),
+            UnixLockStyle::Dotfile => return self.dotlock_unlock(target),
+            UnixLockStyle::Posix | UnixLockStyle::Excl => {}
+        }
+        #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
             let pending_byte = self.lock_geometry.pending_byte_offset() as i64;
@@ -3304,7 +3452,7 @@ impl VfsFile for OsFile {
 
                 if *file_lock > LockLevel::Shared {
                     if target == LockLevel::Shared {
-                        sys::unix::set_posix_lock(
+                        self.posix_lock(&mut inode, 
                             fd,
                             sys::unix::F_RDLCK,
                             shared_first,
@@ -3313,7 +3461,7 @@ impl VfsFile for OsFile {
                         )?;
                     }
                     // Release both PENDING_BYTE and RESERVED_BYTE (contiguous 2-byte range)
-                    sys::unix::set_posix_lock(
+                    self.posix_lock(&mut inode, 
                         fd,
                         sys::unix::F_UNLCK,
                         pending_byte,
@@ -3328,7 +3476,7 @@ impl VfsFile for OsFile {
                 if target == LockLevel::NoLock {
                     inode.n_shared = inode.n_shared.saturating_sub(1);
                     if inode.n_shared == 0 {
-                        res = sys::unix::set_posix_lock(
+                        res = self.posix_lock(&mut inode, 
                             fd,
                             sys::unix::F_UNLCK,
                             0,
@@ -3419,6 +3567,22 @@ impl VfsFile for OsFile {
 
     fn check_reserved_lock(&self) -> Result<bool> {
         #[cfg(unix)]
+        match self.style {
+            // nolockCheckReservedLock(): "*pResOut = 0; return SQLITE_OK"
+            UnixLockStyle::None => return Ok(false),
+            // dotlockCheckReservedLock() (os_unix.c:2445-2460)
+            UnixLockStyle::Dotfile => {
+                if self.lock_level() >= LockLevel::Shared {
+                    return Ok(false);
+                }
+                return Ok(self
+                    .dot_lock_path
+                    .as_deref()
+                    .is_some_and(|p| sys::unix::access_exists(p)));
+            }
+            UnixLockStyle::Posix | UnixLockStyle::Excl => {}
+        }
+        #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
             let fd = self.file_ref()?.as_raw_fd();
@@ -3429,6 +3593,10 @@ impl VfsFile for OsFile {
                     .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned inode lock"))?;
                 if inode.e_file_lock > LockLevel::Shared {
                     return Ok(true);
+                }
+                // unixCheckReservedLock(): "if( !reserved && !pFile->pInode->bProcessLock )"
+                if inode.b_process_lock {
+                    return Ok(false);
                 }
             }
             sys::unix::check_reserved_lock(fd, self.lock_geometry.reserved_byte_offset())
@@ -3499,6 +3667,12 @@ impl VfsFile for OsFile {
                     .lock()
                     .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned inode lock"))?;
                 inode.n_open_handles = inode.n_open_handles.saturating_sub(1);
+                if inode.n_open_handles == 0 && inode.b_process_lock {
+                    // releaseInodeInfo(): the last reference closes the descriptor, which ends
+                    // the process-wide lock
+                    inode.b_process_lock = false;
+                    inode.n_lock = inode.n_lock.saturating_sub(1);
+                }
                 if inode.n_lock > 0 || inode.has_active_shm_node {
                     if self.reusable_db_fd {
                         inode.reusable_db_fds.push((f, self.readonly));
@@ -3846,7 +4020,7 @@ impl VfsFile for OsFile {
 
             let eff_gran = self
                 .min_shm_granularity
-                .max(sys::unix::os_page_size())
+                .max(sys::unix::current_page_size())
                 .max(SHM_CHUNK_SIZE);
             let regions_per_map = (eff_gran / SHM_CHUNK_SIZE).max(1);
 
@@ -4019,7 +4193,8 @@ impl VfsFile for OsFile {
     }
 
     fn supports_wal_shm(&self) -> bool {
-        self.path.is_some()
+        // nolockIoMethods and dotlockIoMethods are version 1: no xShmMap
+        self.path.is_some() && !matches!(self.style, UnixLockStyle::None | UnixLockStyle::Dotfile)
     }
 
     fn device_characteristics(&self) -> u32 {
@@ -4028,11 +4203,39 @@ impl VfsFile for OsFile {
     }
 }
 
+/// The locking style of a unix VFS: `UNIXVFS("unix", posixIoFinder)`, `"unix-none"`
+/// (`nolockIoFinder`), `"unix-dotfile"` (`dotlockIoFinder`) and `"unix-excl"` (`posixIoFinder`
+/// with `UNIXFILE_EXCL`), os_unix.c:8526-8536.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnixLockStyle {
+    #[default]
+    Posix,
+    /// `nolockIoMethods`: `xLock`/`xUnlock` do nothing, no shared memory (iVersion 1).
+    None,
+    /// `dotlockIoMethods`: the lock is the directory `<db>.lock`, no shared memory (iVersion 1).
+    Dotfile,
+    /// `posixIoMethods` with `UNIXFILE_EXCL` (not ported: behaves like `Posix`).
+    Excl,
+}
+
+impl UnixLockStyle {
+    /// `aVfs[i].zName`.
+    pub const fn vfs_name(self) -> &'static str {
+        match self {
+            Self::Posix => "unix",
+            Self::None => "unix-none",
+            Self::Dotfile => "unix-dotfile",
+            Self::Excl => "unix-excl",
+        }
+    }
+}
+
 /// Default OS filesystem VFS (`"unix"` on Unix platforms, `"win32"` on Windows).
 #[derive(Debug, Clone, Copy)]
 pub struct OsVfs {
     lock_geometry: LockGeometry,
     min_shm_granularity: usize,
+    style: UnixLockStyle,
 }
 
 impl Default for OsVfs {
@@ -4050,7 +4253,15 @@ impl OsVfs {
         Self {
             lock_geometry,
             min_shm_granularity: SHM_CHUNK_SIZE,
+            style: UnixLockStyle::Posix,
         }
+    }
+
+    /// The unix VFS with the locking style of `UNIXVFS(name, finder)`.
+    #[must_use]
+    pub const fn with_lock_style(mut self, style: UnixLockStyle) -> Self {
+        self.style = style;
+        self
     }
 
     /// Overrides the minimum `MapView` mapping granularity in bytes (must be a power of two
@@ -4065,7 +4276,15 @@ impl OsVfs {
     }
 
     fn delete_path(path: &Path, sync_dir: bool, require_entry: bool) -> Result<()> {
-        match fs::remove_file(path) {
+        // osUnlink(zPath) (os_unix.c:6861)
+        #[cfg(unix)]
+        let removed = match sys::syscall::fails(sys::syscall::Sys::Unlink) {
+            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+            None => fs::remove_file(path),
+        };
+        #[cfg(not(unix))]
+        let removed = fs::remove_file(path);
+        match removed {
             Ok(()) => {
                 if sync_dir && let Some(parent) = path.parent() {
                     let dir_target = if parent.as_os_str().is_empty() {
@@ -4205,7 +4424,7 @@ pub fn rebase_relative(path: &Path) -> std::borrow::Cow<'_, Path> {
 impl Vfs for OsVfs {
     fn name(&self) -> &str {
         if cfg!(unix) {
-            "unix"
+            self.style.vfs_name()
         } else if cfg!(windows) {
             "win32"
         } else {
@@ -4385,7 +4604,11 @@ impl Vfs for OsVfs {
                     opts.custom_flags(sys::unix::O_NOFOLLOW);
                 }
             }
-            match opts.open(&target_path) {
+            #[cfg(unix)]
+            let opened = sys::unix::robust_open(&opts, &target_path);
+            #[cfg(not(unix))]
+            let opened = opts.open(&target_path);
+            match opened {
                 Ok(f) => {
                     #[cfg(unix)]
                     if let Some((mode, owner)) = created_mode {
@@ -4409,27 +4632,33 @@ impl Vfs for OsVfs {
                     ));
                 }
                 Err(err)
-                    if (err.kind() == ErrorKind::PermissionDenied
-                        || err.kind() == ErrorKind::ReadOnlyFilesystem)
+                    // (os_unix.c:6707 "else if( errno!=EISDIR && isReadWrite )": any other failure
+                    // of the read-write open, for the WAL and journals too)
+                    if err.kind() != ErrorKind::IsADirectory
                         && path.is_some()
                         && !flags.contains(OpenFlags::EXCLUSIVE)
-                        && !flags.contains(OpenFlags::DELETEONCLOSE)
-                        && !flags.requires_initial_dir_sync() =>
+                        && !flags.contains(OpenFlags::DELETEONCLOSE) =>
                 {
                     // Fallback to read-only for existing non-exclusive database opens (`unixOpen` in `os_unix.c:6692`).
                     readonly = true;
-                    OpenOptions::new()
-                        .read(true)
-                        .open(&target_path)
-                        .map_err(|error| native_open_error(error, None))?
+                    let mut ro = OpenOptions::new();
+                    ro.read(true);
+                    #[cfg(unix)]
+                    let reopened = sys::unix::robust_open(&ro, &target_path);
+                    #[cfg(not(unix))]
+                    let reopened = ro.open(&target_path);
+                    reopened.map_err(|error| native_open_error(error, Some(&target_path)))?
                 }
                 Err(error) => return Err(native_open_error(error, Some(&target_path))),
             }
         } else {
-            OpenOptions::new()
-                .read(true)
-                .open(&target_path)
-                .map_err(|error| native_open_error(error, Some(&target_path)))?
+            let mut ro = OpenOptions::new();
+            ro.read(true);
+            #[cfg(unix)]
+            let opened = sys::unix::robust_open(&ro, &target_path);
+            #[cfg(not(unix))]
+            let opened = ro.open(&target_path);
+            opened.map_err(|error| native_open_error(error, Some(&target_path)))?
         };
 
         #[cfg(unix)]
@@ -4442,7 +4671,14 @@ impl Vfs for OsVfs {
         #[cfg(unix)]
         let (file, inode_key, inode_info) = {
             use std::os::unix::fs::MetadataExt;
-            let meta = match file.metadata() {
+            // findInodeInfo() runs only for `posixIoMethods`; every file that is not a main
+            // database gets `nolockIoMethods` (os_unix.c:6795-6796, 6140-6146), so only a main
+            // database consults the fstat() override here.
+            let meta = match if flags.contains(OpenFlags::MAIN_DB) {
+                sys::unix::fstat(&file)
+            } else {
+                file.metadata()
+            } {
                 Ok(m) => m,
                 Err(e) => {
                     store_last_errno(&e);
@@ -4530,9 +4766,21 @@ impl Vfs for OsVfs {
         };
 
         let pending_dir_sync = !delete_on_close && !readonly && flags.requires_initial_dir_sync();
+        let target_for_log = target_path.to_string_lossy().into_owned();
 
+        // fillInUnixFile(): a file without a name gets `nolockIoMethods`; the dot-file lock is
+        // the name of the main database plus ".lock" (os_unix.c:6141-6180)
+        let style = if path.is_none() { UnixLockStyle::None } else { self.style };
+        let dot_lock_path = (style == UnixLockStyle::Dotfile && flags.contains(OpenFlags::MAIN_DB))
+            .then(|| {
+                let mut z = target_path.as_os_str().to_owned();
+                z.push(".lock");
+                PathBuf::from(z)
+            });
         Ok(Box::new(OsFile {
             file: Some(file),
+            style,
+            dot_lock_path,
             path: linked.then_some(target_path),
             delete_on_close,
             readonly,
@@ -4544,7 +4792,7 @@ impl Vfs for OsVfs {
             #[cfg(windows)]
             mmap_size_max: AtomicI64::new(0),
             #[cfg(unix)]
-            fetch_state: Arc::new(Mutex::new(fetch::FetchState::default())),
+            fetch_state: Arc::new(Mutex::new(fetch::FetchState::new(target_for_log))),
             #[cfg(unix)]
             private_sorter_inode: has_unnamed_inode && flags.contains(OpenFlags::TEMP_JOURNAL),
             #[cfg(unix)]

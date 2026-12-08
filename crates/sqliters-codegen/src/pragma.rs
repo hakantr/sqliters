@@ -62,7 +62,18 @@ pub enum PrepareEffect {
 
 /// Names of the pragmas enabled in the C reference build, in pragma.h order.
 pub fn pragma_names() -> impl Iterator<Item = &'static str> {
-    table::PRAGMAS.iter().map(|p| p.name)
+    table::PRAGMAS.iter().filter(|p| pragma_visible(p)).map(|p| p.name)
+}
+
+/// The pragmas that mkpragmatab.tcl lists under `IF: defined(SQLITE_DEBUG)`: they exist only
+/// when `SQLITE_DEBUG` is on (`sqliters_types::debug_enabled()`).
+const DEBUG_ONLY_PRAGMAS: [&str; 8] = [
+    "parser_trace", "sql_trace", "stats", "vdbe_addoptrace", "vdbe_debug", "vdbe_eqp",
+    "vdbe_listing", "vdbe_trace",
+];
+
+fn pragma_visible(p: &PragmaName) -> bool {
+    sqliters_types::debug_enabled() || !DEBUG_ONLY_PRAGMAS.contains(&p.name)
 }
 
 pub fn flag_mask(name: &str) -> Option<u64> {
@@ -70,7 +81,7 @@ pub fn flag_mask(name: &str) -> Option<u64> {
 }
 
 pub fn flag_masks() -> impl Iterator<Item = u64> {
-    table::PRAGMAS.iter().filter(|p| p.typ == 4).map(|p| p.arg)
+    table::PRAGMAS.iter().filter(|p| p.typ == 4 && pragma_visible(p)).map(|p| p.arg)
 }
 
 /// PRAGMAs whose complete program is a frozen integer row or an empty result.
@@ -105,6 +116,7 @@ fn locate(name: &str) -> Option<&'static PragmaName> {
         .binary_search_by(|p| p.name.cmp(&name.to_ascii_lowercase()))
         .ok()
         .map(|i| &table::PRAGMAS[i])
+        .filter(|p| pragma_visible(p))
 }
 
 /// pragma.c:2716–2722, then sqlite3_limit's reference-build hard limit.
@@ -616,6 +628,32 @@ pub fn sqlite3_pragma(
                 row(p, vec![name.into(), z_state.into()]);
             }
         }
+        // PragTyp_STATS, pragma.c:1363 (SQLITE_DEBUG): the planner's view of every table and
+        // index of the schema: `tbl idx wdth hght flgs`. One row per table (`idx` NULL; the
+        // MultiLoad of "ssiii" ends with OP_ResultRow), then one per index with the table's name
+        // still in register 1 ("siiiX" loads registers 2..5 and leaves the row to the caller).
+        45 => {
+            p.n_mem = 5;
+            sqlite3_code_verify_schema(p, i_db);
+            for tab in schema_tables(p, i_db as usize) {
+                let table = p.tab(tab).clone();
+                row(p, vec![
+                    preferred_table_name(&table.z_name).into(),
+                    PragmaCell::Null,
+                    i32::from(table.sz_tab_row).into(),
+                    i32::from(table.n_row_log_est).into(),
+                    (table.tab_flags as i32).into(),
+                ]);
+                for &idx in &table.p_index {
+                    let index = p.idx(idx).clone();
+                    p.v.load_string(2, &index.z_name);
+                    p.v.add_op2(OP_Integer, i32::from(index.sz_idx_row), 3);
+                    p.v.add_op2(OP_Integer, i32::from(index.ai_row_log_est.first().copied().unwrap_or(0)), 4);
+                    p.v.add_op2(OP_Integer, i32::from(index.has_stat1), 5);
+                    p.v.add_op2(OP_ResultRow, 1, 5);
+                }
+            }
+        }
         15 => foreign_key_check(p, i_db, right, z_db.as_deref()),
         16 => foreign_key_list(p, right, z_db.as_deref()),
         19 => {
@@ -833,6 +871,19 @@ pub fn sqlite3_pragma(
         }
         _ => p.not_supported("PRAGMA handler (V6b)"),
     }
+}
+
+/// `sqlite3PreferredTableName()` (build.c): the current names of the legacy schema tables.
+fn preferred_table_name(name: &str) -> String {
+    if name.len() > 7 && name[..7].eq_ignore_ascii_case("sqlite_") {
+        if name[7..].eq_ignore_ascii_case("master") {
+            return "sqlite_schema".to_owned();
+        }
+        if name[7..].eq_ignore_ascii_case("temp_master") {
+            return "sqlite_temp_schema".to_owned();
+        }
+    }
+    name.to_owned()
 }
 
 fn schema_tables(p: &Parse, i_db: usize) -> Vec<TableId> {

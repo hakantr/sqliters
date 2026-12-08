@@ -128,21 +128,9 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
             if parsed.create_if_missing {
                 primary_flags = primary_flags | OpenFlags::CREATE;
             }
-            match parsed.open_named_btree(Arc::clone(&vfs), &full_path, primary_flags, opts) {
-                Ok(bt) => Ok(bt),
-                Err(e)
-                    if !parsed.explicit_mode
-                        && matches!(e.code, ErrorCode::CantOpen | ErrorCode::ReadOnly) =>
-                {
-                    parsed.open_named_btree(
-                        vfs,
-                        &full_path,
-                        OpenFlags::READONLY | OpenFlags::MAIN_DB | nofollow,
-                        opts,
-                    )
-                }
-                Err(e) => Err(e),
-            }
+            // (the read-only retry of a read-write open that fails is the VFS's, unixOpen
+            // os_unix.c:6707; sqlite3BtreeOpen/sqlite3PagerOpen take the failure as it comes)
+            parsed.open_named_btree(vfs, &full_path, primary_flags, opts)
         }
     };
 

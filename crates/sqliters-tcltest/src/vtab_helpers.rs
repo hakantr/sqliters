@@ -1980,14 +1980,14 @@ impl EchoTestModule {
                 }
             }
 
-            if let Ok(cnt_rows) =
-                ctx.query_sql(&format!("SELECT count(*) FROM {}", quote_sql_str(tbl)), &[])
-            {
-                initial_rows = cnt_rows
-                    .first()
-                    .and_then(|r| r.first())
-                    .map_or(0, Value::to_integer_lossy);
-            }
+            // (test8.c counts in xBestIndex, not here; a failed count, e.g. NOMEM, is an error
+            // of the constructor and is not dropped)
+            let cnt_rows =
+                ctx.query_sql(&format!("SELECT count(*) FROM {}", quote_sql_str(tbl)), &[])?;
+            initial_rows = cnt_rows
+                .first()
+                .and_then(|r| r.first())
+                .map_or(0, Value::to_integer_lossy);
         }
 
         let mut log_table = None;

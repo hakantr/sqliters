@@ -3182,6 +3182,14 @@ fn run_module_statement_once(
     sql: &str,
     params: &[Value],
 ) -> Option<Result<(Vec<Vec<Value>>, u64)>> {
+    // sqlite3LockAndPrepare -> sqlite3Prepare -> sqlite3RunParser -> sqlite3ReadSchema
+    // (build.c:430-434, prepare.c:459-478): the module's statement reads a schema the statement running it left
+    // unloaded (sqlite3RollbackAll -> sqlite3ResetAllSchemasOfConnection)
+    if ctx.inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded)
+        && let Err(e) = ctx.inner.ensure_schemas_loaded_for_prepare(false)
+    {
+        return Some(Err(e));
+    }
     let key = {
         let ctx = &*ctx;
         crate::cgen::nested_prepare_key(
@@ -3363,8 +3371,14 @@ fn run_module_program(
         None => Vdbe::new(prog),
     };
     vm.rewind();
+    // sqlite3_bind_text/blob (vdbeapi.c bindText): a copy that cannot be allocated is
+    // SQLITE_NOMEM from the bind call (`sqlite3ApiExit`), not a statement that runs on
+    let _ = sqliters_types::membudget::take_malloc_failed();
     for (index, value) in params.iter().enumerate() {
         vm.bind(index + 1, value);
+    }
+    if sqliters_types::membudget::take_malloc_failed() {
+        return Some(Err(SqliteError::new(ErrorCode::NoMem, "out of memory")));
     }
     let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let result = (|| -> Result<Vec<Vec<Value>>> {

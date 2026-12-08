@@ -1,0 +1,240 @@
+# Devir notu: dal `yetenek` (capability gates)
+
+Worktree: /home/hakan/github/sqliters-wt, dal `yetenek` (adc821d2 uzerine).
+
+## 1. Yapilanlar
+
+| Commit | Icerik | C dosyasi/satiri |
+|---|---|---|
+| 4b8b0440 | `builtin_test` capability, `sqlite3BitvecBuiltinTest`, gercek malloc_common.tcl yuklenir | bitvec.c (BITVEC_SZ 512, NBIT 3968, NHASH), test_malloc.c |
+| 8e98f4e3 | `sqlite3_transfer_bindings`, basarisiz reprepare sonrasi `expired` | vdbeapi.c:2113, vdbe.c OP_Transaction |
+| 412fe0f0 | aSyscall tablosu + `test_syscall` + unix-none/dotfile/excl | os_unix.c:733-795 (tablo), 861 (robust_open), 1026-1048, 1803-1845, 2430-2607, 4018-4034, 5650, 6140, 6795 |
+
+Calisan dosyalar (Rust gecen/toplam): bitvec 71/71, syscall 80/80, mmap2 152/152, oserror 12/12,
+tkt3457 5/5, unixexcl 26/26, lock5 23/23, wal64k 5/5, tempdb2 12/12, shmlock 37/37,
+sysfault 1291/1291 (C 1380: yalniz hata-enjeksiyon dongusu sayisi), bindxfer 8/8.
+`deprecated` kapasitesi acildi (transfer_bindings ile).
+
+## 2. Su anki durum
+Hepsi commitli, calisma agaci temiz.
+Son dogrulama (dondurulmus ikili, 650 dosya, d28'e karsi): 607 ayni; yeni gorunen dosyalar:
+bitvec 71/71, lock5 23/23, mallocE 4/4, mallocF 18/18, mallocG 10/10, mallocJ 28/28, mmap2 152/152,
+oserror 12/12, syscall 80/80, sysfault 1291/1291, tkt3457 5/5, unixexcl 26/26, wal64k 5/5, rtreeD 8/8;
+dusenler (yalniz enjekte edilen N'inci ayirma basarisiz olmuyor = eksik ayirma noktasi):
+altermalloc 279/292, attachmalloc 84/90, fkey_malloc 252/266, mallocB 35/42, mallocD 43/44,
+mallocH 35/40, fts3cov +5 (transient), wherefault +1 (transient), triggerA-3 (6).
+cargo test --workspace: d28'e gore tek fark secure_delete (duzeldi); triggerA sarmalayicisi ignore edildi.
+
+## 3. Yarim is
+Yok.
+
+## 4. Kalan isler
+1. `autoanalyze1` (debug+analyze+vtab kapisi): `debug` kapasitesi icin `PRAGMA stats`/`pragma_stats`
+   (pragma.c:1363), TF_StatsUsed (where.c) ve otomatik analyze kestirimi port'ta YOK. `debug` ayrica
+   pragma.test 1.15 (vdbe_listing), badutf2-5 (utf8_to_utf8), fpconv1-4 (fpdecode) dosyalarini acar.
+2. `stmtvtab1`: `sqlite_stmt` vtab (ext/misc/stmt.c); core'da sqlite3_next_stmt karsiligi yok.
+3. unix-excl: UNIXFILE_EXCL islem kilidi var (1803-1845, 1698) ama WAL icin heap shm yok
+   (os_unix.c:5034, 5139, 4686 unixIsSharingShmNode).
+4. dirsync: capability zaten `cfg!(unix)` ile true; ek is yok.
+
+## Kapsam bulgulari
+- Pager kusuru (pager crate'i bana yasak): `pcache_fetch_stress` (crates/sqliters-pager/src/lib.rs
+  ~2357) eCreate==2 iken 0 donmeli (pcache.c:451); pager.c:5646-5650 bunu NOMEM yapar. Eksik oldugu icin
+  gercek do_malloc_test mallocB'de 7, altermalloc'ta 13 alt testi dusuruyor.
+- Ayirma noktasi sayisi C'den az olan fault dosyalari (alt test sayisi farki): "kapsam eksik",
+  uydurulmadi.
+- Harness `clang_sanitize_address` 0 donuyor, C testfixture 1 (oserror'da yalniz sayi farki).
+- Kapsam disi (kanit): shared_cache (F4.8): shared*.test, sharedA/B, shared_err, shared_lock,
+  thread001/002/004/005, vtab_shared, walshared, tkt2854/3793/f7b4edec, temptrigger, fts3shared,
+  backup5/e_uri/pragma3 parcali; hepsi C'de gecer, Rust'ta bos.
+  load_ext (F4.12): loadext, loadext2, mutex2, dbdata/shellB parcali. mem5: mem5.test (4 alt test),
+  permutations. lookaside: lookaside.test (20 alt test; sqlite3_config_lookaside, db_config
+  LOOKASIDE, DBSTATUS_LOOKASIDE_*), dbstatus.test, mallocA/C/I/M, attachmalloc, altermalloc.
+
+## Acik bulgu: walfault zaman asimi (yeni gorunen gercek kusur)
+Gercek `do_faultsim_test` (malloc_common.tcl) artik calistigi icin `walfault.test` (d28: 366/366, 19 sn)
+`walfault-2 -faults shmerr-persistent` asamasinda takiliyor (islem futex beklemesinde, CPU yok; 3000 sn
+zaman asimi). `shmerr-transient` ayni testte 1 alt test dusuruyor (walfault-2-shmerr-transient.32:
+beklenen `0 ok`, alinan `{1 {disk I/O error}}`, nfail=0). Tekrar: walfault.test'in 1-90. satirlari + 
+`do_faultsim_test walfault-2 -faults shmerr-persistent -prep {faultsim_restore_and_reopen} -body {execsql {SELECT count(*) FROM x}} -test {faultsim_test_result {0 8}; faultsim_integrity_check}`.
+Muhtemel yer: WAL shm hatasi isleme (pager crate'i, bana yasak) ya da harness testvfs `shmfault`
+(harness.rs ~1147-1159). Teshis yapilamadi (gdb ptrace kapali).
+
+---
+
+# Tur 2 (ref-y, 2026-12-08)
+
+## 1. Yapilanlar
+
+| Commit | Icerik | C dosyasi/satiri |
+|---|---|---|
+| e69f095a | walfault: basarisiz xShmLock kilit acma kilit tutulu sayilmiyor | wal.c:1128, 1152 (walUnlockShared/walUnlockExclusive sonucu atar) |
+| c6981c02 | `clang_sanitize_address`: ENABLE_MISUSE yoksa 1 | test1.c:350-375 |
+| eacf9bf3 | baslangic pending byte'i C varsayilani (0x40000000) | sqliteInt.h sqlite3PendingByte, tester.tcl:102 |
+| 543d2acc | `debug` yetenegi: PRAGMA stats + DEBUG bayrak pragmalari, fpdecode(), utf8_to_utf8 | pragma.c:1363, mkpragmatab.tcl (8 pragma), func.c:3335-3372 ve 3521, test_hexio.c:306, utf.c:501 |
+
+### walfault (gorev 1)
+- Neden: walfault-2 shmerr-persistent'te testvfs xShmLock kilit acmayi (UNLOCK) basarisiz kilar. Port'ta gozlemci
+  (`ObservedShmBackend`) hatayi dondurdugu icin gercek kilit birakilmiyor, `WalShm` durumu "tutulu" kaliyordu.
+  Kapanista `close_shared` "kilitler tutuluyor" diye Busy dondurup oturumu (xShmUnmap) hic kapatmiyordu; kilit
+  surec ici tabloda sizdi ve sonraki her baglanti WAL_WRITE_LOCK'u Busy gorup `wal_try_begin_read`te sonsuz
+  yeniden denedi (futex degil, `retry_sleep_if_needed` uykusu; CPU gorunmedi). C'de walUnlock* sonucu atar.
+- Duzeltme: `crates/sqliters-vfs/src/shm/mod.rs` `ObservedShmBackend::unlock_slot` ve `update_exclusive_range`
+  (acquire=false): gozlemcinin hatasi atilir, ic kilit birakilir. (Pager crate'ine dokunulmadi.)
+- Dogrulama: kucultulmus betik (walfault.test 66-98. satirlar, `-faults shmerr-persistent`) 43/43. Tam dosya
+  sonucu icin asagida "Dogrulama".
+
+### triggerA (gorev 2): KUSUR, kapsam eksigi degil -> `#[ignore]` kaldirilmadi, duzeltme pager'da (bana yasak)
+`do_malloc_test`: `got {0 {}}` = nFail>0 (benign degil) ama deyim hatasiz bitti, yani enjekte edilen NOMEM
+**yutuluyor** (eksik ayirma noktasi olsa nFail==0 olurdu). Iki neden, ikisi `crates/sqliters-pager/src/lib.rs`te:
+1. `set_state` (satir ~1980): `self.page1_ref = self.pager_get(1, false).is_ok();` hatayi atiyor. Gecici hata bu
+   getirmede tuketiliyor, `begin_read`/lockBtree'nin (btree.c:3322) asil getirmesi sonra basarili oluyor.
+   triggerA-3 transient.1/9/16: `begin_read` (lib.rs:3917/3922, bellek ve ozel gecici veritabani yollari) ->
+   `set_state(Read)`. Oneri: bu iki yolda `set_state`i hatasiz cagirip sayfa 1'i `begin_read`in 3998. satirindaki
+   gibi hata yayarak al (ya da `set_state`ten onbellegi kaldir; C'de yok).
+2. `pcache_fetch_stress` (satir 2357) basinda `if eCreate==2 { return 0 }` (pcache.c:451) yok: eCreate==2'de
+   (temp/purgeable olmayan onbellek ya da kirli sayfa yok) ikinci `pcache1_fetch_stage2(pgno, 2)` ayirmasi
+   yeniden deneniyor ve gecici hata atlatiliyor. Pager.c:5646-5650 bu durumda NOMEM verir. triggerA-3
+   transient.3/6/18 (`pager_get_miss` <- `bc_get_and_init_page`). Bu, onceki turun "Kapsam bulgulari"ndaki
+   `pcache_fetch_stress` bulgusunun ayni kokenidir (mallocB 7, altermalloc 13 alt test). Oneri:
+   `pcache_fetch_stress` basina `if self.cache.e_create() == 2 { return Err(NoMem) }`.
+Bu iki duzeltme yapilirsa `tests/sqlite_test/triggerA.rs` `#[ignore]` kaldirilabilir; mallocB/altermalloc de
+dusmeli. (Kendi calisma kopyamda denemek icin pager lib.rs'i duzenleme izni reddedildi; denenmedi.)
+
+### Kalanlar (gorev 3)
+- `clang_sanitize_address`: C `ENABLE_MISUSE` ortam degiskeni yoksa 1 doner (test1.c:372). `run-one.sh`
+  `env -i` kullandigi icin C ve Rust'ta hep 1. Degisen dosyalar: capi3, capi3c, e_fkey, misc7, misuse, oserror,
+  select7 (misuse bolumleri atlanir). misc7 alt test sayisi bu yuzden 1141 -> 1035 oldu (C 1197; C'de
+  misc7-2/3 `c_realloc_test`/`c_collation_test` komutlari var, Rust'ta yok).
+- Pending byte: `SqliteTestHost::new` `LockGeometry::PRODUCTION` ile baslar; tester.tcl:102 0x10000 yapar.
+  Baska bagimlilik bulunmadi (tests/phase1_tcl_handle_lifecycle.rs iki durumu da denetler).
+- `debug`: acildi. autoanalyze1 17/17 (C 17/17, onceden bos), pragma 235/235 (1.15/1.16), badutf2 49 alt test
+  (C 49; eski 6 dusen: badutf2-2.1.5, 2.2.5, 3.1.5, 4.1.5-7 degismedi, badutf2-5 yeni ve gecer), fpconv1-4
+  (kucultulmus betikle; dosya yavas), bigsort debug'ta atlar (C gibi). `fpdecode` yalniz DEBUG islevidir;
+  C'nin debug derlemesindeki oteki alti DEBUG-yalniz SQL islevi (parseuri, oom, sqlite_filestat,
+  sqlite_walstat, datedebug, json_parse) port edilmedi ve tabloda yok (`tools/funcdump.c` + `-DSQLITE_DEBUG`
+  ile 182 giris; bizde 176). `PRAGMA function_list` testfixture'da C'den bu yedi eksikle ayrilir.
+  Dikkat: `builtin_funcs.rs` "uretilmis" dosyadir; `fpdecode` girisi elle eklendi (builtin_gate.rs gate eder).
+- `stmtvtab`: YAPILMADI. `sqlite_stmt` icin Connection'da canli deyim kaydi (db->pVdbe) gerekiyor; `Statement`
+  nesneleri baglanti disinda tutulan sayaclara (a_counter/write_vm_counters) sahip, vtab imlecinden okunamiyor.
+  Harness'in `sqlite3_next_stmt`i kendi tablosundan (harness.rs ~3196) cevap veriyor; core'da karsiligi yok.
+- unix-excl heap shm: YAPILMADI (os_unix.c:5034, 5139, 4686). `UnixShmNode` (vfs lib.rs ~1703) her zaman
+  `SysShmBacking` dosyasi tutuyor; `bProcessLock` icin bellekte (hShm<0) bolge dizisi, `unixShmLock` no-op ve
+  `unixIsSharingShmNode`de UNIXFILE_EXCL erken donusu gerekiyor.
+
+## 2. Su anki durum
+Kod commitli (4 commit). Dogrulama kosulari asagida.
+
+## 3. Dogrulama sonuclari (tur 2)
+- `ddc07939` walfault'un asil kokeni: `ObservedShmBackend::map_region` her erisimde test VFS'e xShmMap bildiriyordu
+  (16384 satirlik eklemede 69854 cagri; C'de her bolge icin bir kez, 6 cagri: wal.c apWiData onbellegi). Bu yuzden
+  walfault-5'in hata dongusu (do_one_faultsim_test, malloc_common.tcl:371-403) sonsuza yakin yineliyordu; debug
+  ikilisinde 3000 sn ve release'te 1500 sn zaman asimi. Simdi release: 9 sn, 2203/2210 gecer.
+  Kalan 7 dusen: walfault-9-full.27/.28, walfault-9-ioerr-persistent.45/.49, walfault-9-ioerr-transient.48,
+  walfault-13.2-cantopen-transient.1, walfault-14-cantopen-transient.1. Toplam alt test 2210; C 6369 (taban-c).
+  Fark ayirma noktalarindan (xShmLock/xShmMap/xShmOpen olay sayisi) gelebilir; incelenmedi. SIRADAKI IS: bu iki
+  farki kapat (walfault-9, 13.2, 14 ve sayi eslemesi).
+- Tam Tcl kosusu `ref-y-full` (debug ikilisi, walfault-3000 sn zaman asimi dahil; `ddc07939` oncesi):
+  1544 dosya, tam gecen 1243 (r43: 1244). r43 ile fark listesi `report.py compare koord-r43 ref-y-full`. Yeni
+  gorunur dosyalar (onceden bos/atlanan, simdi kosuyor): altermalloc, attachmalloc, fkey_malloc, mallocB/D/H/I,
+  pagerfault, tempfault, vacuum3, vtab_err, tkt-313723c356 vb. (malloc/pcache bulgulari, bkz. Kapsam bulgulari).
+  Yeni dusenler: init.test (init_wrapper_* komutlari yok; dongu 200035 hata), thread3 (nTotalBusy), fts3cov/fts3expr
+  (C 7161/659 alt test; bizde 572/133), malloc9, malloc6, sort2 10/10 (C 10), select7 24 (C 24), e_fkey 930 (C 930),
+  ioerr 10777 (C 10884). Bunlar bu turda incelenmedi; `debug` yetenegiyle ilgili degil (debug yalniz 5 dosyayi etkiler).
+- CLI betikleri: 27/27 d28 ile ayni (durum ve sayilar).
+- `cargo test --workspace`: r43'e gore yeni dusen yalniz dort manifest denetimi
+  (phase4/5/6/7 gate_..._manifest_audit): triggerA sarmalayicisi `#[ignore]` oldugu icin "18 aktif suite" 17 cikiyor.
+  Pager duzeltmesiyle triggerA acilinca kapanir. Digerleri r43 ile ayni (65 dusen = 61 + bu dort).
+- misc7: 1141 -> 1035 alt test (C 1197); nedeni bulunmadi (misc7-1-misuse atlama yalniz 1'ini aciklar).
+- Calistirilmayanlar: `ddc07939` sonrasi tam Tcl kosusu ve cargo kosusu; walfault tam dosyasi C ile alt test sayisi
+  esitligi; stmtvtab ve unix-excl heap shm.
+
+---
+
+# Tur 3 (ref-y, 2026-12-08)
+
+## 1. Yapilanlar
+
+`git merge tek-c-yolu` (260557fe) catismasiz birlesti (36985a91). R43/R45/R46 (journal'dan canli rollback, backup,
+`pcache_fetch_stress` eCreate==2) geldi. Bundan sonra karsilastirma d29 ile.
+
+| Commit | Icerik | C dosyasi/satiri |
+|---|---|---|
+| f70e3e8f | triggerA: `begin_read`in bellek/gecici veritabani kisayollari sayfa 1 getirmesinin hatasini yayar (`lock_btree_page1`, `set_state_page1`); modul sorgusu bind NOMEM'i; echo kurucusu satir sayimi hatasini atmaz. triggerA 63/63, altermalloc 292/292, `#[ignore]` kaldirildi, manifest ve uretec (f47932dc) geri alindi, phase4-7 manifest denetimleri gecer | btree.c:3322 lockBtree; vdbeapi.c bindText; test8.c echoBestIndex (sayim bestindex'te) |
+| fc6df90a | REINDEX / integrity_check on-gecisi `ensure_schemas_loaded_for_prepare(..).ok()?` ile NOMEM'i yutuyordu; mallocA 3257/3257 (d29: 3033, C yeni ayirma noktalari) | prepare.c sqlite3ReadSchema |
+| 4fa8b232 | `Wal::open`: RW acilis basarisiz olunca READONLY ikinci acis yok (bu VFS'in isi) | wal.c:1763-1772, os_unix.c:6710 |
+| 762714b8 | `bc_take_back`: yigin sayfalari okuma hatasinda da imlecin kalir; sayfa referansi sizmiyor, pager hata durumundan cikiyor | btree.c btreeReleaseAllCursorPages |
+| 442f1e44 | `init_wrapper_install/uninstall/clear/query` (test_init.c), `sqlite3_memdebug_dump` (test_malloc.c:496, MEMDEBUG yok -> bos). init.test 36/36 (d29: 1/32) | main.c sqlite3_initialize sirasi |
+
+### walfault
+2215/2215 gecer (devir basi 2203/2210, tur sonu 2209 -> 2215). C 6369. Blok blok sayim (`taban-c` ile; betik
+`scratchpad/ref-y/wf/wfl.test`: do_test sarmalayicisi `names.txt`ye ad yazar):
+- OOM bloklari: port'ta cok az ayirma noktasi (C 106..411, port 1..71: ornegin walfault-4-oom 371 vs 20,
+  walfault-9-oom 411 vs 71, 13.3-oom 200 vs 14). `bellek-sayi` kapsami: C'nin her malloc'u port'ta ayirma
+  noktasi degil. Bunlar acik is (kapsam), kusur degil.
+- ioerr bloklari: port bazilarinda FAZLA (walfault-2 21 vs 34, 7: 20 vs 30, 12: 34 vs 43, 13.1: 17 vs 28,
+  13.2: 55 vs 63, 14: 63 vs 74, 14-shmerr 32 vs 38), bazilarinda eksik (9-ioerr 111 vs 109, 15-persistent 16 vs 14).
+  Bu G/C `SimulateIOError` noktalarina (os_unix.c: read/write/truncate/sync/fsize/lock/shm...) karsilik gelen
+  cagri dizisi farki: port WAL yolunda fazladan ya da eksik dosya islemi yapiyor. SIRADAKI IS: bir blogun
+  (walfault-2 gibi) C ve Rust `strace`/testvfs izini al, fazla cagrilari WAL kodunda C'nin yerine tasi.
+
+| b99a2d22 (reapply) | VFS: RW acilisi basarisiz olunca salt-okunur yeniden deneme EISDIR disindaki her hatada, WAL ve journal dahil (wal.rs'ten tasindi; phase1_wal_* cargo testleri bunu gerektirdi) | os_unix.c:6707 |
+
+## 2. Su anki durum
+Kod commitli. Son ikili `ref-y-full3` (tam Tcl), `ref-y-sql`, cargo-y4 ile dogrulandi (bkz. 3).
+
+## 3. Dogrulama (d29'a gore)
+- CLI: 27/27 d29 ile ayni. cargo: 61 ad = d29, yeni dusen yok.
+- Tcl `ref-y-full3`: 1261 tam gecen (d29 1244), 1071028 gecen alt test (d29 1025224).
+- GERILEME (acik, SIRADAKI IS 1): **walthread** 57/57 -> 54/57 ("database disk image is malformed" check'te; 3 kosuda
+  tutarli). Ayirt edildi: VFS commit'i, bc_take_back ve ddc07939 geri alininca de ayni -> sucli degil. Kalan suphe:
+  f70e3e8f, fc6df90a, 4fa8b232 ya da merge (pre-merge ref-y-full 57/57). **thread3** 3/3 -> script-error
+  (`nTotalBusy`: thread3-1.1 "bad parameter or other API misuse", predecessor'da da vardi, merge/d29 oncesi pass
+  degil: d29 pass). **unionvtabfault** 26->24, **windowfault** 443->438, **e_fkey** 940->930, **select7** 26->24,
+  **sort2** 12->10, **misc7** 1141->1140 alt test sayisi dusmesi: ayni kok (clang_sanitize_address / ENABLE_MISUSE
+  atlamalari, tur 2) olabilir, incelenmedi.
+- Yeni gorunur ve dusen (malloc_common gercek): pagerfault 10025/10439 (-3-cantopen-transient.5 salt-okunur hata;
+  -10a-full bütünlük hatasi), tempfault 11687/12159 (2-full.7/8/12 integrity: "row missing from index"),
+  vacuum3 3318/3320 (malloc-1.transient.2/.3 hata yutuldu), tkt-313723c356 6/11 (shmerr-persistent integrity:
+  index satirlari eksik), malloc.test 912/917 (malloc-3.35, malloc-17.0, malloc-36 test_agg_errmsg16,
+  add_test_utf16bin_collate komutu yok -> script-error). Bunlar KUSUR sayilir (yanlis veri/sessiz hata): integrity
+  hatalari (pagerfault-10a, tempfault-2-full, tkt-313723c356) FULL/shm hatasindan sonra tutarsiz DB demek.
+- Duzelenler: init 36/36, triggerA, altermalloc, attachmalloc, fkey_malloc, mallocA-L, malloc3/6/7/8/9, walfault,
+  walfault2, vtab_err, fts3cov/fts3expr (572/133 sayim artisi, hepsi gecer; C 7161/659 = kapsam).
+- Calistirilmayan: stmtvtab, unix-excl heap shm, walfault ioerr blok farki.
+
+---
+
+# Tur 4 (ref-y, 2026-12-08)
+
+## 1. Yapilanlar
+
+| Commit | Icerik | C dosyasi/satiri |
+|---|---|---|
+| de620b8f | walthread/thread3 kok nedeni: `sqlthread spawn` iscileri pending byte'i varsayilan 0x40000000 ile aciyordu (eacf9bf3'ten beri), ana yorumlayici tester.tcl:102 ile 0x10000'e tasiyordu; ayni veritabaninin baglantilari kilit sayfasi konusunda anlasamiyor, "Page 65: never used". Isci artik baslatan yorumlayicinin degerini alir (C'de `sqlite3PendingByte` surec geneli). walthread 57/57, thread3 3/3 | sqliteInt.h, tester.tcl:102 |
+| acf18fb6 | `begin_read` WAL hatasinda her zaman `pcache_reset` (tkt-313723c356 11/11); `test_agg_errmsg16`, `add_test_utf16bin_collate` | pager.c:3338-3342; test_func.c:161; test1.c:3472 |
+| 38089814 | ROLLBACK semayi hemen yeniden okumuyor (C `sqlite3ResetAllSchemasOfConnection`, sonraki prepare okur); malloc-3.35 | main.c sqlite3RollbackAll, prepare.c |
+| d2018363 | ATTACH'ta salt-okunur yeniden deneme kaldirildi (VFS'in isi); pagerfault-3-cantopen-transient.5; kullanilmayan `explicit_mode` alani silindi | os_unix.c:6707 |
+| 12d46a47 | TEMP veritabani: ERROR'dan cikan pager'in acik gunlugu bir sonraki SharedLock'ta geri oynatilir (`temp_journal_replay_pending`); `set_page_size` once ayirir (NOMEM'de hicbir sey degismez). pagerfault-10a/10b, tempfault-2/3 integrity, vacuum3-malloc-1 | pager.c:1970-1978, 5361-5447, sqlite3PagerSetPagesize |
+| a7bf59cc | `sqlite3_open16/open` NOMEM'de handle yok ("0"); malloc-17.0 | main.c openDatabase opendb_out |
+| (sonraki) | savepoint geri oynatmada yazma hatasi sayfa referansini birakir (pagerfault-11-full, tempfault-3-full) | pager.c:2532-2556 |
+| (sonraki) | WAL cercevesi tek `read` (recovery ve walBeginShmUnreliable) | wal.c:1544 |
+| (sonraki) | Tam kosuda bulunan gerileme: fts5aa-*-14.2 (6 alt test). ROLLBACK'ten sonra sema bos kaliyordu ve modulun ic SQL'i (`run_module_statement_once`) ile modul blob'u (`module_blob::locate`) sema okumuyordu; ikisi de C'deki gibi once `sqlite3ReadSchema` yapar | build.c:430-434, prepare.c:459-478 |
+
+misc7 1141->1140: `misc7-1-misuse` artik calismiyor, cunku `clang_sanitize_address` C gibi 1 donuyor
+(ENABLE_MISUSE yok; test1.c:350). C'de de calismaz; gerileme degil. e_fkey 930, select7 24, sort2 10 ayni neden.
+
+## 2. Su anki durum
+Dogrulama (ref-y-full4, d29 ile karsilastirma, fts5aa duzeltmesinden ONCE kosuldu):
+- Tam Tcl: d29'dan kotu dosyalar: fts5aa (duzeltildi, 1426/1426), capi3c (291/292 -> 289/290; capi3c-14.1 d29'da da dusuyordu, ENABLE_MISUSE atlamasi),
+  e_fkey 940->930, select7 26->24, sort2 12->10 (misc7 ile ayni neden: clang_sanitize_address), windowfault 443->438 ve unionvtabfault 26->24
+  (C'nin gercek malloc_common.tcl'i artik kosuyor, faultsim alt test sayilari degisti; unionvtabfault d29'da da dusuyordu).
+- CLI betikleri 27/27 d29 ile ayni. `cargo test --workspace`: d29 ile ayni 61 basarisiz ad, yeni yok.
+- Calistirilmayanlar: duzeltmeden sonra tam Tcl kosusu yeniden yapilmadi (yalniz fts5aa, fts5ab, rollback, schema, capi3c, vtabF, tkt-5d863f876e).
+
+## 3. Yarim is / kalan
+1. walfault ioerr blok farki: WAL kurtarma okumasi C ile ayni (strace). Kalan fark: WAL modunda `begin_read_under_shared_lock`
+   sayfa 1 basligini ayrica 100 bayt `read_frame` ile okuyor (lib.rs ~4366), C yalnizca `sqlite3PagerGet(1)` yapar (fazla
+   simule I/O okumasi). Ayrica xShmLock: port 120,121,122'yi ayri cagirir, C 121-122'yi tek aralik (walLockExclusive n=2).
+2. misc7 C'ye gore 57 alt test eksik (c_realloc_test, c_collation_test komutlari yok, misc7-8 OOM beklentisi).
+3. WAL modunda OOM bloklari (kapsam, bellek-sayi).
