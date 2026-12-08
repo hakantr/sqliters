@@ -325,6 +325,7 @@ impl Backup {
         }
         // `rc = p->rc` (backup.c:339): a failed `backupUpdate()` is the result of this step
         if let Some(error) = self.link.error.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            self.last_step_error = Some(error.clone());
             self.fatal_error = Some(error);
         }
         if let Some(ref err) = self.fatal_error {
@@ -816,7 +817,9 @@ impl Backup {
         let _ = self.fatal_error.take();
         // `rc = (p->rc==SQLITE_DONE) ? SQLITE_OK : p->rc;`: the result of the last step when
         // that step failed (SQLITE_BUSY and SQLITE_LOCKED included).
-        match self.last_step_error.take() {
+        // (a `backupUpdate()` failure no step has reported yet is `p->rc` as well)
+        let update_error = self.link.error.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match self.last_step_error.take().or(update_error) {
             Some(err) => Err(err),
             None => Ok(()),
         }
