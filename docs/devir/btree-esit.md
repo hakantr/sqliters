@@ -1004,3 +1004,35 @@ Uygulayacak ajanın ilk işi: `docs/tasarim/shared-cache.md` D1; `harness.rs`'te
   (b) iki yükleyicinin varlığı (eski `schema.rs` ve C portu `build_tab.rs::sqlite3_init_one`); ilk yükleme eski olanla, ALTER yeniden yüklemesi C portuyla (`run_init_check`).
 - AÇIK KOŞU: `ref-s-biobase` (backup_ioerr, bin-base = adım 5 geri alınmış, TIMEOUT=3000) devir anında hâlâ çalışıyor (Bash arka plan görevi, `target/c-ref-runs/ref-s-biobase/`). Beklenen: 67605 (= bin2 ile aynı; adım 5 backup_ioerr'i etkilemez, hedef sayfa <= kaynak). Farklıysa adım 5 ile ilgilidir. Koordinatör sonucu `head -n 1 target/c-ref-runs/ref-s-biobase/sqlite__test__backup_ioerr.test.txt` ile okur.
 - SONUÇ `ref-s-biobase` (adım 5 geri alınmış, bin-base): backup_ioerr **68505**/68505. Yani 900 alt test düşüşü ADIM 5'TEN GELİYOR (67605); önceki "birleştirmeden" tahmini ve "pgsz_src<pgsz_dest çalışmıyor" gerekçesi YANLIŞ (kaynak sayfa boyutu 4096 olmayabilir ya da başka bir dal etkilendi). Hepsi geçiyor, C 81376; fark C'den uzaklaştı. İlk iş: adım 5'in hangi iError dizisini kısalttığını bulmak (iTest başına iError üst sınırı, C: 2:784 3:2416 4:459 5:909 6:786 7:1538 8:787 9:2432 10:793 11:1464 12:793 13:1540) ve C'nin PagerGet/Write/WriteList G/Ç sırasıyla karşılaştırmak.
+
+# 21. tur (backup G/Ç dizisi: backup_ioerr C 81376 / port 67605)
+
+Worktree `/home/hakan/github/sqliters-y13`, dal `btree-esit`. Ham sonuçlar scratch `ref-b/`, etiketler `ref-b-*`.
+
+## Yöntem
+`ops.tcl` (koordinatörün betiği, scratch `ref-b/ops.tcl`) ile her satır ölçüldü. Op-op iz: C tarafı gdb `watch sqlite3_io_error_pending` (komut betiği `ref-b/gdbc.cmd`, `bt 2`), port tarafı harness VFS'ine geçici `IOTRACE` yazdırması (COMMIT EDİLMEDİ). `ref-b/cmp.py` iki izi hizalar.
+
+## Bulunan farklar ve düzeltmeler
+1. Boş hedef step100 103/104: kilit baytı sayfasından (65) sonraki sayfa port'ta `backup_write_sequential_page` hızlı yolundan çıkıp `cache_put`a düşüyordu (sqlite3PagerGet/pagerStress yok). C backup.c:251-262 `backupOnePage` her hedef sayfa için `sqlite3PagerGet+Write` yapar, yalnız `iDest==PENDING_BYTE_PAGE` atlanır. Commit 204a0568.
+2. `upd` aşaması (+150 G/Ç): C, kaynak sayfa yazılırken `sqlite3BackupUpdate`->`backupUpdate`->`backupOnePage(p,iPage,aData,1)` (pager.c:4579 pager_write_pagelist, 2504 playback, 3303 WAL) ile hedefe hemen yazar; port yayın görüntülerini biriktirip sonraki `step`te kopyalıyordu (toplam aynı, zamanlama farklı: step5000 217 vs 68). Düzeltme: pager `BackupSink` özelliği (`BackupTracker.sink`), `publish_backup_page` hemen `sink.update` çağırır (`iPage<iNext` koşulu, `next_page`); core `BackupLink` hedef bağlantıya `ConnectionShared::with_inner_for_backup_update` ile girer (C backup.c:694 `sqlite3_mutex_enter(p->pDestDb->mutex)`), hatayı `p->rc` gibi saklar, sonraki `step` başında okunur. `publications` haritası silindi. `enter_dual`: ikinci kapıyı bekleyen iş parçacığı birinci kapıyı bırakıp bekler (kaynak yazarı hedefi beklerken ABBA olmasın).
+3. Hedef doluyken farklı sayfa boyutu (512/4096 satırları): port kaynak sayfaları `backup_raw_staging`de biriktirip bitişte tümünü kuruyordu; C her kaynak sayfayı hemen hedef sayfalara `PagerGet+PagerWrite+memcpy(min(nSrc,nDest))` ile yazar (backup.c:237-295). `backup_write_sequential_page` artık C'nin `iOff` döngüsüdür (farklı boyutlar dahil); `backup_finalize` yalnız meta/başlık, `pgszSrc<pgszDest` için nDestTruncate..nDstPage günlükleme (512-522) ve pending-byte kuyruk sayfaları (kaynak sayfaları çağıran okuyup verir: `backup_tail_pages`). `staging` silindi.
+4. `backupTruncateFile` (backup.c:300-310) yalnız `pgszSrc<pgszDest` için `size` + gerekirse `truncate`; diğerinde `commit_phase_one`da fazladan `size` çağrısı vardı: kaldırıldı. `pgszSrc<pgszDest` iken C `sqlite3PagerTruncateImage` çağırmaz, `Pager.dbSize` eski kalır: `commit_phase_one_inner`daki `db_size = page_count` o durumda atlanıyor (8 sayfa eksik yazılıyordu: 4096/dolu 1534 -> 1542).
+
+## Ölçüm (ops.tcl, step100/upd/step5000, hepsi C ile eşit)
+512/boş 104/723/791; 512/dolu 1108/1881/2443; 1024/boş 104/731/800; 1024/dolu 553/1165/1457; 4096/boş 104/729/797; 4096/dolu 128/627/1542.
+
+5. Başarısız `backupUpdate` (hedef G/Ç hatası) `p->rc` gibi sonraki `step`e döner ve `finish` bildirir (backup.c:677-701); önceden finish OK dönüyordu (backup_ioerr .14/.15, 638 alt test). Commit sonrası kimliği: son commit.
+6. `pcache_fetch_stress`: C pcache.c:451 `eCreate==2` ise 0 (pager.c:5646 NOMEM). Commit a7b67d4e (koordinatör isteği).
+
+## 21. tur: doğrulama
+- backup_ioerr tek başına (`ref-b-bio2`, TIMEOUT=3000): 81376/81376 geçti (C 81376; önceki 67605).
+- Tcl `ref-b-t5` (1329 dosya, son ikili `bin4`; `ref-b-t3` ile özdeş) koord-r43.tsv'ye göre: fark yalnız (a) vacuum3 3010->3006 (hepsi geçiyor, bellek-sayi); (b) fts5fault3/7/8/B/E/F/G/H, fts5interrupt, pagerfault 2816->2819, temptrigfault 85->86, walfault 366->365 alt test toplamları (hepsi geçiyor; `ref-b-t4` bin2 [eCreate düzeltmesiz] aynı fts5 sayıları, yani çoğu önceki turların/başka dalların etkisi, baz tsv eski); (c) capi3c 288->291 (capi3c-10-1..3 kapandı; eCreate düzeltmesinden), (d) fuzzerfault 60->59/75: yeni düşen `fuzzerfault-2-oom-transient.2` (aynı dosyada 15 eski oom düşüşü; eCreate==2 düzeltmesiyle ortaya çıktı, harness'in oom enjeksiyonu yetenek dalında; incelenmedi).
+- CLI betikleri `ref-b-sql`: koord-r43-sql ile özdeş, yalnız misc001.sql "2 hata"dan "1 hata"ya.
+- cargo test --workspace (son kod değişikliğinden sonra, `cargo2.log`): 61 düşen ad = koord-r45-cargo-fails.txt, değişiklik yok.
+- Çalıştırılmayanlar: fts3rnd, fts5aj, fuzz4, fuzz.test, speed2 ve ~210 uzun dosya (listb'den 1329'a indirildi: d28 süresi <=6 sn + backup/ioerr/pager/wal/... ailesi); mallocB/altermalloc (eCreate düzeltmesinin hedefi, yetenek dalı koşturacak).
+
+## Kapsam bulguları / kalan
+1. fuzzerfault-2-oom-transient.2 (yukarıda): eCreate düzeltmesi sonrası C ile karşılaştırılmalı.
+2. Ayrı iki durum hâlâ eski izleme (dirty_pages, `all_dirty`, `needs_restart`, `external_change`) ile; C'de `sqlite3BackupRestart` pager_reset'te anında `iNext=1` yapar, port bayrağı sonraki step'te işler (G/Ç farkı yok, zamanlama farkı).
+3. WAL/memdb/temp kaynaklarında `sqlite3BackupUpdate` hâlâ sonraki step'te yeniden kopya (publication yolu yalnız rollback adlandırılmış dosya); C pagerWalFrames:3303 hemen günceller.
+4. İzleme betikleri scratch'te (`ref-b/gdbc.cmd`, `norm.py`, `cmp.py`); harness'e geçici IOTRACE yamaları commit edilmedi.

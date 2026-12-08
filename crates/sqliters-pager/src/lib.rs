@@ -8,7 +8,7 @@ mod pcache;
 pub mod super_journal;
 pub mod wal;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -268,6 +268,8 @@ struct PendingByteCopy {
 /// active (`sqlite3_backup` in `sqlite/src/backup.c`).
 #[derive(Debug, Default)]
 pub struct BackupTracker {
+    /// The destination of this backup, called where C calls `sqlite3BackupUpdate()`.
+    pub sink: Option<Arc<dyn BackupSink>>,
     /// Page numbers modified on the source connection since the last backup step.
     pub dirty_pages: BTreeSet<Pgno>,
     /// Set where C calls `sqlite3BackupRestart()`: the source pager was reset (an external
@@ -287,11 +289,18 @@ pub struct BackupTracker {
     pub last_self_wal: Option<(u32, u32, u32)>,
 }
 
+/// `backupUpdate()` (backup.c:677-701) as seen from the source pager: the destination of one
+/// backup. `update` is called with the data just written for page `pgno` of the source (the
+/// callers are the `sqlite3BackupUpdate()` sites of pager.c: `pager_write_pagelist`,
+/// `pager_playback_one_page`, `pagerWalFrames`); the destination reacts to pages `< iNext`.
+pub trait BackupSink: std::fmt::Debug + Send + Sync {
+    fn update(&self, pgno: Pgno, data: &[u8]);
+}
+
 struct BackupAttachment {
     tracker: Arc<Mutex<BackupTracker>>,
     // None keeps the legacy dirty-page notifications for callers of attach_backup_tracker.
     next_page: Option<Pgno>,
-    publications: BTreeMap<Pgno, Arc<[u8]>>,
 }
 
 #[inline]
@@ -535,7 +544,6 @@ pub struct Pager {
     sp_slot_pool: Vec<SubsavepointSlot>,
     sp_page_buf_pool: Vec<Vec<u8>>,
     backup_trackers: Vec<BackupAttachment>,
-    backup_raw_staging: Option<BTreeMap<Pgno, Vec<u8>>>,
     /// `mxPgno`: a page beyond it is not fetched (`getPageNormal`: SQLITE_FULL). Set by the
     /// port of C's VDBE for the statements it runs (`PRAGMA max_page_count`); the core's
     /// executor checks the page count after its writes instead.
@@ -873,7 +881,6 @@ impl Pager {
             sp_slot_pool: Vec::new(),
             sp_page_buf_pool: Vec::new(),
             backup_trackers: Vec::new(),
-            backup_raw_staging: None,
             full_fsync: false,
             checkpoint_full_fsync: false,
             mmap_limit: 0,
@@ -1187,7 +1194,6 @@ impl Pager {
             self.backup_trackers.push(BackupAttachment {
                 tracker,
                 next_page: None,
-                publications: BTreeMap::new(),
             });
         }
     }
@@ -1210,19 +1216,7 @@ impl Pager {
             .find(|entry| Arc::ptr_eq(&entry.tracker, tracker))
         {
             entry.next_page = Some(next_page);
-            entry.publications.clear();
         }
-    }
-
-    /// Images physically written since this backup last advanced.
-    #[doc(hidden)]
-    pub fn backup_publications(
-        &self,
-        tracker: &Arc<Mutex<BackupTracker>>,
-    ) -> Option<&BTreeMap<Pgno, Arc<[u8]>>> {
-        self.backup_trackers.iter()
-            .find(|entry| Arc::ptr_eq(&entry.tracker, tracker))
-            .map(|entry| &entry.publications)
     }
 
     fn tracks_backup_publications(&self) -> bool {
@@ -1234,16 +1228,20 @@ impl Pager {
     }
 
     // sqlite3BackupUpdate() takes the exact write image, and backupUpdate() only uses it for
-    // pages already copied by that backup. DONT_WRITE may leave a newer image in the cache.
+    // pages already copied by that backup (`iPage<p->iNext`, backup.c:688): the destination
+    // writes the page at once, in the middle of the source pager's own write.
     fn publish_backup_page(entries: &mut [BackupAttachment], pgno: Pgno, data: &[u8]) {
-        let mut image = None;
         for entry in entries {
             if entry.next_page.is_some_and(|next_page| pgno < next_page) {
-                let image = image.get_or_insert_with(|| Arc::<[u8]>::from(data));
-                entry.publications.insert(pgno, Arc::clone(image));
-                let mut guard = entry.tracker.lock().unwrap_or_else(|e| e.into_inner());
-                guard.dirty_pages.remove(&pgno);
-                guard.generation = guard.generation.wrapping_add(1);
+                let sink = {
+                    let mut guard = entry.tracker.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.dirty_pages.remove(&pgno);
+                    guard.generation = guard.generation.wrapping_add(1);
+                    guard.sink.clone()
+                };
+                if let Some(sink) = sink {
+                    sink.update(pgno, data);
+                }
             }
         }
     }
@@ -1255,7 +1253,6 @@ impl Pager {
             if tracks_publications && entry.next_page.is_some() {
                 continue;
             }
-            entry.publications.remove(&pgno);
             let mut guard = entry.tracker.lock().unwrap_or_else(|e| e.into_inner());
             guard.dirty_pages.insert(pgno);
             guard.generation = guard.generation.wrapping_add(1);
@@ -1265,7 +1262,6 @@ impl Pager {
     #[inline]
     fn notify_backup_restart(&mut self) {
         for entry in &mut self.backup_trackers {
-            entry.publications.clear();
             if entry.next_page.is_some() {
                 entry.next_page = Some(1);
             }
@@ -1291,7 +1287,6 @@ impl Pager {
             if physical_truncation && entry.next_page.is_some() {
                 continue;
             }
-            entry.publications.clear();
             let mut guard = entry.tracker.lock().unwrap_or_else(|e| e.into_inner());
             guard.all_dirty = true;
             guard.generation = guard.generation.wrapping_add(1);
@@ -1445,7 +1440,6 @@ impl Pager {
         self.next_page_size = None;
         self.pending_byte_copy = None;
         self.staged_raw_copy = false;
-        self.backup_raw_staging = None;
         self.set_super = false;
         self.notify_backup_restart();
         // A deserialized image is a new database (C opens a new b-tree for it).
@@ -2353,6 +2347,10 @@ impl Pager {
     #[cold]
     #[allow(unexpected_cfgs)]
     fn pcache_fetch_stress(&mut self, pgno: Pgno) -> Result<u32> {
+        // "if( pCache->eCreate==2 ) return 0;" (pcache.c:451): pager.c:5646-5650 makes it SQLITE_NOMEM
+        if self.cache.e_create() == 2 {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         if i64::from(self.cache.pagecount()) > i64::from(self.cache.sz_spill()) {
             let victim = self.cache.stress_victim();
             #[cfg(sqliters_dtrace)]
@@ -4584,7 +4582,6 @@ impl Pager {
         self.commit_phase_one_done = false;
         self.pending_byte_copy = None;
         self.staged_raw_copy = false;
-        self.backup_raw_staging = None;
 
         self.set_state(TransactionState::Write);
         if savepoint_depth == 0 {
@@ -5530,7 +5527,6 @@ impl Pager {
 
     /// Clears any staged cross-page-size backup pages when a backup restarts from Page 1.
     pub fn backup_reset_raw_staging(&mut self) {
-        self.backup_raw_staging = None;
         self.pending_byte_copy = None;
     }
 
@@ -5561,12 +5557,10 @@ impl Pager {
         self.ensure_journal_started()?;
 
         if pgsz_src != pgsz_dest {
-            self.backup_raw_staging
-                .get_or_insert_with(BTreeMap::new)
-                .insert(s_pgno, src_page_bytes.to_vec());
-            self.cache_modified = true;
-            self.commit_phase_one_done = false;
-            return Ok(());
+            // (backupOnePage() of a destination of another page size is backup_write_sequential_page)
+            return Err(SqliteError::readonly(
+                "destination database cannot take pages of another size here",
+            ));
         }
 
         let dest_lock_pg = self.lock_byte_page();
@@ -5596,7 +5590,9 @@ impl Pager {
         Ok(())
     }
 
-    /// Copies a new sequential source page through the rollback destination page cache.
+    /// `backupOnePage()` (backup.c:237-295) for a rollback destination: the destination pages the
+    /// source page spans are fetched (`sqlite3PagerGet`), made writable (`sqlite3PagerWrite`) and
+    /// receive `min(nSrcPgsz, nDestPgsz)` bytes of the source page.
     #[doc(hidden)]
     pub fn backup_write_sequential_page(
         &mut self,
@@ -5604,13 +5600,14 @@ impl Pager {
         source_page_size: u32,
         bytes: &[u8],
     ) -> Result<()> {
+        let pgsz_dest = self.tx_orig_header.page_size;
+        let same_size = source_page_size == pgsz_dest;
         if self.db_kind != DatabaseKind::NamedDisk
             || self.uses_temp_file_semantics()
             || self.is_wal_mode()
-            || !matches!(self.journal_mode, JournalMode::Delete | JournalMode::Persist | JournalMode::Truncate)
-            || source_page_size != self.tx_orig_header.page_size
-            || pgno > self.page_count.saturating_add(1)
-            || pgno == self.lock_byte_page()
+            || (same_size
+                && !matches!(self.journal_mode, JournalMode::Delete | JournalMode::Persist | JournalMode::Truncate))
+            || (same_size && pgno == self.lock_byte_page())
         {
             return self.backup_write_page(pgno, source_page_size, bytes);
         }
@@ -5624,24 +5621,43 @@ impl Pager {
             return Err(SqliteError::readonly("destination database is read-only"));
         }
 
-        // Acquire before publishing the larger image, so pager_get returns a zeroed new page.
-        let slot = self.pager_get(pgno, false)?;
-        let old_count = self.page_count;
-        let old_header_count = self.header.database_size_pages;
-        if pgno > old_count {
-            self.page_count = pgno;
-            self.header.database_size_pages = pgno;
-            self.tx_journaled.grow_to(pgno);
+        let dest_lock_pg = self.lock_byte_page();
+        let n_src = u64::from(source_page_size);
+        let n_dest = u64::from(pgsz_dest);
+        let n_copy = n_src.min(n_dest) as usize;
+        let i_end = u64::from(pgno) * n_src;
+        // "for(iOff=iEnd-(i64)nSrcPgsz; rc==SQLITE_OK && iOff<iEnd; iOff+=nDestPgsz)"
+        let mut i_off = i_end - n_src;
+        while i_off < i_end {
+            let cur_off = i_off;
+            i_off += n_dest;
+            let i_dest = (cur_off / n_dest) as Pgno + 1;
+            if i_dest == dest_lock_pg {
+                continue;
+            }
+            // Acquire before publishing the larger image, so pager_get returns a zeroed new page.
+            let slot = self.pager_get(i_dest, false)?;
+            let old_count = self.page_count;
+            let old_header_count = self.header.database_size_pages;
+            if i_dest > old_count {
+                self.page_count = i_dest;
+                self.header.database_size_pages = i_dest;
+                self.tx_journaled.grow_to(i_dest);
+            }
+            let written = self.mark_page_writable(i_dest).map(|writable| {
+                let out = (cur_off % n_dest) as usize;
+                let inn = (cur_off % n_src) as usize;
+                self.cache.entry_data_mut(writable)[out..out + n_copy]
+                    .copy_from_slice(&bytes[inn..inn + n_copy]);
+            });
+            self.cache.release(slot);
+            if let Err(error) = written {
+                self.page_count = old_count;
+                self.header.database_size_pages = old_header_count;
+                return Err(error);
+            }
         }
-        let written = self.mark_page_writable(pgno).map(|writable| {
-            self.cache.entry_data_mut(writable).copy_from_slice(bytes);
-        });
-        self.cache.release(slot);
-        if written.is_err() {
-            self.page_count = old_count;
-            self.header.database_size_pages = old_header_count;
-        }
-        written
+        Ok(())
     }
 
     /// Finalizes the destination database image at the end of [`Backup::step`] when all source
@@ -5651,6 +5667,7 @@ impl Pager {
         raw_src_pages: Pgno,
         src_hdr: &DatabaseHeader,
         src_auto_vacuum: AutoVacuumMode,
+        tail_pages: &[(Pgno, Vec<u8>)],
     ) -> Result<()> {
         self.ensure_not_closed()?;
         if self.state != TransactionState::Write {
@@ -5760,132 +5777,59 @@ impl Pager {
             self.cache_modified = true;
             self.commit_phase_one_done = false;
             self.pending_byte_copy = None;
-            self.backup_raw_staging = None;
-            self.staged_raw_copy = true;
+                self.staged_raw_copy = true;
             self.next_page_size = None;
             self.notify_backup_all_dirty();
             return Ok(());
         }
 
-        // `pgsz_src != pgsz_dest`: journal all existing destination pages in `pgsz_dest` geometry
-        // and assemble the destination cache + `PendingByteCopy` from `self.backup_raw_staging`.
-        let staged = self.backup_raw_staging.take().unwrap_or_default();
-        let src_lock_pg = self.lock_geometry.lock_byte_page(pgsz_src);
-        let get_staged_src_page = |s_pgno: Pgno| -> Vec<u8> {
-            if s_pgno == 1 {
-                let mut p1 = if raw_src_pages == 0 {
-                    let mut buf = vec![0u8; pgsz_src as usize];
-                    buf[100] = 0x0d;
-                    let usable = patched_hdr.usable_size();
-                    let content_start: u16 = if usable == 65_536 { 0 } else { usable as u16 };
-                    buf[105..107].copy_from_slice(&content_start.to_be_bytes());
-                    buf
-                } else {
-                    staged
-                        .get(&1)
-                        .cloned()
-                        .unwrap_or_else(|| vec![0u8; pgsz_src as usize])
-                };
-                patched_hdr.write_into(&mut p1[0..DB_HEADER_SIZE]);
-                p1
-            } else if s_pgno == src_lock_pg || s_pgno > raw_src_pages {
-                vec![0u8; pgsz_src as usize]
-            } else {
-                staged
-                    .get(&s_pgno)
-                    .cloned()
-                    .unwrap_or_else(|| vec![0u8; pgsz_src as usize])
-            }
-        };
-
+        // `pgsz_src != pgsz_dest` (backup.c:480-566): the source pages were copied into the
+        // destination pages by backupOnePage() as the steps went (`backup_write_sequential_page`).
         let dest_lock_pg = self.lock_geometry.lock_byte_page(pgsz_dest);
         let total_bytes = u64::from(n_src_pages) * u64::from(pgsz_src);
         let mut n_dest_pages = total_bytes.div_ceil(u64::from(pgsz_dest)) as Pgno;
         if n_dest_pages == dest_lock_pg {
             n_dest_pages = n_dest_pages.saturating_sub(1);
         }
-        // backup.c:backupOnePage(): "sqlite3PagerWrite(pDestPg)" journals the destination pages
-        // the copy overwrites, iDest = iOff/nDestPgsz+1 over the extent of the source; the pages
-        // of the old image past the new end are not journalled (the file is cut back by
-        // sqlite3PagerTruncateImage() once the journal is synced).
-        // `pgszSrc<pgszDest`: every page past nDestTruncate is journalled before the file is cut
-        // (backup.c:512-522).
-        let journal_upto = if pgsz_src < pgsz_dest { self.page_count } else { self.page_count.min(n_dest_pages) };
-        let mut new_cache: Vec<(Pgno, Vec<u8>)> = Vec::with_capacity(n_dest_pages as usize);
-        for d_pgno in 1..=n_dest_pages {
-            if d_pgno == dest_lock_pg {
-                continue;
-            }
-            let d_off = u64::from(d_pgno - 1) * u64::from(pgsz_dest);
-            let mut d_buf = vec![0u8; pgsz_dest as usize];
-            if pgsz_src > pgsz_dest {
-                let s_pgno = (d_off / u64::from(pgsz_src)) as Pgno + 1;
-                let slice_off = (d_off % u64::from(pgsz_src)) as usize;
-                let s_buf = get_staged_src_page(s_pgno);
-                d_buf.copy_from_slice(&s_buf[slice_off..slice_off + pgsz_dest as usize]);
-            } else {
-                let ratio = pgsz_dest / pgsz_src;
-                for k in 0..ratio {
-                    let sub_off = d_off + u64::from(k) * u64::from(pgsz_src);
-                    if sub_off >= total_bytes {
-                        break;
-                    }
-                    let s_pgno = (sub_off / u64::from(pgsz_src)) as Pgno + 1;
-                    let s_buf = get_staged_src_page(s_pgno);
-                    let dst_start = (k * pgsz_src) as usize;
-                    d_buf[dst_start..dst_start + pgsz_src as usize].copy_from_slice(&s_buf);
+        if raw_src_pages == 0 {
+            // `sqlite3BtreeNewDb(p->pDest)`: the one page of the empty source
+            let mut buf = vec![0u8; pgsz_src as usize];
+            buf[100] = 0x0d;
+            let usable = patched_hdr.usable_size();
+            let content_start: u16 = if usable == 65_536 { 0 } else { usable as u16 };
+            buf[105..107].copy_from_slice(&content_start.to_be_bytes());
+            self.backup_write_sequential_page(1, pgsz_src, &buf)?;
+        }
+        // (`sqlite3BtreeUpdateMeta` and the commit stamp the file header of page 1)
+        let p1_slot = self.mark_page_writable(1)?;
+        patched_hdr.write_into(&mut self.cache.entry_data_mut(p1_slot)[0..DB_HEADER_SIZE]);
+
+        // `pgszSrc<pgszDest` (backup.c:512-522): every page past nDestTruncate is journalled before
+        // the file is cut ("sqlite3PagerGet + sqlite3PagerWrite")
+        if pgsz_src < pgsz_dest {
+            for pgno in n_dest_pages..=self.page_count {
+                if pgno != dest_lock_pg && pgno >= 1 {
+                    self.mark_page_writable(pgno)?;
                 }
             }
-            new_cache.push((d_pgno, d_buf));
         }
-
         let pb_off = self.lock_geometry.pending_byte_offset();
         let tail_start = pb_off + u64::from(pgsz_src);
         let tail_end = (pb_off + u64::from(pgsz_dest)).min(total_bytes);
         let post_pending_tail = if pgsz_src < pgsz_dest && tail_start < tail_end {
             let mut tail_bytes = Vec::with_capacity((tail_end - tail_start) as usize);
-            let mut off = tail_start;
-            while off < tail_end {
-                let s_pgno = (off / u64::from(pgsz_src)) as Pgno + 1;
-                let s_buf = get_staged_src_page(s_pgno);
-                tail_bytes.extend_from_slice(&s_buf);
-                off += u64::from(pgsz_src);
+            for (_, bytes) in tail_pages {
+                tail_bytes.extend_from_slice(bytes);
             }
             Some((tail_start, tail_bytes))
         } else {
             None
         };
 
-        // backupOnePage(): each destination page is fetched, made writable (its old content is
-        // journalled) and then receives the new content, so a page the cache writes out in
-        // between is written once, with its new content.
-        let mut new_cache = new_cache.into_iter().peekable();
-        // (the image is as large as the larger of the two while the pages are put: a page the
-        // cache writes out in between is inside the file image)
-        self.page_count = self.page_count.max(n_dest_pages);
-        for pgno in 1..=journal_upto.max(n_dest_pages) {
-            if pgno == dest_lock_pg {
-                continue;
-            }
-            if pgno <= journal_upto {
-                self.mark_page_writable(pgno)?;
-            }
-            if new_cache.peek().is_some_and(|(pg, _)| *pg == pgno) {
-                let (pg, buf) = new_cache.next().unwrap();
-                self.cache_put(pg, buf, true)?;
-            }
-        }
         // (the old pages past the new end were journalled and stay out of the new image)
         // (`pgszSrc<pgszDest`, backup.c:512-522: those pages stay dirty with their old content,
         // `sqlite3PagerWrite` only, and `sqlite3PagerCommitPhaseOne` writes them back through
         // pager_write_pagelist while `Pager.dbSize` is still the old size)
-        if pgsz_src >= pgsz_dest {
-            for pgno in (n_dest_pages + 1)..=journal_upto {
-                if pgno != dest_lock_pg {
-                    self.cache_drop(pgno);
-                }
-            }
-        }
         self.page_count = n_dest_pages;
         self.tx_journaled
             .grow_to(self.tx_orig_page_count.max(n_dest_pages));
@@ -5901,6 +5845,25 @@ impl Pager {
         self.commit_phase_one_done = false;
         self.notify_backup_all_dirty();
         Ok(())
+    }
+
+    /// The source pages `backup_finalize` needs for the bytes between the pending-byte page and
+    /// the end of the destination page it falls in (`pgszSrc<pgszDest`, backup.c:524-541).
+    pub fn backup_tail_pages(&self, pgsz_src: u32, n_src_pages: Pgno) -> Vec<Pgno> {
+        let pgsz_dest = self.tx_orig_header.page_size;
+        let mut pages = Vec::new();
+        if pgsz_src >= pgsz_dest || pgsz_src == 0 {
+            return pages;
+        }
+        let total_bytes = u64::from(n_src_pages.max(1)) * u64::from(pgsz_src);
+        let pb_off = self.lock_geometry.pending_byte_offset();
+        let mut off = pb_off + u64::from(pgsz_src);
+        let end = (pb_off + u64::from(pgsz_dest)).min(total_bytes);
+        while off < end {
+            pages.push((off / u64::from(pgsz_src)) as Pgno + 1);
+            off += u64::from(pgsz_src);
+        }
+        pages
     }
 
     /// Commits the active write transaction (or releases read lock if in read transaction),
@@ -6071,7 +6034,6 @@ impl Pager {
         self.commit_phase_one_done = false;
         self.pending_byte_copy = None;
         self.staged_raw_copy = false;
-        self.backup_raw_staging = None;
         self.tx_journaled.clear_all();
         self.release_all_savepoints();
         self.notify_backup_restart();
@@ -6295,7 +6257,11 @@ impl Pager {
 
         self.release_transient();
         // (`sqlite3BtreeCommitPhaseOne`: "if( pBt->bDoTruncate ) sqlite3PagerTruncateImage(..)")
-        self.db_size = self.page_count;
+        // A backup into a larger page size does not call sqlite3PagerTruncateImage()
+        // (backup.c:512-546): `Pager.dbSize` stays the size the journalled pages made it.
+        if !self.pending_byte_copy.as_ref().is_some_and(|pending| pending.early_truncate) {
+            self.db_size = self.page_count;
+        }
         let lock_byte_pgno = self.lock_byte_page();
         if self.db_kind == DatabaseKind::PrivateTemporary && !self.is_memdb_backing
             && (!self.cache_modified || self.file.is_none() || self.cache.percent_dirty() < 25)
@@ -6373,10 +6339,16 @@ impl Pager {
                         self.db_file()?.write_at(chunk, tail_off + (i * pgsz_src) as u64)?;
                     }
                 }
-                let target_size = pending.raw_byte_size;
-                let cur = self.db_file()?.file_size()?;
-                if cur < target_size || (cur > target_size && pending.early_truncate) {
-                    self.db_file()?.truncate(target_size)?;
+                // `backupTruncateFile()` (backup.c:300-310, pgszSrc<pgszDest only): "rc = sqlite3OsFileSize(pFile,
+                // &sz); if( rc==SQLITE_OK && sz>iSize ) rc = sqlite3OsTruncate(pFile, iSize)". With
+                // pgszSrc>=pgszDest C calls sqlite3PagerTruncateImage(); the file is cut by
+                // pager_truncate() when the transaction ends.
+                if pending.early_truncate {
+                    let target_size = pending.raw_byte_size;
+                    let cur = self.db_file()?.file_size()?;
+                    if cur > target_size {
+                        self.db_file()?.truncate(target_size)?;
+                    }
                 }
             } else {
                 // "If the file on disk is smaller than the database image, use pager_truncate
@@ -6594,8 +6566,7 @@ impl Pager {
                     self.journal_started_in_tx = false;
                     self.pending_byte_copy = None;
                     self.staged_raw_copy = false;
-                    self.backup_raw_staging = None;
-                    self.tx_journaled.clear_all();
+                                self.tx_journaled.clear_all();
                     self.release_all_savepoints();
                     self.header_loaded = true;
                     self.page_size_fixed = self.page_count > 0;
@@ -6767,7 +6738,6 @@ impl Pager {
         }
         self.set_super = false;
         self.staged_raw_copy = false;
-        self.backup_raw_staging = None;
         self.commit_phase_one_done = false;
         self.db_file_modified = false;
         self.cache_modified = false;
@@ -6917,8 +6887,7 @@ impl Pager {
                     self.journal_started_in_tx = false;
                     self.pending_byte_copy = None;
                     self.staged_raw_copy = false;
-                    self.backup_raw_staging = None;
-                    self.release_all_savepoints();
+                                self.release_all_savepoints();
                     if wal_tx_changed_pages {
                         self.notify_backup_restart();
                     }
@@ -7051,8 +7020,7 @@ impl Pager {
                 self.change_counter_bumped = false;
                 self.pending_byte_copy = None;
                 self.staged_raw_copy = false;
-                self.backup_raw_staging = None;
-                self.release_all_savepoints();
+                        self.release_all_savepoints();
                 // C plays the rollback journal back page by page and feeds each restored page
                 // to `sqlite3BackupUpdate()` (`pager_playback_one_page`); a backup is not
                 // restarted. The physical playback above publishes the restored images.
@@ -7146,7 +7114,6 @@ impl Pager {
         self.change_counter_bumped = false;
         self.pending_byte_copy = None;
         self.staged_raw_copy = false;
-        self.backup_raw_staging = None;
         self.tx_journaled.clear_all();
         self.release_all_savepoints();
         self.notify_backup_restart();
@@ -7490,7 +7457,6 @@ impl Pager {
         self.commit_phase_one_done = false;
         self.pending_byte_copy = None;
         self.staged_raw_copy = false;
-        self.backup_raw_staging = None;
         self.release_transient();
 
         let wal = self.use_wal();
