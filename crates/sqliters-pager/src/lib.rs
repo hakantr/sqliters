@@ -2353,6 +2353,10 @@ impl Pager {
     #[cold]
     #[allow(unexpected_cfgs)]
     fn pcache_fetch_stress(&mut self, pgno: Pgno) -> Result<u32> {
+        // "if( pCache->eCreate==2 ) return 0;" (pcache.c:451): pager.c:5646-5650 makes it SQLITE_NOMEM
+        if self.cache.e_create() == 2 {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         if i64::from(self.cache.pagecount()) > i64::from(self.cache.sz_spill()) {
             let victim = self.cache.stress_victim();
             #[cfg(sqliters_dtrace)]
