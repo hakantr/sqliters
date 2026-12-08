@@ -890,3 +890,12 @@ Neden yapılmadı: değişiklik pager'in rollback, savepoint, backup ve memdb yo
 5. `early_truncate` yazımını kirli sayfa yoluna çevir (`sqlite3PagerWrite` ile kirli, `CommitPhaseOne` yazar), `tx_preimages` ve `tx_journal_end` alanlarını sil, birim testlerini jfd üzerinden yeniden yaz.
 Risk noktaları (R38 analizi): senkron sınırı (`ioerr*`, `crash*`, `pagerfault*`), `db_file_modified`, sayfa 1 `dbFileVers` (değişim sayacı → backup/`PRAGMA data_version`), özel geçici veritabanı (`clear_writable`),
 memdb (`journal_mode=OFF` benzeri yol 7120+), backup yayınları (`backup_publications`). Tam doğrulama: listF + backup_ioerr (23 dk) + cargo pager birim testleri.
+
+## 18. tur: doğrulama ve kapsam bulguları
+- Tcl: ref-p9-a (list18, 111) ve ref-p9-f (listF, 1040 dosya, son ikili bin-p9c) koord-r38'e göre sayı farkı yok; tek fark backup_ioerr (listF'te 1500 sn zaman aşımı, ayrı koşuldu).
+  ref-p9-io (son ikili, TIMEOUT=3000): backup_ioerr **68505/68505 geçti** (önce 59503/69421). backup*.test (ref-p9-c) tabanla eşit (backup.test'in 4 eski düşüşü hariç).
+- CLI betikleri (ref-p9-sql): koord-r38-sql ile özdeş. cargo test --workspace (cargo-p9.log): tabana göre yeni ad yalnız `test_database_kind_named_private_temporary_and_memory_lifecycle`
+  (temp dosya açıkken var sanıyordu; C açıştan sonra siler; test C'ye çevrildi, 741a61ad); yeni gerileme yok, geçen/düşen eski ad farkı yok.
+- Kapsam bulgusu: backup_ioerr C'de 81376 alt test, port'ta 68505 (hepsi geçiyor): iError döngüsü `sqlite_io_error_pending<=0` ile bitiyor, yani port daha az G/Ç işlemi yapıyor
+  (G/Ç işlem sayısı C'den az). İlk 12 iError dizisi C ile aynı; sonraki farkın yeri belirlenmedi (sonraki tur: iError>12 için C ve port işlem dizisi izi).
+- Koşturulmadı: listF dışındaki ~200 dosya, d<N> tam denetimi, Y-56.
