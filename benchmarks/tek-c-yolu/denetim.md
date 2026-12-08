@@ -551,6 +551,6 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 
 ### Birleştirme doğrulaması: `paylasim` R50 (`d64e5042`, D2/D3)
 
-- Tam Tcl koşusu `koord-r50` (ikililer `r50-d64e504`): d29 ile dosya dosya aynı (eşit 1272 + pagerfault'un sınıf değişimi). Farklar yalnız pagerfault 2819 → 2824 (`cache=shared` satırları paylaşıyor, hepsi geçiyor) ve backup_ioerr zaman aşımı (tek başına 81376/81376, 3668 s).
+- Tam Tcl koşusu `koord-r50` (ikililer `r50-d64e504`): d29 ile dosya dosya aynı (eşit 1272: backup_ioerr'in zaman aşımı yüzünden d29'un 1273'ünden bir eksik). Farklar yalnız pagerfault 2819 → 2824 (`cache=shared` satırları paylaşıyor, hepsi geçiyor) ve backup_ioerr zaman aşımı (tek başına 81376/81376, 3668 s).
 - `cargo test` 61, d29 adları. CLI d29 ile aynı.
 - Birleştirildi (`81b239b`; `attach.rs` çakışması: salt-okunur yeniden deneme yok + paylaşım araması). Birleşik ağaç d30'da doğrulanacak.
