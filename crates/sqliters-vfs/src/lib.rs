@@ -4770,7 +4770,7 @@ impl Vfs for OsVfs {
 
         // fillInUnixFile(): a file without a name gets `nolockIoMethods`; the dot-file lock is
         // the name of the main database plus ".lock" (os_unix.c:6141-6180)
-        let style = if path.is_none() || !flags.contains(OpenFlags::MAIN_DB) { UnixLockStyle::None } else { self.style };
+        let style = if path.is_none() { UnixLockStyle::None } else { self.style };
         let dot_lock_path = (style == UnixLockStyle::Dotfile && flags.contains(OpenFlags::MAIN_DB))
             .then(|| {
                 let mut z = target_path.as_os_str().to_owned();
