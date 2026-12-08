@@ -125,3 +125,30 @@ mod tests {
         assert_eq!(translate_bytes(&[0x41, 0, 0xff], 2, 1), [0x41]);
     }
 }
+
+/// `sqlite3Utf8To8()` (utf.c:501, `SQLITE_TEST && SQLITE_DEBUG`): the string made well-formed
+/// UTF-8, each miscoded character (U+FFFD) removed. The translation stops at the first NUL of
+/// `input` and is aborted once the output is longer than the input read so far (`zOut<=zIn`).
+pub fn utf8_to_8(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() + 4);
+    let mut i = 0;
+    while i < input.len() && input[i] != 0 && out.len() <= i {
+        let mut c = u32::from(input[i]);
+        i += 1;
+        if c >= 0xc0 {
+            c = u32::from(TRANS1[(c - 0xc0) as usize]);
+            while i < input.len() && input[i] & 0xc0 == 0x80 {
+                c = (c << 6).wrapping_add(u32::from(input[i] & 0x3f));
+                i += 1;
+            }
+            // sqlite3Utf8Read(): trunk e034ece, Unicode Corrigendum #9
+            if c < 0x80 || c & 0xffff_f800 == 0xd800 {
+                c = 0xfffd;
+            }
+        }
+        if c != 0xfffd {
+            write_utf8(&mut out, c);
+        }
+    }
+    out
+}

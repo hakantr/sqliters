@@ -537,7 +537,7 @@ fn eval_scalar_function_plain(
     // then report the arity error).
     if matches!(
         upper.as_bytes().first(),
-        Some(b'C' | b'G' | b'H' | b'I' | b'L' | b'M' | b'O' | b'Q' | b'R' | b'S' | b'T' | b'U')
+        Some(b'C' | b'F' | b'G' | b'H' | b'I' | b'L' | b'M' | b'O' | b'Q' | b'R' | b'S' | b'T' | b'U')
     ) && let Some(r) = crate::func_c::eval(upper, args, ctx)
     {
         return r;
@@ -1222,6 +1222,8 @@ fn scalar_function_arity_with_flag(
         "TEST_ERROR" if enable_test_functions => Some((1, 2)),
         "TEST_PLAIN_ARG_SUBTYPE" if enable_test_functions => Some((1, 1)),
         "REPLACE" => Some((3, 3)),
+        // func.c:3521 `#ifdef SQLITE_DEBUG`
+        "FPDECODE" if sqliters_types::debug_enabled() => Some((3, 3)),
         "UNISTR" | "UNISTR_QUOTE" => Some((1, 1)),
         "CONCAT" => Some((1, usize::MAX)),
         "CONCAT_WS" => Some((2, usize::MAX)),

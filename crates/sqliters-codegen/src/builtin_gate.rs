@@ -14,6 +14,11 @@ const MATH_FUNCTIONS: [&str; 29] = [
 
 /// Whether the function of `BUILTIN_FUNCS` called `name` is in this build.
 pub fn builtin_func_enabled(name: &str) -> bool {
+    // func.c:3521 `#ifdef SQLITE_DEBUG`: fpdecode() (the other DEBUG-only functions, parseuri,
+    // oom, sqlite_filestat, sqlite_walstat, datedebug and json_parse, are not ported and are not in the table)
+    if name.eq_ignore_ascii_case("fpdecode") {
+        return sqliters_types::debug_enabled();
+    }
     sqliters_types::math_functions_enabled() || !MATH_FUNCTIONS.iter().any(|m| m.eq_ignore_ascii_case(name))
 }
 

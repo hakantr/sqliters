@@ -575,6 +575,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("fts3_test_tokenizer", "fts3_test_tokenizer"),
     ("sqlite3_drop_modules", "sqlite3_drop_modules"),
     ("read_fts3varint", "read_fts3varint"),
+    ("utf8_to_utf8", "utf8_to_utf8"),
     ("make_fts3record", "make_fts3record"),
     ("install_fts3_rank_function", "install_fts3_rank_function"),
     ("fts3_near_match", "fts3_near_match"),
@@ -747,6 +748,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("atomicwrite", false),
     ("bitvec_test", false),
     ("builtin_test", true),
+    ("debug", true),
     ("case_sensitive_like", false),
     ("casesensitivelike", false),
     ("codec", false),
@@ -4920,13 +4922,30 @@ fn dispatch_host_builtin(
             Ok("-1".to_string())
         }
         "noop_zero" => Ok("0".to_string()),
+        // test1.c:350 clang_sanitize_address: 1 for an AddressSanitizer build (never this one),
+        // and also 1 "if( getenv("ENABLE_MISUSE")==0 )": the misuse tests only run when asked.
+        "clang_sanitize_address" => Ok(if std::env::var_os("ENABLE_MISUSE").is_none() { "1" } else { "0" }.to_string()),
+        // test_hexio.c:306 utf8_to_utf8 HEX: sqlite3Utf8To8() of the bytes, as hex
+        "utf8_to_utf8" => {
+            if !sqliters_types::debug_enabled() {
+                return Err(TclControl::Error("[utf8_to_utf8] unavailable - SQLITE_DEBUG not defined".to_owned()));
+            }
+            let [hex] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} HEX\"")));
+            };
+            let digits: Vec<u8> = hex.bytes().collect();
+            let mut bytes = Vec::with_capacity(digits.len() / 2);
+            for pair in digits.chunks(2) {
+                let h = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+                bytes.push((h(pair[0]) << 4) | pair.get(1).map_or(0, |c| h(*c)));
+            }
+            let out = sqliters_vdbe::utf::utf8_to_8(&bytes);
+            Ok(out.iter().map(|b| format!("{b:02X}")).collect())
+        }
         // test_hexio.c read_fts3varint BLOB VARNAME
         "read_fts3varint" => {
             let [blob, var] = args else {
                 return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} BLOB VARNAME\"")));
-        // test1.c:350 clang_sanitize_address: 1 for an AddressSanitizer build (never this one),
-        // and also 1 "if( getenv("ENABLE_MISUSE")==0 )": the misuse tests only run when asked.
-        "clang_sanitize_address" => Ok(if std::env::var_os("ENABLE_MISUSE").is_none() { "1" } else { "0" }.to_string()),
             };
             let bytes: Vec<u8> = blob.chars().map(|c| (c as u32 & 0xff) as u8).collect();
             // getFts3Varint: at most 9 bytes of 7 bits; the ninth contributes all its bits
