@@ -650,7 +650,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_key", "noop_zero"),
     ("optimization_control", "optimization_control"),
     ("breakpoint", "noop_zero"),
-    ("clang_sanitize_address", "noop_zero"),
+    ("clang_sanitize_address", "clang_sanitize_address"),
     ("atomic_batch_write", "noop_zero"),
     ("tcl_variable_type", "noop_zero"),
     ("translate_selftest", "noop_zero"),
@@ -4922,6 +4922,9 @@ fn dispatch_host_builtin(
         "read_fts3varint" => {
             let [blob, var] = args else {
                 return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} BLOB VARNAME\"")));
+        // test1.c:350 clang_sanitize_address: 1 for an AddressSanitizer build (never this one),
+        // and also 1 "if( getenv("ENABLE_MISUSE")==0 )": the misuse tests only run when asked.
+        "clang_sanitize_address" => Ok(if std::env::var_os("ENABLE_MISUSE").is_none() { "1" } else { "0" }.to_string()),
             };
             let bytes: Vec<u8> = blob.chars().map(|c| (c as u32 & 0xff) as u8).collect();
             // getFts3Varint: at most 9 bytes of 7 bits; the ninth contributes all its bits
