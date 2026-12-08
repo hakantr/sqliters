@@ -490,7 +490,6 @@ pub struct Pager {
     tx_orig_header: DatabaseHeader,
     tx_orig_auto_vacuum: AutoVacuumMode,
     tx_journaled: Bitvec,
-    tx_preimages: FastPgnoMap<Vec<u8>>,
     /// `Pager.nRec`: page records in the current section of the rollback journal.
     journal_records_written: u32,
     /// `Pager.journalOff`.
@@ -852,7 +851,6 @@ impl Pager {
             tx_orig_header: DatabaseHeader::default(),
             tx_orig_auto_vacuum: AutoVacuumMode::None,
             tx_journaled: Bitvec::new(64),
-            tx_preimages: FastPgnoMap::default(),
             journal_records_written: 0,
             journal_off: 0,
             journal_hdr: 0,
@@ -4570,7 +4568,6 @@ impl Pager {
         self.tx_orig_header = self.header.clone();
         self.tx_orig_auto_vacuum = self.configured_auto_vacuum;
         self.tx_journaled = Bitvec::new(self.page_count.max(64));
-        self.tx_preimages.clear();
         self.journal_records_written = 0;
         self.journal_off = 0;
         self.journal_hdr = 0;
@@ -5116,7 +5113,7 @@ impl Pager {
             if !writes_disk_journal {
                 self.append_journal_page(pgno, &orig)?;
             }
-            self.tx_preimages.insert(pgno, orig);
+            self.sp_page_buf_pool.push(orig);
         } else if need_sp_preimage {
             // subjournalPage -> addToSavepointBitvecs: the sub-journal record (written below)
             // is the image.
@@ -5879,9 +5876,14 @@ impl Pager {
             }
         }
         // (the old pages past the new end were journalled and stay out of the new image)
-        for pgno in (n_dest_pages + 1)..=journal_upto {
-            if pgno != dest_lock_pg {
-                self.cache_drop(pgno);
+        // (`pgszSrc<pgszDest`, backup.c:512-522: those pages stay dirty with their old content,
+        // `sqlite3PagerWrite` only, and `sqlite3PagerCommitPhaseOne` writes them back through
+        // pager_write_pagelist while `Pager.dbSize` is still the old size)
+        if pgsz_src >= pgsz_dest {
+            for pgno in (n_dest_pages + 1)..=journal_upto {
+                if pgno != dest_lock_pg {
+                    self.cache_drop(pgno);
+                }
             }
         }
         self.page_count = n_dest_pages;
@@ -6070,7 +6072,6 @@ impl Pager {
         self.pending_byte_copy = None;
         self.staged_raw_copy = false;
         self.backup_raw_staging = None;
-        self.tx_preimages.clear();
         self.tx_journaled.clear_all();
         self.release_all_savepoints();
         self.notify_backup_restart();
@@ -6365,22 +6366,6 @@ impl Pager {
             let ps = u64::from(self.header.page_size);
             if let Some(ref pending) = self.pending_byte_copy {
                 self.cache.shadow.clear();
-                if pending.early_truncate {
-                    // backup.c:512-522 (`pgszSrc<pgszDest`): the pages of the old image past the
-                    // new end were made writable (`sqlite3PagerWrite`), so they are dirty and
-                    // `sqlite3PagerCommitPhaseOne(pDestPager, 0, 1)` writes them back unchanged
-                    // before `backupTruncateFile` cuts the file.
-                    let old_ps = u64::from(self.tx_orig_header.page_size);
-                    let old_lock_pg = self.lock_geometry.lock_byte_page(self.tx_orig_header.page_size);
-                    for pgno in (self.page_count + 1)..=self.tx_orig_page_count {
-                        if pgno == old_lock_pg {
-                            continue;
-                        }
-                        if let Some(data) = self.tx_preimages.get(&pgno) {
-                            self.db_file()?.write_at(data, u64::from(pgno - 1) * old_ps)?;
-                        }
-                    }
-                }
                 if let Some((tail_off, ref tail_bytes)) = pending.post_pending_tail {
                     // backup.c:530-541: "sqlite3OsWrite(pFile, zData, pgszSrc, iOff)" once per source page
                     let pgsz_src = pending.new_header.page_size as usize;
@@ -6610,7 +6595,6 @@ impl Pager {
                     self.pending_byte_copy = None;
                     self.staged_raw_copy = false;
                     self.backup_raw_staging = None;
-                    self.tx_preimages.clear();
                     self.tx_journaled.clear_all();
                     self.release_all_savepoints();
                     self.header_loaded = true;
@@ -6793,7 +6777,6 @@ impl Pager {
         }
         self.change_counter_bumped = false;
         self.journal_started_in_tx = false;
-        self.tx_preimages.clear();
         self.tx_journaled.clear_all();
         self.release_all_savepoints();
         self.header_loaded = true;
@@ -6914,7 +6897,6 @@ impl Pager {
                     let page1_restored = page1_dirty || wrote_frames;
                     // `pager_end_transaction`: what is left becomes clean and the cache is cut
                     // back to the database size.
-                    self.tx_preimages.clear();
                     self.cache.clean_all();
                     self.cache.truncate(orig_count);
 
@@ -7048,13 +7030,11 @@ impl Pager {
                         // get their original content back from `jfd` all the same)
                         self.playback_live_main_journal(orig_count, false, false, None)?;
                     }
-                    self.tx_preimages.clear();
                     self.page_count = orig_count;
                     // pager_playback(): "pPager->dbSize = mxPg" (the size in the journal header)
                     self.db_size = orig_count;
                     self.header = self.tx_orig_header.clone();
                 } else {
-                    self.tx_preimages.clear();
                 }
                 if self.db_kind == DatabaseKind::PrivateTemporary && !self.is_memdb_backing {
                     self.cache.clear_writable();
@@ -7167,7 +7147,6 @@ impl Pager {
         self.pending_byte_copy = None;
         self.staged_raw_copy = false;
         self.backup_raw_staging = None;
-        self.tx_preimages.clear();
         self.tx_journaled.clear_all();
         self.release_all_savepoints();
         self.notify_backup_restart();
@@ -7824,7 +7803,6 @@ impl Pager {
 
         self.pcache_reset();
         self.release_all_savepoints();
-        self.tx_preimages.clear();
         self.tx_journaled.clear_all();
         self.pending_byte_copy = None;
         self.staged_raw_copy = false;

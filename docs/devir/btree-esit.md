@@ -948,3 +948,59 @@ Sonra `tx_preimages` alanı, ekleme (lib.rs ~5119) ve bütün `clear()`ler silin
 - Rastgele savepoint/rollback betikleri (journal kipleri delete/truncate/persist/memory, synchronous 0-3, cache_size 3-100, sayfa 512-4096, :memory:): ~5000 betik C ile çıktı özdeş (fz/ scratch'te).
 - Kapsam bulguları: (a) misc001.sql testcase 420: port "malformed database schema (...) - incomplete input" yazıyor, C "- incomplete input" eklemiyor (corruptSchema zExtra boş; port parse hatası metnini veriyor). (b) 610 generate_series ORDER BY rowid DESC LIMIT (modul-sql alanı).
 - Adım 5 notu (C backup.c:512-522): `for iPg=nDestTruncate..nDstPage: sqlite3PagerGet+sqlite3PagerWrite` sonra `CommitPhaseOne(pDest,0,1)`; yani sayfalar kirli yapılıp pager_write_pagelist ile yazılır, günlükten okunmaz.
+
+# 20. tur (Y-56 adım 5, misc001 420, ortak önbellek envanteri)
+
+Worktree `/home/hakan/github/sqliters-y13`, dal `btree-esit`, taban e44da707. Ham sonuçlar `ref-s/` (scratch); etiketler `ref-s-*` (`target/c-ref-runs/` altında).
+
+## 1. Y-56 adım 5 YAPILDI (`tx_preimages` silindi)
+C: backup.c:512-522 (`pgszSrc<pgszDest`): `for iPg=nDestTruncate..nDstPage: sqlite3PagerGet + sqlite3PagerWrite`, sonra `sqlite3PagerCommitPhaseOne(pDestPager,0,1)`;
+sayfalar kirli kalır, `pager_write_pagelist` (pager.c:4486-) `pPager->dbSize` hâlâ eski iken ascending sırayla yazar.
+Port (`stage_backup_raw_copy`, pager lib.rs): imajın ötesindeki eski sayfalar (`n_dest_pages+1..=journal_upto`) artık `cache_drop` edilmiyor, `mark_page_writable` ile kirli bırakılıyor
+(yalnız `pgsz_src >= pgsz_dest` iken atılırlar); `commit_phase_one`'daki `early_truncate` bloğu (günlük öncesi imajları `tx_preimages`'ten okuyup yazan) silindi: sayfalar
+`pager_write_pagelist` ile (`pager.db_size` eski, `db_size.max(page_count)`) yazılıyor. `tx_preimages` alanı ve 9 `clear()` silindi; `append_journal_page` için çekilen tampon `sp_page_buf_pool`'a geri dönüyor.
+G/Ç dizisi: önce yazılan 1..n_dest_pages sayfaları, sonra kuyruk sayfaları, aynı artan sırada (eski kod da öyleydi), ama artık günlükten imaj okumuyor; sayfalar C gibi `sqlite3PagerGet` (db okuma) + yazma.
+
+## 2. misc001.sql testcase 420 YAPILDI
+C: prepare.c:154-167 `sqlite3InitCallback`: `corruptSchema(pData, argv, sqlite3_errmsg(db))`; `sqlite3_errmsg` o satırın `sqlite3Prepare`'inin hatasıdır. C'nin ayrıştırıcısı `db->init.busy` ile çalışır ve ilk hatada durur
+(tokenize.c:662 `if( pParse->rc!=SQLITE_OK ) break`): satırın SQL'i başka bir nesne adlandırıyorsa (`CREATE TABLE junk(`, satır adı `x*/...`), `sqlite3StartTable` içindeki `sqlite3CheckObjectName`
+(build.c:1141) BOŞ iletiyi (`sqlite3ErrorMsg(pParse, "")`, "corruptSchema() will supply the error") üretir ve sözdizimi hatası ("incomplete input") hiç görülmez. gdb ile C CLI'da doğrulandı:
+`corruptSchema(zExtra="")`. Port'ta eski yükleyici (`schema.rs`, iki yer) sözdizimi paketinin hata metnini kullanıyordu. Düzeltme: `sqliters_codegen::build_tab::sqlite3_init_row_error(sql, ty, name, tbl_name)`
+(boş `Parse` + `init_parse`, yani C portunun kendi ayrıştırması) iletiyi verir; C'nin ayrıştırıcısı satırı hatasız kabul ederse eski metin yedek olarak kalır. Birim testi `build_tab::init_row_error_tests`.
+`corrupt_schema_ddl_err` boş ek metni zaten atlıyor (prepare.c:51 `zExtra[0]`).
+Doğrulama: writable_schema ile 11 değişken (table/index/view/trigger; junk/zz adları) C CLI ile bayt bayt aynı; 26 CLI betiği (`ref-s-sql1`) d28-sql ile özdeş, yalnız misc001 "2 hata"dan "1 hata"ya (testcase 610 kaldı, modul-sql alanı).
+Not: iki yükleyici (eski `schema.rs` ve codegen `build_tab` `init_parse`) hâlâ yan yana; ilk yükleme eski olanla yapılıyor (Faz 1 kalıntısı). Metin farkları bu yüzden yeniden çıkabilir; kalıcı çözüm eski yükleyicinin kaldırılması.
+
+## 3. Ortak önbellek: YALNIZ ENVANTER VE TASARIM (uygulama YAPILMADI, `shared_cache` yeteneği KAPALI)
+`docs/tasarim/shared-cache.md` (commit: aşağıda): C'deki kapalı site listesi (btree.c, btmutex.c, main.c, prepare.c, build.c, vdbe.c, vdbeaux.c, vdbeblob.c, status.c, vtab.c, test*.c), her biri port karşılığı ya da YOK,
+tasarım (BtShared/BtreeHandle ayrımı, `Mutex<Option<BtShared>>` "ödünç alma", tablo kilitleri, şema paylaşımı, imleçler) ve altı adımlık plan (D1-D6).
+Neden uygulanmadı: D1 (bağlantıya özel durum `Btree`'den ayrılmadan hiçbir paylaşım doğru çalışamaz) pager/btree/core'u birlikte değiştiriyor; yarım bırakılırsa tek bağlantılı davranış bozulur.
+Port'ta bugün hazır olanlar (yeniden yazmaya gerek yok): `OP_TableLock` üretimi (`cg/build.rs:93-96`, `cg/schema.rs:455-470`, `sqlite3TableLock` çağıranları ddl/fkey/insert/vtab'ta), `DbInfo.sharable` (yalnız debug'da true),
+`SQLITE_ReadUncommit` bayrağı ve `PRAGMA read_uncommitted`, `SQLITE_OPEN_SHAREDCACHE/PRIVATECACHE` sabitleri, `core/uri.rs:216` `cache=` doğrulaması (bayrak düşürülüyor).
+Ortak önbellek testleri (46 dosya, `grep shared_cache|sqlite3_enable_shared_cache|cache=shared|read_uncommitted`): backup5, attachmalloc, attach, dbstatus, enc3, e_uri, fts3shared, incrvacuum_ioerr, fts4merge4, incrblob2, ioerr4, ioerr5, notify1-3 (kapsam dışı),
+mutex1, sharedA, mallocAll, pagerfault, shared, shared2-4, shared6-9, sharedB, sharedlock, shared_err, pager1, pager2, pragma3, pragma4, uri, thread001/002/004/005 (kapsam dışı), tkt3793, tkt3093, tkt-f7b4edec, tkt2854, vtab_shared, temptrigger, walshared.
+Uygulayacak ajanın ilk işi: `docs/tasarim/shared-cache.md` D1; `harness.rs`'te yalnız `sqlite_options shared_cache` ve `sqlite3_enable_shared_cache`/`sqlite3_shared_cache_report` Tcl komutlarına dokunulmalı (öbür ajan `yetenek` dalıyla aynı dosyada).
+
+## Kalan işler (öncelik sırasıyla)
+1. Ortak önbellek D1-D6 (yukarıdaki belge). Büyük; ayrı bir ajan turu, kendi başına.
+2. backup_ioerr alt test toplamı C 81376, port 68505 (19. tur kapsam bulgusu): iError>12 için işlem dizisi izi. Bu turda adım 5 sonrası toplam: aşağıdaki doğrulama bölümünde.
+3. misc001.sql 610 (generate_series ORDER BY rowid DESC LIMIT): modul-sql alanı.
+4. Eski yükleyici (`schema.rs`) ile codegen `init_parse` ikiliği: ileti farklarının asıl nedeni.
+
+## 20. tur: doğrulama ve kapsam bulguları
+- Son ikili `bin3` (HEAD 5c0c59a8 kodu), önceki `bin2` (misc001 düzeltmesinin ilk sürümü; yalnız schema.rs farkı, sonra daraltıldı), `bin-base` (adım 5 geri alınmış, kıyas için), `bin1` (adım 5 yalnız). Ham sonuçlar scratch `ref-s/`.
+- Tcl `ref-s-t1` (72 dosya: backup*, ioerr*, savepoint*, pagerfault*, pager*, vacuum*, trans*, walcrash*, attach*, journal, crash... bin1): d28'e göre özdeş; farklar yalnız vacuum3 (aşağıda) ve ioerr.test 10777 -> 10862 (19. turdan; C 10884, hepsi geçiyor).
+- Tcl `ref-s-broad` (1105 dosya, d28'in süresi <=8 sn ya da pager/btree/backup/wal/ioerr/savepoint/journal/vacuum/trans/attach/crash/incrv/memdb/lock/sync/cache/corrupt/dbstat/pragma/mmap/uri... aileleri <400 sn; bin2): d28 ile 1103 dosya özdeş, yalnız vacuum3 ve ioerr.test (yukarıdaki). Dışarıda: backup_ioerr (ayrı), fts3rnd, fts5aj, fuzz4, fuzz.test, speed2, d28'de 400 sn'den uzun aile dışı dosyalar.
+- vacuum3.test 3010 -> 2970 alt test (hepsi geçiyor; C 5979, sapmalar.tsv `bellek-sayi` geçici kaydı). `bin-base` (adım 5 yok) ile aynı dosya 3010: fark adım 5'ten (`ref-s-v3base` / `ref-s-t1`).
+  Neden (belirlenen kısım): VACUUM'un sayfa boyutu değiştiren yolu `stage_backup_raw_copy`'de `pgsz_src<pgsz_dest` dalına giriyor; imajın ötesindeki eski sayfalar artık önbellekte kirli kalıyor
+  (C'de de `sqlite3PagerGet`+`sqlite3PagerWrite` ile önbellekte), önceden `cache_drop` edilip günlükten okunuyordu. Bütçeli ayırma noktası sayısı değişti; alt testlerin hiçbiri düşmüyor. Tanıma (`bellek-sayi`: iki tarafta da geçiyor, yalnız toplam farklı) uyuyor.
+- backup_ioerr (TIMEOUT=3000, tek başına, `ref-s-bio`, bin2): 67605/67605 geçti (19. turdaki 68505'e göre 900 az; C 81376). `backup_ioerr` hedef sayfa boyutu <= kaynak (4096) olduğundan `pgsz_src<pgsz_dest` hiç çalışmıyor,
+  adım 5 bu dosyayı etkileyemez; fark e44da707 birleştirmesindendir (tek-c-yolu cdec0fc9). Kanıt: `ref-s-biobase` (adım 5 geri alınmış ikili, bin-base) aşağıda.
+- CLI betikleri (`ref-s-sql2`, bin3): d28-sql ile özdeş; misc001.sql yalnız "2 hata"dan "1 hata"ya (420 kapandı; 610 kaldı).
+- cargo test --workspace --no-fail-fast -j 4 (`cargo-s2.log`, son kod değişikliğinden sonra): 61 düşen ad = koord-r43-cargo-fails.txt (61) ile özdeş; yeni ad yok, düzelen ad yok. (İlk deneme 62 idi: `vdbe_trunk_changes_clear_bindings_readonly_triggers_and_rce_stale`,
+  çıplak ayrıştırmanın şema bilmemesinden "no such table" iletisi gelmesi; düzeltme 5c0c59a8: yalnız sqlite3CheckObjectName'in boş iletisi alınıyor.)
+- Çalıştırılmayanlar: fts3rnd, fts5aj, fuzz4, fuzz.test, speed2; d<N> tam denetimi (koordinatörde).
+- Kapsam bulguları: (a) trigger satırı, tablosu yok: C "malformed database schema (X) - no such table: main.T", eski yükleyici "incomplete input"/"near ... syntax error" (11 değişkenli betikte 2 fark, bu turdan önce de vardı; kök neden eski yükleyici ile codegen `init_parse` ikiliği);
+  (b) iki yükleyicinin varlığı (eski `schema.rs` ve C portu `build_tab.rs::sqlite3_init_one`); ilk yükleme eski olanla, ALTER yeniden yüklemesi C portuyla (`run_init_check`).
+- AÇIK KOŞU: `ref-s-biobase` (backup_ioerr, bin-base = adım 5 geri alınmış, TIMEOUT=3000) devir anında hâlâ çalışıyor (Bash arka plan görevi, `target/c-ref-runs/ref-s-biobase/`). Beklenen: 67605 (= bin2 ile aynı; adım 5 backup_ioerr'i etkilemez, hedef sayfa <= kaynak). Farklıysa adım 5 ile ilgilidir. Koordinatör sonucu `head -n 1 target/c-ref-runs/ref-s-biobase/sqlite__test__backup_ioerr.test.txt` ile okur.
+- SONUÇ `ref-s-biobase` (adım 5 geri alınmış, bin-base): backup_ioerr **68505**/68505. Yani 900 alt test düşüşü ADIM 5'TEN GELİYOR (67605); önceki "birleştirmeden" tahmini ve "pgsz_src<pgsz_dest çalışmıyor" gerekçesi YANLIŞ (kaynak sayfa boyutu 4096 olmayabilir ya da başka bir dal etkilendi). Hepsi geçiyor, C 81376; fark C'den uzaklaştı. İlk iş: adım 5'in hangi iError dizisini kısalttığını bulmak (iTest başına iError üst sınırı, C: 2:784 3:2416 4:459 5:909 6:786 7:1538 8:787 9:2432 10:793 11:1464 12:793 13:1540) ve C'nin PagerGet/Write/WriteList G/Ç sırasıyla karşılaştırmak.
