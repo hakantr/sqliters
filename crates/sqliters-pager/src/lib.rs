@@ -274,6 +274,10 @@ pub struct BackupTracker {
     /// `p->iNext`: pages `< i_next` are already in the destination. The pager sets it to 1 where
     /// C calls `sqlite3BackupRestart()` (`pager_reset`, a WAL or in-memory commit/rollback).
     pub i_next: Pgno,
+    /// `isFatalError(p->rc)` (backup.c:705): `p->rc` is neither OK, BUSY nor LOCKED (DONE and
+    /// every real error). `backupUpdate` then no longer follows the source's writes while
+    /// `iNext` stays where the last step left it.
+    pub fatal: bool,
 }
 
 /// `backupUpdate()` (backup.c:677-701) as seen from the source pager: the destination of one
@@ -1199,7 +1203,7 @@ impl Pager {
         for entry in entries {
             let sink = {
                 let guard = entry.tracker.lock().unwrap_or_else(|e| e.into_inner());
-                if pgno < guard.i_next { guard.sink.clone() } else { None }
+                if !guard.fatal && pgno < guard.i_next { guard.sink.clone() } else { None }
             };
             if let Some(sink) = sink {
                 sink.update(pgno, data);
