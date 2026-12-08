@@ -1,0 +1,83 @@
+# Tek şema deposu: eski yükleyicinin kaldırılması (envanter)
+
+Durum: ENVANTER (Faz 1 işi, adım 1a). Kod henüz taşınmadı. Bu belge, `crates/sqliters-core/src/schema.rs`
+(eski, motor dönemi katalog) ile codegen'in C portundaki şema nesneleri arasındaki ikiliği kapalı bir
+listeyle gösterir ve her kullanıcı için C karşılığını ve taşıma yolunu yazar.
+
+## 1. İki depo bugün nasıl var
+
+| | Eski katalog | C portu |
+|---|---|---|
+| Yer | `sqliters-core/src/schema.rs` (4420 satır): `Schema(Arc<SchemaData>)`, `DbSlot.schema` | `sqliters-codegen`: `Table`/`Index` (sqliteint.rs), `SchemaState` (tblHash/idxHash/trigHash/fkeyHash), `SchemaCache` (nesneler; `DatabaseSet.c_schema_cache`) |
+| Nasıl dolar | AST tabanlı: `Schema::load_inner` (1213-1910) `sqlite_schema` satırlarını `sqliters-syntax` ayrıştırıcısıyla çözer, `build_table_schema_from_ast` (2133) ile `TableSchema` kurar | C'nin yolu: `sqlite3_init_one` (build_tab.rs:2245) -> `sqlite3_init_callback` (2106) -> C ayrıştırıcısı (`CREATE` metnini çalıştırır) -> `sqlite3EndTable`/`sqlite3CreateIndex` |
+| Satırların kaynağı | doğrudan b-tree tarama | `Host::schema_rows(i_db)` (cgen.rs:797): ESKİ KATALOĞUN `tables/indexes/views/virtual_tables/triggers` alanlarından satır uydurur, `schema_rowid` ile sıralar. Yani C portu, eski katalog yüklenmeden çalışamaz. |
+| Senkron | `DbSlot.c_schema_log` (SchemaEvent + parmak izi), `c_clear_seq`, `schema_instance_id` | `SchemaCache.sync` (cgen.rs:897-926 `schema_log_position`/`schema_events_since`): eski katalogdaki her değişiklik olay olarak C portuna tekrar oynatılır |
+
+Sonuç: aynı bilgi iki yerde tutuluyor (kural ihlali), ve iki yerin tutarlılığı olay günlüğü + parmak iziyle
+sağlanıyor. C'de tek yer vardır: `Db.pSchema` (`Schema`: tblHash, idxHash, trigHash, fkeyHash, `schema_cookie`,
+`iGeneration`, `schemaFlags`), sqliteInt.h; `sqlite3SchemaGet` (callback.c:~410) `sqlite3BtreeSchema`
+(btree.c:11488) ile BtShared'e bağlar.
+
+### `crates/sqliters-codegen/src/schema.rs` nedir (598 satır)
+C portudur, ikinci bir kopya değildir: `sqlite3AffinityType` (build.c), `sqlite3AddColumn`, `sqlite3AddPrimaryKey`,
+`sqlite3CreateIndex`, `convertToWithoutRowidTable`, `sqlite3EndTable`, `sqlite3DefaultRowEst`,
+`estimateTableWidth/IndexWidth`, `sqlite3FindTable/LocateTable/LocateTableItem`, `sqlite3PrimaryKeyIndex`,
+`sqlite3TableColumnToStorage`, `sqlite3KeyInfoOfIndex`. Dosyanın başlık yorumu ESKİDİR ("the core hands over
+TableDef"): `TableDef` artık yok; başlık düzeltilecek. C portunun şema yolu zaten `sqlite3_init_callback`'tir;
+tek kusur satırların eski katalogdan gelmesi (`schema_rows`).
+
+## 2. Kapalı kullanıcı listesi (`crate::schema` ve `DbSlot.schema`)
+`grep` sayımı (`.schema`): db_set.rs 90, lib.rs 86, vdbe_host.rs 29, exec_ctx.rs 11, trigger.rs 10, blob.rs 9,
+cgen.rs 6, vtab_calls.rs 5, vtab.rs 5, misc_ext/recover.rs 0 (yalnız `recovery.schema` tablo adı; kullanıcı değil),
+session/* ve fts5/* (`find_table` başka bir şey: oturum/fts5 kendi tablo kaydı; kullanıcı değil).
+
+Aşağıda her kullanıcı: ne okur/karar verir, C karşılığı, taşıma.
+
+### A. Yaşam döngüsü (yükleme, tazelik, çerez)
+| Yer | Ne yapar | C karşılığı | Taşıma |
+|---|---|---|---|
+| lib.rs:2987, 3033 (`ensure_schemas_loaded_*`), `Schema::load_for_schema` (+`init_callback_ran` 882) | idx'in şemasını yükler, `DBFLAG_EncodingFixed`'i ilk satırda koyar | `sqlite3Init`/`sqlite3InitOne` (prepare.c:~250-520), callback satırında `DBFLAG_EncodingFixed` (prepare.c:~170) | `init_one`'ı çağıran tek yol; `init_callback_ran` C portunun kendi bayrağından |
+| exec_ctx.rs:420, lib.rs:7447, attach.rs, backup.rs, txn.rs, vdbe_host/vacuum.rs, vdbe_host.rs:2281 | `schema = Schema::default()` / `load_for_schema` + `rebind_collations` (şema silme ve yeniden yükleme) | `sqlite3ResetOneSchema`/`sqlite3SchemaClear` (callback.c:~340), `sqlite3_collation_needed`... | `SchemaState` temizle + `DB_SchemaLoaded` düşür; rebind gerekmez (C `CollSeq`'i ada göre bağlar: `sqlite3LocateCollSeq`) |
+| exec_ctx.rs:`ensure_fresh_in_tx_for_schema`, `schema_cookie` (4), `loaded` (2) | işlem içinde çerez kıyası, SQLITE_SCHEMA | `sqlite3VdbeCheckSchema`/OP_Transaction P5 (vdbe.c:~3500), `schemaIsValid` (prepare.c:~1) | `SchemaState.schema_cookie` + OP_Transaction karşılaştırması zaten codegen'de |
+| vdbe_host.rs:2693 `extra_schema_checks`, 2746 `c_schema_limit_error`, lib.rs:2079/6399 `set_schema_sql_length_limit` | `SQLITE_LIMIT_SCHEMA`, sql uzunluk sınırı | `sqlite3InitCallback` "too many schema objects" (prepare.c:~120), `SQLITE_LIMIT_SQL_LENGTH` | `init_callback`te zaten yapılmalı (kod C satırı referanslı) |
+| vdbe_host.rs `reload_stat1`, `apply_stat1_rows`, `stat1_rows` (cgen.rs:836) | `sqlite_stat1` | `sqlite3AnalysisLoad` (analyze.c:~1900) | codegen'de var (`analysisLoader`); eski kopya kalkar |
+| execution_context.rs:1310 `c_hash_iteration_order` | C `Hash` yineleme sırası | hash.c | codegen `CHash` (trigger.rs) ile tek kopya |
+
+### B. Katalog sorguları (ad -> tablo/görünüm/indeks/tetikleyici)
+| Yer | Ne yapar | C karşılığı | Taşıma |
+|---|---|---|---|
+| db_set.rs: `find_user_table` (13), `find_view` (12), `find_virtual_table`, `find_index`, `find_trigger`, `triggers` (13) | ad çözümleme (CREATE/DROP/ALTER öncesi denetimler, ATTACH, temp tetikleyici bağlama) | `sqlite3FindTable` (build.c:~370), `sqlite3FindIndex`, `sqlite3HashFind(&pSchema->trigHash)` | `SchemaState.tbl_hash/idx_hash/trig_hash`; codegen'de var |
+| vtab_calls.rs:104-112, vtab.rs (`virtual_tables`, `find_virtual_table`) | sanal tablo var mı, modül/arg | `Table.u.vtab`, `sqlite3GetVTable` (vtab.c:~380) | `Table.e_tab_type == TABTYP_VTAB` |
+| blob.rs (`find_user_table`, `indexes_for_table`, `schema_cookie`) | `sqlite3_blob_open` | `sqlite3FindTable`, `sqlite3LocateTable`, `sqlite3FindIndex` (vdbeblob.c:~120) ve çerez | codegen tablo nesneleri |
+| module_blob.rs, cgen.rs `table_imposter` (783), `temp_trigger_detached` (793) | imposter tablo, temp tetikleyici | `Table` imposter ayarı (callback.c), `sqlite3FindTrigger`/ `trigHash` | tablo/tetikleyici nesnesinde alan |
+| lib.rs:11085 (`IndexSchema` ile `uses`), 11311 `link_imposter_table` | imposter + sütun-indeks ilişkisi | `sqlite3Init` imposter (prepare.c:~160 `db->init.imposterTable`) | codegen `init_callback` içinde |
+| lib.rs:`table_column_metadata_in` (6039-) | `sqlite3_table_column_metadata` | main.c:~4040 `sqlite3_table_column_metadata`: `sqlite3FindTable`, `sqlite3ColumnType`, `sqlite3StrICmp(zColumn, "rowid")`, `pTab->aCol[iCol]`, `sqlite3PrimaryKeyIndex` | C `Table`/`Column`'dan; bildirilen tür `sqlite3ColumnType` |
+| trigger.rs (`find_trigger`, `Schema::load`) | tetikleyici derleme (`sqlite3TriggersExist`/`sqlite3GetTriggerStepList`) | trigger.c | `Trigger` nesneleri codegen'de |
+
+### C. Şemayı değiştiren yollar (DDL sonrası)
+`insert_schema_entry`, `update_schema_entry`, `delete_schema_entry`, `bump_schema_cookie`, `scan_table_incremental`,
+`parse_created_table` (vdbe_host.rs:`OP_ParseSchema` yolu), `build_table_schema_from_ast` (vtab.rs:24 ve
+`parse_created_table`), `fix_permanent_view_select`, `validate_*_collations`. C karşılığı: `OP_ParseSchema` (vdbe.c:6xxx
+`sqlite3InitCallback` ile `sqlite3_exec`), `OP_Drop*` (`sqlite3UnlinkAndDeleteTable/Index/Trigger`), `sqlite3ChangeCookie`.
+Taşıma: eski yol kaldırılınca olay günlüğü (`c_schema_log`) gereksiz olur; codegen zaten bu işlemleri `SchemaState` üstünde yapıyor
+(`SchemaEvent` yeniden oynatma yalnız eski kataloğa uyum içindi).
+
+### D. Çift kullanım (round 20 bulgusu)
+`schema.rs:4419 init_row_check_name_message` -> `sqlite3_init_row_error` (build_tab.rs:1911): C portu yalnız
+`sqlite3CheckObjectName` iletisini (boş ileti) bare Parse üzerinde üretir, geri kalan hata iletileri eski yükleyiciden
+gelir (schema.rs:1384 yorumu). Tek yol: hata iletisi `sqlite3_init_callback`'in kendi `sqlite3_prepare` benzeri
+çalışmasından (prepare.c:~167 `corruptSchema(pData, argv, sqlite3_errmsg(db))`) gelir.
+
+## 3. Taşıma planı (kendi başına yeterli, sırayla)
+1. `schema_rows`'u eski katalogdan değil `sqlite_schema` b-tree'sinden okut (C: `SELECT*FROM"%w".sqlite_master ORDER BY rowid` ile
+   `sqlite3_exec`, prepare.c:~400; port: Btree ile satır tarama, callback'e `argv`). Böylece C portu eski katalogdan bağımsız yüklenir.
+2. `lib.rs` yaşam döngüsünü C'nin `sqlite3Init` -> `DB_SchemaLoaded` bayrağına bağla; `init_callback_ran`/`EncodingFixed` C portundan.
+3. B listesinin kullanıcılarını sırayla `SchemaState`/`Table` aramasına çevir (db_set.rs, blob.rs, vtab*.rs, trigger.rs, cgen.rs).
+   Her çevirimde ilgili test dosyaları (alter*, trigger*, view*, vtab*, incrblob*, tableapi*, pragma*) C ile karşılaştırılır.
+4. C listesi (DDL sonrası): `OP_ParseSchema` çıktısı yalnız codegen `SchemaState`'e yazılır; `c_schema_log`, `SchemaCache.sync`,
+   parmak izi silinir.
+5. `schema.rs` (core) silinir; `ColumnSchema`/`TableSchema` ... `lib.rs:139` yeniden dışa aktarımları C `Table` temelli
+   küçük bir API ile (declared type, notnull, pk, autoinc) değiştirilir.
+6. D (round 20) çift kullanımı kapatılır.
+
+Kapsam: bu, çekirdeğin yaklaşık 270 `.schema` kullanımını ve ~4400 satırlık modülü etkiler; her adım tam paket koşusu ister.
