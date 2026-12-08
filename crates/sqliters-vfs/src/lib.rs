@@ -4632,12 +4632,12 @@ impl Vfs for OsVfs {
                     ));
                 }
                 Err(err)
-                    // (os_unix.c:6707 "else if( errno!=EISDIR && isReadWrite )": any other failure
-                    // of the read-write open, for the WAL and journals too)
-                    if err.kind() != ErrorKind::IsADirectory
+                    if (err.kind() == ErrorKind::PermissionDenied
+                        || err.kind() == ErrorKind::ReadOnlyFilesystem)
                         && path.is_some()
                         && !flags.contains(OpenFlags::EXCLUSIVE)
-                        && !flags.contains(OpenFlags::DELETEONCLOSE) =>
+                        && !flags.contains(OpenFlags::DELETEONCLOSE)
+                        && !flags.requires_initial_dir_sync() =>
                 {
                     // Fallback to read-only for existing non-exclusive database opens (`unixOpen` in `os_unix.c:6692`).
                     readonly = true;
