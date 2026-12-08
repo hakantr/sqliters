@@ -7628,7 +7628,14 @@ impl Pager {
             if to_file {
                 if pgno != lock_byte {
                     let offset = u64::from(pgno - 1) * ps;
-                    self.db_file()?.write_at(img, offset)?;
+                    if let Err(error) = self.db_file().and_then(|f| f.write_at(img, offset)) {
+                        // pager_playback_one_page (pager.c:2532-2556): "if( pPg ){ ...
+                        // sqlite3PcacheRelease(pPg) }" runs whatever the write returned
+                        if let Some(s) = slot {
+                            self.cache.release(s);
+                        }
+                        return Err(error);
+                    }
                     if pgno > self.db_file_size {
                         self.db_file_size = pgno;
                     }
