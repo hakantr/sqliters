@@ -633,3 +633,269 @@ Kötüleştirdikleri için `832fd247` ve `820e4cca` geri alındı (`81fec993`, `
 - `820e4cca` (vacuum geçici veritabanı günlük kipi): vacuum5-3.2 düştü. Beklenen açılış sırası `test.db test.db-journal test.db-journal {} test.db-journal`, port `... {} {}`: C'de geçici sayfalayıcının günlüğü bellekte (`sqlite3JournalOpen` nSpill = `sqlite3Config.nStmtSpill`, 64 KB'ye kadar bellek) tutuluyor; port'ta geçici sayfalayıcı günlüğü gerçek dosya açıyor. Port'ta bellek+taşma günlüğü (TEMP_JOURNAL) yok; önce o yazılmalı, sonra vacuum'daki zorlama kaldırılıp akış (8+4+4 bayt) C'ye eşitlenir. Bu yüzden vacuum'da akış farkı (port 8+4) AÇIK.
 - `832fd247` (SIZE_HINT `db_size`): pager1 "database disk image is malformed" (411. alt testte betik hatası; önce 1371/1372). Kök neden incelenmedi; bu değişiklik savepoint4'ün veritabanı baytlarını C'ye eşitliyordu, sonra tekrar denenmeli (pager1 ile birlikte).
 Kalan commit'ler (select.c, geçici ad, WAL RESTART, randstr/quota, testfixture çıkışı) bu iki dosyada gerileme yapmadı. Cargo: 63 benzersiz hata = koord-m11 (aynı küme; bu sayım geri almadan ÖNCEKİ kodla).
+
+# 16. tur (Y-47 memjournal, Y-46 SIZE_HINT ve savepoint4, Y-45)
+
+Ajan: `btree-esit` dalı, worktree `/home/hakan/github/sqliters-y13`. Betikler ve ham çıktılar:
+`scratchpad/ref-p/` (kendi alt dizinim). Koşu etiketleri `ref-p7-*`.
+
+## Y-47: memjournal.c (commit b89f39a0)
+
+C çağrı yerleri (kapalı envanter: `grep -n "sqlite3JournalOpen\|sqlite3MemJournalOpen\|sqlite3JournalCreate\|sqlite3JournalIsInMemory\|nStmtSpill" sqlite/src/*.c`):
+
+| C yeri | koşul | nSpill | port |
+|---|---|---|---|
+| pager.c:5944 `pager_open_journal` | `journalMode==MEMORY` | -1 (`sqlite3MemJournalOpen`) | port günlük dosyası açmaz, kayıtlar `tx_preimages`'ta (gözlenemez fark; kapsam bulgusu 1) |
+| pager.c:5952 | `tempFile` (özel geçici veritabanı) | `nStmtSpill` (64 KB; `SQLITE_CONFIG_STMTJRNL_SPILL` main.c:734) | `ensure_journal_started` PrivateTemporary dalı: `memjournal::journal_open(.., stmt_spill())` |
+| pager.c:5956 | adlı dosya | `jrnlBufferSize` = 0 (`SQLITE_ENABLE_ATOMIC_WRITE` yok) | `vfs.open` (nSpill 0 = doğrudan gerçek dosya, memjournal.c:370-372) |
+| pager.c:4613 `openSubJournal` | her zaman; `journalMode==MEMORY \|\| subjInMemory` ise -1, değilse `nStmtSpill` | | Pager.sjfd (`subjournal_write`), aşağıya bak |
+| pager.c:1856, 7147 | `sqlite3JournalIsInMemory(sjfd)` | | `release_all_savepoints`, `release` truncate |
+| pager.c:4738, 6638-6728 | `sqlite3JournalCreate` yalnız `SQLITE_ENABLE_ATOMIC_WRITE`/`BATCH_ATOMIC_WRITE` derlemelerinde | | özellik yok (derleme seçeneği) |
+| pager.c:4846 `sqlite3JournalSize` | struct boyutu | | geçerli değil |
+
+`crates/sqliters-pager/src/memjournal.rs`: `journal_open` / `journal_open_handle` (sqlite3JournalOpen), `mem_journal_open`
+(sqlite3MemJournalOpen), `MemJournal` (VfsFile: memjrnlRead/Write/Truncate/Sync/FileSize/Close, `create_file` =
+memjrnlCreateFile), `is_in_memory` (sqlite3JournalIsInMemory), `stmt_spill`/`set_stmt_spill`.
+vacuum.rs'te geçici veritabanına zorlanan `journal_mode=memory` kaldırıldı (820e4cca'nın niyeti): vacuum5-3.2 geçer,
+VACUUM akışı 8+4+4 bayt (`prngchk/v.tcl` çıktısı C testfixture ile özdeş).
+
+## Y-46 SIZE_HINT (commit 5e4cbf8c)
+
+`pager_write_pagelist`: ipucu `pageSize * Pager.dbSize` (pager.c:4533-4540; koşul `dbHintSize<dbSize &&
+(pList->pDirty || pList->pgno>dbHintSize)` zaten `pgnos.len()>1 || pgno>db_hint_size` olarak vardı). Port `db_size.max(page_count)`
+veriyordu. R30'un "database disk image is malformed"i bu ağaçta üretilmedi: pager1 1371/1372 (tek düşen d27'deki
+pager1-44.3, ilgisiz), `unixFileControl` karşılığı (`sqliters-vfs/src/fetch.rs size_hint`) os_unix.c fcntlSizeHint ile
+aynı (yalnız `szChunk>0` iken genişletir, `ftruncate` yalnız mmap açık ve szChunk<=0). tx5.tcl ile crash VFS ipucu değerleri
+C'nin 262,274,285,296,307 sayfası; csl (gecikme 1..45) bayt bayt C ile aynı.
+
+## Y-46 savepoint4 (ikinci deneme)
+
+Kanıt zinciri (scratchpad `ref-p/s3/`, gdb `gdbc*`, port tarafında geçici eprintln, kaldırıldı):
+1. `pagerStress` kurban sırası (gecikme 16): `sqlite3PcacheFetchStress`/`pSynced` karar mantığı DOĞRUYDU. Sapma:
+   `pagerWriteLargeSector` (pager.c:6283-6304) `sqlite3PagerLookup` + `sqlite3PagerUnrefNotNull` yapar; Unref, referansı
+   sıfırlanan kirli sayfayı kirli listenin önüne alır (pcache.c:555-558, PCACHE_DIRTYLIST_FRONT). Port `mark_sector_writable`
+   yalnız `slot_of` bakıyordu. Düzeltildi (`sector_lookup_unref`, `sector_set_need_sync`). Sonuç: kirli liste sırası C ile birebir
+   (iz karşılaştırması: 150 taşma, `nRef` hariç özdeş), savepoint4 3566 -> 3440.
+2. Kalan fark: C'nin sub-journal'ı 64 KB'ı aşınca gerçek dosyaya taşıyor (`openSubJournal`, pager.c:4601-4616; yazma listesinde
+   "(null)" adlı 386 kayıt, `W (null) 0 64768`), port'ta sub-journal dosyası hiç yoktu (görüntüler `saved_pages` bellekte). Bu,
+   crash VFS yazma listesini ve `sqlite3_randomness` tüketimini değiştirir. `Pager.sjfd` eklendi (`subjournal_write`:
+   openSubJournal bayrakları SUBJOURNAL|READWRITE|CREATE|EXCLUSIVE|DELETEONCLOSE, nSpill = nStmtSpill ya da -1 (journal_mode=memory
+   ya da `subjInMemory` = `sqlite3TempInMemory`, db_set.rs `apply_subj_in_memory`), kayıt = 4 bayt pgno + sayfa, `rec*(4+pageSize)`
+   konumunda; `release_all_savepoints` = pager.c:1850-1865; in-memory sub-journal release'te kesilir pager.c:7147-7152).
+   Okuma (playback) hâlâ `saved_pages`'ten: sjfd yazma aynasıdır (kapsam bulgusu 2).
+3. Kalan (kapanmadı): delay 27'de (db = `DBCD.1.26`) C ve port yazma listesi 512. girişte ayrılıyor. Olay izi (`S` taşma, `J` sub-journal):
+   C `J 5 J 6 J 7 J 8 J 10 J 11 J 13 J 136`, port `J 5 J 6 J 7 J 136 J 8 J 1 J 9 J 12 J 10 J 11`. Yani DELETE sırasında port yaprak
+   7'den sonra ana sayfayı (136) yazıyor (dengeleme), C 13'ten sonra. Pager değil b-tree katmanı: `Btree` silme yolu
+   (`lib.rs:3727`/`btcursor.rs:2054` `n_free+sz+2 > usable*2/3` ve `try_delete_table_row_at` dönüşü `needs_balance`) ile
+   `sqlite3BtreeDelete` (btree.c `balance()`, nFree>nMin) karşılaştırılmalı; dtrace derlemesi (`TR|bal|del`, cfg
+   `sqliters_dtrace`) hazır. Betikler: `ref-p/sv/*.test` (sp4 yinelemeleri; `iter.c`/`iter.r`: ITER1 2 C 36, port 34).
+
+## Y-45 / Y-14 (backup.c sayfa boyutu değişimi): YAPILMADI
+
+Bağlam bütçesi savepoint4 ve memjournal'a gitti. Plan (sonraki ajan için): `Pager::backup_write_page` (lib.rs ~5470) `pgsz_src != pgsz_dest`
+dalında kaynak sayfayı `backup_raw_staging`'e atıyor, `backup_finalize` (~5580-5800) hepsini bellekte birleştirip `mark_page_writable` +
+`cache_put` ile yazıyor. C (backup.c:255-290 `backupOnePage`): her kaynak sayfa için `iOff=iEnd-nSrcPgsz; iOff<iEnd; iOff+=nDestPgsz`,
+`iDest=iOff/nDestPgsz+1`, kilit sayfası atlanır, `sqlite3PagerGet(dest)` + `sqlite3PagerWrite` + `memcpy(zOut, zIn, nCopy)` +
+`PagerUnref`; yani hedef sayfalar kopya sırasında tek tek yazılır, önbellek taşmaları (ve journal sync'leri) o sırada olur.
+`backup_finalize` ise backup.c:495-546'nın karşılığı olmalı (pgszSrc<pgszDest: `nDestTruncate`'dan `nDstPage`'e kadar `PagerWrite`,
+`CommitPhaseOne(0,1)`, kilit sayfasındaki fazla kaynak sayfaların `sqlite3OsWrite`'ı, `backupTruncateFile`, `PagerSync`). Hedef: crash VFS +
+`btree_set_cache_size 10` altında `PRAGMA page_size=512; VACUUM`: journal sync C 48, port 46; Y-14 yazma sayısı 1359'a karşı 1315.
+
+## Kapsam bulguları (16. tur)
+
+1. Journal modu MEMORY: C `sqlite3MemJournalOpen` ile günlüğü bellekte tutar (kayıtlar gerçek bir `jfd` içinde); port günlük dosyası açmaz,
+   kayıtlar `tx_preimages`'ta. Dosya sistemi/VFS'ten gözlenemez; `journal_file` hâlâ `None` olduğundan `sqlite3JournalIsInMemory(jfd)` kararları
+   (pager.c:1447, 1570, 2140, 2170) port'ta ayrı koşullarla (`journal_mode==Memory`) verilir.
+2. Sub-journal: yazma yolu C'nin yerinde (`subjournalPage`), ama kayıtlar geri okunmuyor (rollback `saved_pages` görüntülerinden). C'de
+   playback `sjfd`'den okur (pager.c:3578); bellek tüketimi C'den fazla (görüntüler hem `saved_pages`'te hem sjfd'de).
+3. `SQLITE_CONFIG_STMTJRNL_SPILL`: `memjournal::set_stmt_spill` var, Tcl/CLI/C-API yolu yok (test paketi kullanmıyor: `grep STMTJRNL sqlite/test sqlite/src/test*.c` boş).
+4. savepoint4 kalan farkı b-tree katmanında (yukarıdaki "Y-46 savepoint4" 3. madde): UPDATE sırasında yaprak 7'ye hücre eklerken port taşma
+   (`nOverflow=1`, `nFree=115`) üretip `balance`'a gidiyor, C aynı noktada taşma üretmiyor (C ilk taşmayı yaprak 13'te veriyor). Büyük olasılıkla
+   `insertCell`/`allocateSpace` (defragment ile yer açma) ya da `OP_Insert`'ün aynı boyutlu hücreyi yerinde yazma kararı (btreeOverwriteCell /
+   `sqlite3BtreeInsert` btree.c:~9200) farkı. Kanıt: `ref-p/s3/b27.c` (C `balance` girişleri) ve `b27.r` (port), `e27.c` ve `e27c.r` (S/J olayları).
+5. pager1-44.3 (`max_page_count` ROLLBACK'te yukarı ayarlanmıyor, 2022-03-01 forum gönderisi): d27 taban çizgisinde zaten düşüyor; pager.c
+   `pager_end_transaction`/`sqlite3PagerRollback` ile `mxPgno` düzeltmesi port'ta yok (bu turda dokunulmadı).
+
+## 16. tur: ek kanıt (savepoint4 b-tree farkı)
+
+gdb (C, `ref-p/s3/gdbi`): delay 27 koşusunda C'de 7. sayfaya yalnız iki `dropCell` olur (nFree 9 -> 363, nCell 4 -> 3) ve 7. sayfada hiç
+taşma/balance yok; port aynı noktada 7. sayfaya `balance` girişi `free=115 ovf=1` yapıyor (hücre eklemesi taşıyor). Yani UPDATE'in
+yerine koyduğu hücrenin 7. yaprağa sığması C'de farklı karar veriyor (hücre boyu ya da nFree). Sonraki adım: C'de `sqlite3BtreeInsert`
+(btree.c ~9230-9330) girişinde `szNew`, `pPage->nFree`, `loc` ve port'taki `Btree::insert`/`replace` yolunda aynı değerleri yazdırıp ilk
+ayrılan satırı bulmak. Bu pager değil, `btree-esit` dalının b-tree işi.
+
+## 16. tur: doğrulama sonucu
+
+- Commit'ler: b89f39a0 (Y-47), 5e4cbf8c (SIZE_HINT), 3d7adb17 (savepoint4: pagerWriteLargeSector Lookup/Unref + sjfd), docs commit'leri.
+- Tcl: ref-p7-a1 (311 dosya) + ref-p7-q1 (18) koord-m12/d27'ye karşı gerileme yok; ref-p7-f1 (A+C listesi) ~401 dosyada
+  tamamlanmadan durduruldu (ioerr/backup_ioerr çok yavaş): yalnız fts3fault3 farklı (46 -> 48, iyileşme).
+- cargo test --workspace (ref-p/cargo-final.log): 63 başarısız ad, d27/koord-m12 listesinin altkümesi (yeni ad yok).
+  Not: `-p sqliters-core --lib` tek başına koşulunca h5/h4 testlerinden 3'ü düşüyor (savepoint_rollbacks_follow_the_sub_journal_of_c,
+  rtree_five_dimensions_savepoints_4096, fts5_flush_before_statement_savepoint_survives_rollback); tam koşuda düşmüyorlar,
+  nedeni (ortam mı sub-journal mı) ayrılmadı: sonraki ajan bakmalı.
+- CLI betikleri (ref-p7-sql1) ve savepoint4 son sayımı (h4/h5) bu turda sonuçlanmadı.
+
+# 17. tur (R36 doğrulaması, sub-journal okuma yolu, Y-45)
+
+Ajan: `btree-esit`, worktree `/home/hakan/github/sqliters-y13`; betikler `scratchpad/ref-p/` (alt dizin `y45/`). Koşu etiketleri `ref-p8-*`.
+
+## 1a. `-p sqliters-core --lib` tek başına düşen 3 test: neden
+
+Neden Cargo feature birleşmesi, R36'nın commit'leri değil. `cargo test -p sqliters-core --lib` yalnız çekirdeğin
+varsayılan feature'larıyla derler: `fts5` ve `rtree` kapalı olduğundan 109 test düşer (üçü bunlardan: fts5/rtree kullanan
+`savepoint_rollbacks_follow_the_sub_journal_of_c`, `rtree_five_dimensions_savepoints_4096`,
+`fts5_flush_before_statement_savepoint_survives_rollback`; "0 bytes (Rust) vs 24576 bytes (C)" = tablo hiç oluşmadı). `--workspace`
+koşusunda diğer paketler feature'ları açar (birleşme), testler geçer. `--features fts5,rtree` ile tek başına: 340 geçti, 5 düştü
+(`fts5_rebuild_delete_all_external_content_512`, üç `main_*_one_shot_prepare_lifecycle`, `file_without_rowid_update_and_replace_in_place_512`);
+aynı 5, R36'dan önceki taban (67f14ef0, `b89f39a0^`) ile de düşüyor: R36 kaynaklı değil (kalan feature'lar workspace
+koşusunda açılıyor, ilk dördü d27 listesinde). Düzeltilecek kod yok; tek paket koşusu için `--features fts5,rtree` kullanılır.
+
+## 2. Sub-journal okuma yolu (commit 58b37edc)
+
+C karar tablosu (pager.c):
+
+| C yeri | karar | port |
+|---|---|---|
+| 3485-3591 `pagerPlaybackSavepoint` | önce ana günlükte `iOffset`ten sona, sonra `sjfd`de `iSubRec..nSubRec` kayıtları; `pDone` ile her sayfa bir kez; `pgno>dbSize(nOrig)` atlanır | `apply_subsavepoint_undo`: ana günlük kısmı `tx_journal_end` (kayıt sonu >= `journal_off`+kayıt boyu) sırasıyla; sub-journal kısmı `sjfd.read_at` ile kayıt kayıt, `done` kümesi |
+| 3527 `pSavepoint && !pagerUseWal` | WAL'de ana günlük kısmı yok | `if !wal` |
+| 3571-3578 | `pSavepoint` NULL (işlem savepoint'i) ise sub-journal okunmaz | `is_tx_slot` (`index < transaction_savepoint`) |
+| 7160 `pagerUseWal \|\| isOpen(jfd)` | `journal_mode=OFF`'ta jfd açılmaz: playback yok, `dbSize` kalır | `skip_playback` artık her OFF'ta (önceden yalnız özel geçici + OFF) |
+| 4629-4664 `subjournalPage` | OFF'ta kayıt yazılmaz ama `nSubRec++` ve `addToSavepointBitvecs` olur | `subjournal_write` OFF'ta döner, `subjournal_note` sayacı artırır, kümeler güncellenir (zaten böyleydi) |
+| 4658-4661 `addToSavepointBitvecs` | bit TÜM savepoint'lerde atılır | `pager_write`/`subjournal_page_if_required`/NOCONTENT: tüm slotlara `saved_pages.insert` |
+| 7136-7139 | bırakılan savepoint'in `pInSavepoint`i yok edilir (üst savepoint zaten tüm bitleri taşır) | `release_subsavepoint` birleştirme yapmıyor, yalnız atıyor |
+
+Kaldırılan ikinci kopya: `SubsavepointSlot.saved_pages` artık `FastPgnoMap<()>` (yalnız küme), `saved_seq` ve "iç görüntüleri üst slota katla"
+mantığı silindi (C'de sjfd kayıtları rollback'te kısaltılmaz, iç savepoint kayıtları `iSubRec` arkasında kalır ve sonraki rollback'te
+yeniden oynatılır; bu kendiliğinden C'nin davranışı). Ana günlük görüntüsü hâlâ `tx_preimages`'ten (Kapsam bulgusu 1).
+`journal_mode=OFF` + ROLLBACK TO artık sayfaları geri yüklemiyor (C: jfd kapalı; savepoint-13.4 yalnız tam ROLLBACK'i dener).
+
+## 3. journal_mode=MEMORY: yapılmadı, neden
+
+`tx_preimages` (+ `tx_journal_end`) okuyucuları: (a) canlı rollback `rollback_internal` (lib.rs ~7033-7101: sayfaları db dosyasına yazar,
+`tx_journal_end > journal_hdr` ile senkron sınırı denetler, önbellekteki sayfalara görüntüyü kopyalar), (b) savepoint playback ana günlük
+kısmı (yukarıdaki), (c) `pending_byte_copy.early_truncate` yazımı (~6395), (d) pager birim testleri (10131-10208). C'de üçü de `jfd`den
+`pager_playback_one_page` ile okur (jfd: dosya ya da `sqlite3MemJournalOpen`). Port'ta kayıt okuma kodu yalnız sıcak-günlük yolunda
+(`replay_hot_journal_sections`, dosya yoluna ve kilitlere bağlı) var; canlı rollback onu kullanmıyor. `tx_preimages`'ı kaldırmak =
+canlı rollback'i (senkron sınırı, `db_file_modified`, sayfa 1 `dbFileVers`, bellek veritabanı, özel geçici, backup yayınları) bu ortak
+`pager_playback`a taşımak: ayrı, büyük bir iş (bkz. Kapsam bulgusu 1); bu turda başlatılmadı.
+
+## 4. Y-45 / Y-14 backup.c sayfa boyutu değişimi (commit 9784bdbd)
+
+Bulgu: fark `backup.c` yolunda değil, vacuum.c:286-287 ve `sqlite3PagerSetPagesize`te. C `sqlite3BtreeSetPageSize(pTemp, pMain sayfa boyutu)` ve
+sonra `(nextPagesize)` olmak üzere iki çağrı yapar; her `sqlite3PcacheSetPageSize` yeni önbelleği ESKİ sayfa boyutuyla
+`numberOfCachePages` hesabıyla boyutlandırır (pcache.c, `sqlite3GlobalConfig.pcache2.xCachesize(pNew, numberOfCachePages(pCache))`, sonra
+`szPage = szPage`). Port tek çağrı yapıyor ve önbelleği tembel (`pcache_sync_page_size`, ilk fetch'te) eşliyordu: geçici veritabanının
+önbelleği yanlış sayfa boyutuyla hesaplanıp C'deki taşmalar olmuyordu. Ölçüm (testvfs, `ref-p/y45/t2.test`: 2048'lik veritabanı,
+600 satır, `btree_set_cache_size 10`, `PRAGMA page_size=512; VACUUM`):
+
+| | C | port önce | port sonra |
+|---|---|---|---|
+| anon (geçici dosya) yazma | 1275 | 0 | 1275 |
+| test.db yazma | 321 | 319 | 321 |
+| test.db-journal yazma / sync | 614 / 2 | 614 / 2 | 614 / 2 |
+
+`PRAGMA cache_size=10; page_size=512; VACUUM`: sync 52/52, anon 1397/1397, test.db 321/321 (önce 319). Kalan: tek bir geçici sayfanın
+(176128) yazılma yeri 940 satır geç (C 342. satır, port 1282); 4096'ya büyütmede (`cache_size=10`) C 194 test.db yazması, port 195 ve
+bir anon yazma yeri farklı (`ref-p/y45/c|r` karşılaştırmaları). Çökme VFS'li 48/46 senaryosu bu ağaçta yeniden üretilemedi
+(testvfs ile sync sayıları eşit); `backup_write_page`/`backup_finalize` yeniden yazımı gerekmedi, ama `backup_finalize` hâlâ kaynak sayfaları
+bellekte birleştiriyor (kapsam bulgusu 2).
+
+## 5. R36'dan kalan gerileme: savepoint4 zaman aşımı (commit e17130a6)
+
+R36'nın 3d7adb17'si savepoint4'ü (d27/koord-m13: 3566 geçti, 195 sn) 1500 sn zaman aşımına düşürüyordu (ref-p8-a1/f1/b2/sv4: `timeout`);
+R36 bunu görmemişti (`ref-p7-q1` 3d7adb17 öncesi). Neden: alt sürecin sub-journal'ı artık 64 KB'ı aşınca gerçek geçici dosyaya taşıyor;
+`sqliters-vfs` `open_internal` adsız geçici dosyada O_TMPFILE'ı yalnız `TEMP_JOURNAL|TRANSIENT_DB` bayraklarında deniyordu (C: `!zName`
+dalı, os_unix.c:6649-6669, her dosya türü için). SUBJOURNAL adlandırılmış `etilqs_*` yedeğine düşüyor; çökme VFS testlerinde her çocuk
+süreç PRNG'yi aynı tohumla başlatır, çökmüş çocukların bıraktığı dosyalar (`/var/tmp` 146, `/tmp` 683 adet `etilqs_*` birikmişti) aynı adlarla
+çakışır, `unixGetTempname` 11 denemeden sonra "SQL logic error" döner (C ile aynı sınır), her çocuk hata ile çıkar, test döngüsü bitmez.
+Düzeltme: bayrak koşulu kaldırıldı (`READWRITE|CREATE|EXCLUSIVE|DELETEONCLOSE` + ad yok). savepoint4 tek başına 123 sn, 3440/3440 (C 3402).
+**Kapsam bulgusu 6 (aşağıda): adlandırılmış geçici dosya yedeği** hâlâ C'den ayrılıyor (C unlink'i açıştan hemen sonra yapar,
+os_unix.c:6769; port kapanışta siler); O_TMPFILE desteklenmeyen dosya sistemlerinde çökme sonrası sızıntı olur.
+
+## 17. tur: doğrulama sonuçları
+
+- `cargo test --workspace` (ref-p/cargo18.log, son kod): 64 başarısız ad; koord-m13 listesine göre yeni ad yalnız
+  `c_align_h2_tests::file_without_rowid_update_and_replace_in_place_512`: tabanda (73391132, R36 birleşimi) da düşüyor (2/2 koşuda), tek başına geçiyor,
+  `--workspace --lib` ve çok iş parçacıklı koşuda düşüyor, `--test-threads=1`'de geçiyor: sıraya/zamanlamaya bağlı, önceden var olan kararsızlık, bu turun işi değil.
+  `tests/phase1_pager_journal_modes.rs` OFF + ROLLBACK TO beklentisi C'ye (pager.c:7160) çevrildi (f75cf243).
+- Tcl: ref-p8-g1 (1033 dosya, son ikili), koord-m13'e göre yalnız sayı farkları, geçen/düşen dosya yok: interrupt 3087->3090 (C 3098), mmapfault 26->33 (C 200),
+  pagerfault 2819->2816 (C 31079), savepoint4 3566->3440 (C 3402), tempfault 2007->2006 (C 16312), walfault eşit. ioerr3 171->165 = C (165).
+  ref-p8-s2 (ioerr*, backup_ioerr): ioerr*, ioerr2..6 eşit; backup_ioerr zaman aşımı yerine bitti: fail 59503/69421 (C 81376 geçti), 9918 alt test düşüyor
+  (`backup_ioerr-2.x.y`), ilk kez ölçülebildi: sonraki tur incelemeli.
+- CLI betikleri (ref-p8-sql2): koord-m13-sql ile özdeş (27 betik).
+- Koşturulmadı: ioerr/backup_ioerr dışında listF'in dışındaki ~200 dosya (listB'nin tamamı), `d<N>` tam denetimi.
+
+## Kapsam bulguları (17. tur)
+
+1. (tekrar) Ana günlük görüntüleri `tx_preimages`'ta: canlı rollback, savepoint playback ana günlük kısmı ve backup erken kesme yazımı bu haritadan okuyor; C'de `jfd`den
+   `pager_playback_one_page` ile. Kaldırmak için canlı rollback ortak bir `pager_playback`a taşınmalı (bkz. 3. bölüm).
+2. `backup_finalize` farklı sayfa boyutunda kaynak sayfaları bellekte (`backup_raw_staging`) birleştiriyor; C `backupOnePage`'de hedef sayfaları tek tek yazar. Y-45'in sayısal
+   hedefi (sync) bu ağaçta zaten eşit çıktı, ama yapı C'nin yolu değil.
+3. `pagerWriteLargeSector`, `sqlite3_stmtjrnl_spill` yapılandırması test paketince kullanılmıyor (R36 bulgusu 3).
+4. Y-45 kalan: 4096'ya büyütmede (`cache_size=10`, VACUUM) test.db yazma 195/194 ve bir anon yazma yeri; 512'ye küçültmede tek anon sayfa (176128) yeri.
+5. `file_without_rowid_update_and_replace_in_place_512` sıraya bağlı kararsız (yukarıda).
+6. Adlandırılmış geçici dosya yedeği (yukarıda), `/tmp` ve `/var/tmp`'de eski `etilqs_*` sızıntıları (kullanıcı ortamı, silinmedi).
+7. backup_ioerr: 9918 düşen alt test (bkz. doğrulama).
+
+# 18. tur (Y-55 unlink at open, Y-54 backup_ioerr, Y-51 yük altında bayt farkı, Y-56 planı)
+
+Worktree `/home/hakan/github/sqliters-y13`, dal `btree-esit`, taban 37d814cd. Ham sonuçlar: `ref-p/` altında (scratch), etiketler `ref-p9-a` (list18, 111 dosya), `ref-p9-b` (backup*.test), `ref-p/cargo-p9.log`.
+
+## Y-55: DELETEONCLOSE dosyası açıştan hemen sonra silinir (commit 60a50807)
+C (os_unix.c:6759-6770) `isDelete` için `osUnlink(zName)` yapar ve `zPath` boş kalır (taşınma denetimi, WAL-shm yok). Port yalnız O_TMPFILE'ın yedek adını siliyordu
+(`linked = !has_unnamed_inode && (!anonymous_temp || remove_file().is_err())`); şimdi `delete_on_close` olan her unix açılışı siler (`crates/sqliters-vfs/src/lib.rs`, `linked`).
+Silme başarısızsa kapanışta silme korunur (C sonucu yok sayar). Adla yeniden açan yer: port'ta yok (temp dosya adı yalnız açıştaki `target_path`; `has_moved`/`supports_wal_shm`
+`path` yoksa C gibi false). Doğrulama: list18 (111 dosya), koord-r38'e göre özdeş sayılar (savepoint4, crash*, pager*, vacuum*, temp* dahil).
+
+## Y-54: backup_ioerr (commit: aşağıdaki "Commit'ler")
+İki neden, ikisi de port'un araç/ön katmanında, C kararı doğru yerde değildi:
+1. `crates/sqliters-tcltest/src/harness.rs` `dispatch_backup_method`: `step` başarısızlığında hedef bağlantının hata durumunu (`set_db_error`) yazıyordu ve dönüş kodunu
+   bağlantının `errMask`ıyla maskeliyordu. C (test_backup.c `backupTestCmd`) hedefe dokunmaz: yalnız `sqlite3_backup_finish` hedefe `sqlite3Error(p->pDestDb, rc)` yazar
+   (backup.c:641) ve ikisi de `p->rc`yi maskesiz döndürür. Düzeltildi (`step`: hata durumu değişmez, ad `extended_code`dan; `finish`: ad maskesiz). 2.x.2/2.x.4 buradan.
+2. `crates/sqliters-core/src/backup.rs` ilk adımda `pager.set_page_size(src_ps)` çağırıyor ve `Pager::set_page_size` dosya başlığını okumak için `begin_read` (ACCESS/READ/FSTAT)
+   yapıyordu (`header_probe`); sonucu `let _ =` ile yutuluyordu. C'de `setDestPgsz` → `sqlite3PagerSetPagesize` OPEN durumunda G/Ç yapmaz (pager.c: `eState>PAGER_OPEN`
+   koşulu), yani C'nin enjekte G/Ç hatası sayacına girmez ve hata yutulmaz. Yeni `Pager::set_page_size_without_probe` (backup.rs yalnız onu çağırır); G/Ç hata dizisi
+   (iError 1..12) C ile aynı: ACCESS, READ, ACCESS, FSTAT, ACCESS, READ, ACCESS, FSTAT, WRITE, READ, ?, WRITE. 2.5.x..2.8.x buradan (hata yutuluyordu: step OK dönüyordu).
+Kayıtlı yan etki: hedef boş olmayan dosyada sayfa boyutu `begin_exclusive`'in başlık okumasıyla belirlenir, backup*.test hepsi koşuldu (aşağıda).
+
+## Y-51: neden (commit 7db5a95d)
+`session::tests::xoutput_may_call_the_session` `set_session_options(true,true)` ile **süreç genelinde** `ENABLE_PREUPDATE_HOOK`/`ENABLE_SESSION` derleme seçeneğini açıyordu ve
+geri almıyordu; `sqliters-core --lib` testleri çok iş parçacıklı koşunca açık seçenekle çalışan `file_without_rowid_update_and_replace_in_place_512` farklı bayt yazıyordu.
+Rust doğru: C testfixture'ı (ENABLE_PREUPDATE_HOOK ile derli) bu betik için tam olarak Rust'ın açık seçenekle yazdığı baytları yazıyor (`cmp` eşit), `sqlite3_ext`/cbin kabuğu
+(seçeneksiz) beklenen baytları yazıyor. Sadece `--list` süzgeciyle ikili arama: `session::tests::xoutput_may_call_the_session` + h2 testi = her seferinde düşüyor.
+Çözüm: `c_reference_tests::COMPILE_OPTIONS` RwLock; C dosya karşılaştırmaları (8 yardımcı) paylaşımlı, seçenekleri açan test `SessionOptionsOn` ile özel kilit + geri yükleme.
+Kapsam bulgusu: preupdate-hook açıkken değişen kod üretimi/bayt farkı C'de gerçek (test paketinde testfixture ile aynı); karşılaştıran başka test yok.
+Bilinen ayrı: `-p sqliters-core --lib` tek başına her koşuda düşen 3 test (`main_check_pragma_decimal/numeric_limit...`, `main_integrity_check_has_c_one_shot_prepare_lifecycle`), önceki turlarda da (1a).
+
+## Y-56: canlı geri alma `jfd`'den: YAPILMADI, plan ve kapalı envanter
+Neden yapılmadı: değişiklik pager'in rollback, savepoint, backup ve memdb yollarının hepsine dokunuyor; Y-54/Y-55/Y-51 sonrası bağlam bütçesi yetmedi. Yapılacak iş:
+**Okuyucular (tamamı, `crates/sqliters-pager/src/lib.rs`, 18. tur başı numaraları):**
+- `rollback_internal` ~7020-7100: `tx_preimages.keys()` + `tx_journal_end[pgno]` ile sıralama (7031), senkron sınırı `tx_journal_end[pgno] > journal_hdr` (7038), `db_file.write_at(orig_data)` (7044),
+  sayfa 1 `db_file_vers` (7077), önbelleğe kopya (7084) ve `publish_backup_page` (7054). C karşılığı: `pager_playback` → `readJournalHdr` + döngü `pager_playback_one_page` (pager.c, `isSynced`,
+  `pDone` Bitvec, `cksum`, `pPager->dbFileVers` güncellemesi `pgno==1`, `sqlite3BackupUpdate`, `pPg` varsa `memcpy` + `sqlite3PcacheMakeClean`/`pPager->xReiniter`).
+- `pagerPlaybackSavepoint` karşılığı ~7545-7630: ana günlük kısmı `tx_journal_end` + `tx_preimages` (7560, 7613); C `jfd`'yi `sp.journal_off`'tan `journal_off`'a kadar sırayla okur.
+- `pending_byte_copy.early_truncate` yazımı ~6383: sayfaları `tx_preimages.get` ile okur; C'de bu sayfalar `sqlite3PagerWrite` ile yazılabilir yapılmış (kirli) ve `CommitPhaseOne` geri yazar.
+- Birim testleri ~10108-10109 ve 10185 (`tx_journal_end`) ve 10131-10208.
+**Yazıcılar/temizleyiciler:** ekleme 5130 (`mark_single_page_writable`), `tx_journal_end.insert` 7992 (`append_journal_page`), temizleme 4588/4592, 6077, 6617, 6800, 6921, 7206, 7873.
+**Önkoşul: günlük her yerde bir `jfd` olmalı.** Bugün `journal_file` yalnız NamedDisk dosyası ve PrivateTemporary `memjournal::journal_open` (4696-4716) için var; `JournalMode::Memory` (4663-4672) ve
+`DatabaseKind::Memory` (MEMDB) için yok, kayıtlar hiç yazılmıyor (yalnız `journal_off` ilerliyor, 7968 notu). C: `journal_mode=MEMORY` → `sqlite3MemJournalOpen(pPager->jfd)`
+(pager.c pager_open_journal), `memDb` için günlük de `jfd` (MEMDB sayfa kopyalarını geri almak için) açılır; `memjournal.rs::mem_journal_open()` (satır 105) hazır.
+**Adımlar (her biri ayrı commit, aralarda tüm pager/savepoint/vacuum/backup/ioerr/crash dosyaları):**
+1. `JournalMode::Memory` ve MEMDB için `journal_file = Some(mem_journal_open())`, `append_journal_page` kayıtları yazsın (artık `tx_preimages`la iki yerde: geçici). Kayıt biçimi/sağlama toplamı diskle aynı.
+2. `pager_playback_one_page(offset, &mut pDone, isSavepoint, ...)`'ın port'u (readJournalHdr sonrası yalnız kayıt okuma): kayıt okur, cksum doğrular, `pDone`, `isSynced = no_sync || off <= journal_hdr`,
+   `pgno==1` → `db_file_vers`, `db` dosyasına yazım (senkron + `!isSavepoint`...), `pcache` sayfasına `memcpy`, `sqlite3BackupUpdate` (= `publish_backup_page`). `replay_hot_journal_sections`'ın kayıt
+   döngüsüyle ortaklaştır (şu an ayrı kod).
+3. Savepoint ana günlük kısmını bu fonksiyona taşı (sıralı tarama `sp.journal_off..journal_off`), `tx_journal_end` kullanımını kaldır.
+4. Canlı rollback'i `pager_playback`'e taşı (`end_playback` sonrası: dbSize, `pager_truncate`, `sync_db_after_playback`); `restore_pgnos` sıralaması ve senkron sınırı gider.
+5. `early_truncate` yazımını kirli sayfa yoluna çevir (`sqlite3PagerWrite` ile kirli, `CommitPhaseOne` yazar), `tx_preimages` ve `tx_journal_end` alanlarını sil, birim testlerini jfd üzerinden yeniden yaz.
+Risk noktaları (R38 analizi): senkron sınırı (`ioerr*`, `crash*`, `pagerfault*`), `db_file_modified`, sayfa 1 `dbFileVers` (değişim sayacı → backup/`PRAGMA data_version`), özel geçici veritabanı (`clear_writable`),
+memdb (`journal_mode=OFF` benzeri yol 7120+), backup yayınları (`backup_publications`). Tam doğrulama: listF + backup_ioerr (23 dk) + cargo pager birim testleri.
+
+## 18. tur: doğrulama ve kapsam bulguları
+- Tcl: ref-p9-a (list18, 111) ve ref-p9-f (listF, 1040 dosya, son ikili bin-p9c) koord-r38'e göre sayı farkı yok; tek fark backup_ioerr (listF'te 1500 sn zaman aşımı, ayrı koşuldu).
+  ref-p9-io (son ikili, TIMEOUT=3000): backup_ioerr **68505/68505 geçti** (önce 59503/69421). backup*.test (ref-p9-c) tabanla eşit (backup.test'in 4 eski düşüşü hariç).
+- CLI betikleri (ref-p9-sql): koord-r38-sql ile özdeş. cargo test --workspace (cargo-p9.log): tabana göre yeni ad yalnız `test_database_kind_named_private_temporary_and_memory_lifecycle`
+  (temp dosya açıkken var sanıyordu; C açıştan sonra siler; test C'ye çevrildi, 741a61ad); yeni gerileme yok, geçen/düşen eski ad farkı yok.
+- Kapsam bulgusu: backup_ioerr C'de 81376 alt test, port'ta 68505 (hepsi geçiyor): iError döngüsü `sqlite_io_error_pending<=0` ile bitiyor, yani port daha az G/Ç işlemi yapıyor
+  (G/Ç işlem sayısı C'den az). İlk 12 iError dizisi C ile aynı; sonraki farkın yeri belirlenmedi (sonraki tur: iError>12 için C ve port işlem dizisi izi).
+- Koşturulmadı: listF dışındaki ~200 dosya, d<N> tam denetimi, Y-56.

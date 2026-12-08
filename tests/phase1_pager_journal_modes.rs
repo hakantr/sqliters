@@ -923,7 +923,9 @@ fn test_database_kind_named_private_temporary_and_memory_lifecycle() {
         }
         assert_eq!(spy.counters.temp_db_opens.load(Ordering::Relaxed), index + 1);
         let path = spy.last_temp_db_path().expect("temporary DB path recorded");
-        assert!(path.exists());
+        // os_unix.c:6769: a delete-on-close file is unlinked right after it is opened, so
+        // the name is already gone while the pager uses the file.
+        assert!(!path.exists());
         paths.push(path);
         assert_eq!(
             pager.lock_state_for_diagnostics().unwrap(),
@@ -1489,10 +1491,12 @@ fn test_journal_mode_matrix_memory_off_savepoint134_and_reserved_delete_guard() 
     mem_rec.write_page(2).unwrap()[0..6].copy_from_slice(b"INNER!");
     assert!(!j_path.exists());
 
-    // `ROLLBACK TO` sub-savepoint 0 restores `"OUTER!"` and `page_count == 2` even in `JournalMode::Off`!
+    // pager.c:7160 "else if( pagerUseWal(pPager) || isOpen(pPager->jfd) )": `journal_mode=OFF`
+    // opens no journal file, so `ROLLBACK TO` plays nothing back: the page keeps "INNER!" and
+    // `dbSize` stays 3 (C's behaviour; the sub-journal holds no record either, pager.c:4632).
     mem_rec.rollback_to_subsavepoint(0).unwrap();
-    assert_eq!(mem_rec.page_count(), 2);
-    assert_eq!(&mem_rec.read_page(2).unwrap()[0..6], b"OUTER!");
+    assert_eq!(mem_rec.page_count(), 3);
+    assert_eq!(&mem_rec.read_page(2).unwrap()[0..6], b"INNER!");
 
     // Full `rollback()` on disk DB in `Off` mode discards dirty cache (`header_loaded = false`)
     // so the next `begin_read()` reloads `"DISK_1"` from untouched disk!

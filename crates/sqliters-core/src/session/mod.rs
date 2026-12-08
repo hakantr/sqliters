@@ -1269,7 +1269,8 @@ mod tests {
     #[test]
     fn xoutput_may_call_the_session() {
         let _g = limit_guard();
-        sqliters_types::set_session_options(true, true);
+        // (process-wide compile options: see c_reference_tests::COMPILE_OPTIONS)
+        let _options = crate::c_reference_tests::SessionOptionsOn::new();
         let conn = crate::Connection::open_in_memory().unwrap();
         conn.execute("CREATE TABLE t1(a PRIMARY KEY, b)").unwrap();
         let s = Session::create(&conn, "main").unwrap();

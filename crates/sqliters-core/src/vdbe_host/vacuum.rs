@@ -323,10 +323,6 @@ impl WriteHost<'_, '_> {
             bt.pager_mut().set_synchronous(synchronous);
             bt.pager_mut().set_full_sync_flags(full_sync.0, full_sync.1);
             bt.set_cache_spill(true);
-            if !p_out {
-                // (the private temporary database keeps no journal of original pages on disk)
-                bt.set_journal_mode(JournalMode::Memory).map_err(wrap)?;
-            }
             // (its CREATE statements run under the connection's SQLITE_LegacyFileFmt)
             bt.pager_mut().set_legacy_file_format(legacy);
         }
@@ -367,6 +363,13 @@ impl WriteHost<'_, '_> {
         let target_ps = effective_page_size(src_ps, if is_mem_db { None } else { next_ps }, n_res);
         {
             let bt = self.ctx.inner.db_set.slot_mut(temp_id).and_then(|s| s.btree.as_mut()).ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
+            // vacuum.c:286-287: "sqlite3BtreeSetPageSize(pTemp, sqlite3BtreeGetPageSize(pMain), nRes, 0)
+            // || (!isMemDb && sqlite3BtreeSetPageSize(pTemp, db->nextPagesize, nRes, 0))": two
+            // calls; each one resizes the page cache with the page size the cache had before it
+            // (`sqlite3PcacheSetPageSize`: `numberOfCachePages(pCache)` ahead of `szPage = szPage`).
+            if target_ps != src_ps {
+                bt.pager_mut().set_page_size(src_ps).map_err(wrap)?;
+            }
             bt.pager_mut().set_page_size(target_ps).map_err(wrap)?;
             bt.pager_mut().set_reserved_bytes(n_res).map_err(wrap)?;
             let _ = bt.set_configured_auto_vacuum(target_autovac);

@@ -7,13 +7,14 @@ Bu belge, sqliters'ın 1:1 karşılaştırıldığı C SQLite referansının ner
 | Alan | Değer |
 |---|---|
 | Hat | SQLite trunk (`github.com/sqlite/sqlite`, `master` dalı; Fossil deposunun aynası) |
-| Git commit | `65ceee7c97b1ec3db2c2e76a78f3c254abc1d473` |
-| Fossil check-in | `c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985` |
-| Sürüm | `3.55.0` (sürüm check-in'i, 2026-12-07 14:18:39 UTC) |
+| Git commit | `2da5f5152a4d240a201b411aec63fa33d56f8ce1` |
+| Fossil check-in | `a6a77a6bbae70ed959f796ad68af538d87ac26637b646630f978a012ff3fa418` |
+| Sürüm | `3.56.0` (trunk, 2026-12-08 00:19:43 UTC; VERSION 40ef503'te 3.56'ya çıktı) |
 | Kaynak ağacı | `sqlite/` (git'e dahil değil; `.gitignore`) |
 | Kayıt | `target/sqlite-ref/REFERENCE.txt` |
 
 Referans geçmişi:
+- 2026-12-08 (d28 öncesi): `65ceee7c` → `2da5f515` (2026-12-08 00:19 UTC); 2 commit. Tablo: `docs/YOL_HARITASI.md` F2.14. Eski ikililer ve test ara ürünleri `target/sqlite-ref-65ceee7c/`. testfixture'ın `compile_options` listesi değişmedi.
 - 2026-12-07 (d27 öncesi): `b5cfd9aa` → `65ceee7c` (2026-12-07 14:18 UTC, 3.55.0 sürüm check-in'i); 3 commit. Tablo: `docs/YOL_HARITASI.md` F2.13. Eski ikililer ve test ara ürünleri `target/sqlite-ref-b5cfd9aa/`. testfixture'ın `compile_options` listesi değişmedi.
 - 2026-12-07 (d26 öncesi): `bb144c77` → `b5cfd9aa` (2026-12-07 00:13 UTC); 33 birleştirme dışı commit. Tablo: `docs/YOL_HARITASI.md` F2.12. Eski ikililer ve test ara ürünleri `target/sqlite-ref-bb144c77/`. testfixture'ın `compile_options` listesi değişmedi.
 - 2026-12-05 (d25 öncesi): `9118365b` → `bb144c77` (2026-12-05 14:11 UTC); 6 commit (bb144c7 alt sorgular ifade derinliğine sayılır, 258e9f7 CLI heredoc taşması, 1a9b057 JSON SQLITE_LIMIT_LENGTH, 00f330b ve cd8fdd9 tarih/saat sınır durumları, 033e67e kvvfs). Eski ikililer `target/sqlite-ref-9118365b/`. `compile_options` değişmedi. Testlerin derlediği C ara ürünleri (`amalg/`, `c_*_helper`, `sqlite3.o`, `sqlite3_strict_subtype.o`) referansla birlikte eskir: güncellemede `target/sqlite-ref-<eski>/test-artifacts/` altına taşınır, `cargo test` yeniden derler. `tests/sqlite_test_manifest.json` `tools/generate_sqlite_test_wrappers.py` ile yeniden üretilir.

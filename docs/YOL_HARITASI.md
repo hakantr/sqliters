@@ -244,6 +244,9 @@ Değişen satır sayısıyla `src/` dosyaları:
     - `--rbu` configure bayrağı (95b400a).
   - **Geçerli değil:** a61a2b0, ad9465d (uyarılar); f83cc78 (OMIT_CTES/OMIT_FLOATING_POINT derlemeleri; o seçenekler port'ta feature değil); b697ee7, 6d2324c (test düzenlemeleri, yeni testler koşuyla gelir).
   - **Durum (R20, birleştirme `271889f`):** çekirdek 64c6b83, fd27955, 0d8421c (5d539c2); f287777 port'ta vardı (10MB `debug_assert` eklendi); CLI c81af0a (da17095); FTS5 8f1b2bc ve recover 502f757 (ad0a8d0); 18fddd4 geçerli değil (fts5_hash'in `nAlloc` payı Rust'ta gözlenmiyor); 4682786 ve e48c8ca özellik gelince (`.expert` ve zipfile port'ta yok, K-01). values, insert4, shell2 ve hook-14.x C ile eşit; hook'ta kalan 3.x ve 5.2.1 Y-13 işiydi (R23, 2c770c75).
+- [ ] **F2.14 Trunk `65ceee7c` → `2da5f515` (2 commit, 2026-12-08, d28 öncesi).** Sınıflar: port'ta var / port edilecek / özellik gelince / geçerli değil.
+  - 40ef503 `.recover`: ASCII dışı tanımlayıcılar kesilmiyor (sqlite3recover.c, [bugs:f1c42bd98f]); VERSION 3.56.0; misc001.sql'e yeni CLI betiği. Sürüm dizeleri (`SQLITE_VERSION`, `SQLITE_VERSION_NUMBER`, kaynak kimliği, FTS5 sürüm dizesi ve testlerdeki beklentiler) koordinatör tarafından güncellendi; recover düzeltmesi: port edilecek.
+  - 2da5f51 OP_Column'da küçültme ve hız ayarı (vdbe.c): davranış değişikliği olup olmadığı denetlenecek; yoksa geçerli değil (Faz 7 notu).
 - [x] **F2.13 Trunk `b5cfd9aa` → `65ceee7c` (3 commit, 2026-12-07, d27 öncesi).** Sınıflar: port'ta var / port edilecek / özellik gelince / geçerli değil.
   - 65ceee7 3.55.0 sürüm check-in'i: yalnız kaynak kimliği değişti; `SQLITE_SOURCE_ID` ve FTS5 sürüm dizesi güncellendi.
   - a8226b4 `SQLITE_DBCONFIG_FP_DIGITS` belgesi: geçerli değil (kod değişikliği yok).

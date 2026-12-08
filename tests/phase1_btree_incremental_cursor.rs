@@ -513,7 +513,7 @@ fn c_cursor_helper() -> &'static Path {
             .output()
             .expect("run c_btree_cursor_helper version");
         assert!(ver_out.status.success());
-        assert_eq!(String::from_utf8_lossy(&ver_out.stdout).trim(), "3.55.0");
+        assert_eq!(String::from_utf8_lossy(&ver_out.stdout).trim(), "3.56.0");
         helper_bin
     })
 }

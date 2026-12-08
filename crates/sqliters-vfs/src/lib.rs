@@ -4240,8 +4240,9 @@ impl Vfs for OsVfs {
 
         #[cfg(unix)]
         let anonymous_temp = path.is_none() && !flags.is_readonly()
-            && flags.contains(OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::DELETEONCLOSE)
-            && (flags.contains(OpenFlags::TEMP_JOURNAL) || flags.contains(OpenFlags::TRANSIENT_DB));
+            // os_unix.c:6649-6669: "else if( !zName )": whatever file type asks for a temp file
+            // (statement/sub-journal, sorter, transient db ...) tries O_TMPFILE first.
+            && flags.contains(OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::DELETEONCLOSE);
         #[cfg(unix)]
         let (temp_path, unnamed) = if anonymous_temp {
             let (path, file) = sys::unix::open_anonymous_temp()?;
@@ -4432,7 +4433,9 @@ impl Vfs for OsVfs {
         };
 
         #[cfg(unix)]
-        let linked = !has_unnamed_inode && (!anonymous_temp || fs::remove_file(&target_path).is_err());
+        // os_unix.c:6759-6770: "if( isDelete ){ ... osUnlink(zName); }" right after the
+        // open, for every SQLITE_OPEN_DELETEONCLOSE file (the result is ignored there).
+        let linked = !has_unnamed_inode && (!delete_on_close || fs::remove_file(&target_path).is_err());
         #[cfg(not(unix))]
         let linked = true;
 

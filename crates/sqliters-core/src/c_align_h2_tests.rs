@@ -31,6 +31,7 @@ impl Drop for TempDb {
 }
 
 fn assert_file_is_what_c_writes(name: &str, stmts: &[&str]) {
+    let _options = crate::c_reference_tests::c_compile_options_shared();
     let db = TempDb::new(name);
     let conn = Connection::open(&db.0).unwrap();
     for sql in stmts {
