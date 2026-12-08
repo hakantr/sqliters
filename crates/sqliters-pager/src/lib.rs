@@ -4215,6 +4215,7 @@ impl Pager {
         if self.wal.as_ref().unwrap().is_readonly() {
             self.readonly = true;
         }
+        let header_was_loaded = self.header_loaded;
         if changed || !self.header_loaded {
             if self.header_loaded && changed {
                 self.notify_backup_restart();
@@ -4243,7 +4244,10 @@ impl Pager {
         {
             return Ok(());
         }
-        let file_len = self.db_file()?.file_size()?;
+        // pagerPagecount (pager.c:3199-3236): "nPage = sqlite3WalDbsize(pPager->pWal);
+        // if( nPage==0 && ALWAYS(isOpen(pPager->fd)) ) sqlite3OsFileSize": the file is only
+        // measured when the WAL snapshot has no database size
+        let file_len = if wal_pages == 0 { self.db_file()?.file_size()? } else { 0 };
         if wal_pages == 0 {
             self.db_size = file_len.div_ceil(u64::from(self.header.page_size)) as Pgno;
         }
@@ -4277,21 +4281,15 @@ impl Pager {
             return Ok(());
         }
 
-        let mut hdr_bytes = [0u8; DB_HEADER_SIZE];
-        if let Some(p1_frame) = self.wal.as_ref().unwrap().find_frame(1)? {
-            self.wal
-                .as_ref()
-                .unwrap()
-                .read_frame(p1_frame, &mut hdr_bytes)?;
-        } else {
-            if file_len < DB_HEADER_SIZE as u64 {
-                return Err(SqliteError::new(
-                    ErrorCode::NotADb,
-                    "file is not a database",
-                ));
-            }
-            Self::read_database_bytes(self.db_file()?, &mut hdr_bytes, 0)?;
+        if wal_pages == 0 && file_len < DB_HEADER_SIZE as u64 {
+            return Err(SqliteError::new(
+                ErrorCode::NotADb,
+                "file is not a database",
+            ));
         }
+        // lockBtree (btree.c:3322) reads page 1 with `sqlite3PagerGet(pBt->pPager, 1, &pPage1, 0)`:
+        // one page read (WAL frame or database page), no separate 100-byte header read
+        let hdr_bytes = self.read_cached_page1_header()?;
 
         let mut snap_hdr = DatabaseHeader::parse(&hdr_bytes)?;
         if snap_hdr.forces_readonly() {
@@ -4320,7 +4318,10 @@ impl Pager {
             if self.header_loaded {
                 self.notify_backup_restart();
             }
-            self.pcache_reset();
+            // (`changed || !header_loaded` reset the cache above: page 1 was read afterwards)
+            if !(changed || !header_was_loaded) {
+                self.pcache_reset();
+            }
         }
         if snap_hdr.page_size != self.header.page_size {
             // `lockBtree` → `sqlite3PagerSetPagesize` → `pager_reset()`.
@@ -6843,7 +6844,7 @@ impl Pager {
                     // `pagerUndoCallback` → `readDbPage(1)`: a page 1 that was changed is
                     // re-read, which refreshes `dbFileVers`.
                     let page1_dirty = self.cache.is_dirty(1);
-                    let wrote_frames = self.pager_rollback_wal(orig_count)?;
+                    let (wrote_frames, undo_error) = self.pager_rollback_wal(orig_count)?;
                     let wal_tx_changed_pages = wrote_frames || had_dirty || self.cache_modified;
                     let page1_restored = page1_dirty || wrote_frames;
                     // `pager_end_transaction`: what is left becomes clean and the cache is cut
@@ -6877,7 +6878,13 @@ impl Pager {
                         .as_mut()
                         .expect("use_wal checked")
                         .end_write_transaction()?;
-                    return self.finish_tx_to_read_or_open(retain_read);
+                    let finished = self.finish_tx_to_read_or_open(retain_read);
+                    // sqlite3PagerRollback (pager.c:2532 area): an error from the undo is the
+                    // result, "pager_error(pPager, rc)" makes it persistent
+                    return match undo_error {
+                        Some(error) => Err(error),
+                        None => finished,
+                    };
                 }
 
                 if self.journal_mode == JournalMode::Off {
@@ -7354,7 +7361,9 @@ impl Pager {
                 // frames of the transaction are taken back and every page it touched leaves
                 // the cache (or is read again).
                 let orig_count = self.tx_orig_page_count;
-                self.pager_rollback_wal(orig_count)?;
+                if let (_, Some(error)) = self.pager_rollback_wal(orig_count)? {
+                    return Err(error);
+                }
                 let sp = &self.subsavepoints[index];
                 self.page_count = sp.orig_page_count;
                 self.header = sp.orig_header.clone();
@@ -7383,7 +7392,7 @@ impl Pager {
     /// `pagerUndoCallback` for every dirty page: a page nobody refers to leaves the cache
     /// (`sqlite3PcacheDrop`), a referenced one is read again (`readDbPage`). Returns whether
     /// the transaction had written frames.
-    fn pager_rollback_wal(&mut self, orig_count: Pgno) -> Result<bool> {
+    fn pager_rollback_wal(&mut self, orig_count: Pgno) -> Result<(bool, Option<SqliteError>)> {
         self.cache.shadow.clear();
         self.release_transient();
         let mut reverted_pgnos = Vec::new();
@@ -7396,14 +7405,24 @@ impl Pager {
         self.page_count = orig_count;
         let mut undo: Vec<Pgno> = reverted_pgnos;
         undo.extend(self.cache.dirty_pgnos_sorted());
+        // pagerRollbackWal (pager.c:2532-2556): "while( pList && rc==SQLITE_OK )": the first
+        // failing `readDbPage` ends the loop and is the result
+        let mut first_error = None;
         for pgno in undo {
             let Some(slot) = self.cache.slot_of(pgno) else {
                 continue;
             };
+            if first_error.is_some() {
+                break;
+            }
             if self.cache.n_ref(slot) == 0 {
                 self.cache.drop_page(slot);
             } else if pgno <= orig_count {
-                let ok = self.read_db_page(slot, pgno).is_ok();
+                let read = self.read_db_page(slot, pgno);
+                let ok = read.is_ok();
+                if let Err(error) = read {
+                    first_error = Some(error);
+                }
                 if pgno == 1 && ok {
                     // `pagerUndoCallback` → `readDbPage`: "if( pgno==1 ) memcpy(&pPager->
                     // dbFileVers, ..)" — the change counter of the committed page 1 is the
@@ -7416,7 +7435,7 @@ impl Pager {
                 self.cache.entry_data_mut(slot).fill(0);
             }
         }
-        Ok(wrote_frames)
+        Ok((wrote_frames, first_error))
     }
 
     /// `pagerPlaybackSavepoint`: the pages saved for `sp` get their images back, each one

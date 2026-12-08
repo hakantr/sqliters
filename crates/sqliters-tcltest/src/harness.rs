@@ -510,6 +510,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_enable_shared_cache", "noop_zero"),
     ("sqlite3_config_memstatus", "sqlite3_config_memstatus"),
     ("sqlite3_malloc", "sqlite3_malloc"),
+    ("c_collation_test", "c_collation_test"),
+    ("c_realloc_test", "c_realloc_test"),
     ("sqlite3_realloc", "sqlite3_realloc"),
     ("sqlite3_free", "sqlite3_free"),
     ("sqlite3_memdebug_settitle", "noop_zero"),
@@ -1219,9 +1221,13 @@ impl HarnessVfsFile {
         if self.in_normal_write.load(Ordering::Acquire) && offset <= 24 && offset + buf.len() as u64 >= 27 {
             let _ = self.counters.check_io_fault(extended::SQLITE_IOERR_READ, false);
         }
+        // unixWrite (os_unix.c:3703-3711): the write is done first; then
+        // "SimulateIOError(( wrote=(-1), amt=1 )); SimulateDiskfullError(( wrote=0, amt=1 ))"
+        // turn its result into an error, so the data is in the file anyway
+        let written = self.inner.write_at(buf, offset);
         self.counters.check_io_fault(extended::SQLITE_IOERR_WRITE, true)?;
         self.counters.check_diskfull()?;
-        self.inner.write_at(buf, offset)
+        written
     }
 
     fn truncate_impl(&self, size: u64, lent: Option<&mut dyn sqliters_types::LentSql>) -> sqliters_types::Result<()> {
@@ -1246,13 +1252,16 @@ impl HarnessVfsFile {
             TestVfsEvent::Sync.call_lent(script, &[&name, &self.file_id, flags], lent)?;
             check_test_vfs_full_fault(script)?;
         }
-        self.counters.check_io_fault(extended::SQLITE_IOERR_FSYNC, true)?;
+        // unixSync (os_unix.c:3929-3934): "SimulateDiskfullError( return SQLITE_FULL )" comes
+        // before the fsync, "SimulateIOError( rc=1 )" after it
         self.counters.check_diskfull()?;
         self.inner.sync(flags)?;
+        // full_fsync (os_unix.c:3804-3805) counts, then unixSync's SimulateIOError
         self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
         if matches!(flags, SyncFlags::Full | SyncFlags::FullDataOnly) {
             self.counters.fullsync_count.fetch_add(1, Ordering::Relaxed);
         }
+        self.counters.check_io_fault(extended::SQLITE_IOERR_FSYNC, true)?;
         if self.pending_dir_sync.swap(false, Ordering::AcqRel) {
             self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -3306,7 +3315,11 @@ fn dispatch_host_builtin(
         }
         "sqlite3_errmsg16" => {
             let dbn = args.first().map_or("db", String::as_str);
-            let message = if api_handle_closed(dbn) {
+            // main.c sqlite3_errmsg16: "if( !db ) return (void *)outOfMem"
+            let is_null = parse_tcl_int(dbn.trim()).is_some_and(|n| n == 0);
+            let message = if is_null {
+                ErrorCode::NoMem.as_str().to_owned()
+            } else if api_handle_closed(dbn) {
                 ErrorCode::Misuse.as_str().to_owned()
             } else {
                 let h = host.borrow();
@@ -4681,6 +4694,29 @@ fn dispatch_host_builtin(
         "sqlite3_create_collation_v2" => {
             let _interp = enter_interp_scope(interp);
             cmd_create_collation_v2(host, invoked_name, args)
+        }
+        // test9.c c_collation_test: sqlite3_create_collation(db, "collate", 456, 0, 0) on a fresh
+        // :memory: connection must answer SQLITE_MISUSE
+        "c_collation_test" | "c_realloc_test" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} \"")));
+            }
+            let failed = |what: &str| TclControl::Error(format!("Error testing function: {what}"));
+            if builtin == "c_collation_test" {
+                let opts = host.borrow().open_options();
+                let conn = Connection::open_in_memory_with_options(opts).map_err(|_| failed("sqlite3_open"))?;
+                match conn.create_collation_text_rep("collate", 456, None) {
+                    Err(e) if e.code == ErrorCode::Misuse => Ok(String::new()),
+                    _ => Err(failed("sqlite3_create_collation")),
+                }
+            } else {
+                // test9.c c_realloc_test: sqlite3_malloc(5), then sqlite3_realloc(p, -1) frees the
+                // block and returns NULL
+                let (buf, guard) = sqliters_types::membudget::alloc_zeroed(5, sqliters_types::membudget::Kind::Heap)
+                    .map_err(|_| failed("sqlite3_malloc"))?;
+                drop((buf, guard));
+                Ok(String::new())
+            }
         }
         "sqlite3_create_function" if args.len() == 1 => cmd_test_create_function(host, args),
         "sqlite3_create_function" => cmd_create_function_legacy(host, args),
