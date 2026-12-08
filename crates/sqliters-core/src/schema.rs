@@ -1383,7 +1383,7 @@ impl Schema {
                     // (prepare.c:167: the message of C's own parse of the row, see
                     // `sqlite3_init_row_error`)
                     let extra = match &parsed {
-                        Err(e) => sqliters_codegen::build_tab::sqlite3_init_row_error(sql_text, obj_type, &name, &tbl_name)
+                        Err(e) => init_row_check_name_message(sql_text, obj_type, &name, &tbl_name)
                             .or_else(|| Some(e.message.clone())),
                         _ => None,
                     };
@@ -1625,7 +1625,7 @@ impl Schema {
                 _ if is_create && !writable_schema => {
                     let sql_text = sql_opt.as_deref().unwrap_or("");
                     let extra = match &pre_parsed {
-                        Some(Err(e)) => sqliters_codegen::build_tab::sqlite3_init_row_error(sql_text, obj_type, &name, &tbl_name)
+                        Some(Err(e)) => init_row_check_name_message(sql_text, obj_type, &name, &tbl_name)
                             .or_else(|| Some(e.message.clone())),
                         _ => None,
                     };
@@ -4407,4 +4407,14 @@ impl LinkedIndexRoots {
         self.by_root.entry((t, tnum)).or_default().push(i);
         self.entries[pos].2 = tnum;
     }
+}
+
+/// prepare.c:167: the text `sqlite3_errmsg(db)` gives `corruptSchema()` after the row's
+/// `sqlite3Prepare()` failed, where C's parser stopped at `sqlite3CheckObjectName()` (build.c:1141,
+/// the CREATE names another object than the row: an EMPTY message). That decision does not
+/// depend on the schema loaded so far, so the C port can make it on a bare Parse. Any other
+/// first error of C's parser (a table the statement names, a syntax error) depends on the schema
+/// and keeps the syntax crate's message.
+fn init_row_check_name_message(sql: &str, ty: &str, name: &str, tbl_name: &str) -> Option<String> {
+    sqliters_codegen::build_tab::sqlite3_init_row_error(sql, ty, name, tbl_name).filter(String::is_empty)
 }
