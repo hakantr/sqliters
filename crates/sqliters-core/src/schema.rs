@@ -1380,8 +1380,11 @@ impl Schema {
                     if writable_schema {
                         continue;
                     }
+                    // (prepare.c:167: the message of C's own parse of the row, see
+                    // `sqlite3_init_row_error`)
                     let extra = match &parsed {
-                        Err(e) => Some(e.message.clone()),
+                        Err(e) => sqliters_codegen::build_tab::sqlite3_init_row_error(sql_text, obj_type, &name, &tbl_name)
+                            .or_else(|| Some(e.message.clone())),
                         _ => None,
                     };
                     return Err(corrupt_schema_ddl_err(&name, sql_text, extra.as_deref()));
@@ -1622,7 +1625,8 @@ impl Schema {
                 _ if is_create && !writable_schema => {
                     let sql_text = sql_opt.as_deref().unwrap_or("");
                     let extra = match &pre_parsed {
-                        Some(Err(e)) => Some(e.message.clone()),
+                        Some(Err(e)) => sqliters_codegen::build_tab::sqlite3_init_row_error(sql_text, obj_type, &name, &tbl_name)
+                            .or_else(|| Some(e.message.clone())),
                         _ => None,
                     };
                     return Err(corrupt_schema_ddl_err(&name, sql_text, extra.as_deref()));

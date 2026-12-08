@@ -1902,6 +1902,22 @@ fn fix_select(p: &mut Parse, sel: SelectId, i_db: i32) -> bool {
 // prepare.c: schema loading
 // ---------------------------------------------------------------------------------------------
 
+/// The `sqlite3_errmsg(db)` that `sqlite3InitCallback()` (prepare.c:154-167) hands to
+/// `corruptSchema()` when `sqlite3Prepare()` of the SQL text of the `sqlite_schema` row
+/// (`ty`, `name`, `tbl_name`) fails: C's parser runs with `db->init.busy` and stops at its first
+/// error, which may be `sqlite3CheckObjectName()`'s empty message (build.c:1141: the object the
+/// statement names is not the one of the row, "corruptSchema() will supply the error") or the
+/// syntax error. `None` if the text parses without an error.
+pub fn sqlite3_init_row_error(sql: &str, ty: &str, name: &str, tbl_name: &str) -> Option<String> {
+    let mut p = Parse::new(Db::new(&NoHost), sql);
+    p.a_schema.push(SchemaState::default());
+    p.db.init_busy = true;
+    p.init_i_db = 0;
+    p.init_az = [ty.to_owned(), name.to_owned(), tbl_name.to_owned()];
+    init_parse(&mut p, sql);
+    p.init_last_err.take().map(|(_, msg, _)| msg)
+}
+
 /// Run the parser over the SQL text of one `sqlite_schema` row the way `sqlite3InitCallback()`
 /// does (`sqlite3Prepare()` with `db->init.busy`, a Parse of its own in C): the schema object
 /// is built in the arenas of this Parse, no code is generated, and the counters of the
@@ -3028,4 +3044,26 @@ pub fn schema_dump(p: &mut Parse) -> Vec<String> {
         out.push(format!("LOADERR {e}"));
     }
     out
+}
+
+#[cfg(test)]
+mod init_row_error_tests {
+    use super::sqlite3_init_row_error;
+
+    // C (gdb on sqlite3InitCallback, prepare.c:167): a CREATE whose object is not the row's
+    // stops at sqlite3CheckObjectName (build.c:1141), whose message is empty; the syntax
+    // error that follows is never reached. The object of the row gets the syntax error.
+    #[test]
+    fn check_object_name_message_wins_over_the_syntax_error() {
+        assert_eq!(sqlite3_init_row_error("CREATE TABLE junk(", "table", "zz", "zz").as_deref(), Some(""));
+        assert_eq!(
+            sqlite3_init_row_error("CREATE TABLE zz(", "table", "zz", "zz").as_deref(),
+            Some("incomplete input")
+        );
+        assert_eq!(
+            sqlite3_init_row_error("CREATE TABLE zz(a ORDER", "table", "zz", "zz").as_deref(),
+            Some("near \"ORDER\": syntax error")
+        );
+        assert_eq!(sqlite3_init_row_error("CREATE TABLE zz(a)", "table", "zz", "zz"), None);
+    }
 }
