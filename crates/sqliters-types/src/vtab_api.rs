@@ -320,6 +320,12 @@ pub trait VTabHostContext {
     fn query_sql_flags(&mut self, sql: &str, params: &[Value], _prepare_flags: u32) -> Result<Vec<Vec<Value>>> {
         self.query_sql(sql, params)
     }
+    /// A module that steps a statement once and resets it (`if( SQLITE_ROW==sqlite3_step(p) ){
+    /// ..column.. } sqlite3_reset(p)`, e.g. fts5's `PRAGMA data_version`): the first row, with
+    /// no second step. `query_sql_flags` with the machine stopping after the first row.
+    fn query_sql_first_row_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<Option<Vec<Value>>> {
+        Ok(self.query_sql_flags(sql, params, prepare_flags)?.into_iter().next())
+    }
     /// The statement of an eponymous pragma table (pragma.c `pragmaVtabFilter`:
     /// `sqlite3_prepare_v2()` and `sqlite3_step()` on the connection): its rows. A prepare error
     /// carries the nested message; a step error only its code.

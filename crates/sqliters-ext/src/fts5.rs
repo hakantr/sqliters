@@ -782,8 +782,8 @@ impl Fts5Config {
         };
         // fts5_storage.c:202: LOOKUP is prepared with PERSISTENT|FROM_DDL, under bLock
         let _lock = self.lock_guard();
-        let mut rows = ctx.query_sql_flags(&sql, std::slice::from_ref(rowid), PREPARE_FROM_DDL)?;
-        Ok(if rows.is_empty() { None } else { Some(rows.swap_remove(0)) })
+        // "if( SQLITE_ROW==sqlite3_step(pSeek) )": one step, then sqlite3_reset
+        ctx.query_sql_first_row_flags(&sql, std::slice::from_ref(rowid), PREPARE_FROM_DDL)
     }
 
     /// `pConfig->bLocale && pConfig->eContent==FTS5_CONTENT_NORMAL`: the `%_content` table
@@ -2340,10 +2340,8 @@ impl Fts5Table {
         let mut i_origin: i64 = 0;
         state.stmts.prepare(STG_STMT_LOOKUP_DOCSIZE, ctx, &state.sql_lookup_docsize)?;
         if let Some(row) = ctx
-            .query_sql(&state.sql_lookup_docsize, &[Value::Integer(rowid)])
+            .query_sql_first_row_flags(&state.sql_lookup_docsize, &[Value::Integer(rowid)], 0)
             .map_err(rc_only)?
-            .into_iter()
-            .next()
         {
             let n_cols = self.cfg.columns.len();
             let blob: &[u8] = match row.first() {
@@ -2600,10 +2598,8 @@ impl Fts5Table {
                     // sqlite3Fts5StorageDocsize
                     state.stmts.prepare(STG_STMT_LOOKUP_DOCSIZE, ctx, &state.sql_lookup_docsize)?;
                     let stored = ctx
-                        .query_sql(&state.sql_lookup_docsize, &[Value::Integer(i_rowid)])
-                        .map_err(rc_only)?
-                        .into_iter()
-                        .next();
+                        .query_sql_first_row_flags(&state.sql_lookup_docsize, &[Value::Integer(i_rowid)], 0)
+                        .map_err(rc_only)?;
                     let blob: Option<Vec<u8>> = stored.and_then(|r| match r.into_iter().next() {
                         Some(Value::Blob(b) | Value::RawText(b)) => Some(b),
                         Some(Value::Text(t)) => Some(t.into_bytes()),
@@ -2706,9 +2702,10 @@ impl Fts5Table {
             // of rows.
             if self.cfg.content_mode == ContentMode::Normal {
                 let content_q = quote_ident(&state.shadows.content);
+                // fts5StorageCount: "if( rc==SQLITE_OK && SQLITE_ROW==sqlite3_step(pCnt) )"
                 let n_row = ctx
-                    .query_sql(&format!("SELECT count(*) FROM {db_q}.{content_q}"), &[])?
-                    .first()
+                    .query_sql_first_row_flags(&format!("SELECT count(*) FROM {db_q}.{content_q}"), &[], 0)?
+                    .as_ref()
                     .and_then(|r| r.first())
                     .map_or(0, Value::to_integer_lossy);
                 if n_row != n_total_row {
@@ -2718,8 +2715,8 @@ impl Fts5Table {
             if self.cfg.columnsize {
                 let docsize_q = quote_ident(&state.shadows.docsize);
                 let n_row = ctx
-                    .query_sql(&format!("SELECT count(*) FROM {db_q}.{docsize_q}"), &[])?
-                    .first()
+                    .query_sql_first_row_flags(&format!("SELECT count(*) FROM {db_q}.{docsize_q}"), &[], 0)?
+                    .as_ref()
                     .and_then(|r| r.first())
                     .map_or(0, Value::to_integer_lossy);
                 if n_row != n_total_row {

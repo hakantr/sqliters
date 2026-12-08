@@ -3267,6 +3267,27 @@ fn run_module_statement_once(
     run_module_program(ctx, prog, sql, params)
 }
 
+thread_local! {
+    /// While set, a module statement is stepped once and then reset (a module that reads one
+    /// row: `if( SQLITE_ROW==sqlite3_step(p) ){..} sqlite3_reset(p)`).
+    static MODULE_FIRST_ROW_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, the module statements run on this thread stop after their first result row.
+pub(crate) struct ModuleFirstRowScope(bool);
+
+impl ModuleFirstRowScope {
+    pub(crate) fn enter() -> Self {
+        ModuleFirstRowScope(MODULE_FIRST_ROW_ONLY.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for ModuleFirstRowScope {
+    fn drop(&mut self) {
+        MODULE_FIRST_ROW_ONLY.with(|c| c.set(self.0));
+    }
+}
+
 /// The module statement `sql` as the module kept it: its program is run again when nothing
 /// that would expire C's statement changed (no parse, no prepare). `None`: nothing is kept
 /// for the current state, the caller prepares it.
@@ -3348,8 +3369,13 @@ fn run_module_program(
     let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let result = (|| -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
+        let first_only = MODULE_FIRST_ROW_ONLY.with(std::cell::Cell::get);
         while vm.exec(&mut host)? {
             rows.push(vm.result_row().iter().map(module_row_value).collect());
+            // "if( SQLITE_ROW==sqlite3_step(p) ){ ... } rc = sqlite3_reset(p)": one step
+            if first_only {
+                break;
+            }
         }
         Ok(rows)
     })();

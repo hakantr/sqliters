@@ -1454,10 +1454,8 @@ impl CsrCore {
         // sqlite3_bind_int64(pLookup, 1, iRowid); sqlite3_step(pLookup) (the step of
         // FTS5_STMT_LOOKUP_DOCSIZE: its result code only)
         let row = ctx
-            .query_sql(&sql, &[Value::Integer(i_rowid)])
-            .map_err(rc_only)?
-            .into_iter()
-            .next();
+            .query_sql_first_row_flags(&sql, &[Value::Integer(i_rowid)], 0)
+            .map_err(rc_only)?;
         let buf: Vec<u8> = match row.as_ref().and_then(|r| r.first()) {
             Some(Value::Blob(b) | Value::RawText(b)) => b.clone(),
             Some(Value::Text(t)) => t.as_bytes().to_vec(),

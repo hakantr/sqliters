@@ -1677,6 +1677,11 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         Ok((m.data_type, m.primary_key))
     }
 
+    fn query_sql_first_row_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<Option<Vec<Value>>> {
+        let _first = crate::vdbe_host::ModuleFirstRowScope::enter();
+        Ok(self.query_sql_flags(sql, params, prepare_flags)?.into_iter().next())
+    }
+
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
         let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
         let result = crate::vtab_sql::query_internal_vtab_sql(self.ctx, sql, params);

@@ -1388,6 +1388,8 @@ pub(crate) struct Fts5Index {
     n_work_unit: i32,
     pub(crate) hash: Option<Fts5Hash>,
     pub(crate) n_pending_data: i64,
+    /// `bInSync`: true while inside `sqlite3Fts5IndexSync()` (fts5_index.c:369).
+    b_in_sync: bool,
     pub(crate) n_pending_row: i32,
     i_write_rowid: i64,
     pub(crate) b_delete: bool,
@@ -1438,6 +1440,7 @@ impl Fts5Index {
             n_work_unit: FTS5_WORK_UNIT,
             hash: None,
             n_pending_data: 0,
+            b_in_sync: false,
             n_pending_row: 0,
             i_write_rowid: 0,
             b_delete: false,
@@ -1844,7 +1847,7 @@ impl Fts5Index {
     }
 
     /// `fts5AllocateSegid`.
-    fn allocate_segid(st: &Structure) -> Result<i32> {
+    fn allocate_segid(&mut self, ctx: &mut dyn VTabHostContext, st: &Structure) -> Result<i32> {
         if st.n_segment >= FTS5_MAX_SEGMENT {
             return Err(SqliteError::new(
                 ErrorCode::Full,
@@ -1871,6 +1874,16 @@ impl Fts5Index {
         }
         i_segid += 1 + (i as i32) * 32;
         sqliters_types::dtrace!("TR|f5|segid|new={}", i_segid);
+        // fts5_index.c:4248-4267 (`#ifdef SQLITE_DEBUG`, the reference build is a SQLITE_DEBUG
+        // one): "pIdxSelect = fts5IdxSelectStmt(p); sqlite3_bind_int(pIdxSelect, 1, iSegid);
+        // sqlite3_bind_blob(pIdxSelect, 2, aBlob, 2, SQLITE_STATIC);
+        // assert_nc( sqlite3_step(pIdxSelect)!=SQLITE_ROW ); p->rc = sqlite3_reset(pIdxSelect);"
+        // (assert_nc(x): "assert( sqlite3_fts5_may_be_corrupt || (x) )" - fts5Int.h:130)
+        self.stmts.prepare(IDX_STMT_IDX_SELECT, ctx, &self.sql_idx_select)?;
+        if !sqliters_types::FTS5_MAY_BE_CORRUPT.load(std::sync::atomic::Ordering::Relaxed) {
+            let args = [Value::Integer(i64::from(i_segid)), Value::Blob(vec![0xff, 0xff])];
+            ctx.query_sql_first_row_flags(&self.sql_idx_select, &args, 0)?;
+        }
         Ok(i_segid)
     }
 }
@@ -2652,8 +2665,9 @@ impl Fts5Index {
         // fts5IdxSelectStmt; the step of the cached statement reports its result code only
         self.stmts.prepare(IDX_STMT_IDX_SELECT, ctx, &self.sql_idx_select)?;
         let args = [Value::Integer(i64::from(i_segid)), Value::Blob(term.to_vec())];
-        let rows = ctx.query_sql(&self.sql_idx_select, &args).map_err(rc_only)?;
-        Ok(rows.first().and_then(|r| r.first()).map(Value::to_integer_lossy))
+        // "if( p->rc==SQLITE_OK && SQLITE_ROW==sqlite3_step(pIdxSelect) )": one step, then reset
+        let row = ctx.query_sql_first_row_flags(&self.sql_idx_select, &args, 0).map_err(rc_only)?;
+        Ok(row.as_ref().and_then(|r| r.first()).map(Value::to_integer_lossy))
     }
 
     /// `fts5SegIterSeekInit`.
@@ -3546,7 +3560,7 @@ impl Fts5Index {
                 writer.writer.pgno
             );
         } else {
-            let i_segid = Self::allocate_segid(st)?;
+            let i_segid = self.allocate_segid(ctx, st)?;
             // Extend the Fts5Structure object as required to ensure the output segment
             // can be created.
             if i_lvl == st.a_level.len() - 1 {
@@ -4426,7 +4440,7 @@ impl Fts5Index {
         let mut st = self.structure_take(ctx)?;
 
         if !entries.is_empty() {
-            let i_segid = Self::allocate_segid(&st)?;
+            let i_segid = self.allocate_segid(ctx, &st)?;
             let pgsz = i64::from(self.config.pgsz);
             let detail = self.config.detail;
             let b_secure_delete = self.config.secure_delete;
@@ -5031,9 +5045,17 @@ impl Fts5Index {
             self.n_pending_data,
             self.n_contentless_delete
         );
+        // fts5_index.c:7110-7114: "Flushing may run internal SQL statements ... the nested call is a
+        // no-op": "if( p->bInSync ) return SQLITE_OK; p->bInSync = 1; fts5IndexFlush(p);
+        // fts5IndexCloseReader(p); p->bInSync = 0;"
+        if self.b_in_sync {
+            return Ok(());
+        }
+        self.b_in_sync = true;
         let r = self.index_flush(ctx);
         // fts5IndexCloseReader(p)
         self.close_reader();
+        self.b_in_sync = false;
         r
     }
 
@@ -5267,6 +5289,38 @@ pub(crate) fn charlen_to_bytelen(p: &[u8], n_char: usize) -> usize {
 // ---------------------------------------------------------------------------------------
 // Integrity check (`sqlite3Fts5IndexIntegrityCheck`)
 // ---------------------------------------------------------------------------------------
+
+/// `fts5TestUtf8` (fts5_index.c:8620-8650): 0 if `z` is a series of valid utf-8 codepoints.
+fn fts5_test_utf8(z: &[u8]) -> i32 {
+    let n = z.len();
+    let mut i = 0usize;
+    while i < n {
+        if z[i] & 0x80 == 0x00 {
+            i += 1;
+        } else if z[i] & 0xE0 == 0xC0 {
+            if i + 1 >= n || z[i + 1] & 0xC0 != 0x80 {
+                return 1;
+            }
+            i += 2;
+        } else if z[i] & 0xF0 == 0xE0 {
+            if i + 2 >= n || z[i + 1] & 0xC0 != 0x80 || z[i + 2] & 0xC0 != 0x80 {
+                return 1;
+            }
+            i += 3;
+        } else if z[i] & 0xF8 == 0xF0 {
+            if i + 3 >= n || z[i + 1] & 0xC0 != 0x80 || z[i + 2] & 0xC0 != 0x80 {
+                return 1;
+            }
+            if z[i + 3] & 0xC0 != 0x80 {
+                return 1;
+            }
+            i += 4;
+        } else {
+            return 1;
+        }
+    }
+    0
+}
 
 /// `sqlite3Fts5IndexEntryCksum`. `i_idx < 0` leaves the index byte out (the term then
 /// already starts with it). The term bytes are added as C `char` values (signed).
@@ -5556,10 +5610,142 @@ impl Fts5Index {
                     self.dlidx_iter_next_r(ctx, &mut dl, 0)?;
                 }
                 i_dlidx_prev_leaf = i_pg;
+                self.test_dlidx_reverse(ctx, i_segid, i_idx_leaf)?;
             } else {
                 i_dlidx_prev_leaf = seg.pgno_last;
             }
             i_idx_prev_leaf = i_idx_leaf;
+        }
+        Ok(())
+    }
+
+    /// `fts5TestDlidxReverse` (fts5_index.c:8527-8567, `#ifdef SQLITE_DEBUG`): the same
+    /// pgno/rowid combinations are visited when the doclist-index is iterated forwards and
+    /// in reverse.
+    fn test_dlidx_reverse(&mut self, ctx: &mut dyn VTabHostContext, i_segid: i32, i_leaf: i32) -> Result<()> {
+        let mut cksum1: u64 = 13;
+        let mut cksum2: u64 = 13;
+        let mut dl = self.dlidx_iter_init(ctx, false, i_segid, i_leaf)?;
+        while !dl.a_lvl[0].b_eof {
+            let i_rowid = dl.a_lvl[0].i_rowid;
+            let pgno = dl.a_lvl[0].i_leaf_pgno;
+            cksum1 = cksum1.wrapping_add((i_rowid as u64).wrapping_add((i64::from(pgno) << 32) as u64));
+            self.dlidx_iter_next_r(ctx, &mut dl, 0)?;
+        }
+        let mut dl = self.dlidx_iter_init(ctx, true, i_segid, i_leaf)?;
+        while !dl.a_lvl[0].b_eof {
+            let i_rowid = dl.a_lvl[0].i_rowid;
+            let pgno = dl.a_lvl[0].i_leaf_pgno;
+            cksum2 = cksum2.wrapping_add((i_rowid as u64).wrapping_add((i64::from(pgno) << 32) as u64));
+            self.dlidx_iter_prev_r(ctx, &mut dl, 0)?;
+        }
+        if cksum1 != cksum2 {
+            return Err(SqliteError::with_extended(FTS5_CORRUPT, "database disk image is malformed"));
+        }
+        Ok(())
+    }
+
+    /// `fts5QueryCksum` (fts5_index.c:8572-8611).
+    fn query_cksum(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        i_idx: i32,
+        z: &[u8],
+        flags: i32,
+        cksum: &mut u64,
+    ) -> Result<()> {
+        let detail = self.config.detail;
+        let mut ck = *cksum;
+        let mut it = self.query(ctx, z, flags | FTS5INDEX_QUERY_NOTOKENDATA, None)?;
+        while !it.b_eof {
+            let rowid = it.i_rowid;
+            if detail == Detail::None {
+                ck ^= entry_cksum(rowid, 0, 0, i_idx, z);
+            } else {
+                let data = it.data().to_vec();
+                let mut r = PoslistReader::init(&data, it.n_data);
+                while !r.b_eof {
+                    let i_col = ((r.i_pos >> 32) & 0x7FFF_FFFF) as i32;
+                    let i_off = (r.i_pos & 0x7FFF_FFFF) as i32;
+                    ck ^= entry_cksum(rowid, i_col, i_off, i_idx, z);
+                    r.next(&data);
+                }
+            }
+            self.iter_next(ctx, &mut it)?;
+        }
+        *cksum = ck;
+        Ok(())
+    }
+
+    /// `fts5TestTerm` (fts5_index.c:8655-8725, `#ifdef SQLITE_DEBUG`): an internal test that
+    /// queries the index for the term `prev` (a term of the index with its prefix byte) once
+    /// the linear scan has moved on to `z`.
+    fn test_term(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        prev: &mut Vec<u8>,
+        z: &[u8],
+        expected: u64,
+        cksum: &mut u64,
+        b_fail: &mut bool,
+    ) -> Result<()> {
+        if prev.is_empty() {
+            prev.clear();
+            prev.extend_from_slice(z);
+        } else if !*b_fail
+            && prev.as_slice() != z
+            // "(p->pHash==0 || p->pHash->nEntry==0)"
+            && self.hash.as_ref().is_none_or(|h| h.map.is_empty())
+        {
+            let mut cksum3 = *cksum;
+            let z_term = prev[1..].to_vec();
+            let i_idx = i32::from(prev[0]) - i32::from(FTS5_MAIN_PREFIX);
+            let flags = if i_idx == 0 { 0 } else { FTS5INDEX_QUERY_PREFIX };
+            let mut ck1: u64 = 0;
+            let mut ck2: u64 = 0;
+            let corrupt = || SqliteError::with_extended(FTS5_CORRUPT, "database disk image is malformed");
+
+            // Check that the results returned for ASC and DESC queries are the same. If not,
+            // call this corruption.
+            self.query_cksum(ctx, i_idx, &z_term, flags, &mut ck1)?;
+            self.query_cksum(ctx, i_idx, &z_term, flags | FTS5INDEX_QUERY_DESC, &mut ck2)?;
+            if ck1 != ck2 {
+                return Err(corrupt());
+            }
+
+            // If this is a prefix query, check that the results returned if the index is
+            // disabled are the same. In both ASC and DESC order. (only when the hash table is
+            // empty: `p->nPendingData==0`, and zTerm is valid utf-8)
+            if self.n_pending_data == 0 && fts5_test_utf8(&z_term) == 0 {
+                if i_idx > 0 {
+                    ck2 = 0;
+                    self.query_cksum(ctx, i_idx, &z_term, flags | FTS5INDEX_QUERY_TEST_NOIDX, &mut ck2)?;
+                    if ck1 != ck2 {
+                        return Err(corrupt());
+                    }
+                }
+                if i_idx > 0 {
+                    ck2 = 0;
+                    self.query_cksum(
+                        ctx,
+                        i_idx,
+                        &z_term,
+                        flags | FTS5INDEX_QUERY_TEST_NOIDX | FTS5INDEX_QUERY_DESC,
+                        &mut ck2,
+                    )?;
+                    if ck1 != ck2 {
+                        return Err(corrupt());
+                    }
+                }
+            }
+
+            cksum3 ^= ck1;
+            prev.clear();
+            prev.extend_from_slice(z);
+            if cksum3 != expected {
+                *b_fail = true;
+            }
+            *cksum = cksum3;
         }
         Ok(())
     }
@@ -5588,9 +5774,16 @@ impl Fts5Index {
         // through the whole index.
         let mut mi = self.multi_iter_new_all(ctx, &st)?;
         let mut poslist: Vec<u8> = Vec::new();
+        // (SQLITE_DEBUG: "cksum3 / term / bTestFail")
+        let mut cksum3: u64 = 0;
+        let mut prev_term: Vec<u8> = Vec::new();
+        let mut b_test_fail = false;
         while !mi.b_eof {
             let i_first = mi.first();
             let i_rowid = mi.a_seg[i_first].i_rowid;
+            // "If this is a new term, query for it. Update cksum3 with the results."
+            let z = mi.a_seg[i_first].term.clone();
+            self.test_term(ctx, &mut prev_term, &z, cksum2, &mut cksum3, &mut b_test_fail)?;
             if detail == Detail::None {
                 let s = &mi.a_seg[i_first];
                 let is_empty = s.leaf.is_some() && s.n_pos == 0;
@@ -5638,12 +5831,18 @@ impl Fts5Index {
             }
             self.multi_iter_next(ctx, &mut mi, false, 0)?;
         }
+        self.test_term(ctx, &mut prev_term, &[], cksum2, &mut cksum3, &mut b_test_fail)?;
+        drop(mi);
 
         if b_use_cksum && cksum != cksum2 {
             return Err(SqliteError::with_extended(
                 FTS5_CORRUPT,
                 format!("fts5: checksum mismatch for table \"{}\"", self.name),
             ));
+        }
+        // "if( p->rc==SQLITE_OK && bTestFail ){ p->rc = FTS5_CORRUPT; }"
+        if b_test_fail {
+            return Err(SqliteError::with_extended(FTS5_CORRUPT, "database disk image is malformed"));
         }
         Ok(())
     }
