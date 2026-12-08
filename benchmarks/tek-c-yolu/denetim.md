@@ -496,3 +496,8 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 - Tam Tcl koşusu `r38m-7430a6e` (JOBS=5): eşit 1270, sapma 2, kapsam eksik 84, fark 188; 1104 dosya C ile tam eşit. koord-r37'ye göre iyi: interrupt 3087 → 3090, mmapfault 26 → 33. "Kötü" 6: pagerfault 2819 → 2816 ve tempfault 2007 → 2006 (faultsim toplamı, hepsi geçiyor); savepoint4 3566 → 3440 (C 3402) ve ioerr3 171 → 165 (= C), sayılar C'ye yaklaştı; backup_ioerr zaman aşımı → 59503/69421 (R38 öncesi `r37-807b6c6` ikilisi `TIMEOUT=7200` ile 59498/69415, aynı 9917 düşüş: önceden var, Y-54); fuzz4 kendi `cast(current_time as int)<2` koşuluyla atlandı (koşu 00-02 arasında; C de atlar).
 - Tam `cargo test`: 61 ad, koord-r37'nin 62'sinden yüke bağlı Y-51 testi çıktı (bu koşuda geçti). CLI betikleri koord-r37 ile aynı.
 - R38 ayrıca R36'nın savepoint4 zaman aşımını buldu ve düzeltti (alt günlük taşınca adlandırılmış geçici dosyaya düşüyor, çökmüş çocukların bıraktığı `etilqs_*` adlarıyla çakışıyordu; e17130a6). Birleştirildi: `3015f4a`.
+
+### Birleştirme doğrulaması: `btree-esit` R41 (`74efcd2`, tek-c-yolu `1ad9c559` ile birleşik)
+
+- Tam Tcl koşusu `r41m-74efcd2` (JOBS=5, TIMEOUT=3000): eşit 1271, sapma 2, kapsam eksik 84, fark 187; 1105 dosya C ile tam eşit. koord-r38'e göre iyi: backup_ioerr (fail 59503/69421 → pass 68505), fuzz4 (koord-r38 saat 00-02 arasında atlamıştı). Kötü yalnız fts3rnd: zaman aşımı → 97466/139716 (Y-48, önceden var; 3000 sn sınırıyla ilk kez sonuna kadar koştu).
+- Tam `cargo test`: 61 ad, koord-r38 ile aynı. CLI betikleri aynı. Birleştirildi: `0ad2a3a`.
