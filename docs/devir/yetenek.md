@@ -219,12 +219,18 @@ Kod commitli. Son ikili `ref-y-full3` (tam Tcl), `ref-y-sql`, cargo-y4 ile dogru
 | a7bf59cc | `sqlite3_open16/open` NOMEM'de handle yok ("0"); malloc-17.0 | main.c openDatabase opendb_out |
 | (sonraki) | savepoint geri oynatmada yazma hatasi sayfa referansini birakir (pagerfault-11-full, tempfault-3-full) | pager.c:2532-2556 |
 | (sonraki) | WAL cercevesi tek `read` (recovery ve walBeginShmUnreliable) | wal.c:1544 |
+| (sonraki) | Tam kosuda bulunan gerileme: fts5aa-*-14.2 (6 alt test). ROLLBACK'ten sonra sema bos kaliyordu ve modulun ic SQL'i (`run_module_statement_once`) ile modul blob'u (`module_blob::locate`) sema okumuyordu; ikisi de C'deki gibi once `sqlite3ReadSchema` yapar | build.c:430-434, prepare.c:459-478 |
 
 misc7 1141->1140: `misc7-1-misuse` artik calismiyor, cunku `clang_sanitize_address` C gibi 1 donuyor
 (ENABLE_MISUSE yok; test1.c:350). C'de de calismaz; gerileme degil. e_fkey 930, select7 24, sort2 10 ayni neden.
 
 ## 2. Su anki durum
-Dogrulama sonuclari asagida (3. bolum).
+Dogrulama (ref-y-full4, d29 ile karsilastirma, fts5aa duzeltmesinden ONCE kosuldu):
+- Tam Tcl: d29'dan kotu dosyalar: fts5aa (duzeltildi, 1426/1426), capi3c (291/292 -> 289/290; capi3c-14.1 d29'da da dusuyordu, ENABLE_MISUSE atlamasi),
+  e_fkey 940->930, select7 26->24, sort2 12->10 (misc7 ile ayni neden: clang_sanitize_address), windowfault 443->438 ve unionvtabfault 26->24
+  (C'nin gercek malloc_common.tcl'i artik kosuyor, faultsim alt test sayilari degisti; unionvtabfault d29'da da dusuyordu).
+- CLI betikleri 27/27 d29 ile ayni. `cargo test --workspace`: d29 ile ayni 61 basarisiz ad, yeni yok.
+- Calistirilmayanlar: duzeltmeden sonra tam Tcl kosusu yeniden yapilmadi (yalniz fts5aa, fts5ab, rollback, schema, capi3c, vtabF, tkt-5d863f876e).
 
 ## 3. Yarim is / kalan
 1. walfault ioerr blok farki: WAL kurtarma okumasi C ile ayni (strace). Kalan fark: WAL modunda `begin_read_under_shared_lock`

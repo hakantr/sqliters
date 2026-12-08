@@ -3182,6 +3182,14 @@ fn run_module_statement_once(
     sql: &str,
     params: &[Value],
 ) -> Option<Result<(Vec<Vec<Value>>, u64)>> {
+    // sqlite3LockAndPrepare -> sqlite3Prepare -> sqlite3RunParser -> sqlite3ReadSchema
+    // (build.c:430-434, prepare.c:459-478): the module's statement reads a schema the statement running it left
+    // unloaded (sqlite3RollbackAll -> sqlite3ResetAllSchemasOfConnection)
+    if ctx.inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded)
+        && let Err(e) = ctx.inner.ensure_schemas_loaded_for_prepare(false)
+    {
+        return Some(Err(e));
+    }
     let key = {
         let ctx = &*ctx;
         crate::cgen::nested_prepare_key(

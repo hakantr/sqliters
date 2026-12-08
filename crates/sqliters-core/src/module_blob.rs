@@ -82,6 +82,11 @@ fn locate(
     column: &str,
     write: bool,
 ) -> Result<BlobTarget> {
+    // sqlite3LocateTable() starts with sqlite3ReadSchema() (build.c:430-434): a schema a
+    // rollback left unloaded is read now
+    if ctx.inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded) {
+        ctx.inner.ensure_schemas_loaded_for_blob(false)?;
+    }
     // sqlite3LocateTable(): "no such table: db.tbl", a view, a virtual table
     let qname = QualifiedName::qualified(db_name.to_owned(), table.to_owned());
     let (db_id, tbl) = match ctx.inner.db_set.find_relation_in_set(&qname)? {
