@@ -1104,3 +1104,20 @@ Bkz. aşağıdaki "Sonuç" bölümü (koşular bittikten sonra yazılır).
 - cargo test --workspace --no-fail-fast: 61 düşen ad = d29-cargo-fails.txt (yeni düşen yok). CLI `ref-b-sql3` = d29-sql.tsv (fark yok).
 - backup_ioerr tek başına `ref-b-bio3`: 81376/81376 (C 81376).
 - Koşulmayan: shared*.test'in `shared_cache` KAPALI olduğu için d29'da boş; ölçüm yerel anahtarla yapıldı (anahtar commit'te yok).
+
+# 24. tur (şema deposu envanteri)
+
+Dal `paylasim`. Bu turda yalnız adım 1a yapıldı: `docs/tasarim/schema-tek.md` (commit 28be93c1). Kod değişmedi; çalışan koşu yok.
+
+## Bulgu
+- codegen `schema.rs` C portudur (build.c), ikinci kopya değil; başlık yorumu eski (TableDef artık yok), düzeltilecek.
+- Asıl ikilik: C portu `sqlite3_init_callback`ı çalıştırır ama satırları `Host::schema_rows` (cgen.rs:797) ile ESKİ kataloğun alanlarından uydurur; eski katalogdaki değişiklikler `c_schema_log` olaylarıyla C portuna yeniden oynatılır. Eski katalog ~270 `.schema` kullanımına sahip (db_set 90, lib 86, vdbe_host 29, ...).
+- Belgedeki C satır numaralarının bir kısmı "~" ile yaklaşıktır; taşıma sırasında kaynakta doğrulanacak.
+
+## Sonraki adım (sıra)
+1. `schema_rows`'u `sqlite_schema` b-tree taramasına çevir (belge §3.1); eski katalogtan bağımsız yükleme.
+2. B listesi kullanıcılarını `SchemaState`/`Table`'a çevir, C listesini (DDL) tek yola indir, `schema.rs`'i sil.
+3. D4 (BtShared.pSchema, btree.c:11488), D5 (read_uncommitted, ortak imleç listesi), EnterAll noktaları, `shared_cache` yeteneği: adım 1 bitmeden başlanmadı.
+
+## Koşulmayan
+Tam Tcl, CLI, cargo: kod değişmediği için koşulmadı.
