@@ -1252,6 +1252,16 @@ pub trait Host {
         false
     }
 
+    /// `db->xProgress ? db->nProgressOps : 0` (util.c:218 `sqlite3ProgressCheck`).
+    fn progress_ops(&self) -> u64 {
+        0
+    }
+
+    /// `db->xProgress(db->pProgressArg)`: true asks for an interrupt.
+    fn progress_invoke(&self) -> bool {
+        false
+    }
+
     /// sqlite3VdbeGetBoundValue(pReprepare, iVar, SQLITE_AFF_BLOB).
     /// Initial preparation has no previous statement; NULL is returned as None.
     fn bound_value(&self, _i_var: usize) -> Option<sqliters_types::Value> { None }
@@ -1607,6 +1617,8 @@ pub struct Parse<'a> {
     pub i_range_reg: i32,
     /// Number of errors seen
     pub n_err: i32,
+    /// `nProgressSteps`: calls of `sqlite3ProgressCheck()` since the progress handler last ran
+    pub n_progress_steps: u32,
     /// Number of previously allocated VDBE cursors
     pub n_tab: i32,
     /// Number of memory cells used so far
@@ -1868,6 +1880,7 @@ impl<'a> Parse<'a> {
             n_range_reg: 0,
             i_range_reg: 0,
             n_err: 0,
+            n_progress_steps: 0,
             n_tab: 0,
             n_mem: 0,
             i_self_tab: 0,

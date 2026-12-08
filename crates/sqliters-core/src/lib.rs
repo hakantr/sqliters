@@ -24,7 +24,7 @@ pub(crate) mod vtab_sql;
 pub mod execution_context;
 pub mod misc_ext;
 pub mod schema;
-pub(crate) mod shadow_blob;
+pub(crate) mod module_blob;
 pub(crate) mod txn;
 pub(crate) mod uri;
 pub mod trigger;

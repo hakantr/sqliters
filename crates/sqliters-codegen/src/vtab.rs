@@ -622,7 +622,34 @@ pub fn sqlite3_vtab_make_writable(p: &mut Parse, tab: TableId) {
     if p.ap_vtab_lock.contains(&tab) {
         return;
     }
+    vtab_lock_shadow_tables(p, tab);
     p.ap_vtab_lock.push(tab);
+}
+
+/// `vtabLockShadowTables(pParse, pTab)` (vtab.c:1242-1256): virtual table pTab is about to be
+/// written by the statement being compiled. If pTab is in a shared-cache database, arrange for
+/// the statement to take a write-lock on each of pTab's shadow tables (as identified by the
+/// module's xShadowName method) before it runs. The tables are visited in C's `tblHash`
+/// order (`sqliteHashFirst`/`sqliteHashNext`).
+fn vtab_lock_shadow_tables(p: &mut Parse, tab: TableId) {
+    let i_db = p.tab(tab).i_db;
+    if i_db < 0 {
+        return;
+    }
+    // "if( iDb==1 || !sqlite3BtreeSharable(db->aDb[iDb].pBt) ) return;"
+    if i_db == 1 || !p.db.a_db[i_db as usize].sharable {
+        return;
+    }
+    let others = p.a_schema[i_db as usize].tbl_order.ids();
+    for other in others {
+        if p.tab(other).is_ordinary() {
+            let name = p.tab(other).z_name.clone();
+            if sqlite3_is_shadow_table_of(p, tab, &name) {
+                let tnum = p.tab(other).tnum;
+                crate::schema::sqlite3_table_lock(p, i_db, tnum, 1, &name);
+            }
+        }
+    }
 }
 
 /// `sqlite3IsShadowTableOf(db, pTab, zName)`: return true if pTab is a virtual table and zName

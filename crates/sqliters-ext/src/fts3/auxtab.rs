@@ -85,7 +85,6 @@ impl Fts4AuxModule {
             b_prev_delete: false,
             b_no_incr_doclist: false,
             n_merge_count: 0,
-            seg_hint: sqliters_types::ShadowHint::NONE,
         };
         Ok(Box::new(AuxVtab { st: Arc::new(Mutex::new(t)), registry: Arc::clone(&self.registry) }))
     }
