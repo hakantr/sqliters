@@ -2929,6 +2929,9 @@ pub fn bootstrap_tester(
     host: &SharedHost,
     temp_dir: &Path,
 ) -> TclResult<()> {
+    // tester.tcl:102 `sqlite3_test_control_pending_byte 0x0010000` (a process starts with
+    // sqlite3PendingByte = 0x40000000)
+    let _ = set_pending_byte_str(host, "0x10000");
     let (preset_testdir, test_dir_str, argv0_str, open_opts, vfs) = {
         let h = host.borrow();
         let script_file = if h.report.file_name.ends_with(".test") {
