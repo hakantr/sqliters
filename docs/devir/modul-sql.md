@@ -45,3 +45,9 @@ fts5interrupt döngüsü (fts5_common.tcl ile, `ref-m/fi2.test`): INSERT C 232 /
 4. fts3 `pSegments` tutamacı ve `sqlite3Fts3SegmentsClose` noktaları.
 5. Blob çöp toplama: düşen ModuleBlob'un Vdbe'si bir sonraki blob açılışında halt edilir; C kapatmayı `sqlite3Fts5IndexCloseReader` (fts5_index.c:842) gibi noktalarda `sqlite3_blob_close` ile yapar: `close_reader()` ve `MultiIter` Drop'u ctx almıyor.
 6. `storage_scan`'in akışa çevrilmesi (yukarıda).
+
+## 5. Koşular (2. tur)
+- `ref-m2-s2` (503 dosya, frozen bin1 = 863e6140): koord-r38 ile durum/geçen aynı; tek fark alt test toplamları: fts5interrupt 379 -> 438 (C 438); fts5fault* (bellek-sayi, hepsi pass) +-; rtree3 +15; interrupt.test 3090 -> 3087 (C 3098, pass; nedeni incelenmedi, ilerleme işleyicisi tıkları ya da şema yükleme farkı olabilir).
+- CLI betikleri `ref-m2-sql2`: koord-r37-sql ile aynı (27 betik).
+- `cargo test --workspace --no-fail-fast -j 4`: 62 başarısız, koord-r38 listesiyle aynı adlar; tek yeni (`tombstone_rebuild_...`) round 1'den kalan sahte ctx blob_open eksiğiydi, da81cdea ile düzeldi (tek başına geçti, tam koşu tekrarlanmadı).
+- Taban ref: koord-r38 / taban-c. `ref-m2-s1` yarıda durduruldu (yerine s2).
