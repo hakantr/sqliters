@@ -1496,6 +1496,9 @@ impl Recover {
                         // (zTail[0]!=0)
                         let mut n = n_tail;
                         let bytes = z_sql_use.as_bytes();
+                        // sqlite3recover.c:1288/1354 (trunk 40ef503): the byte is compared as
+                        // unsigned char, so UTF-8 continuation bytes (>=0x80) are never trimmed.
+                        // `u8` is unsigned here.
                         while n > 0 && (bytes[n - 1] == b';' || bytes[n - 1] <= b' ') {
                             n -= 1;
                         }
@@ -1558,6 +1561,9 @@ impl Recover {
                         // Omit any extraneous text that follows the first SQL statement
                         let mut n = n_tail;
                         let bytes = z.as_bytes();
+                        // sqlite3recover.c:1288/1354 (trunk 40ef503): the byte is compared as
+                        // unsigned char, so UTF-8 continuation bytes (>=0x80) are never trimmed.
+                        // `u8` is unsigned here.
                         while n > 0 && (bytes[n - 1] == b';' || bytes[n - 1] <= b' ') {
                             n -= 1;
                         }
