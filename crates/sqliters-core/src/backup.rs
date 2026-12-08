@@ -398,7 +398,7 @@ impl Backup {
                     && dst_bt.pager().page_count() == 0
                     && !dst_bt.pager().is_wal_mode()
                 {
-                    let _ = dst_bt.pager_mut().set_page_size_without_probe(src_ps);
+                    let _ = dst_bt.pager_mut().set_page_size(src_ps);
                 }
                 // `sqlite3BtreeBeginTrans(p->pDest, 2, ..)` (`backup.c:391-396`): wrflag 2 is an
                 // EXCLUSIVE transaction, so from the first step on no other connection can read
