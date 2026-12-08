@@ -936,3 +936,15 @@ yeni alan `SubsavepointSlot.hdr_offset` = `PagerSavepoint.iHdrOffset` (pager.c:4
 `cache_drop` ile önbellekten atıyor, `pager_write_pagelist` imajın ötesindekileri yazmıyor; C'de bu sayfalar `sqlite3PagerWrite` ile kirli kalır ve `CommitPhaseOne` geri yazar. Yapılacak: bu sayfaları atmak yerine kirli bırakıp
 `pager_write_pagelist`te "imajın ötesi ama `pending_byte_copy.early_truncate`" için yazdırmak (C: backup.c:512-522, pager.c pager_write_pagelist `pgno<=dbSize` koşulu `dbSize` hâlâ eski). Günlükten okumak G/Ç sayacını C'den ayırır (C okumaz).
 Sonra `tx_preimages` alanı, ekleme (lib.rs ~5119) ve bütün `clear()`ler silinir.
+
+## 19. tur: doğrulama ve kapsam bulguları
+- Etiketler: `ref-p10-y57` (233 pager/journal/wal/savepoint/vacuum/backup/crash/ioerr/... dosyası, Y-57 ikilisi), `ref-p10-broad` (1195 dosya, son ikili `bin-y56b`), `ref-p10-io` (backup_ioerr, TIMEOUT=3000), `ref-p10-sql-final` (CLI betikleri).
+- Tcl: y57 233 dosya koord-r41 ile özdeş. Son ikili 1195 dosya: koord-r41'e göre durum/alt test sayısı özdeş, yalnız iki dosyada alt test TOPLAMI C'ye yaklaştı: ioerr.test 10777 -> 10862 (C 10884, hepsi geçiyor; canlı geri alma artık `jfd`den okuyor, G/Ç işlemi sayısı C'ye yakın),
+  misc7.test 1036 -> 1141 (C 1197; aynı 4 eski düşüş: misc7-1-misuse, -2, -3, -8). backup_ioerr 68505/68505 geçti (koord-r41 ile aynı). Çalıştırılmayanlar: fts3rnd, fuzz4, fuzz.test, speed2.
+- İlk deneme ioerr-12.13.4/5 (13..15. yineleme) düştü: neden `allocate_raw_page`in `mark_page_writable` hatasında sayfa referansını bırakmamasıydı (C: btree.c:6847-6850 `releasePage`); önceden başarılı geri alma `set_state(Open)` ile sızan referansı siliyordu.
+  Ayrı commit (f2ff3be2) ile düzeltildi. Aynı sınıf: port'ta başka "hata dönüşünde referans bırakan" yollar olabilir; geri alma artık hata verebildiği için görünür olurlar (ioerr*/*_ioerr ailesi temiz).
+- CLI betikleri: koord-r41-sql ile özdeş (misc001.sql yalnız yeni testcase 415 eklendi, 41 test, aynı 2 eski hata: 420 ve 610).
+- cargo test --workspace: 1675 geçti, 62 düştü; adlar d28-cargo-fails.txt ile özdeş (62). koord-r41'e göre tek yeni ad `tek_c_yolu_tests::secure_delete_zeroes_the_gap_of_a_rebuilt_page_as_c_does`: d28'de de düşüyor; test 0xccf1c7a3ea61b1a0 bekliyor, mevcut C kabuğu ve port aynı dosyayı yazıyor (FNV 0xf2dfc3b36a15c0bc, md5 10693245...): test sabiti bayat, C ref. değişimiyle ilgisiz (btree değişmedi) - koordinatör incelemeli.
+- Rastgele savepoint/rollback betikleri (journal kipleri delete/truncate/persist/memory, synchronous 0-3, cache_size 3-100, sayfa 512-4096, :memory:): ~5000 betik C ile çıktı özdeş (fz/ scratch'te).
+- Kapsam bulguları: (a) misc001.sql testcase 420: port "malformed database schema (...) - incomplete input" yazıyor, C "- incomplete input" eklemiyor (corruptSchema zExtra boş; port parse hatası metnini veriyor). (b) 610 generate_series ORDER BY rowid DESC LIMIT (modul-sql alanı).
+- Adım 5 notu (C backup.c:512-522): `for iPg=nDestTruncate..nDstPage: sqlite3PagerGet+sqlite3PagerWrite` sonra `CommitPhaseOne(pDest,0,1)`; yani sayfalar kirli yapılıp pager_write_pagelist ile yazılır, günlükten okunmaz.
