@@ -518,6 +518,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_pagecache", "sqlite3_config_pagecache"),
     ("sqlite3_memdebug_fail", "sqlite3_memdebug_fail"),
     ("sqlite3_memdebug_pending", "sqlite3_memdebug_pending"),
+    ("sqlite3BitvecBuiltinTest", "sqlite3BitvecBuiltinTest"),
     ("sqlite3_memdebug_malloc_count", "sqlite3_memdebug_malloc_count"),
     ("sqlite3_shutdown", "sqlite3_shutdown"),
     ("sqlite3_initialize", "sqlite3_initialize"),
@@ -743,7 +744,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     // Explicitly disabled (out of scope):
     ("atomicwrite", false),
     ("bitvec_test", false),
-    ("builtin_test", false),
+    ("builtin_test", true),
     ("case_sensitive_like", false),
     ("casesensitivelike", false),
     ("codec", false),
@@ -4844,6 +4845,37 @@ fn dispatch_host_builtin(
             }
             Ok(fail.to_string())
         }
+        // test2.c testBitvecBuiltinTest: sqlite3BitvecBuiltinTest SIZE PROGRAM
+        // (sqlite3_test_control(SQLITE_TESTCTRL_BITVEC_TEST, sz, aProg), main.c:4378)
+        "sqlite3BitvecBuiltinTest" => {
+            let [size, program] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} SIZE PROGRAM\"")));
+            };
+            let sz = parse_tcl_int(size.trim())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{size}\"")))?;
+            // "while( nProg<99 && *z ){ skip non-digits; aProg[nProg++] = atoi(z); skip digits }"
+            let mut prog: Vec<i32> = Vec::new();
+            let bytes = program.as_bytes();
+            let mut z = 0usize;
+            while prog.len() < 99 && z < bytes.len() {
+                while z < bytes.len() && !bytes[z].is_ascii_digit() {
+                    z += 1;
+                }
+                if z >= bytes.len() {
+                    break;
+                }
+                let start = z;
+                while z < bytes.len() && bytes[z].is_ascii_digit() {
+                    z += 1;
+                }
+                prog.push(program[start..z].parse::<i64>().unwrap_or(0) as i32);
+            }
+            prog.resize(100, 0);
+            let end = prog.len();
+            prog[end - 1] = 0;
+            let rc = sqliters_types::bitvec::bitvec_builtin_test(sz as i32, &mut prog);
+            Ok(rc.to_string())
+        }
         // test_malloc.c test_memdebug_pending
         "sqlite3_memdebug_pending" => {
             if !args.is_empty() {
@@ -6877,7 +6909,7 @@ fn cmd_source(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tcl
         .unwrap_or_default();
 
     match file_tail.as_str() {
-        "tester.tcl" | "malloc_common.tcl" | "thread_common.tcl" => Ok(String::new()),
+        "tester.tcl" | "thread_common.tcl" => Ok(String::new()),
         _ => {
             let source_roots = host.borrow().source_roots.clone();
             let candidate = {
