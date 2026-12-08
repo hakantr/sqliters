@@ -1036,3 +1036,30 @@ Worktree `/home/hakan/github/sqliters-y13`, dal `btree-esit`. Ham sonuçlar scra
 2. Ayrı iki durum hâlâ eski izleme (dirty_pages, `all_dirty`, `needs_restart`, `external_change`) ile; C'de `sqlite3BackupRestart` pager_reset'te anında `iNext=1` yapar, port bayrağı sonraki step'te işler (G/Ç farkı yok, zamanlama farkı).
 3. WAL/memdb/temp kaynaklarında `sqlite3BackupUpdate` hâlâ sonraki step'te yeniden kopya (publication yolu yalnız rollback adlandırılmış dosya); C pagerWalFrames:3303 hemen günceller.
 4. İzleme betikleri scratch'te (`ref-b/gdbc.cmd`, `norm.py`, `cmp.py`); harness'e geçici IOTRACE yamaları commit edilmedi.
+
+# 22. tur (backup artıkları, ortak önbellek D1)
+
+Worktree `/home/hakan/github/sqliters-y13`, dal `btree-esit`, taban 520238e3. Scratch `ref-b/`, etiketler `ref-b-*`; dondurulmuş ikililer `ref-b/bin5` (D1 dahil son kod).
+
+## 1. Backup artıkları YAPILDI (commit d4963902)
+- `iNext` artık `BackupTracker.i_next` (C: `sqlite3_backup.iNext`, `Pager.pBackup` ile ortak). `sqlite3BackupRestart` (backup.c:737-743) `notify_backup_restart` = `i_next = 1`, C'nin çağırdığı yerde: pager_reset (pager.c:1835), CommitPhaseOne bellek-içi/temp (6588; port'ta sayfa yazımından ÖNCEYE alındı, yoksa bellek dosyasına yazım hedefe yayınlanıyordu), VACUUM'un ana veritabanına yeni sayfa boyutu vermesi (vacuum.c:399 -> `sqlite3PagerSetPagesize` -> pager_reset; port: `commit_phase_two`'da `pending.new_header.page_size` değişimi). gdb ile C'de doğrulandı (backup-5.1.4 senaryosu).
+- Silindi: `needs_restart`, `all_dirty`, `dirty_pages`, `generation`, `last_self_cc/wal`, `next_page`, `advance_backup_copy`, `tracks_backup_publications`, `notify_backup_*` (restart hariç), core'da `external_change`/`ps_changed`/yeniden kopya döngüsü, `has_started_copy`, `last_src_*`.
+- `sqlite3BackupUpdate` (pager.c:2504, 3303, 4579) her pager yazımında koşulsuz: `pager_wal_frames_one` ve commit `write_frames` sonrası `publish_wal_frames_to_backups` (pagerWalFrames 3302-3306), eski "yalnız adlandırılmış rollback dosyası" kapısı kalktı.
+- Bilinen sapma (davranış değişmedi): Done/ölümcül hatada `i_next = 1` (eski port davranışı; C `iNext`i bırakır ve `isFatalError` ile durur, backup.c:705). C'de DONE'dan sonra kaynak yazımının hedefe yazması tartışmalı; incelenmedi.
+- Ölçüm (`ref-b/w/ops.tcl`, `ops2.tcl`: WAL, bellek-içi, temp, checkpoint sonrası WAL; hepsi C ile birebir): wal 41/118/123/124/308/580, memdb 41/41/49/49/49/308, temp aynı, walc 41/130/135/138/346/618; rollback ops.tcl önceki tur sayıları.
+
+## 2. Ortak önbellek D1 YAPILDI (commit 7860feb9)
+`docs/tasarim/shared-cache.md` "E. Durum". Eski `Btree` = `BtShared`; yeni `Btree` = C `Btree` tutamacı (`shared: Option<BtShared>`, `slot`, `sharable`, `locked`, `want_to_lock`), `Deref`/`DerefMut` ile `BtShared`'e; `SharedSlot` = kayıt girdisi (`Mutex<Option<BtShared>>` + `Condvar` + `nRef`); `enter/leave/holds_mutex` = btmutex.c:105-182. Hiçbir tutamaç sharable değil; tek bağlantıda davranış aynı. Core'da yalnız `Btree::yöntem` yol-ifadeleri kapanışa çevrildi (db_set, journal, lib, txn). Birim testi `shared_slot_tests`.
+Tasarım denetimi: C'de imleç listesi `BtShared`'te olduğundan imleç tabloları orada kalır (belge güncellendi, "bağlantıya özel durumu ayır" işi C'nin ayrımına indirgendi).
+D4 önkoşulu belgeye yazıldı: eski `schema.rs` yükleyicisi kalkmadan şema `BtShared`'e taşınamaz (codegen/core işi).
+
+## 3. Doğrulama (d29'a göre)
+- Tcl tam koşu `ref-b-full` (1543 dosya, backup_ioerr hariç, TIMEOUT=3000, JOBS=3): durum/geçen/toplam d29.tsv ile 0 fark. backup_ioerr tek başına `ref-b-bio`: 81376/81376 (C 81376).
+- cargo test --workspace: 61 düşen ad = d29-cargo-fails.txt (fark yok). CLI `ref-b-sql` = d29-sql.tsv (fark yok).
+- Ara koşular: `ref-b-u1`, `ref-b-u2` (backup*, vacuum*, incrvacuum*, memdb*, wal*, temp*, ioerr*): d29 ile eşit (u1'de backup.test 5.1.4.5 gerilemesi bulunup düzeltildi).
+
+## Kalan (öncelik sırasıyla)
+1. D2: `Btree::enter/leave` noktalarını C'nin `EnterAll/LeaveAll/EnterCursor` yerlerine koy (belge A3/A4), `sqlite3BtreeOpen` ortaklık araması + `SHARED_CACHE_LIST`, `sqlite3_enable_shared_cache`, `cache=shared`, `SQLITE_OPEN_SHAREDCACHE/PRIVATECACHE`. Sharable tutamaç `leave`ten sonra Deref'te paniklediği için her giriş noktası çevrelenmeli; btmutex.c:200-222 sırası. `shared_cache` yeteneği D6'ya kadar KAPALI.
+2. D3-D6 (belge bölüm D).
+3. Backup Done sonrası `i_next` davranışı (yukarıdaki sapma notu).
+Çalıştırılmayan: fts3rnd/fts5aj/fuzz dahil her şey koştu (tam liste, backup_ioerr ayrı); D2 yapılmadı.

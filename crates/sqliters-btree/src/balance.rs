@@ -1120,7 +1120,7 @@ impl NonRoot {
     }
 }
 
-impl Btree {
+impl BtShared {
     fn bal_take_buf(&mut self, page_size: usize) -> Vec<u8> {
         match self.bal_pool.pop() {
             Some(mut b) => {

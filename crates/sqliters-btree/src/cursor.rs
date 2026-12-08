@@ -12,7 +12,7 @@ use sqliters_types::{
     extended, get_varint, serial_type_len,
 };
 
-use crate::Btree;
+use crate::BtShared;
 use crate::page::{
     BtreePageType, RawIndexCell, binary_search_table_leaf, binary_search_table_leaf_with_span,
     find_table_interior_child, raw_page_header, read_index_interior_cell, read_index_leaf_cell,
@@ -311,7 +311,7 @@ fn compare_two_values_with_order(
     }
 }
 
-impl Btree {
+impl BtShared {
     // ========================================================================
     // Cursor Registry & Activity Inspection Helpers
     // ========================================================================

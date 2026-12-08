@@ -2751,7 +2751,7 @@ impl DatabaseSet {
         let writable_schema = self.slots[1]
             .btree
             .as_ref()
-            .is_some_and(Btree::writable_schema);
+            .is_some_and(|b| b.writable_schema());
         let candidates: Vec<(usize, i64, QualifiedName, TriggerTiming)> = self.slots[1]
             .schema
             .triggers

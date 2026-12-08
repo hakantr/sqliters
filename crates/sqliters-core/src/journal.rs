@@ -207,7 +207,7 @@ pub(crate) fn sqlite3_checkpoint(
             .inner.db_set
             .slot(db_id)
             .and_then(|s| s.btree.as_ref())
-            .map_or(TransactionState::Open, Btree::transaction_state);
+            .map_or(TransactionState::Open, |b| b.transaction_state());
         if bt_state != TransactionState::Open
             || ((ctx.activity.other_read_db_mask | ctx.activity.other_write_db_mask) & bit)
                 != 0

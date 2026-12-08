@@ -68,7 +68,7 @@ pub fn backup_one_page(
     }
 }
 
-impl Btree {
+impl BtShared {
     /// `sqlite3BtreeCopyFile(pTo, pFrom)` (backup.c:790) up to the commit of the destination
     /// (`self` is `pTo`, in a write transaction): the local backup object `b` with `iNext = 1`,
     /// one `sqlite3_backup_step(&b, 0x7FFFFFFF)` copying every page of the source
@@ -76,7 +76,7 @@ impl Btree {
     /// (`sqlite3BtreeUpdateMeta`, `sqlite3PagerTruncateImage`). The caller commits the
     /// destination (`sqlite3BtreeCommitPhaseOne/Two`) and so keeps the failure kinds of the
     /// commit.
-    pub fn copy_file(&mut self, from: &mut Btree) -> Result<()> {
+    pub fn copy_file(&mut self, from: &mut BtShared) -> Result<()> {
         // sqlite3BtreeBeginTrans(p->pSrc, 0, 0): "bCloseTrans"
         let b_close_trans = from.transaction_state() == TransactionState::Open;
         if b_close_trans {
@@ -331,8 +331,10 @@ fn decode_projected_cols_from_record(
 /// freelist count and page size.
 pub type AutoVacuumPagesCallback = Arc<dyn Fn(&str, u32, u32, u32) -> u32 + Send + Sync>;
 
-/// SQLite B-Tree storage manager over a [`Pager`].
-pub struct Btree {
+/// `BtShared` (btreeInt.h:452): the pager, the page cache and everything that belongs to the
+/// database file rather than to one connection. Every [`Btree`] handle reaches it; a private
+/// (not sharable) handle owns it. SQLite B-Tree storage manager over a [`Pager`].
+pub struct BtShared {
     pager: Pager,
     auto_vacuum_pages: Option<(String, AutoVacuumPagesCallback)>,
     pub(crate) cursor_slots: Vec<cursor::CursorSlot>,
@@ -425,6 +427,192 @@ pub struct Btree {
     pub(crate) vc_keep: usize,
 }
 
+/// What the registry of shared caches keeps per `BtShared` (`sqlite3SharedCacheList`,
+/// btree.c:85): the reference count `BtShared.nRef` and the `BtShared` itself. C guards the
+/// object with `BtShared.mutex` (`sqlite3BtreeEnter`/`Leave`, btmutex.c). Safe Rust cannot hand
+/// out a `MutexGuard` that outlives a call, so the holder of the mutex *checks the object out*:
+/// `enter` takes it from `state`, `leave` puts it back. While it is out, the mutex is held in
+/// C's sense and other handles wait on `cv`.
+pub struct SharedSlot {
+    state: std::sync::Mutex<Option<BtShared>>,
+    cv: std::sync::Condvar,
+    /// `BtShared.nRef` (btree.c:2776-2790 sets 1, 2672-2700 increments, 2866-2900 decrements).
+    n_ref: std::sync::atomic::AtomicUsize,
+}
+
+impl SharedSlot {
+    /// A new registry entry for a freshly opened `BtShared` (`pBt->nRef = 1`, btree.c:2776).
+    pub fn new(shared: BtShared) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(Some(shared)),
+            cv: std::sync::Condvar::new(),
+            n_ref: std::sync::atomic::AtomicUsize::new(1),
+        })
+    }
+
+    /// `sqlite3BtreeConnectionCount` (btree.c:11690): `pBt->nRef`.
+    pub fn connection_count(&self) -> usize {
+        self.n_ref.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `sqlite3_mutex_enter(pBt->mutex)` (`lockBtreeMutex`, btmutex.c:27): waits until no other
+    /// handle holds the `BtShared`.
+    fn lock(&self) -> BtShared {
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(shared) = guard.take() {
+                return shared;
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// `sqlite3_mutex_try(pBt->mutex)` (`btreeLockCarefully`, btmutex.c:97).
+    fn try_lock(&self) -> Option<BtShared> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// `sqlite3_mutex_leave(pBt->mutex)` (`unlockBtreeMutex`, btmutex.c:41).
+    fn unlock(&self, shared: BtShared) {
+        *self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shared);
+        self.cv.notify_one();
+    }
+}
+
+/// One connection's handle on a b-tree database (`Btree`, btreeInt.h:360 region): the
+/// per-connection part of what used to be one object. All of the database's b-tree operations
+/// are those of [`BtShared`], reached through `Deref`.
+///
+/// A handle that is not sharable (`p->sharable==0`) owns its `BtShared` for good, and
+/// [`Self::enter`]/[`Self::leave`] are no-ops, as in btmutex.c:118 (`if( !p->sharable ) return`).
+/// A sharable handle holds the `BtShared` only between `enter` and the matching `leave`.
+pub struct Btree {
+    shared: Option<BtShared>,
+    /// The registry entry of a sharable handle (`p->pBt` for a `sharable` handle).
+    slot: Option<Arc<SharedSlot>>,
+    /// `Btree.sharable`.
+    sharable: bool,
+    /// `Btree.locked`: this handle holds the `BtShared` mutex.
+    locked: bool,
+    /// `Btree.wantToLock`: the recursion count of `enter`.
+    want_to_lock: u32,
+}
+
+impl Btree {
+    /// A handle that owns its `BtShared` (`sqlite3BtreeOpen` without `p->sharable`).
+    pub fn from_shared(shared: BtShared) -> Self {
+        Self { shared: Some(shared), slot: None, sharable: false, locked: false, want_to_lock: 0 }
+    }
+
+    /// A sharable handle on a registry entry (`p->sharable=1`, `p->pBt=pBt`, btree.c:2685-2824);
+    /// it holds nothing until [`Self::enter`].
+    pub fn attach(slot: Arc<SharedSlot>) -> Self {
+        Self { shared: None, slot: Some(slot), sharable: true, locked: false, want_to_lock: 0 }
+    }
+
+    /// `sqlite3BtreeSharable` (btree.c:11674).
+    pub const fn sharable(&self) -> bool {
+        self.sharable
+    }
+
+    /// `sqlite3BtreeConnectionCount` (btree.c:11690): the number of handles on the database.
+    pub fn connection_count(&self) -> usize {
+        self.slot.as_ref().map_or(1, |slot| slot.connection_count())
+    }
+
+    /// `sqlite3BtreeEnter` (btmutex.c:105-133).
+    pub fn enter(&mut self) {
+        let Some(slot) = self.slot.clone() else { return };
+        if !self.sharable {
+            return;
+        }
+        self.want_to_lock += 1;
+        if self.locked {
+            return;
+        }
+        // `btreeLockCarefully` (btmutex.c:90-120): try without blocking first. (The ordered
+        // release of the connection's other handles before waiting is the job of
+        // `sqlite3BtreeEnterAll`, D2.)
+        self.shared = Some(slot.try_lock().unwrap_or_else(|| slot.lock()));
+        self.locked = true;
+    }
+
+    /// `sqlite3BtreeLeave` (btmutex.c:168-179).
+    pub fn leave(&mut self) {
+        if !self.sharable {
+            return;
+        }
+        debug_assert!(self.want_to_lock > 0);
+        self.want_to_lock -= 1;
+        if self.want_to_lock == 0 && self.locked {
+            if let (Some(slot), Some(shared)) = (self.slot.as_ref(), self.shared.take()) {
+                slot.unlock(shared);
+            }
+            self.locked = false;
+        }
+    }
+
+    /// `sqlite3BtreeHoldsMutex` (btmutex.c:182): `p->sharable==0 || p->locked`.
+    pub const fn holds_mutex(&self) -> bool {
+        !self.sharable || self.locked
+    }
+
+    /// The `BtShared` of a private handle for functions that work on several (e.g. the commit
+    /// of all databases of a connection).
+    pub fn shared_mut(&mut self) -> &mut BtShared {
+        self.shared.as_mut().expect("Btree used without sqlite3BtreeEnter")
+    }
+
+    pub fn open_file(path: impl AsRef<Path>, flags: OpenFlags) -> Result<Self> {
+        BtShared::open_file(path, flags).map(Self::from_shared)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        BtShared::open_in_memory().map(Self::from_shared)
+    }
+
+    pub fn open_with_vfs(vfs: Arc<dyn Vfs>, path: Option<&Path>, flags: OpenFlags) -> Result<Self> {
+        BtShared::open_with_vfs(vfs, path, flags).map(Self::from_shared)
+    }
+
+    pub fn open_with_options(
+        vfs: Arc<dyn Vfs>,
+        path: Option<&Path>,
+        flags: OpenFlags,
+        options: PagerOpenOptions,
+    ) -> Result<Self> {
+        BtShared::open_with_options(vfs, path, flags, options).map(Self::from_shared)
+    }
+
+    pub fn open_private_temporary(vfs: Arc<dyn Vfs>, options: PagerOpenOptions) -> Result<Self> {
+        BtShared::open_private_temporary(vfs, options).map(Self::from_shared)
+    }
+
+    #[doc(hidden)]
+    pub fn open_transient_index(vfs: Arc<dyn Vfs>, options: PagerOpenOptions) -> Result<Self> {
+        BtShared::open_transient_index(vfs, options).map(Self::from_shared)
+    }
+
+    pub fn new(pager: Pager) -> Self {
+        Self::from_shared(BtShared::new(pager))
+    }
+}
+
+impl std::ops::Deref for Btree {
+    type Target = BtShared;
+    #[inline]
+    fn deref(&self) -> &BtShared {
+        self.shared.as_ref().expect("Btree used without sqlite3BtreeEnter")
+    }
+}
+
+impl std::ops::DerefMut for Btree {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut BtShared {
+        self.shared.as_mut().expect("Btree used without sqlite3BtreeEnter")
+    }
+}
+
 /// How the next schema-cookie change of this database is computed.
 ///
 /// C codes `OP_SetCookie iDb, BTREE_SCHEMA_VERSION, cookie_at_prepare + 1` for every
@@ -452,7 +640,7 @@ pub enum VacuumCommitFailure {
     PhaseTwoCleanup,
 }
 
-impl Btree {
+impl BtShared {
     pub fn new(pager: Pager) -> Self {
         Self {
             pager,
@@ -6526,7 +6714,7 @@ pub fn commit_btrees_two_phase(
     vfs: &dyn Vfs,
     main_db_path: Option<&Path>,
     enable_8_3: bool,
-    btrees: &mut [&mut Btree],
+    btrees: &mut [&mut BtShared],
     retain_reads: &[bool],
 ) -> Result<()> {
     let mut n_trans = 0usize;
@@ -6627,7 +6815,7 @@ mod tests {
             (4096, 20_000, 0),
             (4096, 6_000, 3),
         ] {
-            let mut raw_bt = Btree::open_in_memory().unwrap();
+            let mut raw_bt = BtShared::open_in_memory().unwrap();
             raw_bt.pager_mut().set_page_size(page_size).unwrap();
             raw_bt.begin_write().unwrap();
             let raw_root = raw_bt.create_index().unwrap();
@@ -6762,7 +6950,7 @@ mod tests {
             (4096, 0, 0, None),
             (512, 1, 0, None),
         ] {
-            let mut bt = Btree::open_in_memory().unwrap();
+            let mut bt = BtShared::open_in_memory().unwrap();
             bt.pager_mut().set_page_size(page_size).unwrap();
             bt.begin_write().unwrap();
             let root = bt.create_index().unwrap();
@@ -6789,7 +6977,7 @@ mod tests {
             inserted.sort_by(|a, b| {
                 compare_raw_records_with_encoding(a, b, None, &orders, enc).unwrap()
             });
-            let scan = |bt: &mut Btree, reverse: bool, stop_after: usize| -> Vec<Vec<u8>> {
+            let scan = |bt: &mut BtShared, reverse: bool, stop_after: usize| -> Vec<Vec<u8>> {
                 let mut out = Vec::new();
                 bt.scan_index_raw_cells(root, reverse, |rec| {
                     out.push(rec.to_vec());
@@ -6917,8 +7105,8 @@ mod tests {
             (65_536, false, 3_000, 12_000),
             (512, true, 40, 4_000),
         ] {
-            let mut fast = Btree::open_in_memory().unwrap();
-            let mut general = Btree::open_in_memory().unwrap();
+            let mut fast = BtShared::open_in_memory().unwrap();
+            let mut general = BtShared::open_in_memory().unwrap();
             for bt in [&mut fast, &mut general] {
                 bt.pager_mut().set_page_size(page_size).unwrap();
                 if auto_vacuum {
@@ -7011,7 +7199,7 @@ mod tests {
 
     #[test]
     fn test_btree_multi_page_splits_overflows_deletes_and_integrity() {
-        let mut bt = Btree::open_in_memory().unwrap();
+        let mut bt = BtShared::open_in_memory().unwrap();
         // Use small 512-byte pages to stress multi-level splits and overflow chains aggressively!
         bt.pager_mut().set_page_size(512).unwrap();
         bt.begin_write().unwrap();
@@ -7082,7 +7270,7 @@ mod tests {
     /// Height of the subtree below `pgno` (a leaf is 1), or a description of the first
     /// structural defect: leaves at different depths, a non-root page without cells, an
     /// interior root without cells anywhere but on page 1.
-    fn tree_height(bt: &mut Btree, pgno: Pgno, is_root: bool) -> std::result::Result<u32, String> {
+    fn tree_height(bt: &mut BtShared, pgno: Pgno, is_root: bool) -> std::result::Result<u32, String> {
         let (n_cell, children) = match bt.read_parsed_page(pgno).map_err(|e| e.to_string())? {
             ParsedPage::TableLeaf { cells } => (cells.len(), Vec::new()),
             ParsedPage::IndexLeaf { cells } => (cells.len(), Vec::new()),
@@ -7117,7 +7305,7 @@ mod tests {
     }
 
     /// Asserts that the tree is balanced and that the C-compatible integrity check agrees.
-    fn assert_healthy(bt: &mut Btree, roots: &[Pgno], what: &str) {
+    fn assert_healthy(bt: &mut BtShared, roots: &[Pgno], what: &str) {
         for &root in &roots[1..] {
             if let Err(defect) = tree_height(bt, root, true) {
                 panic!("{what}: tree {root} is malformed: {defect}");
@@ -7165,7 +7353,7 @@ mod tests {
             &|i| (i * 311) % N + 1, // scattered (311 is coprime to 700)
         ];
         for (which, order) in orders.iter().enumerate() {
-            let mut bt = Btree::open_in_memory().unwrap();
+            let mut bt = BtShared::open_in_memory().unwrap();
             bt.pager_mut().set_page_size(512).unwrap();
             bt.begin_write().unwrap();
             let root = bt.create_table().unwrap();
@@ -7219,7 +7407,7 @@ mod tests {
             state
         };
         for page_size in [512u32, 1024] {
-            let mut bt = Btree::open_in_memory().unwrap();
+            let mut bt = BtShared::open_in_memory().unwrap();
             bt.pager_mut().set_page_size(page_size).unwrap();
             bt.begin_write().unwrap();
             let root = bt.create_table().unwrap();
@@ -7265,7 +7453,7 @@ mod tests {
     }
 
     /// A leaf page holding the single row `rowid`.
-    fn one_row_leaf(bt: &mut Btree, rowid: i64) -> Pgno {
+    fn one_row_leaf(bt: &mut BtShared, rowid: i64) -> Pgno {
         let pgno = bt.allocate_page().unwrap();
         let local_payload = encode_record(&[Value::Integer(rowid)]);
         bt.write_parsed_page(
@@ -7284,7 +7472,7 @@ mod tests {
     }
 
     /// An interior page over the given children, with `keys[i]` as the divider after child `i`.
-    fn interior_over(bt: &mut Btree, children: &[Pgno], keys: &[i64]) -> Pgno {
+    fn interior_over(bt: &mut BtShared, children: &[Pgno], keys: &[i64]) -> Pgno {
         assert_eq!(children.len(), keys.len() + 1);
         let pgno = bt.allocate_page().unwrap();
         let page = ParsedPage::TableInterior {
@@ -7301,7 +7489,7 @@ mod tests {
     }
 
     /// An interior page over one single-row leaf per rowid.
-    fn interior_over_rows(bt: &mut Btree, rowids: &[i64]) -> Pgno {
+    fn interior_over_rows(bt: &mut BtShared, rowids: &[i64]) -> Pgno {
         let leaves: Vec<Pgno> = rowids.iter().map(|&r| one_row_leaf(bt, r)).collect();
         interior_over(bt, &leaves, &rowids[..rowids.len() - 1])
     }
@@ -7315,7 +7503,7 @@ mod tests {
     /// while the sibling has room.)
     #[test]
     fn test_delete_rebalance_that_overflows_the_parent_rebalances_it_with_its_sibling() {
-        let mut bt = Btree::open_in_memory().unwrap();
+        let mut bt = BtShared::open_in_memory().unwrap();
         bt.pager_mut().set_page_size(512).unwrap();
         bt.begin_write().unwrap();
         let root = bt.create_table().unwrap();
@@ -7409,7 +7597,7 @@ mod tests {
     /// leaf into page 1 as well.)
     #[test]
     fn test_delete_drops_a_level_below_a_single_child_root() {
-        let mut bt = Btree::open_in_memory().unwrap();
+        let mut bt = BtShared::open_in_memory().unwrap();
         bt.pager_mut().set_page_size(512).unwrap();
         bt.begin_write().unwrap();
         // Make sure page 1 exists as a table root before it is rewritten by hand.
@@ -7465,7 +7653,7 @@ mod tests {
         for round in 0..400u64 {
             let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ (round * 0x0100_0000_01B3);
             let page_size = [512u32, 1024, 4096][(round % 3) as usize];
-            let mut bt = Btree::open_in_memory().unwrap();
+            let mut bt = BtShared::open_in_memory().unwrap();
             bt.pager_mut().set_page_size(page_size).unwrap();
             if round % 5 == 0 {
                 bt.set_configured_auto_vacuum(AutoVacuumMode::Full);
@@ -7528,7 +7716,7 @@ mod tests {
     /// the message C SQLite 3.54.1 prints for the same image.
     #[test]
     fn test_integrity_check_reports_child_page_depth_differs() {
-        let mut bt = Btree::open_in_memory().unwrap();
+        let mut bt = BtShared::open_in_memory().unwrap();
         bt.pager_mut().set_page_size(512).unwrap();
         bt.begin_write().unwrap();
         let root = bt.create_table().unwrap();
@@ -7662,7 +7850,7 @@ mod tests {
             (1024, true, 2_000, 30),
             (4096, false, 9_000, 40),
         ] {
-            let mut bt = Btree::open_in_memory().unwrap();
+            let mut bt = BtShared::open_in_memory().unwrap();
             bt.pager_mut().set_page_size(page_size).unwrap();
             if auto_vacuum {
                 bt.set_configured_auto_vacuum(AutoVacuumMode::Full);
@@ -7762,7 +7950,7 @@ mod tests {
     #[test]
     fn test_index_lookup_rejects_record_with_too_few_fields() {
         let orders = [KeySortOrder::default(), KeySortOrder::default()];
-        let mut bt = Btree::open_in_memory().unwrap();
+        let mut bt = BtShared::open_in_memory().unwrap();
         bt.begin_write().unwrap();
         let idx = bt.create_index().unwrap();
         // A record with a single field where every entry should have two.
@@ -7802,7 +7990,7 @@ mod tests {
         let orders = [KeySortOrder::default(), KeySortOrder::default()];
         // Root leaf: thirty small keys, then keys that are stored with (almost) the maximum
         // local payload and sort after them.
-        let mut bt = Btree::open_in_memory().unwrap();
+        let mut bt = BtShared::open_in_memory().unwrap();
         bt.begin_write().unwrap();
         let idx = bt.create_index().unwrap();
         let mut n = 0i64;
@@ -7825,7 +8013,7 @@ mod tests {
 
         // Interior root: a few dozen small dividers (one per leaf of small keys), then large
         // dividers to their right until the root itself has to split.
-        let mut bt = Btree::open_in_memory().unwrap();
+        let mut bt = BtShared::open_in_memory().unwrap();
         bt.begin_write().unwrap();
         let idx = bt.create_index().unwrap();
         for i in 0..8_000 {
@@ -7855,7 +8043,7 @@ mod tests {
             seed
         };
         for page_size in [512u32, 1024, 4096] {
-            let mut bt = Btree::open_in_memory().unwrap();
+            let mut bt = BtShared::open_in_memory().unwrap();
             bt.pager_mut().set_page_size(page_size).unwrap();
             bt.begin_write().unwrap();
             let idx = bt.create_index().unwrap();
@@ -7905,7 +8093,7 @@ mod tests {
     #[test]
     fn test_secure_delete_overwrites_deleted_content() {
         const MARK: &[u8] = b"DELME";
-        fn count_marker(bt: &mut Btree) -> usize {
+        fn count_marker(bt: &mut BtShared) -> usize {
             let n = bt.pager().page_count();
             let mut hits = 0;
             for pgno in 1..=n {
@@ -7916,7 +8104,7 @@ mod tests {
         }
         /// Markers outside the unallocated gap of b-tree pages (`rebuildPage` zeroes the gap
         /// under `secure_delete`, btree.c:7753, so no marker may survive in it either).
-        fn count_marker_outside_gaps(bt: &mut Btree) -> usize {
+        fn count_marker_outside_gaps(bt: &mut BtShared) -> usize {
             let n = bt.pager().page_count();
             let mut hits = 0;
             for pgno in 1..=n {
@@ -7939,7 +8127,7 @@ mod tests {
             }
             hits
         }
-        fn image(bt: &mut Btree) -> Vec<Vec<u8>> {
+        fn image(bt: &mut BtShared) -> Vec<Vec<u8>> {
             let n = bt.pager().page_count();
             (1..=n)
                 .map(|pgno| bt.pager_mut().read_page(pgno).unwrap().to_vec())
@@ -7958,7 +8146,7 @@ mod tests {
         let mut residue = Vec::new();
         for mode in [0u8, 1, 2] {
             for page_size in [512u32, 4096] {
-                let mut bt = Btree::open_in_memory().unwrap();
+                let mut bt = BtShared::open_in_memory().unwrap();
                 bt.pager_mut().set_page_size(page_size).unwrap();
                 assert_eq!(
                     bt.secure_delete(None),
@@ -8164,4 +8352,42 @@ fn record_length_check(n: usize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod shared_slot_tests {
+    use super::*;
+
+    /// btmutex.c:105-179: `sqlite3BtreeEnter` is recursive through `wantToLock`, the second
+    /// handle waits until the first one leaves, and a private handle never needs either.
+    #[test]
+    fn enter_leave_follow_btmutex() {
+        let slot = SharedSlot::new(BtShared::open_in_memory().unwrap());
+        let mut a = Btree::attach(Arc::clone(&slot));
+        let mut b = Btree::attach(Arc::clone(&slot));
+        assert!(a.sharable() && !a.holds_mutex());
+        a.enter();
+        a.enter();
+        assert!(a.holds_mutex());
+        let _ = a.transaction_state();
+        a.leave();
+        assert!(a.holds_mutex(), "wantToLock still 1");
+        let waiter = std::thread::spawn(move || {
+            b.enter();
+            let n = b.transaction_state();
+            b.leave();
+            n
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!waiter.is_finished(), "the mutex is held by the first handle");
+        a.leave();
+        assert!(!a.holds_mutex());
+        waiter.join().unwrap();
+
+        let mut private = Btree::open_in_memory().unwrap();
+        assert!(!private.sharable() && private.holds_mutex());
+        private.enter();
+        let _ = private.transaction_state();
+        private.leave();
+    }
 }
