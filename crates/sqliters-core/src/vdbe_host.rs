@@ -1150,6 +1150,15 @@ impl VdbeHost for MachineHost<'_> {
         self.inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut())
     }
 
+    fn read_uncommitted(&self) -> bool {
+        self.inner.db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReadUncommit != 0
+    }
+    fn table_lock(&mut self, i_db: usize, table: i32, write: bool) -> Result<()> {
+        match self.inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) {
+            Some(bt) => bt.lock_table(table as u32, write),
+            None => Ok(()),
+        }
+    }
     fn begin_read_trans(&mut self, i_db: usize) -> Result<(u32, i32)> {
         let Some(slot) = self.inner.db_set.slot(DatabaseId(i_db)) else {
             return Err(SqliteError::new(ErrorCode::Error, format!("unknown database index {i_db}")));
@@ -1771,6 +1780,16 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn schema_mismatch(&mut self, i_db: usize, i_meta: u32) {
         self.ctx.inner.db_set.c_op_transaction_schema_mismatch(i_db, i_meta);
+    }
+
+    fn read_uncommitted(&self) -> bool {
+        self.ctx.inner.db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReadUncommit != 0
+    }
+    fn table_lock(&mut self, i_db: usize, table: i32, write: bool) -> Result<()> {
+        match self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) {
+            Some(bt) => bt.lock_table(table as u32, write),
+            None => Ok(()),
+        }
     }
 
     fn begin_write_trans(&mut self, i_db: usize, p2: i32) -> Result<(u32, i32)> {

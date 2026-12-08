@@ -1822,6 +1822,28 @@ impl ThreadingMode {
     }
 }
 
+/// main.c:3425-3430: `SQLITE_OPEN_PRIVATECACHE` removes `SQLITE_OPEN_SHAREDCACHE`, otherwise a
+/// process that enabled the shared cache adds it.
+pub(crate) fn apply_shared_cache_default(flags: OpenFlags) -> OpenFlags {
+    if flags.contains(OpenFlags::PRIVATECACHE) {
+        OpenFlags(flags.0 & !OpenFlags::SHAREDCACHE.0)
+    } else if sqliters_btree::shared_cache_enabled() {
+        flags | OpenFlags::SHAREDCACHE
+    } else {
+        flags
+    }
+}
+
+/// Whether `sqlite3BtreeOpen` gets `SQLITE_OPEN_SHAREDCACHE` after `sqlite3ParseUri` applied a
+/// `cache=` parameter (main.c:3291-3296: it replaces both cache bits). `flags` are the bits of
+/// `db->openFlags` (`SHAREDCACHE`/`PRIVATECACHE` as left by [`apply_shared_cache_default`]).
+pub(crate) fn share_requested(flags: u32, uri_cache: Option<bool>) -> bool {
+    match uri_cache {
+        Some(shared) => shared,
+        None => flags & OpenFlags::SHAREDCACHE.0 != 0,
+    }
+}
+
 pub(crate) struct ConnectionShared {
     /// The `Arc` this lives in (set by `Arc::new_cyclic`): a nested statement a callback
     /// prepares through the context needs an owning handle on the connection.
@@ -2051,6 +2073,8 @@ impl ConnectionShared {
             guard: Some(inner_guard),
             _stack_guard: stack_guard,
         };
+        // `sqlite3BtreeEnterAll` of the API entry points (btmutex.c:200-222)
+        session.inner_mut().db_set.enter_btrees();
         sqliters_types::fp::set_fp_digits(self.fp_digits.load(Ordering::Relaxed));
         crate::schema::set_schema_sql_length_limit(session.inner().db_set.c_limits[1]);
         execution_context::set_current_text_encoding(session.inner().effective_encoding());
@@ -2176,6 +2200,12 @@ impl ConnectionShared {
             _second_stack: second_stack,
             _first_stack: first_stack,
         };
+        if let Some(g) = session.first_guard.as_mut() {
+            g.db_set.enter_btrees();
+        }
+        if let Some(g) = session.second_guard.as_mut() {
+            g.db_set.enter_btrees();
+        }
 
         if first.has_pending_drops.load(Ordering::SeqCst) {
             let first_drops = {
@@ -2229,7 +2259,9 @@ impl ConnectionShared {
         let mut gate_unwind = GateReleaseOnUnwind { shared: self, armed: true };
         let _stack_guard = ActiveConnStackGuard::push(self.conn_id);
         let mut inner = self.lock_inner();
+        inner.db_set.enter_btrees();
         let result = f(&mut inner);
+        inner.db_set.leave_btrees();
         drop(inner);
         gate_unwind.armed = false;
         self.drain_and_release_gate();
@@ -2292,9 +2324,11 @@ impl ConnectionShared {
                 batch
             };
             let mut inner = self.lock_inner();
+            inner.db_set.enter_btrees();
             inner.process_pending_drops(batch, self);
             self.sync_conn_state(&inner.state);
             self.sync_binding_settings(&inner);
+            inner.db_set.leave_btrees();
             drop(inner);
         }
     }
@@ -2356,6 +2390,7 @@ impl Drop for ConnectionShared {
     fn drop(&mut self) {
         self.conn_state.store(CONN_STATE_CLOSED, Ordering::Release);
         let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
+        inner.db_set.enter_btrees();
         let pending = self
             .pending_drops
             .get_mut()
@@ -2458,6 +2493,7 @@ impl Drop for ConnectionShared {
             let _ = inner.db_set.close_all();
             inner.state = ConnectionState::Closed;
         }
+        inner.db_set.leave_btrees();
     }
 }
 
@@ -2488,6 +2524,9 @@ impl Drop for ConnSession<'_> {
         if let Some(ref g) = self.guard {
             self.shared.sync_conn_state(&g.state);
             self.shared.sync_binding_settings(g);
+        }
+        if let Some(ref mut g) = self.guard {
+            g.db_set.leave_btrees();
         }
         drop(self.guard.take());
         self.shared.drain_and_release_gate();
@@ -2528,6 +2567,12 @@ impl Drop for DualConnSession<'_> {
         if let Some(ref g) = self.first_guard {
             self.first.sync_conn_state(&g.state);
             self.first.sync_binding_settings(g);
+        }
+        if let Some(g) = self.second_guard.as_mut() {
+            g.db_set.leave_btrees();
+        }
+        if let Some(g) = self.first_guard.as_mut() {
+            g.db_set.leave_btrees();
         }
         drop(self.second_guard.take());
         drop(self.first_guard.take());
@@ -4466,11 +4511,14 @@ impl Connection {
             } else {
                 OpenFlags::READWRITE
             };
+            let share = !parsed.sqlite_memdb
+                && share_requested(apply_shared_cache_default(flags).0, parsed.cache_shared);
             let btree = parsed.open_named_btree(
                 parsed.named_vfs(&disk_vfs),
                 Path::new(&parsed.path),
                 effective_flags,
                 effective_options.to_pager_options(DatabaseKind::NamedDisk),
+                if share { Some(&|_| false) } else { None },
             )?;
             return Self::from_btree_with_disk_vfs(
                 btree,
@@ -4517,6 +4565,12 @@ impl Connection {
         conn.shared
             .is_threadsafe
             .store(ThreadingMode::is_threadsafe(flags), Ordering::Relaxed);
+        {
+            // `db->openFlags` keeps the cache bits of main.c:3425-3430 for ATTACH (attach.c:203)
+            let mut session = conn.shared.enter()?;
+            session.inner_mut().db_set.open_cache_flags = apply_shared_cache_default(flags).0
+                & (OpenFlags::SHAREDCACHE.0 | OpenFlags::PRIVATECACHE.0);
+        }
         if flags.contains(OpenFlags::NOFOLLOW) {
             // (db->openFlags keeps SQLITE_OPEN_NOFOLLOW for ATTACH)
             let mut session = conn.shared.enter()?;
@@ -4588,11 +4642,14 @@ impl Connection {
             } else {
                 OpenFlags::READWRITE
             };
+            let share = !parsed.sqlite_memdb
+                && share_requested(apply_shared_cache_default(flags).0, parsed.cache_shared);
             let btree = parsed.open_named_btree(
                 parsed.named_vfs(&vfs),
                 Path::new(&parsed.path),
                 effective_flags,
                 effective_options.to_pager_options(DatabaseKind::NamedDisk),
+                if share { Some(&|_| false) } else { None },
             )?;
             return Self::from_btree_with_disk_vfs(
                 btree,
@@ -4641,7 +4698,15 @@ impl Connection {
             } else {
                 OpenFlags(flags.0 & !OpenFlags::URI.0)
             };
-            Btree::open_with_options(main_vfs, path, effective_flags, pager_opts)?
+            match path {
+                Some(p)
+                    if inferred_kind == DatabaseKind::NamedDisk
+                        && share_requested(apply_shared_cache_default(flags).0, None) =>
+                {
+                    Btree::open_with_options_sharing(main_vfs, p, effective_flags, pager_opts, |_| false)?
+                }
+                _ => Btree::open_with_options(main_vfs, path, effective_flags, pager_opts)?,
+            }
         };
         Self::from_btree_with_disk_vfs(btree, disk_vfs, effective_options, false)
     }
@@ -4652,6 +4717,9 @@ impl Connection {
         open_options: ConnectionOpenOptions,
         main_enable_8_3_names: bool,
     ) -> Result<Self> {
+        // a sharable handle is entered until the connection exists (the first session
+        // leaves what `sqlite3BtreeEnterAll` entered, the creation is balanced below)
+        btree.enter();
         let interrupt_flag = Arc::new(AtomicBool::new(false));
         btree.set_interrupt_flag(Some(Arc::clone(&interrupt_flag)));
 
@@ -4769,6 +4837,8 @@ impl Connection {
             inner: Mutex::new({
                 let mut inner = inner;
                 inner.shared_weak = weak_self.clone();
+                // balances the `enter` at the top of this function
+                inner.db_set.leave_btrees();
                 inner
             }),
         });
@@ -8068,7 +8138,7 @@ impl Connection {
                 inner
                     .db_set
                     .main_btree_mut()
-                    .pager_mut()
+                    
                     .begin_write_with_savepoint_depth(sp_depth)?;
             }
             if !inner.is_autocommit() {
@@ -13874,7 +13944,7 @@ impl Statement {
                             .as_mut()
                             .unwrap();
                         inner.busy_policy.retry_btree(bt, |b| {
-                            b.pager_mut()
+                            b
                                 .begin_write_with_savepoint_depth(base_sp_depth)
                         })
                     };
@@ -14098,7 +14168,7 @@ impl Statement {
                                 .as_mut()
                                 .unwrap();
                             inner.busy_policy.retry_btree(bt, |b| {
-                                b.pager_mut()
+                                b
                                     .begin_write_with_savepoint_depth(base_sp_depth)
                             })
                         };

@@ -259,6 +259,7 @@ impl Backup {
             let tracker = Arc::new(Mutex::new(BackupTracker {
                 sink: Some(link.clone()),
                 i_next: 1,
+                fatal: false,
                 ..BackupTracker::default()
             }));
 
@@ -635,14 +636,14 @@ impl Backup {
         if let Some(src_slot) = src_inner.db_set.slot_mut(src_db_id)
             && let Some(ref mut src_bt) = src_slot.btree
         {
-            // A finished or failed backup no longer follows the source's writes (the earlier
-            // port's behaviour; C leaves `iNext` and stops at `isFatalError(p->rc)`, backup.c:705).
+            // `p->rc = rc` of sqlite3_backup_step (backup.c:~560): DONE and real errors are
+            // fatal, `iNext` is left alone (backupUpdate checks isFatalError, backup.c:705).
             if match &step_result {
                 Ok(BackupStepResult::More) => false,
                 Ok(BackupStepResult::Done) => true,
                 Err(error) => !matches!(error.code, ErrorCode::Busy | ErrorCode::Locked),
             } {
-                self.tracker.lock().unwrap_or_else(PoisonError::into_inner).i_next = 1;
+                self.tracker.lock().unwrap_or_else(PoisonError::into_inner).fatal = true;
             }
             // Always close the source read transaction if step() opened it (bCloseTrans).
             if b_close_trans {

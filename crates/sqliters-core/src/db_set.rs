@@ -364,6 +364,9 @@ pub struct DatabaseSet {
     legacy_file_format: bool,
     /// SQLITE_OPEN_NOFOLLOW in the connection's open flags (db->openFlags), used by ATTACH.
     pub(crate) open_nofollow: bool,
+    /// `db->openFlags & (SQLITE_OPEN_SHAREDCACHE|SQLITE_OPEN_PRIVATECACHE)` (main.c:3622):
+    /// what ATTACH starts its flags from (attach.c:203).
+    pub(crate) open_cache_flags: u32,
     /// `SQLITE_ResetDatabase` (`SQLITE_DBCONFIG_RESET_DATABASE`).
     pub(crate) reset_database: bool,
     /// `SQLITE_TESTCTRL_IMPOSTER` on: `(db->init.iDb, db->init.imposterTable,
@@ -473,6 +476,33 @@ impl std::fmt::Debug for DatabaseSet {
 }
 
 impl DatabaseSet {
+    /// `sqlite3BtreeEnterAll(db)` (btmutex.c:200-222): locks the `BtShared` of every sharable
+    /// handle of the connection (in `db->aDb` order, ascending slot order for the lock itself).
+    pub(crate) fn enter_btrees(&mut self) {
+        let mut handles: Vec<&mut Btree> = self
+            .slots_mut()
+            .iter_mut()
+            .filter_map(|slot| slot.btree.as_mut())
+            .filter(|bt| bt.sharable())
+            .collect();
+        if !handles.is_empty() {
+            Btree::enter_all(&mut handles);
+        }
+    }
+
+    /// `sqlite3BtreeLeaveAll(db)` (btmutex.c:209-222).
+    pub(crate) fn leave_btrees(&mut self) {
+        let mut handles: Vec<&mut Btree> = self
+            .slots_mut()
+            .iter_mut()
+            .filter_map(|slot| slot.btree.as_mut())
+            .filter(|bt| bt.sharable())
+            .collect();
+        if !handles.is_empty() {
+            Btree::leave_all(&mut handles);
+        }
+    }
+
     /// Creates a new [`DatabaseSet`] with open `"main"` in slot `0` and lazy `"temp"` reserved in slot `1`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -547,6 +577,7 @@ impl DatabaseSet {
             no_ckpt_on_close: false,
             legacy_file_format: false,
             open_nofollow: false,
+            open_cache_flags: 0,
             reset_database: false,
             imposter: None,
             vacuum: None,

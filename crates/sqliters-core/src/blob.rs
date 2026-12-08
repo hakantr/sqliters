@@ -299,11 +299,11 @@ impl Blob {
             if read_write {
                 if prev != TransactionState::Write {
                     inner.busy_policy.retry_btree(bt, |b| {
-                        b.pager_mut().begin_write_with_savepoint_depth(sp_depth)
+                        b.begin_write_with_savepoint_depth(sp_depth)
                     })?;
                     started_slot_tx = true;
                 } else {
-                    bt.pager_mut().begin_write_with_savepoint_depth(sp_depth)?;
+                    bt.begin_write_with_savepoint_depth(sp_depth)?;
                 }
             } else if prev == TransactionState::Open {
                 inner.busy_policy.retry_btree(bt, |b| b.begin_read())?;
@@ -719,7 +719,7 @@ impl Blob {
                 .btree
                 .as_mut()
                 .ok_or_else(|| SqliteError::new(ErrorCode::Abort, "blob handle has expired"))?;
-            if let Err(e) = bt.pager_mut().begin_write_with_savepoint_depth(sp_depth) {
+            if let Err(e) = bt.begin_write_with_savepoint_depth(sp_depth) {
                 if let Some(st) = inner.db_set.open_blobs_mut().get_mut(&hid.0) {
                     st.write_error = Some(e.clone());
                 }

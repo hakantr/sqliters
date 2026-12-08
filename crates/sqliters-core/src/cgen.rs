@@ -1651,6 +1651,20 @@ fn c_prepare_impl(
         }
         return (r, tail, host.schema_loaded.get());
     }
+    // prepare.c:772-795: another connection's write lock on the schema table of a shared
+    // cache (READ_UNCOMMITTED does not override it)
+    for slot in host.db_set().slots() {
+        if let Some(bt) = slot.btree.as_ref()
+            && let Err(e) = bt.schema_locked()
+        {
+            let r = PrepareResult::Error {
+                code: e.extended_code,
+                message: format!("database schema is locked: {}", slot.name),
+                offset: -1,
+            };
+            return (r, 0, host.schema_loaded.get());
+        }
+    }
     let (mut r, tail) = sqliters_codegen::prepare_tail(db, sql);
     // (a panicking authorizer: the prepare fails with the panic, not "authorizer malfunction")
     if let Some(e) = host.authorizer_panic() {
@@ -1944,8 +1958,9 @@ pub(crate) fn database_infos(db_set: &crate::db_set::DatabaseSet) -> Vec<DbInfo>
             has_bt: s.btree.is_some(),
             // btree.c:2684-2690: in a SQLITE_DEBUG build every persistent database is marked
             // sharable (shared cache itself is not implemented)
-            sharable: sqliters_types::debug_enabled()
-                && s.btree.as_ref().is_some_and(|bt| !bt.pager().is_pager_memdb()),
+            sharable: s.btree.as_ref().is_some_and(|bt| {
+                bt.sharable() || (sqliters_types::debug_enabled() && !bt.pager().is_pager_memdb())
+            }),
             read_only: s.btree.as_ref().is_some_and(|bt| bt.pager().is_readonly()),
             schema_cookie: s.schema.schema_cookie as i32 + i32::from(ahead == Some(i)),
             i_generation: s.c_generation,

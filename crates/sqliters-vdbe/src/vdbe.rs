@@ -107,6 +107,15 @@ pub trait VdbeHost {
     /// `OP_Transaction` on a read statement: `sqlite3BtreeBeginTrans(pBt, 0, &iMeta)`;
     /// returns `(iMeta, pDb->pSchema->iGeneration)`.
     fn begin_read_trans(&mut self, i_db: usize) -> Result<(u32, i32)>;
+    /// `OP_TableLock` (vdbe.c:8592-8609): `sqlite3BtreeLockTable(db->aDb[i_db].pBt, table, write)`;
+    /// not called when `read_uncommitted` is set and the lock is a read lock.
+    fn table_lock(&mut self, _i_db: usize, _table: i32, _write: bool) -> Result<()> {
+        Ok(())
+    }
+    /// `db->flags & SQLITE_ReadUncommit`.
+    fn read_uncommitted(&self) -> bool {
+        false
+    }
     /// `sqlite3BtreeGetMeta(db->aDb[iDb].pBt, iCookie, &iMeta)`
     fn get_meta(&mut self, i_db: usize, i_cookie: i32) -> Result<u32>;
     /// `sqlite3BtreeLastPage(db->aDb[iDb].pBt)`: the page count of the open transaction
@@ -7819,7 +7828,21 @@ impl Vdbe {
                     }
                 }
 
-                OP_Explain | OP_Noop | OP_TableLock | OP_CursorHint | OP_ReleaseReg | OP_Abortable => {}
+                OP_TableLock => {
+                    // vdbe.c:8592-8609
+                    let is_write_lock = op.p3 != 0;
+                    if is_write_lock || !host.read_uncommitted() {
+                        if let Err(mut e) = host.table_lock(op.p1 as usize, op.p2, is_write_lock) {
+                            if e.code == ErrorCode::Locked {
+                                let z = p4_text(&op.p4).map(|z| String::from_utf8_lossy(z).into_owned()).unwrap_or_default();
+                                e.message = format!("database table is locked: {z}");
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+
+                OP_Explain | OP_Noop | OP_CursorHint | OP_ReleaseReg | OP_Abortable => {}
 
                 _ => {
                     return Err(internal(&format!("opcode {} is not ported", sqlite3_opcode_name(op.opcode))));
