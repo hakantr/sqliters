@@ -1823,8 +1823,22 @@ impl Btree {
         let (pages, n, valid) = self.vc_take_back(vc);
         cur.epoch = self.pager.pcache_epoch();
         cur.i_page = n as i8 - 1;
+        // (every page of the stack stays the cursor's, with its reference, even when reading
+        // its fields fails after a pager error: C's apPage[i] are the pages themselves, and
+        // `btreeReleaseAllCursorPages` gives each of them back when the cursor is closed)
+        let mut failed = None;
         for i in 0..n {
-            cur.ap[i] = self.bc_page_meta(pages[i])?;
+            match self.bc_page_meta(pages[i]) {
+                Ok(m) => cur.ap[i] = m,
+                Err(e) => {
+                    cur.ap[i].pgno = pages[i];
+                    cur.ap[i].source = PageSource::CACHE;
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         Ok(!valid)
     }
