@@ -28,7 +28,6 @@ const STG_STMT_LOOKUP_DOCSIZE: usize = 5;
 const STG_STMT_REPLACE_CONFIG: usize = 6;
 const STG_STMT_SCAN: usize = 7;
 use crate::fts5_tokenize::{FTS5_MAX_TOKEN_SIZE, Fts5TokenizeMode, Tokenizer, TokenizerError, TokenizerPattern};
-use sqliters_types::ShadowHint;
 use sqliters_types::real_to_text;
 use sqliters_types::{
     ErrorCode, Result, SqliteError, VTabConfigOption, VTabConflictMode, VTabConstraintOp,
@@ -687,6 +686,106 @@ impl Fts5Config {
         self.content_mode == ContentMode::Normal || self.unindexed_content
     }
 
+    /// `pConfig->zContentRowid` (fts5_config.c:378, 707).
+    fn z_content_rowid(&self) -> &str {
+        match &self.content_mode {
+            ContentMode::External { rowid_col: Some(r), .. } => r,
+            _ => "rowid",
+        }
+    }
+
+    /// `pConfig->zContent` (fts5_config.c:349, 701: `%Q.%Q` of an external table, else
+    /// `%Q.'%q_content'` / `%Q.'%q_docsize'`); `None` for a contentless table without
+    /// `%_docsize`.
+    fn z_content(&self, db: &str, tbl: &str) -> Option<String> {
+        let db_q = quote_single(db);
+        match &self.content_mode {
+            ContentMode::External { table, .. } => Some(format!("{db_q}.{}", quote_single(table))),
+            ContentMode::Normal => Some(format!("{db_q}.{}", quote_single(&format!("{tbl}_content")))),
+            ContentMode::Contentless => {
+                if self.unindexed_content {
+                    Some(format!("{db_q}.{}", quote_single(&format!("{tbl}_content"))))
+                } else if self.columnsize {
+                    Some(format!("{db_q}.{}", quote_single(&format!("{tbl}_docsize"))))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// `pConfig->zContentExprlist` (`fts5ConfigMakeExprlist`, fts5_config.c:520-554).
+    fn z_content_exprlist(&self) -> String {
+        let n = self.columns.len();
+        let mut s = format!("T.{}", quote_single(self.z_content_rowid()));
+        match &self.content_mode {
+            ContentMode::Contentless if !self.unindexed_content => {}
+            ContentMode::External { .. } => {
+                for c in &self.columns {
+                    s.push_str(&format!(", T.{}", quote_single(c)));
+                }
+            }
+            _ => {
+                for i in 0..n {
+                    if self.content_mode == ContentMode::Normal || self.unindexed[i] {
+                        s.push_str(&format!(", T.c{i}"));
+                    } else {
+                        s.push_str(", NULL");
+                    }
+                }
+            }
+        }
+        if self.content_has_locale() {
+            for i in 0..n {
+                if self.unindexed[i] {
+                    s.push_str(", NULL");
+                } else {
+                    s.push_str(&format!(", T.l{i}"));
+                }
+            }
+        }
+        s
+    }
+
+    /// `FTS5_STMT_LOOKUP` / `LOOKUP2` (fts5_storage.c:103-104).
+    fn lookup_sql(&self, db: &str, tbl: &str) -> Option<String> {
+        let rid = quote_single(self.z_content_rowid());
+        Some(format!("SELECT {} FROM {} T WHERE T.{rid}=?", self.z_content_exprlist(), self.z_content(db, tbl)?))
+    }
+
+    /// `FTS5_STMT_SCAN` (fts5_storage.c:106).
+    fn scan_sql(&self, db: &str, tbl: &str) -> Option<String> {
+        Some(format!("SELECT {} FROM {} AS T", self.z_content_exprlist(), self.z_content(db, tbl)?))
+    }
+
+    /// `FTS5_STMT_SCAN_ASC` / `SCAN_DESC` (fts5_storage.c:98-99).
+    fn scan_range_sql(&self, db: &str, tbl: &str, b_desc: bool) -> Option<String> {
+        let rid = quote_single(self.z_content_rowid());
+        let (lo, hi, dir) = if b_desc { ("<=", ">=", "DESC") } else { (">=", "<=", "ASC") };
+        Some(format!(
+            "SELECT {} FROM {} T WHERE T.{rid} {lo} ? AND T.{rid} {hi} ? ORDER BY T.{rid} {dir}",
+            self.z_content_exprlist(),
+            self.z_content(db, tbl)?
+        ))
+    }
+
+    /// The row `FTS5_STMT_LOOKUP` finds for `rowid` (`zContentExprlist` columns), `None` if
+    /// there is none or the table has no content source.
+    fn lookup_row(
+        &self,
+        ctx: &mut dyn VTabHostContext,
+        tbl: &str,
+        rowid: &Value,
+    ) -> Result<Option<Vec<Value>>> {
+        let Some(sql) = self.lookup_sql(ctx.db_name(), tbl) else {
+            return Ok(None);
+        };
+        // fts5_storage.c:202: LOOKUP is prepared with PERSISTENT|FROM_DDL, under bLock
+        let _lock = self.lock_guard();
+        // "if( SQLITE_ROW==sqlite3_step(pSeek) )": one step, then sqlite3_reset
+        ctx.query_sql_first_row_flags(&sql, std::slice::from_ref(rowid), PREPARE_FROM_DDL)
+    }
+
     /// `pConfig->bLocale && pConfig->eContent==FTS5_CONTENT_NORMAL`: the `%_content` table
     /// has `l<N>` locale columns (fts5_storage.c:168, 387, 1142; fts5_config.c:541). A
     /// contentless_unindexed=1 table stores only its UNINDEXED columns, no locales.
@@ -712,19 +811,6 @@ impl Fts5Config {
         defn
     }
 
-    /// Normal content rows selected for rebuild and integrity checking. The locale
-    /// projection has one entry per column, including NULL for UNINDEXED columns.
-    fn content_scan_projection(&self) -> String {
-        let n = self.columns.len();
-        let mut columns = vec!["T.id".to_owned()];
-        columns.extend((0..n).map(|i| format!("T.c{i}")));
-        if self.content_has_locale() {
-            columns.extend((0..n).map(|i| {
-                if self.unindexed[i] { "NULL".to_owned() } else { format!("T.l{i}") }
-            }));
-        }
-        columns.join(", ")
-    }
 
     /// The `%_content` row for `col_vals` (`FTS5_STMT_INSERT_CONTENT` bindings in
     /// `sqlite3Fts5StorageContentInsert`): an `fts5_locale()` value is stored as its text
@@ -761,28 +847,6 @@ impl Fts5Config {
         Ok(row)
     }
 
-    /// Maps a raw `%_content` row (as returned by `SELECT *`) to one value per user column.
-    fn content_row_to_cols(&self, mut row: Vec<Value>) -> Vec<Value> {
-        let n = self.columns.len();
-        if self.content_mode == ContentMode::Normal {
-            if !row.is_empty() {
-                row.drain(..1);
-            }
-            row.truncate(n);
-            row.resize(n, Value::Null);
-            return row;
-        }
-        let mut it = row.into_iter().skip(1);
-        (0..n)
-            .map(|i| {
-                if self.unindexed[i] {
-                    it.next().unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                }
-            })
-            .collect()
-    }
 }
 
 // ============================================================================
@@ -1534,13 +1598,11 @@ struct Fts5SharedState {
     /// `Fts5Storage.bTokenizeError`: a tokenizer failed since `sqlite3Fts5StorageTokenizeError`
     /// was last called.
     b_storage_tokenize_error: bool,
-    docsize_hint: ShadowHint,
     /// What parameter 3 (`origin`) of the module's cached `REPLACE INTO %_docsize VALUES(?,?,?)`
     /// statement is bound to. `fts5StorageInsertDocsize` binds it, `fts5StorageNewRowid` binds
     /// only parameters 1 and 2 to NULL — the placeholder row it writes carries the origin of
     /// the previous docsize row (`sqlite3_reset` keeps bindings); NULL until the first one.
     docsize_origin_binding: Option<i64>,
-    content_hint: ShadowHint,
     /// `Fts5FullTable.pSortCsr`: the cursor whose sorter statement is being run.
     p_sort_csr: Option<main::SortCsr>,
     /// `Fts5Storage.pSavedRow`: the old row of the UPDATE being applied.
@@ -1549,7 +1611,6 @@ struct Fts5SharedState {
     want_saved_row: bool,
     /// The number of cursors open on the table (`fts5NewTransaction`).
     n_open_csr: usize,
-    sql_replace_docsize3: String,
     sql_replace_config: String,
     sql_insert_content: String,
     sql_replace_content: String,
@@ -1614,14 +1675,11 @@ impl Fts5SharedState {
             n_total_row: 0,
             a_total_size: vec![0; cfg.columns.len()],
             i_savepoint: 0,
-            docsize_hint: ShadowHint::NONE,
             docsize_origin_binding: None,
-            content_hint: ShadowHint::NONE,
             p_sort_csr: None,
             saved_row: None,
             want_saved_row: false,
             n_open_csr: 0,
-            sql_replace_docsize3: String::new(),
             sql_replace_config: String::new(),
             sql_insert_content: String::new(),
             sql_replace_content: String::new(),
@@ -1639,15 +1697,12 @@ impl Fts5SharedState {
     fn set_names(&mut self, db_name: &str, tbl_name: &str, cfg: &Fts5Config) {
         self.shadows = Fts5ShadowNames::new(tbl_name);
         self.index.set_names(db_name, tbl_name);
-        self.docsize_hint = ShadowHint::NONE;
-        self.content_hint = ShadowHint::NONE;
         // (a renamed table is connected anew: its statements are prepared afresh)
         self.docsize_origin_binding = None;
-        let db_q = quote_ident(db_name);
-        let docsize_q = quote_ident(&self.shadows.docsize);
-        let config_q = quote_ident(&self.shadows.config);
-        let content_q = quote_ident(&self.shadows.content);
-        self.sql_replace_docsize3 = format!("REPLACE INTO {db_q}.{docsize_q} VALUES(?,?,?)");
+        let db_q = quote_single(db_name);
+        let docsize_q = quote_single(&self.shadows.docsize);
+        let config_q = quote_single(&self.shadows.config);
+        let content_q = quote_single(&self.shadows.content);
         self.sql_replace_config = format!("REPLACE INTO {db_q}.{config_q} VALUES(?,?)");
         let n_content = cfg
             .content_row(0, &vec![Value::Null; cfg.columns.len()], &[])
@@ -1951,35 +2006,14 @@ impl Fts5Table {
         ctx: &mut dyn VTabHostContext,
         rowid: i64,
     ) -> Result<Option<Vec<Value>>> {
-        match &self.cfg.content_mode {
-            ContentMode::Contentless if !self.cfg.unindexed_content => {
-                if self.cfg.columnsize
-                    && ctx
-                        .shadow_get_rowid(&state.shadows.docsize, rowid)?
-                        .is_some()
-                {
-                    return Ok(Some(vec![Value::Null; self.cfg.columns.len()]));
-                }
-                Ok(None)
-            }
-            ContentMode::Normal | ContentMode::Contentless => Ok(ctx
-                .shadow_get_rowid(&state.shadows.content, rowid)?
-                .map(|r| self.cfg.content_row_to_cols(r))),
-            ContentMode::External { table, rowid_col } => {
-                let db_q = quote_ident(ctx.db_name());
-                let ext_q = quote_ident(table);
-                let rid_q = quote_ident(rowid_col.as_deref().unwrap_or("rowid"));
-                let cols: Vec<String> = self.cfg.columns.iter().map(|c| quote_ident(c)).collect();
-                let sql = format!(
-                    "SELECT {} FROM {db_q}.{ext_q} WHERE {rid_q} = ?1",
-                    cols.join(", ")
-                );
-                let _lock = self.cfg.lock_guard();
-                // fts5_storage.c:202: LOOKUP / LOOKUP2 are prepared with FROM_DDL.
-                let mut rows = ctx.query_sql_flags(&sql, &[Value::Integer(rowid)], PREPARE_FROM_DDL)?;
-                Ok(rows.pop())
-            }
+        let n = self.cfg.columns.len();
+        let Some(row) = self.cfg.lookup_row(ctx, &state.shadows.table_name, &Value::Integer(rowid))? else {
+            return Ok(None);
+        };
+        if self.cfg.content_mode == ContentMode::Contentless && !self.cfg.unindexed_content {
+            return Ok(Some(vec![Value::Null; n]));
         }
+        Ok(Some((0..n).map(|i| row.get(1 + i).cloned().unwrap_or(Value::Null)).collect()))
     }
 
     /// The row `FTS5_STMT_LOOKUP` / `LOOKUP2` finds for `rowid`: one value per user column
@@ -2003,21 +2037,14 @@ impl Fts5Table {
     ) -> Result<Option<SavedRow>> {
         let n = self.cfg.columns.len();
         if self.cfg.content_mode == ContentMode::Normal && self.cfg.locale {
-            let Some(raw) = ctx.shadow_get_rowid(&state.shadows.content, rowid)? else {
+            let Some(raw) =
+                self.cfg.lookup_row(ctx, &state.shadows.table_name, &Value::Integer(rowid))?
+            else {
                 return Ok(None);
             };
-            let mut locs = vec![Value::Null; n];
-            let mut k = 1 + n;
-            for (i, l) in locs.iter_mut().enumerate() {
-                if !self.cfg.unindexed[i] {
-                    *l = raw.get(k).cloned().unwrap_or(Value::Null);
-                    k += 1;
-                }
-            }
-            return Ok(Some(SavedRow {
-                cols: self.cfg.content_row_to_cols(raw),
-                locs,
-            }));
+            let locs = (0..n).map(|i| raw.get(1 + n + i).cloned().unwrap_or(Value::Null)).collect();
+            let cols = (0..n).map(|i| raw.get(1 + i).cloned().unwrap_or(Value::Null)).collect();
+            return Ok(Some(SavedRow { cols, locs }));
         }
         Ok(self.read_content_row(state, ctx, rowid)?.map(|cols| SavedRow {
             cols,
@@ -2036,21 +2063,14 @@ impl Fts5Table {
             return Err(SqliteError::new(ErrorCode::Mismatch, "datatype mismatch"));
         }
         state.stmts.prepare(STG_STMT_REPLACE_DOCSIZE, ctx, &state.sql_replace_docsize)?;
+        // sqlite3_bind_null(pReplace, 1); sqlite3_bind_null(pReplace, 2) and, with
+        // contentless_delete=1, the origin of the previous row (fts5_storage.c:1016-1030)
+        let mut params = vec![Value::Null, Value::Null];
         if self.cfg.contentless_delete {
-            let origin = state
-                .docsize_origin_binding
-                .map_or(Value::Null, Value::Integer);
-            ctx.execute_sql_counted(
-                &state.sql_replace_docsize3,
-                &[Value::Null, Value::Null, origin],
-            )
-            .map_err(rc_only)?;
-            Ok(ctx.last_insert_rowid())
-        } else {
-            let docsize = state.shadows.docsize.clone();
-            ctx.shadow_replace_int(&docsize, &mut state.docsize_hint, None, None)
-                .map_err(rc_only)
+            params.push(state.docsize_origin_binding.map_or(Value::Null, Value::Integer));
         }
+        ctx.execute_sql_counted(&state.sql_replace_docsize, &params).map_err(rc_only)?;
+        Ok(ctx.last_insert_rowid())
     }
 
     /// `sqlite3Fts5StorageContentInsert`: stores the row in `%_content` (when the table has
@@ -2080,34 +2100,21 @@ impl Fts5Table {
         };
         state.stmts.prepare(stmt, ctx, sql)?;
         sqliters_types::dtrace!("TR|f5|w|tbl=content replace={}", u8::from(replace));
-        let content = state.shadows.content.clone();
         // the C module reports the bare result code of the %_content insert
+        let mut params = Vec::with_capacity(1 + col_vals.len());
+        params.push(rid.map_or(Value::Null, Value::Integer));
         if self.cfg.content_mode == ContentMode::Normal
             && !self.cfg.locale
             && col_vals.len() == self.cfg.columns.len()
         {
             // (the row is the column values as they are)
-            return ctx
-                .shadow_insert_row(
-                    &content,
-                    &mut state.content_hint,
-                    sql,
-                    rid,
-                    col_vals,
-                    replace,
-                )
-                .map_err(rc_only);
+            params.extend(col_vals.iter().cloned());
+        } else {
+            let row = self.cfg.content_row(0, col_vals, locs)?;
+            params.extend(row[1..].iter().cloned());
         }
-        let row = self.cfg.content_row(0, col_vals, locs)?;
-        ctx.shadow_insert_row(
-            &content,
-            &mut state.content_hint,
-            sql,
-            rid,
-            &row[1..],
-            replace,
-        )
-        .map_err(rc_only)
+        ctx.execute_sql_counted(sql, &params).map_err(rc_only)?;
+        Ok(ctx.last_insert_rowid())
     }
 
     /// `fts5StorageInsertDocsize`.
@@ -2121,23 +2128,14 @@ impl Fts5Table {
         if self.cfg.columnsize {
             sqliters_types::dtrace!("TR|f5|w|tbl=docsize k={} n={}", rowid, buf.len());
             state.stmts.prepare(STG_STMT_REPLACE_DOCSIZE, ctx, &state.sql_replace_docsize)?;
+            // sqlite3_bind_int64(pReplace, 1, iRowid); sqlite3_bind_blob(pReplace, 2, ...)
+            let mut params = vec![Value::Integer(rowid), Value::Blob(buf.to_vec())];
             if self.cfg.contentless_delete {
                 let origin = state.index.get_origin(ctx)?;
                 state.docsize_origin_binding = Some(origin);
-                ctx.execute_sql_counted(
-                    &state.sql_replace_docsize3,
-                    &[
-                        Value::Integer(rowid),
-                        Value::Blob(buf.to_vec()),
-                        Value::Integer(origin),
-                    ],
-                )
-                .map_err(rc_only)?;
-            } else {
-                let docsize = state.shadows.docsize.clone();
-                ctx.shadow_replace_blob(&docsize, &mut state.docsize_hint, Some(rowid), buf)
-                    .map_err(rc_only)?;
+                params.push(Value::Integer(origin));
             }
+            ctx.execute_sql_counted(&state.sql_replace_docsize, &params).map_err(rc_only)?;
         }
         Ok(())
     }
@@ -2315,16 +2313,14 @@ impl Fts5Table {
         if self.cfg.columnsize {
             sqliters_types::dtrace!("TR|f5|d|tbl=docsize k={}", rowid);
             state.stmts.prepare(STG_STMT_DELETE_DOCSIZE, ctx, &state.sql_delete_docsize)?;
-            let docsize = state.shadows.docsize.clone();
-            ctx.shadow_delete_counted(&docsize, &mut state.docsize_hint, rowid)
+            ctx.execute_sql_counted(&state.sql_delete_docsize, &[Value::Integer(rowid)])
                 .map_err(rc_only)?;
         }
         // Delete the %_content record
         if self.cfg.has_content_table() {
             sqliters_types::dtrace!("TR|f5|d|tbl=content k={}", rowid);
             state.stmts.prepare(STG_STMT_DELETE_CONTENT, ctx, &state.sql_delete_content)?;
-            let content = state.shadows.content.clone();
-            ctx.shadow_delete_counted(&content, &mut state.content_hint, rowid)
+            ctx.execute_sql_counted(&state.sql_delete_content, &[Value::Integer(rowid)])
                 .map_err(rc_only)?;
         }
         Ok(())
@@ -2343,9 +2339,12 @@ impl Fts5Table {
         // variable iOrigin.
         let mut i_origin: i64 = 0;
         state.stmts.prepare(STG_STMT_LOOKUP_DOCSIZE, ctx, &state.sql_lookup_docsize)?;
-        if let Some(row) = ctx.shadow_get_rowid(&state.shadows.docsize, rowid).map_err(rc_only)? {
+        if let Some(row) = ctx
+            .query_sql_first_row_flags(&state.sql_lookup_docsize, &[Value::Integer(rowid)], 0)
+            .map_err(rc_only)?
+        {
             let n_cols = self.cfg.columns.len();
-            let blob: &[u8] = match row.get(1) {
+            let blob: &[u8] = match row.first() {
                 Some(Value::Blob(b) | Value::RawText(b)) => b,
                 Some(Value::Text(s)) => s.as_bytes(),
                 _ => &[],
@@ -2373,7 +2372,7 @@ impl Fts5Table {
             for (ii, v) in a_col.iter().enumerate() {
                 state.a_total_size[ii] -= *v;
             }
-            i_origin = i64::from(row.get(2).map_or(0, Value::to_integer_lossy) as i32);
+            i_origin = i64::from(row.get(1).map_or(0, Value::to_integer_lossy) as i32);
         }
         if i_origin != 0 {
             let res = state.index.contentless_delete(ctx, i_origin, rowid);
@@ -2533,23 +2532,10 @@ impl Fts5Table {
         state.load_totals(ctx)?;
         // FTS5_STMT_SCAN: `SELECT <exprlist> FROM <content> AS T`
         // (xUpdate sets pConfig->pzErrmsg: a failed first preparation keeps its message)
-        let db_q = quote_ident(ctx.db_name());
         let src_rows = match &self.cfg.content_mode {
-            ContentMode::Normal => {
-                let content_q = quote_ident(&state.shadows.content);
-                let projection = self.cfg.content_scan_projection();
-                let sql = format!("SELECT {projection} FROM {db_q}.{content_q} AS T");
-                storage_scan(&mut state.stmts, ctx, &sql, true)?
-            }
-            ContentMode::External { table, rowid_col } => {
-                let ext_q = quote_ident(table);
-                let rid_q = quote_ident(rowid_col.as_deref().unwrap_or("rowid"));
-                let mut cols = vec![format!("T.{rid_q}")];
-                for c in &self.cfg.columns {
-                    cols.push(format!("T.{}", quote_ident(c)));
-                }
+            ContentMode::Normal | ContentMode::External { .. } => {
                 let _lock = self.cfg.lock_guard();
-                let sql = format!("SELECT {} FROM {db_q}.{ext_q} AS T", cols.join(", "));
+                let sql = self.cfg.scan_sql(ctx.db_name(), &state.shadows.table_name).unwrap_or_default();
                 storage_scan(&mut state.stmts, ctx, &sql, true)?
             }
             ContentMode::Contentless => Vec::new(),
@@ -2598,20 +2584,8 @@ impl Fts5Table {
             // xIntegrity both set: fts5_storage.c:210, fts5_main.c:1994, 3797)
             let db_q = quote_ident(ctx.db_name());
             let src_rows = match &self.cfg.content_mode {
-                ContentMode::Normal => {
-                    let content_q = quote_ident(&state.shadows.content);
-                    let projection = self.cfg.content_scan_projection();
-                    let sql = format!("SELECT {projection} FROM {db_q}.{content_q} AS T");
-                    storage_scan(&mut state.stmts, ctx, &sql, true)?
-                }
-                ContentMode::External { table, rowid_col } => {
-                    let ext_q = quote_ident(table);
-                    let rid_q = quote_ident(rowid_col.as_deref().unwrap_or("rowid"));
-                    let mut cols = vec![format!("T.{rid_q}")];
-                    for c in &self.cfg.columns {
-                        cols.push(format!("T.{}", quote_ident(c)));
-                    }
-                    let sql = format!("SELECT {} FROM {db_q}.{ext_q} AS T", cols.join(", "));
+                ContentMode::Normal | ContentMode::External { .. } => {
+                    let sql = self.cfg.scan_sql(ctx.db_name(), &state.shadows.table_name).unwrap_or_default();
                     storage_scan(&mut state.stmts, ctx, &sql, true)?
                 }
                 ContentMode::Contentless => Vec::new(),
@@ -2623,9 +2597,10 @@ impl Fts5Table {
                 if self.cfg.columnsize {
                     // sqlite3Fts5StorageDocsize
                     state.stmts.prepare(STG_STMT_LOOKUP_DOCSIZE, ctx, &state.sql_lookup_docsize)?;
-                    let stored =
-                        ctx.shadow_get_rowid(&state.shadows.docsize, i_rowid).map_err(rc_only)?;
-                    let blob: Option<Vec<u8>> = stored.and_then(|r| match r.into_iter().nth(1) {
+                    let stored = ctx
+                        .query_sql_first_row_flags(&state.sql_lookup_docsize, &[Value::Integer(i_rowid)], 0)
+                        .map_err(rc_only)?;
+                    let blob: Option<Vec<u8>> = stored.and_then(|r| match r.into_iter().next() {
                         Some(Value::Blob(b) | Value::RawText(b)) => Some(b),
                         Some(Value::Text(t)) => Some(t.into_bytes()),
                         Some(_) => Some(Vec::new()),
@@ -2727,9 +2702,10 @@ impl Fts5Table {
             // of rows.
             if self.cfg.content_mode == ContentMode::Normal {
                 let content_q = quote_ident(&state.shadows.content);
+                // fts5StorageCount: "if( rc==SQLITE_OK && SQLITE_ROW==sqlite3_step(pCnt) )"
                 let n_row = ctx
-                    .query_sql(&format!("SELECT count(*) FROM {db_q}.{content_q}"), &[])?
-                    .first()
+                    .query_sql_first_row_flags(&format!("SELECT count(*) FROM {db_q}.{content_q}"), &[], 0)?
+                    .as_ref()
                     .and_then(|r| r.first())
                     .map_or(0, Value::to_integer_lossy);
                 if n_row != n_total_row {
@@ -2739,8 +2715,8 @@ impl Fts5Table {
             if self.cfg.columnsize {
                 let docsize_q = quote_ident(&state.shadows.docsize);
                 let n_row = ctx
-                    .query_sql(&format!("SELECT count(*) FROM {db_q}.{docsize_q}"), &[])?
-                    .first()
+                    .query_sql_first_row_flags(&format!("SELECT count(*) FROM {db_q}.{docsize_q}"), &[], 0)?
+                    .as_ref()
                     .and_then(|r| r.first())
                     .map_or(0, Value::to_integer_lossy);
                 if n_row != n_total_row {
@@ -3177,7 +3153,10 @@ impl VirtualTable for Fts5Table {
         _is_quick: bool,
     ) -> Result<Option<String>> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match self.verify_integrity(&mut st, ctx, false) {
+        let verified = self.verify_integrity(&mut st, ctx, false);
+        // sqlite3Fts5IndexCloseReader(pTab->p.pIndex) (fts5_main.c:3812)
+        st.index.close_reader();
+        match verified {
             Ok(()) => Ok(None),
             Err(e) if e.code == ErrorCode::Corrupt => {
                 if e.message.starts_with("fts5: ") {
@@ -3402,6 +3381,8 @@ impl VirtualTable for Fts5Table {
             if st.storage_tokenize_error() && res.is_err() {
                 st.b_tokenize_error = true;
             }
+            // sqlite3Fts5IndexCloseReader(pTab->p.pIndex) (fts5_main.c:2145)
+            st.index.close_reader();
         }
         res
     }

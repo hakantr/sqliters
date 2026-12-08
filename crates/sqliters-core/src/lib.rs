@@ -24,7 +24,7 @@ pub(crate) mod vtab_sql;
 pub mod execution_context;
 pub mod misc_ext;
 pub mod schema;
-pub(crate) mod shadow_blob;
+pub(crate) mod module_blob;
 pub(crate) mod txn;
 pub(crate) mod uri;
 pub mod trigger;
@@ -2128,7 +2128,26 @@ impl ConnectionShared {
         #[cfg(test)]
         dual_entry_test_hook::run(first.conn_id, second.conn_id);
 
-        if let Err(err) = second.acquire_gate_for_dual(may_wait) {
+        // A thread inside the source writes a page and `backupUpdate()` waits for the destination
+        // (`sqlite3BackupUpdate`, backup.c:694), the opposite of the global order here: the
+        // holder of the first gate does not wait for the second while keeping the first.
+        let mut second_acquired = second.try_acquire_gate();
+        while !second_acquired && may_wait {
+            {
+                let _stack_guard = ActiveConnStackGuard::push(first.conn_id);
+                first.drain_and_release_gate();
+            }
+            second.acquire_gate_blocking();
+            second.release_gate();
+            first.acquire_gate_for_dual(may_wait)?;
+            second_acquired = second.try_acquire_gate();
+        }
+        let second_result = if second_acquired {
+            Ok(())
+        } else {
+            Err(SqliteError::new(ErrorCode::Busy, "database connection is busy"))
+        };
+        if let Err(err) = second_result {
             // Partial acquisition: give the first gate back. Work that other threads queued on it
             // while it was ours must be drained now, not left for the next entry.
             first_unwind.armed = false;
@@ -2191,6 +2210,30 @@ impl ConnectionShared {
         }
 
         Ok(session)
+    }
+
+    /// Runs `f` on this connection from a thread that is inside another connection (the source
+    /// of a backup, writing a page): `sqlite3BackupUpdate()` -> `backupUpdate()` enters
+    /// `p->pDestDb->mutex` (backup.c:694) and waits for it like any other `sqlite3_mutex_enter`.
+    /// `None` when this connection is already active on the calling thread.
+    pub(crate) fn with_inner_for_backup_update<R>(
+        &self,
+        f: impl FnOnce(&mut ConnectionInner) -> R,
+    ) -> Option<R> {
+        if is_conn_active_on_current_thread(self.conn_id) {
+            return None;
+        }
+        if !self.try_acquire_gate() {
+            self.acquire_gate_blocking();
+        }
+        let mut gate_unwind = GateReleaseOnUnwind { shared: self, armed: true };
+        let _stack_guard = ActiveConnStackGuard::push(self.conn_id);
+        let mut inner = self.lock_inner();
+        let result = f(&mut inner);
+        drop(inner);
+        gate_unwind.armed = false;
+        self.drain_and_release_gate();
+        Some(result)
     }
 
     /// Releases a handle (`Statement`, `Blob`, backup) of this connection.

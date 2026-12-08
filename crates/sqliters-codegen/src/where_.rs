@@ -1525,6 +1525,8 @@ fn where_loop_output_adjust(p: &mut Parse, w: &mut WhereInfo, wc: WcId, l: &mut 
             }
         }
         if !found {
+            // where.c:3160
+            crate::util::sqlite3_progress_check(p);
             if l.mask_self == term.prereq_all {
                 // If there are extra terms in the WHERE clause not used by an index that
                 // depend only on the table being scanned, and that will tend to cause many
@@ -1899,6 +1901,10 @@ fn where_loop_add_btree_index(
             && (b.p_new.n_eq as i32) < p.idx(probe).n_column as i32
             && ((b.p_new.n_eq as i32) < p.idx(probe).n_key_col as i32 || p.idx(probe).idx_type != SQLITE_IDXTYPE_PRIMARYKEY as u8)
         {
+            // where.c:3697: "if( pNew->u.btree.nEq>3 ){ sqlite3ProgressCheck(pParse); }"
+            if b.p_new.n_eq > 3 {
+                crate::util::sqlite3_progress_check(p);
+            }
             where_loop_add_btree_index(p, w, b, i_src, probe, n_in_mul + n_in);
         }
         b.p_new.n_out = saved_n_out;

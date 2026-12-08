@@ -510,3 +510,25 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 - d27'ye göre 65 iyi (session ailesi, walvfs, on FTS5 dosyası, fts5tokfail/fault6, backup_ioerr, fts3fault/3, walfault …). "Kötü" 12: faultsim toplamları (fts5fault1/3/7/8/A/E/I: R32'nin tek geçişli hazırlaması; pagerfault −3, tempfault −1), savepoint4 3566 → 3440 (C 3402) ve ioerr3 171 → 165 (= C), fts3rnd zaman aşımı → 97466/139716 (Y-48).
 - `cargo test` 62: d27'ye göre `fts5_rebuild_delete_all_external_content_512` ve `fts5_locale_tables_write_the_file_c_writes` geçiyor; `secure_delete_zeroes_the_gap_of_a_rebuilt_page_as_c_does` sürüm güncellemesiyle düştü (C 3.55'in dosya özetini bekliyordu; d0502c4b C 3.56'nın özetine çevirdi).
 - CLI: misc001.sql trunk'ta 40 → 41 test; C 41 ok, Rust 41 test 2 hata (önceki 2 hata). C tabanı eski referansa göre yalnız rastgele sayı oynaması.
+
+### Birleştirme doğrulaması: `modul-sql` R39+R40+R42 (`8e65843`, tek-c-yolu `d0502c4b` ile birleşik)
+
+- Tam Tcl koşusu `r42m-8e65843` (JOBS=5, TIMEOUT=3000): eşit 1272, sapma 2, kapsam eksik 84, fark 186; 1106 dosya C ile tam eşit. d28'e göre iyi: fts5interrupt 379 → 438 (= C) ve dokuz fts5fault* toplamı; kötü yalnız fts5fault4/B/H toplamları (601→599, 58→54, 19→17; hepsi geçiyor, faultsim).
+- Tam `cargo test`: 61 ad, koord-r41 ile aynı. CLI betikleri d28 ile aynı. Birleştirildi: `6a286ff`.
+
+### Birleştirme doğrulaması: `btree-esit` R43 (`c272f10`, tek-c-yolu `30915fbb` ile birleşik; modul-sql öncesi)
+
+- Tam Tcl koşusu `r43m-c272f10` (JOBS=5, TIMEOUT=3000): eşit 1271, sapma 2, kapsam eksik 84, fark 187; 1105 dosya C ile tam eşit. d28'e göre iyi: ioerr 10777 → 10862 (C 10884, hepsi geçiyor), misc7 1032/1036 → 1137/1141 (C 1197; aynı 4 eski düşüş); kötü yok. koord-r42'ye göre fts5 farkları modul-sql değişiklikleri (bu ağaçta yok).
+- Tam `cargo test`: 61 ad (d28'in 62'si eksi d0502c4b ile düzelen sürüm özeti testi). CLI betikleri d28 ile aynı. Birleştirildi: `18b2a16`; birleşik ağaç (modul-sql + R43) derlemesi temiz, bir sonraki tam denetimde (d29) koşulacak.
+
+### Birleştirme doğrulaması: `btree-esit` R45 (`76054ca4`, tek-c-yolu `cdec0fc9` ile birleşik)
+
+- Tam Tcl koşusu `r45-76054ca` (JOBS=5, TIMEOUT=3000): eşit 1272, sapma 2, kapsam eksik 84, fark 186; 1106 dosya C ile tam eşit. koord-r42'ye göre iyi: ioerr 10862, misc7 1137/1141; kötü: backup_ioerr 68505 → 67605, vacuum3 3010 → 2970 (ikisi de geçiyor). Koordinatörün aşama ölçümü (backup_ioerr döngü gövdesi, `sqlite_io_error_pending`=10⁹): kesme aşaması C'ye yaklaştı (4096/dolu step5000 1652 → 1506, C 1542); asıl fark yedekleme sırasında kaynak yazımı ve dolu, farklı sayfa boyutlu hedefte (Y-61).
+- Tam `cargo test`: 61 ad, değişmedi. CLI: misc001 2 → 1 hata. Birleştirildi: `c1aa9cf`.
+
+## d29 (`17c8ad5`; kod `520238e3` = btree-esit R46 + tek-c-yolu, referans `2da5f515` 3.56.0, 2026-12-08)
+
+- Referans değişmedi: `origin/master`'da `2da5f515`'ten sonra commit yok; C tabanı (`taban-c`, `c-sql`) d28'inki. Rust tarafı R46 birleştirme doğrulaması olarak koşuldu (`r46-520238e`, JOBS=5, TIMEOUT=3000) ve d29 olarak kaydedildi.
+- Sınıflar: eşit 1273, bilinçli sapma 2, kapsam eksik 84, fark 185; 1107 dosya C ile tam eşit (d28: 1105). d27'ye göre 75 iyi, 14 kötü (faultsim toplamları ve fuzzerfault); d28'e göre 18 iyi, 7 kötü.
+- d28'e göre iyi: backup_ioerr 68505 → 81376 (= C), fts5interrupt 438 (= C), capi3c 288 → 291/292, ioerr 10862, misc7 1137/1141, pagerfault, temptrigfault, dokuz fts5fault* toplamı. Kötü: fts5fault4/B/H, rtree3 (1364 → 1362), vacuum3 (3010 → 3006), walfault (366 → 365) faultsim toplamları (hepsi geçiyor; C'nin çok altında, kapsam eksik); fuzzerfault 60 → 59/75: yeni düşen `fuzzerfault-2-oom-transient.2` bilinen 15 düşüşle aynı sınıf (fuzzer kurucusunun `sqlite3_mprintf` iletisi port'ta bütçe noktası değil, C'de NULL dönünce "vtable constructor failed").
+- `cargo test` 61 (d28'in 62'si eksi sürüm özeti testi). CLI: misc001 2 → 1 hata, gerisi aynı.

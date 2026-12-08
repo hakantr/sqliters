@@ -15,7 +15,7 @@ use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex};
 
 use sqliters_types::{
-    ErrorCode, Result, RuntimePointer, RuntimeValue, ShadowBlobRead, ShadowHint, SqliteError, VTabConfigOption, VTabConflictMode,
+    ErrorCode, Result, RuntimePointer, RuntimeValue, ModuleBlob, SqliteError, VTabConfigOption, VTabConflictMode,
     VTabConstraintOp, VTabHostContext, VTabIndexInfo, VTabRiskFlags, VTabUpdateOperation, Value,
     VirtualCursor, VirtualTable, VirtualTableModule, cmp_int_float,
 };
@@ -303,6 +303,46 @@ enum PointLoc {
     APoint(usize),
 }
 
+/// `SQLITE_PREPARE_PERSISTENT|SQLITE_PREPARE_NO_VTAB` (rtree.c:3516).
+const RTREE_STMT_FLAGS: u32 = 0x01 | 0x04;
+
+/// `%q`: a string for inside single quotes.
+fn sql_q(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// The eight statements of `rtreeSqlInit` (rtree.c:3496-3547) with C's text: `'%q'.'%q_node'`
+/// quoting, and the UPSERT for `%_rowid` writes when there are auxiliary columns.
+fn rtree_stmt_sql(db: &str, prefix: &str, n_aux: usize) -> [String; 8] {
+    let (d, p) = (sql_q(db), sql_q(prefix));
+    let rowid_write = if n_aux == 0 {
+        format!("INSERT OR REPLACE INTO '{d}'.'{p}_rowid' VALUES(?1, ?2)")
+    } else {
+        // "%w": every " doubled
+        let (dw, pw) = (db.replace('"', "\"\""), prefix.replace('"', "\"\""));
+        format!(
+            "INSERT INTO\"{dw}\".\"{pw}_rowid\"(rowid,nodeno)VALUES(?1,?2)\
+             ON CONFLICT(rowid)DO UPDATE SET nodeno=excluded.nodeno"
+        )
+    };
+    [
+        format!("INSERT OR REPLACE INTO '{d}'.'{p}_node' VALUES(?1, ?2)"),
+        format!("DELETE FROM '{d}'.'{p}_node' WHERE nodeno = ?1"),
+        format!("SELECT nodeno FROM '{d}'.'{p}_rowid' WHERE rowid = ?1"),
+        rowid_write,
+        format!("DELETE FROM '{d}'.'{p}_rowid' WHERE rowid = ?1"),
+        format!("SELECT parentnode FROM '{d}'.'{p}_parent' WHERE nodeno = ?1"),
+        format!("INSERT OR REPLACE INTO '{d}'.'{p}_parent' VALUES(?1, ?2)"),
+        format!("DELETE FROM '{d}'.'{p}_parent' WHERE nodeno = ?1"),
+    ]
+}
+
+/// `zReadAuxSql` (rtree.c:3581).
+fn rtree_read_aux_sql(db: &str, prefix: &str) -> String {
+    let (dw, pw) = (db.replace('"', "\"\""), prefix.replace('"', "\"\""));
+    format!("SELECT * FROM \"{dw}\".\"{pw}_rowid\" WHERE rowid=?1")
+}
+
 /// `struct Rtree`: the virtual-table object.
 #[derive(Debug)]
 struct Rtree {
@@ -311,9 +351,19 @@ struct Rtree {
     node_tbl: String,
     rowid_tbl: String,
     parent_tbl: String,
-    node_hint: ShadowHint,
-    rowid_hint: ShadowHint,
-    parent_hint: ShadowHint,
+    /// `pNodeBlob`: the read-only handle on `%_node.data` (rtree.c:194), reopened on the row of
+    /// each node read and closed at the `nodeBlobReset()` points.
+    node_blob: Option<ModuleBlob>,
+    /// `nCursor`: open cursors (rtree.c `rtreeOpen` / `rtreeClose`).
+    n_cursor: u32,
+    /// `pWriteNode`, `pDeleteNode`, `pReadRowid`, `pWriteRowid`, `pDeleteRowid`, `pReadParent`,
+    /// `pWriteParent`, `pDeleteParent`: the SQL of the persistent statements `rtreeSqlInit`
+    /// prepares (rtree.c:3490-3560, azSql order), stepped with the flags of
+    /// [`RTREE_STMT_FLAGS`].
+    stmts: [String; 8],
+    /// `zReadAuxSql` (rtree.c:3581), the `SELECT *` of a `%_rowid` row; empty without auxiliary
+    /// columns.
+    read_aux_sql: String,
     coord_int: bool,
     n_dim: usize,
     n_dim2: usize,
@@ -336,8 +386,6 @@ struct Rtree {
     /// `pDeleted`: stack of removed nodes (C links them at the head of a list).
     deleted: Vec<usize>,
     col_names: Vec<String>,
-    /// `pWriteRowid` when there are auxiliary columns (an UPSERT).
-    write_rowid_upsert_sql: String,
     /// Index (rtree.c azSql order) of the first statement `rtreeSqlInit` could not prepare
     /// (8: none). That one and the later ones stay NULL in C, and the code driving a NULL
     /// statement silently does nothing (bind/step fail with SQLITE_MISUSE, reset(NULL) is OK).
@@ -465,31 +513,54 @@ impl Rtree {
             return Ok(found);
         }
 
-        let idx = self.alloc_slot();
+        // rtree.c:756-770: reopen the handle on the requested node, or open it
+        if let Some(mut blob) = self.node_blob.take() {
+            match ctx.blob_reopen(&mut blob, i_node) {
+                Ok(()) => self.node_blob = Some(blob),
+                Err(e) => {
+                    // nodeBlobReset(pRtree)
+                    let _ = ctx.blob_close(blob);
+                    if e.code == ErrorCode::NoMem {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if self.node_blob.is_none() {
+            match ctx.blob_open(&self.node_tbl, "data", i_node, false) {
+                Ok(blob) => self.node_blob = Some(blob),
+                Err(e) => {
+                    // "If unable to open an sqlite3_blob on the desired row, that can only be
+                    // because the shadow tables hold erroneous data."
+                    return Err(if e.extended_code == ErrorCode::Error as i32 { corrupt_vtab() } else { e });
+                }
+            }
+        }
+        if i_node <= 0 {
+            self.node_blob_reset(ctx);
+            return Err(corrupt_vtab());
+        }
         let node_size = self.node_size;
+        let blob_bytes = self.node_blob.as_ref().map_or(0, |b| ctx.blob_bytes(b));
+        if node_size != blob_bytes {
+            // pNode stays NULL: "rc = SQLITE_CORRUPT_VTAB" below, the handle stays open
+            return Err(corrupt_vtab());
+        }
+        let idx = self.alloc_slot();
         let read = {
             let n = &mut self.nodes[idx];
             if n.data.len() != node_size {
                 n.data.resize(node_size, 0);
             }
-            ctx.shadow_blob_read(&self.node_tbl, &mut self.node_hint, i_node, 1, &mut n.data)
+            match self.node_blob.as_mut() {
+                Some(blob) => ctx.blob_read(blob, &mut n.data, 0),
+                None => Err(corrupt_vtab()),
+            }
         };
-        // sqlite3_blob_open failing with SQLITE_ERROR "can only be because the shadow tables
-        // hold erroneous data"; iNode<=0 and a blob of another size are corrupt as well.
-        match read {
-            Err(e) => {
-                self.free_slot(idx);
-                return Err(if e.extended_code == ErrorCode::Error as i32 {
-                    corrupt_vtab()
-                } else {
-                    e
-                });
-            }
-            Ok(ShadowBlobRead::Size(n)) if i_node > 0 && n == node_size => {}
-            Ok(_) => {
-                self.free_slot(idx);
-                return Err(corrupt_vtab());
-            }
+        if let Err(e) = read {
+            self.free_slot(idx);
+            self.node_blob_reset(ctx);
+            return Err(e);
         }
         {
             let n = &mut self.nodes[idx];
@@ -518,9 +589,18 @@ impl Rtree {
             self.node_hash_insert(idx);
             Ok(idx)
         } else {
+            // rtree.c:834: "nodeBlobReset(pRtree)" and the node is freed
             self.n_node_ref -= 1;
             self.free_slot(idx);
+            self.node_blob_reset(ctx);
             Err(corrupt_vtab())
+        }
+    }
+
+    /// `nodeBlobReset`: `sqlite3_blob_close(pRtree->pNodeBlob)`.
+    fn node_blob_reset(&mut self, ctx: &mut dyn VTabHostContext) {
+        if let Some(blob) = self.node_blob.take() {
+            let _ = ctx.blob_close(blob);
         }
     }
 
@@ -602,7 +682,11 @@ impl Rtree {
         let n = &mut self.nodes[node];
         let key = if n.i_node != 0 { Some(n.i_node) } else { None };
         n.dirty = false;
-        let written = ctx.shadow_replace_blob(&self.node_tbl, &mut self.node_hint, key, &n.data)?;
+        // pWriteNode: bind iNode (or NULL), bind the blob, step, reset; then
+        // sqlite3_last_insert_rowid() for a new node (rtree.c:605-650)
+        let key_v = key.map_or(Value::Null, Value::Integer);
+        ctx.execute_sql_counted_flags(&self.stmts[0], &[key_v, Value::Blob(n.data.clone())], RTREE_STMT_FLAGS)?;
+        let written = key.unwrap_or_else(|| ctx.last_insert_rowid());
         sqliters_types::dtrace!(
             "TR|rt|w|tbl=node k={} v={:08x}",
             written,
@@ -972,6 +1056,30 @@ impl Rtree {
         i < self.first_bad_stmt
     }
 
+    /// Steps persistent statement `i` (azSql order) with `params` and resets it
+    /// (`sqlite3_step(p); rc = sqlite3_reset(p)`): the changes count on the connection and a
+    /// failure carries the result code.
+    fn stmt_exec(&self, ctx: &mut dyn VTabHostContext, i: usize, params: &[Value]) -> Result<()> {
+        ctx.execute_sql_counted_flags(&self.stmts[i], params, RTREE_STMT_FLAGS).map(|_| ())
+    }
+
+    /// `if( sqlite3_step(p)==SQLITE_ROW ) iNode = sqlite3_column_int64(p, 0); sqlite3_reset(p)`
+    /// for the statements that read one integer by key (pReadRowid, pReadParent): one step.
+    fn stmt_read_int(&self, ctx: &mut dyn VTabHostContext, i: usize, key: i64) -> Result<Option<i64>> {
+        let row = ctx.query_sql_first_row_flags(&self.stmts[i], &[Value::Integer(key)], RTREE_STMT_FLAGS)?;
+        Ok(row.map(|r| match r.first() {
+            Some(Value::Integer(v)) => *v,
+            Some(Value::Real(f)) => *f as i64,
+            _ => 0,
+        }))
+    }
+
+    /// The `%_rowid` row of `rowid` read with `zReadAuxSql` (prepared with flags 0 and stepped
+    /// once: rtreeColumn rtree.c:1829-1840, geopolyUpdate geopoly.c:1659).
+    fn read_aux_row(&self, ctx: &mut dyn VTabHostContext, rowid: i64) -> Result<Option<Vec<Value>>> {
+        ctx.query_sql_first_row_flags(&self.read_aux_sql, &[Value::Integer(rowid)], 0)
+    }
+
     fn rowid_write(
         &mut self,
         ctx: &mut dyn VTabHostContext,
@@ -982,20 +1090,7 @@ impl Rtree {
         if !self.stmt_ok(3) {
             return Ok(());
         }
-        if self.n_aux == 0 {
-            ctx.shadow_replace_int(
-                &self.rowid_tbl,
-                &mut self.rowid_hint,
-                Some(rowid),
-                Some(i_node),
-            )?;
-        } else {
-            ctx.execute_sql_counted(
-                &self.write_rowid_upsert_sql,
-                &[Value::Integer(rowid), Value::Integer(i_node)],
-            )?;
-        }
-        Ok(())
+        self.stmt_exec(ctx, 3, &[Value::Integer(rowid), Value::Integer(i_node)])
     }
 
     /// `parentWrite`
@@ -1009,13 +1104,7 @@ impl Rtree {
         if !self.stmt_ok(6) {
             return Ok(());
         }
-        ctx.shadow_replace_int(
-            &self.parent_tbl,
-            &mut self.parent_hint,
-            Some(i_node),
-            Some(i_par),
-        )?;
-        Ok(())
+        self.stmt_exec(ctx, 6, &[Value::Integer(i_node), Value::Integer(i_par)])
     }
 
     /// `SortByDimension`: merge sort of `a_idx` by the minimum of dimension `i_dim`, the
@@ -1372,7 +1461,7 @@ impl Rtree {
         while self.nodes[child].i_node != 1 && self.nodes[child].parent == NIL {
             let i_child = self.nodes[child].i_node;
             let row = if self.stmt_ok(5) {
-                ctx.shadow_int_read(&self.parent_tbl, &mut self.parent_hint, i_child, 1)?
+                self.stmt_read_int(ctx, 5, i_child)?
             } else {
                 None
             };
@@ -1427,12 +1516,12 @@ impl Rtree {
         // Remove the xxx_node entry.
         sqliters_types::dtrace!("TR|rt|d|tbl=node k={}", i_node);
         if self.stmt_ok(1) {
-            ctx.shadow_delete_counted(&self.node_tbl, &mut self.node_hint, i_node)?;
+            self.stmt_exec(ctx, 1, &[Value::Integer(i_node)])?;
         }
         // Remove the xxx_parent entry.
         sqliters_types::dtrace!("TR|rt|d|tbl=parent k={}", i_node);
         if self.stmt_ok(7) {
-            ctx.shadow_delete_counted(&self.parent_tbl, &mut self.parent_hint, i_node)?;
+            self.stmt_exec(ctx, 7, &[Value::Integer(i_node)])?;
         }
 
         // Remove the node from the in-memory hash table and link it into the
@@ -1531,16 +1620,11 @@ impl Rtree {
 
     /// `rtreeNewRowid`: select a currently unused rowid for a new r-tree record.
     fn rtree_new_rowid(&mut self, ctx: &mut dyn VTabHostContext) -> Result<i64> {
-        let rowid = if self.n_aux == 0 {
-            ctx.shadow_replace_int(&self.rowid_tbl, &mut self.rowid_hint, None, None)?
-        } else {
-            ctx.execute_sql_counted(&self.write_rowid_upsert_sql, &[Value::Null, Value::Null])?;
-            let rows = ctx.query_sql("SELECT last_insert_rowid()", &[])?;
-            rows.first()
-                .and_then(|r| r.first())
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-        };
+        // "sqlite3_bind_null(pWriteRowid, 1); sqlite3_bind_null(pWriteRowid, 2);
+        // sqlite3_step(); rc = sqlite3_reset(); *piRowid = sqlite3_last_insert_rowid(db)"
+        // (rtree.c:2976-2984)
+        self.stmt_exec(ctx, 3, &[Value::Null, Value::Null])?;
+        let rowid = ctx.last_insert_rowid();
         sqliters_types::dtrace!("TR|rt|newrowid|id={}", rowid);
         Ok(rowid)
     }
@@ -1554,7 +1638,7 @@ impl Rtree {
         if !self.stmt_ok(2) {
             return Ok(None);
         }
-        match ctx.shadow_int_read(&self.rowid_tbl, &mut self.rowid_hint, rowid, 1)? {
+        match self.stmt_read_int(ctx, 2, rowid)? {
             Some(i_node) => {
                 let leaf = self.node_acquire(ctx, i_node, NIL)?;
                 Ok(Some((leaf, i_node)))
@@ -1592,7 +1676,7 @@ impl Rtree {
         // Delete the corresponding entry in the <rtree>_rowid table.
         if rc.is_ok() && self.stmt_ok(4) {
             sqliters_types::dtrace!("TR|rt|d|tbl=rowid k={}", i_delete);
-            rc = ctx.shadow_delete_counted(&self.rowid_tbl, &mut self.rowid_hint, i_delete);
+            rc = self.stmt_exec(ctx, 4, &[Value::Integer(i_delete)]);
         }
 
         // Check if the root node now has exactly one child. If so, remove it, schedule the
@@ -1725,10 +1809,7 @@ impl Rtree {
             if !id.is_null() {
                 cell.rowid = value_to_i64(id);
                 if old.is_null() || value_to_i64(old) != cell.rowid {
-                    let exists = self.stmt_ok(2)
-                        && ctx
-                            .shadow_int_read(&self.rowid_tbl, &mut self.rowid_hint, cell.rowid, 1)?
-                            .is_some();
+                    let exists = self.stmt_ok(2) && self.stmt_read_int(ctx, 2, cell.rowid)?.is_some();
                     if exists {
                         if ctx.vtab_on_conflict() == VTabConflictMode::Replace {
                             rc = self.rtree_delete_rowid(ctx, cell.rowid);
@@ -2359,9 +2440,7 @@ impl Rtree {
         if self.n_aux > 0 {
             out.reserve(cells.len());
             for cell in cells {
-                let mut row = ctx
-                    .shadow_get_rowid(&self.rowid_tbl, cell.rowid)?
-                    .unwrap_or_default();
+                let mut row = self.read_aux_row(ctx, cell.rowid)?.unwrap_or_default();
                 row.drain(..row.len().min(2));
                 row.resize(self.n_aux, Value::Null);
                 out.push(row);
@@ -2456,6 +2535,14 @@ struct RTreeTable {
 }
 
 impl RTreeTable {
+    /// `rtreeEndTransaction`
+    fn end_transaction(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        let mut rt = self.rt.lock().unwrap_or_else(|e| e.into_inner());
+        rt.in_wr_trans = false;
+        rt.node_blob_reset(ctx);
+        Ok(())
+    }
+
     /// `rtreeInit`: xCreate and xConnect.
     fn init(
         ctx: &mut dyn VTabHostContext,
@@ -2649,42 +2736,24 @@ impl RTreeTable {
         let n_row_est = rtree_query_stat1(ctx, &q_db, &table_name)?;
 
         let mut write_aux_sql = String::new();
-        let mut write_rowid_upsert_sql = String::new();
+        let mut read_aux_sql = String::new();
         if n_aux > 0 {
-            write_rowid_upsert_sql = format!(
-                "INSERT INTO{q_db}.{q_rowid}(rowid,nodeno)VALUES(?1,?2)\
-                 ON CONFLICT(rowid)DO UPDATE SET nodeno=excluded.nodeno"
-            );
             write_aux_sql = write_aux_update_sql(&q_db, &q_rowid, n_aux, geopoly);
+            read_aux_sql = rtree_read_aux_sql(&db_name, &table_name);
         }
+        let stmts = rtree_stmt_sql(&db_name, &table_name, n_aux);
 
         // rtreeSqlInit prepares these persistent statements with SQLITE_PREPARE_NO_VTAB.
         // Validate their trigger programs before registering the connected virtual table.
-        let rowid_write = if n_aux == 0 {
-            format!("INSERT OR REPLACE INTO {q_db}.{q_rowid} VALUES(?1, ?2)")
-        } else {
-            write_rowid_upsert_sql.clone()
-        };
+        //
         // rtree.c:3561-3606: the loop stops at the first statement that does not prepare,
         // but when the table has auxiliary columns the write-aux statement is prepared
         // afterwards whatever `rc` is (unless it is SQLITE_NOMEM) and its result replaces
         // `rc`: a damaged %_rowid that still takes the UPDATE connects (rtreefuzz001-500).
         let mut rc: Result<()> = Ok(());
         let mut first_bad_stmt = 8usize;
-        for (i_stmt, sql) in [
-            format!("INSERT OR REPLACE INTO {q_db}.{q_node} VALUES(?1, ?2)"),
-            format!("DELETE FROM {q_db}.{q_node} WHERE nodeno = ?1"),
-            format!("SELECT nodeno FROM {q_db}.{q_rowid} WHERE rowid = ?1"),
-            rowid_write,
-            format!("DELETE FROM {q_db}.{q_rowid} WHERE rowid = ?1"),
-            format!("SELECT parentnode FROM {q_db}.{q_parent} WHERE nodeno = ?1"),
-            format!("INSERT OR REPLACE INTO {q_db}.{q_parent} VALUES(?1, ?2)"),
-            format!("DELETE FROM {q_db}.{q_parent} WHERE nodeno = ?1"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if let Err(e) = ctx.validate_ordinary_sql(&sql) {
+        for (i_stmt, sql) in stmts.iter().enumerate() {
+            if let Err(e) = ctx.validate_ordinary_sql(sql) {
                 rc = Err(e);
                 first_bad_stmt = i_stmt;
                 break;
@@ -2701,9 +2770,10 @@ impl RTreeTable {
             node_tbl,
             rowid_tbl,
             parent_tbl,
-            node_hint: ShadowHint::NONE,
-            rowid_hint: ShadowHint::NONE,
-            parent_hint: ShadowHint::NONE,
+            node_blob: None,
+            n_cursor: 0,
+            stmts,
+            read_aux_sql,
             coord_int,
             n_dim,
             n_dim2,
@@ -2718,7 +2788,6 @@ impl RTreeTable {
             hash: Vec::new(),
             deleted: Vec::new(),
             col_names,
-            write_rowid_upsert_sql,
             first_bad_stmt,
             write_aux_sql,
             search_pool: None,
@@ -2906,6 +2975,7 @@ impl VirtualTable for RTreeTable {
     }
 
     fn open(&self) -> Result<Box<dyn VirtualCursor>> {
+        self.rt.lock().unwrap_or_else(|e| e.into_inner()).n_cursor += 1;
         Ok(Box::new(RTreeCursor {
             table: self.clone(),
             cells: Vec::new(),
@@ -2923,16 +2993,26 @@ impl VirtualTable for RTreeTable {
         Ok(())
     }
 
-    /// `rtreeEndTransaction`
-    fn commit(&mut self, _ctx: &mut dyn VTabHostContext) -> Result<()> {
-        self.rt.lock().unwrap().in_wr_trans = false;
-        Ok(())
+    /// `rtreeEndTransaction` as xSync (rtree.c:3398-3404): "pRtree->inWrTrans = 0;
+    /// nodeBlobReset(pRtree)".
+    fn sync(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        self.end_transaction(ctx)
+    }
+
+    /// `rtreeEndTransaction` as xCommit
+    fn commit(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        self.end_transaction(ctx)
     }
 
     /// `rtreeRollback`
-    fn rollback(&mut self, _ctx: &mut dyn VTabHostContext) -> Result<()> {
+    fn rollback(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         // Open cursors retain their cached nodes across RTree transaction end.
-        self.rt.lock().unwrap().in_wr_trans = false;
+        self.end_transaction(ctx)
+    }
+
+    /// `rtreeSavepoint` (rtree.c:3410-3418): the handle is closed, `inWrTrans` is kept.
+    fn savepoint(&mut self, ctx: &mut dyn VTabHostContext, _idx: usize) -> Result<()> {
+        self.rt.lock().unwrap_or_else(|e| e.into_inner()).node_blob_reset(ctx);
         Ok(())
     }
 
@@ -2992,6 +3072,8 @@ impl VirtualTable for RTreeTable {
     fn rename(&mut self, ctx: &mut dyn VTabHostContext, new_name: &str) -> Result<()> {
         let mut rt = self.rt.lock().unwrap();
         let q_db = quote_ident(&rt.db_name);
+        // rtree.c:3378: "nodeBlobReset(pRtree)" before the ALTER TABLE statements
+        rt.node_blob_reset(ctx);
         for suffix in ["node", "parent", "rowid"] {
             let old_q = quote_ident(&format!("{}_{suffix}", rt.name));
             let new_q = quote_ident(&format!("{new_name}_{suffix}"));
@@ -3007,15 +3089,10 @@ impl VirtualTable for RTreeTable {
         rt.node_tbl = format!("{new_name}_node");
         rt.rowid_tbl = format!("{new_name}_rowid");
         rt.parent_tbl = format!("{new_name}_parent");
-        rt.node_hint = ShadowHint::NONE;
-        rt.rowid_hint = ShadowHint::NONE;
-        rt.parent_hint = ShadowHint::NONE;
+        rt.stmts = rtree_stmt_sql(&rt.db_name, new_name, rt.n_aux);
         if rt.n_aux > 0 {
             let q_rowid = quote_ident(&rt.rowid_tbl);
-            rt.write_rowid_upsert_sql = format!(
-                "INSERT INTO{q_db}.{q_rowid}(rowid,nodeno)VALUES(?1,?2)\
-                 ON CONFLICT(rowid)DO UPDATE SET nodeno=excluded.nodeno"
-            );
+            rt.read_aux_sql = rtree_read_aux_sql(&rt.db_name, new_name);
             rt.write_aux_sql = write_aux_update_sql(&q_db, &q_rowid, rt.n_aux, rt.geopoly);
         }
         Ok(())
@@ -3023,8 +3100,10 @@ impl VirtualTable for RTreeTable {
 
     /// `rtreeDestroy`: "DROP TABLE node; DROP TABLE rowid; DROP TABLE parent" in this order.
     fn destroy(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
-        let rt = self.rt.lock().unwrap();
+        let mut rt = self.rt.lock().unwrap();
         let q_db = quote_ident(&rt.db_name);
+        // rtree.c:1120: "nodeBlobReset(pRtree)" before the DROP TABLE statements
+        rt.node_blob_reset(ctx);
         for suffix in ["node", "rowid", "parent"] {
             let q_tbl = quote_ident(&format!("{}_{suffix}", rt.name));
             ctx.execute_sql(&format!("DROP TABLE IF EXISTS {q_db}.{q_tbl}"), &[])?;
@@ -3075,12 +3154,16 @@ impl RTreeCursor {
 
 impl Drop for RTreeCursor {
     fn drop(&mut self) {
+        let mut rt = self.table.rt.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(search) = self.search.take() {
-            self.table
-                .rt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .return_search(search);
+            rt.return_search(search);
+        }
+        // rtreeClose (rtree.c:1192-1200): "if( pRtree->nCursor==0 && pRtree->inWrTrans==0 ){
+        // nodeBlobReset(pRtree); }". The handle is dropped here (its machine is halted by the
+        // next call that has the connection).
+        rt.n_cursor = rt.n_cursor.saturating_sub(1);
+        if rt.n_cursor == 0 && !rt.in_wr_trans {
+            rt.node_blob = None;
         }
     }
 }
@@ -3195,7 +3278,7 @@ impl VirtualCursor for RTreeCursor {
         };
         if self.table.geopoly {
             if search.aux_row.is_none() {
-                search.aux_row = ctx.shadow_get_rowid(&rt.rowid_tbl, cell.rowid)?;
+                search.aux_row = rt.read_aux_row(ctx, cell.rowid)?;
             }
             return Ok(search.aux_row.as_ref().and_then(|row| row.get(2 + col_idx)).cloned().unwrap_or(Value::Null));
         }
@@ -3203,7 +3286,7 @@ impl VirtualCursor for RTreeCursor {
             return Ok(Self::cell_column(&cell, col_idx, self.table.coord_int));
         }
         if search.aux_row.is_none() {
-            search.aux_row = ctx.shadow_get_rowid(&rt.rowid_tbl, cell.rowid)?;
+            search.aux_row = rt.read_aux_row(ctx, cell.rowid)?;
         }
         let aux_idx = col_idx - self.table.n_dim2 - 1;
         Ok(search
@@ -3757,9 +3840,10 @@ mod tests {
             node_tbl: "t_node".to_owned(),
             rowid_tbl: "t_rowid".to_owned(),
             parent_tbl: "t_parent".to_owned(),
-            node_hint: ShadowHint::NONE,
-            rowid_hint: ShadowHint::NONE,
-            parent_hint: ShadowHint::NONE,
+            node_blob: None,
+            n_cursor: 0,
+            stmts: Default::default(),
+            read_aux_sql: String::new(),
             coord_int,
             n_dim,
             n_dim2: n_dim * 2,
@@ -3774,7 +3858,6 @@ mod tests {
             hash: Vec::new(),
             deleted: Vec::new(),
             col_names: Vec::new(),
-            write_rowid_upsert_sql: String::new(),
             first_bad_stmt: 8,
             write_aux_sql: String::new(),
             search_pool: None,

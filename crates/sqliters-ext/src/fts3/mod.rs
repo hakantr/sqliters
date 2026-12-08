@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use sqliters_types::{
-    ErrorCode, Result, ShadowHint, SqliteError, VTabConfigOption, VTabConstraintOp,
+    ErrorCode, Result, SqliteError, VTabConfigOption, VTabConstraintOp,
     VTabHostContext, VTabIndexInfo, VTabRiskFlags, VTabUpdateOperation, Value, VirtualCursor,
     VirtualTable, VirtualTableModule, RuntimeValue, VTabScalarFunction, SQLITE_INDEX_SCAN_UNIQUE,
 };
@@ -304,7 +304,6 @@ impl Fts3Module {
             b_prev_delete: false,
             b_no_incr_doclist: false,
             n_merge_count: FTS3_MERGE_COUNT,
-            seg_hint: ShadowHint::NONE,
         };
         t.z_read_exprlist = read_expr_list(&t, z_uncompress.as_deref());
         t.z_write_exprlist = write_expr_list(&t, z_compress.as_deref());

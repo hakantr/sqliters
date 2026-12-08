@@ -2,11 +2,11 @@
 //! `sqlite3_backup_remaining`, `sqlite3_backup_pagecount` in `sqlite/src/backup.c`).
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use sqliters_btree::BackupTracker;
+use sqliters_pager::BackupSink;
 use sqliters_pager::{JournalMode, TransactionState};
 use sqliters_types::{DatabaseId, DatabaseKind, ErrorCode, Pgno, Result, SqliteError, extended};
 
@@ -29,6 +29,49 @@ impl BackupStepResult {
     #[inline]
     pub fn is_done(&self) -> bool {
         matches!(self, Self::Done)
+    }
+}
+
+/// The destination of a backup as the source pager sees it (`sqlite3_backup.pDestDb`/`pDest`):
+/// `backupUpdate()` (backup.c:677-701) copies a page the source has just written into the
+/// destination at once, `p->rc = rc` records its failure for the next step.
+struct BackupLink {
+    dst: Weak<ConnectionShared>,
+    dst_instance_id: Mutex<SchemaInstanceId>,
+    /// `p->rc` when `backupUpdate()` failed.
+    error: Mutex<Option<SqliteError>>,
+}
+
+impl std::fmt::Debug for BackupLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackupLink")
+    }
+}
+
+impl BackupSink for BackupLink {
+    fn update(&self, pgno: Pgno, data: &[u8]) {
+        let Some(dst) = self.dst.upgrade() else { return };
+        // "if( !isFatalError(p->rc) && iPage<p->iNext )" (the caller tests iPage<iNext)
+        if self.error.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+            return;
+        }
+        let instance_id = *self.dst_instance_id.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = dst.with_inner_for_backup_update(|inner| -> Result<()> {
+            let Some(db_id) = inner.db_set.find_db_id_by_instance(instance_id) else {
+                return Ok(());
+            };
+            let Some(bt) = inner.db_set.slot_mut(db_id).and_then(|slot| slot.btree.as_mut()) else {
+                return Ok(());
+            };
+            if bt.transaction_state() != TransactionState::Write {
+                return Ok(());
+            }
+            // backupOnePage(p, iPage, aData, 1)
+            bt.pager_mut().backup_write_sequential_page(pgno, data.len() as u32, data)
+        });
+        if let Some(Err(error)) = result {
+            *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+        }
     }
 }
 
@@ -55,6 +98,7 @@ pub struct Backup {
     dst_db_name: String,
     dst_handle_id: Option<HandleId>,
     tracker: Arc<Mutex<BackupTracker>>,
+    link: Arc<BackupLink>,
     i_next: Pgno,
     has_started_copy: bool,
     dest_locked: bool,
@@ -115,7 +159,7 @@ impl Backup {
             ));
         }
 
-        let (src_instance_id, dst_instance_id, dst_handle_id, tracker) = {
+        let (src_instance_id, dst_instance_id, dst_handle_id, tracker, link) = {
             let mut session = ConnectionShared::enter_dual(&src_shared, &dst_shared)?;
             let (src_inner, dst_inner) = session.src_and_dst_mut();
             src_inner.ensure_usable()?;
@@ -208,7 +252,15 @@ impl Backup {
             }
 
             let src_instance_id = src_slot.schema_instance_id;
-            let tracker = Arc::new(Mutex::new(BackupTracker::default()));
+            let link = Arc::new(BackupLink {
+                dst: Arc::downgrade(&dst_shared),
+                dst_instance_id: Mutex::new(dst_instance_id),
+                error: Mutex::new(None),
+            });
+            let tracker = Arc::new(Mutex::new(BackupTracker {
+                sink: Some(link.clone()),
+                ..BackupTracker::default()
+            }));
 
             let src_slot_mut = src_inner.db_set.slot_mut(src_db_id).unwrap();
             src_slot_mut.active_backups += 1;
@@ -216,7 +268,7 @@ impl Backup {
 
             // (only the source b-tree counts the backup, `p->pSrc->nBackup++`)
             let dst_handle_id = dst_inner.register_handle(HandleKind::BackupDestination);
-            (src_instance_id, dst_instance_id, dst_handle_id, tracker)
+            (src_instance_id, dst_instance_id, dst_handle_id, tracker, link)
         };
 
         Ok(Self {
@@ -227,6 +279,7 @@ impl Backup {
             dst_db_name: dst_db.to_owned(),
             dst_handle_id: Some(dst_handle_id),
             tracker,
+            link,
             i_next: 1,
             has_started_copy: false,
             dest_locked: false,
@@ -270,6 +323,11 @@ impl Backup {
         if self.is_done {
             return Ok(BackupStepResult::Done);
         }
+        // `rc = p->rc` (backup.c:339): a failed `backupUpdate()` is the result of this step
+        if let Some(error) = self.link.error.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            self.last_step_error = Some(error.clone());
+            self.fatal_error = Some(error);
+        }
         if let Some(ref err) = self.fatal_error {
             return Err(err.clone());
         }
@@ -312,6 +370,7 @@ impl Backup {
                 && let Some(slot) = dst_inner.db_set.slot(id)
             {
                 self.dst_instance_id = slot.schema_instance_id;
+                *self.link.dst_instance_id.lock().unwrap_or_else(PoisonError::into_inner) = slot.schema_instance_id;
             }
             found
         };
@@ -398,7 +457,7 @@ impl Backup {
                     && dst_bt.pager().page_count() == 0
                     && !dst_bt.pager().is_wal_mode()
                 {
-                    let _ = dst_bt.pager_mut().set_page_size_without_probe(src_ps);
+                    let _ = dst_bt.pager_mut().set_page_size(src_ps);
                 }
                 // `sqlite3BtreeBeginTrans(p->pDest, 2, ..)` (`backup.c:391-396`): wrflag 2 is an
                 // EXCLUSIVE transaction, so from the first step on no other connection can read
@@ -461,7 +520,6 @@ impl Backup {
             };
 
             let mut dirty_to_recopy: Vec<Pgno> = Vec::new();
-            let mut use_publications = self.has_started_copy;
             if self.has_started_copy {
                 let mut tr = self.tracker.lock().unwrap_or_else(PoisonError::into_inner);
                 // A change of the file's change counter that this connection did not commit
@@ -480,7 +538,6 @@ impl Backup {
                 // `sqlite3_backup_remaining()` goes negative.)
                 if tr.needs_restart || external_change || ps_changed {
                     self.i_next = 1;
-                    use_publications = false;
                     tr.needs_restart = false;
                     tr.all_dirty = false;
                     tr.dirty_pages.clear();
@@ -517,22 +574,7 @@ impl Backup {
                 tr.dirty_pages.clear();
             }
 
-            let mut publications = BTreeMap::new();
-            if use_publications {
-                let src_bt = src_inner.db_set.slot(src_db_id).unwrap().btree.as_ref().unwrap();
-                if let Some(images) = src_bt.pager().backup_publications(&self.tracker) {
-                    publications.extend(images.range(..self.i_next)
-                        .filter(|&(&pgno, _)| pgno <= cur_src_pages)
-                        .map(|(&pgno, image)| (pgno, Arc::clone(image))));
-                }
-                if !publications.is_empty() {
-                    dirty_to_recopy.extend(publications.keys().copied());
-                    dirty_to_recopy.sort_unstable();
-                    dirty_to_recopy.dedup();
-                }
-            }
-
-            // Re-copy pages already backed up. Prefer the physical image sent to this handle.
+            // Re-copy pages already backed up (the pages the pager does not push at once).
             for dirty_pgno in dirty_to_recopy {
                 let is_lock_page = src_inner
                     .db_set
@@ -547,19 +589,15 @@ impl Backup {
                 if is_lock_page {
                     continue;
                 }
-                let page_bytes = if let Some(image) = publications.get(&dirty_pgno) {
-                    image.as_ref()
-                } else {
-                    src_inner
-                        .db_set
-                        .slot_mut(src_db_id)
-                        .unwrap()
-                        .btree
-                        .as_mut()
-                        .unwrap()
-                        .pager_mut()
-                        .read_page_unchecked(dirty_pgno)?
-                };
+                let page_bytes = src_inner
+                    .db_set
+                    .slot_mut(src_db_id)
+                    .unwrap()
+                    .btree
+                    .as_mut()
+                    .unwrap()
+                    .pager_mut()
+                    .read_page_unchecked(dirty_pgno)?;
                 dst_inner
                     .db_set
                     .slot_mut(dst_db_id)
@@ -624,11 +662,36 @@ impl Backup {
                             src_bt.pager().auto_vacuum_mode(),
                         )
                     };
+                    // (backup.c:524-541: the source pages the destination page of the pending
+                    // byte takes bytes from)
+                    let tail_pgnos = dst_inner
+                        .db_set
+                        .slot(dst_db_id)
+                        .unwrap()
+                        .btree
+                        .as_ref()
+                        .unwrap()
+                        .pager()
+                        .backup_tail_pages(src_hdr.page_size, cur_src_pages);
+                    let mut tail_pages = Vec::with_capacity(tail_pgnos.len());
+                    for pgno in tail_pgnos {
+                        let bytes = src_inner
+                            .db_set
+                            .slot_mut(src_db_id)
+                            .unwrap()
+                            .btree
+                            .as_mut()
+                            .unwrap()
+                            .pager_mut()
+                            .read_page_unchecked(pgno)?
+                            .to_vec();
+                        tail_pages.push((pgno, bytes));
+                    }
                     let dst_slot = dst_inner.db_set.slot_mut(dst_db_id).unwrap();
                     let dst_bt = dst_slot.btree.as_mut().unwrap();
                     dst_bt
                         .pager_mut()
-                        .backup_finalize(cur_src_pages, &src_hdr, src_av)?;
+                        .backup_finalize(cur_src_pages, &src_hdr, src_av, &tail_pages)?;
                     dst_bt.commit()?;
                 }
 
@@ -754,7 +817,9 @@ impl Backup {
         let _ = self.fatal_error.take();
         // `rc = (p->rc==SQLITE_DONE) ? SQLITE_OK : p->rc;`: the result of the last step when
         // that step failed (SQLITE_BUSY and SQLITE_LOCKED included).
-        match self.last_step_error.take() {
+        // (a `backupUpdate()` failure no step has reported yet is `p->rc` as well)
+        let update_error = self.link.error.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match self.last_step_error.take().or(update_error) {
             Some(err) => Err(err),
             None => Ok(()),
         }

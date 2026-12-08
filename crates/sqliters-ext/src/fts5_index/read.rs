@@ -520,19 +520,9 @@ impl Fts5Index {
         term: &[u8],
     ) -> Result<Option<i64>> {
         let args = || [Value::Integer(i64::from(i_segid)), Value::Blob(term.to_vec())];
-        if ctx.observes_progress()
-            && let Some(row) = ctx.observe_shadow_lookup(&self.sql_idx_next_select, &args())?
-        {
-            return Ok(row.and_then(|r| r.first().map(Value::to_integer_lossy)));
-        }
-        if let Some(hit) = ctx.shadow_wr_seek(&self.idx_tbl, i64::from(i_segid), term, false)? {
-            return Ok(hit.and_then(|r| r.get(2).map(Value::to_integer_lossy)));
-        }
-        let rows = ctx.query_sql(&self.sql_idx_next_select, &args())?;
-        Ok(rows
-            .first()
-            .and_then(|r| r.first())
-            .map(Value::to_integer_lossy))
+        // "if( SQLITE_ROW==sqlite3_step(pIdxSelect) )": one step, then reset
+        let row = ctx.query_sql_first_row_flags(&self.sql_idx_next_select, &args(), 0)?;
+        Ok(row.as_ref().and_then(|r| r.first()).map(Value::to_integer_lossy))
     }
 
     /// `fts5SegIterNextInit`: like `fts5SegIterSeekInit`, but the iterator points to the
@@ -1855,17 +1845,10 @@ impl Fts5Index {
 
     /// `fts5IndexDataVersion`: `PRAGMA data_version` of the database the table is in.
     pub(super) fn index_data_version(&mut self, ctx: &mut dyn VTabHostContext) -> Result<i64> {
-        if let Some(row) = ctx.observe_shadow_lookup(&self.sql_data_version, &[])? {
-            return Ok(row
-                .as_ref()
-                .and_then(|values| values.first())
-                .map_or(0, Value::to_integer_lossy));
-        }
-        let rows = ctx.query_sql(&self.sql_data_version, &[])?;
-        Ok(rows
-            .first()
-            .and_then(|r| r.first())
-            .map_or(0, Value::to_integer_lossy))
+        // fts5IndexDataVersion (fts5_index.c:1327-1352): "if( SQLITE_ROW==sqlite3_step(p->pDataVersion) ){
+        // iVersion = sqlite3_column_int64(p->pDataVersion, 0); } rc = sqlite3_reset(...)": one step
+        let row = ctx.query_sql_first_row_flags(&self.sql_data_version, &[], 0)?;
+        Ok(row.as_ref().and_then(|r| r.first()).map_or(0, Value::to_integer_lossy))
     }
 
     /// `fts5StructureRead`: the cached structure, read (after noting the data version)
@@ -1895,6 +1878,26 @@ impl Fts5Index {
         flags: i32,
         colset: Option<&[i32]>,
     ) -> Result<MultiIter> {
+        match self.query_inner(ctx, token, flags, colset) {
+            Ok(mut it) => {
+                it.close_on_drop = Some(self.reader_cell());
+                Ok(it)
+            }
+            // "if( p->rc ){ fts5IterClose(pRet); pRet = 0; fts5IndexCloseReader(p); }"
+            Err(e) => {
+                self.close_reader();
+                Err(e)
+            }
+        }
+    }
+
+    fn query_inner(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        token: &[u8],
+        flags: i32,
+        colset: Option<&[i32]>,
+    ) -> Result<MultiIter> {
         let n_token = token.len();
         let mut buf: Vec<u8> = Vec::with_capacity(n_token + 1);
         buf.push(0);
@@ -1912,11 +1915,24 @@ impl Fts5Index {
             b_tokendata = false;
         }
 
+        // fts5SetupTokendataIter() flushes the in-memory hash table to disk (fts5_index.c:7724):
+        // "if( pConfig->bTokendata ){ fts5IndexFlush(p); }"
+        if self.config.b_tokendata {
+            self.index_flush(ctx)?;
+        }
+
         // Figure out which index to search and set iIdx accordingly. If this is a prefix
         // query for which there is no prefix index, set iIdx to greater than
         // pConfig->nPrefix to indicate that the query will be satisfied by scanning
         // multiple terms in the main index.
-        if (flags & FTS5INDEX_QUERY_PREFIX) != 0 {
+        //
+        // fts5_index.c:7744 (`#ifdef SQLITE_DEBUG`): "if( pConfig->bPrefixIndex==0 ||
+        // (flags & FTS5INDEX_QUERY_TEST_NOIDX) ){ iIdx = 1+pConfig->nPrefix; }else"
+        // (without SQLITE_DEBUG the `else` below alone decides: bPrefixIndex==0 has no prefix
+        // indexes, so the loop leaves iIdx at 1+nPrefix as well)
+        if sqliters_types::debug_enabled() && (flags & FTS5INDEX_QUERY_TEST_NOIDX) != 0 {
+            i_idx = 1 + n_prefix;
+        } else if (flags & FTS5INDEX_QUERY_PREFIX) != 0 {
             let n_char = index_charlen(token) as usize;
             i_idx = 1;
             while i_idx <= n_prefix {
