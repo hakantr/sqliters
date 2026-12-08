@@ -63,6 +63,10 @@ pub struct Backup {
     /// `p->rc` when it is an error: the result of the most recent [`Backup::step`] that failed
     /// (including `SQLITE_BUSY` / `SQLITE_LOCKED`). [`Backup::finish`] returns it.
     last_step_error: Option<SqliteError>,
+    /// The error `sqlite3_backup_step` itself records on the destination connection
+    /// (`findBtree(p->pDestDb, p->pDestDb, ..)`: "unknown database %s", backup.c:104); the
+    /// caller that owns the connection's error state takes it with [`Backup::take_dest_error`].
+    dest_error: Option<SqliteError>,
     remaining: i32,
     pagecount: i32,
     last_src_page_size: u32,
@@ -229,6 +233,7 @@ impl Backup {
             is_done: false,
             fatal_error: None,
             last_step_error: None,
+            dest_error: None,
             // `sqlite3_backup_remaining()` / `sqlite3_backup_pagecount()` report 0 until the first
             // step has counted the source pages (the C object is zero-initialised).
             remaining: 0,
@@ -242,6 +247,12 @@ impl Backup {
     /// Returns the number of pages remaining to be backed up as of the most recent [`Self::step`]
     /// (`sqlite3_backup_remaining`).
     #[inline]
+    /// The error the last [`Backup::step`] recorded on the destination connection (see
+    /// `dest_error`); `sqlite3_backup_step` touches it in no other case.
+    pub fn take_dest_error(&mut self) -> Option<SqliteError> {
+        self.dest_error.take()
+    }
+
     pub fn remaining(&self) -> i32 {
         self.remaining
     }
@@ -306,7 +317,9 @@ impl Backup {
         };
         let Some(dst_db_id) = dst_db_id else {
             // sqlite3ErrorWithMsg(pErrorDb, SQLITE_ERROR, "unknown database %s", zDb)
-            return Err(SqliteError::new(ErrorCode::Error, format!("unknown database {}", self.dst_db_name)));
+            let error = SqliteError::new(ErrorCode::Error, format!("unknown database {}", self.dst_db_name));
+            self.dest_error = Some(error.clone());
+            return Err(error);
         };
 
         // 1. Reject if `src` is currently in an uncommitted write transaction on `src_slot`.
@@ -385,7 +398,7 @@ impl Backup {
                     && dst_bt.pager().page_count() == 0
                     && !dst_bt.pager().is_wal_mode()
                 {
-                    let _ = dst_bt.pager_mut().set_page_size(src_ps);
+                    let _ = dst_bt.pager_mut().set_page_size_without_probe(src_ps);
                 }
                 // `sqlite3BtreeBeginTrans(p->pDest, 2, ..)` (`backup.c:391-396`): wrflag 2 is an
                 // EXCLUSIVE transaction, so from the first step on no other connection can read

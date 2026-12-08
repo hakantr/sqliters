@@ -65,6 +65,7 @@ fn file_after(name: &str, stmts: &[&str]) -> Vec<u8> {
 }
 
 fn assert_file_is_what_c_writes(name: &str, stmts: &[&str]) {
+    let _options = crate::c_reference_tests::c_compile_options_shared();
     let bytes = file_after(name, stmts);
     let c_db = TempDb::new(&format!("{name}-c"));
     let c_stmts: Vec<String> = stmts.iter().map(|s| (*s).to_owned()).collect();

@@ -836,3 +836,66 @@ os_unix.c:6769; port kapanışta siler); O_TMPFILE desteklenmeyen dosya sistemle
 5. `file_without_rowid_update_and_replace_in_place_512` sıraya bağlı kararsız (yukarıda).
 6. Adlandırılmış geçici dosya yedeği (yukarıda), `/tmp` ve `/var/tmp`'de eski `etilqs_*` sızıntıları (kullanıcı ortamı, silinmedi).
 7. backup_ioerr: 9918 düşen alt test (bkz. doğrulama).
+
+# 18. tur (Y-55 unlink at open, Y-54 backup_ioerr, Y-51 yük altında bayt farkı, Y-56 planı)
+
+Worktree `/home/hakan/github/sqliters-y13`, dal `btree-esit`, taban 37d814cd. Ham sonuçlar: `ref-p/` altında (scratch), etiketler `ref-p9-a` (list18, 111 dosya), `ref-p9-b` (backup*.test), `ref-p/cargo-p9.log`.
+
+## Y-55: DELETEONCLOSE dosyası açıştan hemen sonra silinir (commit 60a50807)
+C (os_unix.c:6759-6770) `isDelete` için `osUnlink(zName)` yapar ve `zPath` boş kalır (taşınma denetimi, WAL-shm yok). Port yalnız O_TMPFILE'ın yedek adını siliyordu
+(`linked = !has_unnamed_inode && (!anonymous_temp || remove_file().is_err())`); şimdi `delete_on_close` olan her unix açılışı siler (`crates/sqliters-vfs/src/lib.rs`, `linked`).
+Silme başarısızsa kapanışta silme korunur (C sonucu yok sayar). Adla yeniden açan yer: port'ta yok (temp dosya adı yalnız açıştaki `target_path`; `has_moved`/`supports_wal_shm`
+`path` yoksa C gibi false). Doğrulama: list18 (111 dosya), koord-r38'e göre özdeş sayılar (savepoint4, crash*, pager*, vacuum*, temp* dahil).
+
+## Y-54: backup_ioerr (commit: aşağıdaki "Commit'ler")
+İki neden, ikisi de port'un araç/ön katmanında, C kararı doğru yerde değildi:
+1. `crates/sqliters-tcltest/src/harness.rs` `dispatch_backup_method`: `step` başarısızlığında hedef bağlantının hata durumunu (`set_db_error`) yazıyordu ve dönüş kodunu
+   bağlantının `errMask`ıyla maskeliyordu. C (test_backup.c `backupTestCmd`) hedefe dokunmaz: yalnız `sqlite3_backup_finish` hedefe `sqlite3Error(p->pDestDb, rc)` yazar
+   (backup.c:641) ve ikisi de `p->rc`yi maskesiz döndürür. Düzeltildi (`step`: hata durumu değişmez, ad `extended_code`dan; `finish`: ad maskesiz). 2.x.2/2.x.4 buradan.
+2. `crates/sqliters-core/src/backup.rs` ilk adımda `pager.set_page_size(src_ps)` çağırıyor ve `Pager::set_page_size` dosya başlığını okumak için `begin_read` (ACCESS/READ/FSTAT)
+   yapıyordu (`header_probe`); sonucu `let _ =` ile yutuluyordu. C'de `setDestPgsz` → `sqlite3PagerSetPagesize` OPEN durumunda G/Ç yapmaz (pager.c: `eState>PAGER_OPEN`
+   koşulu), yani C'nin enjekte G/Ç hatası sayacına girmez ve hata yutulmaz. Yeni `Pager::set_page_size_without_probe` (backup.rs yalnız onu çağırır); G/Ç hata dizisi
+   (iError 1..12) C ile aynı: ACCESS, READ, ACCESS, FSTAT, ACCESS, READ, ACCESS, FSTAT, WRITE, READ, ?, WRITE. 2.5.x..2.8.x buradan (hata yutuluyordu: step OK dönüyordu).
+Kayıtlı yan etki: hedef boş olmayan dosyada sayfa boyutu `begin_exclusive`'in başlık okumasıyla belirlenir, backup*.test hepsi koşuldu (aşağıda).
+
+## Y-51: neden (commit 7db5a95d)
+`session::tests::xoutput_may_call_the_session` `set_session_options(true,true)` ile **süreç genelinde** `ENABLE_PREUPDATE_HOOK`/`ENABLE_SESSION` derleme seçeneğini açıyordu ve
+geri almıyordu; `sqliters-core --lib` testleri çok iş parçacıklı koşunca açık seçenekle çalışan `file_without_rowid_update_and_replace_in_place_512` farklı bayt yazıyordu.
+Rust doğru: C testfixture'ı (ENABLE_PREUPDATE_HOOK ile derli) bu betik için tam olarak Rust'ın açık seçenekle yazdığı baytları yazıyor (`cmp` eşit), `sqlite3_ext`/cbin kabuğu
+(seçeneksiz) beklenen baytları yazıyor. Sadece `--list` süzgeciyle ikili arama: `session::tests::xoutput_may_call_the_session` + h2 testi = her seferinde düşüyor.
+Çözüm: `c_reference_tests::COMPILE_OPTIONS` RwLock; C dosya karşılaştırmaları (8 yardımcı) paylaşımlı, seçenekleri açan test `SessionOptionsOn` ile özel kilit + geri yükleme.
+Kapsam bulgusu: preupdate-hook açıkken değişen kod üretimi/bayt farkı C'de gerçek (test paketinde testfixture ile aynı); karşılaştıran başka test yok.
+Bilinen ayrı: `-p sqliters-core --lib` tek başına her koşuda düşen 3 test (`main_check_pragma_decimal/numeric_limit...`, `main_integrity_check_has_c_one_shot_prepare_lifecycle`), önceki turlarda da (1a).
+
+## Y-56: canlı geri alma `jfd`'den: YAPILMADI, plan ve kapalı envanter
+Neden yapılmadı: değişiklik pager'in rollback, savepoint, backup ve memdb yollarının hepsine dokunuyor; Y-54/Y-55/Y-51 sonrası bağlam bütçesi yetmedi. Yapılacak iş:
+**Okuyucular (tamamı, `crates/sqliters-pager/src/lib.rs`, 18. tur başı numaraları):**
+- `rollback_internal` ~7020-7100: `tx_preimages.keys()` + `tx_journal_end[pgno]` ile sıralama (7031), senkron sınırı `tx_journal_end[pgno] > journal_hdr` (7038), `db_file.write_at(orig_data)` (7044),
+  sayfa 1 `db_file_vers` (7077), önbelleğe kopya (7084) ve `publish_backup_page` (7054). C karşılığı: `pager_playback` → `readJournalHdr` + döngü `pager_playback_one_page` (pager.c, `isSynced`,
+  `pDone` Bitvec, `cksum`, `pPager->dbFileVers` güncellemesi `pgno==1`, `sqlite3BackupUpdate`, `pPg` varsa `memcpy` + `sqlite3PcacheMakeClean`/`pPager->xReiniter`).
+- `pagerPlaybackSavepoint` karşılığı ~7545-7630: ana günlük kısmı `tx_journal_end` + `tx_preimages` (7560, 7613); C `jfd`'yi `sp.journal_off`'tan `journal_off`'a kadar sırayla okur.
+- `pending_byte_copy.early_truncate` yazımı ~6383: sayfaları `tx_preimages.get` ile okur; C'de bu sayfalar `sqlite3PagerWrite` ile yazılabilir yapılmış (kirli) ve `CommitPhaseOne` geri yazar.
+- Birim testleri ~10108-10109 ve 10185 (`tx_journal_end`) ve 10131-10208.
+**Yazıcılar/temizleyiciler:** ekleme 5130 (`mark_single_page_writable`), `tx_journal_end.insert` 7992 (`append_journal_page`), temizleme 4588/4592, 6077, 6617, 6800, 6921, 7206, 7873.
+**Önkoşul: günlük her yerde bir `jfd` olmalı.** Bugün `journal_file` yalnız NamedDisk dosyası ve PrivateTemporary `memjournal::journal_open` (4696-4716) için var; `JournalMode::Memory` (4663-4672) ve
+`DatabaseKind::Memory` (MEMDB) için yok, kayıtlar hiç yazılmıyor (yalnız `journal_off` ilerliyor, 7968 notu). C: `journal_mode=MEMORY` → `sqlite3MemJournalOpen(pPager->jfd)`
+(pager.c pager_open_journal), `memDb` için günlük de `jfd` (MEMDB sayfa kopyalarını geri almak için) açılır; `memjournal.rs::mem_journal_open()` (satır 105) hazır.
+**Adımlar (her biri ayrı commit, aralarda tüm pager/savepoint/vacuum/backup/ioerr/crash dosyaları):**
+1. `JournalMode::Memory` ve MEMDB için `journal_file = Some(mem_journal_open())`, `append_journal_page` kayıtları yazsın (artık `tx_preimages`la iki yerde: geçici). Kayıt biçimi/sağlama toplamı diskle aynı.
+2. `pager_playback_one_page(offset, &mut pDone, isSavepoint, ...)`'ın port'u (readJournalHdr sonrası yalnız kayıt okuma): kayıt okur, cksum doğrular, `pDone`, `isSynced = no_sync || off <= journal_hdr`,
+   `pgno==1` → `db_file_vers`, `db` dosyasına yazım (senkron + `!isSavepoint`...), `pcache` sayfasına `memcpy`, `sqlite3BackupUpdate` (= `publish_backup_page`). `replay_hot_journal_sections`'ın kayıt
+   döngüsüyle ortaklaştır (şu an ayrı kod).
+3. Savepoint ana günlük kısmını bu fonksiyona taşı (sıralı tarama `sp.journal_off..journal_off`), `tx_journal_end` kullanımını kaldır.
+4. Canlı rollback'i `pager_playback`'e taşı (`end_playback` sonrası: dbSize, `pager_truncate`, `sync_db_after_playback`); `restore_pgnos` sıralaması ve senkron sınırı gider.
+5. `early_truncate` yazımını kirli sayfa yoluna çevir (`sqlite3PagerWrite` ile kirli, `CommitPhaseOne` yazar), `tx_preimages` ve `tx_journal_end` alanlarını sil, birim testlerini jfd üzerinden yeniden yaz.
+Risk noktaları (R38 analizi): senkron sınırı (`ioerr*`, `crash*`, `pagerfault*`), `db_file_modified`, sayfa 1 `dbFileVers` (değişim sayacı → backup/`PRAGMA data_version`), özel geçici veritabanı (`clear_writable`),
+memdb (`journal_mode=OFF` benzeri yol 7120+), backup yayınları (`backup_publications`). Tam doğrulama: listF + backup_ioerr (23 dk) + cargo pager birim testleri.
+
+## 18. tur: doğrulama ve kapsam bulguları
+- Tcl: ref-p9-a (list18, 111) ve ref-p9-f (listF, 1040 dosya, son ikili bin-p9c) koord-r38'e göre sayı farkı yok; tek fark backup_ioerr (listF'te 1500 sn zaman aşımı, ayrı koşuldu).
+  ref-p9-io (son ikili, TIMEOUT=3000): backup_ioerr **68505/68505 geçti** (önce 59503/69421). backup*.test (ref-p9-c) tabanla eşit (backup.test'in 4 eski düşüşü hariç).
+- CLI betikleri (ref-p9-sql): koord-r38-sql ile özdeş. cargo test --workspace (cargo-p9.log): tabana göre yeni ad yalnız `test_database_kind_named_private_temporary_and_memory_lifecycle`
+  (temp dosya açıkken var sanıyordu; C açıştan sonra siler; test C'ye çevrildi, 741a61ad); yeni gerileme yok, geçen/düşen eski ad farkı yok.
+- Kapsam bulgusu: backup_ioerr C'de 81376 alt test, port'ta 68505 (hepsi geçiyor): iError döngüsü `sqlite_io_error_pending<=0` ile bitiyor, yani port daha az G/Ç işlemi yapıyor
+  (G/Ç işlem sayısı C'den az). İlk 12 iError dizisi C ile aynı; sonraki farkın yeri belirlenmedi (sonraki tur: iError>12 için C ve port işlem dizisi izi).
+- Koşturulmadı: listF dışındaki ~200 dosya, d<N> tam denetimi, Y-56.

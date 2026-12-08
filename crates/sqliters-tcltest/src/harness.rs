@@ -11750,27 +11750,22 @@ fn dispatch_backup_method(
             } else {
                 Err(SqliteError::misuse("backup already finished"))
             };
+            // test_backup.c backupTestCmd "step": the return code of sqlite3_backup_step() is
+            // reported as is (errorName(rc), not masked by the destination's errMask) and the
+            // destination handle's error state is not touched: only sqlite3_backup_finish()
+            // does that (backup.c:641 "sqlite3Error(p->pDestDb, rc)").
+            // The one error step records on the destination itself is findBtree's "unknown
+            // database" (backup.c:104, sqlite3ErrorWithMsg(pErrorDb, ..)).
+            if let Some(ref mut b) = bh.backup
+                && let Some(e) = b.take_dest_error()
+            {
+                let msg = sqlite_err_text(&e);
+                host.borrow_mut().set_db_error(dest_db_id, e.code as i32, e.extended_code, msg);
+            }
             let ret_str = match res {
-                Ok(BackupStepResult::Done) => {
-                    let mut h = host.borrow_mut();
-                    h.clear_db_error(dest_db_id);
-                    h.set_db_step_status(dest_db_id, ErrorCode::Done as i32);
-                    "SQLITE_DONE".to_string()
-                }
-                Ok(BackupStepResult::More) => {
-                    host.borrow_mut().clear_db_error(dest_db_id);
-                    "SQLITE_OK".to_string()
-                }
-                Err(e) => {
-                    let msg = sqlite_err_text(&e);
-                    let eff = host.borrow_mut().set_db_error(
-                        dest_db_id,
-                        e.code as i32,
-                        e.extended_code,
-                        msg,
-                    );
-                    sqlite_err_name(eff).to_string()
-                }
+                Ok(BackupStepResult::Done) => "SQLITE_DONE".to_string(),
+                Ok(BackupStepResult::More) => "SQLITE_OK".to_string(),
+                Err(e) => sqlite_err_name(e.extended_code.max(e.code as i32)).to_string(),
             };
             let _ = (&bh.dest_conn, &bh.src_conn);
             host.borrow_mut().backups.insert(backup_id, bh);
@@ -11808,13 +11803,9 @@ fn dispatch_backup_method(
                 }
                 Err(e) => {
                     let msg = sqlite_err_text(&e);
-                    let eff = host.borrow_mut().set_db_error(
-                        dest_db_id,
-                        e.code as i32,
-                        e.extended_code,
-                        msg,
-                    );
-                    Ok(sqlite_err_name(eff).to_string())
+                    // sqlite3_backup_finish returns p->rc as is (not masked by errMask)
+                    host.borrow_mut().set_db_error(dest_db_id, e.code as i32, e.extended_code, msg);
+                    Ok(sqlite_err_name(e.extended_code.max(e.code as i32)).to_string())
                 }
             }
         }

@@ -4433,7 +4433,9 @@ impl Vfs for OsVfs {
         };
 
         #[cfg(unix)]
-        let linked = !has_unnamed_inode && (!anonymous_temp || fs::remove_file(&target_path).is_err());
+        // os_unix.c:6759-6770: "if( isDelete ){ ... osUnlink(zName); }" right after the
+        // open, for every SQLITE_OPEN_DELETEONCLOSE file (the result is ignored there).
+        let linked = !has_unnamed_inode && (!delete_on_close || fs::remove_file(&target_path).is_err());
         #[cfg(not(unix))]
         let linked = true;
 

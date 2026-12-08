@@ -923,7 +923,9 @@ fn test_database_kind_named_private_temporary_and_memory_lifecycle() {
         }
         assert_eq!(spy.counters.temp_db_opens.load(Ordering::Relaxed), index + 1);
         let path = spy.last_temp_db_path().expect("temporary DB path recorded");
-        assert!(path.exists());
+        // os_unix.c:6769: a delete-on-close file is unlinked right after it is opened, so
+        // the name is already gone while the pager uses the file.
+        assert!(!path.exists());
         paths.push(path);
         assert_eq!(
             pager.lock_state_for_diagnostics().unwrap(),
