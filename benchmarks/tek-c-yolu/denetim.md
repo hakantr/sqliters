@@ -490,3 +490,9 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 - Tam Tcl koşusu `r37-807b6c6` (JOBS=5): eşit 1270, sapma 2, kapsam eksik 84, fark 188; 1104 dosya C ile tam eşit. koord-m13'e göre 20 iyi, kötü yok. d27'ye göre 62 iyi; kötü yalnız yukarıdaki fts5fault* toplamları.
 - Tam `cargo test`: 62 ad; d27'nin 63'ünden `fts5_rebuild_delete_all_external_content_512` ve `fts5_locale_tables_write_the_file_c_writes` çıktı; `c_align_h2_tests::file_without_rowid_update_and_replace_in_place_512` yük altında düştü (R35'te de; tek başına geçiyor; Y-51). CLI betikleri d27 ve koord-m13 ile aynı.
 - Not: 5a9adeb6 iki kök nedeni bir commit'te taşıyor. Birleştirildi: `afc64f7`.
+
+### Birleştirme doğrulaması: `btree-esit` R36+R38 (`7430a6e8`, tek-c-yolu `5addb19a` ile birleşik)
+
+- Tam Tcl koşusu `r38m-7430a6e` (JOBS=5): eşit 1270, sapma 2, kapsam eksik 84, fark 188; 1104 dosya C ile tam eşit. koord-r37'ye göre iyi: interrupt 3087 → 3090, mmapfault 26 → 33. "Kötü" 6: pagerfault 2819 → 2816 ve tempfault 2007 → 2006 (faultsim toplamı, hepsi geçiyor); savepoint4 3566 → 3440 (C 3402) ve ioerr3 171 → 165 (= C), sayılar C'ye yaklaştı; backup_ioerr zaman aşımı → 59503/69421 (R38 öncesi `r37-807b6c6` ikilisi `TIMEOUT=7200` ile 59498/69415, aynı 9917 düşüş: önceden var, Y-54); fuzz4 kendi `cast(current_time as int)<2` koşuluyla atlandı (koşu 00-02 arasında; C de atlar).
+- Tam `cargo test`: 61 ad, koord-r37'nin 62'sinden yüke bağlı Y-51 testi çıktı (bu koşuda geçti). CLI betikleri koord-r37 ile aynı.
+- R38 ayrıca R36'nın savepoint4 zaman aşımını buldu ve düzeltti (alt günlük taşınca adlandırılmış geçici dosyaya düşüyor, çökmüş çocukların bıraktığı `etilqs_*` adlarıyla çakışıyordu; e17130a6). Birleştirildi: `3015f4a`.
