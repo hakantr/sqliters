@@ -948,3 +948,15 @@ Sonra `tx_preimages` alanı, ekleme (lib.rs ~5119) ve bütün `clear()`ler silin
 - Rastgele savepoint/rollback betikleri (journal kipleri delete/truncate/persist/memory, synchronous 0-3, cache_size 3-100, sayfa 512-4096, :memory:): ~5000 betik C ile çıktı özdeş (fz/ scratch'te).
 - Kapsam bulguları: (a) misc001.sql testcase 420: port "malformed database schema (...) - incomplete input" yazıyor, C "- incomplete input" eklemiyor (corruptSchema zExtra boş; port parse hatası metnini veriyor). (b) 610 generate_series ORDER BY rowid DESC LIMIT (modul-sql alanı).
 - Adım 5 notu (C backup.c:512-522): `for iPg=nDestTruncate..nDstPage: sqlite3PagerGet+sqlite3PagerWrite` sonra `CommitPhaseOne(pDest,0,1)`; yani sayfalar kirli yapılıp pager_write_pagelist ile yazılır, günlükten okunmaz.
+
+# 20. tur (Y-56 adım 5, misc001 420, ortak önbellek envanteri)
+
+Worktree `/home/hakan/github/sqliters-y13`, dal `btree-esit`, taban e44da707. Ham sonuçlar `ref-s/` (scratch); etiketler `ref-s-*` (`target/c-ref-runs/` altında).
+
+## 1. Y-56 adım 5 YAPILDI (`tx_preimages` silindi)
+C: backup.c:512-522 (`pgszSrc<pgszDest`): `for iPg=nDestTruncate..nDstPage: sqlite3PagerGet + sqlite3PagerWrite`, sonra `sqlite3PagerCommitPhaseOne(pDestPager,0,1)`;
+sayfalar kirli kalır, `pager_write_pagelist` (pager.c:4486-) `pPager->dbSize` hâlâ eski iken ascending sırayla yazar.
+Port (`stage_backup_raw_copy`, pager lib.rs): imajın ötesindeki eski sayfalar (`n_dest_pages+1..=journal_upto`) artık `cache_drop` edilmiyor, `mark_page_writable` ile kirli bırakılıyor
+(yalnız `pgsz_src >= pgsz_dest` iken atılırlar); `commit_phase_one`'daki `early_truncate` bloğu (günlük öncesi imajları `tx_preimages`'ten okuyup yazan) silindi: sayfalar
+`pager_write_pagelist` ile (`pager.db_size` eski, `db_size.max(page_count)`) yazılıyor. `tx_preimages` alanı ve 9 `clear()` silindi; `append_journal_page` için çekilen tampon `sp_page_buf_pool`'a geri dönüyor.
+G/Ç dizisi: önce yazılan 1..n_dest_pages sayfaları, sonra kuyruk sayfaları, aynı artan sırada (eski kod da öyleydi), ama artık günlükten imaj okumuyor; sayfalar C gibi `sqlite3PagerGet` (db okuma) + yazma.

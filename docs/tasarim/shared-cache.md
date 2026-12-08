@@ -48,7 +48,7 @@ serileştiriyor (lib.rs:1830).
 
 | C yeri | Ne | Port |
 |---|---|---|
-| main.c:3291-3296 URI `cache=shared`/`cache=private` → `SQLITE_OPEN_SHAREDCACHE`/`PRIVATECACHE` | `uri.rs`'te ayrıştırma var mı denetlenecek; bayrak tanımlı (vfs lib.rs:176-177) | bayrak yok sayılıyor |
+| main.c:3291-3296 URI `cache=shared`/`cache=private` → `SQLITE_OPEN_SHAREDCACHE`/`PRIVATECACHE` | `core/uri.rs:216-221` `cache=` değerini doğrular (`no such cache mode: %s`), ama bayrağı sonuca taşımaz; bayrak sabitleri tanımlı (vfs lib.rs:176-177) | bayrak YOK |
 | main.c:3426-3430 `PRIVATECACHE` → `SHAREDCACHE` silinir; yoksa `sharedCacheEnabled` ise eklenir | | YOK |
 | main.c:3437- `flags` izinli bitler | | kısmen |
 | main.c ATTACH: attach.c:80-130 `sqlite3BtreeOpen(..., db->openFlags)` (aynı bayraklar) | | `attach.rs:84` bayrakları geçirir; sharing yok |
@@ -107,7 +107,8 @@ serileştiriyor (lib.rs:1830).
   imleç tabloları, `bcs` (btcursor.rs), `vcursors` (pins.rs) bağlantıya aittir. `Btree` değeri `DatabaseSet.slots[i]`'de (db_set.rs:350-354) bağlantıya özel sahiplikte.
 - Şema iki yerde: eski yükleyici (`schema.rs` `Schema`) ve C portunun `SchemaCache` (`DatabaseSet.c_schema_cache`, db_set.rs:353), ikisi de bağlantıya özel.
 - `Connection` = `Arc<ConnectionShared>` + iç kilit (kapı); iş parçacıkları arasında bir bağlantı serileşir (lib.rs:1830).
-- `core`'da `.btree` 305 yerde kullanılıyor (grep); `sqliters-btree` içinde `self.pager` binlerce yerde.
+- `core`'da `DbSlot.btree: Option<Btree>` (db_set.rs:111) genel alanı ~313 yerde doğrudan kullanılıyor (grep `.btree`); `sqliters-btree` içinde `self.pager` 550 yerde (yalnızca `Btree` içi).
+  Yani C2'nin "ödünç alma" tasarımı btree kodunu değiştirmez; asıl iş `DbSlot.btree` erişimlerini enter/leave'e bağlamak ve bağlantıya özel durumu (bağlantının `inTrans`, kilit listesi, imleç sahipliği) `Btree`'den ayırmaktır.
 
 ## C. Tasarım (C'nin yerlerine dayalı)
 
@@ -161,5 +162,5 @@ Port'ta `bcs` (btcursor.rs) ve `vcursors` (pins.rs) bağlantıya aitti; ortak `B
 ## E. Bu turun durumu
 
 Bu turda yalnızca bu envanter ve tasarım yazıldı; uygulama adımları (D1-D6) yapılmadı. `shared_cache` yeteneği KAPALI, hiçbir test dosyası
-değişmedi. Neden: D1 (`Btree` bölünmesi) `sqliters-btree`'nin 24 bin satırını ve `core`'un 300+ `.btree` kullanımını etkiliyor; bağlam bütçesi
+değişmedi. Neden: D1 (bağlantıya özel durumun `Btree`'den ayrılması ve `DbSlot.btree`'nin ~313 kullanımının enter/leave'e bağlanması) pager/btree/core'un üçünü birden etkiliyor; bağlam bütçesi
 bu işe yetmediği için yarım bırakmak yerine tasarım kapalı envanterle teslim edildi. Ayrıntılı devir: `docs/devir/btree-esit.md` → "20. tur".
