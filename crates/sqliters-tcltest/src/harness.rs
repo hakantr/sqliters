@@ -15751,6 +15751,11 @@ fn api_open_impl(
     };
     let (conn, failure) = match opened {
         Ok(conn) => (conn, None),
+        Err(e) if e.code == ErrorCode::NoMem => {
+            // main.c openDatabase() at opendb_out: "if( (rc&0xff)==SQLITE_NOMEM ){
+            // sqlite3_close(db); db = 0; }" - the caller gets no handle at all
+            return Ok("0".to_owned());
+        }
         Err(e) => {
             // (C returns a connection that holds the error; an unopened in-memory
             // connection stands in for it)
