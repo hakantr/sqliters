@@ -398,6 +398,9 @@ pub struct Pager {
     // PAGER_ERROR is a pager state independent of the b-tree transaction.
     pager_error: Option<SqliteError>,
     error_unlock_pending: bool,
+    /// A TEMP database's pager left the ERROR state with its journal open: the next shared-lock
+    /// acquisition plays the journal back (`sqlite3PagerSharedLock`, pager.c:5447).
+    temp_journal_replay_pending: bool,
     error_lock_unknown: bool,
     vacuum_lock_error: Option<SqliteError>,
     synchronous: u8,
@@ -800,6 +803,7 @@ impl Pager {
             closed: false,
             pager_error: None,
             error_unlock_pending: false,
+            temp_journal_replay_pending: false,
             error_lock_unknown: false,
             vacuum_lock_error: None,
             synchronous: 2,
@@ -1870,10 +1874,15 @@ impl Pager {
     }
 
     fn pcache_sync_page_size(&mut self) {
+        self.pcache_sync_page_size_with(None);
+    }
+
+    /// `pcache_sync_page_size`; `charged` is the buffer `set_page_size` has taken already.
+    fn pcache_sync_page_size_with(&mut self, charged: Option<sqliters_types::membudget::MemGuard>) {
         if self.cache.page_size() != self.header.page_size {
             // `sqlite3PagerSetPagesize()`: the new buffer is allocated before the old one is
             // freed; a failure keeps the old buffer (the pager reports NOMEM there).
-            if let Ok(g) = Self::charge_pager_tmp(self.header.page_size) {
+            if let Some(g) = charged.map(Ok).unwrap_or_else(|| Self::charge_pager_tmp(self.header.page_size)).ok() {
                 self.tmp_space = vec![0u8; self.header.page_size as usize + 8];
                 self.tmp_guard = g;
             }
@@ -3847,6 +3856,9 @@ impl Pager {
         DatabaseHeader::validate_page_size(new_size)?;
         if !self.page_size_fixed && self.page_count == 0 && !self.is_wal_mode() {
             if self.header.page_size != new_size {
+                // sqlite3PagerSetPagesize: "pNew = (char *)sqlite3PageMalloc(pageSize+8); if( !pNew
+                // ) rc = SQLITE_NOMEM_BKPT;" comes first: on failure nothing has changed
+                let guard = Self::charge_pager_tmp(new_size)?;
                 self.notify_backup_restart();
                 // `sqlite3PagerSetPagesize` → `pager_reset()` + `sqlite3PcacheSetPageSize`.
                 self.bump_data_version();
@@ -3854,7 +3866,7 @@ impl Pager {
                 self.pcache_reset();
                 // pager.c:sqlite3PagerSetPagesize: "sqlite3PcacheSetPageSize(pPager->pPCache, pageSize)"
                 // happens here, not at the next fetch.
-                self.pcache_sync_page_size();
+                self.pcache_sync_page_size_with(Some(guard));
             }
             self.next_page_size = Some(new_size);
         } else {
@@ -3899,6 +3911,24 @@ impl Pager {
         self.ensure_open_for_lock_recovery()?;
         if self.state != TransactionState::Open {
             return Ok(());
+        }
+        if self.temp_journal_replay_pending {
+            // pager.c:5447 `rc = pager_playback(pPager, !pPager->tempFile)`; a failure leaves the
+            // journal open for the next attempt (pager_unlock, pager.c:1970-1978)
+            self.temp_journal_replay_pending = false;
+            self.state = TransactionState::Write;
+            if let Err(error) = self.rollback_inner(false, None) {
+                self.latch_pager_error(&error);
+                self.state = TransactionState::Read;
+                self.release_transient();
+                self.release_page1();
+                if self.pager_error.is_some() {
+                    self.pager_error = None;
+                    self.temp_journal_replay_pending = self.journal_file.is_some();
+                }
+                self.set_state(TransactionState::Open);
+                return Err(error);
+            }
         }
         // lockBtree (btree.c:3451–3454) refreshes BtShared's live flags from
         // page 1, including a page already cached in a memory or temporary DB.
@@ -6010,6 +6040,21 @@ impl Pager {
             // The next shared-lock acquisition reads the authoritative header
             // after the existing pager error and rollback-journal cleanup.
             self.suppress_auto_wal = false;
+        }
+        if self.db_kind == DatabaseKind::PrivateTemporary
+            && !self.is_memdb_backing
+            && self.journal_started_in_tx
+            && self.journal_file.is_some()
+        {
+            // pager_unlock() (pager.c:1970-1978): "if( pPager->tempFile==0 ){...}else{ eState =
+            // (isOpen(pPager->jfd) ? PAGER_OPEN : PAGER_READER); } errCode = SQLITE_OK": the
+            // cache is kept and the open journal is what the next sqlite3PagerSharedLock() plays
+            // back (pager.c:5361-5447: a temp pager's eLock is EXCLUSIVE, so bHotJournal stays 1)
+            self.temp_journal_replay_pending = true;
+            self.set_state(TransactionState::Open);
+            self.invalidate_mapping();
+            self.reader_snapshot_held = false;
+            return VacuumErrorCleanup::Released;
         }
         if self.journal_mode == JournalMode::Memory && self.journal_started_in_tx {
             // An in-memory journal cannot be recovered after it is discarded.
