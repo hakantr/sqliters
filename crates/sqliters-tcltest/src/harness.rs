@@ -506,7 +506,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_hard_heap_limit64", "sqlite3_hard_heap_limit64"),
     ("sqlite3_release_memory", "sqlite3_release_memory"),
     ("sqlite3_db_release_memory", "sqlite3_db_release_memory"),
-    ("sqlite3_enable_shared_cache", "noop_zero"),
+    ("sqlite3_enable_shared_cache", "sqlite3_enable_shared_cache"),
+    ("sqlite3_shared_cache_report", "sqlite3_shared_cache_report"),
     ("sqlite3_config_memstatus", "sqlite3_config_memstatus"),
     ("sqlite3_malloc", "sqlite3_malloc"),
     ("sqlite3_realloc", "sqlite3_realloc"),
@@ -4699,6 +4700,26 @@ fn dispatch_host_builtin(
                 sqliters_types::membudget::soft_heap_limit64(n)
             }
             .to_string())
+        }
+        // test1.c test_enable_shared: ?BOOLEAN?, returns `sharedCacheEnabled` as it was
+        "sqlite3_enable_shared_cache" => {
+            if args.len() > 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} ?BOOLEAN?\"")));
+            }
+            let prev = sqliters_btree::shared_cache_enabled();
+            if let Some(v) = args.first() {
+                sqliters_btree::enable_shared_cache(parse_tcl_bool(v).map_err(TclControl::Error)?);
+            }
+            Ok(if prev { "1" } else { "0" }.to_string())
+        }
+        // test_btree.c sqlite3BtreeSharedCacheReport: file name and nRef of every shared BtShared
+        "sqlite3_shared_cache_report" => {
+            let mut items = Vec::new();
+            for (name, n_ref) in sqliters_btree::shared_cache_report() {
+                items.push(name);
+                items.push(n_ref.to_string());
+            }
+            Ok(format_list(&items))
         }
         // test1.c test_release_memory: ?N?; no process wide page cache group is reachable
         // from here (the caches belong to their connections), so nothing is released

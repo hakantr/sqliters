@@ -21,6 +21,8 @@ pub(crate) struct ParsedOpenTarget {
     pub immutable: bool,
     pub readonly_shm: bool,
     pub enable_8_3_names: bool,
+    /// `cache=shared` (true) / `cache=private` (false), main.c:3291-3296.
+    pub cache_shared: Option<bool>,
     pub(crate) sqlite_memdb: bool,
     /// The query parameters as sqlite3ParseUri leaves them after the file name (key, value),
     /// which `sqlite3_uri_parameter` and a VFS's xOpen of the main database see.
@@ -42,15 +44,21 @@ impl ParsedOpenTarget {
         path: &Path,
         flags: OpenFlags,
         mut options: PagerOpenOptions,
+        sharing: Option<&dyn Fn(&std::sync::Arc<sqliters_btree::SharedSlot>) -> bool>,
     ) -> Result<Btree> {
         options.immutable = self.immutable;
         options.readonly_shm = self.readonly_shm;
         sqliters_vfs::set_open_uri_params(self.uri_params.clone());
-        let opened = Btree::open_with_options(vfs, Some(path), flags, options);
+        let opened = match sharing {
+            Some(already) => Btree::open_with_options_sharing(vfs, path, flags, options, already),
+            None => Btree::open_with_options(vfs, Some(path), flags, options),
+        };
         sqliters_vfs::set_open_uri_params(Vec::new());
         let mut btree = opened?;
         if self.immutable {
+            btree.enter();
             btree.pager_mut().use_immutable_uri_snapshot();
+            btree.leave();
         }
         Ok(btree)
     }
@@ -142,6 +150,7 @@ pub(crate) fn parse_sqlite_uri(
             immutable: false,
             readonly_shm: false,
             enable_8_3_names: false,
+            cache_shared: None,
             sqlite_memdb: false,
             uri_params: Vec::new(),
         });
@@ -157,6 +166,7 @@ pub(crate) fn parse_sqlite_uri(
             immutable: false,
             readonly_shm: false,
             enable_8_3_names: false,
+            cache_shared: None,
             sqlite_memdb: false,
             uri_params: Vec::new(),
         });
@@ -172,6 +182,7 @@ pub(crate) fn parse_sqlite_uri(
             immutable: false,
             readonly_shm: false,
             enable_8_3_names: false,
+            cache_shared: None,
             sqlite_memdb: false,
             uri_params: Vec::new(),
         });
@@ -207,6 +218,7 @@ pub(crate) fn parse_sqlite_uri(
     let mut immutable = false;
     let mut readonly_shm = None;
     let mut enable_8_3_names = false;
+    let mut cache_shared = None;
     let mut selected_vfs = None;
 
     if let Some(query) = query_opt {
@@ -220,6 +232,7 @@ pub(crate) fn parse_sqlite_uri(
                             format!("no such cache mode: {val}"),
                         ));
                     }
+                    cache_shared = Some(val == "shared");
                 }
                 "mode" => {
                     explicit_mode = true;
@@ -305,6 +318,7 @@ pub(crate) fn parse_sqlite_uri(
             immutable: false,
             readonly_shm: false,
             enable_8_3_names,
+            cache_shared,
             sqlite_memdb,
             uri_params: uri_params.clone(),
         });
@@ -322,6 +336,7 @@ pub(crate) fn parse_sqlite_uri(
             immutable: false,
             readonly_shm: false,
             enable_8_3_names,
+            cache_shared,
             sqlite_memdb,
             uri_params: uri_params.clone(),
         });
@@ -337,6 +352,7 @@ pub(crate) fn parse_sqlite_uri(
             immutable,
             readonly_shm: false,
             enable_8_3_names,
+            cache_shared,
             sqlite_memdb,
             uri_params: uri_params.clone(),
         });
@@ -352,6 +368,7 @@ pub(crate) fn parse_sqlite_uri(
         immutable,
         readonly_shm: readonly_shm.unwrap_or_default(),
         enable_8_3_names,
+        cache_shared,
         sqlite_memdb,
         uri_params,
     })

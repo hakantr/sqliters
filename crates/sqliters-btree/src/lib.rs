@@ -438,15 +438,76 @@ pub struct SharedSlot {
     cv: std::sync::Condvar,
     /// `BtShared.nRef` (btree.c:2776-2790 sets 1, 2672-2700 increments, 2866-2900 decrements).
     n_ref: std::sync::atomic::AtomicUsize,
+    /// What `sqlite3BtreeOpen` compares with `sqlite3PagerFilename(pBt->pPager, 0)`
+    /// (btree.c:2658): the full path name, or the name of an in-memory database.
+    key: String,
+    /// `sqlite3PagerVfs(pBt->pPager)` (btree.c:2659), by the unique registered name.
+    vfs_name: String,
+    /// Orders the slots a connection locks together (replaces the `BtShared` address order of
+    /// btmutex.c:131-139: every handle locks in ascending `id`, so no wait cycle can form).
+    id: u64,
+}
+
+/// `sqlite3SharedCacheList` (btree.c:85): the process-wide list of `BtShared` objects that
+/// can be shared.
+static SHARED_CACHE_LIST: std::sync::Mutex<Vec<Arc<SharedSlot>>> = std::sync::Mutex::new(Vec::new());
+/// `SQLITE_MUTEX_STATIC_OPEN` of `sqlite3BtreeOpen` (btree.c:2653): serialises lookup and add.
+static SHARED_CACHE_OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// `sqlite3GlobalConfig.sharedCacheEnabled` (sqliteInt.h:4401).
+static SHARED_CACHE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NEXT_SLOT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// `sqlite3_enable_shared_cache(enable)` (btree.c:91-104).
+pub fn enable_shared_cache(enable: bool) {
+    SHARED_CACHE_ENABLED.store(enable, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `sqlite3GlobalConfig.sharedCacheEnabled`, read by `sqlite3_open_v2` (main.c:3427).
+pub fn shared_cache_enabled() -> bool {
+    SHARED_CACHE_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `sqlite3_shared_cache_report` (test_btree.c:20-45): (file name, `nRef`) of every shared
+/// `BtShared` that has a file name.
+pub fn shared_cache_report() -> Vec<(String, usize)> {
+    let list = SHARED_CACHE_LIST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    list.iter().map(|slot| (slot.key.clone(), slot.connection_count())).collect()
+}
+
+/// `removeFromSharingList` (btree.c:2866-2900): `pBt->nRef--`; true when it was the last
+/// reference (the object leaves the list and is freed by the caller).
+fn remove_from_sharing_list(slot: &Arc<SharedSlot>) -> bool {
+    let mut list = SHARED_CACHE_LIST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prev = slot
+        .n_ref
+        .try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| {
+            Some(n.saturating_sub(1))
+        })
+        .unwrap_or(0);
+    if prev <= 1 {
+        list.retain(|other| !Arc::ptr_eq(other, slot));
+        true
+    } else {
+        false
+    }
 }
 
 impl SharedSlot {
     /// A new registry entry for a freshly opened `BtShared` (`pBt->nRef = 1`, btree.c:2776).
     pub fn new(shared: BtShared) -> Arc<Self> {
+        let key = shared.pager().db_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        Self::with_key(shared, key)
+    }
+
+    fn with_key(shared: BtShared, key: String) -> Arc<Self> {
+        let vfs_name = shared.pager().vfs().name().to_owned();
         Arc::new(Self {
             state: std::sync::Mutex::new(Some(shared)),
             cv: std::sync::Condvar::new(),
             n_ref: std::sync::atomic::AtomicUsize::new(1),
+            key,
+            vfs_name,
+            id: NEXT_SLOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -496,18 +557,113 @@ pub struct Btree {
     locked: bool,
     /// `Btree.wantToLock`: the recursion count of `enter`.
     want_to_lock: u32,
+    /// `sqlite3BtreeClose` gave the reference on the `BtShared` back (`removeFromSharingList`).
+    closed: bool,
 }
 
 impl Btree {
     /// A handle that owns its `BtShared` (`sqlite3BtreeOpen` without `p->sharable`).
     pub fn from_shared(shared: BtShared) -> Self {
-        Self { shared: Some(shared), slot: None, sharable: false, locked: false, want_to_lock: 0 }
+        Self { shared: Some(shared), slot: None, sharable: false, locked: false, want_to_lock: 0, closed: false }
     }
 
     /// A sharable handle on a registry entry (`p->sharable=1`, `p->pBt=pBt`, btree.c:2685-2824);
     /// it holds nothing until [`Self::enter`].
     pub fn attach(slot: Arc<SharedSlot>) -> Self {
-        Self { shared: None, slot: Some(slot), sharable: true, locked: false, want_to_lock: 0 }
+        Self { shared: None, slot: Some(slot), sharable: true, locked: false, want_to_lock: 0, closed: false }
+    }
+
+    /// The sharing part of `sqlite3BtreeOpen` (btree.c:2622-2824): looks for a `BtShared` on
+    /// `key` (the full path name, or the name of an in-memory database) and the VFS `vfs_name`
+    /// in the process-wide list. `already_connected` says whether the connection already has a
+    /// handle on that `BtShared` (btree.c:2668-2678: `SQLITE_CONSTRAINT`). When none exists,
+    /// `open` creates it and it is added to the list with `nRef=1` (btree.c:2776-2790).
+    pub fn open_sharable(
+        key: String,
+        vfs_name: &str,
+        already_connected: impl Fn(&Arc<SharedSlot>) -> bool,
+        open: impl FnOnce() -> Result<BtShared>,
+    ) -> Result<Self> {
+        let _open = SHARED_CACHE_OPEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let list = SHARED_CACHE_LIST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for slot in list.iter() {
+                if slot.key == key && slot.vfs_name == vfs_name {
+                    if already_connected(slot) {
+                        return Err(SqliteError::new(ErrorCode::Constraint, "constraint failed"));
+                    }
+                    slot.n_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(Self::attach(Arc::clone(slot)));
+                }
+            }
+        }
+        let slot = SharedSlot::with_key(open()?, key);
+        // btree.c:2776-2790: a new BtShared goes to the head of the list
+        SHARED_CACHE_LIST.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(0, Arc::clone(&slot));
+        Ok(Self::attach(slot))
+    }
+
+    /// `sqlite3BtreeOpen` of a named file with `SQLITE_OPEN_SHAREDCACHE` (btree.c:2622-2790).
+    pub fn open_with_options_sharing(
+        vfs: Arc<dyn Vfs>,
+        path: &Path,
+        flags: OpenFlags,
+        options: PagerOpenOptions,
+        already_connected: impl Fn(&Arc<SharedSlot>) -> bool,
+    ) -> Result<Self> {
+        let key = vfs.full_pathname(path)?.to_string_lossy().into_owned();
+        let vfs_name = vfs.name().to_owned();
+        Self::open_sharable(key, &vfs_name, already_connected, move || {
+            BtShared::open_with_options(vfs, Some(path), flags, options)
+        })
+    }
+
+    /// The registry entry of a sharable handle.
+    pub fn shared_slot(&self) -> Option<&Arc<SharedSlot>> {
+        self.slot.as_ref()
+    }
+
+    /// `sqlite3BtreeEnterAll` over the sharable handles of one connection (btmutex.c:200-222):
+    /// locks in ascending slot order, which is what `btreeLockCarefully`'s release and
+    /// re-acquire of the later `BtShared` mutexes achieves (btmutex.c:98-120).
+    pub fn enter_all(handles: &mut [&mut Btree]) {
+        handles.sort_by_key(|h| h.slot.as_ref().map_or(0, |s| s.id));
+        for handle in handles.iter_mut() {
+            handle.enter();
+        }
+    }
+
+    /// `sqlite3BtreeLeaveAll` (btmutex.c:209-222).
+    pub fn leave_all(handles: &mut [&mut Btree]) {
+        for handle in handles.iter_mut() {
+            handle.leave();
+        }
+    }
+
+    /// `sqlite3BtreeClose` (btree.c:2984-3010): a private handle closes its `BtShared`; a
+    /// sharable one closes it only when it was the last reference (`removeFromSharingList`).
+    #[doc(hidden)]
+    pub fn close_with_wal_checkpoint(&mut self, checkpoint: bool) -> Result<()> {
+        if !self.sharable {
+            return self.shared_mut().close_with_wal_checkpoint(checkpoint);
+        }
+        let Some(slot) = self.slot.clone() else { return Ok(()) };
+        if self.closed {
+            return Ok(());
+        }
+        self.enter();
+        let result = if remove_from_sharing_list(&slot) {
+            self.shared_mut().close_with_wal_checkpoint(checkpoint)
+        } else {
+            Ok(())
+        };
+        self.closed = true;
+        self.leave();
+        result
+    }
+
+    pub fn close(&mut self) -> Result<()> {
+        self.close_with_wal_checkpoint(true)
     }
 
     /// `sqlite3BtreeSharable` (btree.c:11674).
@@ -595,6 +751,24 @@ impl Btree {
 
     pub fn new(pager: Pager) -> Self {
         Self::from_shared(BtShared::new(pager))
+    }
+}
+
+impl Drop for Btree {
+    /// A sharable handle that was not closed still gives its reference back
+    /// (`removeFromSharingList`, btree.c:2866-2900).
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            if self.locked
+                && let Some(shared) = self.shared.take()
+            {
+                slot.unlock(shared);
+                self.locked = false;
+            }
+            if !self.closed {
+                remove_from_sharing_list(&slot);
+            }
+        }
     }
 }
 

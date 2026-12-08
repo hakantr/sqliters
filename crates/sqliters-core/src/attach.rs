@@ -116,19 +116,31 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
             ..PagerOpenOptions::default()
         };
         let nofollow = if ctx.inner.db_set.open_nofollow { OpenFlags::NOFOLLOW } else { OpenFlags(0) };
+        // attach.c:203 `flags = db->openFlags`, then sqlite3ParseUri (`cache=`); the sharing
+        // lookup of sqlite3BtreeOpen (btree.c:2622-2678), `SQLITE_CONSTRAINT` when this
+        // connection already uses that BtShared.
+        let share = crate::share_requested(ctx.inner.db_set.open_cache_flags, parsed.cache_shared);
+        let connected = |slot: &Arc<sqliters_btree::SharedSlot>| {
+            ctx.inner.db_set.slots().iter().any(|s| {
+                s.btree.as_ref().and_then(|bt| bt.shared_slot()).is_some_and(|other| Arc::ptr_eq(other, slot))
+            })
+        };
+        let sharing: Option<&dyn Fn(&Arc<sqliters_btree::SharedSlot>) -> bool> =
+            if share { Some(&connected) } else { None };
         if parsed.readonly {
             parsed.open_named_btree(
                 vfs,
                 &full_path,
                 OpenFlags::READONLY | OpenFlags::MAIN_DB | nofollow,
                 opts,
+                sharing,
             )
         } else {
             let mut primary_flags = OpenFlags::READWRITE | OpenFlags::MAIN_DB | nofollow;
             if parsed.create_if_missing {
                 primary_flags = primary_flags | OpenFlags::CREATE;
             }
-            match parsed.open_named_btree(Arc::clone(&vfs), &full_path, primary_flags, opts) {
+            match parsed.open_named_btree(Arc::clone(&vfs), &full_path, primary_flags, opts, sharing) {
                 Ok(bt) => Ok(bt),
                 Err(e)
                     if !parsed.explicit_mode
@@ -139,6 +151,7 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
                         &full_path,
                         OpenFlags::READONLY | OpenFlags::MAIN_DB | nofollow,
                         opts,
+                        sharing,
                     )
                 }
                 Err(e) => Err(e),
@@ -159,6 +172,9 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
         }
     };
 
+    // the new handle joins the connection's entered handles (`sqlite3BtreeEnterAll` of the
+    // ATTACH statement, attach.c:260-273); the session leaves it with the others
+    new_bt.enter();
     new_bt.set_interrupt_flag(Some(Arc::clone(ctx.inner.db_set.interrupt_flag())));
     new_bt.set_writable_schema(ctx.inner.writable_schema);
     // `attach.c:240`: a newly attached database inherits the secure-delete mode of `main`.
