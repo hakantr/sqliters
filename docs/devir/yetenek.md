@@ -124,3 +124,27 @@ dusmeli. (Kendi calisma kopyamda denemek icin pager lib.rs'i duzenleme izni redd
 
 ## 2. Su anki durum
 Kod commitli (4 commit). Dogrulama kosulari asagida.
+
+## 3. Dogrulama sonuclari (tur 2)
+- `ddc07939` walfault'un asil kokeni: `ObservedShmBackend::map_region` her erisimde test VFS'e xShmMap bildiriyordu
+  (16384 satirlik eklemede 69854 cagri; C'de her bolge icin bir kez, 6 cagri: wal.c apWiData onbellegi). Bu yuzden
+  walfault-5'in hata dongusu (do_one_faultsim_test, malloc_common.tcl:371-403) sonsuza yakin yineliyordu; debug
+  ikilisinde 3000 sn ve release'te 1500 sn zaman asimi. Simdi release: 9 sn, 2203/2210 gecer.
+  Kalan 7 dusen: walfault-9-full.27/.28, walfault-9-ioerr-persistent.45/.49, walfault-9-ioerr-transient.48,
+  walfault-13.2-cantopen-transient.1, walfault-14-cantopen-transient.1. Toplam alt test 2210; C 6369 (taban-c).
+  Fark ayirma noktalarindan (xShmLock/xShmMap/xShmOpen olay sayisi) gelebilir; incelenmedi. SIRADAKI IS: bu iki
+  farki kapat (walfault-9, 13.2, 14 ve sayi eslemesi).
+- Tam Tcl kosusu `ref-y-full` (debug ikilisi, walfault-3000 sn zaman asimi dahil; `ddc07939` oncesi):
+  1544 dosya, tam gecen 1243 (r43: 1244). r43 ile fark listesi `report.py compare koord-r43 ref-y-full`. Yeni
+  gorunur dosyalar (onceden bos/atlanan, simdi kosuyor): altermalloc, attachmalloc, fkey_malloc, mallocB/D/H/I,
+  pagerfault, tempfault, vacuum3, vtab_err, tkt-313723c356 vb. (malloc/pcache bulgulari, bkz. Kapsam bulgulari).
+  Yeni dusenler: init.test (init_wrapper_* komutlari yok; dongu 200035 hata), thread3 (nTotalBusy), fts3cov/fts3expr
+  (C 7161/659 alt test; bizde 572/133), malloc9, malloc6, sort2 10/10 (C 10), select7 24 (C 24), e_fkey 930 (C 930),
+  ioerr 10777 (C 10884). Bunlar bu turda incelenmedi; `debug` yetenegiyle ilgili degil (debug yalniz 5 dosyayi etkiler).
+- CLI betikleri: 27/27 d28 ile ayni (durum ve sayilar).
+- `cargo test --workspace`: r43'e gore yeni dusen yalniz dort manifest denetimi
+  (phase4/5/6/7 gate_..._manifest_audit): triggerA sarmalayicisi `#[ignore]` oldugu icin "18 aktif suite" 17 cikiyor.
+  Pager duzeltmesiyle triggerA acilinca kapanir. Digerleri r43 ile ayni (65 dusen = 61 + bu dort).
+- misc7: 1141 -> 1035 alt test (C 1197); nedeni bulunmadi (misc7-1-misuse atlama yalniz 1'ini aciklar).
+- Calistirilmayanlar: `ddc07939` sonrasi tam Tcl kosusu ve cargo kosusu; walfault tam dosyasi C ile alt test sayisi
+  esitligi; stmtvtab ve unix-excl heap shm.
