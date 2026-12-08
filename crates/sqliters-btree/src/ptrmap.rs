@@ -5,7 +5,7 @@ use sqliters_pager::{AutoVacuumMode, DB_HEADER_SIZE, TransactionState};
 use sqliters_types::{ErrorCode, Pgno, Result, SqliteError, get_varint, get_varint_i64};
 
 use crate::page::{BtreePageType, ParsedPage, PayloadBounds, raw_cell_offset, raw_page_header};
-use crate::{AllocMode, Btree};
+use crate::{AllocMode, BtShared};
 
 /// Entry type stored in byte `0` of each 5-byte pointer-map record (`btreeInt.h:664-668`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +85,7 @@ pub fn ptrmap_offset(ptrmap_pgno: Pgno, key_pgno: Pgno, usable_size: u32) -> Res
     Ok(off as usize)
 }
 
-impl Btree {
+impl BtShared {
     /// Writes `(e_type, parent)` into the pointer-map slot for `key` (`ptrmapPut`, `btree.c:1087`).
     /// Leaves the pointer-map page clean if the stored entry already matches `(e_type, parent)`.
     pub fn ptrmap_put(&mut self, key: Pgno, e_type: PtrmapType, parent: Pgno) -> Result<()> {
@@ -648,13 +648,13 @@ mod tests {
         name: &str,
         page_size: u32,
         mode: AutoVacuumMode,
-    ) -> Btree {
+    ) -> BtShared {
         let opts = PagerOpenOptions {
             default_page_size: page_size,
             lock_geometry: Some(vfs.lock_geometry()),
             ..PagerOpenOptions::default()
         };
-        let mut bt = Btree::open_with_options(
+        let mut bt = BtShared::open_with_options(
             vfs,
             Some(Path::new(name)),
             OpenFlags::READWRITE | OpenFlags::CREATE,
@@ -1089,7 +1089,7 @@ mod tests {
     }
 
     struct PopulatedFixture {
-        bt: Btree,
+        bt: BtShared,
         t_root: Pgno,
         idx_root: Pgno,
         rows: Vec<(i64, Vec<u8>)>,
@@ -1107,7 +1107,7 @@ mod tests {
             lock_geometry: Some(vfs.lock_geometry()),
             ..PagerOpenOptions::default()
         };
-        let mut bt = Btree::open_with_options(
+        let mut bt = BtShared::open_with_options(
             vfs,
             Some(Path::new(name)),
             OpenFlags::READWRITE | OpenFlags::CREATE,
@@ -1255,7 +1255,7 @@ mod tests {
             src.close().unwrap();
 
             // Reopen `dst` from scratch to verify persisted Page 1 header and all B-trees.
-            let mut reopened = Btree::open_with_options(
+            let mut reopened = BtShared::open_with_options(
                 vfs.clone(),
                 Some(Path::new(&dst_name)),
                 OpenFlags::READWRITE,
@@ -1327,7 +1327,7 @@ mod tests {
         assert_eq!(wal_dst.scan_table(wal_t).unwrap(), wal_rows);
         wal_dst.close().unwrap();
 
-        let mut mem_dst = Btree::open_in_memory().unwrap();
+        let mut mem_dst = BtShared::open_in_memory().unwrap();
         mem_dst.begin_write().unwrap();
         let mem_t = mem_dst.create_table().unwrap();
         mem_dst
@@ -1429,7 +1429,7 @@ mod tests {
 
         // Open a fresh `Btree` on `crashed.db`: `begin_read()` MUST play back `crashed.db-journal`
         // in the OLD 4096-byte geometry and restore every single page and row!
-        let mut recovered = Btree::open_with_options(
+        let mut recovered = BtShared::open_with_options(
             vfs.clone(),
             Some(Path::new("crashed.db")),
             OpenFlags::READWRITE,

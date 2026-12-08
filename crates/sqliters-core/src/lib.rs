@@ -2898,7 +2898,7 @@ impl ConnectionInner {
             let Some(tx_state) = self.db_set.slots()[idx]
                 .btree
                 .as_ref()
-                .map(Btree::transaction_state)
+                .map(|b| b.transaction_state())
             else {
                 continue;
             };
@@ -8131,7 +8131,7 @@ impl Connection {
             .slots()
             .iter()
             .filter_map(|s| s.btree.as_ref())
-            .map(Btree::open_cursor_count)
+            .map(|b| b.open_cursor_count())
             .sum())
     }
 

@@ -19,7 +19,7 @@
 use sqliters_pager::PageSource;
 use sqliters_types::{Pgno, Result};
 
-use crate::Btree;
+use crate::BtShared;
 
 /// `BTCURSOR_MAX_DEPTH`.
 const VC_MAX_DEPTH: usize = 20;
@@ -79,7 +79,7 @@ pub const VC_READ: u8 = 1;
 /// A second read cursor on the same b-tree (constraint checks, foreign keys, sub-queries).
 pub const VC_READ2: u8 = 2;
 
-impl Btree {
+impl BtShared {
     /// Takes a reference on page `pgno` (`sqlite3PagerGet` / `getAndInitPage`).
     #[inline]
     pub(crate) fn pin(&mut self, pgno: Pgno) -> Result<()> {

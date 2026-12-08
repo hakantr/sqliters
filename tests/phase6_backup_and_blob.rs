@@ -269,18 +269,18 @@ fn backup_leaf_dirty_page_tracking_and_restart_on_rollback_or_external_write() {
     assert!(rem_after_4 > 0);
 
     // 1. Same-connection committed write to an early row (on a page `< i_next`):
-    // `BackupTracker::dirty_pages` records the modified page without requiring a full restart,
-    // and the next `step` re-copies the dirty page and advances!
+    // The commit writes the page, and `sqlite3BackupUpdate()` (pager.c:4579) copies it to the
+    // destination at once because it is below `iNext`; the next `step` advances!
     src.execute("UPDATE items SET tag = 'updated_on_src_1' WHERE id = 1;")
         .unwrap();
     assert_eq!(bkp.step(2).unwrap(), BackupStepResult::More);
 
-    // 2. Same-connection write followed by `ROLLBACK` sets `needs_restart = true`:
+    // 2. Same-connection write followed by `ROLLBACK` restarts the backup (`sqlite3BackupRestart`, `iNext = 1`):
     src.execute("BEGIN; UPDATE items SET tag = 'rolled_back' WHERE id = 2; ROLLBACK;")
         .unwrap();
     assert_eq!(bkp.step(2).unwrap(), BackupStepResult::More);
 
-    // 3. Same-connection savepoint rollback also sets `needs_restart = true`:
+    // 3. Same-connection savepoint rollback also restarts the backup (`sqlite3BackupRestart`, `iNext = 1`):
     src.execute(
         "BEGIN; SAVEPOINT sp; UPDATE items SET tag = 'sp_rolled_back' WHERE id = 3; ROLLBACK TO sp; COMMIT;",
     )

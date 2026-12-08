@@ -306,6 +306,7 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 - [ ] F4.6 `rbu`.
 - [ ] F4.7 Planlayıcı ve SQL seçenekleri: `update-delete-limit`, `ordered-set-aggregates`, `null-trim`, `sorter-references`, `cursor-hints`, `costmult`, `qpsg`, `column-used-mask`, `hidden-columns`, `offset-sql-func`, `unknown-sql-function`, `normalize`, `column-metadata` (vtab), `stmt-scanstatus`, `tuning`.
 - [ ] F4.8 Depolama ve eşzamanlılık: `snapshot`, `shared-cache` + `unlock-notify`, `setlk-timeout`, `atomic-write`/`batch-atomic-write`, `memory-management`, `oversize-cell-check`, `uri-00-error`, `filestat`/`walstat`, `sorter-mmap`, `corrupt-pgno`, `locking-style`.
+  - Paylaşımlı önbellek (2026-12-08): C'nin varsayılan derlemesinde var (SQLITE_OMIT_SHARED_CACHE tanımsız), ~45 test dosyası buna bağlı. Envanter ve D1-D6 planı `docs/tasarim/shared-cache.md` (R45). D1 `BtShared`/`Btree` tutamacı/`SharedSlot`, btmutex.c enter/leave: R48 (`7860feb9`). D2-D3 (açılışta paylaşım, `cache=shared`, tablo kilitleri): R50. D4 (şema paylaşımı) eski `schema.rs` yükleyicisinin kalkmasına bağlı. `unlock-notify` C testfixture'ında kapalı (unlock_notify 0).
 - [ ] F4.9 Tanı: `debug` (`vdbe_trace`, `parser_trace`, iddialar), `api-armor`, `treetrace`/`wheretrace`/`iotrace`/`sqllog`.
 - [ ] F4.10 `vec1` (trunk'taki vektör uzantısı).
 - [ ] F4.11 testfixture'a gömülü `ext/misc` uzantıları; sıra, onları kullanan test dosyası sayısına göre. `cksumvfs` öncelikli (C açığı).

@@ -159,8 +159,30 @@ Port'ta `bcs` (btcursor.rs) ve `vcursors` (pins.rs) bağlantıya aitti; ortak `B
 5. `read_uncommitted` (C5), `saveAllCursors` bağlantılar arası (C6).
 6. `shared_cache` yeteneğini aç (`harness.rs:770` + komutlar), liste dosyalarını koştur.
 
-## E. Bu turun durumu
+## E. Durum
 
-Bu turda yalnızca bu envanter ve tasarım yazıldı; uygulama adımları (D1-D6) yapılmadı. `shared_cache` yeteneği KAPALI, hiçbir test dosyası
-değişmedi. Neden: D1 (bağlantıya özel durumun `Btree`'den ayrılması ve `DbSlot.btree`'nin ~313 kullanımının enter/leave'e bağlanması) pager/btree/core'un üçünü birden etkiliyor; bağlam bütçesi
-bu işe yetmediği için yarım bırakmak yerine tasarım kapalı envanterle teslim edildi. Ayrıntılı devir: `docs/devir/btree-esit.md` → "20. tur".
+### D1 (22. tur): tür ayrımı YAPILDI, enter/leave noktaları D2'de
+
+Tasarım koda karşı yeniden denetlendi; değişiklik: ayrım "alanları iki yapıya taşıma" değil, C'nin kendi ayrımıdır.
+C'de `BtShared` zaten pager, sayfa önbelleği, imleç listesi (`pCursor`), `inTransaction`, `pLock`, `pWriter`, `btsFlags`,
+şema ve `pTmpSpace`'i taşır; `Btree` yalnız `sharable`, `locked`, `wantToLock`, `pNext/pPrev`, `lock`, `inTrans`, `hasIncrblobCur`
+tutar. Bu yüzden port'taki imleç tabloları (`bcs`, `vcursors`, `cursor_slots`) `BtShared`'te KALIR (C'de de öyle; `BtCursor.pBtree` sahibi gösterir,
+sahip alanı C6'da eklenir) ve eski "bağlantıya özel durumu ayır" işi yalnızca şu kadardır:
+- `sqliters_btree::BtShared` = eski `Btree` yapısı, yöntemleri değişmedi (btree.c/btreeInt.h `BtShared`);
+- `sqliters_btree::Btree` = C `Btree` tutamacı: `shared: Option<BtShared>` (ödünç alınmış), `slot: Option<Arc<SharedSlot>>`, `sharable`, `locked`, `want_to_lock`;
+  `Deref/DerefMut` ile `BtShared`'e açılır, böylece bağlantı tarafındaki ~313 `.btree` kullanımı değişmedi (özel tutamaç `BtShared`'e sahiptir, `enter/leave` işlemsizdir: btmutex.c:118);
+- `SharedSlot` = kayıt girdisi (`BtShared` + `nRef`, `Mutex<Option<BtShared>>` + `Condvar`), `lock/try_lock/unlock` = `lockBtreeMutex/btreeLockCarefully/unlockBtreeMutex` (btmutex.c:27-120);
+  `Btree::enter/leave/holds_mutex` = `sqlite3BtreeEnter/Leave/HoldsMutex` (btmutex.c:105-182), birim testi `shared_slot_tests`.
+Tek bağlantıda hiçbir tutamaç `sharable` değildir; davranış değişmedi.
+
+D2'nin ilk işi: `Btree::enter/leave` çağrı noktalarını C'nin `EnterAll/LeaveAll/EnterCursor` yerlerine koymak. Bir sharable tutamaç
+`leave` ettiğinde `Deref` çağrısı panikler (C'de `sqlite3BtreeHoldsMutex` assert'i); bu yüzden her bağlantı API girişi (step, prepare, close, rollback,
+checkpoint, blob_open) `enter_all`/`leave_all` ile çevrelenmeli ve `enter_all` btmutex.c:200-222'deki sırayla (`db->aDb` sırası, `BtShared`
+kimliğine göre artan) kilitlemelidir (deadlock önleme: `btreeLockCarefully`'nin "büyük adresli olanları bırak, bekle, yeniden al" adımı).
+
+### D4 önkoşulu: şema iki yerde
+
+Eski yükleyici (`crates/sqliters-core/src/schema.rs`, `Schema`) hâlâ codegen'in `init_parse`i/`SchemaCache`i (`DatabaseSet.c_schema_cache`) ile yan yana
+yaşıyor; şema iki yerde tutuluyor. C4 (`BtShared.pSchema`, btree.c:11488) tek bir şema nesnesini paylaştırır. Bu yüzden D4, `schema.rs` yükleyicisinin
+kaldırılmasına bağlıdır (codegen/core işi; bu turda YAPILMADI): şema tek yerde (C'nin `Schema`sı) olmadan iki ayrı kopyayı `BtShared`'e taşımak
+"durum iki yerde" kuralını bozar. D4'ten önce `schema.rs`'in kalan çağıranları (`Schema::load*`, `parse_created_table`, `reload_stat1`, `insert_schema_*`) kaldırılmalıdır.

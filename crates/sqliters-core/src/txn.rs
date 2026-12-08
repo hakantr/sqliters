@@ -205,7 +205,7 @@ pub(crate) fn commit_all_databases(
                 && bt.transaction_state() == TransactionState::Write
                 && let Err(e) = ctx
                     .inner.busy_policy
-                    .retry_btree(bt, Btree::acquire_exclusive_lock)
+                    .retry_btree(bt, |b| b.acquire_exclusive_lock())
             {
                 return Err(pager_commit_failure(ctx, e));
             }
@@ -244,11 +244,11 @@ pub(crate) fn commit_all_databases(
     }
 
     let two_phase_res = {
-        let mut bt_refs: Vec<&mut Btree> = ctx
+        let mut bt_refs: Vec<&mut sqliters_btree::BtShared> = ctx
             .inner.db_set
             .slots_mut()
             .iter_mut()
-            .filter_map(|s| s.btree.as_mut())
+            .filter_map(|s| s.btree.as_mut().map(Btree::shared_mut))
             .collect();
         commit_btrees_two_phase(
             vfs.as_ref(),

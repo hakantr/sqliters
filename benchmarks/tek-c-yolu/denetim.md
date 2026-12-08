@@ -532,3 +532,7 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 - Sınıflar: eşit 1273, bilinçli sapma 2, kapsam eksik 84, fark 185; 1107 dosya C ile tam eşit (d28: 1105). d27'ye göre 75 iyi, 14 kötü (faultsim toplamları ve fuzzerfault); d28'e göre 18 iyi, 7 kötü.
 - d28'e göre iyi: backup_ioerr 68505 → 81376 (= C), fts5interrupt 438 (= C), capi3c 288 → 291/292, ioerr 10862, misc7 1137/1141, pagerfault, temptrigfault, dokuz fts5fault* toplamı. Kötü: fts5fault4/B/H, rtree3 (1364 → 1362), vacuum3 (3010 → 3006), walfault (366 → 365) faultsim toplamları (hepsi geçiyor; C'nin çok altında, kapsam eksik); fuzzerfault 60 → 59/75: yeni düşen `fuzzerfault-2-oom-transient.2` bilinen 15 düşüşle aynı sınıf (fuzzer kurucusunun `sqlite3_mprintf` iletisi port'ta bütçe noktası değil, C'de NULL dönünce "vtable constructor failed").
 - `cargo test` 61 (d28'in 62'si eksi sürüm özeti testi). CLI: misc001 2 → 1 hata, gerisi aynı.
+
+### Birleştirme doğrulaması: `btree-esit` R48 (`7ee580ea`)
+
+- Tam Tcl koşusu `r48-7ee580e` (JOBS=5, TIMEOUT=3000): d29 ile her dosyada aynı (eşit 1273, tam eşit 1107). Tam `cargo test` 61, d29'un adları. CLI d29 ile aynı. Birleştirildi.
