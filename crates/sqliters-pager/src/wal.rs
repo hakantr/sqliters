@@ -1169,30 +1169,26 @@ impl Wal {
             let sz_frame = (WAL_FRAME_HDRSIZE as u64) + u64::from(self.sz_page);
             let mut offset = wal_frame_offset(self.hdr.mx_frame + 1, self.sz_page);
             let mut running_cksum = self.hdr.frame_cksum;
-            let mut frame_hdr = [0u8; WAL_FRAME_HDRSIZE];
-            let mut page_buf = vec![0u8; self.sz_page as usize];
+            let mut frame_buf = vec![0u8; sz_frame as usize];
 
             while offset + sz_frame <= sz_wal {
-                let n1 = match wal_fd.read_at(&mut frame_hdr, offset) {
+                // walBeginShmUnreliable (wal.c:3123-3140): "rc = sqlite3OsRead(pWal->pWalFd,
+                // aFrame, szFrame, iOffset)": the frame is read at once
+                let n = match wal_fd.read_at(&mut frame_buf, offset) {
                     Ok(n) => n,
                     Err(e) => {
                         self.discard_unreliable_heap_index(changed)?;
                         return Err(e);
                     }
                 };
-                let n2 = match wal_fd.read_at(&mut page_buf, offset + (WAL_FRAME_HDRSIZE as u64)) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        self.discard_unreliable_heap_index(changed)?;
-                        return Err(e);
-                    }
-                };
-                if n1 < WAL_FRAME_HDRSIZE || n2 < page_buf.len() {
+                if n < frame_buf.len() {
                     break;
                 }
+                let (frame_hdr, page_buf) = frame_buf.split_at(WAL_FRAME_HDRSIZE);
+                let frame_hdr: &[u8; WAL_FRAME_HDRSIZE] = frame_hdr.try_into().expect("frame header");
                 let Some((_pgno, n_truncate, next_cksum)) = wal_decode_frame(
-                    &frame_hdr,
-                    &page_buf,
+                    frame_hdr,
+                    page_buf,
                     self.hdr.salt,
                     self.hdr.big_end_cksum != 0,
                     running_cksum,
@@ -2054,27 +2050,30 @@ impl Wal {
         {
             return Err(no_memory());
         }
-        let mut page_buf = Vec::new();
-        page_buf.try_reserve_exact(page_len).map_err(|_| no_memory())?;
-        page_buf.resize(page_len, 0);
+        // wal.c:1546 `aFrame`: one buffer for the frame header and its page
+        let mut frame_buf = Vec::new();
+        frame_buf.try_reserve_exact(WAL_FRAME_HDRSIZE + page_len).map_err(|_| no_memory())?;
+        frame_buf.resize(WAL_FRAME_HDRSIZE + page_len, 0);
 
         let mut candidate_pgnos: Vec<Pgno> = Vec::with_capacity(i_last_frame as usize);
-        let mut frame_hdr = [0u8; WAL_FRAME_HDRSIZE];
 
         for i_frame in 1..=i_last_frame {
             let offset = wal_frame_offset(i_frame, sz_page);
-            let n1 = wal_fd.read_at(&mut frame_hdr, offset)?;
-            let n2 = wal_fd.read_at(&mut page_buf, offset + (WAL_FRAME_HDRSIZE as u64))?;
-            if n1 < WAL_FRAME_HDRSIZE || n2 < page_buf.len() {
+            // wal.c:1544 "rc = sqlite3OsRead(pWal->pWalFd, aFrame, szFrame, iOffset)": one read
+            // of the whole frame
+            let n = wal_fd.read_at(&mut frame_buf, offset)?;
+            if n < frame_buf.len() {
                 return Err(SqliteError::with_extended(
                     extended::SQLITE_IOERR_SHORT_READ,
                     format!("short read scanning WAL frame {i_frame} during recovery"),
                 ));
             }
+            let (frame_hdr, page_buf) = frame_buf.split_at(WAL_FRAME_HDRSIZE);
+            let frame_hdr: &[u8; WAL_FRAME_HDRSIZE] = frame_hdr.try_into().expect("frame header");
 
             let Some((pgno, n_truncate, next_cksum)) = wal_decode_frame(
-                &frame_hdr,
-                &page_buf,
+                frame_hdr,
+                page_buf,
                 file_hdr.salt,
                 file_hdr.big_end_cksum,
                 running_cksum,
