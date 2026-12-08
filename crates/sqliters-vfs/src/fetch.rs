@@ -7,6 +7,8 @@ use sqliters_types::{ErrorCode, Result, SqliteError, extended};
 
 #[derive(Default)]
 pub(crate) struct FetchState {
+    /// `pFd->zPath`, for the log line of a failed `mmap()`.
+    path: String,
     limit: i64,
     chunk_size: u64,
     mapping: Option<sys::unix::ReadMapping>,
@@ -21,6 +23,10 @@ fn lock(state: &Mutex<FetchState>) -> Result<MutexGuard<'_, FetchState>> {
 }
 
 impl FetchState {
+    pub(crate) fn new(path: String) -> Self {
+        Self { path, ..Self::default() }
+    }
+
     fn map(&mut self, file: &File, size_hint: Option<u64>) -> Result<()> {
         debug_assert_eq!(self.outstanding, 0);
         let file_size = match size_hint {
@@ -35,12 +41,17 @@ impl FetchState {
         };
         let size = file_size.min(self.limit as u64);
         if size != 0 {
-            self.mapping = sys::unix::ReadMapping::map(file, size as usize);
-            if self.mapping.is_none() {
-                // unixRemapfile: mapping failure is not a read error. Disable
-                // subsequent mapping attempts and let the pager use xRead.
-                self.limit = 0;
-            }
+            self.mapping = match sys::unix::ReadMapping::map(file, size as usize) {
+                Ok(m) => Some(m),
+                Err(err) => {
+                    // unixRemapfile (os_unix.c:5650): "unixLogError(SQLITE_OK, zErr,
+                    // pFd->zPath); pFd->mmapSizeMax = 0;" - mapping failure is not a read
+                    // error. Disable subsequent mapping attempts and let the pager use xRead.
+                    crate::unix_log_error(0, "mmap", &self.path, 5650, &err);
+                    self.limit = 0;
+                    None
+                }
+            };
         }
         self.usable_len = self.mapping.as_ref().map_or(0, |m| m.len() as u64);
         Ok(())

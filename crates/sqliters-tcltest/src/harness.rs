@@ -466,6 +466,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
         "sqlite3_bind_parameter_index",
     ),
     ("sqlite3_clear_bindings", "sqlite3_clear_bindings"),
+    ("sqlite3_transfer_bindings", "sqlite3_transfer_bindings"),
     ("sqlite3_reset", "sqlite3_reset"),
     ("sqlite3_finalize", "sqlite3_finalize"),
     (
@@ -519,6 +520,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_memdebug_fail", "sqlite3_memdebug_fail"),
     ("sqlite3_memdebug_pending", "sqlite3_memdebug_pending"),
     ("sqlite3BitvecBuiltinTest", "sqlite3BitvecBuiltinTest"),
+    ("test_syscall", "test_syscall"),
     ("sqlite3_memdebug_malloc_count", "sqlite3_memdebug_malloc_count"),
     ("sqlite3_shutdown", "sqlite3_shutdown"),
     ("sqlite3_initialize", "sqlite3_initialize"),
@@ -750,7 +752,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("codec", false),
     ("columnmetadata", false),
     ("default_autovacuum", false),
-    ("deprecated", false),
+    ("deprecated", true),
     ("deserialize", true),
     ("empty_result_callbacks", false),
     ("geopoly", true),
@@ -2118,6 +2120,29 @@ impl SqliteTestHost {
             .and_then(|name| self.named_vfs.get(name))
             .map(|vfs| vfs.clone() as Arc<dyn Vfs>)
             .unwrap_or_else(|| Arc::clone(&self.disk_vfs))
+    }
+
+    /// `sqlite3_vfs_find(zName)` for the unix VFS family of os_unix.c:8526-8536: "unix" is the
+    /// default disk VFS, "unix-none", "unix-dotfile" and "unix-excl" differ in locking style.
+    fn unix_family_vfs(&self, name: &str) -> Option<Arc<dyn Vfs>> {
+        let style = match name {
+            "unix" => return Some(Arc::clone(&self.disk_vfs)),
+            "unix-none" => sqliters_vfs::UnixLockStyle::None,
+            "unix-dotfile" => sqliters_vfs::UnixLockStyle::Dotfile,
+            "unix-excl" => sqliters_vfs::UnixLockStyle::Excl,
+            _ => return None,
+        };
+        Some(Arc::new(HarnessVfs {
+            inner: OsVfs::with_lock_geometry(self.lock_geometry).with_lock_style(style),
+            counters: Arc::clone(&self.vfs_counters),
+            clock_seconds: Arc::clone(&self.clock_seconds),
+            test_name: None,
+            io_version: 3,
+            script: None,
+            wal_index_vfs: None,
+            device: None,
+            max_pathname: 512,
+        }))
     }
 
     pub(crate) fn clock_seconds(&self) -> i32 {
@@ -4042,7 +4067,7 @@ fn dispatch_host_builtin(
                 let name = args.first().map(String::as_str).or_else(|| h.vfs_order.first().map(String::as_str));
                 match name {
                     Some(n) if h.named_vfs.contains_key(n) => Some(h.named_vfs[n].clone() as Arc<dyn Vfs>),
-                    Some(n) if h.vfs_order.iter().any(|v| v == n) => Some(Arc::clone(&h.disk_vfs)),
+                    Some(n) if h.vfs_order.iter().any(|v| v == n) => Some(h.unix_family_vfs(n).unwrap_or_else(|| Arc::clone(&h.disk_vfs))),
                     _ => None,
                 }
             };
@@ -4243,8 +4268,10 @@ fn dispatch_host_builtin(
         "sqlite3_bind_text16" => cmd_bind_text16(host, args),
         "sqlite3_bind_parameter_count" => cmd_bind_param_count(host, args),
         "sqlite3_bind_parameter_name" => cmd_bind_param_name(host, args),
+        "test_syscall" => cmd_test_syscall(host, args),
         "sqlite3_bind_parameter_index" => cmd_bind_param_index(host, args),
         "sqlite3_clear_bindings" => cmd_clear_bindings(host, args),
+        "sqlite3_transfer_bindings" => cmd_transfer_bindings(host, args),
         "sqlite3_reset" => cmd_stmt_reset(host, interp, args, None),
         "sqlite3_finalize" => cmd_stmt_finalize(host, interp, args, None),
         "sqlite3_test_control_pending_byte" | "test_control_pending_byte" => {
@@ -5196,6 +5223,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         let vfs = match selected_vfs {
             None | Some("") => h.disk_vfs(),
             Some("memdb") if uri_vfs.is_some() => h.disk_vfs(),
+            Some(name) if h.unix_family_vfs(name).is_some() && cfg!(unix) => h.unix_family_vfs(name).expect("checked"),
             Some(name) if is_supported_default_vfs_name(name) => Arc::clone(&h.disk_vfs),
             Some("quota") if crate::quota::current().is_some() => {
                 crate::quota::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
@@ -7175,7 +7203,7 @@ fn cmd_quota(host: &SharedHost, cmd_name: &str, builtin: &str, args: &[String]) 
                     n => match h.named_vfs.get(n) {
                         Some(vfs) => Some(Arc::clone(vfs) as Arc<dyn Vfs>),
                         None if n == "multiplex" => crate::multiplex::current().map(|v| v as Arc<dyn Vfs>),
-                        None if h.vfs_order.iter().any(|x| x == n) => Some(Arc::clone(&h.disk_vfs)),
+                        None if h.vfs_order.iter().any(|x| x == n) => Some(h.unix_family_vfs(n).unwrap_or_else(|| Arc::clone(&h.disk_vfs))),
                         None => None,
                     },
                 };
@@ -7337,7 +7365,7 @@ fn cmd_multiplex_initialize(host: &SharedHost, cmd_name: &str, args: &[String]) 
                 "" => Some(h.disk_vfs()),
                 name => match h.named_vfs.get(name) {
                     Some(vfs) => Some(Arc::clone(vfs) as Arc<dyn Vfs>),
-                    None if h.vfs_order.iter().any(|n| n == name) => Some(Arc::clone(&h.disk_vfs)),
+                    None if h.vfs_order.iter().any(|n| n == name) => Some(h.unix_family_vfs(name).unwrap_or_else(|| Arc::clone(&h.disk_vfs))),
                     None => None,
                 },
             };
@@ -7492,6 +7520,239 @@ fn cmd_db_readonly(host: &SharedHost, args: &[String]) -> TclResult<String> {
     };
     let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
     Ok(conn.db_readonly(name).to_string())
+}
+
+/// test_syscall.c: the state of the `ts_*` wrappers (`gSyscall`) and of their `aSyscall[]`.
+#[cfg(unix)]
+mod test_syscall_state {
+    use std::sync::Mutex;
+
+    /// `aSyscall[]` of test_syscall.c:119-146: name, default errno.
+    pub(super) const CALLS: [(&str, i32); 18] = [
+        ("open", 13),
+        ("close", 0),
+        ("access", 0),
+        ("getcwd", 0),
+        ("stat", 0),
+        ("fstat", 0),
+        ("ftruncate", 5),
+        ("fcntl", 13),
+        ("read", 0),
+        ("pread", 0),
+        ("pread64", 0),
+        ("write", 0),
+        ("pwrite", 0),
+        ("pwrite64", 0),
+        ("fchmod", 0),
+        ("fallocate", 0),
+        ("mmap", 0),
+        ("mremap", 0),
+    ];
+
+    pub(super) struct Global {
+        pub persist: bool,
+        pub count: i32,
+        pub fail: i32,
+        pub pgsz: i32,
+        /// `xOrig != 0`: the wrapper of this call is installed.
+        pub installed: [bool; 18],
+        pub custom_errno: [i32; 18],
+    }
+
+    pub(super) static G: Mutex<Global> = Mutex::new(Global {
+        persist: false,
+        count: 0,
+        fail: 0,
+        pgsz: 0,
+        installed: [false; 18],
+        custom_errno: [0; 18],
+    });
+
+    pub(super) fn lock() -> std::sync::MutexGuard<'static, Global> {
+        G.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `tsIsFail()` + `tsErrno()`: `Some(errno)` when the call must fail.
+    pub(super) fn is_fail(call: usize) -> Option<i32> {
+        let mut g = lock();
+        g.count = g.count.wrapping_sub(1);
+        if g.count == 0 || (g.fail != 0 && g.persist) {
+            g.fail = g.fail.saturating_add(1);
+            return Some(g.custom_errno[call]);
+        }
+        None
+    }
+}
+
+/// test_syscall.c `test_syscall`: `fault`, `install`, `uninstall`, `reset`, `errno`,
+/// `exists`, `list`, `defaultvfs`, `pagesize`.
+#[cfg(unix)]
+fn cmd_test_syscall(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    use test_syscall_state as ts;
+    let wrong = |rest: &str| {
+        TclControl::Error(format!(
+            "wrong # args: should be \"test_syscall {rest}\""
+        ))
+    };
+    let Some(sub) = args.first() else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"test_syscall SUB-COMMAND ...\"".to_owned(),
+        ));
+    };
+    let subs = ["fault", "install", "uninstall", "reset", "errno", "exists", "list", "defaultvfs", "pagesize"];
+    let names: Vec<&str> = ts::CALLS.iter().map(|c| c.0).collect();
+    let call_index = |v: &str| tcl_index_of(v, &names, "system-call");
+    let int = |v: &String| {
+        parse_tcl_int(v.trim()).ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))
+    };
+    match tcl_index_of(sub, &subs, "sub-command")? {
+        0 => {
+            // test_syscall_fault
+            if args.len() != 1 && args.len() != 3 {
+                return Err(wrong("fault ?COUNT PERSIST?"));
+            }
+            let (mut count, mut persist) = (0i64, false);
+            if args.len() == 3 {
+                count = int(&args[1])?;
+                persist = match args[2].trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => true,
+                    "0" | "false" | "no" | "off" => false,
+                    _ => {
+                        return Err(TclControl::Error(format!(
+                            "expected boolean value but got \"{}\"",
+                            args[2]
+                        )));
+                    }
+                };
+            }
+            let mut g = ts::lock();
+            let before = g.fail;
+            g.count = count as i32;
+            g.persist = persist;
+            g.fail = 0;
+            Ok(before.to_string())
+        }
+        1 => {
+            // test_syscall_install
+            if args.len() != 2 {
+                return Err(wrong("install SYSCALL-LIST"));
+            }
+            let list = parse_list(&args[1]).map_err(TclControl::Error)?;
+            for item in &list {
+                let i = call_index(item)?;
+                let mut g = ts::lock();
+                if !g.installed[i] {
+                    g.installed[i] = true;
+                    drop(g);
+                    sqliters_vfs::set_system_call(
+                        Some(ts::CALLS[i].0),
+                        Some(std::sync::Arc::new(move || ts::is_fail(i))),
+                    );
+                    g = ts::lock();
+                }
+                g.custom_errno[i] = ts::CALLS[i].1;
+            }
+            Ok(String::new())
+        }
+        2 => {
+            // test_syscall_uninstall
+            if args.len() != 1 {
+                return Err(wrong("uninstall "));
+            }
+            let installed = ts::lock().installed;
+            for (i, on) in installed.iter().enumerate() {
+                if *on {
+                    sqliters_vfs::set_system_call(Some(ts::CALLS[i].0), None);
+                    ts::lock().installed[i] = false;
+                }
+            }
+            Ok(String::new())
+        }
+        3 => {
+            // test_syscall_reset
+            if args.len() != 1 && args.len() != 2 {
+                return Err(wrong("reset "));
+            }
+            let found = if args.len() == 1 {
+                sqliters_vfs::set_system_call(None, None);
+                ts::lock().installed = [false; 18];
+                true
+            } else {
+                let ok = sqliters_vfs::set_system_call(Some(&args[1]), None);
+                if ok && let Some(i) = ts::CALLS.iter().position(|c| c.0 == args[1]) {
+                    ts::lock().installed[i] = false;
+                }
+                ok
+            };
+            if found { Ok(String::new()) } else { Err(TclControl::Error("SQLITE_NOTFOUND".to_owned())) }
+        }
+        4 => {
+            // test_syscall_errno
+            if args.len() != 3 {
+                return Err(wrong("errno SYSCALL ERRNO"));
+            }
+            let call = call_index(&args[1])?;
+            let errnos = [
+                ("EACCES", 13), ("EINTR", 4), ("EIO", 5), ("EOVERFLOW", 75), ("ENOMEM", 12),
+                ("EAGAIN", 11), ("ETIMEDOUT", 110), ("EBUSY", 16), ("EPERM", 1), ("EDEADLK", 35),
+                ("ENOLCK", 37),
+            ];
+            let enames: Vec<&str> = errnos.iter().map(|e| e.0).collect();
+            let e = tcl_index_of(&args[2], &enames, "errno")?;
+            ts::lock().custom_errno[call] = errnos[e].1;
+            Ok(String::new())
+        }
+        5 => {
+            if args.len() != 2 {
+                return Err(wrong("exists "));
+            }
+            Ok(if sqliters_vfs::system_call_exists(&args[1]) { "1" } else { "0" }.to_owned())
+        }
+        6 => {
+            if args.len() != 1 {
+                return Err(wrong("list "));
+            }
+            let mut out = Vec::new();
+            let mut cur = sqliters_vfs::next_system_call(None);
+            while let Some(name) = cur {
+                out.push(name.to_owned());
+                cur = sqliters_vfs::next_system_call(Some(name));
+            }
+            Ok(format_list(&out))
+        }
+        7 => {
+            if args.len() != 1 {
+                return Err(wrong("defaultvfs "));
+            }
+            Ok(host.borrow().vfs_order.first().cloned().unwrap_or_default())
+        }
+        _ => {
+            // test_syscall_pagesize
+            if args.len() != 2 {
+                return Err(wrong("pagesize PGSZ"));
+            }
+            let pgsz = int(&args[1])?;
+            if pgsz < 0 {
+                sqliters_vfs::set_system_call(Some("getpagesize"), None);
+            } else {
+                if pgsz < 512 || (pgsz & (pgsz - 1)) != 0 {
+                    return Err(TclControl::Error("pgsz out of range".to_owned()));
+                }
+                ts::lock().pgsz = pgsz as i32;
+                // ts_getpagesize(): the override reports the size instead of failing
+                sqliters_vfs::set_system_call(
+                    Some("getpagesize"),
+                    Some(std::sync::Arc::new(|| Some(ts::lock().pgsz))),
+                );
+            }
+            Ok(String::new())
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn cmd_test_syscall(_host: &SharedHost, _args: &[String]) -> TclResult<String> {
+    Err(TclControl::Error("invalid command name \"test_syscall\"".to_owned()))
 }
 
 /// Tcl_GetIndexFromObj(interp, obj, TABLE, MSG, 0, &i): an exact name or unique prefix.
@@ -7691,6 +7952,7 @@ fn cmd_superlock(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> 
         let h = host.borrow();
         let vfs = match vfs_name.as_deref() {
             None => h.disk_vfs(),
+            Some(n) if h.unix_family_vfs(n).is_some() && cfg!(unix) => h.unix_family_vfs(n).expect("checked"),
             Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
             Some("apndvfs") if h.apnd_vfs.is_some() => h.apnd_vfs.clone().expect("checked"),
             Some("crash") if crate::crash::current().is_some() => {
@@ -10034,6 +10296,27 @@ fn cmd_bind_param_index(host: &SharedHost, args: &[String]) -> TclResult<String>
         _ => 0,
     };
     Ok(idx.to_string())
+}
+
+/// test1.c test_transfer_bind: `sqlite3_transfer_bindings FROM-STMT TO-STMT`.
+fn cmd_transfer_bindings(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [from_id, to_id] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_transfer_bindings FROM-STMT TO-STMT\"".to_string(),
+        ));
+    };
+    let mut h = host.borrow_mut();
+    let present = |h: &SqliteTestHost, id: &str| matches!(h.stmts.get(id), Some(StmtSlot::Present(_)));
+    if !present(&h, from_id) || !present(&h, to_id) || from_id == to_id {
+        return Err(TclControl::Error("bad statement handle".to_string()));
+    }
+    let Some(StmtSlot::Present(mut from)) = h.stmts.remove(from_id) else { unreachable!() };
+    let rc = match h.stmts.get_mut(to_id) {
+        Some(StmtSlot::Present(to)) => sqliters_core::Statement::transfer_bindings(&mut from.stmt, &mut to.stmt),
+        _ => unreachable!(),
+    };
+    h.stmts.insert(from_id.clone(), StmtSlot::Present(from));
+    Ok(rc.to_string())
 }
 
 fn cmd_clear_bindings(host: &SharedHost, args: &[String]) -> TclResult<String> {
@@ -15202,6 +15485,7 @@ fn api_open_impl(
         let mut vfs_error = None;
         let vfs = match wanted.as_deref() {
             None | Some("") | Some("memdb") => h.disk_vfs(),
+            Some(n) if h.unix_family_vfs(n).is_some() && cfg!(unix) => h.unix_family_vfs(n).expect("checked"),
             Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
             Some("crash") if crate::crash::current().is_some() => {
                 crate::crash::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
