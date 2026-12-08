@@ -520,14 +520,6 @@ impl Fts5Index {
         term: &[u8],
     ) -> Result<Option<i64>> {
         let args = || [Value::Integer(i64::from(i_segid)), Value::Blob(term.to_vec())];
-        if ctx.observes_progress()
-            && let Some(row) = ctx.observe_shadow_lookup(&self.sql_idx_next_select, &args())?
-        {
-            return Ok(row.and_then(|r| r.first().map(Value::to_integer_lossy)));
-        }
-        if let Some(hit) = ctx.shadow_wr_seek(&self.idx_tbl, i64::from(i_segid), term, false)? {
-            return Ok(hit.and_then(|r| r.get(2).map(Value::to_integer_lossy)));
-        }
         let rows = ctx.query_sql(&self.sql_idx_next_select, &args())?;
         Ok(rows
             .first()
@@ -1855,12 +1847,6 @@ impl Fts5Index {
 
     /// `fts5IndexDataVersion`: `PRAGMA data_version` of the database the table is in.
     pub(super) fn index_data_version(&mut self, ctx: &mut dyn VTabHostContext) -> Result<i64> {
-        if let Some(row) = ctx.observe_shadow_lookup(&self.sql_data_version, &[])? {
-            return Ok(row
-                .as_ref()
-                .and_then(|values| values.first())
-                .map_or(0, Value::to_integer_lossy));
-        }
         let rows = ctx.query_sql(&self.sql_data_version, &[])?;
         Ok(rows
             .first()
@@ -1889,6 +1875,26 @@ impl Fts5Index {
     /// `sqlite3Fts5IndexQuery`: opens an iterator over the rowids that match `token` (or
     /// the tokens it is a prefix of).
     pub(crate) fn query(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        token: &[u8],
+        flags: i32,
+        colset: Option<&[i32]>,
+    ) -> Result<MultiIter> {
+        match self.query_inner(ctx, token, flags, colset) {
+            Ok(mut it) => {
+                it.close_on_drop = Some(self.reader_cell());
+                Ok(it)
+            }
+            // "if( p->rc ){ fts5IterClose(pRet); pRet = 0; fts5IndexCloseReader(p); }"
+            Err(e) => {
+                self.close_reader();
+                Err(e)
+            }
+        }
+    }
+
+    fn query_inner(
         &mut self,
         ctx: &mut dyn VTabHostContext,
         token: &[u8],

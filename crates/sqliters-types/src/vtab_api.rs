@@ -334,29 +334,6 @@ pub trait VTabHostContext {
         path.to_path_buf()
     }
 
-    fn observes_progress(&self) -> bool {
-        false
-    }
-
-    /// Run a module's ordinary lookup to its first row when progress is observed.
-    /// The outer `None` leaves execution to the module's direct lookup.
-    fn observe_shadow_lookup(
-        &mut self,
-        _sql: &str,
-        _params: &[Value],
-    ) -> Result<Option<Option<Vec<Value>>>> {
-        Ok(None)
-    }
-
-    /// Observe a storage scan that collects the candidate rows for an outer write.
-    /// `None` leaves execution to the module's usual scan.
-    fn observe_shadow_write_scan(
-        &mut self,
-        _sql: &str,
-        _params: &[Value],
-    ) -> Result<Option<Vec<Vec<Value>>>> {
-        Ok(None)
-    }
     /// Executes ordinary SQL in the transaction currently being synchronized by xSync.
     #[doc(hidden)]
     fn execute_sync_sql(&mut self, _sql: &str, _params: &[Value]) -> Result<Vec<Vec<Value>>> {
@@ -423,49 +400,43 @@ pub trait VTabHostContext {
     /// Uses `SQLITE_PREPARE_NO_VTAB` semantics for counted SQL in this callback.
     fn restrict_counted_sql_to_ordinary_tables(&mut self) {}
 
-    /// Reads the bytes of the blob (or text) stored in column `col_idx` of row `rowid` of a
-    /// rowid shadow table into `out` (cleared first) — one row lookup, like
-    /// `sqlite3_blob_reopen` + `sqlite3_blob_read` of the whole value. `false`: no such row,
-    /// or the value is neither a blob nor text. `hint`: see [`ShadowHint`] (one per table,
-    /// kept by the caller).
-    fn shadow_blob_get(
+    /// `sqlite3_blob_open(db, zDb, zTable, zColumn, iRow, wrFlag, &pBlob)` on this table's
+    /// schema (vdbeblob.c:121-363): the handle runs vdbeblob.c's program on the connection.
+    /// The handle is dropped where C closes it with `sqlite3_blob_close()` of a read-only
+    /// handle; [`Self::blob_close`] closes it at once.
+    fn blob_open(
         &mut self,
-        shadow_table: &str,
-        _hint: &mut ShadowHint,
-        rowid: i64,
-        col_idx: usize,
-        out: &mut Vec<u8>,
-    ) -> Result<bool> {
-        out.clear();
-        let Some(row) = self.shadow_get_rowid(shadow_table, rowid)? else {
-            return Ok(false);
-        };
-        Ok(match row.get(col_idx) {
-            Some(Value::Blob(b)) => {
-                out.extend_from_slice(b);
-                true
-            }
-            Some(Value::Text(s)) => {
-                out.extend_from_slice(s.as_bytes());
-                true
-            }
-            _ => false,
-        })
+        _table: &str,
+        _column: &str,
+        _rowid: i64,
+        _write: bool,
+    ) -> Result<ModuleBlob> {
+        Err(SqliteError::misuse("no blob access here"))
     }
 
-    /// One seek on a `WITHOUT ROWID` shadow table whose primary key is its first two
-    /// columns: the row with the largest second key column `<= k1` (`le`), or the smallest
-    /// one `> k1` (`!le`), among the rows whose first key column equals `k0` — what
-    /// `SELECT * FROM t WHERE c0=? AND c1<=? ORDER BY c1 DESC LIMIT 1` (or `c1>? ORDER BY c1
-    /// ASC LIMIT 1`) returns. `Ok(None)`: the host has no such path, the caller runs the SQL.
-    fn shadow_wr_seek(
-        &mut self,
-        _shadow_table: &str,
-        _k0: i64,
-        _k1: &[u8],
-        _le: bool,
-    ) -> Result<Option<Option<Vec<Value>>>> {
-        Ok(None)
+    /// `sqlite3_blob_reopen(pBlob, iRow)`.
+    fn blob_reopen(&mut self, _blob: &mut ModuleBlob, _rowid: i64) -> Result<()> {
+        Err(SqliteError::misuse("no blob access here"))
+    }
+
+    /// `sqlite3_blob_bytes(pBlob)`.
+    fn blob_bytes(&self, _blob: &ModuleBlob) -> usize {
+        0
+    }
+
+    /// `sqlite3_blob_read(pBlob, z, n, iOffset)`.
+    fn blob_read(&mut self, _blob: &mut ModuleBlob, _buf: &mut [u8], _offset: usize) -> Result<()> {
+        Err(SqliteError::misuse("no blob access here"))
+    }
+
+    /// `sqlite3_blob_write(pBlob, z, n, iOffset)`.
+    fn blob_write(&mut self, _blob: &mut ModuleBlob, _data: &[u8], _offset: usize) -> Result<()> {
+        Err(SqliteError::misuse("no blob access here"))
+    }
+
+    /// `sqlite3_blob_close(pBlob)`.
+    fn blob_close(&mut self, _blob: ModuleBlob) -> Result<()> {
+        Ok(())
     }
 
     /// Point-reads a single row by `rowid` from a standard rowid shadow table in `self.db_name()`.
@@ -622,33 +593,6 @@ pub trait VTabHostContext {
         Ok(ShadowBlobRead::Size(bytes.len()))
     }
 
-    /// `sqlite3_blob_open(db, zDb, shadow_table, <column col_idx>, rowid, 1)` followed by
-    /// `sqlite3_blob_write(pBlob, data, data.len(), offset)` and `sqlite3_blob_close`: the
-    /// bytes of the stored value are overwritten where they are. It is not a statement, so
-    /// nothing is counted. Returns `false` when there is no such row or the value is not a
-    /// blob / text of at least `offset + data.len()` bytes.
-    fn shadow_blob_write(
-        &mut self,
-        shadow_table: &str,
-        _hint: &mut ShadowHint,
-        rowid: i64,
-        col_idx: usize,
-        offset: usize,
-        data: &[u8],
-    ) -> Result<bool> {
-        let Some(mut row) = self.shadow_get_rowid(shadow_table, rowid)? else {
-            return Ok(false);
-        };
-        match row.get_mut(col_idx) {
-            Some(Value::Blob(b)) if b.len() >= offset + data.len() => {
-                b[offset..offset + data.len()].copy_from_slice(data);
-            }
-            _ => return Ok(false),
-        }
-        self.shadow_put_rowid(shadow_table, rowid, &row, true)?;
-        Ok(true)
-    }
-
     /// `SELECT <column col_idx> FROM shadow_table WHERE rowid = ?1` read with
     /// `sqlite3_column_int64`: `None` when there is no such row.
     fn shadow_int_read(
@@ -760,6 +704,15 @@ pub trait VTabHostContext {
         let sql = format!("DELETE FROM {db_q}.{tbl_q} WHERE rowid = ?1");
         self.execute_sql_counted(&sql, &[Value::Integer(rowid)])?;
         Ok(())
+    }
+}
+
+/// An open `sqlite3_blob` of a module; the core owns what is inside.
+pub struct ModuleBlob(pub Box<dyn std::any::Any + Send>);
+
+impl std::fmt::Debug for ModuleBlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ModuleBlob")
     }
 }
 

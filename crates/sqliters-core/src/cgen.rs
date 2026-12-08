@@ -1632,40 +1632,6 @@ fn c_prepare_impl(
     (r, tail, host.schema_loaded.get())
 }
 
-/// Compile a nested statement over an ordinary shadow table. For writes the
-/// caller has also verified the storage shape, triggers, and foreign keys.
-pub(crate) fn prepare_shadow_program(ctx: &crate::exec_ctx::ExecContext<'_>, sql: &str) -> Option<Arc<Program>> {
-    let host = CgenHost {
-        bindings: PrepareBindings::Unbound,
-        src: Source::Refs {
-            authorizer: None,
-            functions: &ctx.inner.functions,
-            collations: &ctx.inner.collations,
-            db_set: &ctx.inner.db_set,
-        },
-        busy_timeout: None,
-        wal_autocheckpoint: ctx.inner.wal_autocheckpoint_threshold,
-        default_locking_mode: i64::from(ctx.inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
-        explain_file_control: false,
-        schema_loaded: std::cell::Cell::new(false),
-        suppress_vtab_callbacks: true,
-        deferred_vtab_connect: None,
-        vtab_misses: None,
-        vtabs: std::cell::RefCell::new(Vec::new()),
-        imposters: std::cell::OnceCell::new(),
-    };
-    let mut db = Db::new(&host);
-    db.enc = ctx.encoding() as u8;
-    db.flags ^= ctx.inner.db_set.c_flags_toggled();
-    db.a_db = database_infos(&ctx.inner.db_set);
-    let PrepareResult::Program(program) = sqliters_codegen::prepare(db, sql) else { return None; };
-    let unsupported = if program.read_only {
-        sqliters_vdbe::vdbe::unsupported_reason(&program)
-    } else {
-        sqliters_vdbe::vdbe::unsupported_reason_write(&program)
-    };
-    (!program.uses_stmt_journal && unsupported.is_none()).then(|| Arc::new(*program))
-}
 
 /// The program C builds for the PRAGMA `sql` of a nested statement (pragmaVtabFilter prepares
 /// "PRAGMA ..." against the connection).

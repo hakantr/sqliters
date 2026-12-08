@@ -11,7 +11,7 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Arc, Mutex};
 
-use sqliters_types::{ErrorCode, Result, ShadowHint, SqliteError, VTabHostContext, Value};
+use sqliters_types::{ErrorCode, ModuleBlob, Result, SqliteError, VTabHostContext, Value};
 
 pub(crate) const FTS5_MAIN_PREFIX: u8 = b'0';
 const FTS5_OPT_WORK_UNIT: i32 = 1000;
@@ -1091,7 +1091,21 @@ pub(crate) struct MultiIter {
     data_src: DataSrc,
     poslist: Vec<u8>,
     token_data: Option<Box<TokenDataIter>>,
+    /// An iterator `sqlite3Fts5IndexQuery()` returned: `fts5IterClose()` closes the index's
+    /// blob handle (fts5_index.c:7342) when it is dropped.
+    close_on_drop: Option<ReaderCell>,
 }
+
+impl Drop for MultiIter {
+    fn drop(&mut self) {
+        if let Some(cell) = self.close_on_drop.take() {
+            *cell.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
+/// `Fts5Index.pReader`, shared with the iterators that close it.
+type ReaderCell = std::sync::Arc<std::sync::Mutex<Option<ModuleBlob>>>;
 
 /// `Fts5TokenDataMap`. (`i_iter` / `n_byte` are read by `sqlite3Fts5IterToken`, the
 /// xInstToken side.)
@@ -1121,12 +1135,11 @@ impl MultiIter {
         }
         let mut a_seg = Vec::with_capacity(n_slot);
         a_seg.resize_with(n_slot, SegIter::default);
-        Self {
-            n_seg: n_slot,
-            a_seg,
-            a_first: vec![CResult::default(); n_slot],
-            ..Self::default()
-        }
+        let mut mi = Self::default();
+        mi.n_seg = n_slot;
+        mi.a_seg = a_seg;
+        mi.a_first = vec![CResult::default(); n_slot];
+        mi
     }
     /// `Fts5IndexIter.pData` / `nData`: the position list (or column list) of the
     /// current entry.
@@ -1370,7 +1383,8 @@ pub(crate) struct Fts5Index {
     data_tbl: String,
     idx_tbl: String,
     config_tbl: String,
-    data_hint: ShadowHint,
+    /// `pReader`: the blob handle `fts5DataRead` keeps open on `%_data.block`.
+    p_reader: ReaderCell,
     n_work_unit: i32,
     pub(crate) hash: Option<Fts5Hash>,
     pub(crate) n_pending_data: i64,
@@ -1383,16 +1397,6 @@ pub(crate) struct Fts5Index {
     p_struct: Option<Structure>,
     /// Counts the writes to `%_data` / `%_idx`; readers that cache pages compare it.
     pub(crate) write_gen: u64,
-    /// The `%_idx` rows of segments looked up during the current flush (`term`, `pgno`
-    /// value, in term order): `fts5SegIterSeekInit` runs `SELECT pgno FROM %_idx WHERE
-    /// segid=? AND term<=? ORDER BY term DESC LIMIT 1` once per segment for every entry a
-    /// secure delete removes; the answers come from here instead of one index seek each.
-    /// Only filled while `fts5FlushOneHash` runs, and kept in step with the rows it writes.
-    idx_cache: HashMap<i32, Vec<(Vec<u8>, i64)>>,
-    idx_cache_on: bool,
-    /// Where the host found `%_data` last time (`shadow_blob_get`).
-    data_rd_hint: sqliters_types::ShadowHint,
-    sql_idx_scan: String,
     // SQL texts of the statements of `Fts5Index` (prepared lazily in C).
     sql_data_delete: String,
     sql_idx_delete: String,
@@ -1417,8 +1421,9 @@ pub(crate) struct Fts5Index {
     db_name: String,
 }
 
+/// `%Q` / `'%q'` of the SQL texts fts5_index.c builds: a single-quoted string.
 fn q_ident(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 impl Fts5Index {
@@ -1429,7 +1434,7 @@ impl Fts5Index {
             data_tbl: String::new(),
             idx_tbl: String::new(),
             config_tbl: String::new(),
-            data_hint: ShadowHint::NONE,
+            p_reader: ReaderCell::default(),
             n_work_unit: FTS5_WORK_UNIT,
             hash: None,
             n_pending_data: 0,
@@ -1440,10 +1445,6 @@ impl Fts5Index {
             flush_rc: None,
             p_struct: None,
             write_gen: 0,
-            idx_cache: HashMap::new(),
-            idx_cache_on: false,
-            data_rd_hint: sqliters_types::ShadowHint::NONE,
-            sql_idx_scan: String::new(),
             sql_data_delete: String::new(),
             sql_idx_delete: String::new(),
             sql_idx_insert: String::new(),
@@ -1472,9 +1473,8 @@ impl Fts5Index {
         self.db_name = db_name.to_owned();
         self.data_tbl = format!("{tbl_name}_data");
         self.idx_tbl = format!("{tbl_name}_idx");
-        self.data_rd_hint = sqliters_types::ShadowHint::NONE;
         self.config_tbl = format!("{tbl_name}_config");
-        self.data_hint = ShadowHint::NONE;
+        self.close_reader();
         let db_q = q_ident(db_name);
         let data_q = q_ident(&self.data_tbl);
         let idx_q = q_ident(&self.idx_tbl);
@@ -1489,9 +1489,6 @@ impl Fts5Index {
             "SELECT pgno FROM {db_q}.{idx_q} WHERE segid=? AND term>? ORDER BY term ASC LIMIT 1"
         );
         self.sql_data_version = format!("PRAGMA {db_q}.data_version");
-        self.sql_idx_scan =
-            format!("SELECT term, pgno FROM {db_q}.{idx_q} WHERE segid=? ORDER BY term");
-        self.idx_cache.clear();
         self.sql_idx_secure_delete =
             format!("DELETE FROM {db_q}.{idx_q} WHERE (segid, (pgno/2)) = (?1, ?2)");
         self.sql_idx_key_update =
@@ -1536,22 +1533,59 @@ impl Fts5Index {
     // %_data access
     // -----------------------------------------------------------------------------------
 
-    /// `fts5DataRead`.
+    pub(crate) fn reader_cell(&self) -> ReaderCell {
+        std::sync::Arc::clone(&self.p_reader)
+    }
+
+    /// `fts5IndexCloseReader`: closes the read-only blob handle, if it is open
+    /// (`sqlite3_blob_close()`; the handle's machine is halted by the next host call).
+    pub(crate) fn close_reader(&mut self) {
+        *self.p_reader.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// `fts5DataRead` (fts5_index.c:852-912): the handle `pReader` is reopened on the
+    /// requested row (`sqlite3_blob_reopen`), or opened (`sqlite3_blob_open`) when there is
+    /// none.
     fn data_read(&mut self, ctx: &mut dyn VTabHostContext, i_rowid: i64) -> Result<Data> {
         self.n_read += 1;
         sqliters_types::dtrace!("TR|f5q|rd|k={}", i_rowid);
-        let mut b = Vec::new();
-        // "All the reasons [sqlite3_blob_open] might return SQLITE_ERROR - missing table,
-        // missing row, non-blob/text in block column - indicate backing store corruption."
-        let found = match ctx.shadow_blob_get(&self.data_tbl, &mut self.data_rd_hint, i_rowid, 1, &mut b) {
-            Err(e) if e.code == ErrorCode::Error => false,
-            other => other?,
-        };
-        if found {
-            Ok(Data::from_blob(b))
-        } else {
-            Err(self.corrupt_rowid(i_rowid))
+        let mut rc: Option<SqliteError> = None;
+        let taken = self.p_reader.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut blob) = taken {
+            // "This call may return SQLITE_ABORT if there has been a savepoint rollback since
+            // it was last used. In this case a new blob handle is required."
+            match ctx.blob_reopen(&mut blob, i_rowid) {
+                Ok(()) => *self.p_reader.lock().unwrap_or_else(|e| e.into_inner()) = Some(blob),
+                Err(e) => {
+                    let _ = ctx.blob_close(blob);
+                    if e.code != ErrorCode::Abort {
+                        rc = Some(e);
+                    }
+                }
+            }
         }
+        // "If the blob handle is not open at this point, open it and seek to the requested
+        // entry."
+        let is_open = self.p_reader.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if !is_open && rc.is_none() {
+            match ctx.blob_open(&self.data_tbl, "block", i_rowid, false) {
+                Ok(blob) => *self.p_reader.lock().unwrap_or_else(|e| e.into_inner()) = Some(blob),
+                Err(e) => rc = Some(e),
+            }
+        }
+        // "If either of the sqlite3_blob_open() or sqlite3_blob_reopen() calls above returned
+        // SQLITE_ERROR, return SQLITE_CORRUPT_VTAB instead."
+        if let Some(e) = rc {
+            return Err(if e.code == ErrorCode::Error { self.corrupt_rowid(i_rowid) } else { e });
+        }
+        let mut guard = self.p_reader.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(blob) = guard.as_mut() else {
+            return Err(self.corrupt_rowid(i_rowid));
+        };
+        let n_byte = ctx.blob_bytes(blob);
+        let mut b = vec![0u8; n_byte];
+        ctx.blob_read(blob, &mut b, 0)?;
+        Ok(Data::from_blob(b))
     }
 
     /// `fts5LeafRead`.
@@ -1581,8 +1615,12 @@ impl Fts5Index {
         );
         self.stmts.prepare(IDX_STMT_WRITER, ctx, &self.sql_data_write)?;
         self.write_gen = self.write_gen.wrapping_add(1);
-        ctx.shadow_replace_blob(&self.data_tbl, &mut self.data_hint, Some(i_rowid), data)
-            .map_err(rc_only)?;
+        // sqlite3_bind_int64(pWriter, 1, iRowid); sqlite3_bind_blob(pWriter, 2, pData, nData)
+        ctx.execute_sql_counted(
+            &self.sql_data_write,
+            &[Value::Integer(i_rowid), Value::Blob(data.to_vec())],
+        )
+        .map_err(rc_only)?;
         Ok(())
     }
 
@@ -1621,7 +1659,6 @@ impl Fts5Index {
         }
         sqliters_types::dtrace!("TR|f5|d|tbl=idx segid={}", i_segid);
         self.stmts.prepare(IDX_STMT_IDX_DELETER, ctx, &self.sql_idx_delete)?;
-        self.idx_cache.remove(&i_segid);
         ctx.execute_sql_counted(&self.sql_idx_delete, &[Value::Integer(i64::from(i_segid))])
             .map_err(rc_only)?;
         Ok(())
@@ -2604,72 +2641,19 @@ impl Fts5Index {
         Ok(())
     }
 
-    /// `SELECT pgno FROM %_idx WHERE segid=? AND term<=? ORDER BY term DESC LIMIT 1`.
+    /// `SELECT pgno FROM %_idx WHERE segid=? AND term<=? ORDER BY term DESC LIMIT 1`
+    /// (`pIdxSelect`, fts5_index.c:2725-2765).
     fn idx_lookup_le(
         &mut self,
         ctx: &mut dyn VTabHostContext,
         i_segid: i32,
         term: &[u8],
     ) -> Result<Option<i64>> {
-        let observed_args = || [Value::Integer(i64::from(i_segid)), Value::Blob(term.to_vec())];
         // fts5IdxSelectStmt; the step of the cached statement reports its result code only
         self.stmts.prepare(IDX_STMT_IDX_SELECT, ctx, &self.sql_idx_select)?;
-        if ctx.observes_progress()
-            && let Some(row) = ctx.observe_shadow_lookup(&self.sql_idx_select, &observed_args())?
-        {
-            return Ok(row.and_then(|r| r.first().map(Value::to_integer_lossy)));
-        }
-        if !self.idx_cache_on {
-            // (the statement as one seek, when the host can do that)
-            if let Some(hit) = ctx.shadow_wr_seek(&self.idx_tbl, i64::from(i_segid), term, true)? {
-                return Ok(hit.and_then(|r| r.get(2).map(Value::to_integer_lossy)));
-            }
-            let rows = ctx.query_sql(&self.sql_idx_select, &observed_args()).map_err(rc_only)?;
-            return Ok(rows
-                .first()
-                .and_then(|r| r.first())
-                .map(Value::to_integer_lossy));
-        }
-        if !self.idx_cache.contains_key(&i_segid) {
-            let rows = ctx
-                .query_sql(&self.sql_idx_scan, &[Value::Integer(i64::from(i_segid))])
-                .map_err(rc_only)?;
-            let mut v: Vec<(Vec<u8>, i64)> = Vec::with_capacity(rows.len());
-            let mut all_blobs = true;
-            for mut r in rows {
-                if r.len() < 2 {
-                    continue;
-                }
-                let pg = r[1].to_integer_lossy();
-                match r.swap_remove(0) {
-                    Value::Blob(b) | Value::RawText(b) => v.push((b, pg)),
-                    _ => all_blobs = false,
-                }
-            }
-            if !all_blobs {
-                // terms of another storage class do not compare like blobs: ask the table
-                let rows = ctx
-                    .query_sql(
-                        &self.sql_idx_select,
-                        &[
-                            Value::Integer(i64::from(i_segid)),
-                            Value::Blob(term.to_vec()),
-                        ],
-                    )
-                    .map_err(rc_only)?;
-                return Ok(rows
-                    .first()
-                    .and_then(|r| r.first())
-                    .map(Value::to_integer_lossy));
-            }
-            v.sort_by(|a, b| a.0.cmp(&b.0));
-            self.idx_cache.insert(i_segid, v);
-        }
-        let Some(v) = self.idx_cache.get(&i_segid) else {
-            return Ok(None);
-        };
-        let pos = v.partition_point(|(k, _)| k.as_slice() <= term);
-        Ok(if pos > 0 { Some(v[pos - 1].1) } else { None })
+        let args = [Value::Integer(i64::from(i_segid)), Value::Blob(term.to_vec())];
+        let rows = ctx.query_sql(&self.sql_idx_select, &args).map_err(rc_only)?;
+        Ok(rows.first().and_then(|r| r.first()).map(Value::to_integer_lossy))
     }
 
     /// `fts5SegIterSeekInit`.
@@ -3149,7 +3133,6 @@ impl Fts5Index {
             ],
         )
         .map_err(rc_only)?;
-        self.idx_cache.remove(&w.i_segid);
         w.i_bt_page = 0;
         Ok(())
     }
@@ -3846,7 +3829,6 @@ impl Fts5Index {
         if i_pgno != 1 {
             sqliters_types::dtrace!("TR|f5|d|tbl=idx segid={} pgno={}", i_segid, i_pgno);
             self.stmts.prepare(IDX_STMT_DELETE_FROM_IDX, ctx, &self.sql_idx_secure_delete)?;
-            self.idx_cache.remove(&i_segid);
             ctx.execute_sql_counted(
                 &self.sql_idx_secure_delete,
                 &[
@@ -3948,7 +3930,6 @@ impl Fts5Index {
         debug_assert!(i_pgno != 1);
         sqliters_types::dtrace!("TR|f5|u|tbl=idx segid={} pgno={}", i_segid, i_pgno);
         self.stmts.prepare(IDX_STMT_IDX_KEY_UPDATE, ctx, &self.sql_idx_key_update)?;
-        self.idx_cache.remove(&i_segid);
         ctx.execute_sql_counted(
             &self.sql_idx_key_update,
             &[
@@ -3971,7 +3952,6 @@ impl Fts5Index {
     ) -> Result<()> {
         sqliters_types::dtrace!("TR|f5|u|tbl=idx-dlidx segid={} pgno={}", i_segid, i_pgno);
         self.stmts.prepare(IDX_STMT_IDX_CLEAR_DLIDX, ctx, &self.sql_idx_clear_dlidx)?;
-        self.idx_cache.remove(&i_segid);
         ctx.execute_sql_counted(
             &self.sql_idx_clear_dlidx,
             &[Value::Integer(i64::from(i_segid)), Value::Integer(i64::from(i_pgno))],
@@ -4654,11 +4634,7 @@ impl Fts5Index {
                 None => Fts5Hash::new(self.config.detail),
             };
             let entries = hash.take_sorted();
-            self.idx_cache.clear();
-            self.idx_cache_on = true;
             let res = self.flush_one_hash(ctx, &entries);
-            self.idx_cache_on = false;
-            self.idx_cache.clear();
             match res {
                 Ok(()) => {
                     drop(entries);
@@ -5055,7 +5031,10 @@ impl Fts5Index {
             self.n_pending_data,
             self.n_contentless_delete
         );
-        self.index_flush(ctx)
+        let r = self.index_flush(ctx);
+        // fts5IndexCloseReader(p)
+        self.close_reader();
+        r
     }
 
     /// `fts5IndexDiscardData`.
@@ -5072,6 +5051,7 @@ impl Fts5Index {
     /// `sqlite3Fts5IndexRollback`.
     pub(crate) fn rollback(&mut self) {
         sqliters_types::dtrace!("TR|f5|rollback|");
+        self.close_reader();
         self.discard_data();
         self.structure_invalidate();
     }
@@ -5173,52 +5153,36 @@ impl Fts5Index {
         self.data_write(ctx, FTS5_AVERAGES_ROWID, data)
     }
 
-    /// `sqlite3Fts5IndexSetCookie`: an in-place write of the first four bytes of the
-    /// structure record (`sqlite3_blob_write`; not a statement, so not counted).
+    /// `sqlite3Fts5IndexSetCookie` (fts5_index.c:8108-8113): an in-place write of the first
+    /// four bytes of the structure record (`sqlite3_blob_open(.., "block", .., 1)`,
+    /// `sqlite3_blob_write`, `sqlite3_blob_close`).
     pub(crate) fn set_cookie(&mut self, ctx: &mut dyn VTabHostContext, i_new: i32) -> Result<()> {
         sqliters_types::dtrace!("TR|f5|cookie|v={}", i_new);
         self.write_gen = self.write_gen.wrapping_add(1);
-        let ok = ctx.shadow_blob_write(
-            &self.data_tbl,
-            &mut self.data_hint,
-            FTS5_STRUCTURE_ROWID,
-            1,
-            0,
-            &(i_new as u32).to_be_bytes(),
-        )?;
-        if ok {
-            return Ok(());
-        }
-        // sqlite3_blob_open() fails with SQLITE_ERROR when the row is missing or its value is
-        // neither a blob nor text; the return code of sqlite3_blob_write() — a record shorter
-        // than the cookie — is not checked.
-        let blob_opens = ctx
-            .shadow_get_rowid(&self.data_tbl, FTS5_STRUCTURE_ROWID)?
-            .is_some_and(|row| matches!(row.get(1), Some(Value::Blob(_) | Value::Text(_) | Value::RawText(_))));
-        if blob_opens {
-            Ok(())
-        } else {
-            Err(SqliteError::new(ErrorCode::Error, "SQL logic error"))
-        }
+        let mut blob = ctx.blob_open(&self.data_tbl, "block", FTS5_STRUCTURE_ROWID, true)?;
+        // (the return code of sqlite3_blob_write() is not checked)
+        let _ = ctx.blob_write(&mut blob, &(i_new as u32).to_be_bytes(), 0);
+        ctx.blob_close(blob)
     }
 
     /// `sqlite3Fts5IndexReadCookie` (fts5_index.c:8127): reads the cookie from the first four
     /// bytes of the structure record into `pConfig->iCookie`; a missing record, a value that
     /// is not a blob / text, or one shorter than four bytes leaves it unmodified.
     pub(crate) fn read_cookie(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
-        let row = ctx.shadow_get_rowid(&self.data_tbl, FTS5_STRUCTURE_ROWID)?;
-        let bytes: Option<&[u8]> = match row.as_ref().and_then(|r| r.get(1)) {
-            Some(Value::Blob(b)) => Some(b),
-            Some(Value::Text(s)) => Some(s.as_bytes()),
-            Some(Value::RawText(b)) => Some(b),
-            _ => None,
+        let mut blob = match ctx.blob_open(&self.data_tbl, "block", FTS5_STRUCTURE_ROWID, false) {
+            Err(e) if e.code == ErrorCode::Error => return Ok(()),
+            other => other?,
         };
-        if let Some(b) = bytes
-            && b.len() >= 4
-        {
-            self.config.i_cookie = i32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        let mut result = Ok(());
+        if ctx.blob_bytes(&blob) >= 4 {
+            let mut a_cookie = [0u8; 4];
+            match ctx.blob_read(&mut blob, &mut a_cookie, 0) {
+                Ok(()) => self.config.i_cookie = i32::from_be_bytes(a_cookie),
+                Err(e) => result = Err(e),
+            }
         }
-        Ok(())
+        let _ = ctx.blob_close(blob);
+        result
     }
 
     /// `sqlite3Fts5IndexLoadConfig`.

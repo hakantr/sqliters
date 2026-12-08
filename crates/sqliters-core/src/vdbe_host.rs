@@ -3069,14 +3069,24 @@ pub(crate) fn run_vacuum_program(
     }
 }
 
-/// Step the nested shadow lookup to its first row. The storage module resets a
-/// successful lookup at SQLITE_ROW, so the read does not step through OP_Halt.
-pub(crate) fn run_shadow_row_lookup(
-    ctx: &mut ExecContext<'_>,
-    prog: Arc<Program>,
-    params: &[Value],
-) -> Result<Option<Vec<Value>>> {
-    run_shadow_query(ctx, prog, params, true).map(|mut rows| rows.pop())
+/// Runs the machine of a module's blob handle (vdbeblob.c's program) up to its next result row
+/// (`Ok(true)`) or its halt (`Ok(false)`); the steps it ran are added to the progress count.
+pub(crate) fn exec_module_blob_vm(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) -> Result<bool> {
+    let encoding = ctx.encoding();
+    let before = vm.n_vm_step;
+    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
+    let r = vm.exec(&mut host);
+    host.ctx.inner.progress.add_ops(vm.n_vm_step.wrapping_sub(before));
+    r
+}
+
+/// `sqlite3_finalize()` of a blob handle's statement: `sqlite3VdbeHalt()` closes its cursor.
+pub(crate) fn halt_module_blob_vm(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) {
+    let encoding = ctx.encoding();
+    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
+    if !vm.halted {
+        vm.halt(&mut host);
+    }
 }
 
 /// A virtual-table module runs one statement of its own on the connection (C: the module's
@@ -3108,7 +3118,7 @@ pub(crate) fn run_module_statement(
 
 /// The schemas whose cookie another connection changed are read again (sqlite3ResetOneSchema
 /// and the load of sqlite3Reprepare's prepare).
-fn reload_changed_schemas(ctx: &mut ExecContext<'_>) -> Result<()> {
+pub(crate) fn reload_changed_schemas(ctx: &mut ExecContext<'_>) -> Result<()> {
     let mut changed = false;
     for i in 0..ctx.inner.db_set.slot_count() {
         let Some(slot) = ctx.inner.db_set.slots_mut().get_mut(i) else { continue };

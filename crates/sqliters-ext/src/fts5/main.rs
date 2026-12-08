@@ -145,9 +145,6 @@ pub(super) struct CsrCore {
     /// A position-list snapshot of a row being replayed (the sorter the functions see).
     replay: Option<Sorter>,
     /// `%_docsize` of the table and where the host found it last time.
-    docsize_tbl: String,
-    docsize_hint: sqliters_types::ShadowHint,
-    docsize_buf: Vec<u8>,
     /// The subtypes of the xFilter arguments (`fts5_insttoken()`).
     arg_subtypes: Vec<u8>,
     /// The rowid the expression is on (plans MATCH / SOURCE): set whenever this cursor
@@ -265,9 +262,6 @@ impl CsrCore {
             n_inst_count: 0,
             a_inst: Vec::new(),
             replay: None,
-            docsize_tbl: String::new(),
-            docsize_hint: sqliters_types::ShadowHint::NONE,
-            docsize_buf: Vec::new(),
             arg_subtypes: Vec::new(),
             expr_rowid: 0,
             inst_readers: Vec::new(),
@@ -315,6 +309,8 @@ impl CsrCore {
         self.csrflags = 0;
         self.i_special = 0;
         self.p_aux = None;
+        // sqlite3Fts5IndexCloseReader(pTab->p.pIndex) (fts5_main.c:873)
+        self.lock_state().index.close_reader();
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, Fts5SharedState> {
@@ -757,67 +753,8 @@ impl CsrCore {
         ctx: &mut dyn VTabHostContext,
         rowid: &Value,
     ) -> Result<Option<Vec<Value>>> {
-        let n_col = self.cfg.columns.len();
-        let cfg = &self.cfg;
-        match &cfg.content_mode {
-            ContentMode::External { table, rowid_col } => {
-                let db_q = quote_ident(&self.db_name);
-                let ext_q = quote_ident(table);
-                let rid_q = quote_ident(rowid_col.as_deref().unwrap_or("rowid"));
-                let mut cols = vec![format!("T.{rid_q}")];
-                for c in &cfg.columns {
-                    cols.push(format!("T.{}", quote_ident(c)));
-                }
-                let sql = format!(
-                    "SELECT {} FROM {db_q}.{ext_q} T WHERE T.{rid_q}=?",
-                    cols.join(", ")
-                );
-                let _lock = cfg.lock_guard();
-                // fts5_storage.c:202: SQLITE_PREPARE_PERSISTENT|SQLITE_PREPARE_FROM_DDL (no NO_VTAB for LOOKUP)
-                let mut rows = ctx.query_sql_flags(&sql, std::slice::from_ref(rowid), PREPARE_FROM_DDL)?;
-                Ok(if rows.is_empty() { None } else { Some(rows.swap_remove(0)) })
-            }
-            _ => {
-                // The rowid of a rowid table: only an integer (or a value that converts
-                // to one without loss) can be equal to it.
-                let Some(rid) = rowid_value_as_integer(rowid) else {
-                    return Ok(None);
-                };
-                let shadow = {
-                    let st = self.lock_state();
-                    if cfg.has_content_table() {
-                        st.shadows.content.clone()
-                    } else {
-                        st.shadows.docsize.clone()
-                    }
-                };
-                let Some(raw) = ctx.shadow_get_rowid(&shadow, rid)? else {
-                    return Ok(None);
-                };
-                let mut row: Vec<Value> = Vec::with_capacity(1 + n_col);
-                row.push(Value::Integer(rid));
-                if cfg.content_mode != ContentMode::Contentless || cfg.unindexed_content {
-                    let mut it = raw.into_iter().skip(1);
-                    for i in 0..n_col {
-                        if cfg.content_mode == ContentMode::Normal || cfg.unindexed[i] {
-                            row.push(it.next().unwrap_or(Value::Null));
-                        } else {
-                            row.push(Value::Null);
-                        }
-                    }
-                    if cfg.content_mode == ContentMode::Normal && cfg.locale {
-                        for i in 0..n_col {
-                            if !cfg.unindexed[i] {
-                                row.push(it.next().unwrap_or(Value::Null));
-                            } else {
-                                row.push(Value::Null);
-                            }
-                        }
-                    }
-                }
-                Ok(Some(row))
-            }
-        }
+        // fts5_storage.c:202: LOOKUP is prepared with PERSISTENT|FROM_DDL
+        self.cfg.lookup_row(ctx, &self.tbl_name, rowid)
     }
 
     /// `FTS5_STMT_SCAN_ASC` / `FTS5_STMT_SCAN_DESC` with its two bindings.
@@ -826,67 +763,10 @@ impl CsrCore {
         ctx: &mut dyn VTabHostContext,
         b_desc: bool,
     ) -> Result<VecDeque<Vec<Value>>> {
-        let n_col = self.cfg.columns.len();
         let cfg = &self.cfg;
-        let db_q = quote_ident(&self.db_name);
-        let (tbl_q, rid_q, mut cols): (String, String, Vec<String>) = match &cfg.content_mode {
-            ContentMode::External { table, rowid_col } => {
-                let rid_q = quote_ident(rowid_col.as_deref().unwrap_or("rowid"));
-                let mut cols = vec![format!("T.{rid_q}")];
-                for c in &cfg.columns {
-                    cols.push(format!("T.{}", quote_ident(c)));
-                }
-                (quote_ident(table), rid_q, cols)
-            }
-            _ => {
-                let shadow = {
-                    let st = self.lock_state();
-                    if cfg.has_content_table() {
-                        st.shadows.content.clone()
-                    } else {
-                        st.shadows.docsize.clone()
-                    }
-                };
-                let mut cols = vec!["T.\"rowid\"".to_owned()];
-                if cfg.content_mode != ContentMode::Contentless || cfg.unindexed_content {
-                    for i in 0..n_col {
-                        if cfg.content_mode == ContentMode::Normal || cfg.unindexed[i] {
-                            cols.push(format!("T.c{i}"));
-                        } else {
-                            cols.push("NULL".to_owned());
-                        }
-                    }
-                }
-                (quote_ident(&shadow), "\"rowid\"".to_owned(), cols)
-            }
-        };
-        if cfg.content_mode == ContentMode::Normal && cfg.locale {
-            for i in 0..n_col {
-                if !cfg.unindexed[i] {
-                    cols.push(format!("T.l{i}"));
-                } else {
-                    cols.push("NULL".to_owned());
-                }
-            }
-        }
-        let sql = if b_desc {
-            format!(
-                "SELECT {} FROM {db_q}.{tbl_q} T WHERE T.{rid_q} <= ? AND T.{rid_q} >= ? ORDER BY T.{rid_q} DESC",
-                cols.join(", ")
-            )
-        } else {
-            format!(
-                "SELECT {} FROM {db_q}.{tbl_q} T WHERE T.{rid_q} >= ? AND T.{rid_q} <= ? ORDER BY T.{rid_q} ASC",
-                cols.join(", ")
-            )
-        };
+        let sql = cfg.scan_range_sql(&self.db_name, &self.tbl_name, b_desc).unwrap_or_default();
         let _lock = cfg.lock_guard();
         let bounds = [Value::Integer(self.i_first_rowid), Value::Integer(self.i_last_rowid)];
-        if cfg.content_mode == ContentMode::Normal && ctx.observes_progress()
-            && let Some(rows) = ctx.observe_shadow_write_scan(&sql, &bounds)?
-        {
-            return Ok(rows.into());
-        }
         // fts5_storage.c:202: SCAN_ASC / SCAN_DESC are prepared with FROM_DDL (select.c:6477).
         let rows = ctx.query_sql_flags(&sql, &bounds, PREPARE_FROM_DDL)?;
         Ok(rows.into())
@@ -1564,27 +1444,26 @@ impl CsrCore {
     /// `sqlite3Fts5StorageDocsize`.
     fn storage_docsize(&mut self, ctx: &mut dyn VTabHostContext, i_rowid: i64) -> Result<()> {
         let n_col = self.cfg.columns.len();
-        if self.docsize_tbl.is_empty() {
-            let name = self.lock_state().shadows.docsize.clone();
-            self.docsize_tbl = name;
-        }
         sqliters_types::dtrace!("TR|f5q|docsize|rowid={}", i_rowid);
-        {
+        let sql = {
             let mut guard = self.lock_state();
             let st = &mut *guard;
             st.stmts.prepare(STG_STMT_LOOKUP_DOCSIZE, ctx, &st.sql_lookup_docsize)?;
-        }
-        let mut buf = std::mem::take(&mut self.docsize_buf);
-        let found =
-            ctx.shadow_blob_get(&self.docsize_tbl, &mut self.docsize_hint, i_rowid, 1, &mut buf);
-        let found = match found {
-            Ok(f) => f,
-            Err(e) => {
-                self.docsize_buf = buf;
-                // (the step of FTS5_STMT_LOOKUP_DOCSIZE: its result code only)
-                return Err(rc_only(e));
-            }
+            st.sql_lookup_docsize.clone()
         };
+        // sqlite3_bind_int64(pLookup, 1, iRowid); sqlite3_step(pLookup) (the step of
+        // FTS5_STMT_LOOKUP_DOCSIZE: its result code only)
+        let row = ctx
+            .query_sql(&sql, &[Value::Integer(i_rowid)])
+            .map_err(rc_only)?
+            .into_iter()
+            .next();
+        let buf: Vec<u8> = match row.as_ref().and_then(|r| r.first()) {
+            Some(Value::Blob(b) | Value::RawText(b)) => b.clone(),
+            Some(Value::Text(t)) => t.as_bytes().to_vec(),
+            _ => Vec::new(),
+        };
+        let found = row.is_some();
         let mut b_corrupt = true;
         if found {
             let blob: &[u8] = &buf;
@@ -1604,7 +1483,6 @@ impl CsrCore {
                 b_corrupt = false;
             }
         }
-        self.docsize_buf = buf;
         if b_corrupt {
             return Err(corrupt_err());
         }
@@ -1912,19 +1790,6 @@ fn rc_only_keep_ext(e: SqliteError) -> SqliteError {
     rc_only(e)
 }
 
-/// The integer a value is equal to when compared with a rowid (`OP_SeekRowid` /
-/// `OP_MustBeInt` of `T.rowid=?`).
-fn rowid_value_as_integer(v: &Value) -> Option<i64> {
-    match v {
-        Value::Integer(i) => Some(*i),
-        Value::Real(f) => {
-            let i = *f as i64;
-            if (i as f64) == *f && f.is_finite() { Some(i) } else { None }
-        }
-        Value::Text(_) => numeric_integer_value(Some(v)),
-        _ => None,
-    }
-}
 
 // ---------------------------------------------------------------------------------------
 // The cursors of a connection (`Fts5Global.pCsr`, `iNextId`) and the auxiliary-function

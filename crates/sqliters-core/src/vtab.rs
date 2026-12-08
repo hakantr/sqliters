@@ -244,6 +244,9 @@ pub struct VTabRegistry {
     /// The machine of each kept program, reset and reused by the next call (C: the kept
     /// statement's `Vdbe`, `sqlite3_reset()` then `sqlite3_step()`).
     module_vms: HashMap<String, sqliters_vdbe::vdbe::Vdbe>,
+    /// The machines of the blob handles modules closed, halted by the next call that has the
+    /// connection ([`crate::module_blob`]).
+    blob_garbage: crate::module_blob::BlobGarbage,
     fts5_aux: Arc<Fts5AuxRegistry>,
     /// the tokenizers of FTS3 (`Fts3HashWrapper`), shared by fts3, fts4, fts4aux, fts3tokenize
     fts3_tokenizers: Arc<sqliters_ext::Fts3TokenizerRegistry>,
@@ -313,6 +316,10 @@ impl VTabRegistry {
     }
 
     /// The kept machine of module statement `sql` (taken; [`Self::put_module_vm`] returns it).
+    pub(crate) fn blob_garbage(&self) -> crate::module_blob::BlobGarbage {
+        Arc::clone(&self.blob_garbage)
+    }
+
     pub(crate) fn take_module_vm(&mut self, sql: &str) -> Option<sqliters_vdbe::vdbe::Vdbe> {
         self.module_vms.remove(sql)
     }
@@ -342,6 +349,7 @@ impl VTabRegistry {
             sub_sql_cache: HashMap::new(),
             module_programs: HashMap::new(),
             module_vms: HashMap::new(),
+            blob_garbage: Arc::new(std::sync::Mutex::new(Vec::new())),
             fts5_aux: Arc::clone(&fts5_aux),
             fts3_tokenizers: Arc::clone(&fts3_tokenizers),
             tx_names_scratch: Vec::new(),
@@ -1739,40 +1747,6 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         }
     }
 
-    fn observes_progress(&self) -> bool {
-        self.ctx.inner.progress.is_enabled() && !self.ctx.inner.authorizer.is_some()
-    }
-
-    fn observe_shadow_lookup(
-        &mut self,
-        sql: &str,
-        params: &[Value],
-    ) -> Result<Option<Option<Vec<Value>>>> {
-        if self.observes_progress()
-            && let Some(program) = crate::cgen::prepare_shadow_program(self.ctx, sql)
-            && program.read_only
-        {
-            return crate::vdbe_host::run_shadow_row_lookup(self.ctx, program, params).map(Some);
-        }
-        Ok(None)
-    }
-
-    fn observe_shadow_write_scan(
-        &mut self,
-        sql: &str,
-        params: &[Value],
-    ) -> Result<Option<Vec<Vec<Value>>>> {
-        let preparing_write_rows = self.ctx.stmt_tx.vtab_dml_scan
-            || self.ctx.stmt_tx.touched_write_mask != 0;
-        if preparing_write_rows && self.observes_progress()
-            && let Some(program) = crate::cgen::prepare_shadow_program(self.ctx, sql)
-            && program.read_only
-        {
-            return crate::vdbe_host::run_shadow_query(self.ctx, program, params, false).map(Some);
-        }
-        Ok(None)
-    }
-
     fn execute_sync_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
         let locked = || SqliteError::new(ErrorCode::Locked, "database table is locked");
         if !self.syncing || self.ctx.inner.authorizer.is_some() || self.ctx.inner.writable_schema {
@@ -1807,25 +1781,6 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             self.nested(r)?;
             Ok(Vec::new())
         }
-    }
-
-    fn shadow_blob_get(
-        &mut self,
-        shadow_table: &str,
-        hint: &mut sqliters_types::ShadowHint,
-        rowid: i64,
-        col_idx: usize,
-        out: &mut Vec<u8>,
-    ) -> Result<bool> {
-        crate::shadow_blob::shadow_blob_get(
-            self.ctx,
-            self.db_name,
-            shadow_table,
-            hint,
-            rowid,
-            col_idx,
-            out,
-        )
     }
 
     fn execute_sql_counted(&mut self, sql: &str, params: &[Value]) -> Result<usize> {
@@ -1868,46 +1823,47 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         slots.iter().any(|&k| k == key || k == 1)
     }
 
-    fn shadow_blob_read(
-        &mut self,
-        shadow_table: &str,
-        hint: &mut sqliters_types::ShadowHint,
-        rowid: i64,
-        col_idx: usize,
-        out: &mut [u8],
-    ) -> Result<sqliters_types::ShadowBlobRead> {
-        crate::shadow_blob::shadow_blob_read(
-            self.ctx,
-            self.db_name,
-            shadow_table,
-            hint,
-            rowid,
-            col_idx,
-            out,
-        )
+    fn blob_open(&mut self, table: &str, column: &str, rowid: i64, write: bool) -> Result<sqliters_types::ModuleBlob> {
+        if write {
+            self.refuse_write_after_corruption(false)?;
+        }
+        let r = crate::module_blob::ModuleBlob::open(self.ctx, self.db_name, table, column, rowid, write);
+        self.nested(r).map(|b| sqliters_types::ModuleBlob(Box::new(b)))
     }
 
-    fn shadow_blob_write(
-        &mut self,
-        shadow_table: &str,
-        hint: &mut sqliters_types::ShadowHint,
-        rowid: i64,
-        col_idx: usize,
-        offset: usize,
-        data: &[u8],
-    ) -> Result<bool> {
-        self.refuse_write_after_corruption(false)?;
-        let r = crate::shadow_blob::shadow_blob_write(
-            self.ctx,
-            self.db_name,
-            shadow_table,
-            hint,
-            rowid,
-            col_idx,
-            offset,
-            data,
-        );
+    fn blob_reopen(&mut self, blob: &mut sqliters_types::ModuleBlob, rowid: i64) -> Result<()> {
+        let Some(b) = blob.0.downcast_mut::<crate::module_blob::ModuleBlob>() else {
+            return Err(SqliteError::misuse("not a blob"));
+        };
+        let r = b.reopen(self.ctx, rowid);
         self.nested(r)
+    }
+
+    fn blob_bytes(&self, blob: &sqliters_types::ModuleBlob) -> usize {
+        blob.0.downcast_ref::<crate::module_blob::ModuleBlob>().map_or(0, |b| b.bytes())
+    }
+
+    fn blob_read(&mut self, blob: &mut sqliters_types::ModuleBlob, buf: &mut [u8], offset: usize) -> Result<()> {
+        let Some(b) = blob.0.downcast_mut::<crate::module_blob::ModuleBlob>() else {
+            return Err(SqliteError::misuse("not a blob"));
+        };
+        let r = b.read(self.ctx, buf, offset);
+        self.nested(r)
+    }
+
+    fn blob_write(&mut self, blob: &mut sqliters_types::ModuleBlob, data: &[u8], offset: usize) -> Result<()> {
+        let Some(b) = blob.0.downcast_mut::<crate::module_blob::ModuleBlob>() else {
+            return Err(SqliteError::misuse("not a blob"));
+        };
+        let r = b.write(self.ctx, data, offset);
+        self.nested(r)
+    }
+
+    fn blob_close(&mut self, blob: sqliters_types::ModuleBlob) -> Result<()> {
+        match blob.0.downcast::<crate::module_blob::ModuleBlob>() {
+            Ok(b) => b.close(self.ctx),
+            Err(_) => Ok(()),
+        }
     }
 
 }
