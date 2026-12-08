@@ -35,8 +35,7 @@ impl Host for TestHost {
             name: name.to_owned(),
             tbl_name: tbl.to_owned(),
             rootpage,
-            sql: sql.map(|s| s.to_owned()),
-        };
+            sql: sql.map(|s| s.to_owned()), ..Default::default() };
         vec![
             row("table", "t", "t", 2, Some("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT DEFAULT 'x', c REAL, d)")),
             row("index", "t_b", "t", 3, Some("CREATE INDEX t_b ON t(b)")),

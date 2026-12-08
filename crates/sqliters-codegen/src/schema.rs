@@ -1,16 +1,15 @@
-//! The schema adapter: C's `Table` / `Column` / `Index` objects built from the declarations
-//! the core hands over ([`TableDef`]), with the logic of `build.c` that shapes them
-//! (`sqlite3AddColumn`, `sqlite3AddPrimaryKey`, `sqlite3CreateIndex`,
+//! The schema half of `build.c`: the logic that shapes C's `Table` / `Column` / `Index` objects
+//! (`sqlite3AffinityType`, `sqlite3AddColumn`, `sqlite3AddPrimaryKey`, `sqlite3CreateIndex`,
 //! `convertToWithoutRowidTable`, `sqlite3EndTable`, `sqlite3DefaultRowEst`,
 //! `estimateTableWidth` / `estimateIndexWidth`, `recomputeColumnsNotIndexed`) and the lookup
 //! functions of `build.c` (`sqlite3FindTable`, `sqlite3LocateTable`, `sqlite3LocateTableItem`,
-//! `sqlite3PrimaryKeyIndex`, `sqlite3TableColumnToStorage`, `sqlite3KeyInfoOfIndex`, …).
+//! `sqlite3PrimaryKeyIndex`, `sqlite3TableColumnToStorage`, `sqlite3KeyInfoOfIndex`, ...).
 //!
-//! C builds these objects once, when the schema is read (`sqlite3InitOne`), by running its
-//! parser over the `CREATE` statements of `sqlite_schema` and then loading `sqlite_stat1`
-//! (`sqlite3AnalysisLoad`). The core has its own parsed schema; one adapter in the core
-//! (`sqliters-core/src/cgen.rs`) turns it into [`TableDef`]s, and this module derives
-//! everything else exactly as `build.c` does, so that the query planner sees C's numbers.
+//! C builds these objects once, when the schema is read (`sqlite3InitOne`, prepare.c), by
+//! running its parser over the `CREATE` statements of `sqlite_schema` and then loading
+//! `sqlite_stat1` (`sqlite3AnalysisLoad`); the port does the same
+//! (`build_tab::sqlite3_init_callback`), and keeps the objects
+//! between statements like `db->aDb[].pSchema` ([`crate::sqliteint::SchemaCache`]).
 
 use sqliters_vdbe::pf;
 use std::sync::Arc;

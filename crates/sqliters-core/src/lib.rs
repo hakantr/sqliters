@@ -1743,6 +1743,9 @@ pub(crate) struct ConnectionInner {
     pub(crate) deferred_fk_suspects: crate::txn::FkSuspects,
     pub(crate) schema_generation: u64,
     pub(crate) v1_expire_generation: u64,
+    /// The error of the schema-row read a prepare that only sees the connection asked for
+    /// ([`Self::c_prefetch_schema_rows`]); the statement that needs the schema takes it.
+    pub(crate) c_schema_read_err: Option<SqliteError>,
     pub(crate) advisory_expire_generation: u64,
     pub(crate) simulated_cleanup_io_error: Option<SqliteError>,
     pub(crate) panic_on_next_pending_drop: bool,
@@ -2928,6 +2931,45 @@ impl ConnectionInner {
         !hdr.text_encoding_unset && raw != self.connection_encoding as u32
     }
 
+    /// `sqlite3InitOne()` (prepare.c:392-402): the rows of `SELECT*FROM"%w".sqlite_master ORDER BY
+    /// rowid` of database `i_db`, read from its schema table b-tree in a read transaction of its
+    /// own when none is open (`openedTransaction`, prepare.c:360-368). `None`: the database has
+    /// no b-tree yet, or the read failed (the load that gates the schema has reported the error).
+    pub(crate) fn c_read_schema_rows(&mut self, i_db: usize) -> Option<Vec<sqliters_codegen::build_tab::SchemaRow>> {
+        self.c_read_schema_rows_res(i_db).ok().flatten()
+    }
+
+    /// [`Self::c_read_schema_rows`] with the error of opening the read transaction
+    /// (`sqlite3BtreeBeginTrans()` of prepare.c:362: the busy handler ran, a hot journal was
+    /// rolled back ...).
+    pub(crate) fn c_read_schema_rows_res(&mut self, i_db: usize) -> Result<Option<Vec<sqliters_codegen::build_tab::SchemaRow>>> {
+        let Some(slot) = self.db_set.slots_mut().get_mut(i_db) else { return Ok(None) };
+        let Some(bt) = slot.btree.as_mut() else { return Ok(None) };
+        let opened = bt.transaction_state() == TransactionState::Open;
+        if opened {
+            self.busy_policy.retry_btree(bt, |b| b.begin_read())?;
+        }
+        let rows = crate::db_set::DbSlot::read_schema_rows(bt);
+        // prepare.c:360-368, 410-417: "if( openedTransaction ) sqlite3BtreeCommit(pDb->pBt)"
+        if opened {
+            let _ = bt.end_read_if_unused();
+        }
+        let Ok(mut rows) = rows else { return Ok(None) };
+        // SQLITE_TESTCTRL_IMPOSTER: a table C links into its schema in memory only
+        // (sqlite3EndTable() with db->init.busy); it is no row of the schema table
+        for t in slot.schema.tables.iter().filter(|t| t.imposter != 0) {
+            rows.push(sqliters_codegen::build_tab::SchemaRow {
+                ty: "table".into(),
+                name: t.name.clone(),
+                tbl_name: t.name.clone(),
+                rootpage: t.root_pgno,
+                sql: Some(t.raw_sql.clone()),
+                ..Default::default()
+            });
+        }
+        Ok(Some(rows))
+    }
+
     fn ensure_schemas_loaded_for_prepare(&mut self, force_recheck_open: bool) -> Result<bool> {
         let mut any_changed = false;
         let slot_cnt = self.db_set.slot_count();
@@ -2963,12 +3005,16 @@ impl ConnectionInner {
                 // prepare.c sqlite3InitOne(): main sets ENC(db) until it is fixed; any other
                 // database (and main once DBFLAG_EncodingFixed is set) must use ENC(db)
                 let enc_fixed = idx != 0 || self.db_set.c_encoding_fixed();
+                let check = self.c_check_schema_load(idx);
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
                 let prev_cookie = slot.schema.schema_cookie;
                 let prev_loaded = slot.schema.loaded;
-                let load_res = slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name);
+                let load_res = match check {
+                    Err(e) => Err(e),
+                    Ok(()) => slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name),
+                };
                 let mut enc_mismatch = false;
                 if bt.pager().page_count() > 0 {
                     if !enc_fixed {
@@ -3024,12 +3070,16 @@ impl ConnectionInner {
                 if reloaded { any_changed = true; }
             } else {
                 if sets_text_encoding { self.restore_main_schema_encoding(); }
+                let check = self.c_check_schema_load(idx);
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
                 let prev_cookie = slot.schema.schema_cookie;
                 let prev_loaded = slot.schema.loaded;
-                let load_res = slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name);
+                let load_res = match check {
+                    Err(e) => Err(e),
+                    Ok(()) => slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name),
+                };
                 let callback_ran = load_res.is_err() && crate::schema::init_callback_ran();
                 // (sqlite3InitOne runs only when the schema is loaded afresh)
                 let reloaded = !prev_loaded
@@ -3068,7 +3118,63 @@ impl ConnectionInner {
             self.schema_generation += 1;
             self.v1_expire_generation += 1;
         }
+        self.c_schema_read_err = None;
+        self.c_prefetch_schema_rows();
+        if let Some(e) = self.c_schema_read_err.take() {
+            return Err(e);
+        }
         Ok(any_changed)
+    }
+
+    /// `sqlite3InitOne()` (prepare.c:392-420) for the load of C's schema of database `idx` that
+    /// is due (`DB_SchemaLoaded` is not set, prepare.c:504-520): the rows of
+    /// its schema table go through `sqlite3InitCallback()` with `InitData` set up as C does, and
+    /// the first error is C's (`corruptSchema()`, "too many schema objects"). The b-tree is in a
+    /// read transaction.
+    fn c_check_schema_load(&mut self, idx: usize) -> Result<()> {
+        let Some(slot) = self.db_set.slots().get(idx) else { return Ok(()) };
+        let Some(bt) = slot.btree.as_ref() else { return Ok(()) };
+        // (C loads its schema only while DB_SchemaLoaded is not set: the catalog the core
+        // keeps may be read again for other reasons, C's schema is not)
+        if slot.c_loaded {
+            return Ok(());
+        }
+        let mx_page = bt.pager().page_count();
+        let Some(rows) = self.c_read_schema_rows_res(idx)? else { return Ok(()) };
+        // (prepare.c:104: the callback sets DBFLAG_EncodingFixed on entry, whatever becomes of the row)
+        crate::schema::set_init_callback_ran(!rows.is_empty());
+        match cgen::run_init_check(&cgen::DbState::of_inner(self), &self.functions, &self.collations, idx, rows, 0, mx_page) {
+            None => Ok(()),
+            Some((rc, msg)) => {
+                let msg = msg.unwrap_or_else(|| ErrorCode::from_raw_primary(rc).as_str().to_owned());
+                Err(SqliteError::with_extended(rc, msg))
+            }
+        }
+    }
+
+    /// The prepares that only see the connection (`&ConnectionInner`) cannot read the schema
+    /// table themselves: the rows a load of C's schema will read (prepare.c:392) are read here
+    /// for the databases whose kept schema objects the next prepare cannot use.
+    pub(crate) fn c_prefetch_schema_rows(&mut self) {
+        for idx in 0..self.db_set.slot_count() {
+            if !self.db_set.c_rows_wanted(idx) {
+                // (rows read for a load that did not happen are not C's)
+                self.db_set.slots()[idx].c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                continue;
+            }
+            match self.c_read_schema_rows_res(idx) {
+                Ok(Some(rows)) => {
+                    if let Some(slot) = self.db_set.slots_mut().get_mut(idx) {
+                        slot.c_store_schema_rows(rows);
+                    }
+                }
+                Ok(None) => {}
+                // (the error of prepare.c:362 reaches the statement that needs the schema)
+                Err(e) => {
+                    self.c_schema_read_err.get_or_insert(e);
+                }
+            }
+        }
     }
 
     /// Returns whether a newly opened TEMP Btree had an old schema cookie in memory.
@@ -4799,6 +4905,7 @@ impl Connection {
             deferred_fk_suspects: crate::txn::FkSuspects::default(),
             schema_generation: 0,
             v1_expire_generation: 0,
+            c_schema_read_err: None,
             advisory_expire_generation: 0,
             simulated_cleanup_io_error: None,
             panic_on_next_pending_drop: false,
@@ -4959,7 +5066,7 @@ impl Connection {
         // after a literal INSERT that bypassed prepare (prepare.c:104).
         session.inner_mut().db_set.c_note_encoding_fixed();
         if let Ok((Some(st), _)) = parse_one_for_prepare(sql) {
-            let schema_use = select_schema_use_of(session.inner(), &st, sql);
+            let schema_use = select_schema_use_of(session.inner_mut(), &st, sql);
             let needs_schema = schema_use.as_ref().map_or_else(
                 || stmt_loads_schema_on_prepare(&st), |usage| usage.reads_schema,
             );
@@ -8542,10 +8649,19 @@ struct CompiledArtifacts {
     ignored_fk_parent_tables: Vec<(DatabaseId, String)>,
 }
 
-fn select_schema_use_of(inner: &ConnectionInner, stmt: &Stmt, sql: &str) -> Option<cgen::SelectSchemaUse> {
+fn select_schema_use_of(inner: &mut ConnectionInner, stmt: &Stmt, sql: &str) -> Option<cgen::SelectSchemaUse> {
     let mut body = stmt;
     while let Stmt::Explain { stmt: nested, .. } = body { body = nested; }
-    matches!(body, Stmt::Select(_)).then(|| cgen::select_schema_use(inner, sql)).flatten()
+    matches!(body, Stmt::Select(_)).then(|| {
+        // (the schema rows a load of C's schema reads, for the probe that only sees the connection)
+        inner.c_prefetch_schema_rows();
+        let usage = cgen::select_schema_use(inner, sql);
+        // (a statement that does not read the schema does not load it: sqlite3Init() is not run)
+        if usage.as_ref().is_some_and(|u| !u.reads_schema) {
+            inner.c_schema_read_err = None;
+        }
+        usage
+    }).flatten()
 }
 
 /// `Vdbe.smimask` (vdbeInt.h:523): the bind slots whose change only matters when it moves a value
@@ -11318,7 +11434,11 @@ impl Statement {
             (stmt_opt, _) => stmt_opt,
         };
 
+        inner.c_schema_read_err = None;
         let select_schema_use = stmt_opt.as_ref().and_then(|st| select_schema_use_of(inner, st, &raw_sql));
+        if let Some(e) = inner.c_schema_read_err.take() {
+            return Err(e);
+        }
         // EXPLAIN does not open TEMP. Without its Btree the PRAGMA
         // file-control fails before SQLite loads any schemas.
         let unopened_temp_pragma_explain = !inner.db_set.is_temp_open()
@@ -12598,7 +12718,11 @@ impl Statement {
                 Err(_) if cgen::is_explain(&self.raw_sql) => None,
                 Err(error) => return Err(error),
             };
+            inner.c_schema_read_err = None;
             let select_schema_use = parsed_stmt.as_ref().and_then(|st| select_schema_use_of(inner, st, &self.raw_sql));
+            if let Some(e) = inner.c_schema_read_err.take() {
+                return Err(e);
+            }
             let needs_schema = select_schema_use.as_ref().map_or_else(
                 || parsed_stmt.as_ref().is_some_and(stmt_loads_schema_on_prepare), |usage| usage.reads_schema,
             );

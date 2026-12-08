@@ -29,8 +29,7 @@ impl Host for DmlHost {
             name: name.to_owned(),
             tbl_name: tbl.to_owned(),
             rootpage,
-            sql: sql.map(str::to_owned),
-        };
+            sql: sql.map(str::to_owned), ..Default::default() };
         vec![
             row("table", "t", "t", 2, Some("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE, c)")),
             row("index", "sqlite_autoindex_t_1", "t", 3, None),

@@ -1,6 +1,6 @@
 # Tek şema deposu: eski yükleyicinin kaldırılması (envanter)
 
-Durum: ENVANTER (Faz 1 işi, adım 1a). Kod henüz taşınmadı. Bu belge, `crates/sqliters-core/src/schema.rs`
+Durum: ENVANTER (Faz 1 işi, adım 1a) ve UYGULAMA İLERLEMESİ (bkz. sonundaki "Uygulama durumu"; 25. tur). Bu belge, `crates/sqliters-core/src/schema.rs`
 (eski, motor dönemi katalog) ile codegen'in C portundaki şema nesneleri arasındaki ikiliği kapalı bir
 listeyle gösterir ve her kullanıcı için C karşılığını ve taşıma yolunu yazar.
 
@@ -81,3 +81,11 @@ gelir (schema.rs:1384 yorumu). Tek yol: hata iletisi `sqlite3_init_callback`'in 
 6. D (round 20) çift kullanımı kapatılır.
 
 Kapsam: bu, çekirdeğin yaklaşık 270 `.schema` kullanımını ve ~4400 satırlık modülü etkiler; her adım tam paket koşusu ister.
+
+
+## 4. Uygulama durumu (25. tur)
+Doğrulanan C satırları: `sqlite3InitOne` prepare.c:220; `SELECT*FROM"%w".%s %sORDER BY rowid` prepare.c:392-395 (salt okunur veritabanında `WHERE type<>'trigger'`, 395); `sqlite3_exec(db, zSql, sqlite3InitCallback, ..)` prepare.c:404; `initData.mxPage` prepare.c:388; `sqlite3Init` prepare.c:472; `sqlite3ReadSchema` prepare.c:504; `sqlite3InitCallback` prepare.c:83-170; OP_ParseSchema vdbe.c:7425-7500 (P4==0: `sqlite3SchemaClear(iDb)` + `sqlite3InitOne`, yalnız iDb).
+- Adım 1 (kısmen): `DbSlot::read_schema_rows` b-tree'den C'nin `SELECT`ini okur; `Host::schema_rows` b-tree satırlarını kullanır (bağlantıyı ödünç alan `Lent` derlemede doğrudan `ConnectionInner::c_read_schema_rows`; yalnız `&ConnectionInner` gören `Refs` yollarında `c_prefetch_schema_rows` ile önceden okunmuş tampon). Okunmuş tampon yoksa eski kataloğun uydurduğu satırlar GEÇİCİ yedek olarak kullanılır (`SQLITERS_SCHEMA_ROWS_CHECK=1` yedek ve fark sayar).
+- Adım 4 (kısmen): `SchemaEvent` günlüğü (`c_schema_log`) silindi; OP_ParseSchema/OP_Drop*/OP_LoadAnalysis/OP_Destroy değişiklikleri C'deki gibi o anda kalıcı nesnelere uygulanır (`build_tab::apply_schema_event`). Parmak izi (`catalog_fingerprint`) hâlâ eski kataloğun değişimini algılamak için duruyor: adım 5'te eski katalogla birlikte gider.
+- Adım 2/6 (kısmen): düzenli yükleme önce C portunun denetleyen yüklemesinden (`run_init_check`, `c_check_schema_load`) geçer; hata iletisi `sqlite3_init_callback`/`corruptSchema` yolundan gelir. Eski yükleyici kataloğu doldurmak için ve C portunun göstermediği kenar durumlar için ikinci kez çalışır.
+- Kalan: B ve C listeleri (eski kataloğu okuyanlar), `schema.rs`nin silinmesi.

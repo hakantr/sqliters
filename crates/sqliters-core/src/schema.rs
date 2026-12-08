@@ -879,6 +879,11 @@ thread_local! {
 
 /// True when the last schema load of this thread reached the row callback (C sets
 /// `DBFLAG_EncodingFixed` there, so a load that fails later still fixes the encoding).
+/// Records that `sqlite3InitCallback()` ran for a row of the load now ending.
+pub(crate) fn set_init_callback_ran(ran: bool) {
+    INIT_CALLBACK_RAN.with(|c| c.set(ran));
+}
+
 pub(crate) fn init_callback_ran() -> bool {
     INIT_CALLBACK_RAN.with(std::cell::Cell::get)
 }

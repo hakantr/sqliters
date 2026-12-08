@@ -804,8 +804,8 @@ pub struct TriggerPrg {
 /// schema (`DB_SchemaLoaded`); the port keeps the arenas of the generator run that loaded
 /// them and the next run starts from them while what they were loaded from is unchanged
 /// (`key`). Ids of other objects in the arenas belong to earlier statements and are unused.
-/// A change C's schema of one database took after it was loaded, as the statement that
-/// made it applied it to the objects in memory.
+/// A change C's schema of one database takes after it was loaded: the statement that makes it
+/// applies it to the kept objects ([`crate::build_tab::apply_schema_event`]).
 #[derive(Debug, Clone)]
 pub enum SchemaEvent {
     /// OP_ParseSchema with a WHERE clause: sqlite3InitCallback() for each row it selected
@@ -819,14 +819,14 @@ pub enum SchemaEvent {
     RootMoved { from: u32, to: u32 },
 }
 
-/// A position in a database's schema history: the database (an identity the host gives it
-/// for as long as it is attached), C's `iGeneration` of the schema, the number of changes
-/// noted since it was loaded, and a fingerprint of the schema rows there.
+/// Which schema of a database the kept objects are: the database (an identity the host gives
+/// it for as long as it is attached), C's generation of its schema (cleared by
+/// `sqlite3SchemaClear()`) and a fingerprint of the schema rows the connection holds (the
+/// schema was changed in a way no statement noted if it differs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaPos {
     pub database: u64,
     pub generation: u64,
-    pub n_event: usize,
     pub fingerprint: u64,
 }
 
@@ -851,6 +851,17 @@ pub struct SchemaCache {
     pub(crate) a_upsert: Vec<Upsert>,
     pub(crate) a_trigger: Vec<Trigger>,
     pub(crate) a_schema: Vec<SchemaState>,
+}
+
+impl SchemaCache {
+    /// Where the kept objects of database `i_db` stand in its schema history, if they hold
+    /// that database's loaded schema ([`Parse::adopt_schema_cache`] loads it anew otherwise).
+    pub fn position(&self, i_db: usize) -> Option<SchemaPos> {
+        if !self.a_schema.get(i_db).is_some_and(|s| s.loaded) {
+            return None;
+        }
+        self.sync.get(i_db).copied().flatten()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1370,17 +1381,18 @@ pub trait Host {
     }
     /// Keeps the schema objects of a generator run for the next one.
     fn keep_schema_cache(&self, _cache: Box<SchemaCache>) {}
-    /// The position in database `i_db`'s schema history now (see
-    /// [`Self::schema_events_since`]); `None` when the host keeps none.
+    /// Where database `i_db`'s schema stands now: C's schema of a database lives as long as it
+    /// is attached and until `sqlite3SchemaClear()` (a new generation); `None` when the host
+    /// keeps none.
     fn schema_log_position(&self, _i_db: usize) -> Option<SchemaPos> {
         None
     }
-    /// What happened to C's schema of database `i_db` since `at` (OP_ParseSchema, OP_Drop*,
-    /// OP_LoadAnalysis) and the position after it; `None` when C's schema was cleared since
-    /// (sqlite3SchemaClear: a new generation), is not loaded, or the schema rows changed in
-    /// another way.
-    fn schema_events_since(&self, _i_db: usize, _at: SchemaPos) -> Option<(SchemaPos, Vec<SchemaEvent>)> {
-        None
+    /// Whether C's schema of database `i_db` is still the one at `at` (not cleared since, and
+    /// loaded).
+    /// With `check_catalog` false the schema rows the connection holds may differ from the ones
+    /// the objects were made from (a change of C's schema is about to be applied to them).
+    fn schema_position_valid(&self, _i_db: usize, _at: SchemaPos, _check_catalog: bool) -> bool {
+        false
     }
     fn created_since_load(&self, _i_db: usize, _name: &str) -> bool {
         false
@@ -1741,6 +1753,9 @@ pub struct Parse<'a> {
     pub init_imposter_readonly: bool,
     /// The key of the schema objects this run adopted or loaded ([`SchemaCache`])
     pub schema_cache_key: Option<u64>,
+    /// The database whose kept objects a change of C's schema is applied to
+    /// ([`crate::build_tab::apply_schema_event`]).
+    pub adopt_event_db: Option<usize>,
     /// The position in each database's schema history the objects are at
     pub schema_sync: Vec<Option<SchemaPos>>,
     /// The lengths of the arenas where the schema objects end (after the last schema load or
@@ -1848,6 +1863,16 @@ pub struct Parse<'a> {
     pub pending_expmask: std::cell::Cell<u32>,
 }
 
+impl Drop for Parse<'_> {
+    /// A parse that adopted the kept schema objects gives them back when it ends: the
+    /// connection's schema is what C keeps in `db->aDb[].pSchema`, whatever statement or SQL
+    /// function used it (the objects a run itself made are cut off, see
+    /// [`Parse::release_schema_cache`]).
+    fn drop(&mut self) {
+        self.release_schema_cache();
+    }
+}
+
 impl<'a> Parse<'a> {
     pub fn new(db: Db<'a>, z_sql: &str) -> Parse<'a> {
         let err_byte_offset = db.err_byte_offset;
@@ -1944,6 +1969,7 @@ impl<'a> Parse<'a> {
             init_imposter: false,
             init_imposter_readonly: false,
             schema_cache_key: None,
+            adopt_event_db: None,
             schema_sync: Vec::new(),
             schema_arena_lens: None,
             init_az: [String::new(), String::new(), String::new()],
@@ -2051,7 +2077,7 @@ impl<'a> Parse<'a> {
     /// The key of the schema objects this run starts from or leaves ([`SchemaCache`]): C
     /// keeps its schema objects whatever the flags, limits, functions or modules of the
     /// connection become; they are cleared (a new generation of a database's schema,
-    /// [`Host::schema_events_since`]) where C clears them. The text encoding of the schema
+    /// [`Host::schema_position_valid`]) where C clears them. The text encoding of the schema
     /// is theirs.
     pub(crate) fn schema_cache_key(&self) -> u64 {
         u64::from(self.db.enc)
@@ -2108,10 +2134,9 @@ impl<'a> Parse<'a> {
                 self.a_schema.push(SchemaState::default());
                 continue;
             }
-            let events = sync.get(i).copied().flatten().and_then(|at| self.db.host.schema_events_since(i, at));
-            match events {
-                Some((at, ev)) if self.a_schema[i].loaded => {
-                    crate::build_tab::apply_schema_events(self, i, ev);
+            // (C's schema of a database is kept until it is cleared)
+            match sync.get(i).copied().flatten() {
+                Some(at) if self.a_schema[i].loaded && self.db.host.schema_position_valid(i, at, self.adopt_event_db != Some(i)) => {
                     self.schema_sync[i] = Some(at);
                 }
                 _ => self.a_schema[i] = SchemaState::default(),

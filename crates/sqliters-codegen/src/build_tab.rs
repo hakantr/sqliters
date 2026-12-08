@@ -37,6 +37,10 @@ pub struct SchemaRow {
     pub rootpage: u32,
     /// `sql`: NULL for the automatic indexes
     pub sql: Option<String>,
+    /// `argv[1]==0`: the `name` column is NULL (`corruptSchema()` names such an object "?")
+    pub name_null: bool,
+    /// `argv[3]==0`: the `rootpage` column is NULL (prepare.c:114 `corruptSchema()`)
+    pub root_null: bool,
 }
 
 /// `sqlite3DequoteToken(p)`: if the input token p is quoted, try to adjust the token to
@@ -2104,6 +2108,15 @@ pub fn declare_vtab_parse(p: &mut Parse, text: &str) -> Option<TableId> {
 ///     argv[3] = root page number for table or index. 0 for trigger or view.
 ///     argv[4] = SQL text for the CREATE statement.
 fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
+    // "if( argv[3]==0 ){ corruptSchema(pData, argv, 0); }" (prepare.c:114)
+    if row.root_null {
+        if p.init_check.is_some() {
+            corrupt_schema(p, row, None);
+        } else {
+            p.a_schema[i_db].bad.insert(row.name.to_ascii_lowercase(), "schema row without a root page");
+        }
+        return;
+    }
     let is_create = row.sql.as_deref().is_some_and(|s| {
         let b = s.as_bytes();
         b.len() >= 2 && b[0].eq_ignore_ascii_case(&b'c') && b[1].eq_ignore_ascii_case(&b'r')
@@ -2174,8 +2187,8 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
             }
         }
         p.init_i_db = p.db.init_i_db; // prepare.c:157 saved_iDb
-    } else if row.sql.as_deref().is_some_and(|s| !s.is_empty()) {
-        // corruptSchema(pData, argv, 0)
+    } else if row.name_null || row.sql.as_deref().is_some_and(|s| !s.is_empty()) {
+        // "argv[1]==0 || (argv[4]!=0 && argv[4][0]!=0)": corruptSchema(pData, argv, 0)
         if p.init_check.is_some() {
             corrupt_schema(p, row, None);
             return;
@@ -2263,8 +2276,7 @@ fn init_one(p: &mut Parse, i_db: usize) {
         name: schema_tab.to_owned(),
         tbl_name: schema_tab.to_owned(),
         rootpage: 1,
-        sql: Some("CREATE TABLE x(type text,name text,tbl_name text,rootpage int,sql text)".to_owned()),
-    };
+        sql: Some("CREATE TABLE x(type text,name text,tbl_name text,rootpage int,sql text)".to_owned()), ..Default::default() };
     sqlite3_init_callback(p, i_db, &row0);
     if too_many_schema_objects(p, i_db, crate::sqliteint::SQLITE_ERROR) {
         return;
@@ -2368,6 +2380,30 @@ fn init_one(p: &mut Parse, i_db: usize) {
         }
     }
     p.a_schema[i_db].loaded = true;
+}
+
+/// `sqlite3InitCallback()`, `sqlite3UnlinkAndDelete*()`, `sqlite3AnalysisLoad()` or
+/// `sqlite3RootPageMoved()` of a running statement (OP_ParseSchema, OP_Drop*, OP_LoadAnalysis,
+/// OP_Destroy) on the loaded schema objects of database `i_db`, which the connection keeps
+/// between statements ([`crate::sqliteint::SchemaCache`]). Returns false if there are none to
+/// change: C's schema of the database is not loaded, or a generator run holds the objects; the
+/// next load reads the change from the schema table.
+pub fn apply_schema_event(db: Db<'_>, i_db: usize, ev: crate::sqliteint::SchemaEvent) -> bool {
+    let mut p = Parse::new(db, "");
+    p.adopt_event_db = Some(i_db);
+    p.adopt_schema_cache();
+    if !p.a_schema.get(i_db).is_some_and(|s| s.loaded) {
+        return false;
+    }
+    apply_schema_events(&mut p, i_db, vec![ev]);
+    // (the objects the change made are the schema's: they are kept, as of the rows the
+    // connection holds now)
+    p.note_schema_arena_end();
+    if p.schema_sync.len() <= i_db {
+        p.schema_sync.resize(i_db + 1, None);
+    }
+    p.schema_sync[i_db] = p.db.host.schema_log_position(i_db);
+    true
 }
 
 /// The changes C made to the loaded schema of database `i_db` (see
@@ -2514,7 +2550,9 @@ fn corrupt_schema(p: &mut Parse, row: &SchemaRow, z_extra: Option<&str>) {
     } else if write_schema {
         (None, SQLITE_CORRUPT)
     } else {
-        let mut z = p.vmprintf("malformed database schema (%s)", &pf![row.name]);
+        // "const char *zObj = azObj[1] ? azObj[1] : "?";"
+        let z_obj = if row.name_null { "?" } else { row.name.as_str() };
+        let mut z = p.vmprintf("malformed database schema (%s)", &pf![z_obj]);
         if let Some(x) = z_extra.filter(|x| !x.is_empty()) {
             z = p.vmprintf("%z - %s", &pf![z, x]);
         }
@@ -2539,6 +2577,8 @@ pub fn sqlite3_init_check(
     mx_page: u32,
 ) -> Option<(i32, Option<String>)> {
     let mut p = Parse::new(db, "");
+    // (the other schemas are C's loaded ones)
+    p.adopt_schema_cache();
     let n_db = p.db.a_db.len();
     while p.a_schema.len() < n_db {
         p.a_schema.push(SchemaState::default());
@@ -2556,6 +2596,9 @@ pub fn sqlite3_init_check(
     (p.db.init_busy, p.db.init_busy_alter) = saved_busy;
     let ck = p.init_check.take().expect("checking load");
     let rc = ck.rc;
+    // (the checked load is the whole schema of `i_db` anew: the objects of this parse are not
+    // kept, the next prepare loads it again from the rows)
+    p.schema_cache_key = None;
     // "if( rc==SQLITE_OK || ((db->flags&SQLITE_NoSchemaError) && rc!=SQLITE_NOMEM) ){
     // DbSetProperty(db, iDb, DB_SchemaLoaded); rc = SQLITE_OK; }"
     if rc == SQLITE_OK || (p.db.flags & SQLITE_NoSchemaError != 0 && rc != SQLITE_NOMEM) {

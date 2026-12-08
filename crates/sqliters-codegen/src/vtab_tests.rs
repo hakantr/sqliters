@@ -33,8 +33,7 @@ impl Host for VtHost {
             name: name.to_owned(),
             tbl_name: tbl.to_owned(),
             rootpage,
-            sql: sql.map(|s| s.to_owned()),
-        };
+            sql: sql.map(|s| s.to_owned()), ..Default::default() };
         vec![
             row("table", "t", "t", 2, Some("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT DEFAULT 'x', c REAL, d)")),
             row("index", "t_b", "t", 3, Some("CREATE INDEX t_b ON t(b)")),
@@ -287,8 +286,7 @@ impl Host for VtxHost {
             name: "t".into(),
             tbl_name: "t".into(),
             rootpage: 2,
-            sql: Some("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT DEFAULT 'x', c REAL, d)".into()),
-        }]
+            sql: Some("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT DEFAULT 'x', c REAL, d)".into()), ..Default::default() }]
     }
     fn vtab_module(&self, name: &str, _lazy: bool) -> Option<VtabModule> {
         ["vtx", "vtbad"].iter().find(|m| m.eq_ignore_ascii_case(name)).map(|m| VtabModule {

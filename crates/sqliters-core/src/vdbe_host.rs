@@ -1432,6 +1432,8 @@ impl WriteHost<'_, '_> {
                     tbl_name: text(2).unwrap_or_default(),
                     rootpage: row.get(3).map(Mem::int_value).unwrap_or(0).clamp(0, i64::from(u32::MAX)) as u32,
                     sql: text(4),
+                    name_null: row.get(1).is_none_or(|m| m.to_value() == Value::Null),
+                    root_null: row.get(3).is_none_or(|m| m.to_value() == Value::Null),
                 });
             }
             Ok(())
@@ -2477,8 +2479,8 @@ impl VdbeHost for WriteHost<'_, '_> {
         for idx in slot.schema.indexes.iter_mut().filter(|i| i.root_pgno == mv.from) {
             idx.root_pgno = mv.to;
         }
-        slot.note_c_schema_event(sqliters_codegen::sqliteint::SchemaEvent::RootMoved { from: mv.from, to: mv.to });
         let inst = slot.schema_instance_id;
+        crate::cgen::c_apply_schema_event(self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::RootMoved { from: mv.from, to: mv.to });
         self.ctx.inner.db_set.update_blob_root_page(inst, mv.from, mv.to);
         Ok(mv.from)
     }
@@ -2523,9 +2525,7 @@ impl VdbeHost for WriteHost<'_, '_> {
             return Err(e);
         }
         self.note_c_schema_change(i_db, &tbl_before, false);
-        if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
-            slot.note_c_schema_event(sqliters_codegen::sqliteint::SchemaEvent::Unlink { opcode, name: name.to_owned() });
-        }
+        crate::cgen::c_apply_schema_event(self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::Unlink { opcode, name: name.to_owned() });
         self.ctx.inner.db_set.rebind_all_collations(&self.ctx.inner.collations);
         self.ctx.inner.schema_generation += 1;
         self.ctx.inner.v1_expire_generation += 1;
@@ -2594,12 +2594,15 @@ impl VdbeHost for WriteHost<'_, '_> {
         }
         self.ctx.inner.db_set.c_note_stats(true);
         // (the rows sqlite3AnalysisLoad() read, in the order it read them)
-        if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
+        let loaded_rows = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)).map(|slot| {
             let mut rows = slot.c_stat_rows.clone().unwrap_or_else(|| slot.schema.stat1_rows.clone());
             if slot.c_stat_reverse {
                 rows.reverse();
             }
-            slot.note_c_schema_event(sqliters_codegen::sqliteint::SchemaEvent::LoadAnalysis(rows));
+            rows
+        });
+        if let Some(rows) = loaded_rows {
+            crate::cgen::c_apply_schema_event(self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::LoadAnalysis(rows));
         }
         self.ctx.inner.schema_generation = self.ctx.inner.schema_generation.wrapping_add(1);
         self.ctx.inner.v1_expire_generation = self.ctx.inner.v1_expire_generation.wrapping_add(1);
@@ -2684,6 +2687,8 @@ impl VdbeHost for WriteHost<'_, '_> {
                     tbl_name: text(2).unwrap_or_default(),
                     rootpage: row.get(3).map_or(0, |m| m.int_value() as u32),
                     sql: text(4),
+                    name_null: row.get(1).is_none_or(|m| m.to_value() == Value::Null),
+                    root_null: row.get(3).is_none_or(|m| m.to_value() == Value::Null),
                 });
                 let root = row.get(3).map(Mem::int_value).unwrap_or(0);
                 // sqlite3InitCallback(): "if( sqlite3GetUInt32(argv[3], &db->init.newTnum)==0
@@ -2750,9 +2755,7 @@ impl VdbeHost for WriteHost<'_, '_> {
             return Err(e);
         }
         self.note_c_schema_change(i_db, &tbl_before, true);
-        if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
-            slot.note_c_schema_event(sqliters_codegen::sqliteint::SchemaEvent::Parse(init_rows));
-        }
+        crate::cgen::c_apply_schema_event(self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::Parse(init_rows));
         self.ctx.inner.db_set.rebind_all_collations(&self.ctx.inner.collations);
         self.ctx.inner.schema_generation += 1;
         self.ctx.inner.v1_expire_generation += 1;
