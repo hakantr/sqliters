@@ -960,3 +960,29 @@ Port (`stage_backup_raw_copy`, pager lib.rs): imajın ötesindeki eski sayfalar 
 (yalnız `pgsz_src >= pgsz_dest` iken atılırlar); `commit_phase_one`'daki `early_truncate` bloğu (günlük öncesi imajları `tx_preimages`'ten okuyup yazan) silindi: sayfalar
 `pager_write_pagelist` ile (`pager.db_size` eski, `db_size.max(page_count)`) yazılıyor. `tx_preimages` alanı ve 9 `clear()` silindi; `append_journal_page` için çekilen tampon `sp_page_buf_pool`'a geri dönüyor.
 G/Ç dizisi: önce yazılan 1..n_dest_pages sayfaları, sonra kuyruk sayfaları, aynı artan sırada (eski kod da öyleydi), ama artık günlükten imaj okumuyor; sayfalar C gibi `sqlite3PagerGet` (db okuma) + yazma.
+
+## 2. misc001.sql testcase 420 YAPILDI
+C: prepare.c:154-167 `sqlite3InitCallback`: `corruptSchema(pData, argv, sqlite3_errmsg(db))`; `sqlite3_errmsg` o satırın `sqlite3Prepare`'inin hatasıdır. C'nin ayrıştırıcısı `db->init.busy` ile çalışır ve ilk hatada durur
+(tokenize.c:662 `if( pParse->rc!=SQLITE_OK ) break`): satırın SQL'i başka bir nesne adlandırıyorsa (`CREATE TABLE junk(`, satır adı `x*/...`), `sqlite3StartTable` içindeki `sqlite3CheckObjectName`
+(build.c:1141) BOŞ iletiyi (`sqlite3ErrorMsg(pParse, "")`, "corruptSchema() will supply the error") üretir ve sözdizimi hatası ("incomplete input") hiç görülmez. gdb ile C CLI'da doğrulandı:
+`corruptSchema(zExtra="")`. Port'ta eski yükleyici (`schema.rs`, iki yer) sözdizimi paketinin hata metnini kullanıyordu. Düzeltme: `sqliters_codegen::build_tab::sqlite3_init_row_error(sql, ty, name, tbl_name)`
+(boş `Parse` + `init_parse`, yani C portunun kendi ayrıştırması) iletiyi verir; C'nin ayrıştırıcısı satırı hatasız kabul ederse eski metin yedek olarak kalır. Birim testi `build_tab::init_row_error_tests`.
+`corrupt_schema_ddl_err` boş ek metni zaten atlıyor (prepare.c:51 `zExtra[0]`).
+Doğrulama: writable_schema ile 11 değişken (table/index/view/trigger; junk/zz adları) C CLI ile bayt bayt aynı; 26 CLI betiği (`ref-s-sql1`) d28-sql ile özdeş, yalnız misc001 "2 hata"dan "1 hata"ya (testcase 610 kaldı, modul-sql alanı).
+Not: iki yükleyici (eski `schema.rs` ve codegen `build_tab` `init_parse`) hâlâ yan yana; ilk yükleme eski olanla yapılıyor (Faz 1 kalıntısı). Metin farkları bu yüzden yeniden çıkabilir; kalıcı çözüm eski yükleyicinin kaldırılması.
+
+## 3. Ortak önbellek: YALNIZ ENVANTER VE TASARIM (uygulama YAPILMADI, `shared_cache` yeteneği KAPALI)
+`docs/tasarim/shared-cache.md` (commit: aşağıda): C'deki kapalı site listesi (btree.c, btmutex.c, main.c, prepare.c, build.c, vdbe.c, vdbeaux.c, vdbeblob.c, status.c, vtab.c, test*.c), her biri port karşılığı ya da YOK,
+tasarım (BtShared/BtreeHandle ayrımı, `Mutex<Option<BtShared>>` "ödünç alma", tablo kilitleri, şema paylaşımı, imleçler) ve altı adımlık plan (D1-D6).
+Neden uygulanmadı: D1 (bağlantıya özel durum `Btree`'den ayrılmadan hiçbir paylaşım doğru çalışamaz) pager/btree/core'u birlikte değiştiriyor; yarım bırakılırsa tek bağlantılı davranış bozulur.
+Port'ta bugün hazır olanlar (yeniden yazmaya gerek yok): `OP_TableLock` üretimi (`cg/build.rs:93-96`, `cg/schema.rs:455-470`, `sqlite3TableLock` çağıranları ddl/fkey/insert/vtab'ta), `DbInfo.sharable` (yalnız debug'da true),
+`SQLITE_ReadUncommit` bayrağı ve `PRAGMA read_uncommitted`, `SQLITE_OPEN_SHAREDCACHE/PRIVATECACHE` sabitleri, `core/uri.rs:216` `cache=` doğrulaması (bayrak düşürülüyor).
+Ortak önbellek testleri (46 dosya, `grep shared_cache|sqlite3_enable_shared_cache|cache=shared|read_uncommitted`): backup5, attachmalloc, attach, dbstatus, enc3, e_uri, fts3shared, incrvacuum_ioerr, fts4merge4, incrblob2, ioerr4, ioerr5, notify1-3 (kapsam dışı),
+mutex1, sharedA, mallocAll, pagerfault, shared, shared2-4, shared6-9, sharedB, sharedlock, shared_err, pager1, pager2, pragma3, pragma4, uri, thread001/002/004/005 (kapsam dışı), tkt3793, tkt3093, tkt-f7b4edec, tkt2854, vtab_shared, temptrigger, walshared.
+Uygulayacak ajanın ilk işi: `docs/tasarim/shared-cache.md` D1; `harness.rs`'te yalnız `sqlite_options shared_cache` ve `sqlite3_enable_shared_cache`/`sqlite3_shared_cache_report` Tcl komutlarına dokunulmalı (öbür ajan `yetenek` dalıyla aynı dosyada).
+
+## Kalan işler (öncelik sırasıyla)
+1. Ortak önbellek D1-D6 (yukarıdaki belge). Büyük; ayrı bir ajan turu, kendi başına.
+2. backup_ioerr alt test toplamı C 81376, port 68505 (19. tur kapsam bulgusu): iError>12 için işlem dizisi izi. Bu turda adım 5 sonrası toplam: aşağıdaki doğrulama bölümünde.
+3. misc001.sql 610 (generate_series ORDER BY rowid DESC LIMIT): modul-sql alanı.
+4. Eski yükleyici (`schema.rs`) ile codegen `init_parse` ikiliği: ileti farklarının asıl nedeni.
