@@ -59,3 +59,68 @@ beklenen `0 ok`, alinan `{1 {disk I/O error}}`, nfail=0). Tekrar: walfault.test'
 `do_faultsim_test walfault-2 -faults shmerr-persistent -prep {faultsim_restore_and_reopen} -body {execsql {SELECT count(*) FROM x}} -test {faultsim_test_result {0 8}; faultsim_integrity_check}`.
 Muhtemel yer: WAL shm hatasi isleme (pager crate'i, bana yasak) ya da harness testvfs `shmfault`
 (harness.rs ~1147-1159). Teshis yapilamadi (gdb ptrace kapali).
+
+---
+
+# Tur 2 (ref-y, 2026-12-08)
+
+## 1. Yapilanlar
+
+| Commit | Icerik | C dosyasi/satiri |
+|---|---|---|
+| e69f095a | walfault: basarisiz xShmLock kilit acma kilit tutulu sayilmiyor | wal.c:1128, 1152 (walUnlockShared/walUnlockExclusive sonucu atar) |
+| c6981c02 | `clang_sanitize_address`: ENABLE_MISUSE yoksa 1 | test1.c:350-375 |
+| eacf9bf3 | baslangic pending byte'i C varsayilani (0x40000000) | sqliteInt.h sqlite3PendingByte, tester.tcl:102 |
+| 543d2acc | `debug` yetenegi: PRAGMA stats + DEBUG bayrak pragmalari, fpdecode(), utf8_to_utf8 | pragma.c:1363, mkpragmatab.tcl (8 pragma), func.c:3335-3372 ve 3521, test_hexio.c:306, utf.c:501 |
+
+### walfault (gorev 1)
+- Neden: walfault-2 shmerr-persistent'te testvfs xShmLock kilit acmayi (UNLOCK) basarisiz kilar. Port'ta gozlemci
+  (`ObservedShmBackend`) hatayi dondurdugu icin gercek kilit birakilmiyor, `WalShm` durumu "tutulu" kaliyordu.
+  Kapanista `close_shared` "kilitler tutuluyor" diye Busy dondurup oturumu (xShmUnmap) hic kapatmiyordu; kilit
+  surec ici tabloda sizdi ve sonraki her baglanti WAL_WRITE_LOCK'u Busy gorup `wal_try_begin_read`te sonsuz
+  yeniden denedi (futex degil, `retry_sleep_if_needed` uykusu; CPU gorunmedi). C'de walUnlock* sonucu atar.
+- Duzeltme: `crates/sqliters-vfs/src/shm/mod.rs` `ObservedShmBackend::unlock_slot` ve `update_exclusive_range`
+  (acquire=false): gozlemcinin hatasi atilir, ic kilit birakilir. (Pager crate'ine dokunulmadi.)
+- Dogrulama: kucultulmus betik (walfault.test 66-98. satirlar, `-faults shmerr-persistent`) 43/43. Tam dosya
+  sonucu icin asagida "Dogrulama".
+
+### triggerA (gorev 2): KUSUR, kapsam eksigi degil -> `#[ignore]` kaldirilmadi, duzeltme pager'da (bana yasak)
+`do_malloc_test`: `got {0 {}}` = nFail>0 (benign degil) ama deyim hatasiz bitti, yani enjekte edilen NOMEM
+**yutuluyor** (eksik ayirma noktasi olsa nFail==0 olurdu). Iki neden, ikisi `crates/sqliters-pager/src/lib.rs`te:
+1. `set_state` (satir ~1980): `self.page1_ref = self.pager_get(1, false).is_ok();` hatayi atiyor. Gecici hata bu
+   getirmede tuketiliyor, `begin_read`/lockBtree'nin (btree.c:3322) asil getirmesi sonra basarili oluyor.
+   triggerA-3 transient.1/9/16: `begin_read` (lib.rs:3917/3922, bellek ve ozel gecici veritabani yollari) ->
+   `set_state(Read)`. Oneri: bu iki yolda `set_state`i hatasiz cagirip sayfa 1'i `begin_read`in 3998. satirindaki
+   gibi hata yayarak al (ya da `set_state`ten onbellegi kaldir; C'de yok).
+2. `pcache_fetch_stress` (satir 2357) basinda `if eCreate==2 { return 0 }` (pcache.c:451) yok: eCreate==2'de
+   (temp/purgeable olmayan onbellek ya da kirli sayfa yok) ikinci `pcache1_fetch_stage2(pgno, 2)` ayirmasi
+   yeniden deneniyor ve gecici hata atlatiliyor. Pager.c:5646-5650 bu durumda NOMEM verir. triggerA-3
+   transient.3/6/18 (`pager_get_miss` <- `bc_get_and_init_page`). Bu, onceki turun "Kapsam bulgulari"ndaki
+   `pcache_fetch_stress` bulgusunun ayni kokenidir (mallocB 7, altermalloc 13 alt test). Oneri:
+   `pcache_fetch_stress` basina `if self.cache.e_create() == 2 { return Err(NoMem) }`.
+Bu iki duzeltme yapilirsa `tests/sqlite_test/triggerA.rs` `#[ignore]` kaldirilabilir; mallocB/altermalloc de
+dusmeli. (Kendi calisma kopyamda denemek icin pager lib.rs'i duzenleme izni reddedildi; denenmedi.)
+
+### Kalanlar (gorev 3)
+- `clang_sanitize_address`: C `ENABLE_MISUSE` ortam degiskeni yoksa 1 doner (test1.c:372). `run-one.sh`
+  `env -i` kullandigi icin C ve Rust'ta hep 1. Degisen dosyalar: capi3, capi3c, e_fkey, misc7, misuse, oserror,
+  select7 (misuse bolumleri atlanir). misc7 alt test sayisi bu yuzden 1141 -> 1035 oldu (C 1197; C'de
+  misc7-2/3 `c_realloc_test`/`c_collation_test` komutlari var, Rust'ta yok).
+- Pending byte: `SqliteTestHost::new` `LockGeometry::PRODUCTION` ile baslar; tester.tcl:102 0x10000 yapar.
+  Baska bagimlilik bulunmadi (tests/phase1_tcl_handle_lifecycle.rs iki durumu da denetler).
+- `debug`: acildi. autoanalyze1 17/17 (C 17/17, onceden bos), pragma 235/235 (1.15/1.16), badutf2 49 alt test
+  (C 49; eski 6 dusen: badutf2-2.1.5, 2.2.5, 3.1.5, 4.1.5-7 degismedi, badutf2-5 yeni ve gecer), fpconv1-4
+  (kucultulmus betikle; dosya yavas), bigsort debug'ta atlar (C gibi). `fpdecode` yalniz DEBUG islevidir;
+  C'nin debug derlemesindeki oteki alti DEBUG-yalniz SQL islevi (parseuri, oom, sqlite_filestat,
+  sqlite_walstat, datedebug, json_parse) port edilmedi ve tabloda yok (`tools/funcdump.c` + `-DSQLITE_DEBUG`
+  ile 182 giris; bizde 176). `PRAGMA function_list` testfixture'da C'den bu yedi eksikle ayrilir.
+  Dikkat: `builtin_funcs.rs` "uretilmis" dosyadir; `fpdecode` girisi elle eklendi (builtin_gate.rs gate eder).
+- `stmtvtab`: YAPILMADI. `sqlite_stmt` icin Connection'da canli deyim kaydi (db->pVdbe) gerekiyor; `Statement`
+  nesneleri baglanti disinda tutulan sayaclara (a_counter/write_vm_counters) sahip, vtab imlecinden okunamiyor.
+  Harness'in `sqlite3_next_stmt`i kendi tablosundan (harness.rs ~3196) cevap veriyor; core'da karsiligi yok.
+- unix-excl heap shm: YAPILMADI (os_unix.c:5034, 5139, 4686). `UnixShmNode` (vfs lib.rs ~1703) her zaman
+  `SysShmBacking` dosyasi tutuyor; `bProcessLock` icin bellekte (hShm<0) bolge dizisi, `unixShmLock` no-op ve
+  `unixIsSharingShmNode`de UNIXFILE_EXCL erken donusu gerekiyor.
+
+## 2. Su anki durum
+Kod commitli (4 commit). Dogrulama kosulari asagida.
