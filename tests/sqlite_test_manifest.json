@@ -8,8 +8,8 @@
   ],
   "summary": {
     "total_registered": 341,
-    "active": 130,
-    "ignored": 211
+    "active": 131,
+    "ignored": 210
   },
   "tests": [
     {
@@ -4998,12 +4998,10 @@
         "trigger",
         "view"
       ],
-      "external_dependencies": [
-        "do_malloc_test"
-      ],
-      "status": "ignored",
-      "ignore_reason": "57/63 subtests pass; triggerA-3 is a do_malloc_test and the port has fewer allocation points on the INSTEAD OF trigger path than C (coverage gap, docs/devir/yetenek.md)",
-      "observed_passed_subtests": 0,
+      "external_dependencies": [],
+      "status": "active",
+      "ignore_reason": null,
+      "observed_passed_subtests": 17,
       "expected_subtest_count": 17
     },
     {

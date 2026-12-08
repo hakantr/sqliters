@@ -1944,6 +1944,12 @@ impl Pager {
     /// when a transaction starts and `unlockBtreeIfUnused` gives it back when the last one
     /// ends (`sqlite3PagerUnrefPageOne`).
     fn set_state(&mut self, st: TransactionState) {
+        self.set_state_page1(st, true);
+    }
+
+    /// `set_state`; `take_page1` false leaves the page-1 reference to the caller, which
+    /// propagates a failed acquisition like `lockBtree` does (btree.c:3322).
+    fn set_state_page1(&mut self, st: TransactionState, take_page1: bool) {
         let was_open = self.state == TransactionState::Open;
         self.state = st;
         if st != TransactionState::Open {
@@ -1968,7 +1974,7 @@ impl Pager {
                     _n
                 );
             }
-        } else if was_open && !self.page1_ref && !self.closed && !self.header_probe {
+        } else if take_page1 && was_open && !self.page1_ref && !self.closed && !self.header_probe {
             self.page1_ref = self.pager_get(1, false).is_ok();
         }
     }
@@ -3872,6 +3878,21 @@ impl Pager {
         Ok(())
     }
 
+    /// `lockBtree` (btree.c:3322): the b-tree layer's reference on page 1; a failure
+    /// (NOMEM, I/O) ends the read transaction and is returned.
+    fn lock_btree_page1(&mut self) -> Result<()> {
+        if !self.page1_ref && !self.header_probe {
+            match self.pager_get(1, false) {
+                Ok(_) => self.page1_ref = true,
+                Err(e) => {
+                    self.set_state(TransactionState::Open);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Starts a read transaction (`SHARED` lock + two-phase WAL discovery + hot-journal recovery
     /// + authoritative 100-byte header validation).
     pub fn begin_read(&mut self) -> Result<()> {
@@ -3895,13 +3916,13 @@ impl Pager {
         {
             self.lock_db_file(LockLevel::Shared)?;
             self.header_loaded = true;
-            self.set_state(TransactionState::Read);
-            return Ok(());
+            self.set_state_page1(TransactionState::Read, false);
+            return self.lock_btree_page1();
         }
         if self.db_kind == DatabaseKind::PrivateTemporary && self.file.is_none() {
             self.header_loaded = true;
-            self.set_state(TransactionState::Read);
-            return Ok(());
+            self.set_state_page1(TransactionState::Read, false);
+            return self.lock_btree_page1();
         }
 
         let had_wal_before = self.wal.is_some();

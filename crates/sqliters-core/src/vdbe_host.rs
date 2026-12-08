@@ -3363,8 +3363,14 @@ fn run_module_program(
         None => Vdbe::new(prog),
     };
     vm.rewind();
+    // sqlite3_bind_text/blob (vdbeapi.c bindText): a copy that cannot be allocated is
+    // SQLITE_NOMEM from the bind call (`sqlite3ApiExit`), not a statement that runs on
+    let _ = sqliters_types::membudget::take_malloc_failed();
     for (index, value) in params.iter().enumerate() {
         vm.bind(index + 1, value);
+    }
+    if sqliters_types::membudget::take_malloc_failed() {
+        return Some(Err(SqliteError::new(ErrorCode::NoMem, "out of memory")));
     }
     let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let result = (|| -> Result<Vec<Vec<Value>>> {
