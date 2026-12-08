@@ -515,3 +515,8 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 
 - Tam Tcl koşusu `r42m-8e65843` (JOBS=5, TIMEOUT=3000): eşit 1272, sapma 2, kapsam eksik 84, fark 186; 1106 dosya C ile tam eşit. d28'e göre iyi: fts5interrupt 379 → 438 (= C) ve dokuz fts5fault* toplamı; kötü yalnız fts5fault4/B/H toplamları (601→599, 58→54, 19→17; hepsi geçiyor, faultsim).
 - Tam `cargo test`: 61 ad, koord-r41 ile aynı. CLI betikleri d28 ile aynı. Birleştirildi: `6a286ff`.
+
+### Birleştirme doğrulaması: `btree-esit` R43 (`c272f10`, tek-c-yolu `30915fbb` ile birleşik; modul-sql öncesi)
+
+- Tam Tcl koşusu `r43m-c272f10` (JOBS=5, TIMEOUT=3000): eşit 1271, sapma 2, kapsam eksik 84, fark 187; 1105 dosya C ile tam eşit. d28'e göre iyi: ioerr 10777 → 10862 (C 10884, hepsi geçiyor), misc7 1032/1036 → 1137/1141 (C 1197; aynı 4 eski düşüş); kötü yok. koord-r42'ye göre fts5 farkları modul-sql değişiklikleri (bu ağaçta yok).
+- Tam `cargo test`: 61 ad (d28'in 62'si eksi d0502c4b ile düzelen sürüm özeti testi). CLI betikleri d28 ile aynı. Birleştirildi: `18b2a16`; birleşik ağaç (modul-sql + R43) derlemesi temiz, bir sonraki tam denetimde (d29) koşulacak.
