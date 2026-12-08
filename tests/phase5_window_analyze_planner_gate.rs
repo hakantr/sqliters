@@ -31,7 +31,7 @@ use sqliters_types::{LockGeometry, Value, format_sqlite_real};
 
 static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-const SQLITE_REF_EXPECTED_VERSION: &str = "3.55.0";
+const SQLITE_REF_EXPECTED_VERSION: &str = "3.56.0";
 
 struct TempSandbox {
     dir: PathBuf,

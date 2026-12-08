@@ -219,9 +219,9 @@ fn phase4_gate_c_reference_and_manifest_audit() {
     assert!(ok_ver, "reference CLI version query failed: {ver_err}");
     let ver_line = ver_out.trim();
     let (c_ver, c_source_id) = ver_line.split_once('|').expect("version|source_id");
-    assert_eq!(c_ver, "3.55.0");
-    assert_eq!(SQLITE_VERSION, "3.55.0");
-    assert_eq!(SQLITE_VERSION_NUMBER, 3_055_000);
+    assert_eq!(c_ver, "3.56.0");
+    assert_eq!(SQLITE_VERSION, "3.56.0");
+    assert_eq!(SQLITE_VERSION_NUMBER, 3_056_000);
 
     let manifest_uuid = fs::read_to_string(workspace_root.join("sqlite/manifest.uuid"))
         .expect("read sqlite/manifest.uuid")
@@ -442,8 +442,8 @@ finish_test
         "{{\n\
   \"phase\": \"4\",\n\
   \"gate\": \"GATE-4\",\n\
-  \"sqlite_version\": \"3.55.0\",\n\
-  \"sqlite_version_number\": 3055000,\n\
+  \"sqlite_version\": \"3.56.0\",\n\
+  \"sqlite_version_number\": 3056000,\n\
   \"c_sqlite_source_id\": \"{}\",\n\
   \"rust_sqlite_source_id\": \"{}\",\n\
   \"c_reference_binary\": \"{}\",\n\

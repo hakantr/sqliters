@@ -415,12 +415,12 @@ fn c_reference_3_54_1_and_phase1_3_manifest() {
         }
     }
 
-    assert_eq!(kv.get("LIBVERSION").map(String::as_str), Some("3.55.0"));
+    assert_eq!(kv.get("LIBVERSION").map(String::as_str), Some("3.56.0"));
     assert_eq!(
         kv.get("LIBVERSION_NUM").map(String::as_str),
-        Some("3055000")
+        Some("3056000")
     );
-    assert_eq!(SQLITE_VERSION, "3.55.0");
+    assert_eq!(SQLITE_VERSION, "3.56.0");
     let c_source_id = kv.get("SOURCEID").expect("SOURCEID");
     assert!(SQLITE_SOURCE_ID.starts_with(c_source_id));
 
@@ -495,8 +495,8 @@ fn c_reference_3_54_1_and_phase1_3_manifest() {
         "{{\n\
   \"phase\": \"1.3\",\n\
   \"gate\": \"GATE-1.3\",\n\
-  \"sqlite_version\": \"3.55.0\",\n\
-  \"sqlite_version_number\": 3055000,\n\
+  \"sqlite_version\": \"3.56.0\",\n\
+  \"sqlite_version_number\": 3056000,\n\
   \"c_sqlite_source_id\": \"{}\",\n\
   \"rust_sqlite_source_id\": \"{}\",\n\
   \"c_reference_binary\": \"{}\",\n\

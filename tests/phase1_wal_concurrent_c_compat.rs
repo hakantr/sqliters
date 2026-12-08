@@ -1514,13 +1514,13 @@ fn c_reference_3_54_1_verification_and_phase1_2_manifest() {
     }
 
     // 1. Version & SQLITE_SOURCE_ID checks (`implementation_plan.md:996-997`).
-    assert_eq!(kv.get("LIBVERSION").map(String::as_str), Some("3.55.0"));
-    assert_eq!(kv.get("SQL_VERSION").map(String::as_str), Some("3.55.0"));
+    assert_eq!(kv.get("LIBVERSION").map(String::as_str), Some("3.56.0"));
+    assert_eq!(kv.get("SQL_VERSION").map(String::as_str), Some("3.56.0"));
     assert_eq!(
         kv.get("LIBVERSION_NUM").map(String::as_str),
-        Some("3055000")
+        Some("3056000")
     );
-    assert_eq!(SQLITE_VERSION, "3.55.0");
+    assert_eq!(SQLITE_VERSION, "3.56.0");
 
     let c_source_id = kv.get("SOURCEID").expect("C SOURCEID");
     assert!(c_source_id.len() >= 80, "invalid C SOURCEID: {c_source_id}");
@@ -1663,8 +1663,8 @@ fn c_reference_3_54_1_verification_and_phase1_2_manifest() {
     let manifest_json = format!(
         "{{\n\
   \"phase\": \"1.2\",\n\
-  \"sqlite_version\": \"3.55.0\",\n\
-  \"sqlite_version_number\": 3055000,\n\
+  \"sqlite_version\": \"3.56.0\",\n\
+  \"sqlite_version_number\": 3056000,\n\
   \"c_sqlite_source_id\": \"{}\",\n\
   \"rust_sqlite_source_id\": \"{}\",\n\
   \"c_reference_binary\": \"{}\",\n\
@@ -1754,7 +1754,7 @@ fn c_reference_3_54_1_verification_and_phase1_2_manifest() {
         .join("phase1_2_manifest.json");
     fs::write(&manifest_out, &manifest_json).expect("write phase1_2_manifest.json");
     let read_back = fs::read_to_string(&manifest_out).expect("read back phase1_2_manifest.json");
-    assert!(read_back.contains("\"sqlite_version\": \"3.55.0\""));
+    assert!(read_back.contains("\"sqlite_version\": \"3.56.0\""));
     assert!(read_back.contains("\"wal\": true"));
     assert!(read_back.contains("\"autoreset\": true"));
 }

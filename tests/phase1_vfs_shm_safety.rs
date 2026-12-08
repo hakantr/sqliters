@@ -478,7 +478,7 @@ int main(int argc, char **argv) {
                 .expect("read ./sqlite/manifest.uuid")
                 .trim()
                 .to_owned();
-            assert_eq!(got_version.as_deref(), Some("3.55.0"));
+            assert_eq!(got_version.as_deref(), Some("3.56.0"));
             let sourceid = got_sourceid.expect("SOURCEID output");
             assert!(
                 sourceid.contains(&expected_uuid),
