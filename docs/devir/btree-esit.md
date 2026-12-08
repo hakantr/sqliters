@@ -899,3 +899,40 @@ memdb (`journal_mode=OFF` benzeri yol 7120+), backup yayınları (`backup_public
 - Kapsam bulgusu: backup_ioerr C'de 81376 alt test, port'ta 68505 (hepsi geçiyor): iError döngüsü `sqlite_io_error_pending<=0` ile bitiyor, yani port daha az G/Ç işlemi yapıyor
   (G/Ç işlem sayısı C'den az). İlk 12 iError dizisi C ile aynı; sonraki farkın yeri belirlenmedi (sonraki tur: iError>12 için C ve port işlem dizisi izi).
 - Koşturulmadı: listF dışındaki ~200 dosya, d<N> tam denetimi, Y-56.
+
+# 19. tur (trunk 40ef503 / 2da5f51, Y-57, Y-56 kısmen)
+
+Worktree `/home/hakan/github/sqliters-y13`, dal `btree-esit`, taban ff882549. Ham sonuçlar `ref-p/` (scratch); etiketler `ref-p10-*` (`target/c-ref-runs/` altında).
+
+## 1. Trunk 40ef503 (`.recover` ASCII olmayan tanımlayıcılar)
+C: sqlite3recover.c:1288 ve 1354 `(unsigned char)zSql[n-1]<=' '`. Port (`misc_ext/recover.rs`) baytları `u8` ile karşılaştırıyor (`bytes[n-1] <= b' '`), yani `unsigned char`: davranış zaten C'dir.
+`misc001.sql` testcase 415 (café/bé) C ile aynı çıktıyı veriyor. Yalnız yorum eklendi. `misc001.sql` 41 testin 2'si düşüyor (C 0): testcase 420 ve 610, ikisi de bu turdan önceki farklar
+(koord-r41-sql'de misc001 "40 tests run with 2 errors"): 420 = "malformed database schema (...) - incomplete input" metni C'de "- incomplete input" olmadan; 610 = `generate_series(0,32,5) ORDER BY rowid DESC LIMIT 3` (modul-sql ajanının alanı).
+
+## 2. Trunk 2da5f51 (OP_Column): gözlemlenebilir değişiklik YOK
+Fark (vdbe.c 3208-3400): (a) başlık döngüsü `while(i<=p2 && zHdr<zEndHdr)` iki koşulu ayrı denetliyor (`if(zHdr>=zEndHdr) break; } while(i<=p2)`), aynı çıkış koşulu; (b) `t` önceden iki dalda atanıyordu
+(`else{t=0}` ve `else{t=pC->aType[p2]}`), şimdi her zaman `t=pC->aType[p2]`: `t` yalnız nHdrParsed>p2 iken kullanılır ve o zaman döngü i==p2+1'de bitmiştir, yani son ayrıştırılan tür aType[p2]'dir; eski `t=0`
+yolu `nHdrParsed<=p2` ile null/varsayılan dalına giderdi ve `t` okunmazdı; (c) `aOffset += p2` ve `char *z` yerel değişkeni: yalnız kod boyutu/hız. Bozuk kayıt (SQLITE_CORRUPT) denetimleri, ilerleme sayacı, sonuç ve hata yolları değişmedi. Port'ta karşılığı gerekmez.
+
+## 3. Y-57 (commit: aşağıda)
+`Pager::set_page_size`'ın OPEN'daki başlık yoklaması (`begin_read`) kaldırıldı; `set_page_size_without_probe` silindi, backup.rs `set_page_size`'ı çağırıyor. C: `sqlite3PagerSetPagesize` (pager.c:3850-3899) OPEN'da G/Ç yapmaz (`eState>PAGER_OPEN` koşulu, 3872);
+sayfa boyutunun sabitliği C'de `sqlite3BtreeOpen`'ın kilitsiz başlık okumasında (BTS_PAGESIZE_FIXED) ve `lockBtree`'de verilir; port'ta aynı yerler `read_btree_header_at_open` ve `begin_read_under_shared_lock` (zaten vardı).
+`PRAGMA page_size` yolu (`set_pragma_page_size`) yoklamasızdı; `set_page_size`'ı yalnız vacuum.rs (temp b-tree) ve backup.rs çağırıyor.
+Doğrulama: `PRAGMA page_size` mevcut, boş (`: > z.db`), WAL, :memory:, ATTACH, temp, vacuum, vacuum into, .backup senaryoları C ile satır satır aynı (ps/t.sh, ps/t2.sh; rastgele bloblu dosya hariç bayt eşit).
+
+## 4. Y-56: adım 1, 2+4 (canlı geri alma), 3 (savepoint ana günlük kısmı) YAPILDI; adım 5 (early_truncate, `tx_preimages`) KALDI
+**Adım 1 (pager.c:5942-5944 `pager_open_journal`: `if(!isOpen(jfd) && journalMode==MEMORY) sqlite3MemJournalOpen(jfd)`):** `ensure_journal_started` Memory kolu `journal_file = Some(memjournal::mem_journal_open())`
+açıyor (memdb dahil: DatabaseKind::Memory hep Memory kipinde). Kayıtlar (`append_journal_page`) artık gerçekten `jfd`ye yazılıyor; `finalize_journal_after_tx` Memory/Off kolu zaten kapatıyordu.
+**Adım 2+4 (`playback_live_main_journal` / `playback_live_sections`, lib.rs):** `pager_playback` (pager.c:2862-3013) + `pager_playback_one_page` (2355-2520) portu, `jfd`den okur:
+`sqlite3OsFileSize(jfd)`; `readJournalHdr` (1635-1700: son başlığın (`off == journalHdr`) sihirli baytı denetlenmez, ilk başlıktan sektör boyutu, `off+HDR_SZ>szJ` DONE);
+`nRec==0xffffffff` ya da son başlıkta `nRec==0` ise `(szJ-journalOff)/JOURNAL_PG_SZ`; kayıt: `pgno==0 || pgno==PAGER_SJ_PGNO` DONE (eskisi kilit-bayt sayfasını `continue` ile atlıyordu), `pgno>dbSize` atla,
+sağlama toplamı (başlıktaki cksumInit) uyuşmazsa DONE, `isSynced = noSync || offset<=journalHdr`, dosyaya yaz + `sqlite3BackupUpdate` (= `publish_backup_page`), sayfa 1 için `dbFileVers`, önbellekteki sayfaya kopya.
+`pDone` yok (savepoint olmayan geri almada NULL). Eski `restore_pgnos` sıralaması/`tx_journal_end` ve `tx_preimages.drain()` ile önbellek geri yükleme kalktı; tek geçiş (G/Ç sırası C'ninki: günlük okuması ile db yazması iç içe).
+Yan etki: canlı geri alma artık C gibi `jfd` için `FileSize` ve okumalar yapar (G/Ç hata enjeksiyon sayacına girer).
+**Adım 3 (`read_savepoint_main_records`):** `pagerPlaybackSavepoint` (3520-3560) ana günlük kısmı: `iOffset`'ten `iHdrOffset`'e (yoksa `szJ=journalOff`), sonra sonraki bölümlerin başlıkları;
+yeni alan `SubsavepointSlot.hdr_offset` = `PagerSavepoint.iHdrOffset` (pager.c:424-434), `write_journal_hdr`te 0 olanlara `journalOff` yazılır (1509-1514). `tx_journal_end` alanı silindi; birim testleri
+(`spill_rollback_writes_only_synced_journal_records...`, journal-record testi) `journal_off` anlık görüntüleriyle yeniden yazıldı.
+**Adım 5 yapılmadı:** `tx_preimages` alanı hâlâ yalnız `early_truncate` (backup, `pgsz_src<pgsz_dest`, lib.rs ~6372) için dolduruluyor ve okunuyor. Neden: `stage_backup_raw_copy` (lib.rs ~5875) o sayfaları
+`cache_drop` ile önbellekten atıyor, `pager_write_pagelist` imajın ötesindekileri yazmıyor; C'de bu sayfalar `sqlite3PagerWrite` ile kirli kalır ve `CommitPhaseOne` geri yazar. Yapılacak: bu sayfaları atmak yerine kirli bırakıp
+`pager_write_pagelist`te "imajın ötesi ama `pending_byte_copy.early_truncate`" için yazdırmak (C: backup.c:512-522, pager.c pager_write_pagelist `pgno<=dbSize` koşulu `dbSize` hâlâ eski). Günlükten okumak G/Ç sayacını C'den ayırır (C okumaz).
+Sonra `tx_preimages` alanı, ekleme (lib.rs ~5119) ve bütün `clear()`ler silinir.

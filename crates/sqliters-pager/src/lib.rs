@@ -239,6 +239,10 @@ struct SubsavepointSlot {
     /// opened. A page journalled at or after it has its image for this savepoint in the main
     /// journal, any other saved page has it in the sub-journal.
     journal_off: u64,
+    /// `PagerSavepoint.iHdrOffset` (pager.c:424-434): the end of the main-journal records that
+    /// were written before the first journal header written after the savepoint opened; 0
+    /// until such a header is written (`writeJournalHdr`, pager.c:1509-1514).
+    hdr_offset: u64,
     /// `PagerSavepoint.iSubRec`: number of sub-journal records when the savepoint was opened.
     i_sub_rec: u32,
     /// `PagerSavepoint.nOrig` (the pager's database size; `orig_page_count` is the b-tree's).
@@ -494,9 +498,6 @@ pub struct Pager {
     /// `Pager.journalHdr`: offset of the header of the current journal section. Every record
     /// that ends at or before it is in a synced section.
     journal_hdr: u64,
-    /// Offset just past the rollback-journal record of each page journalled by this
-    /// transaction (`pager_playback_one_page` needs it to tell a synced record).
-    tx_journal_end: FastPgnoMap<u64>,
     journal_nonce: u32,
     journal_sector_size: u32,
     journal_started_in_tx: bool,
@@ -855,7 +856,6 @@ impl Pager {
             journal_records_written: 0,
             journal_off: 0,
             journal_hdr: 0,
-            tx_journal_end: FastPgnoMap::default(),
             journal_nonce: 0,
             journal_sector_size: 512,
             journal_started_in_tx: false,
@@ -2673,6 +2673,12 @@ impl Pager {
             self.journal_records_written,
             self.tx_orig_page_count
         );
+        // pager.c:1509-1514: "if( pPager->aSavepoint[ii].iHdrOffset==0 ) iHdrOffset = journalOff"
+        for sp in &mut self.subsavepoints {
+            if sp.hdr_offset == 0 {
+                sp.hdr_offset = self.journal_off;
+            }
+        }
         self.journal_hdr = off;
         self.journal_off = off;
         let memory = self.journal_mode == JournalMode::Memory;
@@ -4568,7 +4574,6 @@ impl Pager {
         self.journal_records_written = 0;
         self.journal_off = 0;
         self.journal_hdr = 0;
-        self.tx_journal_end.clear();
         self.db_size = self.page_count;
         self.db_hint_size = self.db_size;
         self.image_truncated = false;
@@ -4643,8 +4648,8 @@ impl Pager {
                 // `sqlite3MemJournalOpen` + `writeJournalHdr`: the journal lives in memory.
                 self.journal_records_written = 0;
                 self.journal_sector_size = self.effective_sector_size();
-                // pager_open_journal (pager.c:5942-5944): "if( !isOpen(pPager->jfd) &&
-                // journalMode==PAGER_JOURNALMODE_MEMORY ) sqlite3MemJournalOpen(pPager->jfd)"
+                // pager_open_journal (pager.c:5942-5944): "if( !isOpen(pPager->jfd) && journalMode==
+                // PAGER_JOURNALMODE_MEMORY ) sqlite3MemJournalOpen(pPager->jfd)"
                 if self.journal_file.is_none() {
                     self.journal_file = Some(memjournal::mem_journal_open());
                 }
@@ -6885,7 +6890,7 @@ impl Pager {
     fn rollback_inner(
         &mut self,
         retain_read: bool,
-        failed_restore_io: Option<&mut bool>,
+        mut failed_restore_io: Option<&mut bool>,
     ) -> Result<()> {
         match self.state {
             TransactionState::Open => Ok(()),
@@ -6987,6 +6992,7 @@ impl Pager {
                 // pre-images and original file size on disk and sync BEFORE finalizing/deleting
                 // `<db>-journal`. If any disk operation fails here, keep `<db>-journal` intact on
                 // disk so hot-journal recovery can still restore atomicity!
+                let mut replayed = false;
                 if self.db_file_modified && !self.is_memdb_backing {
                     if should_replay {
                         self.lock_db_file(LockLevel::Exclusive)?;
@@ -7009,46 +7015,19 @@ impl Pager {
                             }
                             original_size_restored = size >= orig_size;
                         }
-                        let lock_byte_pgno = self
-                            .lock_geometry
-                            .lock_byte_page(self.tx_orig_header.page_size);
-                        let mut restore_pgnos: Vec<Pgno> = self
-                            .tx_preimages
-                            .keys()
-                            .copied()
-                            .filter(|&pgno| pgno > 0 && pgno <= orig_count && pgno != lock_byte_pgno)
-                            .collect();
-                        // pager_playback processes records in journal order.
-                        restore_pgnos.sort_unstable_by_key(|pgno| self.tx_journal_end[pgno]);
-
-                        let check_sync_boundary = disk_rollback && !self.pager_no_sync();
-                        for pgno in restore_pgnos {
-                            // pager_playback_one_page writes a main-journal page to the
-                            // database only if its entire record is synced. The cache
-                            // also needs the preimages of pages past this boundary.
-                            if check_sync_boundary && self.tx_journal_end[&pgno] > self.journal_hdr {
-                                continue;
-                            }
-                            let orig_data = self.tx_preimages.get(&pgno).expect("key exists");
-                            let offset = u64::from(pgno - 1) * ps;
-                            if let Err(error) = self.db_file()?.write_at(orig_data, offset) {
-                                if let Some(failed) = failed_restore_io
-                                    && self.vacuum_has_synced_delete_journal()
-                                    && error.code == ErrorCode::IoErr
-                                    && error.extended_code == extended::SQLITE_IOERR_WRITE
-                                {
-                                    *failed = true;
-                                }
-                                return Err(error);
-                            }
-                            if self.tracks_backup_publications() {
-                                Self::publish_backup_page(&mut self.backup_trackers, pgno, orig_data);
-                            }
-                        }
-
+                        // pager_playback: the original size is restored ("pager_truncate",
+                        // first header) before the records are played back.
                         if !original_size_restored && self.db_file()?.file_size()? != orig_size {
                             self.db_file()?.truncate(orig_size)?;
                         }
+                        self.release_transient();
+                        self.playback_live_main_journal(
+                            orig_count,
+                            true,
+                            disk_rollback && !self.pager_no_sync(),
+                            failed_restore_io.as_deref_mut(),
+                        )?;
+                        replayed = true;
                     }
                     if disk_rollback {
                         self.sync_db_after_playback(failed_restore_io)?;
@@ -7064,18 +7043,12 @@ impl Pager {
                 // and cuts the cache back to the database size.
                 self.release_transient();
                 if should_replay {
-                    for (pgno, orig_data) in self.tx_preimages.drain() {
-                        if pgno == 1 && pgno <= orig_count {
-                            self.db_file_vers.copy_from_slice(&orig_data[24..40]);
-                            self.db_file_vers_cc = u32::from_be_bytes(orig_data[24..28].try_into().unwrap());
-                        }
-                        if pgno <= orig_count
-                            && let Some(d) = self.cache.get_data_mut(pgno)
-                            && d.len() == orig_data.len()
-                        {
-                            d.copy_from_slice(&orig_data);
-                        }
+                    if !replayed {
+                        // (database file untouched, or a memory database: the cached pages
+                        // get their original content back from `jfd` all the same)
+                        self.playback_live_main_journal(orig_count, false, false, None)?;
                     }
+                    self.tx_preimages.clear();
                     self.page_count = orig_count;
                     // pager_playback(): "pPager->dbSize = mxPg" (the size in the journal header)
                     self.db_size = orig_count;
@@ -7374,6 +7347,7 @@ impl Pager {
                 reused.wal_savepoint = wsp;
                 reused.truncate_on_release = true;
                 reused.journal_off = i_offset;
+                reused.hdr_offset = 0;
                 reused.i_sub_rec = self.n_sub_rec;
                 reused.orig_db_size = self.db_size.max(self.page_count);
                 reused
@@ -7385,6 +7359,7 @@ impl Pager {
                     wal_savepoint: wsp,
                     truncate_on_release: true,
                     journal_off: i_offset,
+                    hdr_offset: 0,
                     i_sub_rec: self.n_sub_rec,
                     orig_db_size: self.db_size.max(self.page_count),
                 }
@@ -7540,22 +7515,12 @@ impl Pager {
         self.release_transient();
 
         let wal = self.use_wal();
-        let rec_size = u64::from(self.tx_orig_header.page_size) + 8;
         let ps = u64::from(self.header.page_size);
         // pagerPlaybackSavepoint (pager.c:3527-3534, 3543-3564): "Begin by rolling back records
         // from the main journal starting at PagerSavepoint.iOffset", in journal order. Pages
         // past `nOrig` are skipped, each page is played back once (`pDone`).
-        let mut order: Vec<(u8, u64, Pgno)> = Vec::new();
         let mut done: FastPgnoMap<()> = FastPgnoMap::default();
-        if !wal {
-            for (&pgno, &end) in &self.tx_journal_end {
-                if pgno > sp.orig_page_count || end < sp.journal_off + rec_size {
-                    continue;
-                }
-                order.push((0, end, pgno));
-            }
-        }
-        order.sort_unstable();
+        let main_recs = if wal { Vec::new() } else { self.read_savepoint_main_records(sp)? };
         // pager.c:3571-3583: "Finally, rollback pages from the sub-journal": the records
         // `iSubRec..nSubRec` of `sjfd`, in the order they were written (not for the
         // transaction savepoint, which is no savepoint in C: `pSavepoint` is NULL there).
@@ -7598,13 +7563,11 @@ impl Pager {
         self.header = sp.orig_header.clone();
         let lock_byte = self.lock_byte_page();
         let no_sync = self.pager_no_sync();
-        let mut played: Vec<(u8, u64, Pgno, Vec<u8>)> = Vec::with_capacity(order.len() + sub_recs.len());
-        for (kind, key, pgno) in order {
+        let mut played: Vec<(u8, u64, Pgno, Vec<u8>)> = Vec::with_capacity(main_recs.len() + sub_recs.len());
+        for (end, pgno, img) in main_recs {
+            // (`pDone`: a page is played back once)
             if done.insert(pgno, ()).is_none() {
-                let img = self.tx_preimages.get(&pgno).cloned().unwrap_or_default();
-                if !img.is_empty() {
-                    played.push((kind, key, pgno, img));
-                }
+                played.push((0, end, pgno, img));
             }
         }
         for (seq, (pgno, data)) in sub_recs.into_iter().enumerate() {
@@ -7980,7 +7943,6 @@ impl Pager {
         }
         self.journal_off = offset.saturating_add(rec_size as u64);
         self.journal_records_written += 1;
-        self.tx_journal_end.insert(pgno, self.journal_off);
         self.tx_journaled.grow_to(self.tx_orig_page_count.max(pgno));
         self.tx_journaled.set(pgno)?;
         Ok(())
@@ -8273,6 +8235,208 @@ impl Pager {
             journal_off += hdr_sz;
         }
         Ok(true)
+    }
+
+    /// `pager_playback` (pager.c:2862-3013) for a live rollback of the main journal, reading
+    /// `jfd` with `pager_playback_one_page` (pager.c:2355-2520) the way C does: each record is
+    /// read from the journal, checked, written to the database file when it is synced
+    /// (`write_file`), and copied into the cached page. `pDone` is NULL for a rollback that is
+    /// not a savepoint (pager.c:2373), so a page is played back as often as it is recorded.
+    fn playback_live_main_journal(
+        &mut self,
+        orig_count: Pgno,
+        write_file: bool,
+        check_sync: bool,
+        failed_restore_io: Option<&mut bool>,
+    ) -> Result<()> {
+        // (nothing was journalled: `journal_off == 0`, or the journal was never opened)
+        let Some(jfile) = self.journal_file.take() else {
+            return Ok(());
+        };
+        let result = self.playback_live_sections(
+            jfile.as_ref(),
+            orig_count,
+            write_file,
+            check_sync,
+            failed_restore_io,
+        );
+        self.journal_file = Some(jfile);
+        result
+    }
+
+    fn playback_live_sections(
+        &mut self,
+        jfd: &dyn VfsFile,
+        orig_count: Pgno,
+        write_file: bool,
+        check_sync: bool,
+        mut failed_restore_io: Option<&mut bool>,
+    ) -> Result<()> {
+        // pager_playback: "rc = sqlite3OsFileSize(pPager->jfd, &szJ)"
+        let jsize = jfd.file_size()?;
+        let ps = self.tx_orig_header.page_size as usize;
+        let rec_size = (4 + ps + 4) as u64;
+        let sj_pgno = self.lock_geometry.sj_pgno(self.tx_orig_header.page_size);
+        let mut page = vec![0u8; ps];
+        let mut word = [0u8; 4];
+        let mut hdr_sz = u64::from(self.journal_sector_size.max(MIN_JOURNAL_HEADER_BYTES as u32));
+        let mut off = 0u64;
+        loop {
+            // readJournalHdr (pager.c:1635-1700): "journalOff + JOURNAL_HDR_SZ > journalSize"
+            // is SQLITE_DONE.
+            if off + hdr_sz > jsize {
+                return Ok(());
+            }
+            // "if( isHot || iHdrOff!=pPager->journalHdr )": the magic of the header the pager
+            // wrote last is not checked (it is zero until the journal is synced).
+            if off != self.journal_hdr {
+                let mut magic = [0u8; JOURNAL_MAGIC.len()];
+                super_journal::read_exact_from_vfs(jfd, &mut magic, off)?;
+                if magic != JOURNAL_MAGIC {
+                    return Ok(());
+                }
+            }
+            let n_rec_raw = Self::read_hot_header_word(jfd, off + 8)?;
+            let cksum_init = Self::read_hot_header_word(jfd, off + 12)?;
+            if off == 0 {
+                // "if( pPager->journalOff==0 )": the sector size of the first header
+                let sector = Self::read_hot_header_word(jfd, 20)?;
+                if !(32..=MAX_JOURNAL_SECTOR_BYTES).contains(&sector) || !sector.is_power_of_two() {
+                    return Ok(());
+                }
+                hdr_sz = u64::from(sector);
+            }
+            let rec0 = off + hdr_sz;
+            // pager_playback: "if( nRec==0xffffffff )" and "if( nRec==0 && !isHot &&
+            // pPager->journalHdr+JOURNAL_HDR_SZ(pPager)==pPager->journalOff )"
+            let n_rec = if n_rec_raw == u32::MAX || (n_rec_raw == 0 && off == self.journal_hdr) {
+                (jsize.saturating_sub(rec0) / rec_size) as u32
+            } else {
+                n_rec_raw
+            };
+            let mut pos = rec0;
+            for _ in 0..n_rec {
+                // pager_playback_one_page: read32bits(jfd, *pOffset, &pgno) and the page
+                super_journal::read_exact_from_vfs(jfd, &mut word, pos)?;
+                let pgno = u32::from_be_bytes(word);
+                super_journal::read_exact_from_vfs(jfd, &mut page, pos + 4)?;
+                pos += rec_size;
+                // "if( pgno==0 || pgno==PAGER_SJ_PGNO(pPager) ) return SQLITE_DONE"
+                if pgno == 0 || pgno == sj_pgno {
+                    return Ok(());
+                }
+                // "if( pgno>(Pgno)pPager->dbSize || sqlite3BitvecTest(pDone, pgno) ) return OK"
+                if pgno > orig_count {
+                    continue;
+                }
+                super_journal::read_exact_from_vfs(jfd, &mut word, pos - 4)?;
+                // "if( !isSavepnt && pager_cksum(pPager, aData)!=cksum ) return SQLITE_DONE"
+                if Self::journal_checksum(cksum_init, &page) != u32::from_be_bytes(word) {
+                    return Ok(());
+                }
+                // "isSynced = pPager->noSync || (*pOffset <= pPager->journalHdr)"
+                let synced = !check_sync || pos <= self.journal_hdr;
+                if write_file && synced {
+                    let offset = u64::from(pgno - 1) * ps as u64;
+                    if let Err(error) = self.db_file()?.write_at(&page, offset) {
+                        if let Some(failed) = failed_restore_io.as_deref_mut()
+                            && self.vacuum_has_synced_delete_journal()
+                            && error.code == ErrorCode::IoErr
+                            && error.extended_code == extended::SQLITE_IOERR_WRITE
+                        {
+                            *failed = true;
+                        }
+                        return Err(error);
+                    }
+                    // "if( pPager->pBackup ) sqlite3BackupUpdate(pPager->pBackup, pgno, aData)"
+                    if self.tracks_backup_publications() {
+                        Self::publish_backup_page(&mut self.backup_trackers, pgno, &page);
+                    }
+                }
+                // "if( pPg ){ memcpy(pData, aData, pageSize); ... if( pgno==1 ) dbFileVers }"
+                if pgno == 1 {
+                    self.db_file_vers.copy_from_slice(&page[24..40]);
+                    self.db_file_vers_cc = u32::from_be_bytes(page[24..28].try_into().unwrap());
+                }
+                if let Some(d) = self.cache.get_data_mut(pgno)
+                    && d.len() == page.len()
+                {
+                    d.copy_from_slice(&page);
+                }
+            }
+            // readJournalHdr: "pPager->journalOff = journalHdrOffset(pPager)" (next sector)
+            off = pos.div_ceil(hdr_sz) * hdr_sz;
+        }
+    }
+
+    /// The main-journal part of `pagerPlaybackSavepoint` (pager.c:3520-3560): the records
+    /// from `PagerSavepoint.iOffset` to `iHdrOffset` (or to the effective end of the journal,
+    /// `szJ = Pager.journalOff`), then the records of every later journal section, each read
+    /// from `jfd` the way `pager_playback_one_page` does (pager.c:2380-2392). Records of pages
+    /// past `nOrig` are skipped there (`pgno>dbSize`); there is no checksum test for a
+    /// savepoint (`isSavepnt`). Returns `(end offset, pgno, page image)` in journal order.
+    fn read_savepoint_main_records(&self, sp: &SubsavepointSlot) -> Result<Vec<(u64, Pgno, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let sz_j = self.journal_off;
+        let Some(jfd) = self.journal_file.as_deref() else {
+            return Ok(out);
+        };
+        let ps = self.tx_orig_header.page_size as usize;
+        let rec_size = (4 + ps + 4) as u64;
+        let hdr_sz = u64::from(self.journal_sector_size.max(MIN_JOURNAL_HEADER_BYTES as u32));
+        let mut word = [0u8; 4];
+        // pager_playback_one_page for one record; `false`: SQLITE_DONE.
+        let mut one_page = |pos: &mut u64, out: &mut Vec<(u64, Pgno, Vec<u8>)>| -> Result<bool> {
+            super_journal::read_exact_from_vfs(jfd, &mut word, *pos)?;
+            let pgno = u32::from_be_bytes(word);
+            let mut page = vec![0u8; ps];
+            super_journal::read_exact_from_vfs(jfd, &mut page, *pos + 4)?;
+            *pos += rec_size;
+            if pgno == 0 {
+                return Ok(false);
+            }
+            if pgno <= sp.orig_page_count {
+                out.push((*pos, pgno, page));
+            }
+            Ok(true)
+        };
+        // "iHdrOff = pSavepoint->iHdrOffset ? pSavepoint->iHdrOffset : szJ"
+        let hdr_off = if sp.hdr_offset != 0 { sp.hdr_offset } else { sz_j };
+        let mut pos = sp.journal_off;
+        while pos < hdr_off {
+            if !one_page(&mut pos, &mut out)? {
+                return Ok(out);
+            }
+        }
+        // "Continue rolling back records out of the main journal starting at the first journal
+        // header seen and continuing until the effective end of the main journal file."
+        while pos < sz_j {
+            // readJournalHdr: "pPager->journalOff = journalHdrOffset(pPager)"
+            let off = pos.div_ceil(hdr_sz) * hdr_sz;
+            if off + hdr_sz > sz_j {
+                break;
+            }
+            if off != self.journal_hdr {
+                let mut magic = [0u8; JOURNAL_MAGIC.len()];
+                super_journal::read_exact_from_vfs(jfd, &mut magic, off)?;
+                if magic != JOURNAL_MAGIC {
+                    break;
+                }
+            }
+            let mut n_rec = Self::read_hot_header_word(jfd, off + 8)?;
+            pos = off + hdr_sz;
+            if n_rec == 0 && off == self.journal_hdr {
+                n_rec = ((sz_j - pos) / rec_size) as u32;
+            }
+            let mut ii = 0u32;
+            while ii < n_rec && pos < sz_j {
+                if !one_page(&mut pos, &mut out)? {
+                    return Ok(out);
+                }
+                ii += 1;
+            }
+        }
+        Ok(out)
     }
 
     fn read_hot_section_header(journal: &dyn VfsFile, offset: u64) -> Result<Option<HotJournalSection>> {
@@ -10093,11 +10257,14 @@ mod tests {
             pager.set_synchronous(synchronous);
             pager.begin_write().unwrap();
             pager.write_page(spilled).unwrap()[0] = 3;
+            // (the end of the journal record of each page, `*pOffset` of pager_playback_one_page)
+            let spilled_end = pager.journal_off;
             assert_eq!(pager.flush_unreferenced_dirty().unwrap(), 1);
             pager.write_page(cached).unwrap()[0] = 4;
+            let cached_end = pager.journal_off;
             if synchronous > 0 {
-                assert!(pager.tx_journal_end[&spilled] <= pager.journal_hdr);
-                assert!(pager.tx_journal_end[&cached] > pager.journal_hdr);
+                assert!(spilled_end <= pager.journal_hdr);
+                assert!(cached_end > pager.journal_hdr);
             }
             let before_rollback = vfs_file_image(vfs.as_ref(), path);
             assert_eq!(before_rollback[spilled_offset as usize], 3);
@@ -10173,7 +10340,6 @@ mod tests {
             assert_eq!(pager.journal_off, if complete { record_end } else { record_start });
             assert_eq!(pager.journal_records_written, u32::from(complete));
             assert_eq!(pager.tx_journaled.test(page), complete);
-            assert_eq!(pager.tx_journal_end.get(&page).copied(), complete.then_some(record_end));
             let slot = pager.cache.slot_of(page).unwrap();
             assert_ne!(pager.cache.flags(slot) & PGHDR_NEED_SYNC, 0);
 
