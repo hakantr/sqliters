@@ -12224,6 +12224,30 @@ impl Statement {
         Ok(self)
     }
 
+    /// `sqlite3_transfer_bindings(pFromStmt, pToStmt)` (vdbeapi.c:2113-2128, deprecated) with
+    /// `sqlite3TransferBindings()` (vdbeapi.c:2086-2098): moves every binding of `from` into
+    /// `to` (`sqlite3VdbeMemMove`: the source is left NULL). `SQLITE_ERROR` (1) when the
+    /// statements have a different number of parameters, else `SQLITE_OK` (0). A statement
+    /// whose plan depends on bound values (`expmask`) is expired.
+    pub fn transfer_bindings(from: &mut Statement, to: &mut Statement) -> i32 {
+        if from.params.len() != to.params.len() {
+            return 1;
+        }
+        if to.c_bind_expmask() != 0 {
+            to.expired = true;
+        }
+        if from.c_bind_expmask() != 0 {
+            from.expired = true;
+        }
+        for i in 0..from.params.len() {
+            to.params[i] = std::mem::replace(&mut from.params[i], Value::Null);
+            to.param_text_encodings[i] = from.param_text_encodings[i].take();
+            to.param_zero[i] = std::mem::take(&mut from.param_zero[i]);
+            to.param_ptr[i] = from.param_ptr[i].take();
+        }
+        0
+    }
+
     /// Clears all bound parameters to `NULL` (`sqlite3_clear_bindings`).
     ///
     /// Matches C `vdbeapi.c:sqlite3_clear_bindings`: enters the connection gate, does **not**
@@ -12473,7 +12497,10 @@ impl Statement {
         inner.record_c_prepare_error(result.as_ref().err());
         if result.is_err() {
             // (sqlite3_step: sqlite3Reprepare failed, the step returns its error without
-            // running a program)
+            // running a program.) The statement that detected the stale schema (OP_Transaction,
+            // vdbe.c "sqlite3ExpirePreparedStatements(db, 0)") stays expired: the old Vdbe is
+            // untouched, so `sqlite3_expired()` still reports 1 (capi3c-19.4.2).
+            self.expired = true;
         }
         result
     }
