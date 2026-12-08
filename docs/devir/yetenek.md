@@ -148,3 +148,35 @@ Kod commitli (4 commit). Dogrulama kosulari asagida.
 - misc7: 1141 -> 1035 alt test (C 1197); nedeni bulunmadi (misc7-1-misuse atlama yalniz 1'ini aciklar).
 - Calistirilmayanlar: `ddc07939` sonrasi tam Tcl kosusu ve cargo kosusu; walfault tam dosyasi C ile alt test sayisi
   esitligi; stmtvtab ve unix-excl heap shm.
+
+---
+
+# Tur 3 (ref-y, 2026-12-08)
+
+## 1. Yapilanlar
+
+`git merge tek-c-yolu` (260557fe) catismasiz birlesti (36985a91). R43/R45/R46 (journal'dan canli rollback, backup,
+`pcache_fetch_stress` eCreate==2) geldi. Bundan sonra karsilastirma d29 ile.
+
+| Commit | Icerik | C dosyasi/satiri |
+|---|---|---|
+| f70e3e8f | triggerA: `begin_read`in bellek/gecici veritabani kisayollari sayfa 1 getirmesinin hatasini yayar (`lock_btree_page1`, `set_state_page1`); modul sorgusu bind NOMEM'i; echo kurucusu satir sayimi hatasini atmaz. triggerA 63/63, altermalloc 292/292, `#[ignore]` kaldirildi, manifest ve uretec (f47932dc) geri alindi, phase4-7 manifest denetimleri gecer | btree.c:3322 lockBtree; vdbeapi.c bindText; test8.c echoBestIndex (sayim bestindex'te) |
+| fc6df90a | REINDEX / integrity_check on-gecisi `ensure_schemas_loaded_for_prepare(..).ok()?` ile NOMEM'i yutuyordu; mallocA 3257/3257 (d29: 3033, C yeni ayirma noktalari) | prepare.c sqlite3ReadSchema |
+| 4fa8b232 | `Wal::open`: RW acilis basarisiz olunca READONLY ikinci acis yok (bu VFS'in isi) | wal.c:1763-1772, os_unix.c:6710 |
+| 762714b8 | `bc_take_back`: yigin sayfalari okuma hatasinda da imlecin kalir; sayfa referansi sizmiyor, pager hata durumundan cikiyor | btree.c btreeReleaseAllCursorPages |
+| 442f1e44 | `init_wrapper_install/uninstall/clear/query` (test_init.c), `sqlite3_memdebug_dump` (test_malloc.c:496, MEMDEBUG yok -> bos). init.test 36/36 (d29: 1/32) | main.c sqlite3_initialize sirasi |
+
+### walfault
+2215/2215 gecer (devir basi 2203/2210, tur sonu 2209 -> 2215). C 6369. Blok blok sayim (`taban-c` ile; betik
+`scratchpad/ref-y/wf/wfl.test`: do_test sarmalayicisi `names.txt`ye ad yazar):
+- OOM bloklari: port'ta cok az ayirma noktasi (C 106..411, port 1..71: ornegin walfault-4-oom 371 vs 20,
+  walfault-9-oom 411 vs 71, 13.3-oom 200 vs 14). `bellek-sayi` kapsami: C'nin her malloc'u port'ta ayirma
+  noktasi degil. Bunlar acik is (kapsam), kusur degil.
+- ioerr bloklari: port bazilarinda FAZLA (walfault-2 21 vs 34, 7: 20 vs 30, 12: 34 vs 43, 13.1: 17 vs 28,
+  13.2: 55 vs 63, 14: 63 vs 74, 14-shmerr 32 vs 38), bazilarinda eksik (9-ioerr 111 vs 109, 15-persistent 16 vs 14).
+  Bu G/C `SimulateIOError` noktalarina (os_unix.c: read/write/truncate/sync/fsize/lock/shm...) karsilik gelen
+  cagri dizisi farki: port WAL yolunda fazladan ya da eksik dosya islemi yapiyor. SIRADAKI IS: bir blogun
+  (walfault-2 gibi) C ve Rust `strace`/testvfs izini al, fazla cagrilari WAL kodunda C'nin yerine tasi.
+
+## 2. Su anki durum
+Kod commitli. Dogrulama (tam kosu, CLI, cargo) asagida.
