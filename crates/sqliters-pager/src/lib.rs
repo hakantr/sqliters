@@ -3828,36 +3828,15 @@ impl Pager {
         }
     }
 
+    /// `sqlite3BtreeSetPageSize` -> `sqlite3PagerSetPagesize` (pager.c:3850): no I/O in the OPEN
+    /// state (`eState>PAGER_OPEN` guards the file-size query, pager.c:3872). Whether the page
+    /// size is fixed is decided where C decides it: `sqlite3BtreeOpen` (BTS_PAGESIZE_FIXED from
+    /// the unlocked header read, `read_btree_header_at_open`) and `lockBtree` (page 1 read).
     /// Sets the page size before the database is initialized (`PRAGMA page_size = N`), or records
     /// `next_page_size` for a subsequent `VACUUM` when the database already has fixed pages or WAL.
     pub fn set_page_size(&mut self, new_size: u32) -> Result<()> {
-        self.set_page_size_inner(new_size, true)
-    }
-
-    /// `setDestPgsz` of `backup.c`: `sqlite3BtreeSetPageSize` → `sqlite3PagerSetPagesize` does no
-    /// I/O in the OPEN state (`pPager->eState>PAGER_OPEN` guards the file-size query); the
-    /// destination's file is looked at by the `sqlite3BtreeBeginTrans` that follows, so the
-    /// header probe of [`Pager::set_page_size`] must not run (it would consume an injected I/O
-    /// error C never sees and swallow it).
-    pub fn set_page_size_without_probe(&mut self, new_size: u32) -> Result<()> {
-        self.set_page_size_inner(new_size, false)
-    }
-
-    fn set_page_size_inner(&mut self, new_size: u32, probe: bool) -> Result<()> {
         self.ensure_not_closed()?;
         DatabaseHeader::validate_page_size(new_size)?;
-        if probe
-            && !self.is_wal_mode()
-            && self.state == TransactionState::Open
-            && !self.is_memdb_backing
-            && (!self.header_loaded || (!self.page_size_fixed && self.page_count == 0))
-        {
-            // (a look at the file header, not a b-tree transaction: page 1 is not fetched)
-            self.header_probe = true;
-            let r = self.begin_read().and_then(|()| self.end_read_if_unused());
-            self.header_probe = false;
-            r?;
-        }
         if !self.page_size_fixed && self.page_count == 0 && !self.is_wal_mode() {
             if self.header.page_size != new_size {
                 self.notify_backup_restart();
