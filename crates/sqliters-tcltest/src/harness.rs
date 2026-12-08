@@ -3366,11 +3366,21 @@ fn dispatch_host_builtin(
             if method != "spawn" {
                 return Err(TclControl::Error(format!("unknown sqlthread option \"{method}\"")));
             }
-            let (sqlite_test_dir, roots) = {
+            let (sqlite_test_dir, roots, pending_byte) = {
                 let host = host.borrow();
-                (host.sqlite_test_dir.clone(), host.source_roots.clone())
+                (
+                    host.sqlite_test_dir.clone(),
+                    host.source_roots.clone(),
+                    host.lock_geometry.pending_byte_offset(),
+                )
             };
-            interp.spawn_sql_thread(variable.clone(), script.clone(), sqlite_test_dir, roots)
+            interp.spawn_sql_thread(
+                variable.clone(),
+                script.clone(),
+                sqlite_test_dir,
+                roots,
+                pending_byte,
+            )
         }
         "sqlite3_initialize" | "sqlite3_shutdown" => {
             if !args.is_empty() {

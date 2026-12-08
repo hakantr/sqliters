@@ -5429,6 +5429,7 @@ impl<'scope> TclInterp<'scope> {
         script: String,
         sqlite_test_dir: PathBuf,
         source_roots: Vec<PathBuf>,
+        pending_byte: u64,
     ) -> TclResult<String> {
         let cwd = self.cwd.clone();
         let (send, result) = mpsc::sync_channel(1);
@@ -5438,6 +5439,9 @@ impl<'scope> TclInterp<'scope> {
                 let host = crate::harness::SqliteTestHost::new_shared_with_roots(
                     "sqlthread", sqlite_test_dir, source_roots,
                 );
+                // sqlite3PendingByte is one global of the process (sqliteInt.h): a worker
+                // thread's connections use the value the spawning interpreter has set
+                let _ = crate::harness::set_pending_byte_str(&host, &pending_byte.to_string());
                 let mut worker = TclInterp::new(cwd, Some(host));
                 let output = worker.eval(&script);
                 drop(worker);
