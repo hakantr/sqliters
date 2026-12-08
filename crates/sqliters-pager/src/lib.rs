@@ -5473,7 +5473,14 @@ impl Pager {
         // (a page of this number that an earlier, rolled back part of the transaction left in
         // the cache goes through `pager_write` again: C's `dbSize` was below it until now)
         *self.cache.flags_mut(slot) &= !PGHDR_WRITEABLE;
-        self.mark_page_writable(allocated_pgno)?;
+        // allocateBtreePage (btree.c:6847-6850): "rc = sqlite3PagerWrite((*ppPage)->pDbPage);
+        // if( rc!=SQLITE_OK ){ releasePage(*ppPage); *ppPage = 0; }"
+        if let Err(error) = self.mark_page_writable(allocated_pgno) {
+            if let Some(slot) = self.cache.slot_of(allocated_pgno) {
+                self.cache.release(slot);
+            }
+            return Err(error);
+        }
         self.notify_backup_page_write(allocated_pgno);
         Ok(allocated_pgno)
     }
