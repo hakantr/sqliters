@@ -537,7 +537,7 @@ impl DatabaseSet {
                 backup_trackers: Vec::new(),
             },
         ];
-        Self {
+        let mut set = Self {
             slots,
             max_attached: SQLITE_MAX_ATTACHED,
             enable_view: true,
@@ -599,7 +599,9 @@ impl DatabaseSet {
             open_blobs: std::collections::HashMap::new(),
             vtab_registry: crate::vtab::VTabRegistry::new(),
             ddl_cookie_depth: 0,
-        }
+        };
+        set.apply_subj_in_memory();
+        set
     }
 
     /// `sqlite3PagerWalCallback(pPager)` of every database (vdbeapi.c:824): the frames the
@@ -1876,6 +1878,7 @@ impl DatabaseSet {
             let mut bt = bt;
             bt.pager_mut().set_reset_database(self.reset_database);
             self.slots[1].btree = Some(bt);
+            self.apply_subj_in_memory();
         }
         Ok(&mut self.slots[1])
     }
@@ -1888,7 +1891,20 @@ impl DatabaseSet {
         }
         let closed = self.invalidate_temp_storage(in_autocommit)?;
         self.temp_store = mode;
+        self.apply_subj_in_memory();
         Ok(closed)
+    }
+
+    /// `sqlite3TempInMemory(db)` (main.c:2729-2742, `SQLITE_TEMP_STORE==1`: `db->temp_store==2`),
+    /// which `sqlite3BtreeBeginTrans` hands to `sqlite3PagerBegin` as `subjInMemory`
+    /// (btree.c:3748): sub-journals of a connection with `temp_store=memory` never go to a file.
+    pub(crate) fn apply_subj_in_memory(&mut self) {
+        let on = self.temp_store.is_memory();
+        for slot in &mut self.slots {
+            if let Some(bt) = slot.btree.as_mut() {
+                bt.pager_mut().set_subj_in_memory(on);
+            }
+        }
     }
 
     fn invalidate_temp_storage(&mut self, in_autocommit: bool) -> Result<bool> {
@@ -2486,6 +2502,7 @@ impl DatabaseSet {
             active_backups: 0,
             backup_trackers: Vec::new(),
         });
+        self.apply_subj_in_memory();
         Ok(db_id)
     }
 

@@ -4240,8 +4240,9 @@ impl Vfs for OsVfs {
 
         #[cfg(unix)]
         let anonymous_temp = path.is_none() && !flags.is_readonly()
-            && flags.contains(OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::DELETEONCLOSE)
-            && (flags.contains(OpenFlags::TEMP_JOURNAL) || flags.contains(OpenFlags::TRANSIENT_DB));
+            // os_unix.c:6649-6669: "else if( !zName )": whatever file type asks for a temp file
+            // (statement/sub-journal, sorter, transient db ...) tries O_TMPFILE first.
+            && flags.contains(OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::DELETEONCLOSE);
         #[cfg(unix)]
         let (temp_path, unnamed) = if anonymous_temp {
             let (path, file) = sys::unix::open_anonymous_temp()?;
