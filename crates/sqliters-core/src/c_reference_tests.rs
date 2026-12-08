@@ -6,6 +6,41 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// The compile options (`set_session_options`) are process-wide, as in C where they are fixed
+/// by the build. C with `SQLITE_ENABLE_PREUPDATE_HOOK` writes other file bytes than C
+/// without it (verified: the testfixture, built with it, writes the bytes the Rust library writes
+/// with the option on; the reference shell, built without it, writes the others). A test that
+/// compares files with the reference shell therefore holds this lock shared, a test that
+/// switches the options holds it exclusively and restores them (Y-51).
+static COMPILE_OPTIONS: RwLock<()> = RwLock::new(());
+
+/// Held by tests that need the default compile options for the length of the test.
+pub(crate) fn c_compile_options_shared() -> RwLockReadGuard<'static, ()> {
+    COMPILE_OPTIONS.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Switches `ENABLE_PREUPDATE_HOOK` / `ENABLE_SESSION` on until the value is dropped.
+pub(crate) struct SessionOptionsOn {
+    previous: (bool, bool),
+    _lock: RwLockWriteGuard<'static, ()>,
+}
+
+impl SessionOptionsOn {
+    pub(crate) fn new() -> Self {
+        let lock = COMPILE_OPTIONS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = (sqliters_types::preupdate_hook_enabled(), sqliters_types::session_enabled());
+        sqliters_types::set_session_options(true, true);
+        Self { previous, _lock: lock }
+    }
+}
+
+impl Drop for SessionOptionsOn {
+    fn drop(&mut self) {
+        sqliters_types::set_session_options(self.previous.0, self.previous.1);
+    }
+}
 
 /// The C reference shell built with the options of the Rust library (`sqlite3_ext`: FTS5,
 /// R-Tree, DBSTAT, math functions).
