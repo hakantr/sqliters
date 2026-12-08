@@ -501,3 +501,12 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 
 - Tam Tcl koşusu `r41m-74efcd2` (JOBS=5, TIMEOUT=3000): eşit 1271, sapma 2, kapsam eksik 84, fark 187; 1105 dosya C ile tam eşit. koord-r38'e göre iyi: backup_ioerr (fail 59503/69421 → pass 68505), fuzz4 (koord-r38 saat 00-02 arasında atlamıştı). Kötü yalnız fts3rnd: zaman aşımı → 97466/139716 (Y-48, önceden var; 3000 sn sınırıyla ilk kez sonuna kadar koştu).
 - Tam `cargo test`: 61 ad, koord-r38 ile aynı. CLI betikleri aynı. Birleştirildi: `0ad2a3a`.
+
+## d28 (`ff882549`, referans `2da5f515` 3.56.0, 2026-12-08)
+
+- Referans tazeleme `65ceee7c` → `2da5f515` (2 commit: 40ef503 `.recover` ASCII dışı adlar + VERSION 3.56.0 + misc001.sql; 2da5f51 OP_Column). C ikilileri yeniden derlendi, testfixture `compile_options` değişmedi. Port'ta sürüm dizeleri ff882549.
+- Süreler: cargo 600 sn, C Tcl 1102 sn (JOBS=4), Rust Tcl 5866 sn (JOBS=5, TIMEOUT=3000; R42/R43 ve koord-r42 ile aynı anda).
+- Sınıflar: eşit 1271, bilinçli sapma 2, kapsam eksik 84, fark 187; 1105 dosya C ile tam eşit (d27: 1053). koord-r41 ile dosya dosya aynı.
+- d27'ye göre 65 iyi (session ailesi, walvfs, on FTS5 dosyası, fts5tokfail/fault6, backup_ioerr, fts3fault/3, walfault …). "Kötü" 12: faultsim toplamları (fts5fault1/3/7/8/A/E/I: R32'nin tek geçişli hazırlaması; pagerfault −3, tempfault −1), savepoint4 3566 → 3440 (C 3402) ve ioerr3 171 → 165 (= C), fts3rnd zaman aşımı → 97466/139716 (Y-48).
+- `cargo test` 62: d27'ye göre `fts5_rebuild_delete_all_external_content_512` ve `fts5_locale_tables_write_the_file_c_writes` geçiyor; `secure_delete_zeroes_the_gap_of_a_rebuilt_page_as_c_does` sürüm güncellemesiyle düştü (C 3.55'in dosya özetini bekliyordu; d0502c4b C 3.56'nın özetine çevirdi).
+- CLI: misc001.sql trunk'ta 40 → 41 test; C 41 ok, Rust 41 test 2 hata (önceki 2 hata). C tabanı eski referansa göre yalnız rastgele sayı oynaması.
