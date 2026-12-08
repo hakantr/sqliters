@@ -73,3 +73,20 @@ Ek bulgu (ic.test, debug, ic-c.txt/ic-r.txt): integrity-check içindeki her yine
 
 rtree (rtree.rs, geopoly.rs: tek commit): `Rtree.node_blob` (pNodeBlob) ve `nodeAcquire` yeniden aç/aç mantığı (rtree.c:756-797), `nodeBlobReset` noktaları: nodeAcquire hata kolu (834), rtreeRelease (Drop), rtreeDestroy (1120), rtreeClose `nCursor==0 && !inWrTrans` (1198; imleç Drop'unda, ctx yok: tutamak düşer, makinesi bir sonraki blob çağrısında durdurulur), rtreeEndTransaction (xSync/xCommit/xRollback, 3398), rtreeRename (3378), rtreeSavepoint (3404). rtreeSqlInit: 8 kalıcı deyim `stmts[8]` (C metni, `'%q'.'%q_node'` tırnaklı; aux varsa UPSERT `%w`), `SQLITE_PREPARE_PERSISTENT|NO_VTAB`, `zReadAuxSql` (bayrak 0). Yardımcı çağrıları `stmt_exec`/`stmt_read_int` (tek adım)/`read_aux_row` ile değişti; `rtreeNewRowid` `sqlite3_last_insert_rowid`.
 Silinenler (vtab_api.rs): shadow_get_rowid, shadow_put_rowid, shadow_delete_rowid, shadow_rowid_blob_eq, shadow_max_rowid, shadow_blob_read, shadow_int_read, shadow_insert_row, shadow_replace_blob, shadow_replace_int, shadow_delete_counted, `ShadowHint`, `ShadowBlobRead`. `shadow_wr_seek` ve `observe_shadow_*` 1. turda silinmişti; çekirdekte (core) gerçeklemeleri zaten kalmamıştı.
+
+## 7. Koşular ve doğrulama (3. tur)
+- Tcl `ref-m3-a` (fts5/progress/interrupt/auth/trace/vtab/incrblob/alter ilişkili 193 dosya, fts5aj ve fts3rnd hariç, bin3a = d1c108c1 öncesi çalışma ağacı): koord-r41 ile durum/geçen eşit; yalnız alt test sayıları: fts5fault* (bellek-sayi, hepsi pass) ve fts5interrupt 379 -> 438 (C 438).
+- Tcl `ref-m3-b` (27 rtree dosyası, rtree/geopoly commit'i): koord-r41 ile birebir aynı (durum ve sayılar).
+- CLI betikleri `ref-m3-sql`: koord-r41-sql ile aynı; misc001.sql 40 -> 41 test yalnız betik trunk yenilemesiyle değiştiği için (aynı 2 başarısız).
+- `cargo test --workspace --no-fail-fast` (`ref-m/cargo-m3a.log`): 62 başarısız = koord-r41 listesinin 61'i + `tek_c_yolu_tests::secure_delete_zeroes_the_gap_of_a_rebuilt_page_as_c_does`; bu test dalın tabanında (55faed8b, git stash ile) da düşüyor: btree-esit/tek-c-yolu birleşmesinden, bu turla ilgisiz. Çalıştırılmadı: fts5aj, fts3rnd (yavaş dosyalar, F7.5 süresi ölçülmedi); tam 503 dosyalık geniş liste.
+
+## 8. Kapsam bulguları
+- Y-53b (`fts5SavepointMethod` pzErrmsg erken dönüşü, fts5_main.c:3223): çekirdek `vtab_savepoint_all` modülün kendi geri çağrısı içindeyken (tablo ödünç alınmış) xSavepoint'i atlıyor (vtab.rs, `Err(Locked) => continue`); C'de pzErrmsg o geri çağrılarda kurulu olduğu için aynı sonuç (hiçbir şey yapmaz). Fark yalnız pzErrmsg kurulu olmayan geri çağrılarda (xBegin, xCommit...) olabilir; port'ta bayrak eklenmedi.
+- fts5 `prefix-index` komutu (fts5_main.c:1832, yalnız DEBUG) ve `bPrefixIndex` port'ta yok; TEST_NOIDX yolu onsuz çalışır.
+- Üretimde integrity-check satır başına +1 tık (C 38/satır, port 39), debug'da `SELECT segid,term..` taramalarında +1; `storage_scan` ve idx taramaları `query_sql` ile belleğe alınıyor (vdbe_host.rs `run_module_program`, ilerleme `add_ops` toplu). Akış (adım adım) çevirisi için ModuleBlob benzeri duraklatılmış deyim tutamağı gerekir; yapılmadı.
+- fts3 `pSegments`: `read_block` her çağrıda aç/oku/kapa; C yeniden kullanır ve ilk `nPopulate` parçası (FTS3_NODE_CHUNK) ile okur (fts3_write.c:1231-1268, 1401): yapılmadı, SegmentsClose noktaları (~20) port'ta karşılıksız.
+- Düşen ModuleBlob'un Vdbe'si bir sonraki blob açılışında durdurulur (rtree imleç Drop'u da bu yolu kullanır); yapılmadı.
+- Şema yükleme tıkları ve `SELECT k,v FROM t1_config` iç içe çalışması (ilk deyimde) 2. turdan açık.
+
+## 9. Kalan (öncelik)
+1. fts5 storage_scan akışı + üretim tık eşitliği. 2. fts3 pSegments. 3. Blob Vdbe'sinin düşürülürken durdurulması. 4. fts5 şema yükleme tıkları.
