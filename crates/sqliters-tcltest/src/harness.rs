@@ -1990,7 +1990,9 @@ impl SqliteTestHost {
         // (sqlite3GlobalConfig is per process in C: each test file starts with the default)
         sqliters_vdbe::vdbesort::set_global_pmasz(sqliters_vdbe::vdbesort::DEFAULT_PMASZ);
         sqliters_core::set_global_covering_index_scan(true);
-        let lock_geometry = LockGeometry::test_64k();
+        // the pending byte starts at its default (sqlite3PendingByte 0x40000000, sqliteInt.h);
+        // only tester.tcl:102 moves it to 0x10000
+        let lock_geometry = LockGeometry::PRODUCTION;
         let vfs_counters = Arc::new(HarnessVfsCounters::default());
         let clock_seconds = Arc::new(AtomicI32::new(0));
         let disk_vfs: Arc<dyn Vfs> = Arc::new(HarnessVfs {

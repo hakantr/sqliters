@@ -875,10 +875,13 @@ fn testfixture_1024_page_size_vs_production_4096_and_pending_byte_controls() {
         host.borrow().default_page_size(),
         TESTFIXTURE_DEFAULT_PAGE_SIZE
     );
-    assert_eq!(host.borrow().lock_geometry(), LockGeometry::test_64k());
+    // a fresh process starts with the default pending byte (0x40000000); tester.tcl:102
+    // (`sqlite3_test_control_pending_byte 0x0010000`) moves it
+    assert_eq!(host.borrow().lock_geometry(), LockGeometry::PRODUCTION);
 
     let mut interp = TclInterp::new(tmp.path().to_path_buf(), Some(host.clone()));
     bootstrap_tester(&mut interp, &host, tmp.path()).expect("bootstrap tester");
+    assert_eq!(host.borrow().lock_geometry(), LockGeometry::test_64k());
 
     let prod_path_tcl = prod_path.to_string_lossy().into_owned();
     interp
