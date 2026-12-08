@@ -536,3 +536,21 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 ### Birleştirme doğrulaması: `btree-esit` R48 (`7ee580ea`)
 
 - Tam Tcl koşusu `r48-7ee580e` (JOBS=5, TIMEOUT=3000): d29 ile her dosyada aynı (eşit 1273, tam eşit 1107). Tam `cargo test` 61, d29'un adları. CLI d29 ile aynı. Birleştirildi.
+
+### Birleştirme doğrulaması: `yetenek` R44-R51 (`acd16133`, tek-c-yolu `b44e8ace` ile birleşik)
+
+- Tam Tcl koşusu `koord-r51` (ikililer `r51m-acd1613`, JOBS=5, TIMEOUT=3000): eşit 1290, bilinçli sapma 2, kapsam eksik 82, fark 170; 1124 dosya C ile tam eşit (d29: 1273/2/84/185, 1107).
+- d29'a göre 79 iyi (malloc*, bitvec, syscall, sysfault, unixexcl, lock5, mmap2, oserror, tempfault, pagerfault, walfault, sortfault, init, tkt-313723c356 …).
+- Kötü 8:
+  - capi3c 289/290, e_fkey 930, select7 24, sort2 10: C'nin alt test sayıları (`clang_sanitize_address` C gibi 1, ENABLE_MISUSE atlamaları); capi3c-14.1 d29'da da düşüyordu.
+  - like-14.1/14.2: 1 ms süre ölçümü yük altında aşıldı; tek başına 158/158.
+  - unionvtabfault 24/133 (d29 26/133, aynı "out of memory" sınıfı, iki transient yineleme daha) ve windowfault 438 (d29 443, C 5555): faultsim sayıları, bütçe kapsamı.
+  - backup_ioerr: zaman aşımı; disk yükünde tek başına 81376/81376 (3652 s).
+- `cargo test` 61, d29 adları. CLI d29 ile aynı. Birleştirildi (`7abc490`).
+- Yavaşlık kod kaynaklı değil: ioerr2 aynı yükte r46/r48/r50/r51 ikilileriyle 177-179 s (d29'da 37 s). Paralel tam koşuların fsync yükü; medyan dosya süresi ~1.1×.
+
+### Birleştirme doğrulaması: `paylasim` R50 (`d64e5042`, D2/D3)
+
+- Tam Tcl koşusu `koord-r50` (ikililer `r50-d64e504`): d29 ile dosya dosya aynı (eşit 1272 + pagerfault'un sınıf değişimi). Farklar yalnız pagerfault 2819 → 2824 (`cache=shared` satırları paylaşıyor, hepsi geçiyor) ve backup_ioerr zaman aşımı (tek başına 81376/81376, 3668 s).
+- `cargo test` 61, d29 adları. CLI d29 ile aynı.
+- Birleştirildi (`81b239b`; `attach.rs` çakışması: salt-okunur yeniden deneme yok + paylaşım araması). Birleşik ağaç d30'da doğrulanacak.
