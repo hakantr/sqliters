@@ -1928,7 +1928,9 @@ impl Fts5Index {
         //
         // fts5_index.c:7744 (`#ifdef SQLITE_DEBUG`): "if( pConfig->bPrefixIndex==0 ||
         // (flags & FTS5INDEX_QUERY_TEST_NOIDX) ){ iIdx = 1+pConfig->nPrefix; }else"
-        if (flags & FTS5INDEX_QUERY_TEST_NOIDX) != 0 {
+        // (without SQLITE_DEBUG the `else` below alone decides: bPrefixIndex==0 has no prefix
+        // indexes, so the loop leaves iIdx at 1+nPrefix as well)
+        if sqliters_types::debug_enabled() && (flags & FTS5INDEX_QUERY_TEST_NOIDX) != 0 {
             i_idx = 1 + n_prefix;
         } else if (flags & FTS5INDEX_QUERY_PREFIX) != 0 {
             let n_char = index_charlen(token) as usize;

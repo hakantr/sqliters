@@ -1879,10 +1879,15 @@ impl Fts5Index {
         // sqlite3_bind_blob(pIdxSelect, 2, aBlob, 2, SQLITE_STATIC);
         // assert_nc( sqlite3_step(pIdxSelect)!=SQLITE_ROW ); p->rc = sqlite3_reset(pIdxSelect);"
         // (assert_nc(x): "assert( sqlite3_fts5_may_be_corrupt || (x) )" - fts5Int.h:130)
-        self.stmts.prepare(IDX_STMT_IDX_SELECT, ctx, &self.sql_idx_select)?;
-        if !sqliters_types::FTS5_MAY_BE_CORRUPT.load(std::sync::atomic::Ordering::Relaxed) {
-            let args = [Value::Integer(i64::from(i_segid)), Value::Blob(vec![0xff, 0xff])];
-            ctx.query_sql_first_row_flags(&self.sql_idx_select, &args, 0)?;
+        // The block is SQLITE_DEBUG only: it runs when `sqliters_types::debug_enabled()`
+        // (docs/OZELLIKLER.md, DEBUG row); a production build neither prepares pIdxSelect here nor
+        // steps it.
+        if sqliters_types::debug_enabled() {
+            self.stmts.prepare(IDX_STMT_IDX_SELECT, ctx, &self.sql_idx_select)?;
+            if !sqliters_types::FTS5_MAY_BE_CORRUPT.load(std::sync::atomic::Ordering::Relaxed) {
+                let args = [Value::Integer(i64::from(i_segid)), Value::Blob(vec![0xff, 0xff])];
+                ctx.query_sql_first_row_flags(&self.sql_idx_select, &args, 0)?;
+            }
         }
         Ok(i_segid)
     }
@@ -5610,7 +5615,10 @@ impl Fts5Index {
                     self.dlidx_iter_next_r(ctx, &mut dl, 0)?;
                 }
                 i_dlidx_prev_leaf = i_pg;
-                self.test_dlidx_reverse(ctx, i_segid, i_idx_leaf)?;
+                // fts5_index.c:8728-8731: without SQLITE_DEBUG fts5TestDlidxReverse is an empty macro
+                if sqliters_types::debug_enabled() {
+                    self.test_dlidx_reverse(ctx, i_segid, i_idx_leaf)?;
+                }
             } else {
                 i_dlidx_prev_leaf = seg.pgno_last;
             }
@@ -5783,7 +5791,10 @@ impl Fts5Index {
             let i_rowid = mi.a_seg[i_first].i_rowid;
             // "If this is a new term, query for it. Update cksum3 with the results."
             let z = mi.a_seg[i_first].term.clone();
-            self.test_term(ctx, &mut prev_term, &z, cksum2, &mut cksum3, &mut b_test_fail)?;
+            // fts5_index.c:8728-8731: an empty macro without SQLITE_DEBUG
+            if sqliters_types::debug_enabled() {
+                self.test_term(ctx, &mut prev_term, &z, cksum2, &mut cksum3, &mut b_test_fail)?;
+            }
             if detail == Detail::None {
                 let s = &mi.a_seg[i_first];
                 let is_empty = s.leaf.is_some() && s.n_pos == 0;
@@ -5831,7 +5842,9 @@ impl Fts5Index {
             }
             self.multi_iter_next(ctx, &mut mi, false, 0)?;
         }
-        self.test_term(ctx, &mut prev_term, &[], cksum2, &mut cksum3, &mut b_test_fail)?;
+        if sqliters_types::debug_enabled() {
+            self.test_term(ctx, &mut prev_term, &[], cksum2, &mut cksum3, &mut b_test_fail)?;
+        }
         drop(mi);
 
         if b_use_cksum && cksum != cksum2 {
@@ -5975,17 +5988,6 @@ mod tests {
             }
             fn query_sql(&mut self, _sql: &str, _params: &[Value]) -> Result<Vec<Vec<Value>>> {
                 Ok(Vec::new())
-            }
-            fn shadow_get_rowid(
-                &mut self,
-                _shadow_table: &str,
-                rowid: i64,
-            ) -> Result<Option<Vec<Value>>> {
-                self.reads.push(rowid);
-                Ok(self
-                    .blobs
-                    .get(&rowid)
-                    .map(|b| vec![Value::Integer(rowid), Value::Blob(b.clone())]))
             }
             fn blob_open(
                 &mut self,
