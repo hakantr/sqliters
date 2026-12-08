@@ -1121,3 +1121,41 @@ Dal `paylasim`. Bu turda yalnız adım 1a yapıldı: `docs/tasarim/schema-tek.md
 
 ## Koşulmayan
 Tam Tcl, CLI, cargo: kod değişmediği için koşulmadı.
+
+# 25. tur (şema deposu: adım 1, 4 ve 2/6 kısmen)
+
+Dal `paylasim`. Worktree `/home/hakan/github/sqliters-sc`. Scratch `ref-b/`, etiketler `ref-b-*`.
+
+## Yapılanlar
+(commit 87606aac)
+- Adım 1 (kısmen): C'nin `SELECT*FROM"%w".sqlite_master ORDER BY rowid` (prepare.c:392-395, salt okunurda `WHERE type<>'trigger'`) sorgusunun satırları `sqlite_schema` b-tree'sinden okunur: `DbSlot::read_schema_rows` (db_set.rs), `ConnectionInner::c_read_schema_rows` (lib.rs; prepare.c:360-368 `openedTransaction`). `Host::schema_rows` (cgen.rs): bağlantıyı ödünç alan (`Source::Lent`) derlemede doğrudan b-tree; yalnız `&ConnectionInner` gören (`Source::Refs`) yollarda `ConnectionInner::c_prefetch_schema_rows` ile önceden okunmuş tampon (`DbSlot.c_schema_rows`, damga = c_clear_seq + örnek kimliği + şema çerezi); tampon yoksa eski kataloğun uydurduğu satırlar (`cgen::catalog_rows`) GEÇİCİ YEDEK.
+- Adım 4 (kısmen): `SchemaEvent` günlüğü (`DbSlot.c_schema_log`, `schema_events_since`) silindi. OP_ParseSchema/OP_Drop*/OP_LoadAnalysis/OP_Destroy (`vdbe_host.rs`) değişikliği C'deki gibi o anda uygular: `cgen::c_apply_schema_event` -> `build_tab::apply_schema_event` (kalıcı nesneleri alır, uygular, geri bırakır). `Drop for Parse` kalıcı nesneleri geri bırakır; alter.c işlevleri (`rename.rs`: sqlite_rename_*/drop_column/quotefix) artık her çağrıda şemayı baştan yüklemez, kalıcı nesneleri alır (`adopt_schema_cache`).
+- Adım 2/6 (kısmen): `DB_SchemaLoaded` kurulu değilken (`!slot.c_loaded`, prepare.c:504-520) düzenli yükleme önce C portunun denetleyen yüklemesinden geçer (`ConnectionInner::c_check_schema_load` -> `run_init_check` -> `sqlite3_init_check`); hata iletisi `corruptSchema()` yolundan gelir. `SchemaRow.name_null/root_null` (prepare.c:114, 170: `argv[3]==0`, `argv[1]==0`; `zObj = azObj[1] ? azObj[1] : "?"`).
+- codegen `schema.rs` başlık yorumu düzeltildi.
+
+## Bulgular (kanıtlı)
+- Eski katalog ve C portu arasındaki gerçek yapıştırıcı `catalog_fingerprint` + `c_clear_seq`: `slot.schema = ...` ile katalog yer değiştirince (deserialize, backup, attach, rollback ...) C portunun kalıcı nesnelerini geçersiz kılan tek şey parmak izi. Bunu silmenin (adım 5) önkoşulu: `slot.schema = ` atayan her yerde (`lib.rs` ~25 yer, `db_set.rs`, `backup.rs`, `exec_ctx.rs`, `txn.rs`, `journal.rs`) C'nin karşılığı (`sqlite3ResetOneSchema`/`SchemaClear`, `DbSlot::note_c_schema_reset`) açıkça çağrılmalı. Kanıt: parmak izi geçici olarak kaldırıldığında corruptL-18.1 düştü (deserialize C portunun nesnelerini yenilemedi).
+- Bir yükleme C'nin kalıcı şemasına dokunmayan yerde yapılırsa (OP_ParseSchema P4==0 sırasında kalıcı nesneleri atmak, `c_check_schema_load`ı `c_loaded` koşuluna bağlamamak) corruptN-7.3 ve corrupt5-1.1 düşer: C yeniden yüklemez (vdbe.c:7457-7459 yalnız iDb'yi temizler; DB_SchemaLoaded kurulu iken sqlite3Init yük yapmaz, prepare.c:504-520).
+- Derleme sırasında yalnız `&ConnectionInner` gören (`Source::Refs`) yollar b-tree okuyamaz (`Btree` imleçleri `&mut`): `select_schema_probe`, `c_prepare_diagnostic`, `prepare_nested*`, `run_alter_function`, `run_init_check`. Bunlar için ya çağıran yerde `c_prefetch_schema_rows` çağrılmalı ya da imza `&mut ConnectionInner` almalı; o zaman `cgen::catalog_rows` (yedek) silinir. `SQLITERS_SCHEMA_ROWS_CHECK=1` ile koşunca `SCHEMA_ROWS_FALLBACK` bu yolların sayısını gösterir (alter.test: 118; trigger1/view: 0).
+
+## Şu anki durum
+- Yarım iş yok, her şey commit'te (87606aac). Adım 3 (katalog sorguları SchemaState/Table'a) ve adım 5 (core schema.rs'nin silinmesi, Table üzerinde küçük API) BAŞLANMADI. Adım 4'ün parmak izi/`SchemaCache.sync` kısmı ve adım 6 (`init_row_check_name_message` çift kullanımı) açık.
+- `.schema` kullanım sayıları: db_set 90, lib 87, vdbe_host 29, exec_ctx 11, trigger 10, blob 9, cgen 6, vtab 5, vtab_calls 5. Dış crate (cli, tcltest, ext, tests) `ColumnSchema/TableSchema` yeniden dışa aktarımını kullanmıyor: adım 5 yalnız lib.rs:139-141.
+
+## Doğrulama (87606aac)
+- Hedefli Tcl (635 dosya, `ref-b/tgt.lst`) d29'a karşı: 2 fark. vtab_err iyileşti (147 -> 171). fts3corrupt4-29.1 düştü.
+- cargo test --workspace: d29-cargo-fails.txt'e göre yeni düşen yok (son küçük düzeltmeden sonra yalnız `cold_scalar_reads_schema...` tek başına koşuldu, geçti).
+- CLI betikleri (run-sql.sh) d29-sql.tsv ile aynı (düzeltmelerin bir kısmından önceki ikiliyle).
+- KOŞULMADI: tam 1544 dosyalık Tcl takımı; son düzeltmeler (okuma işleminin her durumda bitirilmesi, hata yayılımı, select_schema_use hatası) sonrası CLI betikleri ve tam cargo yeniden koşulmadı.
+
+## Kapsam bulguları
+- fts3corrupt4-29.1: C'de ilk `INSERT INTO t1(a) ...` başarılı olur, son `INSERT INTO t1(t1) SELECT x FROM t2` "database disk image is malformed" verir (testfixture ile doğrulandı). Port artık ilk üçünde C gibi başarılı (eskiden ilk INSERT yanlışlıkla malformed verip testi tesadüfen geçiriyordu); son deyim "SQL logic error" veriyor. Bu 24.7, 25.6a/b, 28.8 ile aynı eski fts3 bozuk-veri boşluğu (SQL logic error yerine malformed); şema işinden bağımsız. Sonraki adım: fts3 xUpdate özel komut yolunda bozuk segdir okunurken SQLITE_CORRUPT_VTAB yerine SQLITE_ERROR dönen yeri bul.
+- `SQLITERS_SCHEMA_ROWS_CHECK=1` ile `SCHEMA_ROWS_FALLBACK` yedek kullanımını sayar (alter.test: 118).
+
+## Kalan işler (öncelik sırası)
+1. Yedek `cgen::catalog_rows`'u sil: Refs yollarında (`select_schema_probe`, `c_prepare_diagnostic`, `prepare_nested*`, `run_alter_function`, `run_init_check`) çağıran yerde `c_prefetch_schema_rows` ya da `&mut ConnectionInner` ver.
+2. Adım 5'in önkoşulu: `slot.schema = ` atayan her yerde `note_c_schema_reset` açıkça çağrılsın; sonra `catalog_fingerprint`, `SchemaPos.fingerprint`, `SchemaCache.sync` silinir (kanıt: parmak izi kalkınca corruptL-18.1 düştü).
+3. Adım 3: db_set.rs, blob.rs, vtab*.rs, trigger.rs, cgen.rs katalog aramaları `SchemaState`/`Table`'a.
+4. Adım 5: core schema.rs silinir; Table üzerinde bildirilen tür, notnull, pk, autoinc API'si.
+5. Adım 6: `init_row_check_name_message` (prepare.c:167) çift kullanımı; eski yükleyici (schema.rs:1386, 1628) kalkınca kendiliğinden kapanır.
+6. Bitişte tam 1544 dosyalık takım, CLI betikleri ve tam cargo.
