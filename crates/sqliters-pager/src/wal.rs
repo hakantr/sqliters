@@ -510,15 +510,10 @@ impl Wal {
                     }
                     Some(f)
                 }
-                Err(rw_err) => {
-                    if vfs.exists(wal_path)? {
-                        let ro = vfs.open(Some(wal_path), OpenFlags::READONLY | OpenFlags::WAL)?;
-                        read_only_flags |= WAL_RDONLY;
-                        Some(ro)
-                    } else {
-                        return Err(rw_err);
-                    }
-                }
+                // wal.c:1763-1772 (sqlite3WalOpen): a failed sqlite3OsOpen() is the error; the
+                // read-only retry of a file that cannot be opened for writing is the VFS's
+                // (unixOpen, os_unix.c:6710), not this layer's
+                Err(rw_err) => return Err(rw_err),
             }
         };
 
