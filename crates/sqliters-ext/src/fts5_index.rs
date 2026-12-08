@@ -5987,6 +5987,41 @@ mod tests {
                     .get(&rowid)
                     .map(|b| vec![Value::Integer(rowid), Value::Blob(b.clone())]))
             }
+            fn blob_open(
+                &mut self,
+                _table: &str,
+                _column: &str,
+                rowid: i64,
+                _write: bool,
+            ) -> Result<sqliters_types::ModuleBlob> {
+                self.reads.push(rowid);
+                if !self.blobs.contains_key(&rowid) {
+                    return Err(SqliteError::new(ErrorCode::Error, "no such rowid"));
+                }
+                Ok(sqliters_types::ModuleBlob(Box::new(rowid)))
+            }
+            fn blob_reopen(&mut self, blob: &mut sqliters_types::ModuleBlob, rowid: i64) -> Result<()> {
+                self.reads.push(rowid);
+                if !self.blobs.contains_key(&rowid) {
+                    return Err(SqliteError::new(ErrorCode::Error, "no such rowid"));
+                }
+                blob.0 = Box::new(rowid);
+                Ok(())
+            }
+            fn blob_bytes(&self, blob: &sqliters_types::ModuleBlob) -> usize {
+                let rowid = *blob.0.downcast_ref::<i64>().unwrap();
+                self.blobs[&rowid].len()
+            }
+            fn blob_read(
+                &mut self,
+                blob: &mut sqliters_types::ModuleBlob,
+                buf: &mut [u8],
+                offset: usize,
+            ) -> Result<()> {
+                let rowid = *blob.0.downcast_ref::<i64>().unwrap();
+                buf.copy_from_slice(&self.blobs[&rowid][offset..offset + buf.len()]);
+                Ok(())
+            }
         }
 
         let mut pg0 = vec![0u8; 136];
