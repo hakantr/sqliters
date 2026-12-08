@@ -202,3 +202,33 @@ Kod commitli. Son ikili `ref-y-full3` (tam Tcl), `ref-y-sql`, cargo-y4 ile dogru
 - Duzelenler: init 36/36, triggerA, altermalloc, attachmalloc, fkey_malloc, mallocA-L, malloc3/6/7/8/9, walfault,
   walfault2, vtab_err, fts3cov/fts3expr (572/133 sayim artisi, hepsi gecer; C 7161/659 = kapsam).
 - Calistirilmayan: stmtvtab, unix-excl heap shm, walfault ioerr blok farki.
+
+---
+
+# Tur 4 (ref-y, 2026-12-08)
+
+## 1. Yapilanlar
+
+| Commit | Icerik | C dosyasi/satiri |
+|---|---|---|
+| de620b8f | walthread/thread3 kok nedeni: `sqlthread spawn` iscileri pending byte'i varsayilan 0x40000000 ile aciyordu (eacf9bf3'ten beri), ana yorumlayici tester.tcl:102 ile 0x10000'e tasiyordu; ayni veritabaninin baglantilari kilit sayfasi konusunda anlasamiyor, "Page 65: never used". Isci artik baslatan yorumlayicinin degerini alir (C'de `sqlite3PendingByte` surec geneli). walthread 57/57, thread3 3/3 | sqliteInt.h, tester.tcl:102 |
+| acf18fb6 | `begin_read` WAL hatasinda her zaman `pcache_reset` (tkt-313723c356 11/11); `test_agg_errmsg16`, `add_test_utf16bin_collate` | pager.c:3338-3342; test_func.c:161; test1.c:3472 |
+| 38089814 | ROLLBACK semayi hemen yeniden okumuyor (C `sqlite3ResetAllSchemasOfConnection`, sonraki prepare okur); malloc-3.35 | main.c sqlite3RollbackAll, prepare.c |
+| d2018363 | ATTACH'ta salt-okunur yeniden deneme kaldirildi (VFS'in isi); pagerfault-3-cantopen-transient.5; kullanilmayan `explicit_mode` alani silindi | os_unix.c:6707 |
+| 12d46a47 | TEMP veritabani: ERROR'dan cikan pager'in acik gunlugu bir sonraki SharedLock'ta geri oynatilir (`temp_journal_replay_pending`); `set_page_size` once ayirir (NOMEM'de hicbir sey degismez). pagerfault-10a/10b, tempfault-2/3 integrity, vacuum3-malloc-1 | pager.c:1970-1978, 5361-5447, sqlite3PagerSetPagesize |
+| a7bf59cc | `sqlite3_open16/open` NOMEM'de handle yok ("0"); malloc-17.0 | main.c openDatabase opendb_out |
+| (sonraki) | savepoint geri oynatmada yazma hatasi sayfa referansini birakir (pagerfault-11-full, tempfault-3-full) | pager.c:2532-2556 |
+| (sonraki) | WAL cercevesi tek `read` (recovery ve walBeginShmUnreliable) | wal.c:1544 |
+
+misc7 1141->1140: `misc7-1-misuse` artik calismiyor, cunku `clang_sanitize_address` C gibi 1 donuyor
+(ENABLE_MISUSE yok; test1.c:350). C'de de calismaz; gerileme degil. e_fkey 930, select7 24, sort2 10 ayni neden.
+
+## 2. Su anki durum
+Dogrulama sonuclari asagida (3. bolum).
+
+## 3. Yarim is / kalan
+1. walfault ioerr blok farki: WAL kurtarma okumasi C ile ayni (strace). Kalan fark: WAL modunda `begin_read_under_shared_lock`
+   sayfa 1 basligini ayrica 100 bayt `read_frame` ile okuyor (lib.rs ~4366), C yalnizca `sqlite3PagerGet(1)` yapar (fazla
+   simule I/O okumasi). Ayrica xShmLock: port 120,121,122'yi ayri cagirir, C 121-122'yi tek aralik (walLockExclusive n=2).
+2. misc7 C'ye gore 57 alt test eksik (c_realloc_test, c_collation_test komutlari yok, misc7-8 OOM beklentisi).
+3. WAL modunda OOM bloklari (kapsam, bellek-sayi).
