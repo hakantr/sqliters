@@ -3831,9 +3831,23 @@ impl Pager {
     /// Sets the page size before the database is initialized (`PRAGMA page_size = N`), or records
     /// `next_page_size` for a subsequent `VACUUM` when the database already has fixed pages or WAL.
     pub fn set_page_size(&mut self, new_size: u32) -> Result<()> {
+        self.set_page_size_inner(new_size, true)
+    }
+
+    /// `setDestPgsz` of `backup.c`: `sqlite3BtreeSetPageSize` → `sqlite3PagerSetPagesize` does no
+    /// I/O in the OPEN state (`pPager->eState>PAGER_OPEN` guards the file-size query); the
+    /// destination's file is looked at by the `sqlite3BtreeBeginTrans` that follows, so the
+    /// header probe of [`Pager::set_page_size`] must not run (it would consume an injected I/O
+    /// error C never sees and swallow it).
+    pub fn set_page_size_without_probe(&mut self, new_size: u32) -> Result<()> {
+        self.set_page_size_inner(new_size, false)
+    }
+
+    fn set_page_size_inner(&mut self, new_size: u32, probe: bool) -> Result<()> {
         self.ensure_not_closed()?;
         DatabaseHeader::validate_page_size(new_size)?;
-        if !self.is_wal_mode()
+        if probe
+            && !self.is_wal_mode()
             && self.state == TransactionState::Open
             && !self.is_memdb_backing
             && (!self.header_loaded || (!self.page_size_fixed && self.page_count == 0))
