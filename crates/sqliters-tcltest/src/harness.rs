@@ -519,11 +519,16 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_pagecache", "sqlite3_config_pagecache"),
     ("sqlite3_memdebug_fail", "sqlite3_memdebug_fail"),
     ("sqlite3_memdebug_pending", "sqlite3_memdebug_pending"),
+    ("sqlite3_memdebug_dump", "sqlite3_memdebug_dump"),
     ("sqlite3BitvecBuiltinTest", "sqlite3BitvecBuiltinTest"),
     ("test_syscall", "test_syscall"),
     ("sqlite3_memdebug_malloc_count", "sqlite3_memdebug_malloc_count"),
     ("sqlite3_shutdown", "sqlite3_shutdown"),
     ("sqlite3_initialize", "sqlite3_initialize"),
+    ("init_wrapper_install", "init_wrapper_install"),
+    ("init_wrapper_uninstall", "init_wrapper_uninstall"),
+    ("init_wrapper_clear", "init_wrapper_clear"),
+    ("init_wrapper_query", "init_wrapper_query"),
     ("sqlite3_config_uri", "sqlite3_config_uri"),
     ("sqlite3_config_pmasz", "sqlite3_config_pmasz"),
     ("sqlite3_config_cis", "sqlite3_config_cis"),
@@ -1660,6 +1665,17 @@ impl Vfs for HarnessVfs {
     }
 }
 
+#[derive(Default)]
+struct InitWrapped {
+    installed: bool,
+    mem_init: bool,
+    mem_fail: bool,
+    mutex_init: bool,
+    mutex_fail: bool,
+    pcache_init: bool,
+    pcache_fail: bool,
+}
+
 pub struct SqliteTestHost {
     /// The script `sqlite3_test_control_fault_install` installed (`faultSimScript`).
     fault_sim_script: Option<String>,
@@ -1702,6 +1718,9 @@ pub struct SqliteTestHost {
     tcl_mallocs: HashMap<String, (Vec<u8>, sqliters_types::membudget::MemGuard)>,
     tcl_malloc_next: u64,
     sqlite_initialized: bool,
+    /// test_init.c `struct Wrapped`: the mutex, memory and page cache subsystems as
+    /// `sqlite3_initialize()` starts them, and which of them is made to fail.
+    init_wrap: InitWrapped,
     default_uri: bool,
     pub report: TestFileReport,
     pub sqlite_test_dir: PathBuf,
@@ -2042,6 +2061,7 @@ impl SqliteTestHost {
             tcl_mallocs: HashMap::new(),
             tcl_malloc_next: 0x5500_0000,
             sqlite_initialized: true,
+            init_wrap: InitWrapped::default(),
             default_uri: false,
             report: TestFileReport {
                 file_name: file_name.to_string(),
@@ -3358,8 +3378,100 @@ fn dispatch_host_builtin(
                     "wrong # args: should be \"{invoked_name}\""
                 )));
             }
-            host.borrow_mut().sqlite_initialized = invoked_name == "sqlite3_initialize";
+            let mut h = host.borrow_mut();
+            if invoked_name == "sqlite3_shutdown" {
+                // sqlite3_shutdown(): each initialized subsystem is shut down (wrMemShutdown,
+                // wrMutexEnd, wrPCacheShutdown clear their flag)
+                h.sqlite_initialized = false;
+                h.init_wrap.mutex_init = false;
+                h.init_wrap.mem_init = false;
+                h.init_wrap.pcache_init = false;
+                return Ok("SQLITE_OK".to_owned());
+            }
+            if h.sqlite_initialized {
+                return Ok("SQLITE_OK".to_owned());
+            }
+            // main.c sqlite3_initialize(): sqlite3MutexInit, sqlite3MallocInit, then
+            // sqlite3PcacheInitialize; each is skipped once initialized and the first failure
+            // is returned with the later ones not started
+            let w = &mut h.init_wrap;
+            let (mutex_fail, mem_fail, pcache_fail) = if w.installed {
+                (w.mutex_fail, w.mem_fail, w.pcache_fail)
+            } else {
+                (false, false, false)
+            };
+            if !w.mutex_init {
+                if mutex_fail {
+                    return Ok("SQLITE_ERROR".to_owned());
+                }
+                w.mutex_init = true;
+            }
+            if !w.mem_init {
+                if mem_fail {
+                    return Ok("SQLITE_ERROR".to_owned());
+                }
+                w.mem_init = true;
+            }
+            if !w.pcache_init {
+                if pcache_fail {
+                    return Ok("SQLITE_ERROR".to_owned());
+                }
+                w.pcache_init = true;
+            }
+            h.sqlite_initialized = true;
             Ok("SQLITE_OK".to_owned())
+        }
+        "init_wrapper_install" => {
+            // test_init.c installInitWrappers() + init_wrapper_install(): the library is shut
+            // down and every subsystem is wrapped; the arguments name the ones that fail
+            let mut h = host.borrow_mut();
+            h.init_wrap = InitWrapped { installed: true, ..InitWrapped::default() };
+            h.sqlite_initialized = false;
+            for a in args {
+                match a.as_str() {
+                    "mem" => h.init_wrap.mem_fail = true,
+                    "mutex" => h.init_wrap.mutex_fail = true,
+                    "pcache" => h.init_wrap.pcache_fail = true,
+                    z => return Err(TclControl::Error(format!("Unknown argument: \"{z}\""))),
+                }
+            }
+            Ok(String::new())
+        }
+        "init_wrapper_uninstall" | "init_wrapper_clear" | "init_wrapper_query" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} \"")));
+            }
+            let mut h = host.borrow_mut();
+            match invoked_name {
+                "init_wrapper_uninstall" => {
+                    h.sqlite_initialized = false;
+                    h.init_wrap.installed = false;
+                    h.init_wrap.mutex_init = false;
+                    h.init_wrap.mem_init = false;
+                    h.init_wrap.pcache_init = false;
+                    Ok(String::new())
+                }
+                "init_wrapper_clear" => {
+                    h.init_wrap.mutex_fail = false;
+                    h.init_wrap.mem_fail = false;
+                    h.init_wrap.pcache_fail = false;
+                    Ok(String::new())
+                }
+                _ => {
+                    let w = &h.init_wrap;
+                    let mut l = Vec::new();
+                    if w.mutex_init {
+                        l.push("mutex");
+                    }
+                    if w.mem_init {
+                        l.push("mem");
+                    }
+                    if w.pcache_init {
+                        l.push("pcache");
+                    }
+                    Ok(l.join(" "))
+                }
+            }
         }
         "sqlite3_config" => {
             // test_mutex.c test_config(): singlethread / multithread / serialized or an integer;
@@ -4914,6 +5026,14 @@ fn dispatch_host_builtin(
                 return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name}\"")));
             }
             Ok(sqliters_types::membudget::memdebug_pending().to_string())
+        }
+        // test_malloc.c test_memdebug_dump (:496): the dump itself needs SQLITE_MEMDEBUG
+        // (mem2.c), which the reference build does not define (malloc_count is -1)
+        "sqlite3_memdebug_dump" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} FILENAME\"")));
+            }
+            Ok(String::new())
         }
         // test_malloc.c test_memdebug_malloc_count: -1 without SQLITE_MEMDEBUG
         "sqlite3_memdebug_malloc_count" => {
