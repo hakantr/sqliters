@@ -238,3 +238,33 @@ Dogrulama (ref-y-full4, d29 ile karsilastirma, fts5aa duzeltmesinden ONCE kosuld
    simule I/O okumasi). Ayrica xShmLock: port 120,121,122'yi ayri cagirir, C 121-122'yi tek aralik (walLockExclusive n=2).
 2. misc7 C'ye gore 57 alt test eksik (c_realloc_test, c_collation_test komutlari yok, misc7-8 OOM beklentisi).
 3. WAL modunda OOM bloklari (kapsam, bellek-sayi).
+
+---
+
+# Tur 5 (ref-y, 2026-12-08)
+
+## 1. Yapilanlar
+| Konu | Icerik | C dosyasi/satiri |
+|---|---|---|
+| walfault | WAL okuma baslangicinda sayfa 1 basligi ayri 100 bayt `read_frame` yerine `pager_get(1)` ile (tek sayfa okumasi); `file_size` yalniz WAL'in db boyutu 0 iken | btree.c:3322 lockBtree, pager.c:3199-3236 pagerPagecount |
+| walfault | `pager_rollback_wal` `readDbPage` hatasini yutuyordu; ilk hata sonuc olur ve rollback sonunda pager hatasi kilitlenir (onbellek bayat kaliyordu; eski 100 bayt okuma bunu maskeliyordu) | pager.c:2532-2556 pagerRollbackWal, sqlite3PagerRollback |
+| walfault | Harness: unixWrite once yazar sonra IOERR/FULL simule eder; unixSync once diskfull, fsync, sync sayaci, sonra IOERR | os_unix.c:3703-3711, 3929-3934, 3804 |
+| misc7 | `c_realloc_test`, `c_collation_test` (+ core `create_collation_text_rep`, main.c:2928-2937), `sqlite3_errmsg16 0` = "out of memory" | test9.c:25-110, main.c sqlite3_errmsg16 |
+
+walfault blok farki (ioerr/full alt test sayisi, C -> Rust), ONCE: 10-full 4/2, 10-ioerr 8/10 ve 10/9, 13.1 17/19, 13.2 55/54, 13.3 43/46 ve 43/48,
+14-shmerr 32/38, 15-ioerr-p 16/14, 2-ioerr 21/23, 3-ioerr 36/38, 4-ioerr 48/49, 7-ioerr 20/22, 9-full 71/70, 9-ioerr-t 112/110.
+SONRA: 10-full 4/3, 10-ioerr 8/9 ve 10/9, 13.2 55/52, 13.3 43/46 ve 43/45, 14-ioerr-t 63/62, 14-shmerr 32/38, 15-ioerr-p 16/14,
+9-ioerr 111/107 ve 112/109. 2, 3, 4, 7, 13.1 esit. (OOM bloklari bellek-sayi kapsami, kovalanmadi.)
+
+## 2. Yontem (yeniden kullanilabilir, scratch'te)
+- C'nin sayilan I/O siralamasi: gdb `watch sqlite3_io_error_pending` (testfixture sembolleri var), frame 0 = seekAndRead/unixWrite/unixAccess/unixFileSize/unixSync...
+  Rust tarafi: harness `check_io_fault` icine gecici `std::fs::metadata("/ZZIO-<kod>")` + strace; iki liste `difflib` ile karsilastirilir.
+- Blok tek basina: walfault.test'te `do_faultsim_test` proc'unu yerine koyan script (prep, isaret, pending=1000000, body).
+- Gercek akis (`do_one_faultsim_test`) ile tek basina dongu arasinda fark var: 9-ioerr gercek akista Rust 107 iterasyonda duruyor, kendi
+  dongumde 110 (C ile ayni). Fark `-test` betiginin / onceki iterasyondan kalan durumun nfail'i degistirmesi (iterasyon 14: C nfail=1, Rust 2).
+  Sonraki adim: gercek `-test` betigini dongude calistirip ilk ayrilan iterasyonda iki tarafin hit listesini (gdb `watch sqlite3_io_error_hit`, Rust `ZZHIT`) karsilastirmak.
+
+## 3. Kalan (oncelik sirasiyla)
+1. walfault gercek akis farki (yukaridaki), shmerr-14 (32/38: xShmLock 121-122 tek aralik; port 120,121,122 ayri cagiriyor), full-10/9.
+2. stmtvtab (sqlite_stmt vtab + `sqlite3_next_stmt` baglanti listesi), unix-excl WAL heap shm, 6 SQLITE_DEBUG SQL fonksiyonu: YAPILMADI.
+3. misc7: 57 eksik alt testin kaynagi dogrulanmadi (C/Rust ad listesi karsilastirmasi: bkz. scratch m7).
