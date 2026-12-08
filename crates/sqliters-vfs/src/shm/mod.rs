@@ -467,7 +467,10 @@ impl ShmBackend for ObservedShmBackend {
     }
 
     fn unlock_slot(&self, connection_id: u64, slot: u8, kind: ShmLockKind) -> Result<()> {
-        (self.call)(WalShmEvent::Lock { slot, count: 1, kind, acquire: false })?;
+        // walUnlockShared/walUnlockExclusive (wal.c:1128, 1152) discard xShmLock's result, so
+        // the connection goes on as unlocked even when the VFS fails the unlock (a fault from
+        // the test VFS). The observer's verdict is therefore dropped and the lock is released.
+        let _ = (self.call)(WalShmEvent::Lock { slot, count: 1, kind, acquire: false });
         self.inner.unlock_slot(connection_id, slot, kind)
     }
 
@@ -476,12 +479,16 @@ impl ShmBackend for ObservedShmBackend {
     }
 
     fn update_exclusive_range(&self, connection_id: u64, range: Range<u8>, acquire: bool) -> Result<()> {
-        (self.call)(WalShmEvent::Lock {
+        let event = (self.call)(WalShmEvent::Lock {
             slot: range.start,
             count: range.end - range.start,
             kind: ShmLockKind::Exclusive,
             acquire,
-        })?;
+        });
+        // An unlock's result is ignored (walUnlockExclusive, wal.c:1152); see `unlock_slot`.
+        if acquire {
+            event?;
+        }
         self.inner.update_exclusive_range(connection_id, range, acquire)
     }
 
