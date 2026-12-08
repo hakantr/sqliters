@@ -437,6 +437,11 @@ pub enum WalShmEvent {
 struct ObservedShmBackend {
     inner: Arc<dyn ShmBackend>,
     call: Box<dyn Fn(WalShmEvent) -> Result<()> + Send + Sync>,
+    /// Regions this connection has mapped successfully. C calls xShmMap once per region and
+    /// caches the page in `pWal->apWiData` (walIndexPageRealloc, wal.c:600-650) until
+    /// xShmUnmap; the port asks the backend again on every access, so only the first
+    /// successful map of a region is reported to the observer.
+    mapped: Mutex<std::collections::HashSet<u32>>,
 }
 
 impl ShmBackend for ObservedShmBackend {
@@ -493,8 +498,17 @@ impl ShmBackend for ObservedShmBackend {
     }
 
     fn map_region(&self, region: u32, extend: bool) -> Result<Option<ShmChunk>> {
-        (self.call)(WalShmEvent::Map { region, extend })?;
-        self.inner.map_region(region, extend)
+        let known = self.mapped.lock().is_ok_and(|m| m.contains(&region));
+        if !known {
+            (self.call)(WalShmEvent::Map { region, extend })?;
+        }
+        let chunk = self.inner.map_region(region, extend)?;
+        if !known && chunk.is_some() {
+            if let Ok(mut m) = self.mapped.lock() {
+                m.insert(region);
+            }
+        }
+        Ok(chunk)
     }
 
     fn barrier(&self) {
@@ -507,6 +521,9 @@ impl ShmBackend for ObservedShmBackend {
     }
 
     fn close_session(&self, connection_id: u64, delete_on_last: bool) -> Result<()> {
+        if let Ok(mut m) = self.mapped.lock() {
+            m.clear();
+        }
         let callback = (self.call)(WalShmEvent::Unmap);
         let close = self.inner.close_session(connection_id, delete_on_last);
         callback.and(close)
@@ -564,6 +581,7 @@ impl WalShm {
         self.backend = Arc::new(ObservedShmBackend {
             inner: Arc::clone(&self.backend),
             call: Box::new(call),
+            mapped: Mutex::new(std::collections::HashSet::new()),
         });
         self
     }
