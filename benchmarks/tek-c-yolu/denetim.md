@@ -520,3 +520,8 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 
 - Tam Tcl koşusu `r43m-c272f10` (JOBS=5, TIMEOUT=3000): eşit 1271, sapma 2, kapsam eksik 84, fark 187; 1105 dosya C ile tam eşit. d28'e göre iyi: ioerr 10777 → 10862 (C 10884, hepsi geçiyor), misc7 1032/1036 → 1137/1141 (C 1197; aynı 4 eski düşüş); kötü yok. koord-r42'ye göre fts5 farkları modul-sql değişiklikleri (bu ağaçta yok).
 - Tam `cargo test`: 61 ad (d28'in 62'si eksi d0502c4b ile düzelen sürüm özeti testi). CLI betikleri d28 ile aynı. Birleştirildi: `18b2a16`; birleşik ağaç (modul-sql + R43) derlemesi temiz, bir sonraki tam denetimde (d29) koşulacak.
+
+### Birleştirme doğrulaması: `btree-esit` R45 (`76054ca4`, tek-c-yolu `cdec0fc9` ile birleşik)
+
+- Tam Tcl koşusu `r45-76054ca` (JOBS=5, TIMEOUT=3000): eşit 1272, sapma 2, kapsam eksik 84, fark 186; 1106 dosya C ile tam eşit. koord-r42'ye göre iyi: ioerr 10862, misc7 1137/1141; kötü: backup_ioerr 68505 → 67605, vacuum3 3010 → 2970 (ikisi de geçiyor). Koordinatörün aşama ölçümü (backup_ioerr döngü gövdesi, `sqlite_io_error_pending`=10⁹): kesme aşaması C'ye yaklaştı (4096/dolu step5000 1652 → 1506, C 1542); asıl fark yedekleme sırasında kaynak yazımı ve dolu, farklı sayfa boyutlu hedefte (Y-61).
+- Tam `cargo test`: 61 ad, değişmedi. CLI: misc001 2 → 1 hata. Birleştirildi: `c1aa9cf`.
