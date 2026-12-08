@@ -5609,7 +5609,6 @@ impl Pager {
             || self.is_wal_mode()
             || !matches!(self.journal_mode, JournalMode::Delete | JournalMode::Persist | JournalMode::Truncate)
             || source_page_size != self.tx_orig_header.page_size
-            || pgno > self.page_count.saturating_add(1)
             || pgno == self.lock_byte_page()
         {
             return self.backup_write_page(pgno, source_page_size, bytes);
