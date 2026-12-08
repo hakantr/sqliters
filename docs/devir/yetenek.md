@@ -16,7 +16,14 @@ sysfault 1291/1291 (C 1380: yalniz hata-enjeksiyon dongusu sayisi), bindxfer 8/8
 `deprecated` kapasitesi acildi (transfer_bindings ile).
 
 ## 2. Su anki durum
-Hepsi commitli, calisma agaci temiz. Son dogrulama sonuclari raporda.
+Hepsi commitli, calisma agaci temiz.
+Son dogrulama (dondurulmus ikili, 650 dosya, d28'e karsi): 607 ayni; yeni gorunen dosyalar:
+bitvec 71/71, lock5 23/23, mallocE 4/4, mallocF 18/18, mallocG 10/10, mallocJ 28/28, mmap2 152/152,
+oserror 12/12, syscall 80/80, sysfault 1291/1291, tkt3457 5/5, unixexcl 26/26, wal64k 5/5, rtreeD 8/8;
+dusenler (yalniz enjekte edilen N'inci ayirma basarisiz olmuyor = eksik ayirma noktasi):
+altermalloc 279/292, attachmalloc 84/90, fkey_malloc 252/266, mallocB 35/42, mallocD 43/44,
+mallocH 35/40, fts3cov +5 (transient), wherefault +1 (transient), triggerA-3 (6).
+cargo test --workspace: d28'e gore tek fark secure_delete (duzeldi); triggerA sarmalayicisi ignore edildi.
 
 ## 3. Yarim is
 Yok.
