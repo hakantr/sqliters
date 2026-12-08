@@ -108,7 +108,13 @@ impl Btree {
                 }
                 i_next += 1;
             }
-            self.pager_mut().backup_finalize(n_src_pages, &src_hdr, src_av)
+            // (backup.c:524-541: the source pages the destination page of the pending byte takes
+            // bytes from)
+            let mut tail_pages = Vec::new();
+            for pgno in self.pager().backup_tail_pages(src_ps, n_src_pages) {
+                tail_pages.push((pgno, from.pager_mut().read_page_unchecked(pgno)?.to_vec()));
+            }
+            self.pager_mut().backup_finalize(n_src_pages, &src_hdr, src_av, &tail_pages)
         })();
         if b_close_trans {
             let _ = from.end_read_if_unused();
