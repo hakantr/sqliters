@@ -161,7 +161,7 @@ fn schema_changed_by_another_connection_is_seen_by_table_hash_users() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// btree.c:7753 (trunk 3.55.0, rebuildPage): with `secure_delete` on, the unallocated gap
+/// btree.c:7753 (trunk 3.56.0, rebuildPage): with `secure_delete` on, the unallocated gap
 /// between the cell-pointer array and the cell content of a rebuilt page is zeroed, so the
 /// stale pointer left behind by a balance does not survive in it. The file below is the one
 /// the C shell writes for these statements (FNV-1a 64 of all 18944 bytes).
@@ -192,7 +192,7 @@ fn secure_delete_zeroes_the_gap_of_a_rebuilt_page_as_c_does() {
     let bytes = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_file(&path);
     assert_eq!(bytes.len(), 18944);
-    assert_eq!(fnv1a(&bytes), 0xccf1_c7a3_ea61_b1a0);
+    assert_eq!(fnv1a(&bytes), 0xf2df_c3b3_6a15_c0bc);
 }
 
 /// `sqlite3_test_control(SQLITE_TESTCTRL_FP_DIGITS)` (main.c:4905) changes `db->nFpDigit`, the
