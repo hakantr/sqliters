@@ -17,7 +17,6 @@ pub(crate) struct ParsedOpenTarget {
     pub is_private_temp: bool,
     pub readonly: bool,
     pub create_if_missing: bool,
-    pub explicit_mode: bool,
     pub immutable: bool,
     pub readonly_shm: bool,
     pub enable_8_3_names: bool,
@@ -138,7 +137,6 @@ pub(crate) fn parse_sqlite_uri(
             is_private_temp: true,
             readonly: is_conn_readonly,
             create_if_missing: default_create && !is_conn_readonly,
-            explicit_mode: false,
             immutable: false,
             readonly_shm: false,
             enable_8_3_names: false,
@@ -153,7 +151,6 @@ pub(crate) fn parse_sqlite_uri(
             is_private_temp: false,
             readonly: false,
             create_if_missing: true,
-            explicit_mode: false,
             immutable: false,
             readonly_shm: false,
             enable_8_3_names: false,
@@ -168,7 +165,6 @@ pub(crate) fn parse_sqlite_uri(
             is_private_temp: false,
             readonly: is_conn_readonly,
             create_if_missing: default_create && !is_conn_readonly,
-            explicit_mode: false,
             immutable: false,
             readonly_shm: false,
             enable_8_3_names: false,
@@ -202,7 +198,6 @@ pub(crate) fn parse_sqlite_uri(
 
     let mut readonly = is_conn_readonly;
     let mut create_if_missing = default_create && !is_conn_readonly;
-    let mut explicit_mode = false;
     let mut mode_memory = false;
     let mut immutable = false;
     let mut readonly_shm = None;
@@ -222,7 +217,6 @@ pub(crate) fn parse_sqlite_uri(
                     }
                 }
                 "mode" => {
-                    explicit_mode = true;
                     match val.as_str() {
                         "ro" => {
                             readonly = true;
@@ -301,7 +295,6 @@ pub(crate) fn parse_sqlite_uri(
             is_private_temp: false,
             readonly: false,
             create_if_missing: true,
-            explicit_mode,
             immutable: false,
             readonly_shm: false,
             enable_8_3_names,
@@ -318,7 +311,6 @@ pub(crate) fn parse_sqlite_uri(
             is_private_temp: false,
             readonly: false,
             create_if_missing: true,
-            explicit_mode,
             immutable: false,
             readonly_shm: false,
             enable_8_3_names,
@@ -333,7 +325,6 @@ pub(crate) fn parse_sqlite_uri(
             is_private_temp: true,
             readonly,
             create_if_missing,
-            explicit_mode,
             immutable,
             readonly_shm: false,
             enable_8_3_names,
@@ -348,7 +339,6 @@ pub(crate) fn parse_sqlite_uri(
         is_private_temp: false,
         readonly,
         create_if_missing,
-        explicit_mode,
         immutable,
         readonly_shm: readonly_shm.unwrap_or_default(),
         enable_8_3_names,
