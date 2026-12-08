@@ -1089,7 +1089,8 @@ impl Rtree {
             if old_rowid_valid && old_rowid != new_rowid_v && shape_nochange {
                 // The rowid changes but _shape does not. aData[2] holds no value in this
                 // case, so read the current _shape from the %_rowid table.
-                let row = ctx.shadow_get_rowid(&self.rowid_tbl, old_rowid)?;
+                // geopoly.c:1659-1672: prepare zReadAuxSql, bind, step once, finalize
+                let row = self.read_aux_row(ctx, old_rowid)?;
                 if let Some(row) = row {
                     shape = Some(row.get(2).cloned().unwrap_or(Value::Null));
                     shape_nochange = false;
@@ -1120,8 +1121,7 @@ impl Rtree {
             // If a rowid value was supplied, check if it is already present in the table. If
             // so, the constraint has failed.
             if new_rowid_valid && (!old_rowid_valid || old_rowid != cell.rowid) {
-                let exists = self.stmt_ok(2)
-                    && ctx.shadow_int_read(&self.rowid_tbl, &mut self.rowid_hint, cell.rowid, 1)?.is_some();
+                let exists = self.stmt_ok(2) && self.stmt_read_int(ctx, 2, cell.rowid)?.is_some();
                 if exists {
                     if ctx.vtab_on_conflict() == VTabConflictMode::Replace {
                         rc = self.rtree_delete_rowid(ctx, cell.rowid);

@@ -260,7 +260,6 @@ impl Fts4TermModule {
             b_prev_delete: false,
             b_no_incr_doclist: false,
             n_merge_count: 0,
-            seg_hint: sqliters_types::ShadowHint::NONE,
         };
         Ok(Box::new(TermVtab { st: Arc::new(Mutex::new(t)), i_index }))
     }

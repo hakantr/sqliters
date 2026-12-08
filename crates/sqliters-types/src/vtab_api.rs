@@ -320,6 +320,12 @@ pub trait VTabHostContext {
     fn query_sql_flags(&mut self, sql: &str, params: &[Value], _prepare_flags: u32) -> Result<Vec<Vec<Value>>> {
         self.query_sql(sql, params)
     }
+    /// A module that steps a statement once and resets it (`if( SQLITE_ROW==sqlite3_step(p) ){
+    /// ..column.. } sqlite3_reset(p)`, e.g. fts5's `PRAGMA data_version`): the first row, with
+    /// no second step. `query_sql_flags` with the machine stopping after the first row.
+    fn query_sql_first_row_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<Option<Vec<Value>>> {
+        Ok(self.query_sql_flags(sql, params, prepare_flags)?.into_iter().next())
+    }
     /// The statement of an eponymous pragma table (pragma.c `pragmaVtabFilter`:
     /// `sqlite3_prepare_v2()` and `sqlite3_step()` on the connection): its rows. A prepare error
     /// carries the nested message; a step error only its code.
@@ -334,29 +340,6 @@ pub trait VTabHostContext {
         path.to_path_buf()
     }
 
-    fn observes_progress(&self) -> bool {
-        false
-    }
-
-    /// Run a module's ordinary lookup to its first row when progress is observed.
-    /// The outer `None` leaves execution to the module's direct lookup.
-    fn observe_shadow_lookup(
-        &mut self,
-        _sql: &str,
-        _params: &[Value],
-    ) -> Result<Option<Option<Vec<Value>>>> {
-        Ok(None)
-    }
-
-    /// Observe a storage scan that collects the candidate rows for an outer write.
-    /// `None` leaves execution to the module's usual scan.
-    fn observe_shadow_write_scan(
-        &mut self,
-        _sql: &str,
-        _params: &[Value],
-    ) -> Result<Option<Vec<Vec<Value>>>> {
-        Ok(None)
-    }
     /// Executes ordinary SQL in the transaction currently being synchronized by xSync.
     #[doc(hidden)]
     fn execute_sync_sql(&mut self, _sql: &str, _params: &[Value]) -> Result<Vec<Vec<Value>>> {
@@ -423,126 +406,43 @@ pub trait VTabHostContext {
     /// Uses `SQLITE_PREPARE_NO_VTAB` semantics for counted SQL in this callback.
     fn restrict_counted_sql_to_ordinary_tables(&mut self) {}
 
-    /// Reads the bytes of the blob (or text) stored in column `col_idx` of row `rowid` of a
-    /// rowid shadow table into `out` (cleared first) — one row lookup, like
-    /// `sqlite3_blob_reopen` + `sqlite3_blob_read` of the whole value. `false`: no such row,
-    /// or the value is neither a blob nor text. `hint`: see [`ShadowHint`] (one per table,
-    /// kept by the caller).
-    fn shadow_blob_get(
+    /// `sqlite3_blob_open(db, zDb, zTable, zColumn, iRow, wrFlag, &pBlob)` on this table's
+    /// schema (vdbeblob.c:121-363): the handle runs vdbeblob.c's program on the connection.
+    /// The handle is dropped where C closes it with `sqlite3_blob_close()` of a read-only
+    /// handle; [`Self::blob_close`] closes it at once.
+    fn blob_open(
         &mut self,
-        shadow_table: &str,
-        _hint: &mut ShadowHint,
-        rowid: i64,
-        col_idx: usize,
-        out: &mut Vec<u8>,
-    ) -> Result<bool> {
-        out.clear();
-        let Some(row) = self.shadow_get_rowid(shadow_table, rowid)? else {
-            return Ok(false);
-        };
-        Ok(match row.get(col_idx) {
-            Some(Value::Blob(b)) => {
-                out.extend_from_slice(b);
-                true
-            }
-            Some(Value::Text(s)) => {
-                out.extend_from_slice(s.as_bytes());
-                true
-            }
-            _ => false,
-        })
-    }
-
-    /// One seek on a `WITHOUT ROWID` shadow table whose primary key is its first two
-    /// columns: the row with the largest second key column `<= k1` (`le`), or the smallest
-    /// one `> k1` (`!le`), among the rows whose first key column equals `k0` — what
-    /// `SELECT * FROM t WHERE c0=? AND c1<=? ORDER BY c1 DESC LIMIT 1` (or `c1>? ORDER BY c1
-    /// ASC LIMIT 1`) returns. `Ok(None)`: the host has no such path, the caller runs the SQL.
-    fn shadow_wr_seek(
-        &mut self,
-        _shadow_table: &str,
-        _k0: i64,
-        _k1: &[u8],
-        _le: bool,
-    ) -> Result<Option<Option<Vec<Value>>>> {
-        Ok(None)
-    }
-
-    /// Point-reads a single row by `rowid` from a standard rowid shadow table in `self.db_name()`.
-    /// Defaults to `query_sql` so custom/mock [`VTabHostContext`] implementations work unchanged.
-    fn shadow_get_rowid(&mut self, shadow_table: &str, rowid: i64) -> Result<Option<Vec<Value>>> {
-        let db_q = quote_vtab_sql_ident(self.db_name());
-        let tbl_q = quote_vtab_sql_ident(shadow_table);
-        let sql = format!("SELECT * FROM {db_q}.{tbl_q} WHERE rowid = ?1");
-        let mut rows = self.query_sql(&sql, &[Value::Integer(rowid)])?;
-        Ok(rows.pop())
-    }
-
-    /// Inserts (or replaces when `or_replace` is `true`) a single row at `rowid` in `shadow_table`.
-    /// `cols` matches the declared columns of `shadow_table` (with `rowid` at the `INTEGER PRIMARY KEY` slot).
-    fn shadow_put_rowid(
-        &mut self,
-        shadow_table: &str,
-        rowid: i64,
-        cols: &[Value],
-        or_replace: bool,
-    ) -> Result<()> {
-        let db_q = quote_vtab_sql_ident(self.db_name());
-        let tbl_q = quote_vtab_sql_ident(shadow_table);
-        let verb = if or_replace {
-            "INSERT OR REPLACE"
-        } else {
-            "INSERT"
-        };
-        if cols.is_empty() {
-            let sql = format!("{verb} INTO {db_q}.{tbl_q}(rowid) VALUES (?1)");
-            self.execute_sql(&sql, &[Value::Integer(rowid)])?;
-            return Ok(());
-        }
-        let mut ph = String::with_capacity(cols.len() * 4);
-        for i in 0..cols.len() {
-            if i > 0 {
-                ph.push_str(", ");
-            }
-            ph.push('?');
-            ph.push_str(&(i + 1).to_string());
-        }
-        let sql = format!("{verb} INTO {db_q}.{tbl_q} VALUES ({ph})");
-        self.execute_sql(&sql, cols)?;
-        Ok(())
-    }
-
-    /// Deletes a single row by `rowid` from `shadow_table`, returning `true` if a row was removed.
-    fn shadow_delete_rowid(&mut self, shadow_table: &str, rowid: i64) -> Result<bool> {
-        let db_q = quote_vtab_sql_ident(self.db_name());
-        let tbl_q = quote_vtab_sql_ident(shadow_table);
-        let sql = format!("DELETE FROM {db_q}.{tbl_q} WHERE rowid = ?1");
-        Ok(self.execute_sql(&sql, &[Value::Integer(rowid)])? > 0)
-    }
-
-    /// Zero-allocation fast check: returns `Ok(Some(true))` if `rowid` in `shadow_table` has a
-    /// `BLOB` at `col_idx` equal to `expected`, `Ok(Some(false))` if missing or different, or
-    /// `Ok(None)` if unsupported so the caller falls back to `shadow_get_rowid`.
-    fn shadow_rowid_blob_eq(
-        &mut self,
-        _shadow_table: &str,
+        _table: &str,
+        _column: &str,
         _rowid: i64,
-        _col_idx: usize,
-        _expected: &[u8],
-    ) -> Result<Option<bool>> {
-        Ok(None)
+        _write: bool,
+    ) -> Result<ModuleBlob> {
+        Err(SqliteError::misuse("no blob access here"))
     }
 
-    /// Returns `MAX(rowid)` from `shadow_table`, or `None` if the table is empty.
-    fn shadow_max_rowid(&mut self, shadow_table: &str) -> Result<Option<i64>> {
-        let db_q = quote_vtab_sql_ident(self.db_name());
-        let tbl_q = quote_vtab_sql_ident(shadow_table);
-        let sql = format!("SELECT max(rowid) FROM {db_q}.{tbl_q}");
-        let rows = self.query_sql(&sql, &[])?;
-        match rows.first().and_then(|r| r.first()) {
-            Some(Value::Integer(v)) => Ok(Some(*v)),
-            _ => Ok(None),
-        }
+    /// `sqlite3_blob_reopen(pBlob, iRow)`.
+    fn blob_reopen(&mut self, _blob: &mut ModuleBlob, _rowid: i64) -> Result<()> {
+        Err(SqliteError::misuse("no blob access here"))
+    }
+
+    /// `sqlite3_blob_bytes(pBlob)`.
+    fn blob_bytes(&self, _blob: &ModuleBlob) -> usize {
+        0
+    }
+
+    /// `sqlite3_blob_read(pBlob, z, n, iOffset)`.
+    fn blob_read(&mut self, _blob: &mut ModuleBlob, _buf: &mut [u8], _offset: usize) -> Result<()> {
+        Err(SqliteError::misuse("no blob access here"))
+    }
+
+    /// `sqlite3_blob_write(pBlob, z, n, iOffset)`.
+    fn blob_write(&mut self, _blob: &mut ModuleBlob, _data: &[u8], _offset: usize) -> Result<()> {
+        Err(SqliteError::misuse("no blob access here"))
+    }
+
+    /// `sqlite3_blob_close(pBlob)`.
+    fn blob_close(&mut self, _blob: ModuleBlob) -> Result<()> {
+        Ok(())
     }
 
     // ---------------------------------------------------------------------------------------
@@ -595,203 +495,15 @@ pub trait VTabHostContext {
         false
     }
 
-    /// `sqlite3_blob_open(db, zDb, shadow_table, <column col_idx>, rowid, 0)` followed by
-    /// `sqlite3_blob_bytes` and, when the size equals `out.len()`, `sqlite3_blob_read` of the
-    /// whole value into `out`. `hint` is an opaque per-table cache slot owned by the caller
-    /// (start it at [`ShadowHint::NONE`]); the host uses it to reach the table without looking
-    /// its name up again.
-    fn shadow_blob_read(
-        &mut self,
-        shadow_table: &str,
-        _hint: &mut ShadowHint,
-        rowid: i64,
-        col_idx: usize,
-        out: &mut [u8],
-    ) -> Result<ShadowBlobRead> {
-        let Some(row) = self.shadow_get_rowid(shadow_table, rowid)? else {
-            return Ok(ShadowBlobRead::NoRow);
-        };
-        let bytes: &[u8] = match row.get(col_idx) {
-            Some(Value::Blob(b)) => b,
-            Some(Value::Text(s)) => s.as_bytes(),
-            _ => return Ok(ShadowBlobRead::NotBlob),
-        };
-        if bytes.len() == out.len() {
-            out.copy_from_slice(bytes);
-        }
-        Ok(ShadowBlobRead::Size(bytes.len()))
-    }
-
-    /// `sqlite3_blob_open(db, zDb, shadow_table, <column col_idx>, rowid, 1)` followed by
-    /// `sqlite3_blob_write(pBlob, data, data.len(), offset)` and `sqlite3_blob_close`: the
-    /// bytes of the stored value are overwritten where they are. It is not a statement, so
-    /// nothing is counted. Returns `false` when there is no such row or the value is not a
-    /// blob / text of at least `offset + data.len()` bytes.
-    fn shadow_blob_write(
-        &mut self,
-        shadow_table: &str,
-        _hint: &mut ShadowHint,
-        rowid: i64,
-        col_idx: usize,
-        offset: usize,
-        data: &[u8],
-    ) -> Result<bool> {
-        let Some(mut row) = self.shadow_get_rowid(shadow_table, rowid)? else {
-            return Ok(false);
-        };
-        match row.get_mut(col_idx) {
-            Some(Value::Blob(b)) if b.len() >= offset + data.len() => {
-                b[offset..offset + data.len()].copy_from_slice(data);
-            }
-            _ => return Ok(false),
-        }
-        self.shadow_put_rowid(shadow_table, rowid, &row, true)?;
-        Ok(true)
-    }
-
-    /// `SELECT <column col_idx> FROM shadow_table WHERE rowid = ?1` read with
-    /// `sqlite3_column_int64`: `None` when there is no such row.
-    fn shadow_int_read(
-        &mut self,
-        shadow_table: &str,
-        _hint: &mut ShadowHint,
-        rowid: i64,
-        col_idx: usize,
-    ) -> Result<Option<i64>> {
-        let Some(row) = self.shadow_get_rowid(shadow_table, rowid)? else {
-            return Ok(None);
-        };
-        Ok(Some(match row.get(col_idx) {
-            Some(Value::Integer(i)) => *i,
-            Some(Value::Real(f)) => *f as i64,
-            _ => 0,
-        }))
-    }
-
-    /// `INSERT INTO shadow_table VALUES(?1, ?2, ...)` (`replace`: `REPLACE INTO`) on a table
-    /// whose first column is the INTEGER PRIMARY KEY and whose other columns have no declared
-    /// type: `?1` is `rowid` (`None` binds NULL: a new rowid is chosen by `OP_NewRowid`), the
-    /// rest `values`. `sql` is the text of that statement, used when the host cannot write
-    /// the table directly. Counted as a nested statement; returns the rowid written
-    /// (`sqlite3_last_insert_rowid`). An existing rowid without `replace` is SQLITE_CONSTRAINT.
-    fn shadow_insert_row(
-        &mut self,
-        _shadow_table: &str,
-        _hint: &mut ShadowHint,
-        sql: &str,
-        rowid: Option<i64>,
-        values: &[Value],
-        _replace: bool,
-    ) -> Result<i64> {
-        let mut row = Vec::with_capacity(values.len() + 1);
-        row.push(rowid.map_or(Value::Null, Value::Integer));
-        row.extend(values.iter().cloned());
-        self.execute_sql_counted(sql, &row)?;
-        Ok(self.last_insert_rowid())
-    }
-
-    /// `INSERT OR REPLACE INTO shadow_table VALUES(?1, ?2)` on a two-column table whose first
-    /// column is the INTEGER PRIMARY KEY, with `?2` bound to a blob; `rowid == None` binds
-    /// NULL (a new rowid is chosen by `OP_NewRowid`). Counted as a nested statement; returns
-    /// the rowid written (`sqlite3_last_insert_rowid`).
-    fn shadow_replace_blob(
-        &mut self,
-        shadow_table: &str,
-        _hint: &mut ShadowHint,
-        rowid: Option<i64>,
-        blob: &[u8],
-    ) -> Result<i64> {
-        let db_q = quote_vtab_sql_ident(self.db_name());
-        let tbl_q = quote_vtab_sql_ident(shadow_table);
-        let sql = format!("INSERT OR REPLACE INTO {db_q}.{tbl_q} VALUES(?1, ?2)");
-        let key = rowid.map_or(Value::Null, Value::Integer);
-        self.execute_sql_counted(&sql, &[key, Value::Blob(blob.to_vec())])?;
-        match rowid {
-            Some(r) => Ok(r),
-            None => {
-                let rows = self.query_sql("SELECT last_insert_rowid()", &[])?;
-                Ok(rows
-                    .first()
-                    .and_then(|r| r.first())
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0))
-            }
-        }
-    }
-
-    /// `INSERT OR REPLACE INTO shadow_table VALUES(?1, ?2)` on a two-column table whose first
-    /// column is the INTEGER PRIMARY KEY, with `?2` bound to an integer or NULL. Counted as a
-    /// nested statement; returns the rowid written.
-    fn shadow_replace_int(
-        &mut self,
-        shadow_table: &str,
-        _hint: &mut ShadowHint,
-        rowid: Option<i64>,
-        value: Option<i64>,
-    ) -> Result<i64> {
-        let db_q = quote_vtab_sql_ident(self.db_name());
-        let tbl_q = quote_vtab_sql_ident(shadow_table);
-        let sql = format!("INSERT OR REPLACE INTO {db_q}.{tbl_q} VALUES(?1, ?2)");
-        let key = rowid.map_or(Value::Null, Value::Integer);
-        let val = value.map_or(Value::Null, Value::Integer);
-        self.execute_sql_counted(&sql, &[key, val])?;
-        match rowid {
-            Some(r) => Ok(r),
-            None => {
-                let rows = self.query_sql("SELECT last_insert_rowid()", &[])?;
-                Ok(rows
-                    .first()
-                    .and_then(|r| r.first())
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0))
-            }
-        }
-    }
-
-    /// `DELETE FROM shadow_table WHERE rowid = ?1`, counted as a nested statement.
-    fn shadow_delete_counted(
-        &mut self,
-        shadow_table: &str,
-        _hint: &mut ShadowHint,
-        rowid: i64,
-    ) -> Result<()> {
-        let db_q = quote_vtab_sql_ident(self.db_name());
-        let tbl_q = quote_vtab_sql_ident(shadow_table);
-        let sql = format!("DELETE FROM {db_q}.{tbl_q} WHERE rowid = ?1");
-        self.execute_sql_counted(&sql, &[Value::Integer(rowid)])?;
-        Ok(())
-    }
 }
 
-/// Opaque cache slot a module keeps per shadow table for the direct shadow-table methods of
-/// [`VTabHostContext`]. Only the host gives its fields a meaning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ShadowHint {
-    pub slot: u32,
-    pub stamp: u64,
-}
+/// An open `sqlite3_blob` of a module; the core owns what is inside.
+pub struct ModuleBlob(pub Box<dyn std::any::Any + Send>);
 
-impl ShadowHint {
-    /// A hint that refers to nothing yet.
-    pub const NONE: Self = Self {
-        slot: u32::MAX,
-        stamp: 0,
-    };
-}
-
-/// Outcome of [`VTabHostContext::shadow_blob_read`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShadowBlobRead {
-    /// No row with that rowid (`sqlite3_blob_open` fails with SQLITE_ERROR).
-    NoRow,
-    /// The column holds NULL, an integer or a real ("cannot open value of type ...").
-    NotBlob,
-    /// Size of the value in bytes; the output buffer was filled iff it has that size.
-    Size(usize),
-}
-
-fn quote_vtab_sql_ident(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
+impl std::fmt::Debug for ModuleBlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ModuleBlob")
+    }
 }
 
 /// Factory and metadata trait for a virtual table module (`sqlite3_module`).

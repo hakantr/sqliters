@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use sqliters_types::{
-    ErrorCode, Result, ShadowHint, SqliteError, VTabHostContext, Value, extended,
+    ErrorCode, Result, SqliteError, VTabHostContext, Value, extended,
 };
 
 use super::tokenizer::Tokenizer;
@@ -79,7 +79,6 @@ pub(crate) struct Fts3Table {
     pub b_prev_delete: bool,
     pub b_no_incr_doclist: bool,
     pub n_merge_count: i32,
-    pub seg_hint: ShadowHint,
 }
 
 /// `%Q` of an identifier-like string used as `'...'`.
@@ -207,16 +206,20 @@ impl Fts3Table {
         self.n_merge_count
     }
 
-    /// `sqlite3Fts3ReadBlock` (fts3_write.c:~700) reading the whole block.
+    /// `sqlite3Fts3ReadBlock` (fts3_write.c:1219-1268) reading the whole block. C keeps the
+    /// handle in `p->pSegments` between calls (closed by `sqlite3Fts3SegmentsClose`); the
+    /// port has no close points for it yet, so each read opens and closes its own handle.
     pub(crate) fn read_block(&mut self, ctx: &mut dyn VTabHostContext, blockid: i64) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
         let seg = format!("{}_segments", self.name);
-        match ctx.shadow_blob_get(&seg, &mut self.seg_hint, blockid, 1, &mut out) {
-            Ok(true) => Ok(out),
-            Ok(false) => Err(corrupt()),
-            Err(e) if e.code == ErrorCode::Error => Err(corrupt()),
-            Err(e) => Err(e),
-        }
+        let mut blob = match ctx.blob_open(&seg, "block", blockid, false) {
+            Err(e) if e.code == ErrorCode::Error => return Err(corrupt()),
+            other => other?,
+        };
+        let mut out = vec![0u8; ctx.blob_bytes(&blob)];
+        let rc = ctx.blob_read(&mut blob, &mut out, 0);
+        let _ = ctx.blob_close(blob);
+        rc?;
+        Ok(out)
     }
 
     // ---- pending terms (fts3_write.c:380-520) ---------------------------------------

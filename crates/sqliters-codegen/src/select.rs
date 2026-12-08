@@ -1543,6 +1543,8 @@ pub fn sqlite3_columns_from_expr_list(p: &mut Parse, e_list: ExprListId) -> Vec<
                     break;
                 }
             }
+            // select.c:2428
+            crate::util::sqlite3_progress_check(p);
             // select.c:2429: after the third collision C switches to random suffixes
             // (cnt = 4 bytes from the sqlite3_randomness stream).
             if cnt > 3 {

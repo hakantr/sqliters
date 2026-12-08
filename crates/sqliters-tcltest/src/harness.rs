@@ -1702,7 +1702,6 @@ pub struct SqliteTestHost {
     pub sqlite_test_dir: PathBuf,
     pub source_roots: Vec<PathBuf>,
     prng_state: u64,
-    fts5_may_be_corrupt: bool,
     result_text_count: Arc<AtomicI64>,
 }
 
@@ -2049,7 +2048,6 @@ impl SqliteTestHost {
             sqlite_test_dir,
             source_roots,
             prng_state: 0x1234_5678_9abc_def0,
-            fts5_may_be_corrupt: false,
             result_text_count: Arc::new(AtomicI64::new(0)),
         }))
     }
@@ -13175,11 +13173,12 @@ fn cmd_fts5_may_be_corrupt(
             "wrong # args: should be \"{invoked_name} ?BOOLEAN?\""
         )));
     }
-    let mut h = host.borrow_mut();
-    let old = if h.fts5_may_be_corrupt { "1" } else { "0" }.to_string();
+    let _ = host;
+    // fts5_tcl.c f5tMayBeCorrupt: the process-wide `sqlite3_fts5_may_be_corrupt` (initially 1)
+    let old = if sqliters_types::FTS5_MAY_BE_CORRUPT.load(std::sync::atomic::Ordering::Relaxed) { "1" } else { "0" }.to_string();
     if let Some(arg) = args.first() {
         let new_val = parse_tcl_bool(arg).map_err(TclControl::Error)?;
-        h.fts5_may_be_corrupt = new_val;
+        sqliters_types::FTS5_MAY_BE_CORRUPT.store(new_val, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(old)
 }

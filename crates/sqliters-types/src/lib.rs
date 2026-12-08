@@ -89,7 +89,7 @@ pub use value::{
 pub use varint::{get_varint, get_varint_i64, push_varint, put_varint, put_varint_i64, varint_len};
 pub use vtab_api::{
     SQLITE_INDEX_SCAN_HEX, SQLITE_INDEX_SCAN_UNIQUE,
-    LentSql, ShadowBlobRead, ShadowHint, VTabConfigOption, VTabConflictMode, VTabConstraint,
+    LentSql, ModuleBlob, VTabConfigOption, VTabConflictMode, VTabConstraint,
     VTabConstraintOp, VTabConstraintUsage, VTabHostContext, VTabIndexInfo, VTabIndexInfoCalls, VTabOrderBy,
     VTabRiskFlags, VTabScalarFunction, VTabUpdateOperation, VirtualCursor, VirtualTable,
     VirtualTableModule,
@@ -388,3 +388,9 @@ mod tests {
         assert!(decode_shm_page_size(0x0201).is_err());
     }
 }
+
+/// `sqlite3_fts5_may_be_corrupt` (fts5_main.c:26, `int sqlite3_fts5_may_be_corrupt = 1;`): the
+/// `assert_nc()` conditions of a SQLITE_DEBUG build that call `sqlite3_step()`
+/// (`assert( sqlite3_fts5_may_be_corrupt || (x) )`) only run when it is zero (the fts5 tests set
+/// it with `sqlite3_fts5_may_be_corrupt 0`, fts5_common.tcl:29).
+pub static FTS5_MAY_BE_CORRUPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);

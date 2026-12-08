@@ -43,6 +43,8 @@ enum Source<'a> {
     Refs {
         /// `db->xAuth`: the connection's authorizer
         authorizer: Option<&'a crate::driver::AuthorizerSlot>,
+        /// `db->xProgress`, `db->nProgressOps`
+        progress: Option<&'a crate::execution_context::ProgressTracker>,
         functions: &'a FunctionRegistry,
         collations: &'a CollationRegistry,
         db_set: &'a crate::db_set::DatabaseSet,
@@ -583,6 +585,30 @@ impl CgenHost<'_> {
 impl Host for CgenHost<'_> {
     fn prepare_interrupt_pending(&self) -> bool {
         self.deferred_vtab_connect.is_some()
+    }
+
+    fn progress_ops(&self) -> u64 {
+        match &self.src {
+            Source::Refs { progress, .. } => progress.map_or(0, |p| p.interval()),
+            Source::Lent { inner, .. } => inner.borrow().progress.interval(),
+        }
+    }
+
+    fn progress_invoke(&self) -> bool {
+        // "db->xProgress(db->pProgressArg)" (util.c:230): a handler that panics asks for an
+        // interrupt as the machine does (the error ends the statement)
+        match &self.src {
+            Source::Refs { progress, .. } => {
+                let Some(cb) = progress.and_then(|p| p.callback()) else { return false };
+                crate::execution_context::catch_infallible_callback_panic("progress_handler", || {
+                    cb(&mut crate::hook_call::NoScopedSql)
+                })
+                .unwrap_or(true)
+            }
+            Source::Lent { .. } => self
+                .with_lent(|inner, shared| inner.call_progress_handler(Some(shared)).unwrap_or(true))
+                .unwrap_or(false),
+        }
     }
 
     fn bound_value(&self, i_var: usize) -> Option<Value> {
@@ -1341,7 +1367,7 @@ pub(crate) fn prepare_nested(
     let quiet = C_QUIET.with(|c| c.replace(true));
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        src: Source::Refs { authorizer: st.authorizer, functions, collations, db_set: st.db_set },
+        src: Source::Refs { authorizer: st.authorizer, progress: st.progress, functions, collations, db_set: st.db_set },
         busy_timeout: None,
         wal_autocheckpoint: 0,
         default_locking_mode: 0,
@@ -1387,7 +1413,7 @@ pub(crate) fn run_alter_function(
     use sqliters_vdbe::vdbemem::Mem;
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        src: Source::Refs { authorizer: st.authorizer, functions, collations, db_set: st.db_set },
+        src: Source::Refs { authorizer: st.authorizer, progress: st.progress, functions, collations, db_set: st.db_set },
         busy_timeout: None,
         wal_autocheckpoint: 0,
         default_locking_mode: 0,
@@ -1492,7 +1518,7 @@ pub(crate) fn run_init_check(
 ) -> Option<(i32, Option<String>)> {
     let host = CgenHost {
         bindings: PrepareBindings::Unbound,
-        src: Source::Refs { authorizer: st.authorizer, functions, collations, db_set: st.db_set },
+        src: Source::Refs { authorizer: st.authorizer, progress: st.progress, functions, collations, db_set: st.db_set },
         busy_timeout: None,
         wal_autocheckpoint: 0,
         default_locking_mode: 0,
@@ -1567,6 +1593,7 @@ fn c_prepare_impl(
         PrepInner::Shared(inner, functions) => (
             Source::Refs {
                 authorizer: use_auth.then_some(&inner.authorizer),
+                progress: Some(&inner.progress),
                 functions,
                 collations: &inner.collations,
                 db_set: &inner.db_set,
@@ -1632,40 +1659,6 @@ fn c_prepare_impl(
     (r, tail, host.schema_loaded.get())
 }
 
-/// Compile a nested statement over an ordinary shadow table. For writes the
-/// caller has also verified the storage shape, triggers, and foreign keys.
-pub(crate) fn prepare_shadow_program(ctx: &crate::exec_ctx::ExecContext<'_>, sql: &str) -> Option<Arc<Program>> {
-    let host = CgenHost {
-        bindings: PrepareBindings::Unbound,
-        src: Source::Refs {
-            authorizer: None,
-            functions: &ctx.inner.functions,
-            collations: &ctx.inner.collations,
-            db_set: &ctx.inner.db_set,
-        },
-        busy_timeout: None,
-        wal_autocheckpoint: ctx.inner.wal_autocheckpoint_threshold,
-        default_locking_mode: i64::from(ctx.inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
-        explain_file_control: false,
-        schema_loaded: std::cell::Cell::new(false),
-        suppress_vtab_callbacks: true,
-        deferred_vtab_connect: None,
-        vtab_misses: None,
-        vtabs: std::cell::RefCell::new(Vec::new()),
-        imposters: std::cell::OnceCell::new(),
-    };
-    let mut db = Db::new(&host);
-    db.enc = ctx.encoding() as u8;
-    db.flags ^= ctx.inner.db_set.c_flags_toggled();
-    db.a_db = database_infos(&ctx.inner.db_set);
-    let PrepareResult::Program(program) = sqliters_codegen::prepare(db, sql) else { return None; };
-    let unsupported = if program.read_only {
-        sqliters_vdbe::vdbe::unsupported_reason(&program)
-    } else {
-        sqliters_vdbe::vdbe::unsupported_reason_write(&program)
-    };
-    (!program.uses_stmt_journal && unsupported.is_none()).then(|| Arc::new(*program))
-}
 
 /// The program C builds for the PRAGMA `sql` of a nested statement (pragmaVtabFilter prepares
 /// "PRAGMA ..." against the connection).
@@ -1682,6 +1675,7 @@ pub(crate) fn prepare_nested_pragma_program_with(
         bindings: PrepareBindings::Unbound,
         src: Source::Refs {
             authorizer: None,
+            progress: Some(&ctx.inner.progress),
             functions: &ctx.inner.functions,
             collations: &ctx.inner.collations,
             db_set: &ctx.inner.db_set,
@@ -1778,6 +1772,8 @@ pub(crate) struct DbState<'s> {
     pub length_limit: i32,
     /// `db->nSqlExec`
     pub n_sql_exec: u8,
+    /// `db->xProgress`, `db->nProgressOps`
+    pub progress: Option<&'s crate::execution_context::ProgressTracker>,
 }
 
 impl<'s> DbState<'s> {
@@ -1797,6 +1793,7 @@ impl<'s> DbState<'s> {
             authorizer: Some(&inner.authorizer),
             length_limit: inner.runtime.effective_length_limit(),
             n_sql_exec: 0,
+            progress: Some(&inner.progress),
         }
     }
 
@@ -1816,6 +1813,7 @@ impl<'s> DbState<'s> {
             authorizer: Some(&ctx.inner.authorizer),
             length_limit: ctx.inner.runtime.effective_length_limit(),
             n_sql_exec: ctx.stmt_tx.n_sql_exec,
+            progress: Some(&ctx.inner.progress),
         }
     }
 }

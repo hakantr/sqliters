@@ -3069,14 +3069,24 @@ pub(crate) fn run_vacuum_program(
     }
 }
 
-/// Step the nested shadow lookup to its first row. The storage module resets a
-/// successful lookup at SQLITE_ROW, so the read does not step through OP_Halt.
-pub(crate) fn run_shadow_row_lookup(
-    ctx: &mut ExecContext<'_>,
-    prog: Arc<Program>,
-    params: &[Value],
-) -> Result<Option<Vec<Value>>> {
-    run_shadow_query(ctx, prog, params, true).map(|mut rows| rows.pop())
+/// Runs the machine of a module's blob handle (vdbeblob.c's program) up to its next result row
+/// (`Ok(true)`) or its halt (`Ok(false)`); the steps it ran are added to the progress count.
+pub(crate) fn exec_module_blob_vm(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) -> Result<bool> {
+    let encoding = ctx.encoding();
+    let before = vm.n_vm_step;
+    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
+    let r = vm.exec(&mut host);
+    host.ctx.inner.progress.add_ops(vm.n_vm_step.wrapping_sub(before));
+    r
+}
+
+/// `sqlite3_finalize()` of a blob handle's statement: `sqlite3VdbeHalt()` closes its cursor.
+pub(crate) fn halt_module_blob_vm(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) {
+    let encoding = ctx.encoding();
+    let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
+    if !vm.halted {
+        vm.halt(&mut host);
+    }
 }
 
 /// A virtual-table module runs one statement of its own on the connection (C: the module's
@@ -3108,7 +3118,7 @@ pub(crate) fn run_module_statement(
 
 /// The schemas whose cookie another connection changed are read again (sqlite3ResetOneSchema
 /// and the load of sqlite3Reprepare's prepare).
-fn reload_changed_schemas(ctx: &mut ExecContext<'_>) -> Result<()> {
+pub(crate) fn reload_changed_schemas(ctx: &mut ExecContext<'_>) -> Result<()> {
     let mut changed = false;
     for i in 0..ctx.inner.db_set.slot_count() {
         let Some(slot) = ctx.inner.db_set.slots_mut().get_mut(i) else { continue };
@@ -3257,6 +3267,27 @@ fn run_module_statement_once(
     run_module_program(ctx, prog, sql, params)
 }
 
+thread_local! {
+    /// While set, a module statement is stepped once and then reset (a module that reads one
+    /// row: `if( SQLITE_ROW==sqlite3_step(p) ){..} sqlite3_reset(p)`).
+    static MODULE_FIRST_ROW_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, the module statements run on this thread stop after their first result row.
+pub(crate) struct ModuleFirstRowScope(bool);
+
+impl ModuleFirstRowScope {
+    pub(crate) fn enter() -> Self {
+        ModuleFirstRowScope(MODULE_FIRST_ROW_ONLY.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for ModuleFirstRowScope {
+    fn drop(&mut self) {
+        MODULE_FIRST_ROW_ONLY.with(|c| c.set(self.0));
+    }
+}
+
 /// The module statement `sql` as the module kept it: its program is run again when nothing
 /// that would expire C's statement changed (no parse, no prepare). `None`: nothing is kept
 /// for the current state, the caller prepares it.
@@ -3338,8 +3369,13 @@ fn run_module_program(
     let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let result = (|| -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
+        let first_only = MODULE_FIRST_ROW_ONLY.with(std::cell::Cell::get);
         while vm.exec(&mut host)? {
             rows.push(vm.result_row().iter().map(module_row_value).collect());
+            // "if( SQLITE_ROW==sqlite3_step(p) ){ ... } rc = sqlite3_reset(p)": one step
+            if first_only {
+                break;
+            }
         }
         Ok(rows)
     })();
