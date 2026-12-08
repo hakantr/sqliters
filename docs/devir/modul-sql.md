@@ -6,7 +6,7 @@
 | b6ce12c7 | Kapalı envanter: docs/tasarim/modul-golge-g-c.md (her yardımcı çağrı yeri -> C deyimi/blob çağrısı, C satırı) |
 | 8b0c8227 | fts5 (+ fts3 ReadBlock) kısayolsuz: core `module_blob.rs` (vdbeblob.c:54-116, 154-336 programı: Init/Transaction/TableLock/OpenRead|Write/NotExists/Column/ResultRow/Halt; açılış 7 op, reopen pc 4'ten 3 op; geri alma imleci düşürür, reopen SQLITE_ABORT), `VTabHostContext::blob_open/reopen/bytes/read/write/close`; fts5 deyimleri C metniyle (tek tırnaklı `%Q`), idx_cache/wr_seek/observe_* kaldırıldı, sqlite3Fts5IndexCloseReader noktaları |
 | c87270b5 | 1. tur devir notu |
-| 2. tur (aşağıda) | fts5interrupt tık eşitliği: vtabLockShadowTables, tek adımlı deyimler, SQLITE_DEBUG denetimleri, bInSync |
+| c5d59fda, 863e6140 (2. tur, aşağıda) | fts5interrupt tık eşitliği: vtabLockShadowTables, tek adımlı deyimler, SQLITE_DEBUG denetimleri, bInSync |
 
 ## 2. 2. tur (fts5interrupt tık eşitliği)
 
@@ -29,10 +29,11 @@ Sonuç (`ref-m/pc.test`: `progress 1`, deyim başına tık, C / port önce / por
 | UPDATE | 210 | 209 | 210 |
 | DELETE | 173 | 173 | 173 |
 | integrity-check | 3385 | 271 | 3165 |
-fts5interrupt döngüsü (fts5_common.tcl ile, `ref-m/fi2.test`): INSERT C 232 / port 212 -> 226, COMMIT C 202 / port 182 -> 196. Dosya alt test sayısı: C 438, port 379 -> 395 (R39) -> 398 (başlangıç) -> bu tur sonunda bkz. "5. Koşular".
+fts5interrupt döngüsü (fts5_common.tcl ile, `ref-m/fi2.test`): INSERT C 232 / port 212 -> 226 -> 232, COMMIT C 202 / port 182 -> 196 -> 202. Dosya alt test sayısı: C 438, port 379 -> 395 (R39) -> 398 -> **438 (eşit)** 863e6140 sonrası.
 
 ## 3. Kalan fark (kanıtlı, kapanmadı) = Kapsam bulguları
-- **sqlite3ProgressCheck portta yok** (util.c:218; çağrı yerleri where.c:3160 `whereLoopOutputAdjust`, where.c:3698, select.c:2428, vdbeaux.c:637). C, bir deyimi HAZIRLARKEN planlayıcıdan ilerleme işleyicisini çağırır (`++p->nProgressSteps>=db->nProgressOps`); işleyici 1 dönerse hazırlama "interrupted" biter. gdb kanıtı: fts5interrupt'ta `SELECT pgno FROM %_idx WHERE segid=? AND term<=? ORDER BY term DESC LIMIT 1` hazırlanırken `whereLoopOutputAdjust < whereLoopAddBtree[Index] < sqlite3WhereBegin` ile 6 tık (2+1+2+1; debug adımı yokken 3). Bu, INSERT#5/COMMIT/MATCH'teki kalan 6 tıklık farkın (fi2: 226/232, 196/202) tamamıdır. Port tarafı: codegen `Host` yalnız `&self` alıyor, işleyici çağrısı değiştirilebilir bağlantı ister (`DbState::of_ctx(&ctx)` değişmez ödünç). Öneri: `Parse.n_progress_steps` + Host'a `progress_check()` + C'deki 4 çağrı noktası.
+- **sqlite3ProgressCheck** (util.c:218) 863e6140 ile port edildi (where.c:3160, 3698; select.c:2428; `Host::progress_ops/progress_invoke`, `Parse.n_progress_steps`). Kalan: vdbeaux.c:637 (resizeResolveLabel, >=100 etiket) çağrısı yok. Sonuç: fts5interrupt 438/438 (C 438). pc.test: INSERT#5 214/214, COMMIT 87/87, UPDATE/DELETE eşit.
+- **Hâlâ farklı tıklar** (pc.test/q1.test): ilk deyimde şema yükleme 129/78; `SELECT rowid FROM t1 WHERE rowid=3` 35/34 (fts5 rowid planı, neden bulunmadı); `MATCH` 87/84 (INSERT/COMMIT sonrası), integrity-check 3385/3173 (storage_scan akışı, aşağıda).
 - **Şema yüklemesinin tıkları**: C, bağlantıda ilk deyim hazırlanırken `sqlite3InitOne` içinde `SELECT*FROM sqlite_master ORDER BY rowid`'i `sqlite3_exec` ile VDBE'de çalıştırır (ilk INSERT'te 51 tık = 14 + 5x7 + 2; kesinti de görür). Port satırları `host.schema_rows()` ile doğrudan okur (ikinci yol). Ayrı açık: ilerleme işleyicisi testlerini ve ilk deyimdeki kesintiyi etkiler.
 - **SQLITE_DEBUG kararı**: referans `testfixture` debug derlemesi; debug blokları taşındı. Üretim (NDEBUG) C derlemesinde bu deyimler çalışmaz: karar bekleyen konu olarak DURUM.md'ye yazılmalı.
 - fts5.rs `storage_scan` içerik taramasını belleğe alıp sonra satır satır docsize arar; C adım adım yürütür (SCAN adımı, docsize LOOKUP, SCAN adımı ...). Toplam aynı, sıra farklı (kesinti/trace görünümü). Düzeltme: akışa çevirmek.
