@@ -51,3 +51,25 @@ fts5interrupt döngüsü (fts5_common.tcl ile, `ref-m/fi2.test`): INSERT C 232 /
 - CLI betikleri `ref-m2-sql2`: koord-r37-sql ile aynı (27 betik).
 - `cargo test --workspace --no-fail-fast -j 4`: 62 başarısız, koord-r38 listesiyle aynı adlar; tek yeni (`tombstone_rebuild_...`) round 1'den kalan sahte ctx blob_open eksiğiydi, da81cdea ile düzeldi (tek başına geçti, tam koşu tekrarlanmadı).
 - Taban ref: koord-r38 / taban-c. `ref-m2-s1` yarıda durduruldu (yerine s2).
+
+
+# 3. tur (Y-58, rtree/geopoly, yardımcıların silinmesi)
+
+## 6. Yapılanlar (3. tur)
+Y-58 (SQLITE_DEBUG kapısı, hepsi `sqliters_types::debug_enabled()`):
+| Blok | C `#ifdef SQLITE_DEBUG` | Port |
+|---|---|---|
+| fts5AllocateSegid `assert_nc(sqlite3_step(pIdxSelect))` ve `fts5IdxSelectStmt` hazırlığı | fts5_index.c:4248-4267 | `fts5_index.rs` `alloc_segid` (kapı + `FTS5_MAY_BE_CORRUPT`) |
+| fts5TestDlidxReverse / fts5TestTerm (boş makro, `#else`) | fts5_index.c:8527-8731 | `integrity_check_segment` ve `integrity_check` çağrı yerleri kapılı |
+| TEST_NOIDX (`bPrefixIndex==0 \|\| flags&TEST_NOIDX`) | fts5_index.c:7743-7748 | `fts5_index/read.rs` `query_inner` (`bPrefixIndex==0` C'de yalnız DEBUG'da var; port'ta karşılığı olmayan `prefix-index` komutu aşağıda) |
+| `cksum3/term/bTestFail` ve `bTestFail -> FTS5_CORRUPT` | fts5_index.c:8994-8999, 9068-9076 | `bTestFail` yalnız kapılı `test_term` ile kurulur |
+| `sqlite3_fts5_may_be_corrupt` | fts5_main.c:25-27, fts5Int.h:128-133 | yalnız kapı içinde okunur; tclsuite komutu aynı (debug) |
+| vtabLockShadowTables DEBUG kolu | vtab.c:1242, btree.c:2684 (`sqlite3BtreeSharable` DEBUG'da hep 1) | zaten `cgen.rs` `sharable: debug_enabled() && ...` ile kapılı; `vtab.rs` `vtab_lock_shadow_tables` buna bakar |
+| `sqlite3ProgressCheck` | util.c:218 | DEBUG'a bağlı DEĞİL (where.c:3160, 3698, select.c:2428 koşulsuz); kapı yok |
+Başka DEBUG portu yok (dal farkında `debug_enabled`/`SQLITE_DEBUG` taraması).
+
+Kanıt (üretim `sqlite3_ext` ve port CLI/Connection, `tests/zz_y58.rs` silindi): ilerleme sayıları 1 tıkta. 2 satırlı fts5 tablosunda INSERT 109/109, integrity-check C 169 / port 170, ikinci INSERT 109/109, MATCH SELECT 130/130. Satır başına integrity-check C 38, port 39 (taban 55 ikisinde de): üretimde de fark var, +1/satır (columnsize=0 ve detail=none'da da): tarama sonucunun `query_sql` ile belleğe alınması (storage_scan) şüphesi; ilerlemiyle doğrulanmadı. Debug (tclsuite vs testfixture, pc.test): ilk INSERT 129/78, INSERT#5 214/214, COMMIT 87/87, MATCH 87/84, rowid sel 35/34, UPDATE 210/210, DELETE 173/173, integrity-check 3385/3173, optimize 341/341, rebuild 379/379: 2. turla aynı.
+Ek bulgu (ic.test, debug, ic-c.txt/ic-r.txt): integrity-check içindeki her yinelemeli idx taraması (`SELECT segid, term ... WHERE segid=N`) port'ta C'den 1 tık fazla; `SELECT pgno ... LIMIT 1` (fts5TestTerm) deyim başı tıkları C 22,22,23 / port 19,19,23. Şema yükleme (`SELECT k,v FROM t1_config` C'de ilk deyimin hazırlığında, 44 tık ve "--" önekli değil) port'ta iç içe.
+
+rtree (rtree.rs, geopoly.rs: tek commit): `Rtree.node_blob` (pNodeBlob) ve `nodeAcquire` yeniden aç/aç mantığı (rtree.c:756-797), `nodeBlobReset` noktaları: nodeAcquire hata kolu (834), rtreeRelease (Drop), rtreeDestroy (1120), rtreeClose `nCursor==0 && !inWrTrans` (1198; imleç Drop'unda, ctx yok: tutamak düşer, makinesi bir sonraki blob çağrısında durdurulur), rtreeEndTransaction (xSync/xCommit/xRollback, 3398), rtreeRename (3378), rtreeSavepoint (3404). rtreeSqlInit: 8 kalıcı deyim `stmts[8]` (C metni, `'%q'.'%q_node'` tırnaklı; aux varsa UPSERT `%w`), `SQLITE_PREPARE_PERSISTENT|NO_VTAB`, `zReadAuxSql` (bayrak 0). Yardımcı çağrıları `stmt_exec`/`stmt_read_int` (tek adım)/`read_aux_row` ile değişti; `rtreeNewRowid` `sqlite3_last_insert_rowid`.
+Silinenler (vtab_api.rs): shadow_get_rowid, shadow_put_rowid, shadow_delete_rowid, shadow_rowid_blob_eq, shadow_max_rowid, shadow_blob_read, shadow_int_read, shadow_insert_row, shadow_replace_blob, shadow_replace_int, shadow_delete_counted, `ShadowHint`, `ShadowBlobRead`. `shadow_wr_seek` ve `observe_shadow_*` 1. turda silinmişti; çekirdekte (core) gerçeklemeleri zaten kalmamıştı.
