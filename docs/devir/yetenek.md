@@ -50,3 +50,12 @@ Yok.
   load_ext (F4.12): loadext, loadext2, mutex2, dbdata/shellB parcali. mem5: mem5.test (4 alt test),
   permutations. lookaside: lookaside.test (20 alt test; sqlite3_config_lookaside, db_config
   LOOKASIDE, DBSTATUS_LOOKASIDE_*), dbstatus.test, mallocA/C/I/M, attachmalloc, altermalloc.
+
+## Acik bulgu: walfault zaman asimi (yeni gorunen gercek kusur)
+Gercek `do_faultsim_test` (malloc_common.tcl) artik calistigi icin `walfault.test` (d28: 366/366, 19 sn)
+`walfault-2 -faults shmerr-persistent` asamasinda takiliyor (islem futex beklemesinde, CPU yok; 3000 sn
+zaman asimi). `shmerr-transient` ayni testte 1 alt test dusuruyor (walfault-2-shmerr-transient.32:
+beklenen `0 ok`, alinan `{1 {disk I/O error}}`, nfail=0). Tekrar: walfault.test'in 1-90. satirlari + 
+`do_faultsim_test walfault-2 -faults shmerr-persistent -prep {faultsim_restore_and_reopen} -body {execsql {SELECT count(*) FROM x}} -test {faultsim_test_result {0 8}; faultsim_integrity_check}`.
+Muhtemel yer: WAL shm hatasi isleme (pager crate'i, bana yasak) ya da harness testvfs `shmfault`
+(harness.rs ~1147-1159). Teshis yapilamadi (gdb ptrace kapali).
