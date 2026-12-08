@@ -254,3 +254,24 @@ mod tests {
         assert_eq!(sqlite3_affinity_type("floating point"), SQLITE_AFF_INTEGER);
     }
 }
+
+/// `sqlite3ProgressCheck(p)` (util.c:218-236): check for interrupts and invoke the progress
+/// callback while a statement is being prepared. (The interrupt flag is observed once per
+/// prepare, see `Host::prepare_interrupt_pending`.)
+pub fn sqlite3_progress_check(p: &mut crate::Parse) {
+    let n_progress_ops = p.db.host.progress_ops();
+    if n_progress_ops != 0 {
+        if p.rc == crate::sqliteint::SQLITE_INTERRUPT {
+            p.n_progress_steps = 0;
+        } else {
+            p.n_progress_steps += 1;
+            if u64::from(p.n_progress_steps) >= n_progress_ops {
+                if p.db.host.progress_invoke() {
+                    p.n_err += 1;
+                    p.rc = crate::sqliteint::SQLITE_INTERRUPT;
+                }
+                p.n_progress_steps = 0;
+            }
+        }
+    }
+}
