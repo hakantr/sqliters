@@ -628,6 +628,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite_register_test_function", "sqlite_register_test_function"),
     ("sqlite3_create_collation_v2", "sqlite3_create_collation_v2"),
     ("add_test_collate", "add_test_collate"),
+    ("add_test_utf16bin_collate", "add_test_utf16bin_collate"),
     ("add_test_function", "add_test_function"),
     ("test_translate", "test_translate"),
     ("binarize", "binarize"),
@@ -1733,6 +1734,27 @@ pub type SharedHost = Rc<RefCell<SqliteTestHost>>;
 
 struct Md5SumAcc(Vec<u8>);
 
+/// `test_agg_errmsg16` (test_func.c:161-172).
+struct TestAggErrmsg16;
+
+impl WindowAggregateInstance for TestAggErrmsg16 {
+    fn step(&mut self, _args: &[RuntimeValue]) -> Result<(), SqliteError> {
+        Ok(())
+    }
+
+    fn finalize(&mut self) -> Result<RuntimeValue, SqliteError> {
+        use sqliters_types::membudget::{Kind, charge};
+        let nomem = || SqliteError::new(ErrorCode::NoMem, "out of memory");
+        // sqlite3_aggregate_context(ctx, 2048)
+        let _context = charge(2048, Kind::Heap).map_err(|_| nomem())?;
+        // sqlite3_errmsg16(db) is "not an error" here; sqlite3_result_text16(.., SQLITE_TRANSIENT)
+        // copies it (UTF-16 with its terminator)
+        let text = "not an error";
+        let _copy = charge((text.len() + 1) * 2, Kind::Heap).map_err(|_| nomem())?;
+        Ok(RuntimeValue::plain(Value::Text(text.to_owned())))
+    }
+}
+
 impl WindowAggregateInstance for Md5SumAcc {
     fn step(&mut self, args: &[RuntimeValue]) -> Result<(), SqliteError> {
         for rv in args {
@@ -1774,6 +1796,11 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
         FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS,
         || Box::new(Md5SumAcc(Vec::new())),
     );
+    // test_func.c:150-170 test_agg_errmsg16(): "sqlite3_aggregate_context(ctx, 2048)" (one malloc
+    // that can fail) and then the text of sqlite3_errmsg16() as the result (a transient copy)
+    let _ = conn.create_aggregate_function("test_agg_errmsg16", 0, FunctionFlags::NONE, || {
+        Box::new(TestAggErrmsg16)
+    });
     let _ = conn.register_test_fts5_sql_functions();
     let _ = conn.register_test_fts3_sql_functions(crate::list::format_list_elem);
     let _ = conn.register_test_fts5_structure();
@@ -4512,6 +4539,7 @@ fn dispatch_host_builtin(
         "test_override_sum" => cmd_override_sum(host, invoked_name, args),
         "sqlite3_create_aggregate" => cmd_create_aggregate(host, invoked_name, args),
         "add_test_collate" => cmd_add_test_collate(host, invoked_name, args),
+        "add_test_utf16bin_collate" => cmd_add_test_utf16bin_collate(host, invoked_name, args),
         "add_test_function" => cmd_add_test_function(host, args),
         "binarize" => {
             // test5.c binarize(): the UTF-8 bytes of the string and its terminator
@@ -12723,6 +12751,33 @@ fn cmd_add_test_collate(
         }
     }
     match rc {
+        Ok(()) => Ok(String::new()),
+        Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code & 0xff).to_string())),
+    }
+}
+
+/// test1.c:3472-3510 `add_test_utf16bin_collate DB`: a UTF-16 collation "utf16bin" that compares
+/// the native-order bytes the way the built-in "binary" does: memcmp over the shorter length,
+/// then the difference of the lengths.
+fn cmd_add_test_utf16bin_collate(
+    host: &SharedHost,
+    invoked_name: &str,
+    args: &[String],
+) -> TclResult<String> {
+    let [db_tok] = args else {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db_tok)?;
+    let cb: sqliters_core::execution_context::CollationFn =
+        std::sync::Arc::new(|a: &str, b: &str| {
+            let native = |s: &str| -> Vec<u8> {
+                s.encode_utf16()
+                    .flat_map(|u| if cfg!(target_endian = "little") { u.to_le_bytes() } else { u.to_be_bytes() })
+                    .collect()
+            };
+            Ok(native(a).cmp(&native(b)))
+        });
+    match conn.create_collation_for_encoding("utf16bin", NATIVE_UTF16, Some(cb)) {
         Ok(()) => Ok(String::new()),
         Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code & 0xff).to_string())),
     }

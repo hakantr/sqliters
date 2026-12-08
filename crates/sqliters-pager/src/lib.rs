@@ -4254,10 +4254,11 @@ impl Pager {
         let changed = match changed {
             Ok(changed) => changed,
             Err(e) => {
-                if self.mapping_attempted {
-                    self.pcache_reset();
-                    self.invalidate_mapping();
-                }
+                // pagerBeginReadTransaction (pager.c:3338-3342): "if( rc!=SQLITE_OK || changed )
+                // pager_reset()": the WAL header a failed attempt already adopted makes the
+                // cache stale whatever the error (ticket 313723c356)
+                self.pcache_reset();
+                self.invalidate_mapping();
                 return Err(e);
             }
         };
