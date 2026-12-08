@@ -1063,3 +1063,44 @@ D4 önkoşulu belgeye yazıldı: eski `schema.rs` yükleyicisi kalkmadan şema `
 2. D3-D6 (belge bölüm D).
 3. Backup Done sonrası `i_next` davranışı (yukarıdaki sapma notu).
 Çalıştırılmayan: fts3rnd/fts5aj/fuzz dahil her şey koştu (tam liste, backup_ioerr ayrı); D2 yapılmadı.
+
+# 23. tur (backup iNext, ortak önbellek D2 ve D3)
+
+Worktree `/home/hakan/github/sqliters-sc`, dal `paylasim` (taban 7ee580ea = btree-esit). Scratch `ref-b/`, etiketler `ref-b-*`; dondurulmuş ikililer `ref-b/bin10` (son kod).
+
+## 1. Backup `iNext` YAPILDI (commit bdca86fb)
+- C: `backupUpdate` (backup.c:705) `!isFatalError(p->rc) && iPage<p->iNext`; `sqlite3_backup_step` DONE/ölümcül hatada `p->rc`'yi ölümcül yapar, `iNext`e dokunmaz. Gözlenen sonuç eskisiyle aynıydı (`iNext=1` yazım yayınını da durduruyordu) ama karar C'nin koşuluyla verilmiyordu.
+- Şimdi: `BackupTracker.fatal` (pager lib.rs), `publish_backup_page` C koşulunu uygular, `i_next` DONE/hatada korunur (core/backup.rs). Ölçüm: `ref-b/t1.tcl` (step -1 DONE, kaynağa yaz, step, finish) C ve port: aynı hedef md5, remaining/pagecount, I/O sayıları (upd=73 finish=73). backup*.test d29 ile eşit (`ref-b-t1`).
+
+## 2. Ortak önbellek D2 YAPILDI (commit 1a13eacd)
+- btree.c:2622-2790 `sqlite3BtreeOpen` araması: `Btree::open_sharable`/`open_with_options_sharing` (anahtar = tam yol + VFS adı; aynı bağlantı ikinci kez ise `SQLITE_CONSTRAINT`; yeni BtShared liste başına). `SHARED_CACHE_LIST` (`sqlite3SharedCacheList`), `removeFromSharingList` (2866-2900), `sqlite3BtreeClose` (2984-3010: BtShared'i son referans kapatır; `Btree::close_with_wal_checkpoint` Deref'i gölgeler), `Drop for Btree`.
+- `sqlite3_enable_shared_cache` (btree.c:91-104), main.c:3291-3296 `cache=shared|private` (uri.rs `cache_shared`), main.c:3426-3430 (`apply_shared_cache_default`), `db_set.open_cache_flags` (= `db->openFlags`, attach.c:203). ATTACH aynı bayrakla paylaşır (attach.rs), `SQLITE_CONSTRAINT` -> "database is already attached" (attach.c:224-226).
+- `sqlite3BtreeEnterAll/LeaveAll` (btmutex.c:200-222): `DatabaseSet::enter_btrees/leave_btrees`, bağlantı oturumunun başında/sonunda (`ConnectionShared::enter`, `ConnSession::drop`, `enter_dual`, bekleyen bırakmalar, `ConnectionShared::drop`, `from_btree_with_disk_vfs`). Kilit sırası: `btreeLockCarefully`nin adres sırası yerine artan slot kimliği (`SharedSlot.id`).
+- Tcl: `sqlite3_enable_shared_cache`, `sqlite3_shared_cache_report` (test1.c:1750, test_btree.c:20); `shared_cache` yeteneği HÂLÂ KAPALI (harness.rs tablosu).
+- Sapma/eksik: C'de oturum boyunca değil API noktalarında girilir; port bağlantı oturumu boyunca (daha kaba). Adlandırılmış ortak bellek-içi veritabanı (`file:x?mode=memory&cache=shared`) paylaşılmaz (named_memory VFS ayrı). `sqlite3ConnectionBlocked`/unlock_notify yok.
+
+## 3. D3 (bu turda yazıldı; commit aşağıdaki durumdadır)
+- BtLock işlevleri btree.c:339-539: `BtShared.sc_locks/sc_writer/sc_exclusive/sc_pending/sc_n_transaction/sc_in_transaction`; `Btree::query_table_lock`, `set_table_lock`, `lock_table` (= `sqlite3BtreeLockTable` 11526), `schema_locked` (11510), `sc_end_trans` (`clearAllSharedCacheTableLocks` + `btreeEndTransaction` 4380-4396).
+- `sqlite3BtreeBeginTrans` el düzeyi (3647-3802): `Btree::begin_read/begin_write/begin_exclusive/begin_write_with_savepoint_depth` gölgeleri (`sc_begin_trans_with`): pBlock sınaması, sayfa-1 okuma kilidi, `nTransaction++`, kilit bağlama, `pWriter`, `BTS_EXCLUSIVE`. `commit_phase_one/two`, `commit`, `rollback*`, `rollback_retaining_read`, `end_read_if_unused`, `transaction_state` aynı gölgeler; yalnız sharable tutamaçta C'nin el-düzeyi mantığı (`in_trans` per tutamaç), özel tutamaçta eski yol aynen. `commit_btrees_two_phase` artık `&mut [&mut Btree]` alır.
+- `OP_TableLock` (vdbe.c:8592-8609): `VdbeHost::table_lock/read_uncommitted` (vdbe.rs), iki ana bilgisayarda (MachineHost, WriteHost) uygulandı; "database table is locked: %s". `cgen.rs` `DbInfo.sharable` = `bt.sharable()` (ya da debug). prepare.c:772-795 şema kilidi (cgen.rs `c_prepare_impl`): "database schema is locked: %s".
+- Ölçüm (yerel anahtarla `shared_cache` açık, `ref-b-sh6`; C taban `taban-c.tsv` shared*: 210/12/15/16/39/4/10/19/8/101): shared 198/208, shared2 12/12, shared3 15/15, shared4 16/16, shared6 34/39, shared7 4/4, shared8 5/10, shared9 19/19, sharedA 7/8, sharedB 101/101, shared_err 6415/6418 (142 sn), sharedlock 11/12.
+- Kalan düşenler ve nedenleri: shared8 (v1 görünümü: "no such table", D4 şema paylaşımı), sharedA-2.4 (SQLITE_SCHEMA beklenir: şema bağlantıya özel), shared6-2.x (read_uncommitted + cross-connection saveAllCursors, D5), shared-1-16.x, sharedlock-1.2, shared_err 3 alt test.
+
+## Doğrulama (d29'a göre)
+Bkz. aşağıdaki "Sonuç" bölümü (koşular bittikten sonra yazılır).
+
+## Kapsam bulguları
+- pagerfault.test (cache=shared kullanan 1528-1529. satırlar): artık gerçekten paylaşıldığından 2825 alt test koşar (d29: 2819), hepsi geçer; C 31079 (tam koşu).
+- Port'ta transaction durumu pager düzeyindeydi; C'de `Btree.inTrans` el düzeyindedir. Bu tur yalnız sharable tutamaçta el düzeyi durumu tutar (özel tutamaçta pager durumu): iki yerde durum yok, çünkü özel tutamaçta `in_trans` kullanılmaz. D4/D5 sonrası bunun tek yola indirilmesi değerlendirilmeli.
+
+## Kalan (öncelik sırasıyla)
+1. D4 şema paylaşımı (`schema.rs` yükleyicisi kalkınca): shared8, sharedA-2.4, shared_err'in kalanı.
+2. D5: `read_uncommitted` yolları, bağlantılar arası `saveAllCursors` (BtShared.pCursor ortak), shared6-2.x.
+3. `shared_cache` yeteneğini aç + shared*/thread*/notify* dosyalarını tabana ekle (D6).
+4. Adlandırılmış ortak bellek-içi veritabanı; `sqlite3ConnectionBlocked`.
+
+## Sonuç (doğrulama, kod son değişiklikten sonra `ref-b/bin10`)
+- Tam Tcl koşusu `ref-b-full2` (1543 dosya, backup_ioerr hariç, TIMEOUT=3000, JOBS=3): d29.tsv ile fark yok, yalnız pagerfault.test 2819 -> 2824 alt test (hepsi geçer; `cache=shared` kullanan 1528-1529. satırlar artık gerçekten paylaşır).
+- cargo test --workspace --no-fail-fast: 61 düşen ad = d29-cargo-fails.txt (yeni düşen yok). CLI `ref-b-sql3` = d29-sql.tsv (fark yok).
+- backup_ioerr tek başına `ref-b-bio3`: 81376/81376 (C 81376).
+- Koşulmayan: shared*.test'in `shared_cache` KAPALI olduğu için d29'da boş; ölçüm yerel anahtarla yapıldı (anahtar commit'te yok).

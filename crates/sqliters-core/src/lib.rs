@@ -8138,7 +8138,7 @@ impl Connection {
                 inner
                     .db_set
                     .main_btree_mut()
-                    .pager_mut()
+                    
                     .begin_write_with_savepoint_depth(sp_depth)?;
             }
             if !inner.is_autocommit() {
@@ -13912,7 +13912,7 @@ impl Statement {
                             .as_mut()
                             .unwrap();
                         inner.busy_policy.retry_btree(bt, |b| {
-                            b.pager_mut()
+                            b
                                 .begin_write_with_savepoint_depth(base_sp_depth)
                         })
                     };
@@ -14136,7 +14136,7 @@ impl Statement {
                                 .as_mut()
                                 .unwrap();
                             inner.busy_policy.retry_btree(bt, |b| {
-                                b.pager_mut()
+                                b
                                     .begin_write_with_savepoint_depth(base_sp_depth)
                             })
                         };

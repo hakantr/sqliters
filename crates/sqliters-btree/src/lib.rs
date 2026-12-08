@@ -425,6 +425,32 @@ pub struct BtShared {
     /// The cursor (index into `vcursors`) the write that is starting goes through: it keeps
     /// its pages when the other cursors on the tree are saved (`usize::MAX`: none).
     pub(crate) vc_keep: usize,
+    /// `BtShared.pLock` (btreeInt.h:452): the table locks of the sharable handles.
+    pub(crate) sc_locks: Vec<BtLock>,
+    /// `BtShared.pWriter`: the handle (by id) with the write transaction.
+    pub(crate) sc_writer: Option<u64>,
+    /// `BTS_EXCLUSIVE` / `BTS_PENDING` of `BtShared.btsFlags`.
+    pub(crate) sc_exclusive: bool,
+    pub(crate) sc_pending: bool,
+    /// `BtShared.nTransaction`: handles that have a transaction.
+    pub(crate) sc_n_transaction: u32,
+    /// `BtShared.inTransaction` (0 none, 1 read, 2 write) as of the sharable handles.
+    pub(crate) sc_in_transaction: u8,
+}
+
+/// `BtLock` (btreeInt.h:360): one handle's lock on one table.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BtLock {
+    pub(crate) owner: u64,
+    pub(crate) table: Pgno,
+    pub(crate) write: bool,
+}
+
+/// `SQLITE_LOCKED_SHAREDCACHE` (sqliteInt.h: `SQLITE_LOCKED | (1<<8)`).
+pub const SQLITE_LOCKED_SHAREDCACHE: i32 = 262;
+
+fn locked_sharedcache() -> SqliteError {
+    SqliteError::with_extended(SQLITE_LOCKED_SHAREDCACHE, "database table is locked")
 }
 
 /// What the registry of shared caches keeps per `BtShared` (`sqlite3SharedCacheList`,
@@ -559,18 +585,24 @@ pub struct Btree {
     want_to_lock: u32,
     /// `sqlite3BtreeClose` gave the reference on the `BtShared` back (`removeFromSharingList`).
     closed: bool,
+    /// Identity of the handle in the lock list (`BtLock.pBtree`).
+    id: u64,
+    /// `Btree.inTrans` (0 none, 1 read, 2 write), kept for sharable handles.
+    in_trans: u8,
 }
+
+static NEXT_HANDLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Btree {
     /// A handle that owns its `BtShared` (`sqlite3BtreeOpen` without `p->sharable`).
     pub fn from_shared(shared: BtShared) -> Self {
-        Self { shared: Some(shared), slot: None, sharable: false, locked: false, want_to_lock: 0, closed: false }
+        Self { shared: Some(shared), slot: None, sharable: false, locked: false, want_to_lock: 0, closed: false, id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), in_trans: 0 }
     }
 
     /// A sharable handle on a registry entry (`p->sharable=1`, `p->pBt=pBt`, btree.c:2685-2824);
     /// it holds nothing until [`Self::enter`].
     pub fn attach(slot: Arc<SharedSlot>) -> Self {
-        Self { shared: None, slot: Some(slot), sharable: true, locked: false, want_to_lock: 0, closed: false }
+        Self { shared: None, slot: Some(slot), sharable: true, locked: false, want_to_lock: 0, closed: false, id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), in_trans: 0 }
     }
 
     /// The sharing part of `sqlite3BtreeOpen` (btree.c:2622-2824): looks for a `BtShared` on
@@ -652,6 +684,8 @@ impl Btree {
             return Ok(());
         }
         self.enter();
+        // btree.c:2994: the handle's own transaction ends first
+        let _ = self.rollback_with_trip(extended::SQLITE_ABORT_ROLLBACK, false, false);
         let result = if remove_from_sharing_list(&slot) {
             self.shared_mut().close_with_wal_checkpoint(checkpoint)
         } else {
@@ -664,6 +698,276 @@ impl Btree {
 
     pub fn close(&mut self) -> Result<()> {
         self.close_with_wal_checkpoint(true)
+    }
+
+    /// `querySharedCacheTableLock` (btree.c:339-389).
+    fn query_table_lock(&mut self, i_tab: Pgno, write: bool) -> Result<()> {
+        if !self.sharable {
+            return Ok(());
+        }
+        let me = self.id;
+        let sh = self.shared_mut();
+        if sh.sc_writer != Some(me) && sh.sc_exclusive {
+            return Err(locked_sharedcache());
+        }
+        for lock in &sh.sc_locks {
+            if lock.owner != me && lock.table == i_tab && lock.write != write {
+                if write {
+                    sh.sc_pending = true;
+                }
+                return Err(locked_sharedcache());
+            }
+        }
+        Ok(())
+    }
+
+    /// `setSharedCacheTableLock` (btree.c:411-466).
+    fn set_table_lock(&mut self, i_tab: Pgno, write: bool) {
+        let me = self.id;
+        let sh = self.shared_mut();
+        if let Some(lock) = sh.sc_locks.iter_mut().find(|l| l.owner == me && l.table == i_tab) {
+            lock.write |= write;
+        } else {
+            sh.sc_locks.insert(0, BtLock { owner: me, table: i_tab, write });
+        }
+    }
+
+    /// `sqlite3BtreeLockTable` (btree.c:11526-11560).
+    pub fn lock_table(&mut self, i_tab: Pgno, write: bool) -> Result<()> {
+        if !self.sharable {
+            return Ok(());
+        }
+        self.enter();
+        let rc = self.query_table_lock(i_tab, write).map(|()| self.set_table_lock(i_tab, write));
+        self.leave();
+        rc
+    }
+
+    /// `sqlite3BtreeSchemaLocked` (btree.c:11510-11520): `querySharedCacheTableLock(p, SCHEMA_ROOT,
+    /// READ_LOCK)` (a read lock query changes nothing); the caller holds the `BtShared`.
+    pub fn schema_locked(&self) -> Result<()> {
+        if !self.sharable {
+            return Ok(());
+        }
+        let Some(sh) = self.shared.as_ref() else { return Ok(()) };
+        if sh.sc_writer != Some(self.id) && sh.sc_exclusive {
+            return Err(locked_sharedcache());
+        }
+        for lock in &sh.sc_locks {
+            if lock.owner != self.id && lock.table == 1 && lock.write {
+                return Err(locked_sharedcache());
+            }
+        }
+        Ok(())
+    }
+
+    /// The handle-level part of `sqlite3BtreeBeginTrans` (btree.c:3647-3802) for a sharable
+    /// handle: the pager work is the existing begin of the shared pager.
+    fn sc_begin_trans(&mut self, wrflag: u8) -> Result<()> {
+        self.sc_begin_trans_with(wrflag, |sh| match wrflag {
+            0 => sh.begin_read(),
+            1 => sh.begin_write(),
+            _ => sh.begin_exclusive(),
+        })
+    }
+
+    fn sc_begin_trans_with(&mut self, wrflag: u8, begin: impl FnOnce(&mut BtShared) -> Result<()>) -> Result<()> {
+        if self.in_trans == 2 || (self.in_trans == 1 && wrflag == 0) {
+            return Ok(());
+        }
+        let me = self.id;
+        {
+            let sh = self.shared_mut();
+            let blocked = if (wrflag > 0 && sh.sc_in_transaction == 2) || sh.sc_pending {
+                true
+            } else {
+                wrflag > 1 && sh.sc_locks.iter().any(|l| l.owner != me)
+            };
+            if blocked {
+                return Err(locked_sharedcache());
+            }
+        }
+        self.query_table_lock(1, false)?;
+        begin(self.shared_mut())?;
+        if self.in_trans == 0 {
+            let sh = self.shared_mut();
+            sh.sc_n_transaction += 1;
+            sh.sc_locks.insert(0, BtLock { owner: me, table: 1, write: false });
+        }
+        self.in_trans = if wrflag > 0 { 2 } else { 1 };
+        let in_trans = self.in_trans;
+        let sh = self.shared_mut();
+        sh.sc_in_transaction = sh.sc_in_transaction.max(in_trans);
+        if wrflag > 0 {
+            sh.sc_writer = Some(me);
+            sh.sc_exclusive = wrflag > 1;
+        }
+        Ok(())
+    }
+
+    /// `btreeEndTransaction` (btree.c:4380-4396) for a sharable handle, without
+    /// `unlockBtreeIfUnused`: `clearAllSharedCacheTableLocks` (btree.c:477-521).
+    fn sc_end_trans(&mut self) {
+        if self.in_trans == 0 {
+            return;
+        }
+        let me = self.id;
+        let sh = self.shared_mut();
+        sh.sc_locks.retain(|l| l.owner != me);
+        if sh.sc_writer == Some(me) {
+            sh.sc_writer = None;
+            sh.sc_exclusive = false;
+            sh.sc_pending = false;
+        } else if sh.sc_n_transaction == 2 {
+            sh.sc_pending = false;
+        }
+        sh.sc_n_transaction = sh.sc_n_transaction.saturating_sub(1);
+        if sh.sc_n_transaction == 0 {
+            sh.sc_in_transaction = 0;
+        }
+        self.in_trans = 0;
+    }
+
+    /// `sqlite3BtreeBeginTrans(p, 0)`.
+    pub fn begin_read(&mut self) -> Result<()> {
+        if !self.sharable {
+            return self.shared_mut().begin_read();
+        }
+        self.sc_begin_trans(0)
+    }
+
+    /// `sqlite3BtreeBeginTrans(p, 1)`.
+    pub fn begin_write(&mut self) -> Result<()> {
+        if !self.sharable {
+            return self.shared_mut().begin_write();
+        }
+        self.sc_begin_trans(1)
+    }
+
+    /// `sqlite3BtreeBeginTrans(p, 1)` starting the pager write transaction at a savepoint depth.
+    pub fn begin_write_with_savepoint_depth(&mut self, depth: usize) -> Result<()> {
+        if !self.sharable {
+            return self.shared_mut().pager_mut().begin_write_with_savepoint_depth(depth);
+        }
+        self.sc_begin_trans_with(1, |sh| sh.pager_mut().begin_write_with_savepoint_depth(depth))
+    }
+
+    /// The pager's rollback keeping the read transaction, as `sqlite3BtreeRollback` ends this handle's
+    /// transaction.
+    pub fn rollback_retaining_read(&mut self, retain_read: bool) -> Result<()> {
+        if !self.sharable {
+            return self.shared_mut().pager_mut().rollback_retaining_read(retain_read);
+        }
+        let mut result = Ok(());
+        if self.in_trans == 2 {
+            let others = self.shared_mut().sc_n_transaction > 1;
+            result = self.shared_mut().pager_mut().rollback_retaining_read(retain_read || others);
+            self.shared_mut().sc_in_transaction = 1;
+        }
+        self.sc_end_trans();
+        result
+    }
+
+    /// `sqlite3BtreeBeginTrans(p, 2)`.
+    pub fn begin_exclusive(&mut self) -> Result<()> {
+        if !self.sharable {
+            return self.shared_mut().begin_exclusive();
+        }
+        self.sc_begin_trans(2)
+    }
+
+    /// `p->inTrans` for a sharable handle, the pager's state otherwise.
+    pub fn transaction_state(&self) -> TransactionState {
+        if !self.sharable {
+            return self.shared.as_ref().expect("Btree used without sqlite3BtreeEnter").transaction_state();
+        }
+        match self.in_trans {
+            0 => TransactionState::Open,
+            1 => TransactionState::Read,
+            _ => TransactionState::Write,
+        }
+    }
+
+    /// `sqlite3BtreeCommitPhaseOne` (btree.c:4343): only a write transaction has work.
+    pub fn commit_phase_one(&mut self, super_journal: Option<&str>) -> Result<()> {
+        if self.sharable && self.in_trans != 2 {
+            return Ok(());
+        }
+        self.shared_mut().commit_phase_one(super_journal)
+    }
+
+    /// `sqlite3BtreeCommitPhaseTwo` (btree.c:4432-4459).
+    pub fn commit_phase_two(&mut self, retain_read: bool, cleanup_benign: bool) -> Result<()> {
+        if !self.sharable {
+            return self.shared_mut().commit_phase_two(retain_read, cleanup_benign);
+        }
+        if self.in_trans == 0 {
+            return Ok(());
+        }
+        let mut result = Ok(());
+        if self.in_trans == 2 && self.shared_mut().sc_in_transaction == 2 {
+            let others = self.shared_mut().sc_n_transaction > 1;
+            result = self.shared_mut().commit_phase_two(retain_read || others, cleanup_benign);
+            self.shared_mut().sc_in_transaction = 1;
+        }
+        self.sc_end_trans();
+        if self.shared_mut().sc_n_transaction == 0 && !retain_read {
+            let _ = self.shared_mut().end_read_if_unused();
+        }
+        result
+    }
+
+    /// `sqlite3BtreeCommit`.
+    pub fn commit(&mut self) -> Result<()> {
+        self.commit_phase_one(None)?;
+        self.commit_phase_two(false, false)
+    }
+
+    pub fn commit_retaining_read(&mut self, retain_read: bool) -> Result<()> {
+        if !self.sharable {
+            return self.shared_mut().commit_retaining_read(retain_read);
+        }
+        self.commit_phase_one(None)?;
+        self.commit_phase_two(retain_read, false)
+    }
+
+    /// `sqlite3BtreeRollback` (btree.c:4480-4540).
+    pub fn rollback_with_trip(&mut self, trip_code: i32, write_only: bool, retain_read: bool) -> Result<()> {
+        if !self.sharable {
+            return self.shared_mut().rollback_with_trip(trip_code, write_only, retain_read);
+        }
+        if self.in_trans == 0 {
+            return Ok(());
+        }
+        let mut result = Ok(());
+        if self.in_trans == 2 {
+            let others = self.shared_mut().sc_n_transaction > 1;
+            result = self.shared_mut().rollback_with_trip(trip_code, write_only, retain_read || others);
+            self.shared_mut().sc_in_transaction = 1;
+        }
+        self.sc_end_trans();
+        if self.shared_mut().sc_n_transaction == 0 && !retain_read {
+            let _ = self.shared_mut().end_read_if_unused();
+        }
+        result
+    }
+
+    pub fn rollback(&mut self) -> Result<()> {
+        self.rollback_with_trip(extended::SQLITE_ABORT_ROLLBACK, false, false)
+    }
+
+    /// The statement that held a read transaction is finished.
+    pub fn end_read_if_unused(&mut self) -> Result<()> {
+        if !self.sharable {
+            return self.shared_mut().end_read_if_unused();
+        }
+        if self.in_trans == 1 {
+            self.sc_end_trans();
+        }
+        if self.shared_mut().sc_n_transaction == 0 {
+            return self.shared_mut().end_read_if_unused();
+        }
+        Ok(())
     }
 
     /// `sqlite3BtreeSharable` (btree.c:11674).
@@ -834,6 +1138,12 @@ impl BtShared {
             frame_saved: Vec::new(),
             read_scans: Vec::new(),
             vc_keep: usize::MAX,
+            sc_locks: Vec::new(),
+            sc_writer: None,
+            sc_exclusive: false,
+            sc_pending: false,
+            sc_n_transaction: 0,
+            sc_in_transaction: 0,
             cursor_slots: Vec::new(),
             free_cursor_slots: Vec::new(),
             open_cursor_count: 0,
@@ -6888,7 +7198,7 @@ pub fn commit_btrees_two_phase(
     vfs: &dyn Vfs,
     main_db_path: Option<&Path>,
     enable_8_3: bool,
-    btrees: &mut [&mut BtShared],
+    btrees: &mut [&mut Btree],
     retain_reads: &[bool],
 ) -> Result<()> {
     let mut n_trans = 0usize;

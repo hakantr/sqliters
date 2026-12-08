@@ -168,6 +168,10 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
             if e.code == ErrorCode::CantOpen {
                 return Err(unable_to_open(ctx, &z_file));
             }
+            if e.code == ErrorCode::Constraint {
+                // attach.c:224-226
+                return Err(SqliteError::new(ErrorCode::Error, "database is already attached"));
+            }
             return Err(e);
         }
     };

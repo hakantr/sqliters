@@ -245,11 +245,11 @@ pub(crate) fn commit_all_databases(
     }
 
     let two_phase_res = {
-        let mut bt_refs: Vec<&mut sqliters_btree::BtShared> = ctx
+        let mut bt_refs: Vec<&mut Btree> = ctx
             .inner.db_set
             .slots_mut()
             .iter_mut()
-            .filter_map(|s| s.btree.as_mut().map(Btree::shared_mut))
+            .filter_map(|s| s.btree.as_mut())
             .collect();
         commit_btrees_two_phase(
             vfs.as_ref(),

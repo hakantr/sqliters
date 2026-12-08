@@ -472,7 +472,7 @@ impl ExecContext<'_> {
         } else {
             bt.pager_mut().set_transaction_savepoint(tx_savepoint);
             self.inner.busy_policy.retry_btree(bt, |b| {
-                b.pager_mut()
+                b
                     .begin_write_with_savepoint_depth(required_depth)
             })?;
         }
@@ -491,7 +491,7 @@ impl ExecContext<'_> {
             if let Err(e) = slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name) {
                 if !was_write {
                     let retain = (self.activity.other_read_db_mask & bit) != 0;
-                    let _ = bt.pager_mut().rollback_retaining_read(retain);
+                    let _ = bt.rollback_retaining_read(retain);
                     self.stmt_tx.touched_write_mask &= !bit;
                 }
                 return Err(e);
