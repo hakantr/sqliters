@@ -178,5 +178,27 @@ Kod commitli (4 commit). Dogrulama kosulari asagida.
   cagri dizisi farki: port WAL yolunda fazladan ya da eksik dosya islemi yapiyor. SIRADAKI IS: bir blogun
   (walfault-2 gibi) C ve Rust `strace`/testvfs izini al, fazla cagrilari WAL kodunda C'nin yerine tasi.
 
+| b99a2d22 (reapply) | VFS: RW acilisi basarisiz olunca salt-okunur yeniden deneme EISDIR disindaki her hatada, WAL ve journal dahil (wal.rs'ten tasindi; phase1_wal_* cargo testleri bunu gerektirdi) | os_unix.c:6707 |
+
 ## 2. Su anki durum
-Kod commitli. Dogrulama (tam kosu, CLI, cargo) asagida.
+Kod commitli. Son ikili `ref-y-full3` (tam Tcl), `ref-y-sql`, cargo-y4 ile dogrulandi (bkz. 3).
+
+## 3. Dogrulama (d29'a gore)
+- CLI: 27/27 d29 ile ayni. cargo: 61 ad = d29, yeni dusen yok.
+- Tcl `ref-y-full3`: 1261 tam gecen (d29 1244), 1071028 gecen alt test (d29 1025224).
+- GERILEME (acik, SIRADAKI IS 1): **walthread** 57/57 -> 54/57 ("database disk image is malformed" check'te; 3 kosuda
+  tutarli). Ayirt edildi: VFS commit'i, bc_take_back ve ddc07939 geri alininca de ayni -> sucli degil. Kalan suphe:
+  f70e3e8f, fc6df90a, 4fa8b232 ya da merge (pre-merge ref-y-full 57/57). **thread3** 3/3 -> script-error
+  (`nTotalBusy`: thread3-1.1 "bad parameter or other API misuse", predecessor'da da vardi, merge/d29 oncesi pass
+  degil: d29 pass). **unionvtabfault** 26->24, **windowfault** 443->438, **e_fkey** 940->930, **select7** 26->24,
+  **sort2** 12->10, **misc7** 1141->1140 alt test sayisi dusmesi: ayni kok (clang_sanitize_address / ENABLE_MISUSE
+  atlamalari, tur 2) olabilir, incelenmedi.
+- Yeni gorunur ve dusen (malloc_common gercek): pagerfault 10025/10439 (-3-cantopen-transient.5 salt-okunur hata;
+  -10a-full bütünlük hatasi), tempfault 11687/12159 (2-full.7/8/12 integrity: "row missing from index"),
+  vacuum3 3318/3320 (malloc-1.transient.2/.3 hata yutuldu), tkt-313723c356 6/11 (shmerr-persistent integrity:
+  index satirlari eksik), malloc.test 912/917 (malloc-3.35, malloc-17.0, malloc-36 test_agg_errmsg16,
+  add_test_utf16bin_collate komutu yok -> script-error). Bunlar KUSUR sayilir (yanlis veri/sessiz hata): integrity
+  hatalari (pagerfault-10a, tempfault-2-full, tkt-313723c356) FULL/shm hatasindan sonra tutarsiz DB demek.
+- Duzelenler: init 36/36, triggerA, altermalloc, attachmalloc, fkey_malloc, mallocA-L, malloc3/6/7/8/9, walfault,
+  walfault2, vtab_err, fts3cov/fts3expr (572/133 sayim artisi, hepsi gecer; C 7161/659 = kapsam).
+- Calistirilmayan: stmtvtab, unix-excl heap shm, walfault ioerr blok farki.
