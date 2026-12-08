@@ -243,7 +243,7 @@ fn virt_copy(buf: &mut [u8], payload: &[u8], start: usize) {
     buf[n_data..].fill(0);
 }
 
-impl Btree {
+impl BtShared {
     /// Decision trace only: `ins` inside an insert, `del` inside a delete (C: which of
     /// `sqlite3BtreeInsert` / `sqlite3BtreeDelete` is running).
     #[inline]

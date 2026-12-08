@@ -18,7 +18,7 @@
 use sqliters_pager::PageSource;
 use sqliters_types::{Pgno, Result, SqliteError};
 
-use crate::Btree;
+use crate::BtShared;
 
 /// `BTCURSOR_MAX_DEPTH`
 pub const BTCURSOR_MAX_DEPTH: usize = 20;
@@ -395,7 +395,7 @@ impl BtCursor {
     }
 }
 
-impl Btree {
+impl BtShared {
     /// `sqlite3BtreeCursor(p, iTable, wrFlag, pKeyInfo, pCur)`: no page is fetched.
     pub fn bc_cursor(&mut self, i_table: Pgno, wr_flag: bool, has_key_info: bool) -> Result<BtCursor> {
         // btreeCursor: "if( iTable<=1 ){ if( iTable<1 ){ return SQLITE_CORRUPT_BKPT; } else if(
@@ -1755,7 +1755,7 @@ pub const BTREE_AUXDELETE: u8 = 0x04;
 pub const BTREE_APPEND: u8 = 0x08;
 pub const BTREE_PREFORMAT: u8 = 0x80;
 
-impl Btree {
+impl BtShared {
     /// The `MemPage` fields of `pgno` as they are now (no reference is taken).
     fn bc_page_meta(&mut self, pgno: Pgno) -> Result<PageMeta> {
         let usable = self.pager.usable_size();

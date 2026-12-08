@@ -6,7 +6,7 @@
 
 use sqliters_types::{ErrorCode, Pgno, Result, SqliteError, extended, get_varint};
 
-use crate::{BTCURSOR_MAX_DEPTH, Btree, PtrmapType, ptrmap_pageno};
+use crate::{BTCURSOR_MAX_DEPTH, BtShared, PtrmapType, ptrmap_pageno};
 
 /// Zero bytes appended to a page image so that parsing a cell that starts near the end of the
 /// page never indexes out of bounds (a cell header is at most 4 + 9 + 9 bytes).
@@ -66,7 +66,7 @@ struct CellInfo {
 }
 
 struct IntegrityCk<'a> {
-    bt: &'a mut Btree,
+    bt: &'a mut BtShared,
     /// Number of pages in the database (`nCkPage`).
     n_ck_page: Pgno,
     /// One bit per page: set once the page has been referenced (`aPgRef`).
@@ -683,7 +683,7 @@ impl IntegrityCk<'_> {
     }
 }
 
-impl Btree {
+impl BtShared {
     /// Verifies the structure of the database file (`sqlite3BtreeIntegrityCheck`): the
     /// freelist, every B-tree in `roots` with its overflow chains, and that each page is used
     /// exactly once. Returns one message per problem, in C SQLite's wording; an empty `Vec`
