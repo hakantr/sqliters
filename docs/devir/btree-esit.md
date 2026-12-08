@@ -986,3 +986,19 @@ Uygulayacak ajanın ilk işi: `docs/tasarim/shared-cache.md` D1; `harness.rs`'te
 2. backup_ioerr alt test toplamı C 81376, port 68505 (19. tur kapsam bulgusu): iError>12 için işlem dizisi izi. Bu turda adım 5 sonrası toplam: aşağıdaki doğrulama bölümünde.
 3. misc001.sql 610 (generate_series ORDER BY rowid DESC LIMIT): modul-sql alanı.
 4. Eski yükleyici (`schema.rs`) ile codegen `init_parse` ikiliği: ileti farklarının asıl nedeni.
+
+## 20. tur: doğrulama ve kapsam bulguları
+- Son ikili `bin3` (HEAD 5c0c59a8 kodu), önceki `bin2` (misc001 düzeltmesinin ilk sürümü; yalnız schema.rs farkı, sonra daraltıldı), `bin-base` (adım 5 geri alınmış, kıyas için), `bin1` (adım 5 yalnız). Ham sonuçlar scratch `ref-s/`.
+- Tcl `ref-s-t1` (72 dosya: backup*, ioerr*, savepoint*, pagerfault*, pager*, vacuum*, trans*, walcrash*, attach*, journal, crash... bin1): d28'e göre özdeş; farklar yalnız vacuum3 (aşağıda) ve ioerr.test 10777 -> 10862 (19. turdan; C 10884, hepsi geçiyor).
+- Tcl `ref-s-broad` (1105 dosya, d28'in süresi <=8 sn ya da pager/btree/backup/wal/ioerr/savepoint/journal/vacuum/trans/attach/crash/incrv/memdb/lock/sync/cache/corrupt/dbstat/pragma/mmap/uri... aileleri <400 sn; bin2): d28 ile 1103 dosya özdeş, yalnız vacuum3 ve ioerr.test (yukarıdaki). Dışarıda: backup_ioerr (ayrı), fts3rnd, fts5aj, fuzz4, fuzz.test, speed2, d28'de 400 sn'den uzun aile dışı dosyalar.
+- vacuum3.test 3010 -> 2970 alt test (hepsi geçiyor; C 5979, sapmalar.tsv `bellek-sayi` geçici kaydı). `bin-base` (adım 5 yok) ile aynı dosya 3010: fark adım 5'ten (`ref-s-v3base` / `ref-s-t1`).
+  Neden (belirlenen kısım): VACUUM'un sayfa boyutu değiştiren yolu `stage_backup_raw_copy`'de `pgsz_src<pgsz_dest` dalına giriyor; imajın ötesindeki eski sayfalar artık önbellekte kirli kalıyor
+  (C'de de `sqlite3PagerGet`+`sqlite3PagerWrite` ile önbellekte), önceden `cache_drop` edilip günlükten okunuyordu. Bütçeli ayırma noktası sayısı değişti; alt testlerin hiçbiri düşmüyor. Tanıma (`bellek-sayi`: iki tarafta da geçiyor, yalnız toplam farklı) uyuyor.
+- backup_ioerr (TIMEOUT=3000, tek başına, `ref-s-bio`, bin2): 67605/67605 geçti (19. turdaki 68505'e göre 900 az; C 81376). `backup_ioerr` hedef sayfa boyutu <= kaynak (4096) olduğundan `pgsz_src<pgsz_dest` hiç çalışmıyor,
+  adım 5 bu dosyayı etkileyemez; fark e44da707 birleştirmesindendir (tek-c-yolu cdec0fc9). Kanıt: `ref-s-biobase` (adım 5 geri alınmış ikili, bin-base) aşağıda.
+- CLI betikleri (`ref-s-sql2`, bin3): d28-sql ile özdeş; misc001.sql yalnız "2 hata"dan "1 hata"ya (420 kapandı; 610 kaldı).
+- cargo test --workspace --no-fail-fast -j 4 (`cargo-s2.log`, son kod değişikliğinden sonra): 61 düşen ad = koord-r43-cargo-fails.txt (61) ile özdeş; yeni ad yok, düzelen ad yok. (İlk deneme 62 idi: `vdbe_trunk_changes_clear_bindings_readonly_triggers_and_rce_stale`,
+  çıplak ayrıştırmanın şema bilmemesinden "no such table" iletisi gelmesi; düzeltme 5c0c59a8: yalnız sqlite3CheckObjectName'in boş iletisi alınıyor.)
+- Çalıştırılmayanlar: fts3rnd, fts5aj, fuzz4, fuzz.test, speed2; d<N> tam denetimi (koordinatörde).
+- Kapsam bulguları: (a) trigger satırı, tablosu yok: C "malformed database schema (X) - no such table: main.T", eski yükleyici "incomplete input"/"near ... syntax error" (11 değişkenli betikte 2 fark, bu turdan önce de vardı; kök neden eski yükleyici ile codegen `init_parse` ikiliği);
+  (b) iki yükleyicinin varlığı (eski `schema.rs` ve C portu `build_tab.rs::sqlite3_init_one`); ilk yükleme eski olanla, ALTER yeniden yüklemesi C portuyla (`run_init_check`).
