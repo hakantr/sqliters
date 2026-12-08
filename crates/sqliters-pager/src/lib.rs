@@ -4643,6 +4643,11 @@ impl Pager {
                 // `sqlite3MemJournalOpen` + `writeJournalHdr`: the journal lives in memory.
                 self.journal_records_written = 0;
                 self.journal_sector_size = self.effective_sector_size();
+                // pager_open_journal (pager.c:5942-5944): "if( !isOpen(pPager->jfd) &&
+                // journalMode==PAGER_JOURNALMODE_MEMORY ) sqlite3MemJournalOpen(pPager->jfd)"
+                if self.journal_file.is_none() {
+                    self.journal_file = Some(memjournal::mem_journal_open());
+                }
                 self.journal_off = 0;
                 self.write_journal_hdr()?;
                 self.journal_started_in_tx = true;
