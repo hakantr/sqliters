@@ -11011,7 +11011,10 @@ impl Statement {
         inner: &mut ConnectionInner,
         target: Option<&sqliters_syntax::QualifiedName>,
     ) -> Option<SqliteError> {
-        inner.ensure_schemas_loaded_for_prepare(false).ok()?;
+        // (sqlite3ReadSchema failing, e.g. NOMEM, fails the prepare)
+        if let Err(e) = inner.ensure_schemas_loaded_for_prepare(false) {
+            return Some(e);
+        }
         let uses = |ix: &crate::schema::IndexSchema, c: &str| {
             ix.columns.iter().any(|col| col.sort_order.collation_name().eq_ignore_ascii_case(c))
         };
@@ -11066,7 +11069,9 @@ impl Statement {
                 if t.parse::<i64>().is_err() => Some(t.clone()),
             _ => None,
         };
-        inner.ensure_schemas_loaded_for_prepare(false).ok()?;
+        if let Err(e) = inner.ensure_schemas_loaded_for_prepare(false) {
+            return Some(e);
+        }
         let wanted = schema.map(str::to_ascii_lowercase);
         for slot in inner.db_set.slots() {
             if wanted.as_deref().is_some_and(|w| !slot.name.eq_ignore_ascii_case(w)) {
