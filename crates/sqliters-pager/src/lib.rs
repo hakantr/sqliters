@@ -4324,7 +4324,9 @@ impl Pager {
             }
         }
         if snap_hdr.page_size != self.header.page_size {
-            // `lockBtree` → `sqlite3PagerSetPagesize` → `pager_reset()`.
+            // `lockBtree` → `sqlite3PagerSetPagesize` → `pager_reset()`: page 1 was read with
+            // the old page size, so it leaves the cache (btree.c:3340-3360, "releasePage(pPage1)").
+            self.pcache_reset();
             self.bump_data_version();
         }
 
