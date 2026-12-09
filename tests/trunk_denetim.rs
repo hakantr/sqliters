@@ -106,3 +106,13 @@ fn window_rewrite_aggregate_depth() {
         .unwrap_err();
     assert!(err.to_string().contains("misuse of aggregate: sum()"), "{err}");
 }
+
+/// 449144b, func.c:369-377: substr() of a zero-length blob is a zero-length blob, not NULL.
+#[test]
+fn substr_zero_length_blob() {
+    let conn = Connection::open_in_memory().unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT substr(x'',1,1), substr(x'',-1,1), substr(x'0102',3), substr(x'',1)"),
+        vec!["x''|x''|x''|x''"]
+    );
+}

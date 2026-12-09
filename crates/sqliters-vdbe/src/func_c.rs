@@ -967,9 +967,8 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
             let start = args[1].to_integer_lossy();
             let count = args.get(2).map_or(i64::MAX, Value::to_integer_lossy);
             if let Value::Blob(bytes) = &args[0] {
-                if bytes.is_empty() {
-                    return Some(Ok(Value::Null));
-                }
+                // (func.c:369-377, trunk 449144b: a zero-length blob is not an SQL NULL; `z` is made to
+                // point to some non-NULL location when len==0)
                 let range = substr_range(bytes, true, start, count, args.len() == 3);
                 Ok(Value::Blob(bytes[range].to_vec()))
             } else {
