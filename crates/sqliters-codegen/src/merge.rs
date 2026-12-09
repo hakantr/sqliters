@@ -262,8 +262,15 @@ pub fn multi_select_by_merge(p: &mut Parse, sel: SelectId, dest: &mut SelectDest
     let mut n_order_by = p.l(order_by).n_expr();
 
     // For operators other than UNION ALL we have to make sure that the ORDER BY clause
-    // covers every term of the result set. Add terms to the ORDER BY clause as necessary.
-    if op != TK_ALL {
+    // covers every term of the result set. Add terms to the ORDER BY clause as necessary. Do
+    // the same for UNION ALL if any operator to the left is not UNION ALL, so that the ORDER BY
+    // carries the collation of every column into that sub-compound (trunk bd27afc,
+    // select.c:3549-3556).
+    let mut prior_ops = sel;
+    while prior_ops.nn() && p.s(prior_ops).op == TK_ALL {
+        prior_ops = p.s(prior_ops).p_prior;
+    }
+    if prior_ops.nn() && p.s(prior_ops).p_prior.nn() {
         let n_e = p.l(p.s(sel).p_e_list).n_expr();
         for i in 1..=n_e {
             let found = p.l(order_by).a[..n_order_by as usize].iter().any(|it| it.i_order_by_col as i32 == i);
@@ -306,9 +313,12 @@ pub fn multi_select_by_merge(p: &mut Parse, sel: SelectId, dest: &mut SelectDest
         p.n_mem += n_expr + 1;
         p.v.add_op2(OP_Integer, 0, reg_prev);
         let mut k = KeyInfo::alloc(p.enc(), n_expr as usize, 1);
-        for i in 0..n_expr {
-            k.a_coll[i as usize] = multi_select_coll_seq(p, sel, i);
-            k.a_sort_flags[i as usize] = 0;
+        // Use the ORDER BY collations, not multiSelectCollSeq(p), because p might be just one
+        // part of a larger compound, in which case the ORDER BY carries the COLLATE of the
+        // larger compound (trunk bd27afc, select.c:3613-3618).
+        for i in 0..n_order_by as usize {
+            let col = p.l(order_by).a[i].i_order_by_col as usize - 1;
+            k.a_coll[col] = key_merge.a_coll[i].clone();
         }
         key_dup = Some(Arc::new(k));
     }

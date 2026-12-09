@@ -1423,7 +1423,10 @@ fn window_code_range_test(p: &mut Parse, s: &WindowCodeArg, mut op: u8, csr1: i3
     // (trunk 8c7ca7d: adding to csr2.peerVal for DESC avoids an integer overflow)
     p.v.add_op4(OP_String8, 0, reg_string, 0, P4::Static(""));
     let addr_ge = p.v.add_op3(OP_Ge, reg_string, 0, reg_arith);
-    if (op == OP_Ge && !b_desc) || (op == OP_Le && b_desc) {
+    // (trunk 27f8ba8, window.c:2233) for OP_Ge and OP_Gt (ASC), or OP_Le and OP_Lt (DESC), if the
+    // condition is already true before regVal is added, jump to lbl immediately: rounding in
+    // the addition can make (X + regVal) less than X
+    if (!b_desc && (op == OP_Ge || op == OP_Gt)) || (b_desc && (op == OP_Le || op == OP_Lt)) {
         p.v.add_op3(op, reg2, lbl, reg1);
     }
     p.v.add_op3(OP_Add, reg_val, reg_arith, reg_arith);

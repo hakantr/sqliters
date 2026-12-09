@@ -325,3 +325,39 @@ Onemli bulgu: kalan farklar tek basina blok calistirmada (mkblk/mkloop/mkreal il
 - CLI betikleri (run-sql): 27 dosya, d29 ile fark yok.
 - cargo test --workspace --no-fail-fast: basarisiz adlar d29-cargo-fails (61) icinde, yeni yok.
 - Calistirilmadi: dosya basina C karsilastirmasi icin ayrica taban-c ile tam `compare` raporu (yalniz koord-r51 ve d29 ile karsilastirildi).
+
+# Tur 7: betik hatasi / eksik harness komutu olan dosyalar (dal yetenek, referans e524460b)
+
+## 1. Yapilanlar (C -> once -> sonra)
+Commitler (yetenek): 9b9bd06c, 415808af, 8b449e53, 4fd9f73b, memdb commit'i (git log).
+- winrange: C 329 / d30 27 (lassign yok) / 329 (tam gecti). `lassign` (interp.rs) + GERCEK motor hatasi: trunk 27f8ba8 port edilmemisti, windowCodeRangeTest (window.c:2233-2243) OP_Gt (ASC) / OP_Lt (DESC) icin de OP_Add'den once atlar (window.rs).
+- merge1: C 16 / d30 8 / 16 (tam). Trunk bd27afc ve fa4cadf port edilmemisti: selectIsUnionAll/selectIsUnionAndUnionAll + multiSelect karari (select.c:2975-2993, 3166-3168), multiSelectByMerge ORDER BY tamamlama kosulu (3549-3556) ve pKeyDup'un ORDER BY harmanlamalarindan kurulmasi (3613-3618). select*, collate* C ile ayni.
+- fuzz3: C 45002 / d30 2 / 44842 (160 basarisiz, asagida bulgu). `pcache_stats` (test1.c:7708; ref ENABLE_MEMORY_MANAGEMENT degil, separateCache, global grp sifir), `sqlite3_release_memory` bos govde.
+- capi3: C 248 / 240 / 242 (kalan 6: capi3-10-* malloc, d30'da da vardi). vfs_unregister_all/reregister_all (test1.c:6893), sqlite3_sleep VFS yokken 0, sqlite3_prepare_tkt3134.
+- filectrl: C 6 / 0 / 6 (tam). file_control_test/_lasterrno_test/_lockproxy_test (yalniz arguman+db; port'ta genel sqlite3_file_control yok), HarnessVfsFile TEMPFILENAME'i gercek dosyaya iletir.
+- intarray: C 10 / 1 / 10 (tam). Yeni crates/sqliters-tcltest/src/intarray.rs (test_intarray.c).
+- types3: C 18 / 6 / 17. `tcl_variable_type`. Kalan types3-1.6 (binary scan sonrasi bytearray+string rep; Tcl nesne modeli).
+- tkt-3fe897352e: hex_to_utf16be/le/utf8 (test_func.c) eklendi ama sonuc hala 0/4: lone surrogate (D800) metinde C EDA080 uretir, port Value::Text(String) U+FFFD'ye cevirir (gecersiz UTF-8 tasiyamiyor).
+- dbpagefault: C 882 / 60 / 131 gecen (140 sayilan, C 883): `sqlite3 db f -vfs memdb` (harness open_db_cmd).
+## 4. Dogrulama (d30'a gore; ikili: ref-y/bin, son kod commit'i memdb, sonra yalniz test commit'i c9053072)
+- Tam Tcl suite (ref-y-t7, backup_ioerr haric, 1543 dosya): daha kotu dosya yok. Beklenen R56/R58 farklari: misc7 1092/1092, walfault 2063, walfault2 292, pagerfault 10476. fts3rnd ilk kosuda timeout; tek basina 97466/139716 = d30. Iyilesen: winrange, merge1, filectrl, intarray, capi3, types3, fuzz3, dbpagefault, ioerr2 (2541->2568), e_select (630/631 -> 631/631).
+- backup_ioerr tek basina: sonuc ust satirda (81376/81376 ise d30 ile ayni).
+- CLI betikleri: d30-sql ile ayni (sort -u).
+- cargo test --workspace: basarisiz adlar d30'un 61'i; ek 2 (explain_equals_c, explain_compound_union_by_merge) trunk bd27afc/fa4cadf ile eski C beklentilerini degistirdigi icin beklentiler yeni C ciktisiyla (sqlite3_ext) yenilendi (c9053072), sonra gecti. Yeniden tam cargo kosulmadi (yalniz bu iki test).
+
+## 2. Su anki durum
+Her sey commit'li. Calisan surec yok (ref-y-t7 tam kosu bitti).
+
+## 3. Kapsam bulgulari (kalan, oncelik sirasiyla)
+1. fuzz3 (160 alt test): bozuk indeks SQL'inde port ham `no such column: X` doner, C `malformed database schema (i1) - no such column: X`. Yeniden uretme: /tmp/.../scratchpad/ref-y/w/fail1.db (silinmis olabilir; fuzz3'u test.db'yi kopyalayacak sekilde degistirip bulunur) `SELECT * FROM t2 ORDER BY d`. Sema yukleme (build_tab.rs sqlite3_init_callback / corrupt_schema yolu): normal (kontrolsuz) yuklemede `init_check` yok, hata sarmalanmiyor. Sema ajaninin alani.
+2. swarmvtab* (~1570 alt test): port'ta yalniz unionvtab var (crates/sqliters-core/src/misc_ext/unionvtab.rs, 395 satir, C 1383) ve tum birlesimi tek seferde okuyor. swarmvtab icin her kaynak icin ayri baglanti (sqlite3_open + callback + LRU, unionvtab.c:210-870) ve ana bilgisayar arayuzu (VTabHostContext'te baska dosya acma) gerekir; swarmvtabfault ayrica C'nin ayirma noktalarina bagli.
+3. uri (71/122) ve ATTACH ... vfs=tvfs2: core attach.rs `custom_vfs_name` yalniz bir VFS adini kabul ediyor (uri.rs:296); C sqlite3ParseUri sqlite3_vfs_find ile genel listeden bulur. Gereken: surec capinda VFS kayit defteri (sqliters-vfs) ya da ConnectionOpenOptions'a bulucu (simdi Copy, Arc eklemek Copy'yi kaldirir). Harness'in named_vfs/vfs_order tablosu ile cift durum olmamasi icin harness'in kayit defterine tasinmasi gerekir.
+4. dbpagefault-2-*: 9 basarisiz (fault dongusunun ilk yinelemesi `file is not a database`, C `0 ok`); sayilar da farkli (140/883, bellek-sayi olabilir).
+5. walroshm (2/6): testvfs xShmMap SQLITE_READONLY donerse C walIndexPage WAL_SHM_RDONLY'yi o anda kurar; port'ta WalShm olay kancasi hatayi dogrudan yayar (harness.rs observe_wal_index, wal.rs ensure_shm_attached).
+6. mutex1/mutex2/tkt2565: C mutex.c katmani (sqlite3_mutex_methods, static_main vb. sayaclari) ve test_pcache.c alternatif pcache (sqlite3_config_alt_pcache) port'ta yok; yapi gerektirir.
+7. cksumvfs (10/12): ext/misc/cksumvfs.c VFS golgesi port'ta yok (sqlite3_register_cksumvfs, unregister).
+8. misc8 (16/18): dbconfig_maindbname_icecube; sqlite3_db_config(MAINDBNAME) core'da yok (a_db[0].z_db_s_name'i core cgen.rs/db_set kuruyor: sema ajaninin alani).
+9. dbstatus (2/153): sqlite3_db_status yalniz CACHE_*/DEFERRED_FKS/TEMPBUF_SPILL; LOOKASIDE_*, SCHEMA_USED, STMT_USED icin "0" donuyor (liste degil) -> betik hatasi. Bellek-bayt sapma sinifi olabilir.
+10. badutf (9/36), tkt-3fe897352e: SQL/sonuc metninde gecersiz UTF-8 (Value::Text = String). Tasarim siniri.
+11. window1-80.4, 81.1 (d30'da da): `misuse of aggregate: MIN()`, `json_group_object()` (window). Bu turda dokunulmadi.
+12. types3-1.6: bytearray + string rep baglama modeli.

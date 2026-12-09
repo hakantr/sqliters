@@ -435,6 +435,7 @@ const DEFAULT_TCL_BUILTINS: &[(&str, &str)] = &[
     ("linsert", "linsert"),
     ("lreplace", "lreplace"),
     ("lset", "lset"),
+    ("lassign", "lassign"),
     ("lsearch", "lsearch"),
     ("lsort", "lsort"),
     ("string", "string"),
@@ -2065,6 +2066,22 @@ impl<'scope> TclInterp<'scope> {
             "linsert" => self.cmd_linsert(args),
             "lreplace" => self.cmd_lreplace(args),
             "lset" => self.cmd_lset(args),
+            // Tcl 8.6 lassign: each variable takes the next element ("" when the list is
+            // exhausted); the result is the list of the elements left over
+            "lassign" => {
+                if args.is_empty() {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"lassign list ?varName ...?\"".to_string(),
+                    ));
+                }
+                let items = parse_list(&args[0]).map_err(TclControl::Error)?;
+                for (i, name) in args[1..].iter().enumerate() {
+                    let v = items.get(i).cloned().unwrap_or_default();
+                    self.set_var(name, v).map_err(TclControl::Error)?;
+                }
+                let rest = items.get(args.len() - 1..).unwrap_or(&[]);
+                Ok(format_list(rest))
+            }
             "lsearch" => self.cmd_lsearch(args),
             "lsort" => {
                 let out = self.cmd_lsort(args)?;
