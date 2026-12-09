@@ -589,3 +589,14 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 - Ajanın koşusu: tam takım; d30'a göre tek fark fts3rnd zaman aşımıydı, tek başına d30 ile aynı. backup_ioerr 81376. `cargo test` 61. CLI d30 ile aynı.
 - Koordinatörün doğrulaması (koord-r58, ikililer `r58-15a61e1`, `sqliters-ref`'te): d30'da 60 s'den kısa süren 1463 dosya d30 ile aynı (iyi 0, kötü 0); `cargo test` 61, d30 adları; CLI d30 ile aynı. Port edilen üç trunk değişikliği test paketinde gözlenebilir bir sayı değiştirmedi: yeni C testleri d30'da zaten geçiyordu, misc005.sql 3550 şema yükleyici kısmını bekliyor.
 - Birleştirildi (`060e3b2`). Aynı gün ana ağacın `sqlite/`'i `e524460b`'ye geçti; eski ikililer `target/sqlite-ref-2da5f515/`, eski C tabanı `taban-c-2da5f515*`.
+
+### Taban koşusu koord-t1 (`4855fb9`, referans `e524460b`)
+
+- `tek-c-yolu` = d30 kodu + R55/R56 + R58; ikililer `t1-4855fb9`. Tam Tcl: JOBS=5, TIMEOUT=3000; backup_ioerr tek başına, TIMEOUT=10800.
+- Sonuç: eşit 1292, sapma 2, kapsam eksik 82, fark 168; 1126 dosya C ile tam eşit.
+- d30'a göre yalnız R56'nın beklenen farkları:
+  - misc7 1137/1140 → 1092/1092 geçiyor;
+  - ioerr2 2541 → 2568;
+  - walfault 2102 → 2063, walfault2 304 → 292, pagerfault 10483 → 10476.
+- CLI d30 ile aynı.
+- Ajanların karşılaştırma tabanı.
