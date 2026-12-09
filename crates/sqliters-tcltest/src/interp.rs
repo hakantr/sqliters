@@ -3967,7 +3967,15 @@ impl<'scope> TclInterp<'scope> {
                     i += 1;
                     break;
                 }
-                _ => break,
+                // Tcl 8.6 switches this subset does not implement: left as before.
+                "-about" | "-indices" | "-expanded" | "-line" | "-linestop" | "-lineanchor" => break,
+                // trunk 72832aa: tester.tcl now calls `regexp -- $re $result` because a pattern
+                // that begins with "-" is a switch to Tcl, which rejects an unknown one.
+                other => {
+                    return Err(TclControl::Error(format!(
+                        "bad option \"{other}\": must be -all, -about, -indices, -inline, -expanded, -line, -linestop, -lineanchor, -nocase, -start, or --"
+                    )));
+                }
             }
             i += 1;
         }
