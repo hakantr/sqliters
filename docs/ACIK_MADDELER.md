@@ -388,6 +388,7 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
   - **Gizlenme nedeni:** `explain_cases.txt` beklentileri eski bir C çıktısını kodluyordu (`k(1,)`; C'nin iki sürümü de `k(1,B)` veriyor). Port bayat beklentiyle eşleştiği için test geçiyordu.
   - **İş:** `git log --no-merges 5752022..5af112c -- src` aralığında `shell.c.in`, `treeview.c`, `test*.c` ve `os_win*` dışında 358 commit; ext/fts3, fts5, rtree, session, misc, recover, rbu, intck için 171 commit. Her biri F2.x sınıflarıyla tabloya dökülür, eksikler port edilir.
   - **Yöntem:** referans yenilemede C çıktısını kodlayan beklenti dosyaları (`explain_cases.txt` vb.) yeni C'den yeniden üretilir.
+  - **İlerleme:** tur 1 (R61) birleştirildi (`9b8682e`): `y64-src` 326 birim sınıflandı, 8 eksik değişiklik port edildi. Ayrıntı ve sıra `docs/YOL_HARITASI.md` F2.16'da.
 - [ ] **Y-65 TEXT değerleri geçersiz UTF-8 taşıyamıyor (R59 bulgusu).** `Value::Text` bir `String`. C TEXT'i bayt dizisi olarak saklar ve geçersiz UTF-8'i olduğu gibi döndürür; port U+FFFD'ye çeviriyor. badutf 9/36 (C 36) ve tkt-3fe897352e 0/4: C `{x 80}`, port `{x EFBFBD}`. C eşliği için metin değeri bayt tabanlı olmalı (vdbemem.c, utf.c).
 - [ ] **Y-66 Test düzeneğinin kalanları (R59, Tur 7).**
   - **fuzz3 160 alt test:** bozuk indeks SQL'inde C "malformed database schema (i1) - no such column", port yalın "no such column"; şema yükleme, tek şema deposu işi.

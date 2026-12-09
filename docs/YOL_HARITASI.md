@@ -257,6 +257,28 @@ Değişen satır sayısıyla `src/` dosyaları:
     - performans; gözlenebilir sonuç aynı, C satırlarıyla gösterildi: e29d448, 26f2c75, b9f1efe, f95832f, ff8c3cc, 38e34e9, 72f5e7b, d0f9199, e524460;
     - yalnız test ya da derleme: 86b64a7, 6b4ea0a, 994d594.
   - **Doğrulama:** koord-r58 (1463 dosya) d30 ile aynı.
+- [ ] **F2.16 İlk trunk geçişinin (3.54.1 → `5af112c8`) commit commit denetimi (Y-64).** Tablo `docs/devir/trunk-denetim.md`; birimler birinci ebeveyn değişiklikleri.
+  - **Tur 1 (R61, birleştirme `9b8682e`):** `y64-src` 326 birimin hepsi sınıflandı.
+    - Sınıflar: port'ta var 233, geçerli değil 57, port edildi 11 (3'ü R59'da), belirlenmedi 20, özellik gelince 3, kaldı 2.
+    - Port edilenler:
+      - 18347d8/3cf9363 `log(B,X)`;
+      - e23390d/b5ee55d indeksli ifade ve kısmi indeks LEFT JOIN sabitleri;
+      - 7ee00cd generate_series ORDER BY;
+      - ef3e33c UTF-16'da `DEFAULT (CAST(blob AS TEXT))`;
+      - 03c38c9 pencere toplam derinliği;
+      - 449144b boş blob `substr`;
+      - d9a1b4d yedekleme sürerken `temp_store`;
+      - `writefile()` TEXT baytları.
+    - **Kaldı:**
+      - 8500373/10c4e66, paylaşımlı önbellekte sanal tablo gölge tablo kilitleri (paylasim alanı; misc004.sql 2100/2110);
+      - 0a4a0aa, `isInit` sayfa denetimi (corruptH 1.3/2.3/3.3 ile ilgili olabilir).
+    - **Özellik gelince:** BYTECODE_VTAB (3044c8b, 617b873), 8a24548 (TUNING), PERCENTILE CLI kaydı.
+    - **Kanıt düzeyi:** "port'ta var" kayıtlarının çoğu kaynakta commit anılması ya da test dosyalarının C ile eşitliğiyle verildi; koşul düzeyinde okuma örneklemeyle.
+  - **Sıra:**
+    1. "belirlenmedi" 20 src birimi;
+    2. `y64-ext` (155; 7ee00cd yapıldı);
+    3. `y64-shell` (88);
+    4. `y64-testc` (12).
 - [x] **F2.14 Trunk `65ceee7c` → `2da5f515` (2 commit, 2026-12-08, d28 öncesi).** Sınıflar: port'ta var / port edilecek / özellik gelince / geçerli değil.
   - 40ef503 `.recover`: ASCII dışı tanımlayıcılar kesilmiyor (sqlite3recover.c:1288/1354, [bugs:f1c42bd98f]); VERSION 3.56.0; misc001.sql'e yeni CLI betiği. Sürüm dizeleri koordinatör tarafından güncellendi (ff882549, d0502c4b). Recover: port'ta var (`misc_ext/recover.rs` baytı `u8` karşılaştırıyor; R43 fe0c195e yorum ekledi); misc001 testcase 415 C ile aynı.
   - 2da5f51 OP_Column'da küçültme ve hız ayarı (vdbe.c): geçerli değil. R43: başlık döngüsünün iki çıkış koşulu ayrı denetleniyor ama koşul aynı; `t = aType[p2]` hep atanıyor (eskiden yalnız `nHdrParsed>p2` iken okunuyordu, değer aynı); `aOffset += p2` ve yerel `z` boyut ve hız ayarı. SQLITE_CORRUPT yolları, hata dönüşleri ve ilerleme sayacı değişmedi (Faz 7 notu).
