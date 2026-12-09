@@ -569,3 +569,17 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 - **fuzz4:** UTC 00:00-02:00 arasında kendini atladı (C ve Rust boş); 02:33 UTC'de ikisi de 9/9.
 - **`cargo test --workspace`:** 61, d29 adları. Test manifestinde yalnız json101.test'in özeti değişti (`b4bde76b`).
 - **CLI:** d29'a göre yalnız misc005.sql 108/1 → 110/2 (C'nin yeni iki testi; C 120 ok). Yeni C ile farklar: önceki fark listesi (fkey08/09, misc001/002/003/004, zipfile3) ve misc005.
+
+### Birleştirme doğrulaması: `yetenek` R55+R56 (`b848fd35`, eski referans `2da5f515`)
+
+- **Ajanın koşusu** (`ref-y-full7`, 1543 dosya + backup_ioerr): koord-r51'e göre düşen yok.
+- **Koordinatörün doğrulaması** (koord-r56, ikililer `r56-b848fd3`):
+  - 268 ilgili dosya (wal*, pager*, lock*, journal*, savepoint*, malloc*, capi3*, vtab*, shared* …), backup_ioerr tek başına, CLI ve `cargo test`.
+  - koord-r51'e göre yeni düşen yok.
+  - İyi: misc7 1137/1140 → 1092/1092 geçiyor, ioerr2 2541 → 2568, backup_ioerr 81376.
+  - Sayı düşüşleri:
+    - walfault 2102 → 2063 ve walfault2 304 → 292: 14-shmerr ve walfault2-1-shmerr blokları C ile eşit;
+    - pagerfault 10435 → 10429: R55'in tek sayfa-1 okuması.
+  - Ajanın koşusunda geçen savepoint4 3728 ve tkt-fc62af4523 6/6, koordinatör koşusunda koord-r51 ile aynı (3440, 4/6): bu iki dosya koşudan koşuya değişiyor.
+  - `cargo test` 61, d29 adları. CLI d29 ile aynı.
+- Birleştirildi (`69f78fe`, çakışmasız).
