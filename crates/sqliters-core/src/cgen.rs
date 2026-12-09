@@ -795,36 +795,19 @@ impl Host for CgenHost<'_> {
     }
 
     fn schema_rows(&self, i_db: usize) -> Vec<SchemaRow> {
-        // prepare.c:392-402: "SELECT*FROM\"%w\".%s ORDER BY rowid" run with sqlite3_exec() on the
-        // connection: a prepare that is lent the connection reads the schema table itself
+        // prepare.c:392-404: "SELECT*FROM\"%w\".%s ORDER BY rowid" run with sqlite3_exec() on the
+        // connection: a prepare that is lent the connection reads the schema table itself; one
+        // that only sees it takes the rows read at the point where C loads the schema
+        // (`ConnectionInner::c_prefetch_schema_rows`, `c_read_pending_schema_rows`).
         let read = match &self.src {
             Source::Lent { inner, .. } => inner.borrow_mut().c_read_schema_rows(i_db),
             Source::Refs { .. } => None,
         };
         let ds = self.db_set();
         let Some(slot) = ds.slots().get(i_db) else { return Vec::new() };
-        let read = read.or_else(|| slot.c_take_schema_rows());
-        if let Some(rows) = read {
-            if std::env::var_os("SQLITERS_SCHEMA_ROWS_CHECK").is_some() {
-                let fab = catalog_rows(slot);
-                let same = fab.len() == rows.len()
-                    && fab.iter().zip(&rows).all(|(a, b)| {
-                        a.ty == b.ty && a.name == b.name && a.tbl_name == b.tbl_name && a.rootpage == b.rootpage && a.sql == b.sql
-                    });
-                if !same {
-                    let first = (0..fab.len().max(rows.len())).find(|&i| match (fab.get(i), rows.get(i)) {
-                        (Some(a), Some(b)) => !(a.ty == b.ty && a.name == b.name && a.tbl_name == b.tbl_name && a.rootpage == b.rootpage && a.sql == b.sql),
-                        _ => true,
-                    });
-                    eprintln!("SCHEMA_ROWS_DIFF db={i_db} nbtree={} ncatalog={} first_diff={first:?}\n  btree: {:?}\n  catalog: {:?}", rows.len(), fab.len(), first.and_then(|i| rows.get(i)), first.and_then(|i| fab.get(i)));
-                }
-            }
-            return rows;
-        }
-        if std::env::var_os("SQLITERS_SCHEMA_ROWS_CHECK").is_some() {
-            eprintln!("SCHEMA_ROWS_FALLBACK db={i_db} wanted_now={} {}", ds.c_rows_wanted(i_db), std::backtrace::Backtrace::force_capture());
-        }
-        catalog_rows(slot)
+        // TEMPORARY fallback (Y-62, docs/tasarim/schema-tek.md): a prepare nested inside a
+        // connect of a virtual table (fts5 xConnect -> Connection::prepare) finds no rows read
+        read.or_else(|| slot.c_take_schema_rows()).unwrap_or_else(|| catalog_rows(slot))
     }
 
     fn stat1_rows(&self, i_db: usize) -> Vec<(String, Option<String>, String)> {
@@ -899,12 +882,11 @@ impl Host for CgenHost<'_> {
         Some(sqliters_codegen::sqliteint::SchemaPos {
             database: slot.schema_instance_id.0,
             generation: slot.c_clear_seq,
-            fingerprint: slot.catalog_fingerprint(),
         })
     }
 
-    fn schema_position_valid(&self, i_db: usize, at: sqliters_codegen::sqliteint::SchemaPos, check_catalog: bool) -> bool {
-        self.db_set().slots().get(i_db).is_some_and(|slot| slot.c_position_valid(at, check_catalog))
+    fn schema_position_valid(&self, i_db: usize, at: sqliters_codegen::sqliteint::SchemaPos) -> bool {
+        self.db_set().slots().get(i_db).is_some_and(|slot| slot.c_position_valid(at))
     }
 
     fn created_since_load(&self, i_db: usize, name: &str) -> bool {
@@ -1661,6 +1643,7 @@ fn c_prepare_impl(
         // Counterfactual cache state only; EncodingFixed remains the real
         // connection's bit (parse.y:523). No connection metadata is changed.
         db.schema_not_loaded = true;
+        db.schema_probe = true;
         for d in &mut db.a_db {
             d.schema_loaded = false;
         }

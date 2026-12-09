@@ -62,6 +62,7 @@ impl WriteHost<'_, '_> {
     }
 
     fn vacuum_exec_sql_once(&mut self, sql: &str) -> Result<()> {
+        self.ctx.inner.c_read_pending_schema_rows()?;
         let (res, _) = {
             let ctx = &*self.ctx;
             crate::cgen::prepare_nested(

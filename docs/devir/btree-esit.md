@@ -1159,3 +1159,33 @@ Dal `paylasim`. Worktree `/home/hakan/github/sqliters-sc`. Scratch `ref-b/`, eti
 4. Adım 5: core schema.rs silinir; Table üzerinde bildirilen tür, notnull, pk, autoinc API'si.
 5. Adım 6: `init_row_check_name_message` (prepare.c:167) çift kullanımı; eski yükleyici (schema.rs:1386, 1628) kalkınca kendiliğinden kapanır.
 6. Bitişte tam 1544 dosyalık takım, CLI betikleri ve tam cargo.
+
+# 26. tur (şema deposu: yedek satırlar ve parmak izi kalktı)
+
+Dal `paylasim`. Worktree `/home/hakan/github/sqliters-sc`. Scratch `ref-b/`, etiketler `ref-b-*`. Ayrıntı: `docs/tasarim/schema-tek.md` §5.
+
+## Yapılanlar
+- Madde 1 (KISMEN): `cgen::catalog_rows` yedeği hâlâ var ama yalnız bir durumda çalışır: sanal tablo xConnect'i (fts5) içinde `Connection::prepare` ile hazırlanan iç deyim (`PRAGMA integrity_check` fts5 tablolu veritabanında ilk deyimken; tests/phase7_json_fts5_rtree.rs). Yedeği silince iç `SELECT k, v FROM ft_c_config` 'no such table' verdi; neden: iç prepare'ın `c_take_schema_rows`u boş dönüyor (tampon `ensure_schemas_loaded_for_prepare`in `c_prefetch_schema_rows` `!wanted` dalında siliniyor olabilir; ZZ izleriyle: PEND çağrısı iki kez STORE yapıyor, sonraki iç prepare'da tampon yok). Sonraki adım: o iç prepare'ın hangi `DatabaseSet`/kalıcı önbellekle çalıştığını bul (ya `Connection::prepare` yolunun `take_schema_cache` ile dıştan alınmış önbelleği, ya tampon silinmesi) ve yedeği sil. Diğer yollar için: `Host::schema_rows`: bağlantıyı ödünç alan derleme b-tree'yi doğrudan okur (prepare.c:392-404); yalnız `&ConnectionInner` gören yollar için satırlar C'nin yükleme noktasında okunur: `ConnectionInner::c_read_pending_schema_rows` her iç `prepare`dan önce (nested_select, sql_exec_statements, check_type, query_pragma, module deyimleri, VACUUM deyimleri) ve `c_check_schema_load`da diğer veritabanları için. alter.test'te yedek kullanımı 118 -> 0 (`SQLITERS_SCHEMA_ROWS_CHECK` tanı anahtarı silindi).
+- `OP_ParseSchema` P4==0 (vdbe.c:7457-7459): önce eski katalog tazelenir (denetleyen yükleme istatistik/`c_tbl_hash` için ona bakar; sırası ters olunca ALTER RENAME sonrası `PRAGMA integrity_check` 'never used' verdi), sonra `sqlite3SchemaClear` (`note_c_schema_reset`) ve denetleyen yükleme; `sqlite3_init_check` başarılı olunca nesneleri KALICI şema olarak bırakır (eskiden atıp bir sonraki prepare'da yeniden yüklüyordu; alter işlevleri bu yüzden yedeğe düşüyordu).
+- Madde 2: `slot.schema = ...` atamaları `DbSlot::replace_schema` (atama + `note_c_schema_reset`; C: `sqlite3ResetOneSchema`/`SchemaClear`, build.c:652-690) oldu (23 yer). `reload_schema`/`reload_schema_for_parse` eski kataloğu C olayından sonra tazeler, sıfırlama çağırmaz. `catalog_fingerprint`, `SchemaPos.fingerprint`, `check_catalog`, `adopt_event_db`, `SchemaCache.sync`, `Parse.schema_sync` silindi; "hangi şema" bilgisi `SchemaState.at` (veritabanı kimliği + `c_clear_seq`).
+- corruptL-18.1'in bağlı olduğu karar: sqlite_stat1 satırları YÜKLEME ANINDA okunmalı (analyze.c:1850). Karşı-olgusal probe (`select_schema_use_of`) eski katalog yüklenmeden koşar, `stat1_rows` boş döner ve yanlış istatistikli şema kalıcı kalırdı. Probe'un kendi yüklediği şema artık kalıcı bırakılmaz (`Db.schema_probe`, `Parse.schema_loaded_here`, `release_schema_cache`).
+- imposter (SQLITE_TESTCTRL_IMPOSTER): `sqlite3EndTable` init_busy kolunda tabloyu şema tblHash'ine ekledikten sonra `note_schema_arena_end` (build.c EndTable "Add the table to the in-memory representation"); yoksa nesneler deyim sonunda kırpılır, imposter1.sql CLI betiği panikliyordu (fingerprint bunu örtüyordu).
+
+- memdb1-1430/1450: `detach_temp_triggers` TEMP şemasının tetikleyicilerini değiştirir, fingerprint bunu yakalıyordu; artık `note_c_schema_reset` (sqlite3DetachTempTriggers eşdeğeri) açıkça çağrılıyor.
+
+## Doğrulama (bin26g, son ikili)
+- Tam 1544 dosyalık Tcl takımı (TIMEOUT=3000, JOBS=3) d29'a karşı: yeni düşen dosya yok. Fark kalanlar yalnız dbstatus2, ioerr3, nolock (bin18'le, yani 25. turun ikilisiyle AYNI, bu işten değil), fts3corrupt4 (bilinen), alt test sayısı oynayan hata-enjeksiyon dosyaları (artış) ve e_fts3 5816/5817. vtab_err 147->171 iyileşme.
+- cargo test --workspace: 61 düşen ad = d29-cargo-fails.txt, yeni yok. CLI betikleri d29-sql.tsv ile aynı.
+
+## Şu anki durum
+Yarım iş yok (yedek `catalog_rows` tek durumda duruyor, yukarıda). Kalan: madde 3 (B listesi), 4 (core schema.rs ~4400 satır + lib.rs:139-141), 5 (adım 6, `init_row_check_name_message`) BAŞLANMADI.
+
+## Kalan işler (öncelik sırası)
+0. Madde 1'in kalanı: fts5 xConnect içi iç prepare'da satır tamponu (yukarıya bak), sonra `catalog_rows` silinir.
+1. `Host::stat1_rows` (cgen.rs) ve `c_stat_rows`: hâlâ eski kataloğun `schema.stat1_rows`ından okuyor. C gibi yükleme anında `sqlite_stat1`i b-tree'den okumalı: `c_read_schema_rows_res` aynı okuma işleminde stat1 satırlarını da okuyup yuvaya koyabilir (Lent: doğrudan; Refs: önceden okunmuş tampon). Bu, probe geçici çözümünü ve eski katalog bağımlılığını kaldırır.
+2. Adım 3: db_set.rs (66 `.schema.`), lib.rs (56), vdbe_host.rs (24), exec_ctx.rs (10), trigger.rs (7), blob.rs (6), cgen.rs (5: `table_imposter`, `temp_trigger_detached`), vtab.rs/vtab_calls.rs (4+4) katalog aramaları `SchemaState`/`Table`'a.
+3. Adım 5: core schema.rs silinir; `Table` üzerinde küçük API.
+4. Adım 6: `init_row_check_name_message` eski yükleyiciyle birlikte; misc001 testcase 420 yeniden denetlenir.
+
+## Kapsam bulguları
+- fts3corrupt4-29.1 önceki turdaki gibi düşüyor (fts3 bozuk-veri boşluğu; bu işin dışı).

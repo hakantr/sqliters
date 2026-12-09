@@ -198,6 +198,14 @@ impl DbSlot {
         self.c_clear_seq += 1;
     }
 
+    /// Puts `schema` in place of the catalog of this database. The generator's kept schema
+    /// objects are then those of a schema C has reset (`sqlite3ResetOneSchema()` /
+    /// `sqlite3SchemaClear()`, build.c:652-690) and are loaded again by the next prepare.
+    pub(crate) fn replace_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+        self.note_c_schema_reset();
+    }
+
     pub(crate) fn c_clear_schema(&mut self) {
         self.note_c_schema_reset();
         if !self.c_loaded {
@@ -297,38 +305,11 @@ impl DbSlot {
         (stamp == self.c_rows_stamp()).then_some(rows)
     }
 
-    /// The schema objects of the catalog as one number (their rows; not the statistics): the
-    /// generator's kept objects are only valid while the catalog is the one they were made
-    /// from or brought up to date to by the changes the statements noted
-    /// ([`sqliters_codegen::build_tab::apply_schema_event`]).
-    pub(crate) fn catalog_fingerprint(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let schema = &self.schema;
-        for t in &schema.tables {
-            (t.schema_rowid, &t.name, t.root_pgno, &t.raw_sql, t.imposter).hash(&mut h);
-        }
-        for ix in &schema.indexes {
-            (ix.schema_rowid, &ix.name, &ix.table_name, ix.root_pgno, &ix.raw_sql).hash(&mut h);
-        }
-        for v in &schema.views {
-            (v.schema_rowid, &v.name, &v.raw_sql).hash(&mut h);
-        }
-        for vt in &schema.virtual_tables {
-            (vt.schema_rowid, &vt.name, &vt.sql).hash(&mut h);
-        }
-        for tr in &schema.triggers {
-            (tr.schema_rowid, &tr.name, &tr.tbl_name, &tr.raw_sql, tr.detached_to_temp).hash(&mut h);
-        }
-        h.finish()
-    }
-
     /// Whether the generator's kept schema objects of this database at `at` are still C's
     /// schema of it (not cleared since, and loaded): `false` means the next prepare loads the
     /// schema of this database anew.
-    pub(crate) fn c_position_valid(&self, at: sqliters_codegen::sqliteint::SchemaPos, check_catalog: bool) -> bool {
+    pub(crate) fn c_position_valid(&self, at: sqliters_codegen::sqliteint::SchemaPos) -> bool {
         self.schema_instance_id.0 == at.database && self.c_clear_seq == at.generation && self.c_loaded
-            && (!check_catalog || at.fingerprint == self.catalog_fingerprint())
     }
 
 
@@ -339,6 +320,8 @@ impl DbSlot {
             .btree
             .as_mut()
             .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+        // (the catalog of the old loader follows the schema C has; C's reset of it, where there is
+        // one, is noted where C makes it)
         self.schema = Schema::load_for_schema(bt, Some(&self.name))?;
         Ok(())
     }
@@ -1440,7 +1423,7 @@ impl DatabaseSet {
         let cache = self.c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match cache.as_ref().and_then(|c| c.position(i_db)) {
             None => true,
-            Some(at) => !slot.c_position_valid(at, true),
+            Some(at) => !slot.c_position_valid(at),
         }
     }
 
@@ -2049,7 +2032,7 @@ impl DatabaseSet {
             temp.btree = None;
             // sqlite3SchemaClear drops the catalog but leaves its cookie.
             let cookie = temp.schema.schema_cookie;
-            temp.schema = Schema::default();
+            temp.replace_schema(Schema::default());
             temp.schema.schema_cookie = cookie;
             self.temp_trigger_bindings.clear();
             let temp_inst = self.slots[1].schema_instance_id;
@@ -2075,7 +2058,7 @@ impl DatabaseSet {
         self.c_clear_all_schemas();
         for slot in &mut self.slots {
             if slot.btree.is_some() {
-                slot.schema = Schema::default();
+                slot.replace_schema(Schema::default());
             }
         }
     }
@@ -2671,11 +2654,18 @@ impl DatabaseSet {
     pub fn detach_temp_triggers(&mut self, detached_schema_instance_id: SchemaInstanceId) -> usize {
         let temp_id = self.slots[1].schema_instance_id;
         let mut redirected = 0;
+        let mut changed = false;
         for tr in &mut self.slots[1].schema.triggers {
             if tr.target_schema_instance_id == Some(detached_schema_instance_id) {
                 tr.target_schema_instance_id = Some(temp_id);
                 tr.detached_to_temp = true;
+                changed = true;
             }
+        }
+        if changed {
+            // (the trigger objects of the TEMP schema now belong to it: the generator's kept
+            // objects of that schema are loaded again, as the objects of a schema C has reset)
+            self.slots[1].note_c_schema_reset();
         }
         for binding in &mut self.temp_trigger_bindings {
             if binding.target_schema_instance_id == detached_schema_instance_id {

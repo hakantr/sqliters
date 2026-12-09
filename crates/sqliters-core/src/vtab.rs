@@ -1705,6 +1705,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     /// `StmtTxTracker::add_column_virtual_type_error`). A program the machine cannot run
     /// yet goes to the core.
     fn query_pragma(&mut self, sql: &str) -> Result<Vec<Vec<Value>>> {
+        self.ctx.inner.c_read_pending_schema_rows()?;
         let (res, _) = {
             let ctx = &*self.ctx;
             crate::cgen::prepare_nested(

@@ -84,7 +84,7 @@ pub(crate) fn rollback_all_databases_trip(
                 && let Ok(mut fresh) = Schema::load_for_schema(bt, Some(&slot.name))
             {
                 fresh.rebind_collations(&ctx.inner.collations);
-                slot.schema = fresh;
+                slot.replace_schema(fresh);
             }
         }
         let _ = ctx.inner.db_set.reconcile_temp_triggers();

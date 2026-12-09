@@ -1236,6 +1236,10 @@ pub fn sqlite3_end_table(
         if p.tab(tab).z_name == "sqlite_sequence" {
             p.a_schema[i_db].p_seq_tab = tab;
         }
+        // (the table is in the schema's tblHash: its objects are the schema's, also when this
+        // is not a load of the schema table but a statement run with db->init.busy set, the
+        // SQLITE_TESTCTRL_IMPOSTER one)
+        p.note_schema_arena_end();
     }
 
     if select.is_null() && p.tab(tab).is_ordinary() {
@@ -2262,11 +2266,12 @@ fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
 }
 
 fn init_one(p: &mut Parse, i_db: usize) {
-    // (the position in the schema history this load is at, SchemaCache)
-    if p.schema_sync.len() <= i_db {
-        p.schema_sync.resize(i_db + 1, None);
+    p.schema_loaded_here = true;
+    // (which schema of the database this load makes, SchemaCache)
+    if p.a_schema.len() <= i_db {
+        p.a_schema.resize_with(i_db + 1, SchemaState::default);
     }
-    p.schema_sync[i_db] = p.db.host.schema_log_position(i_db);
+    p.a_schema[i_db].at = p.db.host.schema_log_position(i_db);
     // Construct the in-memory representation schema tables (sqlite_schema or
     // sqlite_temp_schema) by invoking the parser directly. The appropriate table definition
     // is created by the parser.
@@ -2390,19 +2395,14 @@ fn init_one(p: &mut Parse, i_db: usize) {
 /// next load reads the change from the schema table.
 pub fn apply_schema_event(db: Db<'_>, i_db: usize, ev: crate::sqliteint::SchemaEvent) -> bool {
     let mut p = Parse::new(db, "");
-    p.adopt_event_db = Some(i_db);
     p.adopt_schema_cache();
     if !p.a_schema.get(i_db).is_some_and(|s| s.loaded) {
         return false;
     }
     apply_schema_events(&mut p, i_db, vec![ev]);
-    // (the objects the change made are the schema's: they are kept, as of the rows the
-    // connection holds now)
+    // (the objects the change made are the schema's: they are kept)
     p.note_schema_arena_end();
-    if p.schema_sync.len() <= i_db {
-        p.schema_sync.resize(i_db + 1, None);
-    }
-    p.schema_sync[i_db] = p.db.host.schema_log_position(i_db);
+    p.a_schema[i_db].at = p.db.host.schema_log_position(i_db);
     true
 }
 
@@ -2596,9 +2596,11 @@ pub fn sqlite3_init_check(
     (p.db.init_busy, p.db.init_busy_alter) = saved_busy;
     let ck = p.init_check.take().expect("checking load");
     let rc = ck.rc;
-    // (the checked load is the whole schema of `i_db` anew: the objects of this parse are not
-    // kept, the next prepare loads it again from the rows)
-    p.schema_cache_key = None;
+    // (the checked load is the whole schema of `i_db` anew: its objects are C's schema of the
+    // database when it succeeded, and are kept as such; a failed load leaves none)
+    if ck.rc != SQLITE_OK {
+        p.schema_cache_key = None;
+    }
     // "if( rc==SQLITE_OK || ((db->flags&SQLITE_NoSchemaError) && rc!=SQLITE_NOMEM) ){
     // DbSetProperty(db, iDb, DB_SchemaLoaded); rc = SQLITE_OK; }"
     if rc == SQLITE_OK || (p.db.flags & SQLITE_NoSchemaError != 0 && rc != SQLITE_NOMEM) {

@@ -1,6 +1,6 @@
 # Tek şema deposu: eski yükleyicinin kaldırılması (envanter)
 
-Durum: ENVANTER (Faz 1 işi, adım 1a) ve UYGULAMA İLERLEMESİ (bkz. sonundaki "Uygulama durumu"; 25. tur). Bu belge, `crates/sqliters-core/src/schema.rs`
+Durum: ENVANTER (Faz 1 işi, adım 1a) ve UYGULAMA İLERLEMESİ (bkz. sonundaki "Uygulama durumu"; 25. ve 26. tur). Bu belge, `crates/sqliters-core/src/schema.rs`
 (eski, motor dönemi katalog) ile codegen'in C portundaki şema nesneleri arasındaki ikiliği kapalı bir
 listeyle gösterir ve her kullanıcı için C karşılığını ve taşıma yolunu yazar.
 
@@ -89,3 +89,11 @@ Doğrulanan C satırları: `sqlite3InitOne` prepare.c:220; `SELECT*FROM"%w".%s %
 - Adım 4 (kısmen): `SchemaEvent` günlüğü (`c_schema_log`) silindi; OP_ParseSchema/OP_Drop*/OP_LoadAnalysis/OP_Destroy değişiklikleri C'deki gibi o anda kalıcı nesnelere uygulanır (`build_tab::apply_schema_event`). Parmak izi (`catalog_fingerprint`) hâlâ eski kataloğun değişimini algılamak için duruyor: adım 5'te eski katalogla birlikte gider.
 - Adım 2/6 (kısmen): düzenli yükleme önce C portunun denetleyen yüklemesinden (`run_init_check`, `c_check_schema_load`) geçer; hata iletisi `sqlite3_init_callback`/`corruptSchema` yolundan gelir. Eski yükleyici kataloğu doldurmak için ve C portunun göstermediği kenar durumlar için ikinci kez çalışır.
 - Kalan: B ve C listeleri (eski kataloğu okuyanlar), `schema.rs`nin silinmesi.
+
+## 5. Uygulama durumu (26. tur)
+- Adım 1 (büyük ölçüde): `Host::schema_rows` yedeği (`cgen::catalog_rows`) YALNIZ bir sanal tablonun xConnect'i içinde `Connection::prepare` ile hazırlanan iç deyimde (fts5 `integrity_check` ilk deyimken) kullanılır; alter.test'te yedek kullanımı 118 -> 0. Yalnız `&ConnectionInner` gören yollar (nested prepare, alter işlevleri, VACUUM, modül deyimleri) satırları C'nin yükleme noktasında okur: `ConnectionInner::c_read_pending_schema_rows` (prepare.c:392-404). `OP_ParseSchema` P4==0 (vdbe.c:7457-7459): eski katalog önce tazelenir, sonra `sqlite3SchemaClear` (`note_c_schema_reset`) ve denetleyen yükleme; `sqlite3_init_check` başarılı olunca nesneleri KALICI şema olarak bırakır.
+  - Kalan yedek kullanımı: `fts5` xConnect -> iç `prepare` sırasında `c_take_schema_rows` boş dönüyor (önceden okunmuş tampon, dıştaki `prepare` kalıcı nesneleri alıp yüklerken `ensure_schemas_loaded_for_prepare` içindeki `c_prefetch_schema_rows`in `!wanted` dalı tarafından siliniyor gibi; kanıtlanmadı). Yedeği silmek denendi: `PRAGMA integrity_check` ("vtable constructor failed: ft_c": iç `SELECT k,v FROM ft_c_config` "no such table") düştü (cargo: `test_wal_jsonb_window_interoperability...`).
+- Adım 4 BİTTİ (parmak izi): `catalog_fingerprint`, `SchemaPos.fingerprint`, `check_catalog`/`adopt_event_db` silindi; `SchemaCache.sync`/`Parse.schema_sync` silindi, kalıcı nesnelerin hangi şema olduğu `SchemaState.at` (veritabanı kimliği + `c_clear_seq` üretimi) alanındadır. Her `slot.schema = ...` ataması `DbSlot::replace_schema` ile `note_c_schema_reset`i (C: `sqlite3ResetOneSchema`/`sqlite3SchemaClear`, build.c:652-690) açıkça çağırır; yalnız eski kataloğu C olayından sonra tazeleyen `reload_schema`/`reload_schema_for_parse` çağırmaz.
+- corruptL-18.1'in bağlı olduğu karar: sqlite_stat1 satırlarının YÜKLEME ANINDA okunması (analyze.c:1850 sqlite3AnalysisLoad). Karşı-olgusal probe (`select_schema_use_of`) eski katalog yüklenmeden önce koşar ve `stat1_rows` eski kataloğu okuduğundan boş okur: probe'un kendi yüklediği şema kalıcı bırakılmaz (`Db.schema_probe`, `Parse::release_schema_cache`). Kalıcı çözüm: `Host::stat1_rows` b-tree'den okumalı (adım 3/5).
+- Kalan: B listesi (adım 3), core schema.rs'nin silinmesi (adım 5), `init_row_check_name_message` (adım 6), `Host::stat1_rows` ve `c_stat_rows` eski katalog bağımlılığı.
+

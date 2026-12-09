@@ -2876,11 +2876,11 @@ impl ConnectionInner {
                 .iter()
                 .find(|(inst, _)| *inst == slot.schema_instance_id)
             {
-                slot.schema = saved.clone();
+                slot.replace_schema(saved.clone());
             } else if let Some(ref mut bt) = slot.btree
                 && let Ok(fresh) = Schema::load_for_schema(bt, Some(&slot.name))
             {
-                slot.schema = fresh;
+                slot.replace_schema(fresh);
             }
         }
         self.db_set.sync_temp_trigger_bindings_from_schema();
@@ -3056,7 +3056,7 @@ impl ConnectionInner {
                 }
                 if enc_mismatch {
                     // (initone_error_out: the schema is left unloaded)
-                    self.db_set.slots_mut()[idx].schema = Schema::default();
+                    self.db_set.slots_mut()[idx].replace_schema(Schema::default());
                     return Err(SqliteError::new(
                         ErrorCode::Error,
                         "attached databases must use the same text encoding as main database",
@@ -3090,7 +3090,7 @@ impl ConnectionInner {
                 }
                 if enc_mismatch {
                     // (initone_error_out: the schema is left unloaded)
-                    self.db_set.slots_mut()[idx].schema = Schema::default();
+                    self.db_set.slots_mut()[idx].replace_schema(Schema::default());
                     return Err(SqliteError::new(
                         ErrorCode::Error,
                         "attached databases must use the same text encoding as main database",
@@ -3141,6 +3141,8 @@ impl ConnectionInner {
         }
         let mx_page = bt.pager().page_count();
         let Some(rows) = self.c_read_schema_rows_res(idx)? else { return Ok(()) };
+        // (the load also loads the schemas of the other databases that are not: prepare.c:472-495)
+        self.c_read_pending_schema_rows()?;
         // (prepare.c:104: the callback sets DBFLAG_EncodingFixed on entry, whatever becomes of the row)
         crate::schema::set_init_callback_ran(!rows.is_empty());
         match cgen::run_init_check(&cgen::DbState::of_inner(self), &self.functions, &self.collations, idx, rows, 0, mx_page) {
@@ -3174,6 +3176,20 @@ impl ConnectionInner {
                     self.c_schema_read_err.get_or_insert(e);
                 }
             }
+        }
+    }
+
+    /// `sqlite3ReadSchema()` of a statement that a running statement prepares on this connection
+    /// (`sqlite3_exec()`/`sqlite3_prepare()` of OP_SqlExec, alter.c's checkTypeFunc, the
+    /// statements of a module or of VACUUM): a schema that is not loaded (reset by an earlier
+    /// statement, or attached since) is read here, where the connection can be lent to the
+    /// load (prepare.c:392-404), not by the prepare that only sees it.
+    pub(crate) fn c_read_pending_schema_rows(&mut self) -> Result<()> {
+        self.c_schema_read_err = None;
+        self.c_prefetch_schema_rows();
+        match self.c_schema_read_err.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -3220,7 +3236,7 @@ impl ConnectionInner {
                         self.connection_encoding = bt.encoding();
                     } else if bt.encoding() != self.connection_encoding {
                         // (initone_error_out: the schema is left unloaded)
-                        slot.schema = Schema::default();
+                        slot.replace_schema(Schema::default());
                         return Err(SqliteError::new(
                             ErrorCode::Error,
                             "attached databases must use the same text encoding as main database",
@@ -3707,7 +3723,7 @@ impl ConnectionInner {
                 && let Ok(mut fresh) = Schema::load_for_schema(bt, Some(&slot.name))
             {
                 fresh.rebind_collations(&self.collations);
-                slot.schema = fresh;
+                slot.replace_schema(fresh);
                 self.schema_generation += 1;
                 self.v1_expire_generation += 1;
             }
@@ -3800,7 +3816,7 @@ impl ConnectionInner {
                 if let Some(ref mut bt) = slot.btree
                     && let Ok(s) = Schema::load_for_schema(bt, Some(&slot.name))
                 {
-                    slot.schema = s;
+                    slot.replace_schema(s);
                 }
             }
             self.db_set.rebind_all_collations(&self.collations);
@@ -4140,7 +4156,7 @@ impl ConnectionInner {
                     // by the next statement.
                     for slot in self.db_set.slots_mut() {
                         if slot.btree.is_some() {
-                            slot.schema = Schema::default();
+                            slot.replace_schema(Schema::default());
                         }
                     }
                     self.db_set.sync_temp_trigger_bindings_from_schema();
@@ -5481,7 +5497,7 @@ impl Connection {
         // trigger on a table of the replaced schema is orphaned as by DETACH
         inner.db_set.detach_temp_triggers(inst);
         if let Some(slot) = inner.db_set.slot_mut(db_id) {
-            slot.schema = Schema::default();
+            slot.replace_schema(Schema::default());
         }
         inner.schema_generation += 1;
         inner.v1_expire_generation += 1;
@@ -5983,7 +5999,8 @@ impl Connection {
         inner.ensure_usable()?;
         for slot in inner.db_set.slots_mut() {
             if let Some(ref mut bt) = slot.btree {
-                slot.schema = Schema::load_for_schema(bt, Some(&slot.name))?;
+                let schema = Schema::load_for_schema(bt, Some(&slot.name))?;
+                slot.replace_schema(schema);
             }
         }
         inner.db_set.rebind_all_collations(&inner.collations);
@@ -7551,7 +7568,7 @@ impl Connection {
         // "if( db->init.busy==0 && db->init.newTnum>0 ) sqlite3ResetAllSchemasOfConnection(db);"
         if on == 0 && tnum > 0 {
             for slot in inner.db_set.slots_mut() {
-                slot.schema = crate::schema::Schema::default();
+                slot.replace_schema(crate::schema::Schema::default());
             }
             inner.schema_generation += 1;
         }
@@ -9641,7 +9658,7 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
                     inner.db_set.c_reset_all_schemas();
                     for slot in inner.db_set.slots_mut() {
                         if let Some(bt) = slot.btree.as_mut() { bt.reset_schema_cache_initialization(); }
-                        slot.schema = Schema::default();
+                        slot.replace_schema(Schema::default());
                     }
                     inner.schema_generation += 1;
                     inner.v1_expire_generation += 1;
