@@ -7372,7 +7372,6 @@ impl Connection {
             && enabled != cur
         {
             inner.db_set.set_c_flag_toggled(bit, enabled);
-            inner.db_set.c_expire_all();
         }
         inner.db_set.c_flags_toggled() & bit != 0
     }
@@ -7380,7 +7379,8 @@ impl Connection {
     /// Queries (`None`) or sets the `SQLITE_FkNoAction` bit of `db->flags`
     /// (`sqlite3_test_control(SQLITE_TESTCTRL_FK_NO_ACTION)`, main.c:4350; set by
     /// `sqlite3changeset_apply_v2(SQLITE_CHANGESETAPPLY_FKNOACTION)`, sqlite3session.c:5758).
-    /// A change expires the prepared statements, as C's `schema_cookie -= 32` does there.
+    /// Since trunk f8cf1de nothing else happens (C dropped the `schema_cookie -= 32` that used
+    /// to expire the prepared statements, sqlite3session.c:5758 and :5940).
     #[doc(hidden)]
     pub fn session_fk_no_action(&self, enabled: Option<bool>) -> bool {
         let bit = sqliters_codegen::consts::SQLITE_FkNoAction;
@@ -7393,7 +7393,6 @@ impl Connection {
             && enabled != cur
         {
             inner.db_set.set_c_flag_toggled(bit, enabled);
-            inner.db_set.c_expire_all();
         }
         inner.db_set.c_flags_toggled() & bit != 0
     }
