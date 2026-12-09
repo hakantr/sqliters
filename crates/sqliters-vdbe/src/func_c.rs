@@ -967,9 +967,8 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
             let start = args[1].to_integer_lossy();
             let count = args.get(2).map_or(i64::MAX, Value::to_integer_lossy);
             if let Value::Blob(bytes) = &args[0] {
-                if bytes.is_empty() {
-                    return Some(Ok(Value::Null));
-                }
+                // (func.c:369-377, trunk 449144b: a zero-length blob is not an SQL NULL; `z` is made to
+                // point to some non-NULL location when len==0)
                 let range = substr_range(bytes, true, start, count, args.len() == 3);
                 Ok(Value::Blob(bytes[range].to_vec()))
             } else {
@@ -1162,11 +1161,17 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
                 return Some(Ok(Value::Null));
             }
             let ans = if args.len() == 2 {
+                // logFunc (func.c:2631-2643): the second argument is checked with
+                // sqlite3_value_numeric_type(argv[1]) (check-in 18347d8) and only `b==0.0` stops
+                // the computation; a base below 1 gives a negative `b`.
                 let b = x.ln();
-                if b <= 0.0 {
+                if b == 0.0 {
                     return Some(Ok(Value::Null));
                 }
-                x = args[1].to_real_lossy();
+                let Some(x2) = numeric_double(&args[1]) else {
+                    return Some(Ok(Value::Null));
+                };
+                x = x2;
                 if x <= 0.0 {
                     return Some(Ok(Value::Null));
                 }
@@ -1287,8 +1292,9 @@ mod tests {
         );
         assert_eq!(call("MAX", &[i(0), Value::Real(0.0)]), i(0));
         assert_eq!(call("LN", &[i(0)]), Value::Null);
-        assert_eq!(call("LOG", &[i(255), t("+1 day")]), Value::Real(0.0));
-        assert_eq!(call("LOG", &[Value::Real(0.5), i(9)]), Value::Null);
+        // (18347d8: the type of the second argument is checked; log(0.5,9) is log(9)/log(0.5))
+        assert_eq!(call("LOG", &[i(255), t("+1 day")]), Value::Null);
+        assert_eq!(call("LOG", &[Value::Real(0.5), i(9)]), Value::Real(-3.1699250014423126));
         assert_eq!(
             call("ROUND", &[t(" 12 "), Value::Real(1e16)]),
             Value::Real(12.0)

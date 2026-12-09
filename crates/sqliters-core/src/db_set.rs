@@ -1946,6 +1946,13 @@ impl DatabaseSet {
                     "temporary storage cannot be changed from within a transaction",
                 ));
             }
+            // pragma.c:169-173 (trunk d9a1b4d): sqlite3BtreeIsInBackup(db->aDb[1].pBt)
+            if bt.pager().is_in_backup() {
+                return Err(SqliteError::new(
+                    ErrorCode::Error,
+                    "temporary storage cannot be changed while a backup is running",
+                ));
+            }
             bt.close_with_wal_checkpoint(!self.no_ckpt_on_close)?;
             let temp = &mut self.slots[DatabaseId::TEMP.index()];
             temp.btree = None;

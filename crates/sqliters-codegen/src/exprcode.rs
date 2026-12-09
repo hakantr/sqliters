@@ -1528,10 +1528,15 @@ fn sqlite3_indexed_expr_lookup(p: &mut Parse, e: ExprId, target: i32) -> i32 {
         if p.e(e).has(EP_SubtArg) && sqlite3_expr_can_return_subtype(p, e) {
             continue;
         }
-        if ie.b_maybe_null_row || sqlite3_expr_is_constant(p, e) != 0 {
-            // The value of pExpr should be computed from the original expression, rather
-            // than from the index, if the index row is a NULL row of an outer join (or the
-            // expression is a constant: an index-only constant is cheaper to evaluate).
+        // Do not read the value from an index if the expression is a constant. This prevents an
+        // attempt to use an index value outside of the loop that uses the index (trunk e23390d,
+        // expr.c:5227-5232: the search stops with "not found").
+        if sqlite3_expr_is_constant(p, e) != 0 {
+            return -1;
+        }
+        if ie.b_maybe_null_row {
+            // The value of pExpr should be computed from the original expression, not from the
+            // index, if the index might be on a NULL row due to an outer join.
             let addr = p.v.current_addr();
             p.v.add_op3(OP_IfNullRow, ie.i_idx_cur, addr + 3, target);
             p.v.add_op3(OP_Column, ie.i_idx_cur, ie.i_idx_col, target);
@@ -1557,8 +1562,12 @@ fn expr_partidx_expr_lookup(p: &mut Parse, e: ExprId, i_target: i32) -> i32 {
         let ie = p.p_idx_part_expr[k].clone();
         if p.e(e).i_column as i32 == ie.i_idx_col && p.e(e).i_table == ie.i_data_cur {
             let mut addr = 0;
+            let ok_const_factor = p.ok_const_factor;
             if ie.b_maybe_null_row {
+                // OP_IfNullRow can overwrite the result register with NULL, so the value must
+                // be recomputed each time, not factored out (trunk b5ee55d, expr.c:5280-5285).
                 addr = p.v.add_op1(OP_IfNullRow, ie.i_idx_cur);
+                p.ok_const_factor = false;
             }
             let ret = sqlite3_expr_code_target(p, ie.p_expr, i_target);
             p.v.add_op4(OP_Affinity, ret, 1, 0, P4::Dynamic(vec![ie.aff]));
@@ -1568,6 +1577,7 @@ fn expr_partidx_expr_lookup(p: &mut Parse, e: ExprId, i_target: i32) -> i32 {
                 p.v.add_op1(OP_ClrSubtype, ret);
             }
             if addr != 0 {
+                p.ok_const_factor = ok_const_factor;
                 p.v.jump_here(addr);
                 p.v.change_p3(addr, ret);
             }

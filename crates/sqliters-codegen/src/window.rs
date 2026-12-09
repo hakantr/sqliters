@@ -150,11 +150,18 @@ pub fn sqlite3_window_update(p: &mut Parse, list: WindowId, win: WindowId, func:
 /// `p_tab` = .pTab, `p_select` = .pSubSelect.
 fn select_window_rewrite_expr_cb(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
     // If this function is being called from within a scalar sub-select that used by the
-    // SELECT statement being processed, only process TK_COLUMN expressions that refer to it
-    // (the outer SELECT). Do not process aggregates or window functions at all, as they
-    // belong to the scalar sub-select.
+    // SELECT statement being processed, only process TK_COLUMN and TK_AGGREGATE expressions
+    // that refer to it (the outer SELECT). Do not process window functions at all, as they
+    // belong to the scalar sub-select. (window.c:757-778, trunk 03c38c9)
     if w.p_select.nn() {
-        if p.e(e).op != TK_COLUMN {
+        if p.e(e).op == TK_AGG_FUNCTION {
+            // If op2==walkerDepth, then this expression aggregates over the rows of the SELECT
+            // being processed, even though it is within a scalar sub-select. In that case
+            // proceed, otherwise skip this node.
+            if p.e(e).op2 as i32 != w.walker_depth {
+                return WRC_Continue;
+            }
+        } else if p.e(e).op != TK_COLUMN {
             return WRC_Continue;
         } else {
             let src = w.p_src_list;
@@ -260,7 +267,9 @@ fn select_window_rewrite_select_cb(p: &mut Parse, w: &mut Walker, sel: SelectId)
         WRC_Continue
     } else {
         w.p_select = sel;
+        w.walker_depth += 1;
         sqlite3_walk_select(p, w, sel);
+        w.walker_depth -= 1;
         w.p_select = save;
         WRC_Prune
     }
@@ -331,8 +340,9 @@ fn sqlite3_window_extra_agg_func_depth(p: &mut Parse, w: &mut Walker, e: ExprId)
 }
 
 /// `disallowAggregatesInOrderByCb(pWalker, pExpr)`
-fn disallow_aggregates_in_order_by_cb(p: &mut Parse, _w: &mut Walker, e: ExprId) -> i32 {
-    if p.e(e).op == TK_AGG_FUNCTION && p.e(e).p_agg_info.is_null() {
+fn disallow_aggregates_in_order_by_cb(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
+    // (window.c:959-969: only an aggregate of this SELECT, op2==walkerDepth, trunk 03c38c9)
+    if p.e(e).op == TK_AGG_FUNCTION && p.e(e).p_agg_info.is_null() && p.e(e).op2 as i32 == w.walker_depth {
         let msg = pfmsg("misuse of aggregate: %s()", pf![p.e(e).tok()]);
         p.error_msg(msg);
     }
@@ -387,7 +397,9 @@ pub fn sqlite3_window_rewrite(p: &mut Parse, sel: SelectId) -> i32 {
             sqlite3_walk_select(p, &mut w, sel);
             if (p.s(sel).sel_flags & SF_Aggregate) == 0 {
                 w.x_expr_callback = Some(disallow_aggregates_in_order_by_cb);
-                w.x_select_callback = None;
+                w.x_select_callback = Some(sqlite3_walker_depth_increase);
+                w.x_select_callback2 = Some(sqlite3_walker_depth_decrease);
+                w.walker_depth = 0;
                 let ob = p.s(sel).p_order_by;
                 sqlite3_walk_expr_list(p, &mut w, ob);
             }
