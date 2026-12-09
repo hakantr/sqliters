@@ -727,10 +727,7 @@ pub fn sqlite3_begin_trigger(
     }
     let tab = crate::delete::sqlite3_src_list_lookup(p, table_name);
     if tab.is_null() {
-        // trigger_orphan_error: "if( db->init.iDb==1 ){ db->init.orphanTrigger = 1; }"
-        if p.db.init_busy && p.init_i_db == 1 {
-            p.init_orphan_trigger = true;
-        }
+        p.note_trigger_orphan_error();
         // The table does not exist. (detachTempTriggers(): a TEMP trigger on a table of a
         // database that was detached stays in the TEMP schema of C's connection, its
         // pTabSchema pointing at TEMP; this rebuild of the schema reproduces that trigger
@@ -765,10 +762,12 @@ pub fn sqlite3_begin_trigger(
     }
     if p.tab(tab).is_virtual() {
         p.error_msg("cannot create triggers on virtual tables");
+        p.note_trigger_orphan_error();
         return;
     }
     if (p.tab(tab).tab_flags & TF_Shadow) != 0 && crate::ddl::sqlite3_read_only_shadow_tables(p) {
         p.error_msg("cannot create triggers on shadow tables");
+        p.note_trigger_orphan_error();
         return;
     }
 
@@ -805,11 +804,13 @@ pub fn sqlite3_begin_trigger(
         let what = if tr_tm == TK_BEFORE as i32 { "BEFORE" } else { "AFTER" };
         let n = crate::wherecode::src_item_name(p, table_name, 0, false);
         p.error_msgf("cannot create %s trigger on view: %s", &pf![what, n]);
+        p.note_trigger_orphan_error();
         return;
     }
     if !p.tab(tab).is_view() && tr_tm == TK_INSTEAD as i32 {
         let n = crate::wherecode::src_item_name(p, table_name, 0, false);
         p.error_msgf("cannot create INSTEAD OF trigger on table: %s", &pf![n]);
+        p.note_trigger_orphan_error();
         return;
     }
     if !p.in_rename_object() {
@@ -1464,5 +1465,15 @@ pub fn toplevel_n_mem<'b>(p: &'b mut Parse<'_>) -> &'b mut i32 {
         &mut p.n_mem
     } else {
         &mut p.sub_parse_stack[0].n_mem
+    }
+}
+
+impl Parse<'_> {
+    /// `trigger_orphan_error:` of sqlite3BeginTrigger (trigger.c:325-338): "if( db->init.iDb==1 ){
+    /// db->init.orphanTrigger = 1; }" (Ticket #3810, forum post 157dc791df).
+    fn note_trigger_orphan_error(&mut self) {
+        if self.db.init_busy && self.init_i_db == 1 {
+            self.init_orphan_trigger = true;
+        }
     }
 }

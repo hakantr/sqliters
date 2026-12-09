@@ -810,7 +810,7 @@ impl Host for CgenHost<'_> {
             Source::Lent { inner, .. } => match kept {
                 Some(k) => Some(k),
                 // (prepare.c:392-410: the failing read is the load's result)
-                None => inner.borrow_mut().c_read_schema_rows(i_db).map_err(|e| {
+                None => inner.borrow_mut().c_read_schema_rows(i_db, true).map_err(|e| {
                     sqliters_codegen::build_tab::SchemaReadError { code: e.extended_code, message: e.message }
                 })?,
             },
