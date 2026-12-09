@@ -1259,3 +1259,8 @@ Dal `paylasim`, worktree `/home/hakan/github/sqliters-sc`, başlangıç 6292b34b
 
 ## Kapsam bulguları (ek)
 - backup5-2.1: bir `ATTACH` için C'nin yükleme okuması (generator'ün kendi `c_read_schema_rows`) yeni eklenen aux veritabanında `database is locked` (BeginTrans) veriyor; eski yükleyici gate'liyordu. C'de bu kilit yok. Kök neden bulunmadı; geçici olarak o hata yutuluyor (lib.rs c_read_schema_rows `scan_error` dalı).
+
+## Doğrulama sonu (28. tur, bin37)
+- Tam Tcl `ref-b-full37` bitti (1543 dosya, backup_ioerr hariç), `report.py compare koord-t1 ref-b-full37`: koord-t1'den kötü dosyalar: dbstatus2 (28/32), nolock (14/25; koord 17/25), fts3corrupt4 (147/158; koord 148), e_fts3 (5903; koord 5904), fts3rnd (full koşuda zaman aşımı, aşağıya bak). Düzelen: tkt-fc62af4523 (6/6), misc7 (1128/1128). Diğer tüm fark alt test sayısı artan hata-enjeksiyon dosyaları (hepsi pass).
+- fts3rnd tek başına (TIMEOUT=3000): 97466/139716, 2078 sn = koord-t1 ile aynı (bilinen fail); zaman aşımı yük kaynaklıydı.
+- backup_ioerr tek başına (TIMEOUT=10800): 81376/81376 pass, 1476 sn.
