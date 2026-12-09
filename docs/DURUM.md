@@ -2,6 +2,8 @@
 
 Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra güncellenir. Yeni bir ajan buradan devam eder.
 
+**Koordinatör devri (2026-12-09):** koordinatörün anlık durumu, doğrulama yöntemi ve sıradaki adımları `docs/devir/koordinator.md`'dedir. "Sıradaki iş" bölümünün Faz 1 maddeleri eski tarihlidir; güncel sıra o nottadır.
+
 ## Son durum
 
 - **Dal:** `tek-c-yolu`. `c-esligi-acik-maddeler@775194a`'dan açıldı; eski dal olduğu gibi duruyor.
