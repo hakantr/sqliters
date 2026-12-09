@@ -1212,5 +1212,5 @@ Dal `paylasim`, worktree `/home/hakan/github/sqliters-sc`. Scratch `ref-b/`, eti
 ## Doğrulama (27. tur, son ikili bin31)
 - Tam Tcl (1543 dosya, backup_ioerr hariç) koord-r51'e karşı: kötüleşen yalnız dbstatus2 (ilk sorguda fazla okuma), nolock (r51'den 3 alt test fazla; ana neden eski yükleyici + probe okuması), fts3corrupt4 (147/148, bilinen) ve walfault. walfault-4-ioerr-persistent.29+ ("malformed") 42ca1306'da (birleşme, benim değişikliklerimden ÖNCE) da düşüyor: kaynak yetenek R44-R51 ya da D2/D3 birleşimi, bu işten değil; ayrıca koşturulup doğrulandı. like, fuzz4, walnoshm tek başına geçiyor. İyileşen: like. Alt test sayısı artan hata-enjeksiyon dosyaları (ioerr, sysfault, ...) fazladan IO noktaları nedeniyle.
 - cargo test --workspace: 61 düşen = d29-cargo-fails.txt. CLI betikleri d29-sql.tsv ile aynı.
-- backup_ioerr tek başına: 3000 sn'de zaman aşımı (koord-r51'de kayıt yok); sonuç YOK.
+- backup_ioerr tek başına: 81376/81376 geçti (1550 sn; özet aracı "timeout" gösterdi, ham dosya geçti).
 - dbstatus2/nolock/e_fts3(5903 vs 5904) KAPANMADI.
