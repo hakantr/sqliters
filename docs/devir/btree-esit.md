@@ -1264,3 +1264,32 @@ Dal `paylasim`, worktree `/home/hakan/github/sqliters-sc`, başlangıç 6292b34b
 - Tam Tcl `ref-b-full37` bitti (1543 dosya, backup_ioerr hariç), `report.py compare koord-t1 ref-b-full37`: koord-t1'den kötü dosyalar: dbstatus2 (28/32), nolock (14/25; koord 17/25), fts3corrupt4 (147/158; koord 148), e_fts3 (5903; koord 5904), fts3rnd (full koşuda zaman aşımı, aşağıya bak). Düzelen: tkt-fc62af4523 (6/6), misc7 (1128/1128). Diğer tüm fark alt test sayısı artan hata-enjeksiyon dosyaları (hepsi pass).
 - fts3rnd tek başına (TIMEOUT=3000): 97466/139716, 2078 sn = koord-t1 ile aynı (bilinen fail); zaman aşımı yük kaynaklıydı.
 - backup_ioerr tek başına (TIMEOUT=10800): 81376/81376 pass, 1476 sn.
+
+# 29. tur (pagerLockDb; SELECT probe NOT removed)
+
+Dal `paylasim`, başlangıç c307cf97. Scratch `ref-b/`, etiketler `ref-b-*`.
+
+## Commit'ler
+- 1e47e4bc `Pager::lock_db_file` yalnız istenen kilit tutulandan güçlüyse `xLock` çağırır (`pagerLockDb`, pager.c:1151-1161). `pagerUnlockDb` (pager.c:1123-1140) C'de de koşulsuz `xUnlock` çağırır; Rust zaten öyle, değişmedi. UNKNOWN_LOCK Rust'ta yok (eLock aynası da yok; dosyanın kendi `lock_level()`'ine bakılır). Etki (nolock-1.0, testvfs): xLock 12 -> 8 (C 7), xUnlock 6 (C 5).
+- Silinen satır: 0 (probe, `catalog_rows`, `Db.schema_probe`, `Parse.schema_loaded_here`, `release_schema_cache` erken dönüşü HÂLÂ DURUYOR).
+
+## UYARI: yanıltıcı ölçüm tuzağı
+`sqlite/` worktree'de ana ağaca SEMBOLİK BAĞ. `cd sqlite/test; ../../target/debug/tclsuite ...` ANA AĞACIN ikilisini koşar (bu yüzden bu turda ilk bakışta "düzeldi" görünen dbstatus2/nolock/e_fts3/fts3corrupt4 sonuçları yanlıştı). Her zaman mutlak yol kullanın: `/home/hakan/github/sqliters-sc/target/debug/tclsuite`. Doğrulama `strace -e readlink` ile `/proc/self/exe` bakılarak bulundu.
+
+## Kalan dört dosyanın kök nedeni (ölçüldü, kod değişmedi)
+Dördü de AYNI nedenden: bir SELECT hazırlığında şema satırları C'nin bir okumasına karşılık 3 kez okunuyor. `zz_nl2.test` (ref-b/; salt okunur bağlantıda `SELECT * FROM t1`, testvfs xLock/xUnlock günlüğü): C 2 çift (yükleme + işlem), Rust 4 çift. Rust'ta hazırlığın kilit çiftleri (geri izleme ile, ZZ_LOCKBT hata ayıklama satırları commit edilmedi):
+1. `compile_in_session` closure#1 -> `select_schema_use_of` -> `c_prefetch_schema_rows` -> `c_read_schema_rows` (probe'un satır okuması). Satırlar saklanır.
+2. `ensure_schemas_loaded_for_prepare` closure#1 `begin_read`: eski yükleyici (`ensure_fresh_in_tx_for_schema`, core schema.rs) sqlite_master'ı ayrıca okur; `c_check_schema_load` da `c_read_schema_rows` ile okur; sonunda `end_read_if_unused`.
+3. `ensure_schemas_loaded_for_prepare` sonundaki `c_prefetch_schema_rows`: `c_has_schema_rows()` false (damga eski yükleyiciden sonra değişmiş; `c_rows_stamp` = c_clear_seq + schema_instance_id + schema_cookie hash'i), satırlar üçüncü kez okunur.
+4. Yürütme başlangıcı (`machine_start_inner`): C'nin tek işlem kilidi (doğru).
+Aynı fazla okumalar sayfa önbelleği isabet sayısını da şişirir: dbstatus2-1.2..1.5 `{0 6 0}` (beklenen `{0 2 0}`), ve e_fts3-9.1.6.persistent.273'te bir I/O noktası, fts3corrupt4'te bir enjeksiyon noktası farkı. Yani dört dosyanın hepsinin kapanması "şema satırı bir hazırlıkta bir kez, tek okuma işleminde okunur" koşuluna bağlı.
+
+## Probe'un kaldırılması için sonraki adımlar (başlanmadı, sıra önemli)
+1. Eski yükleyiciyi (core `schema.rs` `ensure_fresh_in_tx_for_schema`) satırları `c_checked_rows`'tan alan, btree'ye ikinci kez dokunmayan hâle getirmek ya da silmek (schema-tek.md adım 3-6). Bu, kilit çifti 2 ve 3'ü birleştirir (tek `begin_read` ... `end_read` içinde bir kez okuma).
+2. `select_schema_use_of`'u silmek: gerçek `c_prepare`'ın programı `btree_mask`/`b_is_reader`/`smimask`'ı verir (`Program` alanları); `check_c_prepare_error` içindeki ileti listesi gerçek prepare'ın hatası olur; `needs_schema` kararı (lib.rs ~11514, ~12819) `stmt_loads_schema_on_prepare`/`c_pragma_reads_schema` yerine kodgen'in `sqlite3ReadSchema` çağrısından (`host.schema_loaded`) gelir. Çoklu hazırlık sürücüsü (`c_write_of`, `c_explain_of`, `prepare_*`, ~11490-11900 ve ~12815-13000) tek `c_prepare`'a inmeli.
+3. Sonra `Db.schema_probe`, `Parse.schema_loaded_here`, `release_schema_cache` erken dönüşü, `catalog_rows`.
+Tahmin: çok turluk iş; her adımın doğrulaması tam Tcl koşusu (~75 dk).
+
+## Doğrulama (bin38 = 1e47e4bc'nin kodu; koşu `ref-b-full38`, 1543 dosya, backup_ioerr HARİÇ)
+- `report.py compare koord-r59 ref-b-full38`: koord-r59'dan kötü dosyalar: dbstatus2 (28/32; koord 32/32), nolock (14/25; koord 17/25: 1.3, 2.2, 2.12 ek düştü, xLock 4 vs 2), fts3corrupt4 (147/158; koord 148), e_fts3 (5903; koord 5904). Diğer fark: alt test sayısı artan hata-enjeksiyon dosyaları (hepsi pass) ve fuzz3 (45002/45002 pass, koord fail).
+- backup_ioerr KOŞULMADI (bu tur).
