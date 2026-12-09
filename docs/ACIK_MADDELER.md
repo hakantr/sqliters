@@ -365,6 +365,22 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
   - **`sqlite_stmt` (stmt.c):** deyim listesi tasarımı gerekiyor; `docs/devir/yetenek.md` Tur 6 §4.
   - **SQLITE_DEBUG SQL işlevleri** (`parseuri`, `oom`, `sqlite_filestat`, `sqlite_walstat`, `datedebug`, `json_parse`): işlev tablosu DEBUG referansından üretilmeli.
   - **VFS kilitleri:** Unix aralık kilidi (tek fcntl) yok; exclusive kipte WAL kapanışında C `xShmLock` çağırmıyor (C 31, Rust 37 çağrı). `xShmMap`'in 3. argümanı C'de 0/1/2, port'ta bool.
+- [ ] **Y-64 İlk trunk geçişi (3.54.1 → `5af112c8`) commit commit denetlenmedi (R59 bulgusu, 2026-12-09).**
+  - **Bulgu:** O geçiş C dosyası bazında izlendi (F2.1 satır sayıları), commit bazında tablo çıkmadı. R59 üç trunk commit'inin port'ta hiç olmadığını buldu ve port etti:
+    - bd27afc (2026-10-20) ve fa4cadf (2026-10-29): bileşik SELECT'te birleştirme sırasının harmanlaması; select.c:2975-2993, 3166-3168, 3549-3556, 3613-3618;
+    - 27f8ba8 (2026-11-18): RANGE çerçevesi "0.0 PRECEDING"; window.c:2233.
+  - **Gizlenme nedeni:** `explain_cases.txt` beklentileri eski bir C çıktısını kodluyordu (`k(1,)`; C'nin iki sürümü de `k(1,B)` veriyor). Port bayat beklentiyle eşleştiği için test geçiyordu.
+  - **İş:** `git log --no-merges 5752022..5af112c -- src` aralığında `shell.c.in`, `treeview.c`, `test*.c` ve `os_win*` dışında 358 commit; ext/fts3, fts5, rtree, session, misc, recover, rbu, intck için 171 commit. Her biri F2.x sınıflarıyla tabloya dökülür, eksikler port edilir.
+  - **Yöntem:** referans yenilemede C çıktısını kodlayan beklenti dosyaları (`explain_cases.txt` vb.) yeni C'den yeniden üretilir.
+- [ ] **Y-65 TEXT değerleri geçersiz UTF-8 taşıyamıyor (R59 bulgusu).** `Value::Text` bir `String`. C TEXT'i bayt dizisi olarak saklar ve geçersiz UTF-8'i olduğu gibi döndürür; port U+FFFD'ye çeviriyor. badutf 9/36 (C 36) ve tkt-3fe897352e 0/4: C `{x 80}`, port `{x EFBFBD}`. C eşliği için metin değeri bayt tabanlı olmalı (vdbemem.c, utf.c).
+- [ ] **Y-66 Test düzeneğinin kalanları (R59, Tur 7).**
+  - **fuzz3 160 alt test:** bozuk indeks SQL'inde C "malformed database schema (i1) - no such column", port yalın "no such column"; şema yükleme, tek şema deposu işi.
+  - **swarmvtab*:** ~1570 alt test; her kaynak için ayrı bağlantı.
+  - **uri ve `ATTACH … vfs=`:** süreç çapında VFS kayıt defteri; uri.rs:296 tek VFS adı.
+  - **dbpagefault-2-\*:** 9 alt test ve sayı farkı.
+  - **walroshm:** SQLITE_READONLY dönen xShmMap sonrası WAL_SHM_RDONLY.
+  - **mutex1/2 ve tkt2565:** mutex katmanı ve alternatif pcache.
+  - **Diğerleri:** cksumvfs; misc8 `SQLITE_DBCONFIG_MAINDBNAME`; dbstatus LOOKASIDE/SCHEMA/STMT; types3-1.6.
 - [x] **Y-47 Taşan bellek günlüğü yok (R30, 2026-12-07).** C geçici dosyaların ve deyim günlüklerinin günlüğünü `sqlite3JournalOpen(..., nSpill)` ile önce bellekte tutar, eşik aşılınca dosyaya taşırır (memjournal.c; `nStmtSpill` varsayılan 64 KB). Port'un geçici sayfalayıcısı günlük için hemen gerçek dosya açıyor: vacuum5-3.2'de beklenen açılış sırası `test.db test.db-journal test.db-journal {} test.db-journal`, port `… {} {}` (VACUUM'da zorlanan `memory` kipi kaldırılınca). memjournal.c port edilecek; deyim günlükleri de dahil kullanım yerleri envantere alınacak.
   - **Kapandı (R36 b89f39a0, birleştirme `3015f4a`):** memjournal.c portu (`sqlite3JournalOpen` nSpill: 0 doğrudan dosya, <0 hep bellek, >0 eşik aşılınca `memjrnlCreateFile`); geçici pager günlüğü nStmtSpill ile; VACUUM'un zorlanmış `journal_mode=memory`'si kalktı (vacuum5 21/21, PRNG akışı 8+4+4). Alt günlük dosyası ve oynatması (R38 58b37edc). Kalan ayrı iş: `journal_mode=MEMORY`'de ana günlük ve canlı geri alma hâlâ `tx_preimages`'tan (Y-56).
 - [ ] **Y-48 fts3rnd DESC sıralamasında düşüyor (R32 bulgusu, 2026-12-07).** d27'de zaman aşımıydı; birleşik ağacın ikilisiyle de (ref-s-rnd-main) 42250 alt test düşüyor (DESC sıralaması). Y-13 ile ilgisiz. FTS3 kuyruğunda.
