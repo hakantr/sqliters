@@ -283,6 +283,12 @@ impl DbSlot {
                 }
                 t
             });
+            // sqlite3GetUInt32(argv[3], &db->init.newTnum)==0 (prepare.c:135)
+            let root_invalid = match cols.get(3) {
+                Some(Value::Text(t)) => t.trim().parse::<u32>().is_err(),
+                Some(other) => other.as_i64().is_none_or(|v| u32::try_from(v).is_err()),
+                None => false,
+            };
             rows.push(sqliters_codegen::build_tab::SchemaRow {
                 ty: text(cols.first()).unwrap_or_default(),
                 name: text(cols.get(1)).unwrap_or_default(),
@@ -291,6 +297,7 @@ impl DbSlot {
                 sql,
                 name_null: matches!(cols.get(1), None | Some(Value::Null)),
                 root_null,
+                root_invalid,
             });
         }
         Ok(rows)

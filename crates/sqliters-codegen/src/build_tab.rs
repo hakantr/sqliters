@@ -50,6 +50,9 @@ pub struct SchemaRow {
     pub name_null: bool,
     /// `argv[3]==0`: the `rootpage` column is NULL (prepare.c:114 `corruptSchema()`)
     pub root_null: bool,
+    /// `sqlite3GetUInt32(argv[3], &db->init.newTnum)==0` (prepare.c:135): the root page is no
+    /// unsigned 32-bit number
+    pub root_invalid: bool,
 }
 
 /// `sqlite3DequoteToken(p)`: if the input token p is quoted, try to adjust the token to
@@ -2164,6 +2167,15 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
             if mx > 0 && row.rootpage > mx && extra_schema_checks() {
                 corrupt_schema(p, row, Some("invalid rootpage"));
             }
+        }
+        else if row.root_invalid && extra_schema_checks() && p.init_load_err.is_none() {
+            // prepare.c:135-141: "if( sqlite3GetUInt32(argv[3], &db->init.newTnum)==0 || ... ){
+            // if( sqlite3Config.bExtraSchemaChecks ){ corruptSchema(pData, azObj, "invalid rootpage"); } }"
+            let saved = p.init_check.replace(InitCheck { m_init_flags: 0, mx_page: 0, rc: SQLITE_OK, err: None });
+            corrupt_schema(p, row, Some("invalid rootpage"));
+            let ck = p.init_check.take().expect("set above");
+            p.init_check = saved;
+            p.init_load_err = Some((ck.rc, ck.err));
         }
         let parsed = init_parse(p, &sql);
         p.init_imposter = false;

@@ -1444,6 +1444,7 @@ impl WriteHost<'_, '_> {
                     sql: text(4),
                     name_null: row.get(1).is_none_or(|m| m.to_value() == Value::Null),
                     root_null: row.get(3).is_none_or(|m| m.to_value() == Value::Null),
+                    root_invalid: false,
                 });
             }
             Ok(())
@@ -2710,6 +2711,7 @@ impl VdbeHost for WriteHost<'_, '_> {
                     sql: text(4),
                     name_null: row.get(1).is_none_or(|m| m.to_value() == Value::Null),
                     root_null: row.get(3).is_none_or(|m| m.to_value() == Value::Null),
+                    root_invalid: false,
                 });
                 let root = row.get(3).map(Mem::int_value).unwrap_or(0);
                 // sqlite3InitCallback(): "if( sqlite3GetUInt32(argv[3], &db->init.newTnum)==0

@@ -2940,7 +2940,8 @@ impl ConnectionInner {
     /// (`sqlite3BtreeBeginTrans()` of prepare.c:362: the busy handler ran, a hot journal was
     /// rolled back ...) or of the scan (`rc = sqlite3_exec(...)`, prepare.c:392-410).
     ///
-    /// `scan_error`: the scan's error is the result (the load itself); false for the read the
+    /// `scan_error`: the scan's error is the result (the load itself; its BeginTrans error is not
+    /// yet, see below); false for the read the
     /// port makes ahead of a load (`c_prefetch_schema_rows`, `c_read_pending_schema_rows`): C
     /// reads nothing there, the load reads again and has its own error.
     pub(crate) fn c_read_schema_rows(&mut self, i_db: usize, scan_error: bool) -> Result<Option<crate::db_set::LoadRows>> {
@@ -2948,7 +2949,11 @@ impl ConnectionInner {
         let Some(bt) = slot.btree.as_mut() else { return Ok(None) };
         let opened = bt.transaction_state() == TransactionState::Open;
         if opened {
-            self.busy_policy.retry_btree(bt, |b| b.begin_read())?;
+            if let Err(e) = self.busy_policy.retry_btree(bt, |b| b.begin_read()) {
+                // (the load that gates the schema reports it; the generator's own load does not
+                // yet: backup5-2.1 finds the freshly attached database locked, cause open)
+                return if scan_error { Ok(None) } else { Err(e) };
+            }
         }
         let rows = crate::db_set::DbSlot::read_schema_rows(bt);
         // analyze.c:1850: sqlite3AnalysisLoad() reads sqlite_stat1 in the same transaction
