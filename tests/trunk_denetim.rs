@@ -136,3 +136,20 @@ fn round_one_argument_fast_path() {
         vec!["'0.0'|'0.0'|'-1.0'"]
     );
 }
+
+/// cde531c, ext/misc/regexp.c re_end_quantifier(): "?" after a quantifier is non-greedy and
+/// another quantifier applies to the whole quantified term (regexp2.test).
+#[test]
+fn regexp_quantifier_after_quantifier() {
+    let conn = Connection::open_in_memory().unwrap();
+    sqliters::core::misc_ext::regexp::register_regexp(&conn).unwrap();
+    let cases = [
+        ("a*?b", "aab", 1), ("a+?b", "aab", 1), ("a??b", "b", 1), ("a{2,3}?b", "aaab", 1),
+        ("a{2,}?b", "ab", 0), ("(ab)+*c", "ababc", 1), ("^(ab)+*c$", "c", 1), ("^a+?*$", "aaa", 1),
+        ("^a{1,2}+$", "aaaa", 1),
+    ];
+    for (re, text, want) in cases {
+        let got = rows(&conn, &format!("SELECT '{text}' REGEXP '{re}'"));
+        assert_eq!(got, vec![want.to_string()], "{re} on {text}");
+    }
+}
