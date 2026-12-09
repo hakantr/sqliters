@@ -1486,6 +1486,11 @@ pub struct Db<'a> {
     /// True if C's connection would still have to read the schema (`sqlite3Init()` runs at the
     /// first `sqlite3ReadSchema()` of the statement and resets `db->errByteOffset`)
     pub schema_not_loaded: bool,
+    /// The prepare is the core's counterfactual probe (a statement is compiled as if the
+    /// schema were not loaded, to learn whether it reads it): a schema it has to load itself
+    /// is not C's schema (its rows may be the old catalog's) and is not kept
+    /// ([`Parse::release_schema_cache`]).
+    pub schema_probe: bool,
     /// `db->mDbFlags & DBFLAG_EncodingFixed`: some `sqlite_schema` row was read by this
     /// connection. While clear, `cmd ::= select` calls sqlite3ReadSchema() itself.
     pub encoding_fixed: bool,
@@ -1544,6 +1549,7 @@ impl<'a> Db<'a> {
                 DbInfo { z_db_s_name: "temp".into(), has_bt: false, file_format: 4, ..DbInfo::default() },
             ],
             schema_not_loaded: false,
+            schema_probe: false,
             encoding_fixed: false,
             case_sensitive_like: false,
             x_auth: false,
@@ -1746,6 +1752,8 @@ pub struct Parse<'a> {
     pub init_imposter_readonly: bool,
     /// The key of the schema objects this run adopted or loaded ([`SchemaCache`])
     pub schema_cache_key: Option<u64>,
+    /// A schema was loaded by this run (`sqlite3InitOne()`), not taken from the kept objects
+    pub schema_loaded_here: bool,
     /// The lengths of the arenas where the schema objects end (after the last schema load or
     /// change applied): what follows belongs to the statement and is not kept
     pub schema_arena_lens: Option<[usize; 14]>,
@@ -1957,6 +1965,7 @@ impl<'a> Parse<'a> {
             init_imposter: false,
             init_imposter_readonly: false,
             schema_cache_key: None,
+            schema_loaded_here: false,
             schema_arena_lens: None,
             init_az: [String::new(), String::new(), String::new()],
             init_fail: None,
@@ -2141,6 +2150,9 @@ impl<'a> Parse<'a> {
     /// every schema is loaded.
     pub fn release_schema_cache(&mut self) {
         let Some(key) = self.schema_cache_key.take() else { return };
+        if self.db.schema_probe && self.schema_loaded_here {
+            return;
+        }
         if self.a_schema.len() != self.db.a_db.len() || self.a_schema.iter().any(|s| !s.loaded) {
             return;
         }

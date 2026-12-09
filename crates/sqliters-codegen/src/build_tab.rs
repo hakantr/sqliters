@@ -2266,6 +2266,7 @@ fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
 }
 
 fn init_one(p: &mut Parse, i_db: usize) {
+    p.schema_loaded_here = true;
     // (which schema of the database this load makes, SchemaCache)
     if p.a_schema.len() <= i_db {
         p.a_schema.resize_with(i_db + 1, SchemaState::default);

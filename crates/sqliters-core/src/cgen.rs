@@ -804,7 +804,16 @@ impl Host for CgenHost<'_> {
             Source::Lent { inner, .. } => kept.or_else(|| inner.borrow_mut().c_read_schema_rows(i_db)),
             Source::Refs { .. } => kept,
         };
-        let load = read.unwrap_or_default();
+        // TEMPORARY (with the probe): `select_schema_use_of` compiles a SELECT as if C's schema
+        // were not loaded while it is, and reads no rows then (prepare.c:392 would not run)
+        let load = read.unwrap_or_else(|| {
+            let ds = self.db_set();
+            let slot = ds.slots().get(i_db);
+            crate::db_set::LoadRows {
+                rows: slot.map_or_else(Vec::new, catalog_rows),
+                stat: slot.map_or_else(Vec::new, |s| s.schema.stat1_rows.clone()),
+            }
+        });
         // (sqlite3AnalysisLoad() follows the schema rows of the same load: Host::stat1_rows)
         if let Some(slot) = self.db_set().slots().get(i_db) {
             *slot.c_stat_load.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(load.stat);
@@ -1645,6 +1654,7 @@ fn c_prepare_impl(
         // Counterfactual cache state only; EncodingFixed remains the real
         // connection's bit (parse.y:523). No connection metadata is changed.
         db.schema_not_loaded = true;
+        db.schema_probe = true;
         for d in &mut db.a_db {
             d.schema_loaded = false;
         }
@@ -2107,3 +2117,37 @@ fn fill_c_limits(db: &mut Db<'_>, db_set: &crate::db_set::DatabaseSet, length_li
     db.a_limit[SQLITE_LIMIT_LENGTH as usize] = length_limit;
 }
 
+/// The rows of the schema table as the core's catalog has them (the fallback of
+/// [`Host::schema_rows`] while the core's counterfactual SELECT probe, run with C's schema still valid and
+/// no rows read, needs rows: docs/tasarim/schema-tek.md §6).
+fn catalog_rows(slot: &crate::db_set::DbSlot) -> Vec<SchemaRow> {
+    let schema = &slot.schema;
+    // "SELECT*FROM sqlite_schema ORDER BY rowid": every object with its row
+    let mut rows: Vec<(i64, SchemaRow)> = Vec::new();
+    for t in &schema.tables {
+        rows.push((
+            t.schema_rowid,
+            SchemaRow { ty: "table".into(), name: t.name.clone(), tbl_name: t.name.clone(), rootpage: t.root_pgno, sql: Some(t.raw_sql.clone()), ..Default::default() },
+        ));
+    }
+    for ix in &schema.indexes {
+        rows.push((
+            ix.schema_rowid,
+            SchemaRow { ty: "index".into(), name: ix.name.clone(), tbl_name: ix.table_name.clone(), rootpage: ix.root_pgno, sql: ix.raw_sql.clone(), ..Default::default() },
+        ));
+    }
+    for v in &schema.views {
+        rows.push((v.schema_rowid, SchemaRow { ty: "view".into(), name: v.name.clone(), tbl_name: v.name.clone(), rootpage: 0, sql: Some(v.raw_sql.clone()), ..Default::default() }));
+    }
+    for vt in &schema.virtual_tables {
+        rows.push((vt.schema_rowid, SchemaRow { ty: "table".into(), name: vt.name.clone(), tbl_name: vt.name.clone(), rootpage: 0, sql: Some(vt.sql.clone()), ..Default::default() }));
+    }
+    for tr in &schema.triggers {
+        rows.push((
+            tr.schema_rowid,
+            SchemaRow { ty: "trigger".into(), name: tr.name.clone(), tbl_name: tr.tbl_name.clone(), rootpage: 0, sql: Some(tr.raw_sql.clone()), ..Default::default() },
+        ));
+    }
+    rows.sort_by_key(|(rowid, _)| *rowid);
+    rows.into_iter().map(|(_, r)| r).collect()
+}

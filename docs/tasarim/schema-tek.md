@@ -97,3 +97,7 @@ Doğrulanan C satırları: `sqlite3InitOne` prepare.c:220; `SELECT*FROM"%w".%s %
 - corruptL-18.1'in bağlı olduğu karar: sqlite_stat1 satırlarının YÜKLEME ANINDA okunması (analyze.c:1850 sqlite3AnalysisLoad). Karşı-olgusal probe (`select_schema_use_of`) eski katalog yüklenmeden önce koşar ve `stat1_rows` eski kataloğu okuduğundan boş okur: probe'un kendi yüklediği şema kalıcı bırakılmaz (`Db.schema_probe`, `Parse::release_schema_cache`). Kalıcı çözüm: `Host::stat1_rows` b-tree'den okumalı (adım 3/5).
 - Kalan: B listesi (adım 3), core schema.rs'nin silinmesi (adım 5), `init_row_check_name_message` (adım 6), `Host::stat1_rows` ve `c_stat_rows` eski katalog bağımlılığı.
 
+
+## 6. Uygulama durumu (27. tur)
+- Satırlar bir yüklemede bir kez okunur (`LoadRows`: sqlite_schema satırları + sqlite_stat1 satırları, aynı okuma işleminde; prepare.c:392, analyze.c:1850). `Host::stat1_rows` eski kataloğu okumaz. `cgen::catalog_rows`, `DbSlot.c_stat_rows`, `Db.schema_probe`, `Parse.schema_loaded_here` silindi.
+- Kalan: B listesi (adım 3), core schema.rs (adım 5), `init_row_check_name_message` (adım 6, eski yükleyiciyle birlikte), probe ve eski yükleyicinin fazla okumaları (nolock, dbstatus2).

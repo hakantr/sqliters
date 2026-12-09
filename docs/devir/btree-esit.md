@@ -1189,3 +1189,28 @@ Yarım iş yok (yedek `catalog_rows` tek durumda duruyor, yukarıda). Kalan: mad
 
 ## Kapsam bulguları
 - fts3corrupt4-29.1 önceki turdaki gibi düşüyor (fts3 bozuk-veri boşluğu; bu işin dışı).
+
+# 27. tur (şema deposu: satırlar bir kez okunur, yedek ve probe geçici çözümü kalktı)
+
+Dal `paylasim`, worktree `/home/hakan/github/sqliters-sc`. Scratch `ref-b/`, etiketler `ref-b-*`. Ayrıntı: `docs/tasarim/schema-tek.md` §6.
+
+## Yapılanlar
+- Madde 0: birleşmiş ağaç derlendi. R51'in şema değişiklikleriyle (ROLLBACK sonrası sıfırlama, `sqlite3ReadSchema` çağıranlar) çakışma bulunmadı: dbstatus2/ioerr3/nolock/e_fts3 dışında yeni fark yok (bkz. Doğrulama).
+- Madde 1 (gerileme nedeni): 25-26. turlarda C'nin yükleme okuması (prepare.c:392) eski yükleyicinin ve probe'un okumalarının ÜSTÜNE eklenmişti: bir SELECT'in ilk prepare'ı şema tablosunu 5 ayrı okuma işleminde okuyordu (C: 1). Sonuçlar: nolock-1.3/2.2/2.12 (xLock 2 -> 5), dbstatus2-1.2.. (ilk sorguda fazladan CACHE_HIT), ioerr3-2.8..11.3 (fazladan okumalardaki enjekte IO hataları yutuluyordu). Düzeltme: satırlar bir yüklemede BİR kez okunur ve üreticiye devredilir (`LoadRows`, `c_checked_rows`, `c_take_schema_rows` önce, `c_has_schema_rows` ile prefetch atlanır); probe'un yüklediği şema artık atılmıyor. Okuma sayısı 5 -> 3 (probe/C yüklemesi, eski yükleyici, yürütme); C 2. ioerr3 geçiyor ama 177 alt test (C 165): kalan fazla okuma eski yükleyici ve probe'dan. dbstatus2/nolock hâlâ düşüyor (nolock zaten d29/r51'de düşüyordu: nolock-1.0 xLock 7 yerine 12, uri nolock=1 yok sayılıyor).
+- e_fts3 5903 (r51: 5904, d29: 5817): sayı sürümler arasında oynuyor; hangi alt testin eksik olduğu bulunamadı (tclsuite geçen alt test adlarını yazmıyor). KAPANMADI.
+- Madde 2 (KISMEN): fts5vocab içi iç prepare için `catalog_rows` ihtiyacı kalktı, ama SELECT probe'u (`select_schema_use_of`, C'ye göre yüklü şemayla 'yüklü değilmiş gibi' derler, satır okumaz) hâlâ yedeğe ihtiyaç duyuyor: `catalog_rows` GERİ KONDU (yalnız probe; stat satırı da eski kataloğtan). Probe'un yüklediği şema yine kalıcı bırakılmıyor (`Db.schema_probe`, `Parse.schema_loaded_here` geri kondu: yedek satırlar eski kataloğun olabilir; bırakınca walnoshm-2.1.5, fts5faultA/I düştü). Probe kalkınca ikisi de silinir. Eski gerekçe: Neden: fts5vocab xConnect'i `connect_vtab_misses` içinde iç deyim hazırlıyordu; dıştaki prepare kalıcı nesneleri tuttuğundan iç prepare yeni yükleme istiyor, satır yoktu. `connect_vtab_misses` artık xConnect'ten önce `c_read_pending_schema_rows` çağırıyor (prepare.c:392-404'ün okuma noktası).
+- Madde 3: `Host::stat1_rows` b-tree'den okur: `DbSlot::read_stat1_rows` (analyze.c:1850), şema satırlarıyla AYNI okuma işleminde; `c_stat_load` yuvası `schema_rows` ile `stat1_rows` arasında. `DbSlot.c_stat_rows` ve `c_mark_stat_dirty`in anlık görüntüsü silindi; OP_LoadAnalysis olayı satırları iç SELECT'ten alır. corruptL-18.1 geçiyor (probe çözümü korunuyor, yukarıya bak).
+- `vdbe_host/vacuum.rs`: `slot.schema = schema` -> `replace_schema`.
+
+## Yapılmayanlar
+- Adım 3 (katalog aramaları), adım 4/5 (core schema.rs, lib.rs:139-141) ve adım 6 BAŞLANMADI: hepsi eski yükleyicinin silinmesine bağlı; kalan fazla okumalar (eski yükleyici, probe) da öyle.
+
+## Kapsam bulguları
+- `c_read_schema_rows` (Lent yolu) IO hatasını yutar (`.ok().flatten()`): C'de `sqlite3_exec` hatası yükleme hatasıdır. `Host::schema_rows` Result dönemez; Host imzası değişmeli.
+- Probe (`select_schema_use_of`) bir SELECT'i "şema yüklü değilmiş gibi" baştan derleyen, C'de karşılığı olmayan karardır; ilk prepare'da şemayı ayrıca yükler.
+
+## Doğrulama (27. tur, son ikili bin31)
+- Tam Tcl (1543 dosya, backup_ioerr hariç) koord-r51'e karşı: kötüleşen yalnız dbstatus2 (ilk sorguda fazla okuma), nolock (r51'den 3 alt test fazla; ana neden eski yükleyici + probe okuması), fts3corrupt4 (147/148, bilinen) ve walfault. walfault-4-ioerr-persistent.29+ ("malformed") 42ca1306'da (birleşme, benim değişikliklerimden ÖNCE) da düşüyor: kaynak yetenek R44-R51 ya da D2/D3 birleşimi, bu işten değil; ayrıca koşturulup doğrulandı. like, fuzz4, walnoshm tek başına geçiyor. İyileşen: like. Alt test sayısı artan hata-enjeksiyon dosyaları (ioerr, sysfault, ...) fazladan IO noktaları nedeniyle.
+- cargo test --workspace: 61 düşen = d29-cargo-fails.txt. CLI betikleri d29-sql.tsv ile aynı.
+- backup_ioerr tek başına: 3000 sn'de zaman aşımı (koord-r51'de kayıt yok); sonuç YOK.
+- dbstatus2/nolock/e_fts3(5903 vs 5904) KAPANMADI.

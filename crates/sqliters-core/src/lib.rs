@@ -2953,7 +2953,7 @@ impl ConnectionInner {
         }
         let rows = crate::db_set::DbSlot::read_schema_rows(bt);
         // analyze.c:1850: sqlite3AnalysisLoad() reads sqlite_stat1 in the same transaction
-        let stat = rows.as_ref().map(|r| crate::db_set::DbSlot::read_stat1_rows(bt, r)).unwrap_or_default();
+        let stat = rows.as_ref().ok().map(|r| crate::db_set::DbSlot::read_stat1_rows(bt, r)).unwrap_or_default();
         // prepare.c:360-368, 410-417: "if( openedTransaction ) sqlite3BtreeCommit(pDb->pBt)"
         if opened {
             let _ = bt.end_read_if_unused();
@@ -3021,7 +3021,7 @@ impl ConnectionInner {
                 };
                 if let Some((i, rows)) = self.c_checked_rows.take() {
                     // (the load's rows, read once: the generator takes them, prepare.c:392)
-                    if i == idx { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
+                    if i == idx && load_res.is_ok() { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
                 }
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let bt = slot.btree.as_mut().unwrap();
@@ -3092,7 +3092,7 @@ impl ConnectionInner {
                 };
                 if let Some((i, rows)) = self.c_checked_rows.take() {
                     // (the load's rows, read once: the generator takes them, prepare.c:392)
-                    if i == idx { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
+                    if i == idx && load_res.is_ok() { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
                 }
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let callback_ran = load_res.is_err() && crate::schema::init_callback_ran();
