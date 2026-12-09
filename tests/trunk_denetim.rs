@@ -206,3 +206,22 @@ fn reprepare_on_bind_per_parameter_flags() {
     stmt.reset().unwrap();
     assert_eq!(stmt.c_reprepare_status().0, after_first);
 }
+
+/// 8f524bd, dbpage.c:262-267: the dbpage virtual table names a page only by an INTEGER (or text
+/// that converts to one without loss); `'2abc'`, `2.0`, `2.5`, `'3e0'` select page 0 (no rows).
+#[test]
+fn dbpage_pgno_must_be_an_integer() {
+    sqliters::core::set_dbpage_vtab_enabled(true);
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES(1),(2); CREATE TABLE t2(b); INSERT INTO t2 VALUES(randomblob(5000));")
+        .unwrap();
+    let cases = [
+        ("2", "1|2|2"), ("'2'", "1|2|2"), ("'2abc'", "0||NULL"), ("2.0", "0||NULL"), ("2.5", "0||NULL"),
+        ("' 3 '", "1|3|3"), ("x'33'", "0||NULL"), ("NULL", "0||NULL"), ("'0x3'", "0||NULL"), ("'3e0'", "0||NULL"),
+    ];
+    for (arg, want) in cases {
+        let got = rows(&conn, &format!("SELECT count(*), min(pgno), max(pgno) FROM sqlite_dbpage WHERE pgno={arg}"));
+        let want = want.replace("||NULL", "|NULL|NULL");
+        assert_eq!(got, vec![want], "pgno={arg}");
+    }
+}
