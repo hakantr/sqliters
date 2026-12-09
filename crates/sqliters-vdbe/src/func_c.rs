@@ -1162,11 +1162,17 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
                 return Some(Ok(Value::Null));
             }
             let ans = if args.len() == 2 {
+                // logFunc (func.c:2631-2643): the second argument is checked with
+                // sqlite3_value_numeric_type(argv[1]) (check-in 18347d8) and only `b==0.0` stops
+                // the computation; a base below 1 gives a negative `b`.
                 let b = x.ln();
-                if b <= 0.0 {
+                if b == 0.0 {
                     return Some(Ok(Value::Null));
                 }
-                x = args[1].to_real_lossy();
+                let Some(x2) = numeric_double(&args[1]) else {
+                    return Some(Ok(Value::Null));
+                };
+                x = x2;
                 if x <= 0.0 {
                     return Some(Ok(Value::Null));
                 }
