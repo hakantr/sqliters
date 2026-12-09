@@ -7,13 +7,14 @@ Bu belge, sqliters'ın 1:1 karşılaştırıldığı C SQLite referansının ner
 | Alan | Değer |
 |---|---|
 | Hat | SQLite trunk (`github.com/sqlite/sqlite`, `master` dalı; Fossil deposunun aynası) |
-| Git commit | `2da5f5152a4d240a201b411aec63fa33d56f8ce1` |
-| Fossil check-in | `a6a77a6bbae70ed959f796ad68af538d87ac26637b646630f978a012ff3fa418` |
-| Sürüm | `3.56.0` (trunk, 2026-12-08 00:19:43 UTC; VERSION 40ef503'te 3.56'ya çıktı) |
+| Git commit | `e524460b1b24fd5eff4a5952f8ece42115006d4f` |
+| Fossil check-in | `f7d808fee9bec31fc972e306e1fc1342c95a4330ba189880a363cc415419fb41` |
+| Sürüm | `3.56.0` (trunk, 2026-12-08 20:10:26 UTC; VERSION 40ef503'te 3.56'ya çıktı) |
 | Kaynak ağacı | `sqlite/` (git'e dahil değil; `.gitignore`) |
 | Kayıt | `target/sqlite-ref/REFERENCE.txt` |
 
 Referans geçmişi:
+- 2026-12-09 (d30 öncesi): `2da5f515` → `e524460b` (2026-12-08 20:10 UTC); 18 commit. Tablo: `docs/YOL_HARITASI.md` F2.15. Ajanlar eski referansı kullanırken ana ağaç değişmesin diye yeni referans önce ayrı worktree'lerde kuruldu: `/home/hakan/github/sqliters-ref` (dal `ref-e524460`, `sqlite/` C deposunun ayrı bir worktree'si; `tools/c-ref` ROOT'u yerel olarak çevrili). d30 orada koşuldu. `sqlite/test`'i kullanan ajan kalmayınca ana ağacın `sqlite/`'i `e524460b`'ye geçirildi, yeni ikililer kopyalandı. Eski ikililer ve test ara ürünleri `target/sqlite-ref-2da5f515/`, eski C tabanı `target/c-ref-runs/taban-c-2da5f515*` ve `c-sql-2da5f515*`. testfixture'ın `compile_options` listesi değişmedi.
 - 2026-12-08 (d28 öncesi): `65ceee7c` → `2da5f515` (2026-12-08 00:19 UTC); 2 commit. Tablo: `docs/YOL_HARITASI.md` F2.14. Eski ikililer ve test ara ürünleri `target/sqlite-ref-65ceee7c/`. testfixture'ın `compile_options` listesi değişmedi.
 - 2026-12-07 (d27 öncesi): `b5cfd9aa` → `65ceee7c` (2026-12-07 14:18 UTC, 3.55.0 sürüm check-in'i); 3 commit. Tablo: `docs/YOL_HARITASI.md` F2.13. Eski ikililer ve test ara ürünleri `target/sqlite-ref-b5cfd9aa/`. testfixture'ın `compile_options` listesi değişmedi.
 - 2026-12-07 (d26 öncesi): `bb144c77` → `b5cfd9aa` (2026-12-07 00:13 UTC); 33 birleştirme dışı commit. Tablo: `docs/YOL_HARITASI.md` F2.12. Eski ikililer ve test ara ürünleri `target/sqlite-ref-bb144c77/`. testfixture'ın `compile_options` listesi değişmedi.
