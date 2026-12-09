@@ -225,3 +225,29 @@ fn dbpage_pgno_must_be_an_integer() {
         assert_eq!(got, vec![want], "pgno={arg}");
     }
 }
+
+/// 774768a, window.c:2482 windowExprGtZero(): sqlite3_value_int64(), so a frame start of
+/// 4294967296 FOLLOWING counts as greater than zero (rows are deleted as they are returned), so
+/// its program is the one of `1 FOLLOWING` (the int32 truncation gave one with two instructions fewer).
+#[test]
+fn window_frame_offset_beyond_32_bits() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(x);").unwrap();
+    let n = |off: &str| {
+        conn.query(&format!("EXPLAIN SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN {off} FOLLOWING AND UNBOUNDED FOLLOWING) FROM t"), &[])
+            .unwrap()
+            .rows
+            .len()
+    };
+    assert_eq!(n("4294967296"), n("1"));
+}
+
+/// 775f787, expr.c:3027: sqlite3ExprIsConstantOrGroupBy() gives up when the Parse already has an
+/// error; the statement fails with the first error, as in C.
+#[test]
+fn constant_or_group_by_after_error() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a,b);").unwrap();
+    let err = conn.query("SELECT a, nosuchcol FROM t GROUP BY a", &[]).unwrap_err();
+    assert_eq!(err.message, "no such column: nosuchcol");
+}

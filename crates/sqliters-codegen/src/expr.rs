@@ -1885,6 +1885,10 @@ fn expr_node_is_constant_or_group_by(p: &mut Parse, w: &mut Walker, e: ExprId) -
 /// be BINARY assumes that no other collating sequence will have a finer-grained grouping than
 /// BINARY. In other words (A=B COLLATE binary) implies A=B in every other collating sequence.
 pub fn sqlite3_expr_is_constant_or_group_by(p: &mut Parse, e: ExprId, group_by: ExprListId) -> i32 {
+    // expr.c:3027 (trunk 775f787): "The sequel depends on a valid AST"
+    if p.n_err != 0 {
+        return 0;
+    }
     let mut w = Walker {
         e_code: 1,
         x_expr_callback: Some(expr_node_is_constant_or_group_by),
