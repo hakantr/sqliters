@@ -101,3 +101,9 @@ Doğrulanan C satırları: `sqlite3InitOne` prepare.c:220; `SELECT*FROM"%w".%s %
 ## 6. Uygulama durumu (27. tur)
 - Satırlar bir yüklemede bir kez okunur (`LoadRows`: sqlite_schema satırları + sqlite_stat1 satırları, aynı okuma işleminde; prepare.c:392, analyze.c:1850). `Host::stat1_rows` eski kataloğu okumaz. `cgen::catalog_rows`, `DbSlot.c_stat_rows`, `Db.schema_probe`, `Parse.schema_loaded_here` silindi.
 - Kalan: B listesi (adım 3), core schema.rs (adım 5), `init_row_check_name_message` (adım 6, eski yükleyiciyle birlikte), probe ve eski yükleyicinin fazla okumaları (nolock, dbstatus2).
+
+## 7. Uygulama durumu (28. tur)
+- `Host::schema_rows` `Result` döner (`SchemaReadError`): C'de `sqlite3_exec` hatası yüklemenin hatasıdır (prepare.c:392-410); şema yüklenmemiş kalır, prepare `rc` ile (zErrMsg'siz) başarısız olur. `c_read_schema_rows` hatayı yutmaz.
+- Gerçek yüklemede (init_check yok) bir satırın C parse hatası artık `corruptSchema` gibi yüklemeyi başarısız yapar (prepare.c:151-158, 410, 432-445; `SQLITE_NoSchemaError` varsa eskisi gibi hoşgörülü). misc005 testcase 3550 C ile aynı. Bu, adım 6'nın (`init_row_check_name_message`) bir parçasını tamamlar: iletiyi C'nin kendi `sqlite3_prepare` benzeri çalışması üretir; eski yükleyicideki kopya henüz silinmedi.
+- Kalan: SELECT probe (`select_schema_use_of`, lib.rs prepare sürücüsü: 15+ kullanım), eski yükleyici, B listesi (adım 3), core schema.rs (adım 5).
+- walfault-4-ioerr-persistent.29+: şema işlerinden değil, pager rollback'in `readDbPage` hatasını yutmasından (pager.c:2532-2556); dae10dc4 ile kapandı (bkz. `docs/devir/btree-esit.md` 28. tur).
