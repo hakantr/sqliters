@@ -308,7 +308,9 @@ pub fn sqlite3_read_schema(p: &mut Parse) {
     if !p.db.init_busy {
         if p.a_schema.len() < p.db.a_db.len() || p.a_schema.iter().any(|s| !s.loaded) {
             crate::build_tab::sqlite3_init(p);
-            if p.z_err_msg.as_deref() == Some("too many schema objects") {
+            if p.z_err_msg.as_deref() == Some("too many schema objects")
+                || p.init_read_err
+            {
                 return;
             }
         }

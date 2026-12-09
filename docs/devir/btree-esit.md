@@ -1214,3 +1214,32 @@ Dal `paylasim`, worktree `/home/hakan/github/sqliters-sc`. Scratch `ref-b/`, eti
 - cargo test --workspace: 61 düşen = d29-cargo-fails.txt. CLI betikleri d29-sql.tsv ile aynı.
 - backup_ioerr tek başına: 81376/81376 geçti (1550 sn; özet aracı "timeout" gösterdi, ham dosya geçti).
 - dbstatus2/nolock/e_fts3(5903 vs 5904) KAPANMADI.
+
+# 28. tur (walfault-4 kök neden, yükleme okuma hatası, misc005 3550)
+
+Dal `paylasim`, worktree `/home/hakan/github/sqliters-sc`, başlangıç 6292b34b (tek-c-yolu 4855fb93 birleşmesi). Scratch `ref-b/`, etiketler `ref-b-*`.
+
+## Madde 1: walfault-4-ioerr-persistent.29+ ("malformed")
+- 6292b34b'de walfault 2110/2110 geçiyor; 27. tur ikilisi (bin31, 42ca1306 + 27. tur) aynı dosyada 9 alt test düşürüyor (.29-.37). Tek alt testle tekrarlandı (`ref-b/zz_wf4.test`, `zz_wf5.test`).
+- Belirti: enjekte kalıcı IO hatasından sonra AYNI bağlantıda `select * from t1` / `integrity_check` "malformed"; yeni bağlantıda `integrity_check` ok ve dosya sağlam. Yani bozuk olan dosya değil, bağlantının sayfa önbelleği.
+- Kök neden: `pagerRollbackWal` (pager.c:2532-2556) readDbPage hatasını yutup başvurulan sayfayı sıfırlarla önbellekte bırakıyordu (`pager_rollback_wal`: `entry_data_mut(slot).fill(0)`); C'de ilk başarısız `readDbPage` döngüyü bitirir, sonuç olur ve `pager_error` ile pager hatalı duruma girer (sonraki kilit önbelleği boşaltır). Düzeltme dae10dc4 (yetenek R56: "pagerRollbackWal's readDbPage failure is no longer swallowed", pager.c:2532-2556) ile birleşmeyle geldi; 6292b34b onu içeriyor. Bu dalın şema deposu işleri nedeni değil, yalnız hangi IO noktasında düştüğünü kaydırdı (d30 78bc7039'da aynı hatayı farklı IO sayısında gizliyordu). 1..70 arası her kalıcı IO enjeksiyon noktası 6292b34b'de temiz (`zz_wf5`).
+- Bu turda kod değişikliği gerekmedi.
+
+## Madde 2 (KISMEN): yükleme okuma hatası
+- `Host::schema_rows` artık `Result<Vec<SchemaRow>, SchemaReadError>` döner (build_tab.rs). `init_one`: hata C'nin `rc = sqlite3_exec(...)` sonucudur (prepare.c:392-410): şema yüklenmemiş kalır (`sqlite3ResetOneSchema`), prepare `rc` ve `zErrMsg`'siz hatayla (sqlite3ErrStr) döner; `sqlite3Init` ilk hatada durur (`Parse.init_read_err`).
+- Core: `c_read_schema_rows` `.ok().flatten()` ile yutmuyor; `c_read_schema_rows_res` ile birleşti, tarama hatası da dönüyor (lib.rs c_read_schema_rows).
+- SELECT probe'u (`select_schema_use_of`), `catalog_rows`, `Db.schema_probe`, `Parse.schema_loaded_here`, `release_schema_cache` erken dönüşü SİLİNMEDİ. Neden: lib.rs'teki prepare sürücüsü (11490-11900, 12815-13000) probe sonucunu 15'ten fazla yerde kullanıyor (`reads_schema`, `btree_mask`, `is_reader`, `smimask`; `needs_schema` ile eski yükleyiciyi tetikliyor). Probe kalkması bu sürücünün C'nin tek `sqlite3Prepare`'ına indirilmesi demek (eski yükleyici + `check_c_prepare_error` + `apply_select_schema_use` + `prepare_integer_collation_select` birlikte). Bu turda başlanmadı.
+
+## Madde 3: misc005 testcase 3550 (e628951)
+- Sebep: gerçek yüklemede (init_check yok) satırın C parse hatası yutuluyordu ("nesne şemada kalır"). C: `sqlite3InitCallback` -> `corruptSchema` (prepare.c:151-158), yükleme `rc` ile başarısız olur, `SQLITE_NoSchemaError` yoksa şema sıfırlanır (prepare.c:410, 432-445). `init_callback` artık ilk satır hatasını `Parse.init_load_err`'e koyar (`corrupt_schema` ile aynı ileti), `init_one` döngü sonunda yükleme hatasına çevirir.
+- Doğrulama: `ref-b/m5/t.sql` -> "malformed database schema (comtax) - index sqlite_autoindex_comtax_10 already exists (11)", C ile aynı. misc005.sql'in diğer fark (testcase 2800 out of memory, defensive/trusted_schema çıktısı) bu işten değil ve d30'da da vardı.
+
+## Madde 4: e_fts3 5903 vs 5904
+- Eksik alt test: `e_fts3-9.1.6.persistent.273` (tek fark; `ref-b/fx/zz_e.test` do_test'i sarıp adları yazar, taban ikilisi `bin/t1-4855fb9` ile karşılaştırıldı). Yani o sorguda bir IO noktası eksik (272 yerine 273 değil, taban 273): bu turdan öncesi 4846da0a'da şema satırlarının bir kez okunması (prepare.c:392) fazla bir okumayı kaldırdı. C ile alt test sayısı karşılaştırılamıyor (C 3229 `persistent` adı, tclsuite başka sınır uyguluyor); sapma açık bir kusur değil, ama C'nin gerçek okuma sayısı doğrulanmadı.
+
+## Yapılmayanlar
+- Adım 3-6 (katalog aramaları, core schema.rs, lib.rs yeniden dışa aktarımları, `init_row_check_name_message`), SELECT probe'un silinmesi (yukarıya bak).
+
+## Kapsam bulguları
+- Probe'u kaldırmak sürücü işidir: `select_schema_use_of` yalnız `Stmt::Select` için, ama sonuçları `c_integer_collation`, `apply_select_schema_use`, `prepare_vtab_read`... aracılığıyla bütün SELECT hazırlığına dağılmış. İşin doğru sırası: önce `check_c_prepare_error`/`c_explain_of` gibi çoklu c_prepare'ları tek c_prepare'a indirmek, sonra eski yükleyicinin `ensure_schemas_loaded_for_prepare` çağrısını silmek, en son probe.
+- `cargo test -p sqliters-codegen` tek başına `explain_equals_c` düşer ("no such function: sqrt": math özelliği tek crate derlemesinde kapalı); `--workspace` ile geçer, bu işten değil.

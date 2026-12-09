@@ -27,6 +27,15 @@ use crate::sqliteint::*;
 use crate::tk::*;
 use crate::util::sqlite3_dequote;
 
+/// The error of `sqlite3_exec(db, "SELECT*FROM\"%w\".%s ORDER BY rowid", sqlite3InitCallback, ...)`
+/// of `sqlite3InitOne()` (prepare.c:392-410): its result code (extended) and the text of
+/// `sqlite3ErrStr()` the prepare reports (a load error sets no `zErrMsg`).
+#[derive(Debug, Clone)]
+pub struct SchemaReadError {
+    pub code: i32,
+    pub message: String,
+}
+
 /// One row of `sqlite_schema` (`sqlite_temp_schema`), as `sqlite3InitCallback()` receives it.
 #[derive(Debug, Clone, Default)]
 pub struct SchemaRow {
@@ -2182,7 +2191,24 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         // (an error of C's own - sqlite3_prepare of the row failed in C too, e.g. a generated
         // column sqlite3EndTable() could not resolve: the object C put into the schema
         // stays, the load itself was accepted, PRAGMA writable_schema / SQLITE_NoSchemaError)
-        let c_error = matches!(p.init_last_err.take(), Some((_, _, false)));
+        let last_err = p.init_last_err.take();
+        let c_error = matches!(last_err, Some((_, _, false)));
+        // prepare.c:151-158: "if( rc!=SQLITE_OK ){ if( db->init.orphanTrigger ){ assert( iDb==1 );
+        // }else{ if( rc > pData->rc ) pData->rc = rc; if( rc==SQLITE_NOMEM ){ sqlite3OomFault(db);
+        // }else if( rc!=SQLITE_INTERRUPT && (rc&0xFF)!=SQLITE_LOCKED ){ corruptSchema(pData, argv,
+        // sqlite3_errmsg(db)); } } }": the first message is kept, the load fails with it
+        // (sqlite3InitOne, prepare.c:432-445) unless SQLITE_NoSchemaError is set
+        if let Some((rc, msg, false)) = last_err
+            && !p.init_orphan_trigger
+            && p.init_load_err.is_none()
+            && rc != SQLITE_INTERRUPT && (rc & 0xff) != 6 /* SQLITE_LOCKED */ && rc != crate::sqliteint::SQLITE_NOMEM
+        {
+            let saved = p.init_check.replace(InitCheck { m_init_flags: 0, mx_page: 0, rc: SQLITE_OK, err: None });
+            corrupt_schema(p, row, Some(&msg));
+            let ck = p.init_check.take().expect("set above");
+            p.init_check = saved;
+            p.init_load_err = Some((ck.rc.max(rc), ck.err));
+        }
         if !parsed && !c_error {
             // C loaded this row without error (the core runs on the same file): what failed
             // is a construct that is not ported. Statements that use the object, or the
@@ -2315,10 +2341,28 @@ fn init_one(p: &mut Parse, i_db: usize) {
         Some(rows) => rows,
         None => {
             p.db.flags |= SQLITE_TrustedSchema;
-            host.schema_rows(i_db)
+            match host.schema_rows(i_db) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    // prepare.c:392-410: "rc = sqlite3_exec(...)": a failing read is the load's
+                    // result ("if( rc ){ ... sqlite3ResetOneSchema(db, iDb) }"): the schema stays
+                    // unloaded, the prepare fails with `rc` and no zErrMsg
+                    p.db.flags = saved_flags;
+                    p.a_schema[i_db] = SchemaState::default();
+                    p.z_err_msg = Some(e.message);
+                    p.rc = e.code;
+                    p.n_err += 1;
+                    p.init_read_err = true;
+                    return;
+                }
+            }
         }
     };
+    p.init_load_err = None;
     for row in rows {
+        // "db->mDbFlags |= DBFLAG_EncodingFixed;" (prepare.c:104): the schema table's own row
+        // restores the flag ("db->mDbFlags &= mask", prepare.c:268), the rows of the table do not
+        p.db.host.note_init_callback();
         sqlite3_init_callback(p, i_db, &row);
         // (the callback asks sqlite3_exec() to stop: SQLITE_ABORT, 4)
         if too_many_schema_objects(p, i_db, 4) {
@@ -2327,6 +2371,19 @@ fn init_one(p: &mut Parse, i_db: usize) {
         }
     }
     p.db.flags = saved_flags;
+    // prepare.c:410 "if( rc==SQLITE_OK ) rc = initData.rc", 432-445 "if( rc==SQLITE_OK ||
+    // ((db->flags&SQLITE_NoSchemaError) && rc!=SQLITE_NOMEM) ){ DB_SchemaLoaded; rc = OK }":
+    // else the schema of the database is reset and the prepare fails
+    if let Some((rc, err)) = p.init_load_err.take()
+        && p.db.flags & SQLITE_NoSchemaError == 0
+    {
+        p.a_schema[i_db] = SchemaState::default();
+        p.z_err_msg = err;
+        p.rc = rc;
+        p.n_err += 1;
+        p.init_read_err = true;
+        return;
+    }
     sqlite3_analysis_load(p, i_db);
     // `renameTestSchema()` of an ALTER TABLE after C's last statistics load: the parse of each
     // CREATE INDEX (`sqlite3CreateIndex()` in PARSE_MODE_RENAME -> `sqlite3DefaultRowEst()`)
@@ -2631,11 +2688,14 @@ pub fn sqlite3_init(p: &mut Parse) {
     // Do the main schema first
     if !p.a_schema[0].loaded {
         sqlite3_init_one(p, 0);
+        // prepare.c:sqlite3Init "if( rc ){ return rc; }": the first failing load ends sqlite3Init()
+        if p.init_read_err { return; }
     }
     // All other schemas after the main schema. The "temp" schema must be last
     for i in (1..n_db).rev() {
         if !p.a_schema[i].loaded {
             sqlite3_init_one(p, i);
+            if p.init_read_err { return; }
         }
     }
 }

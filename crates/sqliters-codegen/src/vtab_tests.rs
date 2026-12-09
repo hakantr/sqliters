@@ -24,7 +24,8 @@ impl Host for VtHost {
     fn find_collation(&self, _name: &str) -> Option<String> {
         None
     }
-    fn schema_rows(&self, i_db: usize) -> Vec<SchemaRow> {
+    fn schema_rows(&self, i_db: usize) -> Result<Vec<SchemaRow>, crate::build_tab::SchemaReadError> {
+        Ok((|| -> Vec<SchemaRow> {
         if i_db != 0 {
             return Vec::new();
         }
@@ -42,6 +43,7 @@ impl Host for VtHost {
             row("index", "t_cd", "t", 6, Some("CREATE INDEX t_cd ON t(c COLLATE nocase DESC, d) WHERE d IS NOT NULL")),
             row("view", "v1", "v1", 0, Some("CREATE VIEW v1 AS SELECT a, b AS bb, c+d AS s FROM t WHERE d>0")),
         ]
+    })())
     }
     fn vtab_module(&self, name: &str, _lazy: bool) -> Option<VtabModule> {
         name.eq_ignore_ascii_case("generate_series").then(|| VtabModule {
@@ -277,7 +279,8 @@ impl Host for VtxHost {
     fn find_collation(&self, _name: &str) -> Option<String> {
         None
     }
-    fn schema_rows(&self, i_db: usize) -> Vec<SchemaRow> {
+    fn schema_rows(&self, i_db: usize) -> Result<Vec<SchemaRow>, crate::build_tab::SchemaReadError> {
+        Ok((|| -> Vec<SchemaRow> {
         if i_db != 0 {
             return Vec::new();
         }
@@ -287,6 +290,7 @@ impl Host for VtxHost {
             tbl_name: "t".into(),
             rootpage: 2,
             sql: Some("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT DEFAULT 'x', c REAL, d)".into()), ..Default::default() }]
+    })())
     }
     fn vtab_module(&self, name: &str, _lazy: bool) -> Option<VtabModule> {
         ["vtx", "vtbad"].iter().find(|m| m.eq_ignore_ascii_case(name)).map(|m| VtabModule {

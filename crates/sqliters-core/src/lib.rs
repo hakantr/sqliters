@@ -2936,15 +2936,10 @@ impl ConnectionInner {
     /// `sqlite3InitOne()` (prepare.c:392-402): the rows of `SELECT*FROM"%w".sqlite_master ORDER BY
     /// rowid` of database `i_db`, read from its schema table b-tree in a read transaction of its
     /// own when none is open (`openedTransaction`, prepare.c:360-368). `None`: the database has
-    /// no b-tree yet, or the read failed (the load that gates the schema has reported the error).
-    pub(crate) fn c_read_schema_rows(&mut self, i_db: usize) -> Option<crate::db_set::LoadRows> {
-        self.c_read_schema_rows_res(i_db).ok().flatten()
-    }
-
-    /// [`Self::c_read_schema_rows`] with the error of opening the read transaction
+    /// no b-tree yet. The error is the load's: the error of opening the read transaction
     /// (`sqlite3BtreeBeginTrans()` of prepare.c:362: the busy handler ran, a hot journal was
-    /// rolled back ...).
-    pub(crate) fn c_read_schema_rows_res(&mut self, i_db: usize) -> Result<Option<crate::db_set::LoadRows>> {
+    /// rolled back ...) or of the scan (`rc = sqlite3_exec(...)`, prepare.c:392-410).
+    pub(crate) fn c_read_schema_rows(&mut self, i_db: usize) -> Result<Option<crate::db_set::LoadRows>> {
         let Some(slot) = self.db_set.slots_mut().get_mut(i_db) else { return Ok(None) };
         let Some(bt) = slot.btree.as_mut() else { return Ok(None) };
         let opened = bt.transaction_state() == TransactionState::Open;
@@ -2958,7 +2953,7 @@ impl ConnectionInner {
         if opened {
             let _ = bt.end_read_if_unused();
         }
-        let Ok(mut rows) = rows else { return Ok(None) };
+        let mut rows = rows?;
         // SQLITE_TESTCTRL_IMPOSTER: a table C links into its schema in memory only
         // (sqlite3EndTable() with db->init.busy); it is no row of the schema table
         for t in slot.schema.tables.iter().filter(|t| t.imposter != 0) {
@@ -3155,7 +3150,7 @@ impl ConnectionInner {
             return Ok(());
         }
         let mx_page = bt.pager().page_count();
-        let Some(rows) = self.c_read_schema_rows_res(idx)? else { return Ok(()) };
+        let Some(rows) = self.c_read_schema_rows(idx)? else { return Ok(()) };
         // (the load also loads the schemas of the other databases that are not: prepare.c:472-495)
         self.c_read_pending_schema_rows()?;
         // (prepare.c:104: the callback sets DBFLAG_EncodingFixed on entry, whatever becomes of the row)
@@ -3186,7 +3181,7 @@ impl ConnectionInner {
             if self.db_set.slots()[idx].c_has_schema_rows() {
                 continue;
             }
-            match self.c_read_schema_rows_res(idx) {
+            match self.c_read_schema_rows(idx) {
                 Ok(Some(rows)) => {
                     if let Some(slot) = self.db_set.slots_mut().get_mut(idx) {
                         slot.c_store_schema_rows(rows);

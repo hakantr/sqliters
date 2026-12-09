@@ -1350,8 +1350,8 @@ pub trait Host {
     /// The rows of `sqlite_schema` of database `i_db` in rowid order ("SELECT*FROM
     /// sqlite_schema ORDER BY rowid" of `sqlite3InitOne()`): the generator builds its schema
     /// objects from the SQL text of these rows exactly as `sqlite3InitCallback()` does.
-    fn schema_rows(&self, _i_db: usize) -> Vec<crate::build_tab::SchemaRow> {
-        Vec::new()
+    fn schema_rows(&self, _i_db: usize) -> Result<Vec<crate::build_tab::SchemaRow>, crate::build_tab::SchemaReadError> {
+        Ok(Vec::new())
     }
     /// The rows of `sqlite_stat1` of database `i_db` (tbl, idx, stat) in the order C reads
     /// them ("SELECT tbl,idx,stat FROM sqlite_stat1" of `sqlite3AnalysisLoad()`).
@@ -1376,6 +1376,9 @@ pub trait Host {
     }
     /// Keeps the schema objects of a generator run for the next one.
     fn keep_schema_cache(&self, _cache: Box<SchemaCache>) {}
+    /// `sqlite3InitCallback()` ran for a schema row (prepare.c:104: the connection's
+    /// `DBFLAG_EncodingFixed` is set at the first row, a load that fails later included).
+    fn note_init_callback(&self) {}
     /// Where database `i_db`'s schema stands now: C's schema of a database lives as long as it
     /// is attached and until `sqlite3SchemaClear()` (a new generation); `None` when the host
     /// keeps none.
@@ -1754,6 +1757,10 @@ pub struct Parse<'a> {
     pub schema_cache_key: Option<u64>,
     /// A schema was loaded by this run (`sqlite3InitOne()`), not taken from the kept objects
     pub schema_loaded_here: bool,
+    /// `sqlite3InitOne()` failed reading the schema table (prepare.c:392-410): `rc` and no zErrMsg.
+    pub init_read_err: bool,
+    /// `InitData.rc` and `*pzErrMsg` of a plain load whose row failed (prepare.c:151-158).
+    pub init_load_err: Option<(i32, Option<String>)>,
     /// The lengths of the arenas where the schema objects end (after the last schema load or
     /// change applied): what follows belongs to the statement and is not kept
     pub schema_arena_lens: Option<[usize; 14]>,
@@ -1966,6 +1973,8 @@ impl<'a> Parse<'a> {
             init_imposter_readonly: false,
             schema_cache_key: None,
             schema_loaded_here: false,
+            init_read_err: false,
+            init_load_err: None,
             schema_arena_lens: None,
             init_az: [String::new(), String::new(), String::new()],
             init_fail: None,
