@@ -500,6 +500,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_intarray_create", "sqlite3_intarray_create"),
     ("sqlite3_intarray_bind", "sqlite3_intarray_bind"),
     ("vfs_unregister_all", "vfs_unregister_all"),
+    ("sqlite3_register_cksumvfs", "sqlite3_register_cksumvfs"),
+    ("sqlite3_unregister_cksumvfs", "sqlite3_unregister_cksumvfs"),
     ("vfs_reregister_all", "vfs_reregister_all"),
     ("sqlite3_prepare_tkt3134", "sqlite3_prepare_tkt3134"),
     ("file_control_test", "file_control_test"),
@@ -4625,6 +4627,18 @@ fn dispatch_host_builtin(
         }
         // test1.c:6893 vfs_unregister_all: "apVfs[i] = sqlite3_vfs_find(0); if( apVfs[i]==0 )
         // break; sqlite3_vfs_unregister(apVfs[i]);" at most ArraySize(apVfs)==20 times
+        // test1.c:9103,9124 test_register_cksumvfs / test_unregister_cksumvfs
+        "sqlite3_register_cksumvfs" | "sqlite3_unregister_cksumvfs" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name}\"")));
+            }
+            let rc = if invoked_name == "sqlite3_register_cksumvfs" {
+                sqliters_core::misc_ext::cksumvfs::sqlite3_register_cksumvfs()
+            } else {
+                sqliters_core::misc_ext::cksumvfs::sqlite3_unregister_cksumvfs()
+            };
+            Ok(sqlite_err_name(rc).to_owned())
+        }
         "vfs_unregister_all" => {
             let mut h = host.borrow_mut();
             h.saved_vfs.clear();

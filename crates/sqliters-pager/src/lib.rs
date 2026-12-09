@@ -1939,7 +1939,11 @@ impl Pager {
         {
             return false;
         }
-        true
+        // pager.c:819-823 (case 2): a file that does not take sub-page reads has its overflow
+        // pages read through the page cache
+        self.file
+            .as_ref()
+            .is_some_and(|f| f.device_characteristics() & sqliters_vfs::IOCAP_SUBPAGE_READ != 0)
     }
 
     /// Read an overflow page prefix when direct_overflow_read_ok permits it.
