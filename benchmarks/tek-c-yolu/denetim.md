@@ -583,3 +583,9 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
   - Ajanın koşusunda geçen savepoint4 3728 ve tkt-fc62af4523 6/6, koordinatör koşusunda koord-r51 ile aynı (3440, 4/6): bu iki dosya koşudan koşuya değişiyor.
   - `cargo test` 61, d29 adları. CLI d29 ile aynı.
 - Birleştirildi (`69f78fe`, çakışmasız).
+
+### Birleştirme doğrulaması: `ref-e524460` R58 (`15a61e1e`, yeni referans `e524460b`)
+
+- Ajanın koşusu: tam takım; d30'a göre tek fark fts3rnd zaman aşımıydı, tek başına d30 ile aynı. backup_ioerr 81376. `cargo test` 61. CLI d30 ile aynı.
+- Koordinatörün doğrulaması (koord-r58, ikililer `r58-15a61e1`, `sqliters-ref`'te): d30'da 60 s'den kısa süren 1463 dosya d30 ile aynı (iyi 0, kötü 0); `cargo test` 61, d30 adları; CLI d30 ile aynı. Port edilen üç trunk değişikliği test paketinde gözlenebilir bir sayı değiştirmedi: yeni C testleri d30'da zaten geçiyordu, misc005.sql 3550 şema yükleyici kısmını bekliyor.
+- Birleştirildi (`060e3b2`). Aynı gün ana ağacın `sqlite/`'i `e524460b`'ye geçti; eski ikililer `target/sqlite-ref-2da5f515/`, eski C tabanı `taban-c-2da5f515*`.

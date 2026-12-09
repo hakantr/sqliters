@@ -244,10 +244,19 @@ Değişen satır sayısıyla `src/` dosyaları:
     - `--rbu` configure bayrağı (95b400a).
   - **Geçerli değil:** a61a2b0, ad9465d (uyarılar); f83cc78 (OMIT_CTES/OMIT_FLOATING_POINT derlemeleri; o seçenekler port'ta feature değil); b697ee7, 6d2324c (test düzenlemeleri, yeni testler koşuyla gelir).
   - **Durum (R20, birleştirme `271889f`):** çekirdek 64c6b83, fd27955, 0d8421c (5d539c2); f287777 port'ta vardı (10MB `debug_assert` eklendi); CLI c81af0a (da17095); FTS5 8f1b2bc ve recover 502f757 (ad0a8d0); 18fddd4 geçerli değil (fts5_hash'in `nAlloc` payı Rust'ta gözlenmiyor); 4682786 ve e48c8ca özellik gelince (`.expert` ve zipfile port'ta yok, K-01). values, insert4, shell2 ve hook-14.x C ile eşit; hook'ta kalan 3.x ve 5.2.1 Y-13 işiydi (R23, 2c770c75).
-- [ ] **F2.15 Trunk `2da5f515` → `e524460b` (18 commit, 2026-12-08 07:46-20:10 UTC, d30 öncesi).** Referans `sqliters-ref` worktree'sinde kuruldu: ayrı bir `sqlite/` worktree'si ve yeni C ikilileri; kaynak kimliği `3cd28ff`.
-  - Tablo ve port R58'de: `ref-e524460` dalı, `docs/devir/ref-e524460.md`.
-  - C'de değişen dosyalar: sessionnoact 31 → 41, json101 281 → 295, pcache2 6 → 7, substr 99 → 106, misc005.sql 118 → 120. Diğer farklar C'nin rastgele sayı oynaması: fts5fault1/2, rtree3, crash, recoverfault/2, sortfault, fts5bigtok.
-  - d30'da port: sessionnoact 41 = C, json101 295 = C; pcache2 6/7, substr 103/106, misc005.sql 2 hata.
+- [x] **F2.15 Trunk `2da5f515` → `e524460b` (18 commit, 2026-12-08 07:46-20:10 UTC, d30 öncesi).** Referans önce `sqliters-ref` worktree'sinde kuruldu, d30 orada koşuldu; ana ağaç 2026-12-09'da geçti. Tablo R58'de: `docs/devir/ref-e524460.md`. Birleştirme `060e3b2`.
+  - **Port'ta var (2):**
+    - 64d7554 pcache1Rekey `iMaxKey`: port'un `rekey_balance`'ı geçici anahtarla `max_cached_pgno`'ya dokunmuyor.
+    - cd088ea substr: sonuç aynı; substr.test 103/106, C 106. substr-7.1-7.3 eskiden de düşüyor.
+  - **Port edildi (3):**
+    - e628951 `sqlite3CreateIndex` icat edilen autoindex adını denetler (build.c:4259-4270, `31c81d34`). Şema yükleyici kısmı tek şema deposu işine kaldı: misc005.sql testcase 3550, C "index sqlite_autoindex_comtax_10 already exists", port "no such table".
+    - f8cf1de FKNOACTION deyimleri bayatlatmıyor, `fkActionTrigger` OE_None'da 0 döner (fkey.c:1408-1420, `7189df6e`).
+    - 72832aa Tcl `regexp` bilinmeyen anahtarı Tcl 8.6 gibi reddeder (`729d8db1`).
+  - **Özellik gelince (1):** dc5ef77 vec1 OOB (F4.10, port'ta vec1 yok).
+  - **Geçerli değil (12):**
+    - performans; gözlenebilir sonuç aynı, C satırlarıyla gösterildi: e29d448, 26f2c75, b9f1efe, f95832f, ff8c3cc, 38e34e9, 72f5e7b, d0f9199, e524460;
+    - yalnız test ya da derleme: 86b64a7, 6b4ea0a, 994d594.
+  - **Doğrulama:** koord-r58 (1463 dosya) d30 ile aynı.
 - [x] **F2.14 Trunk `65ceee7c` → `2da5f515` (2 commit, 2026-12-08, d28 öncesi).** Sınıflar: port'ta var / port edilecek / özellik gelince / geçerli değil.
   - 40ef503 `.recover`: ASCII dışı tanımlayıcılar kesilmiyor (sqlite3recover.c:1288/1354, [bugs:f1c42bd98f]); VERSION 3.56.0; misc001.sql'e yeni CLI betiği. Sürüm dizeleri koordinatör tarafından güncellendi (ff882549, d0502c4b). Recover: port'ta var (`misc_ext/recover.rs` baytı `u8` karşılaştırıyor; R43 fe0c195e yorum ekledi); misc001 testcase 415 C ile aynı.
   - 2da5f51 OP_Column'da küçültme ve hız ayarı (vdbe.c): geçerli değil. R43: başlık döngüsünün iki çıkış koşulu ayrı denetleniyor ama koşul aynı; `t = aType[p2]` hep atanıyor (eskiden yalnız `nHdrParsed>p2` iken okunuyordu, değer aynı); `aOffset += p2` ve yerel `z` boyut ve hız ayarı. SQLITE_CORRUPT yolları, hata dönüşleri ve ilerleme sayacı değişmedi (Faz 7 notu).
