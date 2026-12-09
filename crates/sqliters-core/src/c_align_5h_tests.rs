@@ -145,9 +145,9 @@ fn b_functions() {
         ],
     );
     let want: &[&str] = &[
-        "'NEW'|'he'|'ll'|'el'|X'0203'|NULL",
+        "'NEW'|'he'|'ll'|'el'|X'0203'|X''",
         "1|3132|61|X'10'|X''|1|'A'",
-        "0|0|1|0.0|1|12.0|1.0|3.0",
+        "0|0|1||0|12.0|1.0|3.0",
         "a1|a-1|aAé|unistr('a\\u000ab')|3|1",
         "ERR: wrong number of arguments to function concat()",
         "ERR: ESCAPE expression must be a single character",

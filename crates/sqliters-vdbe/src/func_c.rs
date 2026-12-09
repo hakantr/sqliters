@@ -1292,8 +1292,9 @@ mod tests {
         );
         assert_eq!(call("MAX", &[i(0), Value::Real(0.0)]), i(0));
         assert_eq!(call("LN", &[i(0)]), Value::Null);
-        assert_eq!(call("LOG", &[i(255), t("+1 day")]), Value::Real(0.0));
-        assert_eq!(call("LOG", &[Value::Real(0.5), i(9)]), Value::Null);
+        // (18347d8: the type of the second argument is checked; log(0.5,9) is log(9)/log(0.5))
+        assert_eq!(call("LOG", &[i(255), t("+1 day")]), Value::Null);
+        assert_eq!(call("LOG", &[Value::Real(0.5), i(9)]), Value::Real(-3.1699250014423126));
         assert_eq!(
             call("ROUND", &[t(" 12 "), Value::Real(1e16)]),
             Value::Real(12.0)
