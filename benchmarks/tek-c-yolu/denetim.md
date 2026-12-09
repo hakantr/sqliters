@@ -589,3 +589,27 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 - Ajanın koşusu: tam takım; d30'a göre tek fark fts3rnd zaman aşımıydı, tek başına d30 ile aynı. backup_ioerr 81376. `cargo test` 61. CLI d30 ile aynı.
 - Koordinatörün doğrulaması (koord-r58, ikililer `r58-15a61e1`, `sqliters-ref`'te): d30'da 60 s'den kısa süren 1463 dosya d30 ile aynı (iyi 0, kötü 0); `cargo test` 61, d30 adları; CLI d30 ile aynı. Port edilen üç trunk değişikliği test paketinde gözlenebilir bir sayı değiştirmedi: yeni C testleri d30'da zaten geçiyordu, misc005.sql 3550 şema yükleyici kısmını bekliyor.
 - Birleştirildi (`060e3b2`). Aynı gün ana ağacın `sqlite/`'i `e524460b`'ye geçti; eski ikililer `target/sqlite-ref-2da5f515/`, eski C tabanı `taban-c-2da5f515*`.
+
+### Taban koşusu koord-t1 (`4855fb9`, referans `e524460b`)
+
+- `tek-c-yolu` = d30 kodu + R55/R56 + R58; ikililer `t1-4855fb9`. Tam Tcl: JOBS=5, TIMEOUT=3000; backup_ioerr tek başına, TIMEOUT=10800.
+- Sonuç: eşit 1292, sapma 2, kapsam eksik 82, fark 168; 1126 dosya C ile tam eşit.
+- d30'a göre yalnız R56'nın beklenen farkları:
+  - misc7 1137/1140 → 1092/1092 geçiyor;
+  - ioerr2 2541 → 2568;
+  - walfault 2102 → 2063, walfault2 304 → 292, pagerfault 10483 → 10476.
+- CLI d30 ile aynı.
+- Ajanların karşılaştırma tabanı.
+
+### R59 birleştirmesi (`dee94f9`, yetenek `cb6d68eb`)
+
+- Koordinatör doğrulaması koord-r59: ikililer `r59-cb6d68e`; tam Tcl JOBS=5, TIMEOUT=3000; backup_ioerr tek başına; CLI; `cargo test --workspace`.
+- Sonuç: eşit 1297, sapma 2, kapsam eksik 82, fark 163; 1131 dosya C ile tam eşit (koord-t1: 1126).
+- koord-t1'e göre iyileşen:
+  - winrange script-error 27 → 329/329;
+  - merge1 8 → 16/16, filectrl 0 → 6/6, intarray 1 → 10/10, e_select 630 → 631/631;
+  - capi3 240 → 242/248, types3 6 → 17/18;
+  - fuzz3 script-error 2 → 44842/45002, dbpagefault script-error 60 → 131/140.
+
+  fuzz3 ve dbpagefault'ta betik hatası kalktı. Koşmaya başlayan alt testlerin bir kısmı düşüyor, bu yüzden araç bu ikisini "worse" sayıyor; geçen sayısı arttı.
+- Kötüleşen dosya yok. CLI koord-t1 ile aynı. `cargo test` 61 hata, d30 ile aynı adlar.
