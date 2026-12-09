@@ -153,3 +153,56 @@ fn regexp_quantifier_after_quantifier() {
         assert_eq!(got, vec![want.to_string()], "{re} on {text}");
     }
 }
+
+/// ca41026, e82aba8, 4739a1f (vdbeapi.c:1745-1765, 1883-1902, vdbeaux.c sqlite3VdbeReprepareOnBind):
+/// the reprepare-on-bind flags live per parameter (Mem.uTemp), so parameters above 31 behave like
+/// the others, a binding is compared with the value the statement was prepared with and a
+/// small-integer parameter expires the statement only on a change to or from 0/1 (reprepare.test 1.5-1.7).
+#[test]
+fn reprepare_on_bind_per_parameter_flags() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t1(id INTEGER PRIMARY KEY, nm); INSERT INTO t1 VALUES(1,'a'),(2,'b'),(5,'c');")
+        .unwrap();
+    // Run one step sequence, returning the reprepare counter after each binding sequence.
+    fn run(conn: &Connection, sql: &str, seq: &[&[(usize, Option<i64>)]]) -> Vec<u32> {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let mut out = Vec::new();
+        for binds in seq {
+            let before = stmt.c_reprepare_status().0;
+            for (i, v) in *binds {
+                match v {
+                    Some(v) => stmt.bind(*i, *v).unwrap(),
+                    None => stmt.bind(*i, Value::Null).unwrap(),
+                };
+            }
+            while let sqliters::StepResult::Row(_) = stmt.step().unwrap() {}
+            stmt.reset().unwrap();
+            out.push(stmt.c_reprepare_status().0 - before);
+        }
+        out
+    }
+    // Equality on a rowid-like column: small-integer (0/1) transitions only.
+    let sql = "SELECT a.nm, b.nm FROM t1 a, t1 b WHERE a.id=?40 AND b.id=a.id";
+    assert_eq!(
+        run(&conn, sql, &[&[(40, Some(5))], &[(40, Some(5))], &[(40, Some(6))], &[(40, Some(1))], &[(40, Some(0))]]),
+        vec![0, 0, 0, 1, 0]
+    );
+    // LIMIT ?33 reprepares on any change, and does not disturb parameter 34.
+    let sql = "SELECT a.nm FROM t1 a, t1 b WHERE a.id=?34 AND b.id=a.id LIMIT ?33";
+    assert_eq!(
+        run(&conn, sql, &[&[(33, Some(10))], &[(34, Some(5))], &[(34, Some(6))], &[(33, Some(10))], &[(33, Some(11))], &[(34, Some(7))]]),
+        vec![1, 0, 0, 0, 1, 0]
+    );
+    // sqlite3_clear_bindings() followed by the same value does not reprepare more than once.
+    let sql = "SELECT a.nm, b.nm FROM t1 a, t1 b WHERE a.id=?1 AND b.id=a.id";
+    let mut stmt = conn.prepare(sql).unwrap();
+    stmt.bind(1, 1i64).unwrap();
+    while let sqliters::StepResult::Row(_) = stmt.step().unwrap() {}
+    stmt.reset().unwrap();
+    let after_first = stmt.c_reprepare_status().0;
+    stmt.clear_bindings().unwrap();
+    stmt.bind(1, 1i64).unwrap();
+    while let sqliters::StepResult::Row(_) = stmt.step().unwrap() {}
+    stmt.reset().unwrap();
+    assert_eq!(stmt.c_reprepare_status().0, after_first);
+}
