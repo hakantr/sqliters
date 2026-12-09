@@ -361,3 +361,23 @@ Her sey commit'li. Calisan surec yok (ref-y-t7 tam kosu bitti).
 10. badutf (9/36), tkt-3fe897352e: SQL/sonuc metninde gecersiz UTF-8 (Value::Text = String). Tasarim siniri.
 11. window1-80.4, 81.1 (d30'da da): `misuse of aggregate: MIN()`, `json_group_object()` (window). Bu turda dokunulmadi.
 12. types3-1.6: bytearray + string rep baglama modeli.
+
+# Tur 8 (R65, Y-66 test duzeneginin kalanlari)
+
+Baslangic d5324c57, referans C 01d2ef3c.
+
+## 1. Yapilanlar (C -> once -> sonra)
+- 6014923d walroshm: xShmMap READONLY donunce WAL_SHM_RDONLY (wal.c walIndexPageRealloc/walIndexReadHdr). walroshm 12/12 (C 12).
+- c0294ea8 Surec capinda VFS kayit defteri (`crates/sqliters-vfs/src/registry.rs`, os.c:373-456); harness'in `named_vfs`/`vfs_order`'i kalkti; uri `vfs=` ve `ATTACH ... vfs=` kayit defterinden bulur; ATTACH bayraklari db->openFlags'ten (URI mode=ro'dan degil). uri 71/122 -> 116/116 (C 122: eksik 6 shared_cache blogu, paylasim alani). walvfs 34/34.
+- df3a2ab3 cksumvfs (`crates/sqliters-vfs/src/cksumvfs.rs`, `misc_ext/cksumvfs.rs`, feature `cksumvfs`/`ext-cksumvfs`), unix dosyalari IOCAP_SUBPAGE_READ bildirir, dogrudan tasma okumasi onu ister (pager.c:819-823). cksumvfs 10/12 -> 14/14 (C 14).
+- 29796629 sqlite3_db_status: LOOKASIDE_*, SCHEMA_USED, STMT_USED liste doner (0, bellek-bayt). dbstatus 2/153 (betik hatasi) -> 143/145.
+
+## 2. Su anki durum
+Calisma agaci temiz (yalniz yerel tools/c-ref run-one/run-all/report.py degisikligi, commit edilmez). Hedefli vfs/uri/wal/pager/journal/memdb/attach/... toplu kosusu `target/c-ref-runs/r65-vfs2` (dondurulmus ikili) ile yapildi; sonuc ayrica degerlendirilmeli (taban-c, koord-r61 ile cmp.py).
+
+## 3. Kalan isler (oncelik sirasiyla)
+1. swarmvtab, swarmvtab2/3, swarmvtabfault (~1570 alt test): `sqliters-core/src/misc_ext/unionvtab.rs`'e unionvtab.c:210-1383 (bSwarm, unionConfigureVtab, unionOpenDatabase, closable listesi, fetch/openclose UDF) eklenecek. Sanal tablo her kaynak icin ayri `Connection` acar (open_with_vfs, attach degil); `SELECT "%w"(?)` hazirlamak icin VTabHostContext::query_sql kullanilabilir. Baslanmadi.
+2. dbstatus-5.4/5.5.1: STMTSTATUS_MEMUSED (op 99) core `stmt_status` 0 doner; gercek bayt olcumu yoksa bellek-bayt sapmasi olarak kaydedilmeli. Alt test sayisi 145 vs C 153 farki arastirilmali.
+3. dbpagefault-2-*: `apply_journal_mode_on_slot` sayfa 1'i okuyor (C OP_JournalMode okumaz); denendi, kapanmadi.
+4. mutex1, mutex2 (install_mutex_counters, read_mutex_counters), tkt2565 (sqlite3_config_alt_pcache): harness komutlari ve mutex/pcache katmani yok.
+5. types3-1.6 (Tcl bytearray tip izleme), walshared ve wal4 (koord ile ayni, onceden var).
