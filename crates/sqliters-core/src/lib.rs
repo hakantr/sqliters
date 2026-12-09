@@ -3013,6 +3013,14 @@ impl ConnectionInner {
                     let bt = slot.btree.as_mut().unwrap();
                     self.busy_policy.retry_btree(bt, |b| b.begin_read())?;
                 }
+                // (the load of C's schema reads the schema table in this transaction too,
+                // prepare.c:360-417: one read transaction for the load)
+                if !rows_kept
+                    && self.db_set.c_rows_wanted(idx)
+                    && let Ok(Some(rows)) = self.c_read_schema_rows(idx, false)
+                {
+                    self.db_set.slots_mut()[idx].c_store_schema_rows(rows);
+                }
                 let can_end = !rows_kept && !self.in_user_btree_tx
                     && self.activity.has_no_active_tx()
                     && !self.activity.has_active_tx_on_instance(inst_id);
