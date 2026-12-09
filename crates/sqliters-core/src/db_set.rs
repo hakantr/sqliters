@@ -364,6 +364,9 @@ pub struct DatabaseSet {
     legacy_file_format: bool,
     /// SQLITE_OPEN_NOFOLLOW in the connection's open flags (db->openFlags), used by ATTACH.
     pub(crate) open_nofollow: bool,
+    /// SQLITE_OPEN_READONLY in `db->openFlags` (set in openDatabase before sqlite3ParseUri, so a
+    /// `mode=ro` of the main database's URI does not reach it): what ATTACH starts from.
+    pub(crate) open_readonly: bool,
     /// `db->openFlags & (SQLITE_OPEN_SHAREDCACHE|SQLITE_OPEN_PRIVATECACHE)` (main.c:3622):
     /// what ATTACH starts its flags from (attach.c:203).
     pub(crate) open_cache_flags: u32,
@@ -577,6 +580,7 @@ impl DatabaseSet {
             no_ckpt_on_close: false,
             legacy_file_format: false,
             open_nofollow: false,
+            open_readonly: false,
             open_cache_flags: 0,
             reset_database: false,
             imposter: None,

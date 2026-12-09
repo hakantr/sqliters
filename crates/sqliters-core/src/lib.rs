@@ -4571,6 +4571,10 @@ impl Connection {
             session.inner_mut().db_set.open_cache_flags = apply_shared_cache_default(flags).0
                 & (OpenFlags::SHAREDCACHE.0 | OpenFlags::PRIVATECACHE.0);
         }
+        if flags.contains(OpenFlags::READONLY) {
+            // (db->openFlags keeps SQLITE_OPEN_READONLY for ATTACH, main.c:3392)
+            conn.shared.enter()?.inner_mut().db_set.open_readonly = true;
+        }
         if flags.contains(OpenFlags::NOFOLLOW) {
             // (db->openFlags keeps SQLITE_OPEN_NOFOLLOW for ATTACH)
             let mut session = conn.shared.enter()?;

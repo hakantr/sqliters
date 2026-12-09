@@ -889,7 +889,7 @@ impl Wal {
                 if unchanged {
                     return Err(SqliteError::with_extended(
                         extended::SQLITE_READONLY_CANTINIT,
-                        "no usable WAL read-mark slot available",
+                        ErrorCode::ReadOnly.as_str(),
                     ));
                 }
             }
@@ -1026,7 +1026,7 @@ impl Wal {
                 }
                 ReadonlyHeaderProbe::ReadonlyRecovery => Err(SqliteError::with_extended(
                     extended::SQLITE_READONLY_RECOVERY,
-                    "cannot recover WAL-index on read-only shared memory",
+                    ErrorCode::ReadOnly.as_str(),
                 )),
                 ReadonlyHeaderProbe::WriterActiveRetry => Ok((TryBeginOutcome::Retry, None)),
                 ReadonlyHeaderProbe::BusyRecovery => Err(SqliteError::with_extended(
