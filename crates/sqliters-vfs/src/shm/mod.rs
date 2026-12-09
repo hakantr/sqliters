@@ -1572,44 +1572,65 @@ impl WalShm {
         new_salt1: u32,
     ) -> Result<Option<WalIndexHeaderData>> {
         let conn_id = self.verify_writer_access()?;
-        let mut locked_readers: Vec<u8> = Vec::with_capacity(4);
-        for slot in 1..(WAL_NREADER as u8) {
-            let idx = wal_read_lock_slot(slot).unwrap();
-            match self.backend.lock_slot(conn_id, idx, ShmLockKind::Exclusive) {
-                Ok(()) => locked_readers.push(idx),
-                Err(err) => {
-                    for &held_idx in locked_readers.iter().rev() {
-                        let _ = self
-                            .backend
-                            .unlock_slot(conn_id, held_idx, ShmLockKind::Exclusive);
-                    }
-                    if err.code == ErrorCode::Busy {
-                        return Ok(None);
-                    }
-                    return Err(err);
-                }
+        // walLockExclusive(pWal, WAL_READ_LOCK(1), WAL_NREADER-1) (wal.c:3991): one call
+        if let Err(err) = self.lock_positive_readers_exclusive(conn_id) {
+            if err.code == ErrorCode::Busy {
+                return Ok(None);
             }
+            return Err(err);
         }
 
         let write_res = self.write_restarted_header_and_marks_internal(base_header, new_salt1);
 
-        let mut unlock_err: Option<SqliteError> = None;
-        for &held_idx in locked_readers.iter().rev() {
-            if let Err(e) = self
-                .backend
-                .unlock_slot(conn_id, held_idx, ShmLockKind::Exclusive)
-                && unlock_err.is_none()
-            {
-                unlock_err = Some(e);
-            }
-        }
-        if let Some(e) = unlock_err {
+        // walUnlockExclusive(pWal, WAL_READ_LOCK(1), WAL_NREADER-1) (wal.c:4003): one call
+        if let Err(e) = self.unlock_positive_readers_exclusive(conn_id) {
             self.poison_connection(format!(
                 "failed to release WAL_READ_LOCK(1..=4) after try_reset_header: {e}"
             ));
             return Err(e);
         }
         write_res.map(Some)
+    }
+
+    /// `walLockExclusive(pWal, WAL_READ_LOCK(1), WAL_NREADER-1)`: the four reader locks as ONE
+    /// xShmLock range (os_unix.c unixShmLock n>1). A backend without range locks takes them one
+    /// by one and gives back what it took when one fails.
+    pub(crate) fn lock_positive_readers_exclusive(&self, conn_id: u64) -> Result<()> {
+        let first = wal_read_lock_slot(1).unwrap();
+        let end = WAL_READ_LOCK_BASE + WAL_NREADER as u8;
+        if self.backend.supports_atomic_range_locks() {
+            return self.backend.update_exclusive_range(conn_id, first..end, true);
+        }
+        let mut locked: Vec<u8> = Vec::with_capacity(4);
+        for idx in first..end {
+            if let Err(err) = self.backend.lock_slot(conn_id, idx, ShmLockKind::Exclusive) {
+                for &held in locked.iter().rev() {
+                    let _ = self.backend.unlock_slot(conn_id, held, ShmLockKind::Exclusive);
+                }
+                return Err(err);
+            }
+            locked.push(idx);
+        }
+        Ok(())
+    }
+
+    /// `walUnlockExclusive(pWal, WAL_READ_LOCK(1), WAL_NREADER-1)`: the matching single range
+    /// release; the first error is returned after every slot was tried.
+    pub(crate) fn unlock_positive_readers_exclusive(&self, conn_id: u64) -> Result<()> {
+        let first = wal_read_lock_slot(1).unwrap();
+        let end = WAL_READ_LOCK_BASE + WAL_NREADER as u8;
+        if self.backend.supports_atomic_range_locks() {
+            return self.backend.update_exclusive_range(conn_id, first..end, false);
+        }
+        let mut first_err: Option<SqliteError> = None;
+        for idx in (first..end).rev() {
+            if let Err(e) = self.backend.unlock_slot(conn_id, idx, ShmLockKind::Exclusive)
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     pub(crate) fn lock_slot_with_busy_internal(
@@ -1635,6 +1656,47 @@ impl WalShm {
                 Err(other) => return Err(other),
             }
         }
+    }
+
+    /// `walBusyLock(pWal, xBusy, pBusyArg, WAL_READ_LOCK(1), WAL_NREADER-1)` (wal.c:2455): the
+    /// range is retried as one xShmLock call while the busy handler asks for it; the lock state
+    /// records the four slots on success.
+    pub(crate) fn lock_positive_readers_with_busy_internal(
+        &self,
+        mut busy_handler: Option<&mut dyn FnMut(u32) -> bool>,
+    ) -> Result<()> {
+        let conn_id = self.ensure_open_and_healthy()?;
+        let mut n_retry = 0u32;
+        loop {
+            match self.lock_positive_readers_exclusive(conn_id) {
+                Ok(()) => break,
+                Err(err) if err.code == ErrorCode::Busy => {
+                    let Some(handler) = busy_handler.as_mut() else { return Err(err) };
+                    if !handler(n_retry) {
+                        return Err(err);
+                    }
+                    n_retry = n_retry.saturating_add(1);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        let mut st = self.lock_state_guard()?;
+        for slot in 1..(WAL_NREADER as u8) {
+            st.record_lock(wal_read_lock_slot(slot).unwrap(), ShmLockKind::Exclusive);
+        }
+        Ok(())
+    }
+
+    /// `walUnlockExclusive(pWal, WAL_READ_LOCK(1), WAL_NREADER-1)` (wal.c:2474) with the lock
+    /// state updated.
+    pub(crate) fn unlock_positive_readers_internal(&self) -> Result<()> {
+        let conn_id = self.ensure_open_and_healthy()?;
+        let res = self.unlock_positive_readers_exclusive(conn_id);
+        let mut st = self.lock_state_guard()?;
+        for slot in 1..(WAL_NREADER as u8) {
+            st.record_unlock(wal_read_lock_slot(slot).unwrap(), ShmLockKind::Exclusive);
+        }
+        res
     }
 
     pub(crate) fn lock_additional_exclusive_with_busy_internal(
@@ -2142,34 +2204,13 @@ impl WalShm {
             });
         }
 
-        // Acquire `EXCLUSIVE WAL_READ_LOCK(1..=4)` to ensure no active WAL readers remain.
-        let mut locked_readers: Vec<u8> = Vec::with_capacity(4);
-        for slot in 1..(WAL_NREADER as u8) {
-            let idx = wal_read_lock_slot(slot).unwrap();
-            if let Err(err) = self.backend.lock_slot(conn_id, idx, ShmLockKind::Exclusive) {
-                for &held_idx in locked_readers.iter().rev() {
-                    let _ = self
-                        .backend
-                        .unlock_slot(conn_id, held_idx, ShmLockKind::Exclusive);
-                }
-                return Err(err);
-            }
-            locked_readers.push(idx);
-        }
+        // Acquire `EXCLUSIVE WAL_READ_LOCK(1..=4)` to ensure no active WAL readers remain
+        // (walLockExclusive(pWal, WAL_READ_LOCK(1), WAL_NREADER-1): one call).
+        self.lock_positive_readers_exclusive(conn_id)?;
 
         let write_res = self.write_restarted_header_and_marks_internal(base_header, new_salt1);
 
-        let mut unlock_err: Option<SqliteError> = None;
-        for &held_idx in locked_readers.iter().rev() {
-            if let Err(e) = self
-                .backend
-                .unlock_slot(conn_id, held_idx, ShmLockKind::Exclusive)
-                && unlock_err.is_none()
-            {
-                unlock_err = Some(e);
-            }
-        }
-        if let Some(e) = unlock_err {
+        if let Err(e) = self.unlock_positive_readers_exclusive(conn_id) {
             self.poison_connection(format!(
                 "failed to release WAL_READ_LOCK(1..=4) after restart_header: {e}"
             ));

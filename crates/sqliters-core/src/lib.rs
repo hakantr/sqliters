@@ -7142,6 +7142,25 @@ impl Connection {
         Ok(())
     }
 
+    /// `sqlite3_create_collation(db, zName, eTextRep, ..)` with the numeric `eTextRep` of the C
+    /// API: main.c:2928-2937 (`createCollation`) maps SQLITE_UTF16 and SQLITE_UTF16_ALIGNED to
+    /// the native order and answers "SQLITE_MISUSE_BKPT" for anything outside UTF8..UTF16BE.
+    pub fn create_collation_text_rep(
+        &self,
+        name: &str,
+        text_rep: i32,
+        cmp: Option<execution_context::CollationFn>,
+    ) -> Result<()> {
+        let enc2 = if text_rep == 4 || text_rep == 8 { 2 } else { text_rep };
+        let encoding = match enc2 {
+            1 => TextEncoding::Utf8,
+            2 => TextEncoding::Utf16Le,
+            3 => TextEncoding::Utf16Be,
+            _ => return Err(SqliteError::misuse("bad parameter or other API misuse")),
+        };
+        self.create_collation_for_encoding(name, encoding, cmp)
+    }
+
     /// `sqlite3_create_collation_v2()` for one text encoding (`None` clears that encoding's
     /// function): comparisons use the function of the database encoding when there is one.
     pub fn create_collation_for_encoding(

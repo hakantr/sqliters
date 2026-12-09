@@ -238,3 +238,90 @@ Dogrulama (ref-y-full4, d29 ile karsilastirma, fts5aa duzeltmesinden ONCE kosuld
    simule I/O okumasi). Ayrica xShmLock: port 120,121,122'yi ayri cagirir, C 121-122'yi tek aralik (walLockExclusive n=2).
 2. misc7 C'ye gore 57 alt test eksik (c_realloc_test, c_collation_test komutlari yok, misc7-8 OOM beklentisi).
 3. WAL modunda OOM bloklari (kapsam, bellek-sayi).
+
+---
+
+# Tur 5 (ref-y, 2026-12-08)
+
+## 1. Yapilanlar
+| Konu | Icerik | C dosyasi/satiri |
+|---|---|---|
+| walfault | WAL okuma baslangicinda sayfa 1 basligi ayri 100 bayt `read_frame` yerine `pager_get(1)` ile (tek sayfa okumasi); `file_size` yalniz WAL'in db boyutu 0 iken | btree.c:3322 lockBtree, pager.c:3199-3236 pagerPagecount |
+| walfault | `pager_rollback_wal` `readDbPage` hatasini yutuyordu; ilk hata sonuc olur ve rollback sonunda pager hatasi kilitlenir (onbellek bayat kaliyordu; eski 100 bayt okuma bunu maskeliyordu) | pager.c:2532-2556 pagerRollbackWal, sqlite3PagerRollback |
+| walfault | Harness: unixWrite once yazar sonra IOERR/FULL simule eder; unixSync once diskfull, fsync, sync sayaci, sonra IOERR | os_unix.c:3703-3711, 3929-3934, 3804 |
+| misc7 | `c_realloc_test`, `c_collation_test` (+ core `create_collation_text_rep`, main.c:2928-2937), `sqlite3_errmsg16 0` = "out of memory" | test9.c:25-110, main.c sqlite3_errmsg16 |
+
+walfault blok farki (ioerr/full alt test sayisi, C -> Rust), ONCE: 10-full 4/2, 10-ioerr 8/10 ve 10/9, 13.1 17/19, 13.2 55/54, 13.3 43/46 ve 43/48,
+14-shmerr 32/38, 15-ioerr-p 16/14, 2-ioerr 21/23, 3-ioerr 36/38, 4-ioerr 48/49, 7-ioerr 20/22, 9-full 71/70, 9-ioerr-t 112/110.
+SONRA: 10-full 4/3, 10-ioerr 8/9 ve 10/9, 13.2 55/52, 13.3 43/46 ve 43/45, 14-ioerr-t 63/62, 14-shmerr 32/38, 15-ioerr-p 16/14,
+9-ioerr 111/107 ve 112/109. 2, 3, 4, 7, 13.1 esit. (OOM bloklari bellek-sayi kapsami, kovalanmadi.)
+
+## 2. Yontem (yeniden kullanilabilir, scratch'te)
+- C'nin sayilan I/O siralamasi: gdb `watch sqlite3_io_error_pending` (testfixture sembolleri var), frame 0 = seekAndRead/unixWrite/unixAccess/unixFileSize/unixSync...
+  Rust tarafi: harness `check_io_fault` icine gecici `std::fs::metadata("/ZZIO-<kod>")` + strace; iki liste `difflib` ile karsilastirilir.
+- Blok tek basina: walfault.test'te `do_faultsim_test` proc'unu yerine koyan script (prep, isaret, pending=1000000, body).
+- Gercek akis (`do_one_faultsim_test`) ile tek basina dongu arasinda fark var: 9-ioerr gercek akista Rust 107 iterasyonda duruyor, kendi
+  dongumde 110 (C ile ayni). Fark `-test` betiginin / onceki iterasyondan kalan durumun nfail'i degistirmesi (iterasyon 14: C nfail=1, Rust 2).
+  Sonraki adim: gercek `-test` betigini dongude calistirip ilk ayrilan iterasyonda iki tarafin hit listesini (gdb `watch sqlite3_io_error_hit`, Rust `ZZHIT`) karsilastirmak.
+
+## 3. Kalan (oncelik sirasiyla)
+1. walfault gercek akis farki (yukaridaki), shmerr-14 (32/38: xShmLock 121-122 tek aralik; port 120,121,122 ayri cagiriyor), full-10/9.
+2. stmtvtab (sqlite_stmt vtab + `sqlite3_next_stmt` baglanti listesi), unix-excl WAL heap shm, 6 SQLITE_DEBUG SQL fonksiyonu: YAPILMADI.
+3. misc7: 57 eksik alt testin kaynagi dogrulanmadi (C/Rust ad listesi karsilastirmasi: bkz. scratch m7).
+
+---
+
+# Tur 6 (ref-y, 2026-12-08/09)
+
+## 1. Yapilanlar
+| Commit | Icerik | C dosyasi/satiri |
+|---|---|---|
+| 93d4d7c7 | WAL okuyucu kilitleri (READ_LOCK(1..4)) tek xShmLock araligi (n=4) olarak alinir/birakilir (`lock_positive_readers_exclusive`, walRestartLog + checkpoint restart); eskiden 4 ayri cagri | wal.c:2455, 2474, 3991, 4003 |
+| 93d4d7c7 | unix-excl (`bProcessLock`): wal-index yigin bellekte, `-shm` dosyasi yok (`open_heap_wal_shm` MemShmNode'u paylasir, `UnixInodeInfo.heap_shm_entry`) | os_unix.c:5034, 5139, 4686 |
+
+Dogrulama: walfault-14-shmerr 32/32 (C ile esit, onceki 38); walfault-9-full esit; unix-excl WAL: test.db-shm yok (scratch ux.test, C ile ayni).
+wal*, shmlock, unixexcl, lock5, walfault2 ... (ref-y-t2): hicbiri taban (koord-r51/d29) alti degil.
+
+## 2. Gorev 1 sonucu (misc7, create_collation_text_rep, errmsg16, c_realloc/c_collation_test)
+- misc7: Rust 1092/1092 gecti (d29: 1137/1141 basarisiz 4). Komut kaynakli alt testler kapandi (misc7-2, -3 gecer).
+- Eksik alt testler (C 1197, Rust 1092; fark 105): hepsi `do_ioerr_test` dongusu uzunlugu: misc7-12 (C 23, Rust 11 iterasyon: -36 ad), misc7-16 (C 358, Rust ~335: -69 ad). Komutla ilgisi yok.
+- misc7-12 kok neden (kinds karsilastirmasi, scratch tr/m12.test): echo vtab sorgusunda C 22 sayilan I/O yapar (xConnect/xBestIndex sirasinda ic ice her prepare/step ayri okuma islemi: unixAccess(journal), R 24 degisiklik sayaci, S ...; 4 kez), Rust 10. Yani `VTabHostContext::query_sql` (lent SQL) prepare sirasinda ic deyimler icin ayri okuma islemi acmiyor (schema/prepare yolu, paylasim ajaninin alani). Cozum o ajanin isi bitince: ic deyim baslangicinda pager SharedLock (hot journal + change counter kontrolu).
+- utf16align-1.2, enc-11.2, capi3c-14.1, capi3-10-*: d29'da zaten basarisizdi, bu turda degismedi (collate*, malloc*, capi3b/d/e gecer).
+
+## 3. walfault: C ile blok blok (non-OOM, C -> Rust)
+ONCE (Tur 5 sonu): 10-full 4/3, 10-ioerr p/t 8/9 ve 10/9, 13.2 55/52, 13.3 43/46 ve 43/45, 14-ioerr-t 63/62, 14-shmerr 32/38, 15-ioerr-p 16/14, 9-full 71/70, 9-ioerr 111/107 ve 112/109.
+SONRA (ref-y-t1 sonrasi names.sh): 10-full 4/3, 10-ioerr 8/9 ve 10/9, 13.2 55/52, 13.3 43/46 ve 43/45, 14-ioerr-t 63/62, 15-ioerr-p 16/14, 9-ioerr 111/107 ve 112/109. 14-shmerr ve 9-full ESIT.
+(OOM bloklari kapsam: 1,2,3,4,7,8,9,10,12,13.x,14,15 oom - bellek-sayi.)
+
+Onemli bulgu: kalan farklar tek basina blok calistirmada (mkblk/mkloop/mkreal ile) YOK; hem C hem Rust icin bloklar tek basina C'ye esit sayida iterasyon verir (10-full: 4=4, 15-ioerr: 14=14, 14: 61=61 satir). Fark yalniz walfault.test'in TAM akisinda, onceki bloklardan tasinan durumdan geliyor. Tam akisin sayilan-islem dizisi: C 28249, Rust 27287 (scratch tr/full.*). Ilk ayrilma islem 4956: C `W 9488/1024` (WAL cercevesi 9), Rust ayni yerde bir `R` yapiyor; ardindan Rust'ta 5021'e kadar kayma. Sonraki adim: islem 4956'nin hangi test oldugunu bulmak (gdb gunlugunda `enable_simulated_io_errors` iFail dizisi: 4871.. civari iFail 1,2,3 sonra 0 tekrarlari = 9-ioerr gibi, bkz. tr/full.gdb), o iterasyonun -prep ile birlikte onceki iterasyondan kalan -wal/-shm durumunu (C yazar, Rust okur: onbellekte bayat sayfa ya da farkli recovery) incelemek.
+
+## 4. stmtvtab: YAPILMADI (gerekce)
+- C: `sqlite_stmt` (ext/misc/stmt.c) `sqlite3_next_stmt(db,0..)` ile db->pVdbe'yi gezer; her satir sqlite3_sql, column_count, stmt_readonly, stmt_busy ve stmt_status(FULLSCAN_STEP..RUN, MEMUSED) okur.
+- Port: baglanti `open_handles: BTreeMap<HandleId, HandleKind>` tutuyor (core lib.rs:1689) ama HandleKind::Statement yalniz isaret; deyimin sql/busy/sayaclari kullanicinin sahibi oldugu `Statement` yapisinda (lib.rs:8267) ve sayaclar `Vdbe.a_counter` ile `write_vm_counters` arasinda kopyalaniyor (35 kullanim). Baglanti kilidi icinden (vtab xFilter) baska Statement'in verisine erisim yok; `HandleKind::Statement(Arc<StmtLive>)` + her step/reset sonunda yayim ikinci bir kopya olurdu (kural: durum iki yerde tutulmaz) ve calisan deyimin kendi `run`=1 satiri (OP_Init, vdbe.c:9446) yayimlanamaz.
+- Dogru yol: sayaclari (a_counter) ve busy durumunu `Arc<StmtLive>` icinde TEK kopya olarak tutmak (Vdbe ve Statement ayni Arc'i kullanir), HandleKind::Statement bu Arc'i tasir, `VTabHostContext::next_stmt()` eklenir; harness `sqlite3_next_stmt` de bu listeyi kullanir (harness.rs:3253'teki kendi tablosu kalkar). Schema/prepare ajaninin dosyalariyla (lib.rs Statement) cakistigi icin ayri tura birakildi.
+
+## 5. unix-excl: YAPILDI (bkz. 93d4d7c7). unixexcl 26/26.
+
+## 6. SQLITE_DEBUG SQL fonksiyonlari: YAPILMADI
+`parseuri`, `oom`, `sqlite_filestat`, `sqlite_walstat`, `datedebug`, `json_parse` icin gercek kapi: parseuri/fpdecode `#ifdef SQLITE_DEBUG` (func.c:3521), oom `SQLITE_DEBUG||SQLITE_BUILTIN_OOM_FUNCTION` (func.c:3524), filestat/walstat `SQLITE_DEBUG||SQLITE_ENABLE_FILESTAT/WALSTAT` (func.c:3494), datedebug `!OMIT_DATETIME_FUNCS&&SQLITE_DEBUG` (date.c:1935), json_parse `SQLITE_DEBUG` (json.c:6005). Engel: `crates/sqliters-codegen/src/builtin_funcs.rs` "GENERATED" tablo ve `function_list` sirasi referans C'nin DEBUG derlemesinden uretilmeli (tools/gen_funcs.py); elle satir eklemek hash sirasini bozar. datedebug govdesi kolay (vdbe/date.rs DateTime alanlari hazir; denendi, geri alindi). Once DEBUG referans derleme ile tablo uretilmeli.
+
+## 7. Kapsam bulgulari
+- WAL kapanisinda (db close) C `exclusiveMode` iken walLockExclusive/Shared xShmLock cagirmaz (wal.c walLockShared: `if( pWal->exclusiveMode ) return SQLITE_OK`); port yine `{1 1}`, `{4 1}`, `{3 1}` kilit cagrilari yapiyor (scratch tr/t6/shm14.test: C 31, Rust 37 cagri). Faultsim bloklarinda sayilmaz ama testvfs script goren testlerde fark. Pager/wal guard yapisi (ActiveShmLock) ile ilgili.
+- xShmMap 3. arg: C bExtend=pWal->writeLock (0/1/2, wal.c:2813 recovery'de 2), port bool (1).
+- `puts stdout` tclsuite'te subprocess_mode disinda sessiz (interp.rs:4942); test betiginden gunluk icin dosyaya yazin. Tcl `env()` ortami Rust runner'da aktarilmiyor.
+- Unix backend `supports_atomic_range_locks()` yok; bellek (testvfs) backend'inde var. Gercek unix -shm icin aralik kilidi (tek fcntl) henuz yok (recovery'deki {1 2} dahil).
+
+## 8. Kalan (oncelik sirasiyla)
+1. walfault tam akis farki (yukarida islem 4956); 13.2/13.3/14-ioerr-t/9-ioerr/10 ayni kok neden gibi.
+2. echo vtab ic deyimleri (misc7-12/16 sayilari).
+3. stmtvtab (Arc<StmtLive> tasarimi).
+4. DEBUG fonksiyonlari (DEBUG referans tablo gerekir).
+5. Unix backend aralik kilidi, exclusive-mode xShmLock atlama.
+
+## 9. Tur 6 dogrulama (son ikili: fc09db54)
+- Ek commit fc09db54: pager, lockBtree sayfa boyutu uyusmazliginda sayfa 1'i onbellekten atar (btree.c:3340-3360). Tur 5'in pager_get(1) degisikligi superlock-6.12/6.13'u bozmustu (koord-r51 75/75); simdi 75/75.
+- Tam takim (ref-y-full7, backup_ioerr haric, 1543 dosya, JOBS=3): koord-r51'e gore yalniz sayi dususleri: misc7 1140->1092 (Tur 5, ioerr dongu uzunlugu; C 1197), pagerfault 10435->10429 (Tur 5: bin6 ile de 10429), walfault 2102->2063 (Tur 5 + walfault-14-shmerr C'ye esitlendi), walfault2 304->292 (BU TUR: walfault2-1-shmerr 15 -> 9, C 9; yani C'ye esit). Hicbir dosya gecmeden kalmadi.
+- backup_ioerr (tek basina, TIMEOUT=7200): 81376/81376, d29 ile ayni.
+- CLI betikleri (run-sql): 27 dosya, d29 ile fark yok.
+- cargo test --workspace --no-fail-fast: basarisiz adlar d29-cargo-fails (61) icinde, yeni yok.
+- Calistirilmadi: dosya basina C karsilastirmasi icin ayrica taban-c ile tam `compare` raporu (yalniz koord-r51 ve d29 ile karsilastirildi).
