@@ -554,3 +554,18 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 - Tam Tcl koşusu `koord-r50` (ikililer `r50-d64e504`): d29 ile dosya dosya aynı (eşit 1272: backup_ioerr'in zaman aşımı yüzünden d29'un 1273'ünden bir eksik). Farklar yalnız pagerfault 2819 → 2824 (`cache=shared` satırları paylaşıyor, hepsi geçiyor) ve backup_ioerr zaman aşımı (tek başına 81376/81376, 3668 s).
 - `cargo test` 61, d29 adları. CLI d29 ile aynı.
 - Birleştirildi (`81b239b`; `attach.rs` çakışması: salt-okunur yeniden deneme yok + paylaşım araması). Birleşik ağaç d30'da doğrulanacak.
+
+## d30 (kod `78bc7039` + kaynak kimliği `3cd28ff`, referans `e524460b` 3.56.0 trunk, 2026-12-09)
+
+- **Referans yenileme:** `2da5f515` → `e524460b`, 18 commit (F2.15).
+  - Ajanlar eski referansı kullanırken ana ağaç değişmesin diye referans ayrı bir worktree'de kuruldu: `/home/hakan/github/sqliters-ref` (dal `ref-e524460`).
+  - Orada `sqlite/`, C deposunun `e524460b`'deki ayrı bir worktree'si; `target/sqlite-ref/` yeni C ikilileri. `tools/c-ref` betiklerinin ROOT'u yerel olarak oraya çevrili.
+  - testfixture'ın `compile_options` listesi değişmedi.
+- **C tabanı** (`taban-c`, JOBS=6, TIMEOUT=3000): eski referansa göre değişen dosyalar sessionnoact 31 → 41, json101 281 → 295, pcache2 6 → 7, substr 99 → 106; CLI misc005.sql 118 → 120. Diğerleri rastgele sayı oynaması: fts5bigtok, fts5fault1/2, recoverfault/2, rtree3, crash, sortfault.
+- **Rust** (ikililer `d30-3cd28ff`, JOBS=5, TIMEOUT=3000; backup_ioerr tek başına TIMEOUT=10800):
+  - eşit 1292, bilinçli sapma 2, kapsam eksik 82, fark 168; 1126 dosya C ile tam eşit;
+  - d29'a göre 83 iyi; kötü 6, hepsi R51 birleştirmesinde açıklandı;
+  - koord-r51'e göre farklar: yeni testler (sessionnoact = C, json101 = C, pcache2 6/7, substr 103/106), pagerfault 10483 (D2/D3 `cache=shared` paylaşımı) ve backup_ioerr = C.
+- **fuzz4:** UTC 00:00-02:00 arasında kendini atladı (C ve Rust boş); 02:33 UTC'de ikisi de 9/9.
+- **`cargo test --workspace`:** 61, d29 adları. Test manifestinde yalnız json101.test'in özeti değişti (`b4bde76b`).
+- **CLI:** d29'a göre yalnız misc005.sql 108/1 → 110/2 (C'nin yeni iki testi; C 120 ok). Yeni C ile farklar: önceki fark listesi (fkey08/09, misc001/002/003/004, zipfile3) ve misc005.
