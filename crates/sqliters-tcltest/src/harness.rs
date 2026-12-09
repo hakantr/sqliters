@@ -13643,7 +13643,23 @@ fn cmd_db_status(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclR
         return Ok(format!("0 {} 0", current as i32));
     }
     if op != "CACHE_USED" && number != Some(1) && cache_stat.is_none() {
-        return Ok("0".to_owned());
+        // test1.c test_db_status: `[list SQLITE_OK cur hi]` for the remaining counters
+        // (LOOKASIDE_*, SCHEMA_USED, STMT_USED, ...)
+        let code = match (op, number) {
+            ("LOOKASIDE_USED", _) | (_, Some(0)) => 0,
+            ("SCHEMA_USED", _) | (_, Some(2)) => 2,
+            ("STMT_USED", _) | (_, Some(3)) => 3,
+            ("LOOKASIDE_HIT", _) | (_, Some(4)) => 4,
+            ("LOOKASIDE_MISS_SIZE", _) | (_, Some(5)) => 5,
+            ("LOOKASIDE_MISS_FULL", _) | (_, Some(6)) => 6,
+            _ => return Ok("0".to_owned()),
+        };
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+        let reset = parse_tcl_bool(reset).map_err(TclControl::Error)?;
+        let (cur, hi) = conn
+            .db_status64(code, reset)
+            .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+        return Ok(format!("0 {} {}", cur as i32, hi as i32));
     }
     let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
     let reset = parse_tcl_bool(reset).map_err(TclControl::Error)?;
