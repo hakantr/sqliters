@@ -600,3 +600,16 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
   - walfault 2102 → 2063, walfault2 304 → 292, pagerfault 10483 → 10476.
 - CLI d30 ile aynı.
 - Ajanların karşılaştırma tabanı.
+
+### R59 birleştirmesi (`dee94f9`, yetenek `cb6d68eb`)
+
+- Koordinatör doğrulaması koord-r59: ikililer `r59-cb6d68e`; tam Tcl JOBS=5, TIMEOUT=3000; backup_ioerr tek başına; CLI; `cargo test --workspace`.
+- Sonuç: eşit 1297, sapma 2, kapsam eksik 82, fark 163; 1131 dosya C ile tam eşit (koord-t1: 1126).
+- koord-t1'e göre iyileşen:
+  - winrange script-error 27 → 329/329;
+  - merge1 8 → 16/16, filectrl 0 → 6/6, intarray 1 → 10/10, e_select 630 → 631/631;
+  - capi3 240 → 242/248, types3 6 → 17/18;
+  - fuzz3 script-error 2 → 44842/45002, dbpagefault script-error 60 → 131/140.
+
+  fuzz3 ve dbpagefault'ta betik hatası kalktı. Koşmaya başlayan alt testlerin bir kısmı düşüyor, bu yüzden araç bu ikisini "worse" sayıyor; geçen sayısı arttı.
+- Kötüleşen dosya yok. CLI koord-t1 ile aynı. `cargo test` 61 hata, d30 ile aynı adlar.
