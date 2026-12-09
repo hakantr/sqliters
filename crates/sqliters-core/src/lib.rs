@@ -2957,12 +2957,12 @@ impl ConnectionInner {
         }
         let rows = crate::db_set::DbSlot::read_schema_rows(bt);
         // analyze.c:1850: sqlite3AnalysisLoad() reads sqlite_stat1 in the same transaction
-        let stat = rows.as_ref().ok().map(|r| crate::db_set::DbSlot::read_stat1_rows(bt, r)).unwrap_or_default();
+        let (stat, stat_raw) = rows.as_ref().ok().map(|(r, _)| crate::db_set::DbSlot::read_stat1_rows(bt, r)).unwrap_or_default();
         // prepare.c:360-368, 410-417: "if( openedTransaction ) sqlite3BtreeCommit(pDb->pBt)"
         if opened {
             let _ = bt.end_read_if_unused();
         }
-        let mut rows = match rows {
+        let (mut rows, raw) = match rows {
             Ok(rows) => rows,
             Err(e) if scan_error => return Err(e),
             Err(_) => return Ok(None),
@@ -2979,7 +2979,7 @@ impl ConnectionInner {
                 ..Default::default()
             });
         }
-        Ok(Some(crate::db_set::LoadRows { rows, stat }))
+        Ok(Some(crate::db_set::LoadRows { rows, stat, raw, stat_raw }))
     }
 
     fn ensure_schemas_loaded_for_prepare(&mut self, force_recheck_open: bool) -> Result<bool> {
@@ -3005,12 +3005,15 @@ impl ConnectionInner {
                 continue;
             }
             if tx_state == TransactionState::Open {
-                {
+                // (rows kept from the load's read transaction, prepare.c:360-417: the read is
+                // done and its transaction is over; the catalog is built from those rows)
+                let rows_kept = self.db_set.slots()[idx].c_has_schema_rows();
+                if !rows_kept {
                     let slot = &mut self.db_set.slots_mut()[idx];
                     let bt = slot.btree.as_mut().unwrap();
                     self.busy_policy.retry_btree(bt, |b| b.begin_read())?;
                 }
-                let can_end = !self.in_user_btree_tx
+                let can_end = !rows_kept && !self.in_user_btree_tx
                     && self.activity.has_no_active_tx()
                     && !self.activity.has_active_tx_on_instance(inst_id);
                 if sets_text_encoding { self.restore_main_schema_encoding(); }
@@ -3018,6 +3021,9 @@ impl ConnectionInner {
                 // database (and main once DBFLAG_EncodingFixed is set) must use ENC(db)
                 let enc_fixed = idx != 0 || self.db_set.c_encoding_fixed();
                 let check = self.c_check_schema_load(idx);
+                // (the rows of the one read of the load: the catalog is built from them, and the
+                // generator takes them again, prepare.c:392)
+                let pre = self.c_load_rows_of(idx);
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
@@ -3025,11 +3031,10 @@ impl ConnectionInner {
                 let prev_loaded = slot.schema.loaded;
                 let load_res = match check {
                     Err(e) => Err(e),
-                    Ok(()) => slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name),
+                    Ok(()) => slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref()),
                 };
-                if let Some((i, rows)) = self.c_checked_rows.take() {
-                    // (the load's rows, read once: the generator takes them, prepare.c:392)
-                    if i == idx && load_res.is_ok() { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
+                if let Some(rows) = pre {
+                    if load_res.is_ok() { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
                 }
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let bt = slot.btree.as_mut().unwrap();
@@ -3089,6 +3094,9 @@ impl ConnectionInner {
             } else {
                 if sets_text_encoding { self.restore_main_schema_encoding(); }
                 let check = self.c_check_schema_load(idx);
+                // (the rows of the one read of the load: the catalog is built from them, and the
+                // generator takes them again, prepare.c:392)
+                let pre = self.c_load_rows_of(idx);
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
@@ -3096,11 +3104,10 @@ impl ConnectionInner {
                 let prev_loaded = slot.schema.loaded;
                 let load_res = match check {
                     Err(e) => Err(e),
-                    Ok(()) => slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name),
+                    Ok(()) => slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref()),
                 };
-                if let Some((i, rows)) = self.c_checked_rows.take() {
-                    // (the load's rows, read once: the generator takes them, prepare.c:392)
-                    if i == idx && load_res.is_ok() { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
+                if let Some(rows) = pre {
+                    if load_res.is_ok() { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
                 }
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let callback_ran = load_res.is_err() && crate::schema::init_callback_ran();
@@ -3149,6 +3156,19 @@ impl ConnectionInner {
         Ok(any_changed)
     }
 
+    /// The rows of the load of database `idx`'s schema that were read already: the ones
+    /// [`Self::c_check_schema_load`] read just now, or the ones kept from an earlier read that
+    /// nothing has changed since.
+    fn c_load_rows_of(&mut self, idx: usize) -> Option<crate::db_set::LoadRows> {
+        match self.c_checked_rows.take() {
+            Some((i, rows)) if i == idx => Some(rows),
+            other => {
+                self.c_checked_rows = other;
+                self.db_set.slots()[idx].c_take_schema_rows()
+            }
+        }
+    }
+
     /// `sqlite3InitOne()` (prepare.c:392-420) for the load of C's schema of database `idx` that
     /// is due (`DB_SchemaLoaded` is not set, prepare.c:504-520): the rows of
     /// its schema table go through `sqlite3InitCallback()` with `InitData` set up as C does, and
@@ -3163,7 +3183,8 @@ impl ConnectionInner {
             return Ok(());
         }
         let mx_page = bt.pager().page_count();
-        let Some(rows) = self.c_read_schema_rows(idx, false)? else { return Ok(()) };
+        let kept = self.db_set.slots()[idx].c_take_schema_rows();
+        let Some(rows) = (match kept { Some(r) => Some(r), None => self.c_read_schema_rows(idx, false)? }) else { return Ok(()) };
         // (the load also loads the schemas of the other databases that are not: prepare.c:472-495)
         self.c_read_pending_schema_rows()?;
         // (prepare.c:104: the callback sets DBFLAG_EncodingFixed on entry, whatever becomes of the row)

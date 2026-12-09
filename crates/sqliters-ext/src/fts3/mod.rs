@@ -661,9 +661,11 @@ impl Fts3Vtab {
         } else if lower == "flush" {
             p.pending_terms_flush(ctx)
         } else if z.len() > 6 && lower.starts_with("merge=") {
-            incrmerge::do_incrmerge(p, ctx, &z[6..])
+            // (fts3DoIncrmerge(p, &zVal[6]) reads a C string: it ends at the first NUL, nVal
+            // counts all the value's bytes)
+            incrmerge::do_incrmerge(p, ctx, c_string_part(&z[6..]))
         } else if z.len() > 10 && lower.starts_with("automerge=") {
-            incrmerge::do_autoincrmerge(p, ctx, &z[10..])
+            incrmerge::do_autoincrmerge(p, ctx, c_string_part(&z[10..]))
         } else {
             // "nodesize=" and the other test-only commands
             if let Some(v) = lower.strip_prefix("nodesize=") {
@@ -694,6 +696,11 @@ impl Fts3Vtab {
             Err(err("SQL logic error"))
         }
     }
+}
+
+/// The bytes of `z` before its first NUL (what a C function sees of a `char *`).
+fn c_string_part(z: &[u8]) -> &[u8] {
+    z.iter().position(|&b| b == 0).map_or(z, |n| &z[..n])
 }
 
 fn atoi(s: &str) -> i32 {

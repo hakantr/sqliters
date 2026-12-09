@@ -805,7 +805,10 @@ impl Host for CgenHost<'_> {
         // connection: a prepare that is lent the connection reads the schema table itself; one
         // that only sees it takes the rows read at the point where C loads the schema
         // (`ConnectionInner::c_prefetch_schema_rows`, `c_read_pending_schema_rows`).
-        let kept = self.db_set().slots().get(i_db).and_then(|s| s.c_take_schema_rows());
+        let kept = self.db_set().slots().get(i_db).and_then(|s| match &self.src {
+            Source::Lent { .. } => s.c_take_schema_rows(),
+            Source::Refs { .. } => s.c_peek_schema_rows(),
+        });
         let read = match &self.src {
             Source::Lent { inner, .. } => match kept {
                 Some(k) => Some(k),
@@ -824,6 +827,7 @@ impl Host for CgenHost<'_> {
             crate::db_set::LoadRows {
                 rows: slot.map_or_else(Vec::new, catalog_rows),
                 stat: slot.map_or_else(Vec::new, |s| s.schema.stat1_rows.clone()),
+                ..Default::default()
             }
         });
         // (sqlite3AnalysisLoad() follows the schema rows of the same load: Host::stat1_rows)

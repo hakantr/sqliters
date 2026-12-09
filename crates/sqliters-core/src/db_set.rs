@@ -114,6 +114,11 @@ pub(crate) type StatRows = Vec<(String, Option<String>, String)>;
 pub(crate) struct LoadRows {
     pub rows: Vec<sqliters_codegen::build_tab::SchemaRow>,
     pub stat: StatRows,
+    /// The records of the same scan (rowid, payload), for the catalog the old loader keeps: it
+    /// is built from the rows of this one read, not from a second scan of the b-tree.
+    pub raw: Vec<(i64, Vec<u8>)>,
+    /// The payloads of the `sqlite_stat1` scan (root page, records) when it was a rowid table.
+    pub stat_raw: Option<(u32, Vec<Vec<u8>>)>,
 }
 
 
@@ -242,15 +247,17 @@ impl DbSlot {
     /// schema table b-tree as `sqlite3_exec()` hands them to `sqlite3InitCallback()`: every
     /// column as text (a BLOB is its bytes), the statement ending at its first NUL (`argv[]` are C
     /// strings). The caller has the b-tree in a read transaction.
-    pub(crate) fn read_schema_rows(bt: &mut Btree) -> sqliters_types::Result<Vec<sqliters_codegen::build_tab::SchemaRow>> {
+    pub(crate) fn read_schema_rows(
+        bt: &mut Btree,
+    ) -> sqliters_types::Result<(Vec<sqliters_codegen::build_tab::SchemaRow>, Vec<(i64, Vec<u8>)>)> {
         use sqliters_types::Value;
         let enc = bt.encoding();
         let writable_schema = bt.writable_schema();
         let skip_triggers = bt.pager().is_readonly();
         let raw = crate::schema::scan_table_incremental(bt, 1)?;
         let mut rows = Vec::with_capacity(raw.len());
-        for (_, payload) in raw {
-            let cols = sqliters_types::record::decode_record_with_encoding(&payload, enc)?;
+        for (_, payload) in &raw {
+            let cols = sqliters_types::record::decode_record_with_encoding(payload, enc)?;
             if skip_triggers
                 && match cols.first() {
                     None | Some(Value::Null) => true,
@@ -300,7 +307,7 @@ impl DbSlot {
                 root_invalid,
             });
         }
-        Ok(rows)
+        Ok((rows, raw))
     }
 
     /// `sqlite3AnalysisLoad()` (analyze.c:1850): "SELECT tbl,idx,stat FROM %Q.sqlite_stat1" run
@@ -309,19 +316,19 @@ impl DbSlot {
     /// rows [`Self::read_schema_rows`] gave (the table's `CREATE` statement names the columns).
     pub(crate) fn read_stat1_rows(
         bt: &mut Btree, schema: &[sqliters_codegen::build_tab::SchemaRow],
-    ) -> StatRows {
+    ) -> (StatRows, Option<(u32, Vec<Vec<u8>>)>) {
         use sqliters_types::Value;
         let Some(row) = schema.iter().find(|r| r.ty == "table" && r.name.eq_ignore_ascii_case("sqlite_stat1")) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
-        let Some(sql) = row.sql.as_deref() else { return Vec::new() };
+        let Some(sql) = row.sql.as_deref() else { return (Vec::new(), None) };
         if row.rootpage <= 1 {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         // column positions from the CREATE statement: "CREATE TABLE sqlite_stat1(tbl,idx,stat)"
-        let (Some(open), Some(close)) = (sql.find('('), sql.rfind(')')) else { return Vec::new() };
+        let (Some(open), Some(close)) = (sql.find('('), sql.rfind(')')) else { return (Vec::new(), None) };
         if close <= open || sql[close..].to_ascii_lowercase().contains("without") {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let mut cols: Vec<String> = Vec::new();
         let (mut depth, mut start) = (0i32, open + 1);
@@ -342,9 +349,10 @@ impl DbSlot {
             let name = c.split_whitespace().next().unwrap_or("").trim_matches(|ch| ch == '"' || ch == '`' || ch == '[' || ch == ']');
             name == n
         });
-        let (Some(it), Some(ii), Some(is)) = (pos("tbl"), pos("idx"), pos("stat")) else { return Vec::new() };
+        let (Some(it), Some(ii), Some(is)) = (pos("tbl"), pos("idx"), pos("stat")) else { return (Vec::new(), None) };
         let enc = bt.encoding();
-        let Ok(raw) = crate::schema::scan_table_incremental(bt, row.rootpage) else { return Vec::new() };
+        let Ok(raw) = crate::schema::scan_table_incremental(bt, row.rootpage) else { return (Vec::new(), None) };
+        let payloads: Vec<Vec<u8>> = raw.iter().map(|(_, p)| p.clone()).collect();
         let text = |v: Option<&Value>| match v {
             None | Some(Value::Null) => None,
             Some(Value::Blob(b)) | Some(Value::RawText(b)) => Some(String::from_utf8_lossy(b).into_owned()),
@@ -358,7 +366,7 @@ impl DbSlot {
             let (Some(tbl), Some(stat)) = (text(vals.get(it)), text(vals.get(is))) else { continue };
             out.push((tbl, text(vals.get(ii)), stat));
         }
-        out
+        (out, Some((row.rootpage, payloads)))
     }
 
     /// Keeps the rows [`Self::read_schema_rows`] read for the load of C's schema the next
@@ -382,6 +390,14 @@ impl DbSlot {
     pub(crate) fn c_has_schema_rows(&self) -> bool {
         let stamp = self.c_rows_stamp();
         self.c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|(s, _)| *s == stamp)
+    }
+
+    /// [`Self::c_take_schema_rows`] leaving the rows kept: the probe that only sees the
+    /// connection loads C's schema from them and discards it; the load that stays reads the
+    /// same rows (one read of the schema table per load, prepare.c:392).
+    pub(crate) fn c_peek_schema_rows(&self) -> Option<LoadRows> {
+        let guard = self.c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().filter(|(stamp, _)| *stamp == self.c_rows_stamp()).map(|(_, rows)| rows.clone())
     }
 
     /// The rows [`Self::c_prefetch_schema_rows`] read, if nothing changed since.
