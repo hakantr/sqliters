@@ -88,3 +88,21 @@ fn default_blob_cast_uses_database_encoding() {
     .unwrap();
     assert_eq!(rows(&conn, "SELECT c, hex(c), length(c) FROM t"), vec!["'c'|'6300'|1"]);
 }
+
+/// 03c38c9, window.c:757-778, 959-969, 1008-1012: an aggregate inside a scalar sub-select that
+/// aggregates over the outer SELECT is processed by the window rewrite only when op2 equals the
+/// walker depth; the ORDER BY check only reports an aggregate of this SELECT.
+#[test]
+fn window_rewrite_aggregate_depth() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t1(x INTEGER PRIMARY KEY); INSERT INTO t1 VALUES (123);").unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT ntile((SELECT sum(x))) OVER(ORDER BY x), min(x) OVER(ORDER BY x) FROM t1"),
+        vec!["1|123"]
+    );
+    conn.execute_batch("CREATE TABLE t2(y);").unwrap();
+    let err = conn
+        .query("SELECT sum(x) OVER (ORDER BY x) FROM t1 ORDER BY (SELECT sum(x) FROM t2)", &[])
+        .unwrap_err();
+    assert!(err.to_string().contains("misuse of aggregate: sum()"), "{err}");
+}
