@@ -128,6 +128,8 @@ struct CgenHost<'a> {
     explain_file_control: bool,
     /// set by [`Host::note_schema_loaded`]
     schema_loaded: std::cell::Cell<bool>,
+    /// set when [`Host::schema_rows`] had no rows read from the schema table to give
+    rows_made_up: std::cell::Cell<bool>,
     /// `sqlite3InitCallback()` ran in this prepare (`db->mDbFlags |= DBFLAG_EncodingFixed`, prepare.c:104).
     callback_ran: std::cell::Cell<bool>,
     /// Inspect preparation without invoking application virtual-table callbacks.
@@ -805,8 +807,10 @@ impl Host for CgenHost<'_> {
         // connection: a prepare that is lent the connection reads the schema table itself; one
         // that only sees it takes the rows read at the point where C loads the schema
         // (`ConnectionInner::c_prefetch_schema_rows`, `c_read_pending_schema_rows`).
+        // (the rows stay kept until the prepare ends: a module's connect inside this prepare
+        // loads the schema it sees from the same read, `Statement::prepare_program_in_session`)
         let kept = self.db_set().slots().get(i_db).and_then(|s| match &self.src {
-            Source::Lent { .. } => s.c_take_schema_rows(),
+            Source::Lent { .. } => s.c_peek_schema_rows_for_load(),
             Source::Refs { .. } => s.c_peek_schema_rows(),
         });
         let read = match &self.src {
@@ -822,6 +826,7 @@ impl Host for CgenHost<'_> {
         // TEMPORARY (with the probe): `select_schema_use_of` compiles a SELECT as if C's schema
         // were not loaded while it is, and reads no rows then (prepare.c:392 would not run)
         let load = read.unwrap_or_else(|| {
+            self.rows_made_up.set(true);
             let ds = self.db_set();
             let slot = ds.slots().get(i_db);
             crate::db_set::LoadRows {
@@ -897,6 +902,10 @@ impl Host for CgenHost<'_> {
 
     fn take_schema_cache(&self) -> Option<Box<sqliters_codegen::sqliteint::SchemaCache>> {
         self.db_set().c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    fn schema_rows_made_up(&self) -> bool {
+        self.rows_made_up.get()
     }
 
     fn keep_schema_cache(&self, cache: Box<sqliters_codegen::sqliteint::SchemaCache>) {
@@ -1362,6 +1371,7 @@ pub(crate) fn prepare_nested(
         default_locking_mode: 0,
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
+        rows_made_up: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: false,
         deferred_vtab_connect: None,
@@ -1409,6 +1419,7 @@ pub(crate) fn run_alter_function(
         default_locking_mode: 0,
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
+        rows_made_up: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: false,
         deferred_vtab_connect: None,
@@ -1515,6 +1526,7 @@ pub(crate) fn run_init_check(
         default_locking_mode: 0,
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
+        rows_made_up: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: true,
         deferred_vtab_connect: None,
@@ -1556,6 +1568,7 @@ pub(crate) fn c_apply_schema_event(
             default_locking_mode: 0,
             explain_file_control: false,
             schema_loaded: std::cell::Cell::new(false),
+            rows_made_up: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
             suppress_vtab_callbacks: false,
             deferred_vtab_connect: None,
@@ -1648,6 +1661,7 @@ fn c_prepare_impl(
         explain_file_control: (is_explain(sql) && !C_QUIET.with(std::cell::Cell::get))
             || C_FILE_CONTROL.with(std::cell::Cell::get),
         schema_loaded: std::cell::Cell::new(false),
+        rows_made_up: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks,
         deferred_vtab_connect,
@@ -1749,6 +1763,7 @@ pub(crate) fn prepare_nested_pragma_program_with(
         default_locking_mode: i64::from(ctx.inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
+        rows_made_up: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: !connect_vtabs,
         deferred_vtab_connect: None,

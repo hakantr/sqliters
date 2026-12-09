@@ -195,6 +195,9 @@ pub struct DbSlot {
     /// ([`DbSlot::c_prefetch_schema_rows`]), with the generation they were read at. The
     /// generator sees the connection read-only, so the scan is done before the prepare.
     pub(crate) c_schema_rows: std::sync::Mutex<Option<(u64, LoadRows)>>,
+    /// The kept rows were handed to a load of C's schema (a prepare that was lent the
+    /// connection): they are dropped when that prepare ends.
+    pub(crate) c_schema_rows_used: std::sync::atomic::AtomicBool,
     /// The `sqlite_stat1` rows of the load in progress (`sqlite3AnalysisLoad()` reads them
     /// right after the schema rows, prepare.c:550, analyze.c:1850): handed over by the
     /// generator's `Host::schema_rows`, taken by its `Host::stat1_rows`.
@@ -390,6 +393,20 @@ impl DbSlot {
     pub(crate) fn c_has_schema_rows(&self) -> bool {
         let stamp = self.c_rows_stamp();
         self.c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|(s, _)| *s == stamp)
+    }
+
+    /// Drops the rows kept for the loads of a prepare (see [`Self::c_peek_schema_rows`]).
+    pub(crate) fn c_drop_kept_schema_rows(&self) {
+        if self.c_schema_rows_used.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        }
+    }
+
+    /// [`Self::c_peek_schema_rows`] for the load of a prepare that was lent the connection.
+    pub(crate) fn c_peek_schema_rows_for_load(&self) -> Option<LoadRows> {
+        let rows = self.c_peek_schema_rows()?;
+        self.c_schema_rows_used.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(rows)
     }
 
     /// [`Self::c_take_schema_rows`] leaving the rows kept: the probe that only sees the
@@ -702,6 +719,7 @@ impl DatabaseSet {
                 c_rowest_tables: Default::default(),
                 c_maybe_reanalyze: Default::default(),
                 c_schema_rows: Default::default(),
+                c_schema_rows_used: Default::default(),
                 c_stat_load: Default::default(),
                 max_page_count: SQLITE_MAX_PAGE_COUNT,
                 enable_8_3_names: main_enable_8_3_names,
@@ -727,6 +745,7 @@ impl DatabaseSet {
                 c_rowest_tables: Default::default(),
                 c_maybe_reanalyze: Default::default(),
                 c_schema_rows: Default::default(),
+                c_schema_rows_used: Default::default(),
                 c_stat_load: Default::default(),
                 max_page_count: SQLITE_MAX_PAGE_COUNT,
                 enable_8_3_names: false,
@@ -1519,6 +1538,14 @@ impl DatabaseSet {
         match cache.as_ref().and_then(|c| c.position(i_db)) {
             None => true,
             Some(at) => !slot.c_position_valid(at),
+        }
+    }
+
+    /// The prepare is over: the rows its loads read are not kept (the next prepare reads the
+    /// schema table again where C's load does).
+    pub(crate) fn c_drop_all_kept_schema_rows(&self) {
+        for slot in &self.slots {
+            slot.c_drop_kept_schema_rows();
         }
     }
 
@@ -2708,6 +2735,7 @@ impl DatabaseSet {
             c_rowest_tables: Default::default(),
             c_maybe_reanalyze: Default::default(),
                 c_schema_rows: Default::default(),
+                c_schema_rows_used: Default::default(),
                 c_stat_load: Default::default(),
             max_page_count: SQLITE_MAX_PAGE_COUNT,
             enable_8_3_names,

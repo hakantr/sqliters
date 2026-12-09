@@ -1090,6 +1090,13 @@ impl Schema {
 
     /// Loads the schema catalog from Page 1 (`sqlite_schema`), validating views against
     /// `db_schema_name` (`sqlite3InitOne` / `sqlite3FixInit` parity).
+    /// [`Self::load_for_schema`] from the rows of a load that read the schema table already.
+    pub(crate) fn load_with_rows(
+        btree: &mut Btree, db_schema_name: Option<&str>, pre: &crate::db_set::LoadRows,
+    ) -> Result<Self> {
+        Self::load_rows(btree, db_schema_name, false, Some(pre))
+    }
+
     pub fn load_for_schema(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
         Self::load_rows(btree, db_schema_name, false, None)
     }

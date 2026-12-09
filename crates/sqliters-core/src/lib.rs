@@ -1748,6 +1748,10 @@ pub(crate) struct ConnectionInner {
     pub(crate) c_schema_read_err: Option<SqliteError>,
     /// The rows [`Self::c_check_schema_load`] read for a load of C's schema, until the caller keeps them for the generator.
     pub(crate) c_checked_rows: Option<(usize, crate::db_set::LoadRows)>,
+    /// `schemaIsValid()` ran for the error of the prepare in progress (prepare.c:818-820 runs it
+    /// once, when `Parse.checkSchema` is set): the compile that found the error checked the
+    /// schema already, and the prepare's own check is that one.
+    pub(crate) c_schema_valid_checked: bool,
     pub(crate) advisory_expire_generation: u64,
     pub(crate) simulated_cleanup_io_error: Option<SqliteError>,
     pub(crate) panic_on_next_pending_drop: bool,
@@ -2982,6 +2986,14 @@ impl ConnectionInner {
         Ok(Some(crate::db_set::LoadRows { rows, stat, raw, stat_raw }))
     }
 
+    /// `schemaIsValid()` for the error of the prepare in progress (prepare.c:818-820): the
+    /// schemas are compared with the files once; true when one was reloaded (the statement is
+    /// prepared again).
+    fn c_schema_valid_check(&mut self) -> Result<bool> {
+        self.c_schema_valid_checked = true;
+        self.ensure_schemas_loaded_for_prepare(true)
+    }
+
     fn ensure_schemas_loaded_for_prepare(&mut self, force_recheck_open: bool) -> Result<bool> {
         let mut any_changed = false;
         let slot_cnt = self.db_set.slot_count();
@@ -3007,7 +3019,7 @@ impl ConnectionInner {
             if tx_state == TransactionState::Open {
                 // (rows kept from the load's read transaction, prepare.c:360-417: the read is
                 // done and its transaction is over; the catalog is built from those rows)
-                let rows_kept = self.db_set.slots()[idx].c_has_schema_rows();
+                let rows_kept = !force_recheck_open && self.db_set.slots()[idx].c_has_schema_rows();
                 if !rows_kept {
                     let slot = &mut self.db_set.slots_mut()[idx];
                     let bt = slot.btree.as_mut().unwrap();
@@ -3215,8 +3227,10 @@ impl ConnectionInner {
     pub(crate) fn c_prefetch_schema_rows(&mut self) {
         for idx in 0..self.db_set.slot_count() {
             if !self.db_set.c_rows_wanted(idx) {
-                // (rows read for a load that did not happen are not C's)
-                self.db_set.slots()[idx].c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                // (rows read for a load that did not happen are not C's load: a module's connect
+                // inside the prepare in progress may still load the schema it sees from them, so
+                // they are kept until that prepare ends)
+                self.db_set.slots()[idx].c_schema_rows_used.store(true, std::sync::atomic::Ordering::Relaxed);
                 continue;
             }
             // (the rows are read once per load: prepare.c:392 runs its SELECT once)
@@ -4982,6 +4996,7 @@ impl Connection {
             v1_expire_generation: 0,
             c_schema_read_err: None,
             c_checked_rows: None,
+            c_schema_valid_checked: false,
             advisory_expire_generation: 0,
             simulated_cleanup_io_error: None,
             panic_on_next_pending_drop: false,
@@ -11125,7 +11140,7 @@ impl Statement {
         // since this catalogue was read, and the statement is then prepared once more.
         if matches!(&route, vdbe_host::WriteRoute::Error { code, message, .. }
             if *code == ErrorCode::Error as i32 && c_sets_check_schema(message))
-            && inner.ensure_schemas_loaded_for_prepare(true)?
+            && inner.c_schema_valid_check()?
         {
             (route, loaded) = compile(inner);
         }
@@ -11269,19 +11284,23 @@ impl Statement {
             cgen::c_prepare_while_interrupted(inner, sql)
                 .and_then(|_deferred_connect| Self::compile_in_session(shared, inner, sql, mode))
         } else {
+            inner.c_schema_valid_checked = false;
             match Self::compile_in_session(shared, inner, sql, mode) {
                 // sqlite3Prepare(): "if( pParse->checkSchema && db->init.busy==0 ){
                 // schemaIsValid(pParse); }" - a schema another connection changed is reset
                 // (SQLITE_SCHEMA) and sqlite3LockAndPrepare() prepares the statement again
                 Err(e) if e.code == ErrorCode::Error
                     && c_sets_check_schema(&e.message)
-                    && inner.ensure_schemas_loaded_for_prepare(true)? =>
+                    && !inner.c_schema_valid_checked
+                    && inner.c_schema_valid_check()? =>
                 {
                     Self::compile_in_session(shared, inner, sql, mode)
                 }
                 r => r,
             }
         };
+        // (the rows the loads of this prepare read are not kept past it)
+        inner.db_set.c_drop_all_kept_schema_rows();
         // prepare.c:821–842 clears the diagnostic on success and copies the parser error otherwise.
         inner.record_c_prepare_error(result.as_ref().err());
         result
@@ -11827,7 +11846,7 @@ impl Statement {
                         })) =>
             {
                 // Cached schema might be stale due to an external writer: check on-disk cookies once!
-                if inner.ensure_schemas_loaded_for_prepare(true)? {
+                if inner.c_schema_valid_check()? {
                     match try_compile(inner, stmt_opt.clone()) {
                         Ok(a) => a,
                         Err(e) => match c_read_decides(inner, stmt_opt, e) {
@@ -12991,7 +13010,7 @@ impl Statement {
                                 .is_some_and(|bt| bt.transaction_state() == TransactionState::Open)
                         }) =>
                 {
-                    if inner.ensure_schemas_loaded_for_prepare(true)? {
+                    if inner.c_schema_valid_check()? {
                         match try_compile(inner, &parsed_stmt) {
                             Ok(artifacts) => artifacts,
                             Err(err) => recover_row_case(inner, err)?,

@@ -1376,6 +1376,11 @@ pub trait Host {
     }
     /// Keeps the schema objects of a generator run for the next one.
     fn keep_schema_cache(&self, _cache: Box<SchemaCache>) {}
+    /// A load of this run had no rows read from the schema table (the host made them up):
+    /// the objects it built are not C's and are not kept.
+    fn schema_rows_made_up(&self) -> bool {
+        false
+    }
     /// `sqlite3InitCallback()` ran for a schema row (prepare.c:104: the connection's
     /// `DBFLAG_EncodingFixed` is set at the first row, a load that fails later included).
     fn note_init_callback(&self) {}
@@ -2159,7 +2164,7 @@ impl<'a> Parse<'a> {
     /// every schema is loaded.
     pub fn release_schema_cache(&mut self) {
         let Some(key) = self.schema_cache_key.take() else { return };
-        if self.db.schema_probe && self.schema_loaded_here {
+        if self.db.schema_probe && self.schema_loaded_here && self.db.host.schema_rows_made_up() {
             return;
         }
         if self.a_schema.len() != self.db.a_db.len() || self.a_schema.iter().any(|s| !s.loaded) {
