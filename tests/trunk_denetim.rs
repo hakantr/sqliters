@@ -116,3 +116,23 @@ fn substr_zero_length_blob() {
         vec!["x''|x''|x''|x''"]
     );
 }
+
+/// 60a897a, func.c:512-520: one-argument round() truncates and steps away from zero when the
+/// fraction is at least one half, so values just below one half round down and a negative
+/// value that rounds to zero is +0.0 (func.test 4.41-4.43).
+#[test]
+fn round_one_argument_fast_path() {
+    let conn = Connection::open_in_memory().unwrap();
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT round(0.49999999999999994), round(-0.49999999999999994), round(2.5), round(-2.5), \
+             CAST(round(4503599627370495.5) AS INTEGER), CAST(round(-4503599627370495.5) AS INTEGER)"
+        ),
+        vec!["0.0|0.0|3.0|-3.0|4503599627370496|-4503599627370496"]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT printf('%.1f', round(-0.25)), printf('%.1f', round(-0.0)), printf('%.1f', round(-0.5))"),
+        vec!["'0.0'|'0.0'|'-1.0'"]
+    );
+}

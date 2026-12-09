@@ -1124,7 +1124,16 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
             if !(-4_503_599_627_370_496.0..=4_503_599_627_370_496.0).contains(&r) {
                 // No fractional part: nothing to round (also NaN / infinities).
             } else if n == 0 {
-                r = ((r + if r < 0.0 { -0.5 } else { 0.5 }) as i64) as f64;
+                // func.c:512-520 (trunk 60a897a): truncate, then step away from zero when the
+                // fraction is at least one half; r+0.5 would round 0.49999999999999994 up.
+                let mut i = r as i64;
+                let f = r - i as f64;
+                if f >= 0.5 {
+                    i += 1;
+                } else if f <= -0.5 {
+                    i -= 1;
+                }
+                r = i as f64;
             } else {
                 let text =
                     crate::printf::sqlite_printf(b"%!.*f", &[Value::Integer(n), Value::Real(r)])
