@@ -142,7 +142,7 @@ impl Sha3 {
 }
 
 /// The bytes `sqlite3_value_text()` / `sqlite3_value_blob()` give, and their count.
-fn value_bytes(v: &RuntimeValue) -> Vec<u8> {
+pub(super) fn value_bytes(v: &RuntimeValue) -> Vec<u8> {
     match &v.value {
         Value::Blob(b) | Value::RawText(b) => b.clone(),
         Value::Text(s) => v.raw_utf8_text().map_or_else(|| s.as_bytes().to_vec(), <[u8]>::to_vec),

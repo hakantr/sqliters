@@ -105,11 +105,9 @@ fn write_file(file: &str, data: &RuntimeValue, mode: u32, mtime: i64, written: &
             Ok(f) => f,
             Err(e) => return (1, e.kind() == ErrorKind::NotFound),
         };
-        let bytes: Vec<u8> = match &data.value {
-            Value::Null => Vec::new(),
-            Value::Blob(b) => b.clone(),
-            other => other.to_text_lossy().into_bytes(),
-        };
+        // fileio.c writefile(): `sqlite3_value_blob(argv[1])`: the bytes of the value as they are,
+        // also for TEXT that is not valid UTF-8 (a blob || blob result).
+        let bytes: Vec<u8> = super::sha::value_bytes(data);
         let mut rc = out.write_all(&bytes).is_err();
         drop(out);
         if !rc && mode != 0 && fs::set_permissions(file, fs::Permissions::from_mode(mode & 0o777)).is_err() {
