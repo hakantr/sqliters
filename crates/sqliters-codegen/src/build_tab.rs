@@ -1481,17 +1481,6 @@ pub fn sqlite3_create_index(
                 p.error_msgf("there is already a table named %s", &pf![z_name]);
                 return;
             }
-            if sqlite3_find_index(p, &z_name, Some(&zdb)).nn() {
-                if !if_not_exist {
-                    p.error_msgf("index %s already exists", &pf![z_name]);
-                } else if p.db.init_busy {
-                    p.error_msg(""); // corruptSchema() will do the error
-                } else {
-                    crate::build::sqlite3_code_verify_schema(p, i_db as i32);
-                    crate::ddl::sqlite3_force_not_read_only(p);
-                }
-                return;
-            }
         }
     } else {
         let n = p.tab(tab).p_index.len() + 1;
@@ -1502,6 +1491,23 @@ pub fn sqlite3_create_index(
         let z_t = p.tab(tab).z_name.clone();
         // build.c:4255: sqlite3MPrintf(db, "sqlite_autoindex_%s_%d", pTab->zName, n) ("butoindex" in a special parse)
         z_name = p.mprintf_s(if prefix == "sqlite_butoindex" { "sqlite_butoindex_%s_%d" } else { "sqlite_autoindex_%s_%d" }, &pf![z_t, n]);
+    }
+
+    // Check that no index of this name exists already (trunk e628951, build.c:4259: moved out
+    // of the `pName` branch so an invented "sqlite_autoindex_*" name is checked too).
+    if !p.in_rename_object() {
+        let zdb = p.db.a_db[i_db].z_db_s_name.clone();
+        if sqlite3_find_index(p, &z_name, Some(&zdb)).nn() {
+            if !if_not_exist {
+                p.error_msgf("index %s already exists", &pf![z_name]);
+            } else if p.db.init_busy {
+                p.error_msg(""); // corruptSchema() will do the error
+            } else {
+                crate::build::sqlite3_code_verify_schema(p, i_db as i32);
+                crate::ddl::sqlite3_force_not_read_only(p);
+            }
+            return;
+        }
     }
 
     // Check for authorization to create an index.

@@ -716,6 +716,13 @@ impl<'a> CheckpointTxnGuard<'a> {
                 "locking WAL_READ_LOCK(1..=4) in checkpoint requires WAL_WRITE_LOCK",
             ));
         }
+        let idxs: Vec<u8> = (1..(WAL_NREADER as u8)).map(|s| wal_read_lock_slot(s).unwrap()).collect();
+        if !idxs.iter().any(|i| self.acquired_stack.contains(i)) {
+            // walBusyLock(READ_LOCK(1), WAL_NREADER-1): the four locks are one xShmLock range
+            self.shm.lock_positive_readers_with_busy_internal(busy_handler)?;
+            self.acquired_stack.extend(idxs);
+            return Ok(());
+        }
         let mut newly_locked = Vec::with_capacity(4);
         for slot in 1..(WAL_NREADER as u8) {
             let idx = wal_read_lock_slot(slot).unwrap();
@@ -750,6 +757,12 @@ impl<'a> CheckpointTxnGuard<'a> {
 
     /// Releases `EXCLUSIVE WAL_READ_LOCK(1..=4)` in reverse order after `Restart`/`Truncate` (`wal.c:2467`).
     pub fn unlock_all_positive_readers(&mut self) -> Result<()> {
+        let idxs: Vec<u8> = (1..(WAL_NREADER as u8)).map(|s| wal_read_lock_slot(s).unwrap()).collect();
+        if idxs.iter().all(|i| self.acquired_stack.contains(i)) {
+            // walUnlockExclusive(READ_LOCK(1), WAL_NREADER-1): one xShmLock range
+            self.acquired_stack.retain(|x| !idxs.contains(x));
+            return self.shm.unlock_positive_readers_internal();
+        }
         let mut first_err: Option<SqliteError> = None;
         for slot in (1..(WAL_NREADER as u8)).rev() {
             let idx = wal_read_lock_slot(slot).unwrap();

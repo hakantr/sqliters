@@ -1065,6 +1065,83 @@ impl shm::ShmBackend for MemShmSession {
     }
 }
 
+/// The heap-memory wal-index of one file (`unixShmNode` with `hShm<0`, os_unix.c:5034; the memory
+/// VFS's only kind): `entry` owns the node shared by every connection of the file.
+fn open_heap_wal_shm(
+    entry: &Arc<MemEntry>,
+    file_readonly: bool,
+    min_shm_granularity: usize,
+    options: ShmOpenOptions,
+) -> Result<WalShm> {
+    {
+        let shm_readonly = file_readonly || options.readonly_shm;
+        let conn_id = NEXT_CONNECTION_ID.fetch_add(1, AtomicOrdering::Relaxed);
+
+        let mut views_to_drop_outside = Vec::new();
+        let node = {
+            // Strict lock order: `entry.shm_node` -> `node.inner` (matching `MemShmSession::close_session`)
+            // so DMS initialization + connection registration is atomic with `entry.shm_node` lookup.
+            let mut slot =
+                entry.shm_node.lock().map_err(|_| {
+                    SqliteError::new(ErrorCode::Internal, "poisoned entry shm mutex")
+                })?;
+            match *slot {
+                Some(ref existing) => {
+                    let node = Arc::clone(existing);
+                    let mut inner = node.inner.lock().map_err(|_| {
+                        SqliteError::new(ErrorCode::Internal, "poisoned MemShmNode")
+                    })?;
+                    if !inner.dms_initialized {
+                        if shm_readonly {
+                            if !options.allow_unreliable_readonly {
+                                return Err(SqliteError::with_extended(
+                                    extended::SQLITE_READONLY_CANTINIT,
+                                    "cannot initialize read-only in-memory WAL-index",
+                                ));
+                            }
+                        } else {
+                            inner.dms_initialized = true;
+                            views_to_drop_outside = std::mem::take(&mut inner.views);
+                            inner.allocated_regions = 0;
+                        }
+                    }
+                    inner.locks.register_connection(conn_id);
+                    drop(inner);
+                    node
+                }
+                None => {
+                    if shm_readonly && !options.allow_unreliable_readonly {
+                        return Err(SqliteError::with_extended(
+                            extended::SQLITE_READONLY_CANTINIT,
+                            "cannot initialize read-only in-memory WAL-index",
+                        ));
+                    }
+                    let created = Arc::new(MemShmNode::new(min_shm_granularity));
+                    {
+                        let mut inner = created.inner.lock().map_err(|_| {
+                            SqliteError::new(ErrorCode::Internal, "poisoned MemShmNode")
+                        })?;
+                        if !shm_readonly {
+                            inner.dms_initialized = true;
+                        }
+                        inner.locks.register_connection(conn_id);
+                    }
+                    *slot = Some(Arc::clone(&created));
+                    created
+                }
+            }
+        };
+        drop(views_to_drop_outside);
+
+        let session = Arc::new(MemShmSession {
+            node,
+            entry: Arc::clone(&entry),
+            readonly: shm_readonly,
+        });
+        Ok(WalShm::new(conn_id, session))
+    }
+}
+
 struct MemEntry {
     data: RwLock<Vec<u8>>,
     lock: Mutex<MemLockState>,
@@ -1359,71 +1436,7 @@ impl VfsFile for MemFile {
 
     fn open_wal_shm_with_options(&self, options: ShmOpenOptions) -> Result<WalShm> {
         self.ensure_open()?;
-        let shm_readonly = self.readonly || options.readonly_shm;
-        let conn_id = NEXT_CONNECTION_ID.fetch_add(1, AtomicOrdering::Relaxed);
-
-        let mut views_to_drop_outside = Vec::new();
-        let node = {
-            // Strict lock order: `entry.shm_node` -> `node.inner` (matching `MemShmSession::close_session`)
-            // so DMS initialization + connection registration is atomic with `entry.shm_node` lookup.
-            let mut slot =
-                self.entry.shm_node.lock().map_err(|_| {
-                    SqliteError::new(ErrorCode::Internal, "poisoned entry shm mutex")
-                })?;
-            match *slot {
-                Some(ref existing) => {
-                    let node = Arc::clone(existing);
-                    let mut inner = node.inner.lock().map_err(|_| {
-                        SqliteError::new(ErrorCode::Internal, "poisoned MemShmNode")
-                    })?;
-                    if !inner.dms_initialized {
-                        if shm_readonly {
-                            if !options.allow_unreliable_readonly {
-                                return Err(SqliteError::with_extended(
-                                    extended::SQLITE_READONLY_CANTINIT,
-                                    "cannot initialize read-only in-memory WAL-index",
-                                ));
-                            }
-                        } else {
-                            inner.dms_initialized = true;
-                            views_to_drop_outside = std::mem::take(&mut inner.views);
-                            inner.allocated_regions = 0;
-                        }
-                    }
-                    inner.locks.register_connection(conn_id);
-                    drop(inner);
-                    node
-                }
-                None => {
-                    if shm_readonly && !options.allow_unreliable_readonly {
-                        return Err(SqliteError::with_extended(
-                            extended::SQLITE_READONLY_CANTINIT,
-                            "cannot initialize read-only in-memory WAL-index",
-                        ));
-                    }
-                    let created = Arc::new(MemShmNode::new(self.min_shm_granularity));
-                    {
-                        let mut inner = created.inner.lock().map_err(|_| {
-                            SqliteError::new(ErrorCode::Internal, "poisoned MemShmNode")
-                        })?;
-                        if !shm_readonly {
-                            inner.dms_initialized = true;
-                        }
-                        inner.locks.register_connection(conn_id);
-                    }
-                    *slot = Some(Arc::clone(&created));
-                    created
-                }
-            }
-        };
-        drop(views_to_drop_outside);
-
-        let session = Arc::new(MemShmSession {
-            node,
-            entry: Arc::clone(&self.entry),
-            readonly: shm_readonly,
-        });
-        Ok(WalShm::new(conn_id, session))
+        open_heap_wal_shm(&self.entry, self.readonly, self.min_shm_granularity, options)
     }
 
     fn is_readonly(&self) -> bool {
@@ -2121,6 +2134,9 @@ struct UnixInodeInfo {
     has_active_shm_node: bool,
     /// `unixInodeInfo.bProcessLock`: a `unix-excl` file holds the process-wide exclusive lock.
     b_process_lock: bool,
+    /// The heap-memory wal-index of a `unix-excl` file (`unixShmNode` with `hShm<0`, used while
+    /// `bProcessLock` is set: os_unix.c:5034, 5139).
+    heap_shm_entry: Option<Arc<MemEntry>>,
 }
 
 #[cfg(unix)]
@@ -3758,6 +3774,25 @@ impl VfsFile for OsFile {
                     extended::SQLITE_READONLY_DBMOVED,
                     "database file identity changed since open",
                 ));
+            }
+            // `if( pInode->bProcessLock==0 ){ ...open the -shm file... }`: with the process-wide
+            // lock (`unix-excl`) the wal-index lives in heap memory, no -shm file exists
+            // (os_unix.c:5034, 5139).
+            let heap_entry = {
+                let mut inode = self
+                    .inode_info
+                    .lock()
+                    .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned inode mutex"))?;
+                if inode.b_process_lock {
+                    Some(Arc::clone(
+                        inode.heap_shm_entry.get_or_insert_with(|| Arc::new(MemEntry::new())),
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = heap_entry {
+                return open_heap_wal_shm(&entry, self.readonly, SHM_CHUNK_SIZE, options);
             }
             sys::unix::verify_local_filesystem_for_shm(db_file.as_raw_fd())?;
 

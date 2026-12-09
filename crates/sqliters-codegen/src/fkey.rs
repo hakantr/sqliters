@@ -862,7 +862,12 @@ fn fk_action_trigger(p: &mut Parse, tab: TableId, f: FkRef, changes: ExprListId)
         return None;
     }
     let cached = p.fk_action_triggers.iter().find(|x| x.0 == f.0 && x.1 == f.1).and_then(|x| if i_action == 0 { x.2 } else { x.3 });
-    if action == OE_None || cached.is_some() {
+    // (trunk f8cf1de, fkey.c:1419) `pTrigger` stays 0 when the action is OE_None: a trigger
+    // built for the real action is not returned while SQLITE_FkNoAction is set.
+    if action == OE_None {
+        return None;
+    }
+    if cached.is_some() {
         return cached;
     }
     let from = f.0;

@@ -7289,6 +7289,25 @@ impl Connection {
         Ok(())
     }
 
+    /// `sqlite3_create_collation(db, zName, eTextRep, ..)` with the numeric `eTextRep` of the C
+    /// API: main.c:2928-2937 (`createCollation`) maps SQLITE_UTF16 and SQLITE_UTF16_ALIGNED to
+    /// the native order and answers "SQLITE_MISUSE_BKPT" for anything outside UTF8..UTF16BE.
+    pub fn create_collation_text_rep(
+        &self,
+        name: &str,
+        text_rep: i32,
+        cmp: Option<execution_context::CollationFn>,
+    ) -> Result<()> {
+        let enc2 = if text_rep == 4 || text_rep == 8 { 2 } else { text_rep };
+        let encoding = match enc2 {
+            1 => TextEncoding::Utf8,
+            2 => TextEncoding::Utf16Le,
+            3 => TextEncoding::Utf16Be,
+            _ => return Err(SqliteError::misuse("bad parameter or other API misuse")),
+        };
+        self.create_collation_for_encoding(name, encoding, cmp)
+    }
+
     /// `sqlite3_create_collation_v2()` for one text encoding (`None` clears that encoding's
     /// function): comparisons use the function of the database encoding when there is one.
     pub fn create_collation_for_encoding(
@@ -7519,7 +7538,6 @@ impl Connection {
             && enabled != cur
         {
             inner.db_set.set_c_flag_toggled(bit, enabled);
-            inner.db_set.c_expire_all();
         }
         inner.db_set.c_flags_toggled() & bit != 0
     }
@@ -7527,7 +7545,8 @@ impl Connection {
     /// Queries (`None`) or sets the `SQLITE_FkNoAction` bit of `db->flags`
     /// (`sqlite3_test_control(SQLITE_TESTCTRL_FK_NO_ACTION)`, main.c:4350; set by
     /// `sqlite3changeset_apply_v2(SQLITE_CHANGESETAPPLY_FKNOACTION)`, sqlite3session.c:5758).
-    /// A change expires the prepared statements, as C's `schema_cookie -= 32` does there.
+    /// Since trunk f8cf1de nothing else happens (C dropped the `schema_cookie -= 32` that used
+    /// to expire the prepared statements, sqlite3session.c:5758 and :5940).
     #[doc(hidden)]
     pub fn session_fk_no_action(&self, enabled: Option<bool>) -> bool {
         let bit = sqliters_codegen::consts::SQLITE_FkNoAction;
@@ -7540,7 +7559,6 @@ impl Connection {
             && enabled != cur
         {
             inner.db_set.set_c_flag_toggled(bit, enabled);
-            inner.db_set.c_expire_all();
         }
         inner.db_set.c_flags_toggled() & bit != 0
     }
