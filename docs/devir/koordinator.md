@@ -2,6 +2,13 @@
 
 Bu not koordinatör oturumunun (ana worktree, dal `tek-c-yolu`) devridir. Kurallar `AGENTS.md`'dedir ("Çalışma düzeni ve kararlar"); burada yalnız anlık durum, yöntem ve sıradaki adımlar var. Yeni koordinatör oturumu önce `AGENTS.md`, `docs/DURUM.md` ve bu notu okur.
 
+## 0. Güncel (2026-12-10, oturum sürüyor)
+
+- **Referans `01d2ef3c`** (15 commit; §4 yöntemiyle). Betikler: `target/koord/ref31.sh` (sqliters-ref'te derleme + C tabanı), `ref31-main.sh` (ana ağaç geçişi). Eskiler `*-e524460b`.
+- **d31 sürüyor:** `verify-tcl.sh d31 bin/d31-df2a503 koord-r61` (log `target/koord/d31-tcl.log`). `cargo test` bitti: 64; yeni 5'i kaynak kimliği (R64 kapatır).
+- **Ajanlar:** R63 `paylasim` 30. tur (sqliters-sc, başlangıç `92df3a43`), R64 `trunk-denetim` tur 2 (sqliters-ref, başlangıç `a3132fe5`; önce F2.17). Scratch: `/tmp/claude-1000/s/090254133245/scratchpad/r63`, `r64`. Y-64 listeleri kalıcı: `target/koord/y64/`.
+- **d31'den sonra koordinatör:** paylasim başlangıç halinin tam koşusu `verify-tcl.sh koord-p30 bin/p30-c4109e0 d31` ve sonucu R63'e mesajla iletmek; R64'e `d31.tsv`'nin hazır olduğunu bildirmek.
+
 ## 1. Anlık durum (2026-12-09 kapanış)
 
 - **Dal:** `tek-c-yolu`. Son kod birleştirmesi `9b8682e` (trunk-denetim R61); ondan önce `dee94f9` (yetenek R59).
