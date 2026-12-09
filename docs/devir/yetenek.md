@@ -317,3 +317,11 @@ Onemli bulgu: kalan farklar tek basina blok calistirmada (mkblk/mkloop/mkreal il
 3. stmtvtab (Arc<StmtLive> tasarimi).
 4. DEBUG fonksiyonlari (DEBUG referans tablo gerekir).
 5. Unix backend aralik kilidi, exclusive-mode xShmLock atlama.
+
+## 9. Tur 6 dogrulama (son ikili: fc09db54)
+- Ek commit fc09db54: pager, lockBtree sayfa boyutu uyusmazliginda sayfa 1'i onbellekten atar (btree.c:3340-3360). Tur 5'in pager_get(1) degisikligi superlock-6.12/6.13'u bozmustu (koord-r51 75/75); simdi 75/75.
+- Tam takim (ref-y-full7, backup_ioerr haric, 1543 dosya, JOBS=3): koord-r51'e gore yalniz sayi dususleri: misc7 1140->1092 (Tur 5, ioerr dongu uzunlugu; C 1197), pagerfault 10435->10429 (Tur 5: bin6 ile de 10429), walfault 2102->2063 (Tur 5 + walfault-14-shmerr C'ye esitlendi), walfault2 304->292 (BU TUR: walfault2-1-shmerr 15 -> 9, C 9; yani C'ye esit). Hicbir dosya gecmeden kalmadi.
+- backup_ioerr (tek basina, TIMEOUT=7200): 81376/81376, d29 ile ayni.
+- CLI betikleri (run-sql): 27 dosya, d29 ile fark yok.
+- cargo test --workspace --no-fail-fast: basarisiz adlar d29-cargo-fails (61) icinde, yeni yok.
+- Calistirilmadi: dosya basina C karsilastirmasi icin ayrica taban-c ile tam `compare` raporu (yalniz koord-r51 ve d29 ile karsilastirildi).
