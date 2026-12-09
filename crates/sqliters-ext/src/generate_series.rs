@@ -278,6 +278,27 @@ impl VirtualTable for GenerateSeriesTable {
                 a_idx[i_col] = i as i64;
             }
         }
+        if !info.order_by.is_empty() {
+            // series.c:868-886 (trunk 7ee00cd)
+            let i_ob = info.order_by[0].i_column;
+            if i_ob == 0 || i_ob == -1 {
+                // SERIES_COLUMN_VALUE or SERIES_COLUMN_ROWID. The rowid is an alias for value,
+                // and both are unique, so the series can be generated in the requested order
+                // regardless of any subsequent ORDER BY terms.
+                if info.order_by[0].desc {
+                    idx_num |= 0x08;
+                } else {
+                    idx_num |= 0x10;
+                }
+                info.order_by_consumed = true;
+            } else {
+                // The core will sort the output, so it needs to see every row. A LIMIT or
+                // OFFSET applied here would discard rows before the sort
+                idx_num &= !0x60;
+                a_idx[3] = -1;
+                a_idx[4] = -1;
+            }
+        }
         if a_idx[3] == 0 {
             // Ignore OFFSET if LIMIT is omitted
             idx_num &= !0x60;
@@ -305,14 +326,6 @@ impl VirtualTable for GenerateSeriesTable {
             // Both start= and stop= boundaries are available. This is the the preferred case
             info.estimated_cost = (2 - i32::from((idx_num & 4) != 0)) as f64;
             info.estimated_rows = 1000;
-            if !info.order_by.is_empty() && info.order_by[0].i_column == 0 {
-                if info.order_by[0].desc {
-                    idx_num |= 0x08;
-                } else {
-                    idx_num |= 0x10;
-                }
-                info.order_by_consumed = true;
-            }
         } else if (idx_num & 0x21) == 0x21 {
             // We have start= and LIMIT
             info.estimated_rows = 2500;
