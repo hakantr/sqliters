@@ -1746,6 +1746,8 @@ pub(crate) struct ConnectionInner {
     /// The error of the schema-row read a prepare that only sees the connection asked for
     /// ([`Self::c_prefetch_schema_rows`]); the statement that needs the schema takes it.
     pub(crate) c_schema_read_err: Option<SqliteError>,
+    /// The rows [`Self::c_check_schema_load`] read for a load of C's schema, until the caller keeps them for the generator.
+    pub(crate) c_checked_rows: Option<(usize, crate::db_set::LoadRows)>,
     pub(crate) advisory_expire_generation: u64,
     pub(crate) simulated_cleanup_io_error: Option<SqliteError>,
     pub(crate) panic_on_next_pending_drop: bool,
@@ -2935,14 +2937,14 @@ impl ConnectionInner {
     /// rowid` of database `i_db`, read from its schema table b-tree in a read transaction of its
     /// own when none is open (`openedTransaction`, prepare.c:360-368). `None`: the database has
     /// no b-tree yet, or the read failed (the load that gates the schema has reported the error).
-    pub(crate) fn c_read_schema_rows(&mut self, i_db: usize) -> Option<Vec<sqliters_codegen::build_tab::SchemaRow>> {
+    pub(crate) fn c_read_schema_rows(&mut self, i_db: usize) -> Option<crate::db_set::LoadRows> {
         self.c_read_schema_rows_res(i_db).ok().flatten()
     }
 
     /// [`Self::c_read_schema_rows`] with the error of opening the read transaction
     /// (`sqlite3BtreeBeginTrans()` of prepare.c:362: the busy handler ran, a hot journal was
     /// rolled back ...).
-    pub(crate) fn c_read_schema_rows_res(&mut self, i_db: usize) -> Result<Option<Vec<sqliters_codegen::build_tab::SchemaRow>>> {
+    pub(crate) fn c_read_schema_rows_res(&mut self, i_db: usize) -> Result<Option<crate::db_set::LoadRows>> {
         let Some(slot) = self.db_set.slots_mut().get_mut(i_db) else { return Ok(None) };
         let Some(bt) = slot.btree.as_mut() else { return Ok(None) };
         let opened = bt.transaction_state() == TransactionState::Open;
@@ -2950,6 +2952,8 @@ impl ConnectionInner {
             self.busy_policy.retry_btree(bt, |b| b.begin_read())?;
         }
         let rows = crate::db_set::DbSlot::read_schema_rows(bt);
+        // analyze.c:1850: sqlite3AnalysisLoad() reads sqlite_stat1 in the same transaction
+        let stat = rows.as_ref().map(|r| crate::db_set::DbSlot::read_stat1_rows(bt, r)).unwrap_or_default();
         // prepare.c:360-368, 410-417: "if( openedTransaction ) sqlite3BtreeCommit(pDb->pBt)"
         if opened {
             let _ = bt.end_read_if_unused();
@@ -2967,7 +2971,7 @@ impl ConnectionInner {
                 ..Default::default()
             });
         }
-        Ok(Some(rows))
+        Ok(Some(crate::db_set::LoadRows { rows, stat }))
     }
 
     fn ensure_schemas_loaded_for_prepare(&mut self, force_recheck_open: bool) -> Result<bool> {
@@ -3015,6 +3019,12 @@ impl ConnectionInner {
                     Err(e) => Err(e),
                     Ok(()) => slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name),
                 };
+                if let Some((i, rows)) = self.c_checked_rows.take() {
+                    // (the load's rows, read once: the generator takes them, prepare.c:392)
+                    if i == idx { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
+                }
+                let slot = &mut self.db_set.slots_mut()[idx];
+                let bt = slot.btree.as_mut().unwrap();
                 let mut enc_mismatch = false;
                 if bt.pager().page_count() > 0 {
                     if !enc_fixed {
@@ -3080,6 +3090,11 @@ impl ConnectionInner {
                     Err(e) => Err(e),
                     Ok(()) => slot.schema.ensure_fresh_in_tx_for_schema(bt, &slot_name),
                 };
+                if let Some((i, rows)) = self.c_checked_rows.take() {
+                    // (the load's rows, read once: the generator takes them, prepare.c:392)
+                    if i == idx { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
+                }
+                let slot = &mut self.db_set.slots_mut()[idx];
                 let callback_ran = load_res.is_err() && crate::schema::init_callback_ran();
                 // (sqlite3InitOne runs only when the schema is loaded afresh)
                 let reloaded = !prev_loaded
@@ -3144,8 +3159,11 @@ impl ConnectionInner {
         // (the load also loads the schemas of the other databases that are not: prepare.c:472-495)
         self.c_read_pending_schema_rows()?;
         // (prepare.c:104: the callback sets DBFLAG_EncodingFixed on entry, whatever becomes of the row)
-        crate::schema::set_init_callback_ran(!rows.is_empty());
-        match cgen::run_init_check(&cgen::DbState::of_inner(self), &self.functions, &self.collations, idx, rows, 0, mx_page) {
+        crate::schema::set_init_callback_ran(!rows.rows.is_empty());
+        // (the rows of this read are the load's: the generator takes them instead of reading again)
+        let check_rows = rows.rows.clone();
+        self.c_checked_rows = Some((idx, rows));
+        match cgen::run_init_check(&cgen::DbState::of_inner(self), &self.functions, &self.collations, idx, check_rows, 0, mx_page) {
             None => Ok(()),
             Some((rc, msg)) => {
                 let msg = msg.unwrap_or_else(|| ErrorCode::from_raw_primary(rc).as_str().to_owned());
@@ -3162,6 +3180,10 @@ impl ConnectionInner {
             if !self.db_set.c_rows_wanted(idx) {
                 // (rows read for a load that did not happen are not C's)
                 self.db_set.slots()[idx].c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                continue;
+            }
+            // (the rows are read once per load: prepare.c:392 runs its SELECT once)
+            if self.db_set.slots()[idx].c_has_schema_rows() {
                 continue;
             }
             match self.c_read_schema_rows_res(idx) {
@@ -4922,6 +4944,7 @@ impl Connection {
             schema_generation: 0,
             v1_expire_generation: 0,
             c_schema_read_err: None,
+            c_checked_rows: None,
             advisory_expire_generation: 0,
             simulated_cleanup_io_error: None,
             panic_on_next_pending_drop: false,
@@ -8720,10 +8743,13 @@ pub(crate) fn connect_vtab_misses(
         }
         // (sqlite3_declare_vtab() runs the parser, which stops at a pending interrupt)
         let interrupted = inner.default_interrupt_pending(shared);
-        let res = inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
+        // (the constructor's own statements prepare on this connection while the statement being
+        // prepared holds the schema objects: the rows a load of C's schema reads are read here,
+        // where the connection can be lent to the load, prepare.c:392-404)
+        let res = inner.c_read_pending_schema_rows().and_then(|()| inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
             ctx.stmt_tx.interrupt_vtab_declaration = interrupted;
             crate::vtab::ensure_vtab_connected(ctx, DatabaseId(i_db), &table, true).map(|_| ())
-        });
+        }));
         if let Err(e) = res {
             cgen::note_vtab_connect_error(i_db, &table, e.extended_code, e.message);
         }

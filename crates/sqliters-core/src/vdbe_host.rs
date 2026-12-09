@@ -2568,6 +2568,8 @@ impl VdbeHost for WriteHost<'_, '_> {
         // "sqlite_stat1", sInfo.zDatabase)) && IsOrdinaryTable(pStat1) ){ zSql =
         // sqlite3MPrintf(db, "SELECT tbl,idx,stat FROM %Q.sqlite_stat1", sInfo.zDatabase); rc =
         // sqlite3_exec(db, zSql, analysisLoader, &sInfo, 0); }"
+        // (the rows sqlite3AnalysisLoad() read, in the order its scan returned them)
+        let mut loaded_rows: Option<crate::db_set::StatRows> = None;
         let read = match self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
             Some(slot) if slot.btree.is_some() => {
                 slot.schema.clear_stat1_for_load().then(|| slot.name.replace('\'', "''"))
@@ -2578,9 +2580,17 @@ impl VdbeHost for WriteHost<'_, '_> {
             let sql = format!("SELECT tbl,idx,stat FROM '{z_db}'.sqlite_stat1");
             match self.nested_select(&sql)? {
                 Some(mut rows) => {
+                    loaded_rows = Some(rows.iter().filter_map(|r| {
+                        let text = |v: Option<&Value>| match v {
+                            None | Some(Value::Null) => None,
+                            Some(Value::Blob(b)) | Some(Value::RawText(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+                            Some(Value::Text(t)) => Some(t.clone()),
+                            Some(other) => Some(other.to_text_lossy()),
+                        };
+                        Some((text(r.first())?, text(r.get(1)), text(r.get(2))?))
+                    }).collect());
                     // (under PRAGMA reverse_unordered_selects the scan returned the rows last
-                    // first; the schema keeps them in table order and gives them to the
-                    // generator reversed, DbSlot::c_stat_reverse)
+                    // first; the old catalog keeps them in table order)
                     if self.ctx.inner.db_set.c_flags_toggled() & 0x1000 != 0 {
                         rows.reverse();
                     }
@@ -2601,22 +2611,20 @@ impl VdbeHost for WriteHost<'_, '_> {
                         && let Some(ref mut bt) = slot.btree
                     {
                         slot.schema.reload_stat1(bt)?;
+                        let mut rows = slot.schema.stat1_rows.clone();
+                        if slot.c_stat_reverse {
+                            rows.reverse();
+                        }
+                        loaded_rows = Some(rows);
                     }
                 }
             }
         }
         self.ctx.inner.db_set.c_note_stats(true);
         // (the rows sqlite3AnalysisLoad() read, in the order it read them)
-        let loaded_rows = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)).map(|slot| {
-            let mut rows = slot.c_stat_rows.clone().unwrap_or_else(|| slot.schema.stat1_rows.clone());
-            if slot.c_stat_reverse {
-                rows.reverse();
-            }
-            rows
-        });
-        if let Some(rows) = loaded_rows {
-            crate::cgen::c_apply_schema_event(self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::LoadAnalysis(rows));
-        }
+        crate::cgen::c_apply_schema_event(
+            self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::LoadAnalysis(loaded_rows.unwrap_or_default()),
+        );
         self.ctx.inner.schema_generation = self.ctx.inner.schema_generation.wrapping_add(1);
         self.ctx.inner.v1_expire_generation = self.ctx.inner.v1_expire_generation.wrapping_add(1);
         Ok(())
