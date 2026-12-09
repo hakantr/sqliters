@@ -496,6 +496,15 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("btree_set_cache_size", "btree_set_cache_size"),
     ("btree_pager_stats", "btree_pager_stats"),
     ("btree_ismemdb", "btree_ismemdb"),
+    ("pcache_stats", "pcache_stats"),
+    ("sqlite3_intarray_create", "sqlite3_intarray_create"),
+    ("sqlite3_intarray_bind", "sqlite3_intarray_bind"),
+    ("vfs_unregister_all", "vfs_unregister_all"),
+    ("vfs_reregister_all", "vfs_reregister_all"),
+    ("sqlite3_prepare_tkt3134", "sqlite3_prepare_tkt3134"),
+    ("file_control_test", "file_control_test"),
+    ("file_control_lasterrno_test", "file_control_lasterrno_test"),
+    ("file_control_lockproxy_test", "file_control_lockproxy_test"),
     ("sqlite3_limit", "sqlite3_limit"),
     ("decode_hexdb", "decode_hexdb"),
     ("sqlite3_db_config", "sqlite3_db_config"),
@@ -662,7 +671,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("breakpoint", "noop_zero"),
     ("clang_sanitize_address", "clang_sanitize_address"),
     ("atomic_batch_write", "noop_zero"),
-    ("tcl_variable_type", "noop_zero"),
+    ("tcl_variable_type", "tcl_variable_type"),
     ("translate_selftest", "noop_zero"),
     ("testvfs", "testvfs"),
     ("sqlite3_db_status", "sqlite3_db_status"),
@@ -1276,6 +1285,12 @@ impl VfsFile for HarnessVfsFile {
         self.inner.vfs_name_stack()
     }
 
+    /// SQLITE_FCNTL_TEMPFILENAME goes on to the real file as well (tvfsFileControl falls through
+    /// to sqlite3OsFileControl(pReal)).
+    fn temp_filename(&self) -> Option<String> {
+        self.inner.temp_filename()
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> sqliters_types::Result<usize> {
         if let Some(script) = &self.script {
             let name = self.pragma_path.as_deref().map(Path::to_string_lossy).unwrap_or_default();
@@ -1723,6 +1738,8 @@ pub struct SqliteTestHost {
     crash_default: bool,
     /// The registered VFS names in `sqlite3_vfs_find(0)->pNext` order (the default first).
     vfs_order: Vec<String>,
+    /// test1.c:6886 `apVfs[]`: the VFSes `vfs_unregister_all` removed, in registration-list order.
+    saved_vfs: Vec<String>,
     /// `sqlite3_memdebug_vfs_oom_test` (os.c:65), initially 1.
     memdebug_vfs_oom_test: i32,
     /// Buffers of the `sqlite3_malloc` / `sqlite3_realloc` Tcl commands, by pointer text.
@@ -1915,6 +1932,29 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
         let n = args[0].value.to_integer_lossy() as i32;
         Ok(Value::Blob(vec![0u8; n.max(0) as usize]).into())
     });
+    // test_func.c:350-420 hex_to_utf16be/hex_to_utf16le/hex_to_utf8(HEX): HEX is decoded pairwise
+    // (testHexToBin; a non-hex digit counts as 0, an odd trailing digit is ignored) into N/2
+    // bytes that become the text result in UTF-16BE, UTF-16LE or UTF-8 (sqlite3_result_text16be,
+    // sqlite3_result_text16le, sqlite3_result_text with sqlite3_free as destructor)
+    for (name, encoding) in [
+        ("hex_to_utf16be", TextEncoding::Utf16Be),
+        ("hex_to_utf16le", TextEncoding::Utf16Le),
+        ("hex_to_utf8", TextEncoding::Utf8),
+    ] {
+        let _ = conn.create_scalar_function(name, 1, FunctionFlags::NONE, move |args| {
+            // (sqlite3_value_text of a NULL argument is a NULL pointer: n=0, nothing decoded)
+            let hex = if args[0].value.is_null() { String::new() } else { args[0].value.to_text_lossy() };
+            let digit = |c: u8| match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'f' => c - b'a' + 10,
+                b'A'..=b'F' => c - b'A' + 10,
+                _ => 0,
+            };
+            let h = hex.as_bytes();
+            let bytes: Vec<u8> = (0..h.len() / 2).map(|i| (digit(h[2 * i]) << 4) | digit(h[2 * i + 1])).collect();
+            Ok(RuntimeValue::with_owned_text(bytes, encoding, drop))
+        });
+    }
     // test_func.c test_getsubtype(V): sqlite3_result_int(context, sqlite3_value_subtype(V))
     let _ = conn.create_scalar_function("test_getsubtype", 1, FunctionFlags::NONE, |args| {
         Ok(Value::Integer(i64::from(args[0].subtype)).into())
@@ -2091,6 +2131,7 @@ impl SqliteTestHost {
             multiplex_default: false,
             quota_default: false,
             crash_default: false,
+            saved_vfs: Vec::new(),
             vfs_order: ["unix", "memdb", "unix-excl", "unix-dotfile", "unix-none"]
                 .map(str::to_owned)
                 .to_vec(),
@@ -3704,6 +3745,10 @@ fn dispatch_host_builtin(
             }
             let ms = crate::expr::parse_tcl_int(args[0].trim())
                 .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[0])))?;
+            // (main.c sqlite3_sleep: "pVfs = sqlite3_vfs_find(0); if( pVfs==0 ) return 0;")
+            if host.borrow().vfs_order.is_empty() {
+                return Ok("0".to_string());
+            }
             let ms = ms.clamp(0, i64::from(i32::MAX / 1000));
             std::thread::sleep(std::time::Duration::from_millis(ms as u64));
             Ok(ms.to_string())
@@ -4539,6 +4584,124 @@ fn dispatch_host_builtin(
         "btree_set_cache_size" => cmd_btree_set_cache_size(host, args),
         "btree_pager_stats" => cmd_btree_pager_stats(host, args),
         "btree_ismemdb" => cmd_btree_ismemdb(host, args),
+        // test1.c:7708 test_pcache_stats -> pcache1.c:1312 sqlite3PcacheStats. The reference
+        // build is not SQLITE_ENABLE_MEMORY_MANAGEMENT and is threadsafe, so pcache1Init sets
+        // pcache1.separateCache (pcache1.c: "Always use a unified cache if MEMORY_MANAGEMENT");
+        // every PCache then owns its PGroup (as in this port) and the global group
+        // `pcache1.grp` stays zeroed: nPurgeable = nMaxPage = nMinPage = 0 and no LRU entry.
+        // test1.c:6935 file_control_test DB: arity and DB lookup, then four sqlite3_file_control()
+        // calls whose results are only assert()ed (NOTFOUND for a NULL zDbName, ERROR for an
+        // unknown name, NOTFOUND for op -1 on "main"/"temp"). The port has no generic
+        // sqlite3_file_control(db, name, op, arg) (only one accessor per verb), so those
+        // assertions are not evaluated here.
+        // test1.c:6967 file_control_lasterrno_test DB: sqlite3_file_control(db, 0,
+        // SQLITE_LAST_ERRNO, &iArg); a non-zero rc is returned as the error, a non-zero errno
+        // as "Unexpected non-zero errno". A freshly opened database has lastErrno 0
+        // (os_unix.c:4171); the port's VFS keeps it per thread (`store_last_errno`) and has no
+        // per-file accessor, so only the arity and the DB lookup are checked here.
+        "file_control_lasterrno_test" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB")));
+            }
+            resolve_db_conn_and_cmd_name(host, &args[0])?;
+            Ok(String::new())
+        }
+        // test1.c:7121 file_control_lockproxy_test DB PWD: the body is compiled only for
+        // SQLITE_ENABLE_LOCKING_STYLE on __APPLE__; elsewhere only the arguments are checked
+        "file_control_lockproxy_test" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB PWD")));
+            }
+            resolve_db_conn_and_cmd_name(host, &args[0])?;
+            Ok(String::new())
+        }
+        "file_control_test" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB")));
+            }
+            resolve_db_conn_and_cmd_name(host, &args[0])?;
+            Ok(String::new())
+        }
+        // test1.c:6257 tcl_variable_type VARIABLE: the name of the internal representation of the
+        // variable's value (pVar->typePtr->name); a pure string object has none, so the result
+        // is empty. (Tcl 8.6 names every integer "int"; the interpreter models the
+        // representations in `Rep`, a byte array carries its own flag.)
+        "tcl_variable_type" => {
+            let [name] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} VARIABLE\"")));
+            };
+            let value = interp.get_scalar(name).map_err(TclControl::Error)?;
+            use crate::interp::Rep;
+            Ok(if value.bytearray {
+                "bytearray"
+            } else {
+                match interp.eff_rep(&value) {
+                    Rep::Int => "int",
+                    Rep::Double => "double",
+                    Rep::List => "list",
+                    Rep::Infer | Rep::Str | Rep::Lit => "",
+                }
+            }
+            .to_owned())
+        }
+        // test1.c:6893 vfs_unregister_all: "apVfs[i] = sqlite3_vfs_find(0); if( apVfs[i]==0 )
+        // break; sqlite3_vfs_unregister(apVfs[i]);" at most ArraySize(apVfs)==20 times
+        "vfs_unregister_all" => {
+            let mut h = host.borrow_mut();
+            h.saved_vfs.clear();
+            while h.saved_vfs.len() < 20 && !h.vfs_order.is_empty() {
+                let name = h.vfs_order.remove(0);
+                h.saved_vfs.push(name);
+            }
+            Ok(String::new())
+        }
+        // test1.c:6911 vfs_reregister_all: "for(i=nVfs-1; i>=0; i--) sqlite3_vfs_register(apVfs[i], 1)"
+        "vfs_reregister_all" => {
+            let mut h = host.borrow_mut();
+            for name in h.saved_vfs.clone().into_iter().rev() {
+                h.register_vfs_name(&name, true);
+            }
+            Ok(String::new())
+        }
+        // test1.c:5325 sqlite3_prepare_tkt3134 DB: sqlite3_prepare_v2(db, &zSql[1], 0, &pStmt, 0)
+        // on a zero-length string (nByte 0): no statement is made, the result is empty
+        "sqlite3_prepare_tkt3134" => {
+            let [db] = args else {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB sql bytes tailvar\""
+                )));
+            };
+            cmd_prepare(
+                host,
+                interp,
+                invoked_name,
+                PrepareMode::V2,
+                &[db.clone(), String::new(), "0".to_owned(), "tkt3134_tail".to_owned()],
+            )
+        }
+        // test_intarray.c:299 sqlite3_intarray_create DB NAME
+        "sqlite3_intarray_create" => {
+            let [db, name] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
+            };
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+            crate::intarray::create(&conn, name).map_err(|e| {
+                TclControl::Error(sqlite_err_name(e.extended_code).to_owned())
+            })
+        }
+        // test_intarray.c:334 sqlite3_intarray_bind INTARRAY ?VALUE ...?: a value that is not a
+        // wide integer counts as 0 (Tcl_GetWideIntFromObj(0, ..) leaves x = 0)
+        "sqlite3_intarray_bind" => {
+            let Some((array, values)) = args.split_first() else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} INTARRAY\"")));
+            };
+            let values = values.iter().map(|v| parse_tcl_int(v.trim()).unwrap_or(0)).collect();
+            crate::intarray::bind(array, values);
+            Ok(String::new())
+        }
+        "pcache_stats" => {
+            Ok("current 0 max 0 min 0 recyclable 0".to_string())
+        }
         "sqlite3_limit" => cmd_sqlite3_limit(host, invoked_name, args),
         "optimization_control" => cmd_optimization_control(host, args),
         "sqlite3_db_config" => cmd_sqlite3_db_config(host, invoked_name, args),
@@ -4942,14 +5105,10 @@ fn dispatch_host_builtin(
             }
             Ok(format_list(&items))
         }
-        // test1.c test_release_memory: ?N?; no process wide page cache group is reachable
-        // from here (the caches belong to their connections), so nothing is released
-        "sqlite3_release_memory" => {
-            if args.len() > 1 {
-                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} ?N?\"")));
-            }
-            Ok("0".to_string())
-        }
+        // test1.c:6422 test_release_memory: the body is compiled only under
+        // SQLITE_ENABLE_MEMORY_MANAGEMENT (not set in this build), so the command checks no
+        // arguments and returns the empty result
+        "sqlite3_release_memory" => Ok(String::new()),
         // test_malloc.c test_malloc / test_realloc / test_free: raw sqlite3_malloc() & co on the
         // memory budget; the "pointer" is a text key of the held buffer ("0" is NULL)
         "sqlite3_malloc" | "sqlite3_realloc" | "sqlite3_free" => {
