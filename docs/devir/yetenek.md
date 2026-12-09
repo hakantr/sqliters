@@ -339,7 +339,11 @@ Commitler (yetenek): 9b9bd06c, 415808af, 8b449e53, 4fd9f73b, memdb commit'i (git
 - types3: C 18 / 6 / 17. `tcl_variable_type`. Kalan types3-1.6 (binary scan sonrasi bytearray+string rep; Tcl nesne modeli).
 - tkt-3fe897352e: hex_to_utf16be/le/utf8 (test_func.c) eklendi ama sonuc hala 0/4: lone surrogate (D800) metinde C EDA080 uretir, port Value::Text(String) U+FFFD'ye cevirir (gecersiz UTF-8 tasiyamiyor).
 - dbpagefault: C 882 / 60 / 131 gecen (140 sayilan, C 883): `sqlite3 db f -vfs memdb` (harness open_db_cmd).
-Tam suite sonucu: bkz. 4.
+## 4. Dogrulama (d30'a gore; ikili: ref-y/bin, son kod commit'i memdb, sonra yalniz test commit'i c9053072)
+- Tam Tcl suite (ref-y-t7, backup_ioerr haric, 1543 dosya): daha kotu dosya yok. Beklenen R56/R58 farklari: misc7 1092/1092, walfault 2063, walfault2 292, pagerfault 10476. fts3rnd ilk kosuda timeout; tek basina 97466/139716 = d30. Iyilesen: winrange, merge1, filectrl, intarray, capi3, types3, fuzz3, dbpagefault, ioerr2 (2541->2568), e_select (630/631 -> 631/631).
+- backup_ioerr tek basina: sonuc ust satirda (81376/81376 ise d30 ile ayni).
+- CLI betikleri: d30-sql ile ayni (sort -u).
+- cargo test --workspace: basarisiz adlar d30'un 61'i; ek 2 (explain_equals_c, explain_compound_union_by_merge) trunk bd27afc/fa4cadf ile eski C beklentilerini degistirdigi icin beklentiler yeni C ciktisiyla (sqlite3_ext) yenilendi (c9053072), sonra gecti. Yeniden tam cargo kosulmadi (yalniz bu iki test).
 
 ## 2. Su anki durum
 Her sey commit'li. Calisan surec yok (ref-y-t7 tam kosu bitti).
