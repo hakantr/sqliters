@@ -9,6 +9,7 @@ mod fs_metadata_fixture;
 mod multiplex;
 mod quota;
 mod fts5_fixture;
+mod intarray;
 pub mod harness;
 pub mod interp;
 pub mod list;

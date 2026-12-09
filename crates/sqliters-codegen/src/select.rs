@@ -3072,6 +3072,28 @@ fn generate_with_recursive_query(p: &mut Parse, sel: SelectId, dest: &mut Select
 /// `multiSelect(pParse, p, pDest)`: this routine is called to process a compound query form
 /// from two or more separate queries using UNION, UNION ALL, EXCEPT, or INTERSECT. The
 /// right-most SELECT is `sel`; the others are found through `pPrior`.
+/// `selectIsUnionAll(p)` (select.c:2975, trunk fa4cadf): true if every compound operator in the
+/// compound SELECT that ends with `sel` is UNION ALL.
+fn select_is_union_all(p: &Parse, mut sel: SelectId) -> bool {
+    while p.s(sel).p_prior.nn() {
+        if p.s(sel).op != TK_ALL {
+            return false;
+        }
+        sel = p.s(sel).p_prior;
+    }
+    true
+}
+
+/// `selectIsUnionAndUnionAll(p)` (select.c:2986): true if `sel` is preceded by zero or more
+/// UNION operators, and then zero or more UNION ALL operators.
+fn select_is_union_and_union_all(p: &Parse, sel: SelectId) -> bool {
+    let mut x = p.s(sel).p_prior;
+    while p.s(x).p_prior.nn() && p.s(x).op == TK_UNION {
+        x = p.s(x).p_prior;
+    }
+    select_is_union_all(p, x)
+}
+
 fn multi_select(p: &mut Parse, sel: SelectId, p_dest: &mut SelectDest) -> i32 {
     let mut rc = SQLITE_OK;
     let prior = p.s(sel).p_prior;
@@ -3102,7 +3124,7 @@ fn multi_select(p: &mut Parse, sel: SelectId, p_dest: &mut SelectDest) -> i32 {
             generate_with_recursive_query(p, sel, &mut dest);
         } else if p.s(sel).p_order_by.nn() {
             return crate::merge::multi_select_by_merge(p, sel, p_dest);
-        } else if p.s(sel).op != TK_ALL && !union_with_limit_one(p, sel) {
+        } else if !select_is_union_all(p, sel) && !(union_with_limit_one(p, sel) && select_is_union_and_union_all(p, sel)) {
             // UNION, INTERSECT and EXCEPT without an ORDER BY clause are computed by the merge
             // algorithm with a synthesized "ORDER BY 1".
             let one = sqlite3_expr_int32(p, 1);
