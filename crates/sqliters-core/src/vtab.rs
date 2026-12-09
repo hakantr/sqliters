@@ -3283,6 +3283,15 @@ impl PragmaVTabModule {
                 true,
                 true,
             ),
+            // pragma.c PragTyp_STATS (SQLITE_DEBUG only): NeedSchema|Result0|SchemaReq, so a
+            // hidden `schema` column and no `arg`
+            "stats" if sqliters_types::debug_enabled() => (
+                "CREATE TABLE x(tbl,idx,wdth,hght,flgs,schema hidden)",
+                5,
+                false,
+                true,
+                false,
+            ),
             "database_list" => ("CREATE TABLE x(seq,name,file)", 3, false, false, false),
             "collation_list" => ("CREATE TABLE x(seq,name)", 2, false, false, false),
             "compile_options" => ("CREATE TABLE x(compile_options)", 1, false, false, false),
@@ -3987,7 +3996,7 @@ pub fn enabled_builtin_function_list() -> impl Iterator<Item = &'static (&'stati
         .filter(|f| sqliters_codegen::builtin_gate::builtin_func_enabled(f.0))
 }
 
-const fn builtin_function_list() -> [(&'static str, &'static str, i64, i64); 161] {
+const fn builtin_function_list() -> [(&'static str, &'static str, i64, i64); 162] {
     use sqliters_codegen::builtin_funcs::BUILTIN_FUNCS;
     use sqliters_codegen::consts::SQLITE_FUNC_INTERNAL;
     use sqliters_types::FunctionFlags;
@@ -3998,7 +4007,7 @@ const fn builtin_function_list() -> [(&'static str, &'static str, i64, i64); 161
 
     // The pinned native dump preserves the sqlite3BuiltinFunctions hash walk.
     // pragmaFunclistLine hides internal functions and inverts SQLITE_FUNC_UNSAFE.
-    let mut rows = [("", "", 0, 0); 161];
+    let mut rows = [("", "", 0, 0); 162];
     let mut builtin = 0;
     let mut row = 0;
     while builtin < BUILTIN_FUNCS.len() {

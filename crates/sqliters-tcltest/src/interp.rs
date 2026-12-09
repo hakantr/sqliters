@@ -4575,7 +4575,11 @@ impl<'scope> TclInterp<'scope> {
             }
             "copy" | "rename" => {
                 let mut i = 1;
+                let mut force = false;
                 while i < args.len() && args[i].starts_with('-') {
+                    if args[i] == "-force" {
+                        force = true;
+                    }
                     if args[i] == "--" {
                         i += 1;
                         break;
@@ -4586,6 +4590,11 @@ impl<'scope> TclInterp<'scope> {
                     let src = self.resolve_path(&args[i]);
                     let dst = self.resolve_path(&args[i + 1]);
                     if args[0] == "copy" {
+                        // tclFCmd.c CopyRenameOneFile(): with -force an existing target that is
+                        // not a directory is deleted first (it may not be writable)
+                        if force && fs::symlink_metadata(&dst).is_ok_and(|m| !m.is_dir()) {
+                            let _ = fs::remove_file(&dst);
+                        }
                         fs::copy(src, dst).map_err(|e| TclControl::Error(e.to_string()))?;
                     } else {
                         fs::rename(src, dst).map_err(|e| TclControl::Error(e.to_string()))?;
@@ -5420,6 +5429,7 @@ impl<'scope> TclInterp<'scope> {
         script: String,
         sqlite_test_dir: PathBuf,
         source_roots: Vec<PathBuf>,
+        pending_byte: u64,
     ) -> TclResult<String> {
         let cwd = self.cwd.clone();
         let (send, result) = mpsc::sync_channel(1);
@@ -5429,6 +5439,9 @@ impl<'scope> TclInterp<'scope> {
                 let host = crate::harness::SqliteTestHost::new_shared_with_roots(
                     "sqlthread", sqlite_test_dir, source_roots,
                 );
+                // sqlite3PendingByte is one global of the process (sqliteInt.h): a worker
+                // thread's connections use the value the spawning interpreter has set
+                let _ = crate::harness::set_pending_byte_str(&host, &pending_byte.to_string());
                 let mut worker = TclInterp::new(cwd, Some(host));
                 let output = worker.eval(&script);
                 drop(worker);

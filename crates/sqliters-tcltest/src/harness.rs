@@ -466,6 +466,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
         "sqlite3_bind_parameter_index",
     ),
     ("sqlite3_clear_bindings", "sqlite3_clear_bindings"),
+    ("sqlite3_transfer_bindings", "sqlite3_transfer_bindings"),
     ("sqlite3_reset", "sqlite3_reset"),
     ("sqlite3_finalize", "sqlite3_finalize"),
     (
@@ -519,9 +520,16 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_pagecache", "sqlite3_config_pagecache"),
     ("sqlite3_memdebug_fail", "sqlite3_memdebug_fail"),
     ("sqlite3_memdebug_pending", "sqlite3_memdebug_pending"),
+    ("sqlite3_memdebug_dump", "sqlite3_memdebug_dump"),
+    ("sqlite3BitvecBuiltinTest", "sqlite3BitvecBuiltinTest"),
+    ("test_syscall", "test_syscall"),
     ("sqlite3_memdebug_malloc_count", "sqlite3_memdebug_malloc_count"),
     ("sqlite3_shutdown", "sqlite3_shutdown"),
     ("sqlite3_initialize", "sqlite3_initialize"),
+    ("init_wrapper_install", "init_wrapper_install"),
+    ("init_wrapper_uninstall", "init_wrapper_uninstall"),
+    ("init_wrapper_clear", "init_wrapper_clear"),
+    ("init_wrapper_query", "init_wrapper_query"),
     ("sqlite3_config_uri", "sqlite3_config_uri"),
     ("sqlite3_config_pmasz", "sqlite3_config_pmasz"),
     ("sqlite3_config_cis", "sqlite3_config_cis"),
@@ -573,6 +581,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("fts3_test_tokenizer", "fts3_test_tokenizer"),
     ("sqlite3_drop_modules", "sqlite3_drop_modules"),
     ("read_fts3varint", "read_fts3varint"),
+    ("utf8_to_utf8", "utf8_to_utf8"),
     ("make_fts3record", "make_fts3record"),
     ("install_fts3_rank_function", "install_fts3_rank_function"),
     ("fts3_near_match", "fts3_near_match"),
@@ -620,6 +629,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite_register_test_function", "sqlite_register_test_function"),
     ("sqlite3_create_collation_v2", "sqlite3_create_collation_v2"),
     ("add_test_collate", "add_test_collate"),
+    ("add_test_utf16bin_collate", "add_test_utf16bin_collate"),
     ("add_test_function", "add_test_function"),
     ("test_translate", "test_translate"),
     ("binarize", "binarize"),
@@ -648,7 +658,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_key", "noop_zero"),
     ("optimization_control", "optimization_control"),
     ("breakpoint", "noop_zero"),
-    ("clang_sanitize_address", "noop_zero"),
+    ("clang_sanitize_address", "clang_sanitize_address"),
     ("atomic_batch_write", "noop_zero"),
     ("tcl_variable_type", "noop_zero"),
     ("translate_selftest", "noop_zero"),
@@ -744,13 +754,14 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     // Explicitly disabled (out of scope):
     ("atomicwrite", false),
     ("bitvec_test", false),
-    ("builtin_test", false),
+    ("builtin_test", true),
+    ("debug", true),
     ("case_sensitive_like", false),
     ("casesensitivelike", false),
     ("codec", false),
     ("columnmetadata", false),
     ("default_autovacuum", false),
-    ("deprecated", false),
+    ("deprecated", true),
     ("deserialize", true),
     ("empty_result_callbacks", false),
     ("geopoly", true),
@@ -1656,6 +1667,17 @@ impl Vfs for HarnessVfs {
     }
 }
 
+#[derive(Default)]
+struct InitWrapped {
+    installed: bool,
+    mem_init: bool,
+    mem_fail: bool,
+    mutex_init: bool,
+    mutex_fail: bool,
+    pcache_init: bool,
+    pcache_fail: bool,
+}
+
 pub struct SqliteTestHost {
     /// The script `sqlite3_test_control_fault_install` installed (`faultSimScript`).
     fault_sim_script: Option<String>,
@@ -1698,6 +1720,9 @@ pub struct SqliteTestHost {
     tcl_mallocs: HashMap<String, (Vec<u8>, sqliters_types::membudget::MemGuard)>,
     tcl_malloc_next: u64,
     sqlite_initialized: bool,
+    /// test_init.c `struct Wrapped`: the mutex, memory and page cache subsystems as
+    /// `sqlite3_initialize()` starts them, and which of them is made to fail.
+    init_wrap: InitWrapped,
     default_uri: bool,
     pub report: TestFileReport,
     pub sqlite_test_dir: PathBuf,
@@ -1709,6 +1734,27 @@ pub struct SqliteTestHost {
 pub type SharedHost = Rc<RefCell<SqliteTestHost>>;
 
 struct Md5SumAcc(Vec<u8>);
+
+/// `test_agg_errmsg16` (test_func.c:161-172).
+struct TestAggErrmsg16;
+
+impl WindowAggregateInstance for TestAggErrmsg16 {
+    fn step(&mut self, _args: &[RuntimeValue]) -> Result<(), SqliteError> {
+        Ok(())
+    }
+
+    fn finalize(&mut self) -> Result<RuntimeValue, SqliteError> {
+        use sqliters_types::membudget::{Kind, charge};
+        let nomem = || SqliteError::new(ErrorCode::NoMem, "out of memory");
+        // sqlite3_aggregate_context(ctx, 2048)
+        let _context = charge(2048, Kind::Heap).map_err(|_| nomem())?;
+        // sqlite3_errmsg16(db) is "not an error" here; sqlite3_result_text16(.., SQLITE_TRANSIENT)
+        // copies it (UTF-16 with its terminator)
+        let text = "not an error";
+        let _copy = charge((text.len() + 1) * 2, Kind::Heap).map_err(|_| nomem())?;
+        Ok(RuntimeValue::plain(Value::Text(text.to_owned())))
+    }
+}
 
 impl WindowAggregateInstance for Md5SumAcc {
     fn step(&mut self, args: &[RuntimeValue]) -> Result<(), SqliteError> {
@@ -1751,6 +1797,11 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
         FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS,
         || Box::new(Md5SumAcc(Vec::new())),
     );
+    // test_func.c:150-170 test_agg_errmsg16(): "sqlite3_aggregate_context(ctx, 2048)" (one malloc
+    // that can fail) and then the text of sqlite3_errmsg16() as the result (a transient copy)
+    let _ = conn.create_aggregate_function("test_agg_errmsg16", 0, FunctionFlags::NONE, || {
+        Box::new(TestAggErrmsg16)
+    });
     let _ = conn.register_test_fts5_sql_functions();
     let _ = conn.register_test_fts3_sql_functions(crate::list::format_list_elem);
     let _ = conn.register_test_fts5_structure();
@@ -1987,7 +2038,9 @@ impl SqliteTestHost {
         // (sqlite3GlobalConfig is per process in C: each test file starts with the default)
         sqliters_vdbe::vdbesort::set_global_pmasz(sqliters_vdbe::vdbesort::DEFAULT_PMASZ);
         sqliters_core::set_global_covering_index_scan(true);
-        let lock_geometry = LockGeometry::test_64k();
+        // the pending byte starts at its default (sqlite3PendingByte 0x40000000, sqliteInt.h);
+        // only tester.tcl:102 moves it to 0x10000
+        let lock_geometry = LockGeometry::PRODUCTION;
         let vfs_counters = Arc::new(HarnessVfsCounters::default());
         let clock_seconds = Arc::new(AtomicI32::new(0));
         let disk_vfs: Arc<dyn Vfs> = Arc::new(HarnessVfs {
@@ -2036,6 +2089,7 @@ impl SqliteTestHost {
             tcl_mallocs: HashMap::new(),
             tcl_malloc_next: 0x5500_0000,
             sqlite_initialized: true,
+            init_wrap: InitWrapped::default(),
             default_uri: false,
             report: TestFileReport {
                 file_name: file_name.to_string(),
@@ -2116,6 +2170,29 @@ impl SqliteTestHost {
             .and_then(|name| self.named_vfs.get(name))
             .map(|vfs| vfs.clone() as Arc<dyn Vfs>)
             .unwrap_or_else(|| Arc::clone(&self.disk_vfs))
+    }
+
+    /// `sqlite3_vfs_find(zName)` for the unix VFS family of os_unix.c:8526-8536: "unix" is the
+    /// default disk VFS, "unix-none", "unix-dotfile" and "unix-excl" differ in locking style.
+    fn unix_family_vfs(&self, name: &str) -> Option<Arc<dyn Vfs>> {
+        let style = match name {
+            "unix" => return Some(Arc::clone(&self.disk_vfs)),
+            "unix-none" => sqliters_vfs::UnixLockStyle::None,
+            "unix-dotfile" => sqliters_vfs::UnixLockStyle::Dotfile,
+            "unix-excl" => sqliters_vfs::UnixLockStyle::Excl,
+            _ => return None,
+        };
+        Some(Arc::new(HarnessVfs {
+            inner: OsVfs::with_lock_geometry(self.lock_geometry).with_lock_style(style),
+            counters: Arc::clone(&self.vfs_counters),
+            clock_seconds: Arc::clone(&self.clock_seconds),
+            test_name: None,
+            io_version: 3,
+            script: None,
+            wal_index_vfs: None,
+            device: None,
+            max_pathname: 512,
+        }))
     }
 
     pub(crate) fn clock_seconds(&self) -> i32 {
@@ -2898,6 +2975,9 @@ pub fn bootstrap_tester(
     host: &SharedHost,
     temp_dir: &Path,
 ) -> TclResult<()> {
+    // tester.tcl:102 `sqlite3_test_control_pending_byte 0x0010000` (a process starts with
+    // sqlite3PendingByte = 0x40000000)
+    let _ = set_pending_byte_str(host, "0x10000");
     let (preset_testdir, test_dir_str, argv0_str, open_opts, vfs) = {
         let h = host.borrow();
         let script_file = if h.report.file_name.ends_with(".test") {
@@ -3314,11 +3394,21 @@ fn dispatch_host_builtin(
             if method != "spawn" {
                 return Err(TclControl::Error(format!("unknown sqlthread option \"{method}\"")));
             }
-            let (sqlite_test_dir, roots) = {
+            let (sqlite_test_dir, roots, pending_byte) = {
                 let host = host.borrow();
-                (host.sqlite_test_dir.clone(), host.source_roots.clone())
+                (
+                    host.sqlite_test_dir.clone(),
+                    host.source_roots.clone(),
+                    host.lock_geometry.pending_byte_offset(),
+                )
             };
-            interp.spawn_sql_thread(variable.clone(), script.clone(), sqlite_test_dir, roots)
+            interp.spawn_sql_thread(
+                variable.clone(),
+                script.clone(),
+                sqlite_test_dir,
+                roots,
+                pending_byte,
+            )
         }
         "sqlite3_initialize" | "sqlite3_shutdown" => {
             if !args.is_empty() {
@@ -3326,8 +3416,100 @@ fn dispatch_host_builtin(
                     "wrong # args: should be \"{invoked_name}\""
                 )));
             }
-            host.borrow_mut().sqlite_initialized = invoked_name == "sqlite3_initialize";
+            let mut h = host.borrow_mut();
+            if invoked_name == "sqlite3_shutdown" {
+                // sqlite3_shutdown(): each initialized subsystem is shut down (wrMemShutdown,
+                // wrMutexEnd, wrPCacheShutdown clear their flag)
+                h.sqlite_initialized = false;
+                h.init_wrap.mutex_init = false;
+                h.init_wrap.mem_init = false;
+                h.init_wrap.pcache_init = false;
+                return Ok("SQLITE_OK".to_owned());
+            }
+            if h.sqlite_initialized {
+                return Ok("SQLITE_OK".to_owned());
+            }
+            // main.c sqlite3_initialize(): sqlite3MutexInit, sqlite3MallocInit, then
+            // sqlite3PcacheInitialize; each is skipped once initialized and the first failure
+            // is returned with the later ones not started
+            let w = &mut h.init_wrap;
+            let (mutex_fail, mem_fail, pcache_fail) = if w.installed {
+                (w.mutex_fail, w.mem_fail, w.pcache_fail)
+            } else {
+                (false, false, false)
+            };
+            if !w.mutex_init {
+                if mutex_fail {
+                    return Ok("SQLITE_ERROR".to_owned());
+                }
+                w.mutex_init = true;
+            }
+            if !w.mem_init {
+                if mem_fail {
+                    return Ok("SQLITE_ERROR".to_owned());
+                }
+                w.mem_init = true;
+            }
+            if !w.pcache_init {
+                if pcache_fail {
+                    return Ok("SQLITE_ERROR".to_owned());
+                }
+                w.pcache_init = true;
+            }
+            h.sqlite_initialized = true;
             Ok("SQLITE_OK".to_owned())
+        }
+        "init_wrapper_install" => {
+            // test_init.c installInitWrappers() + init_wrapper_install(): the library is shut
+            // down and every subsystem is wrapped; the arguments name the ones that fail
+            let mut h = host.borrow_mut();
+            h.init_wrap = InitWrapped { installed: true, ..InitWrapped::default() };
+            h.sqlite_initialized = false;
+            for a in args {
+                match a.as_str() {
+                    "mem" => h.init_wrap.mem_fail = true,
+                    "mutex" => h.init_wrap.mutex_fail = true,
+                    "pcache" => h.init_wrap.pcache_fail = true,
+                    z => return Err(TclControl::Error(format!("Unknown argument: \"{z}\""))),
+                }
+            }
+            Ok(String::new())
+        }
+        "init_wrapper_uninstall" | "init_wrapper_clear" | "init_wrapper_query" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} \"")));
+            }
+            let mut h = host.borrow_mut();
+            match invoked_name {
+                "init_wrapper_uninstall" => {
+                    h.sqlite_initialized = false;
+                    h.init_wrap.installed = false;
+                    h.init_wrap.mutex_init = false;
+                    h.init_wrap.mem_init = false;
+                    h.init_wrap.pcache_init = false;
+                    Ok(String::new())
+                }
+                "init_wrapper_clear" => {
+                    h.init_wrap.mutex_fail = false;
+                    h.init_wrap.mem_fail = false;
+                    h.init_wrap.pcache_fail = false;
+                    Ok(String::new())
+                }
+                _ => {
+                    let w = &h.init_wrap;
+                    let mut l = Vec::new();
+                    if w.mutex_init {
+                        l.push("mutex");
+                    }
+                    if w.mem_init {
+                        l.push("mem");
+                    }
+                    if w.pcache_init {
+                        l.push("pcache");
+                    }
+                    Ok(l.join(" "))
+                }
+            }
         }
         "sqlite3_config" => {
             // test_mutex.c test_config(): singlethread / multithread / serialized or an integer;
@@ -4040,7 +4222,7 @@ fn dispatch_host_builtin(
                 let name = args.first().map(String::as_str).or_else(|| h.vfs_order.first().map(String::as_str));
                 match name {
                     Some(n) if h.named_vfs.contains_key(n) => Some(h.named_vfs[n].clone() as Arc<dyn Vfs>),
-                    Some(n) if h.vfs_order.iter().any(|v| v == n) => Some(Arc::clone(&h.disk_vfs)),
+                    Some(n) if h.vfs_order.iter().any(|v| v == n) => Some(h.unix_family_vfs(n).unwrap_or_else(|| Arc::clone(&h.disk_vfs))),
                     _ => None,
                 }
             };
@@ -4241,8 +4423,10 @@ fn dispatch_host_builtin(
         "sqlite3_bind_text16" => cmd_bind_text16(host, args),
         "sqlite3_bind_parameter_count" => cmd_bind_param_count(host, args),
         "sqlite3_bind_parameter_name" => cmd_bind_param_name(host, args),
+        "test_syscall" => cmd_test_syscall(host, args),
         "sqlite3_bind_parameter_index" => cmd_bind_param_index(host, args),
         "sqlite3_clear_bindings" => cmd_clear_bindings(host, args),
+        "sqlite3_transfer_bindings" => cmd_transfer_bindings(host, args),
         "sqlite3_reset" => cmd_stmt_reset(host, interp, args, None),
         "sqlite3_finalize" => cmd_stmt_finalize(host, interp, args, None),
         "sqlite3_test_control_pending_byte" | "test_control_pending_byte" => {
@@ -4356,6 +4540,7 @@ fn dispatch_host_builtin(
         "test_override_sum" => cmd_override_sum(host, invoked_name, args),
         "sqlite3_create_aggregate" => cmd_create_aggregate(host, invoked_name, args),
         "add_test_collate" => cmd_add_test_collate(host, invoked_name, args),
+        "add_test_utf16bin_collate" => cmd_add_test_utf16bin_collate(host, invoked_name, args),
         "add_test_function" => cmd_add_test_function(host, args),
         "binarize" => {
             // test5.c binarize(): the UTF-8 bytes of the string and its terminator
@@ -4863,12 +5048,51 @@ fn dispatch_host_builtin(
             }
             Ok(fail.to_string())
         }
+        // test2.c testBitvecBuiltinTest: sqlite3BitvecBuiltinTest SIZE PROGRAM
+        // (sqlite3_test_control(SQLITE_TESTCTRL_BITVEC_TEST, sz, aProg), main.c:4378)
+        "sqlite3BitvecBuiltinTest" => {
+            let [size, program] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} SIZE PROGRAM\"")));
+            };
+            let sz = parse_tcl_int(size.trim())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{size}\"")))?;
+            // "while( nProg<99 && *z ){ skip non-digits; aProg[nProg++] = atoi(z); skip digits }"
+            let mut prog: Vec<i32> = Vec::new();
+            let bytes = program.as_bytes();
+            let mut z = 0usize;
+            while prog.len() < 99 && z < bytes.len() {
+                while z < bytes.len() && !bytes[z].is_ascii_digit() {
+                    z += 1;
+                }
+                if z >= bytes.len() {
+                    break;
+                }
+                let start = z;
+                while z < bytes.len() && bytes[z].is_ascii_digit() {
+                    z += 1;
+                }
+                prog.push(program[start..z].parse::<i64>().unwrap_or(0) as i32);
+            }
+            prog.resize(100, 0);
+            let end = prog.len();
+            prog[end - 1] = 0;
+            let rc = sqliters_types::bitvec::bitvec_builtin_test(sz as i32, &mut prog);
+            Ok(rc.to_string())
+        }
         // test_malloc.c test_memdebug_pending
         "sqlite3_memdebug_pending" => {
             if !args.is_empty() {
                 return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name}\"")));
             }
             Ok(sqliters_types::membudget::memdebug_pending().to_string())
+        }
+        // test_malloc.c test_memdebug_dump (:496): the dump itself needs SQLITE_MEMDEBUG
+        // (mem2.c), which the reference build does not define (malloc_count is -1)
+        "sqlite3_memdebug_dump" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} FILENAME\"")));
+            }
+            Ok(String::new())
         }
         // test_malloc.c test_memdebug_malloc_count: -1 without SQLITE_MEMDEBUG
         "sqlite3_memdebug_malloc_count" => {
@@ -4878,6 +5102,26 @@ fn dispatch_host_builtin(
             Ok("-1".to_string())
         }
         "noop_zero" => Ok("0".to_string()),
+        // test1.c:350 clang_sanitize_address: 1 for an AddressSanitizer build (never this one),
+        // and also 1 "if( getenv("ENABLE_MISUSE")==0 )": the misuse tests only run when asked.
+        "clang_sanitize_address" => Ok(if std::env::var_os("ENABLE_MISUSE").is_none() { "1" } else { "0" }.to_string()),
+        // test_hexio.c:306 utf8_to_utf8 HEX: sqlite3Utf8To8() of the bytes, as hex
+        "utf8_to_utf8" => {
+            if !sqliters_types::debug_enabled() {
+                return Err(TclControl::Error("[utf8_to_utf8] unavailable - SQLITE_DEBUG not defined".to_owned()));
+            }
+            let [hex] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} HEX\"")));
+            };
+            let digits: Vec<u8> = hex.bytes().collect();
+            let mut bytes = Vec::with_capacity(digits.len() / 2);
+            for pair in digits.chunks(2) {
+                let h = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+                bytes.push((h(pair[0]) << 4) | pair.get(1).map_or(0, |c| h(*c)));
+            }
+            let out = sqliters_vdbe::utf::utf8_to_8(&bytes);
+            Ok(out.iter().map(|b| format!("{b:02X}")).collect())
+        }
         // test_hexio.c read_fts3varint BLOB VARNAME
         "read_fts3varint" => {
             let [blob, var] = args else {
@@ -5183,6 +5427,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         let vfs = match selected_vfs {
             None | Some("") => h.disk_vfs(),
             Some("memdb") if uri_vfs.is_some() => h.disk_vfs(),
+            Some(name) if h.unix_family_vfs(name).is_some() && cfg!(unix) => h.unix_family_vfs(name).expect("checked"),
             Some(name) if is_supported_default_vfs_name(name) => Arc::clone(&h.disk_vfs),
             Some("quota") if crate::quota::current().is_some() => {
                 crate::quota::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
@@ -6896,7 +7141,7 @@ fn cmd_source(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tcl
         .unwrap_or_default();
 
     match file_tail.as_str() {
-        "tester.tcl" | "malloc_common.tcl" | "thread_common.tcl" => Ok(String::new()),
+        "tester.tcl" | "thread_common.tcl" => Ok(String::new()),
         _ => {
             let source_roots = host.borrow().source_roots.clone();
             let candidate = {
@@ -7162,7 +7407,7 @@ fn cmd_quota(host: &SharedHost, cmd_name: &str, builtin: &str, args: &[String]) 
                     n => match h.named_vfs.get(n) {
                         Some(vfs) => Some(Arc::clone(vfs) as Arc<dyn Vfs>),
                         None if n == "multiplex" => crate::multiplex::current().map(|v| v as Arc<dyn Vfs>),
-                        None if h.vfs_order.iter().any(|x| x == n) => Some(Arc::clone(&h.disk_vfs)),
+                        None if h.vfs_order.iter().any(|x| x == n) => Some(h.unix_family_vfs(n).unwrap_or_else(|| Arc::clone(&h.disk_vfs))),
                         None => None,
                     },
                 };
@@ -7324,7 +7569,7 @@ fn cmd_multiplex_initialize(host: &SharedHost, cmd_name: &str, args: &[String]) 
                 "" => Some(h.disk_vfs()),
                 name => match h.named_vfs.get(name) {
                     Some(vfs) => Some(Arc::clone(vfs) as Arc<dyn Vfs>),
-                    None if h.vfs_order.iter().any(|n| n == name) => Some(Arc::clone(&h.disk_vfs)),
+                    None if h.vfs_order.iter().any(|n| n == name) => Some(h.unix_family_vfs(name).unwrap_or_else(|| Arc::clone(&h.disk_vfs))),
                     None => None,
                 },
             };
@@ -7479,6 +7724,239 @@ fn cmd_db_readonly(host: &SharedHost, args: &[String]) -> TclResult<String> {
     };
     let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
     Ok(conn.db_readonly(name).to_string())
+}
+
+/// test_syscall.c: the state of the `ts_*` wrappers (`gSyscall`) and of their `aSyscall[]`.
+#[cfg(unix)]
+mod test_syscall_state {
+    use std::sync::Mutex;
+
+    /// `aSyscall[]` of test_syscall.c:119-146: name, default errno.
+    pub(super) const CALLS: [(&str, i32); 18] = [
+        ("open", 13),
+        ("close", 0),
+        ("access", 0),
+        ("getcwd", 0),
+        ("stat", 0),
+        ("fstat", 0),
+        ("ftruncate", 5),
+        ("fcntl", 13),
+        ("read", 0),
+        ("pread", 0),
+        ("pread64", 0),
+        ("write", 0),
+        ("pwrite", 0),
+        ("pwrite64", 0),
+        ("fchmod", 0),
+        ("fallocate", 0),
+        ("mmap", 0),
+        ("mremap", 0),
+    ];
+
+    pub(super) struct Global {
+        pub persist: bool,
+        pub count: i32,
+        pub fail: i32,
+        pub pgsz: i32,
+        /// `xOrig != 0`: the wrapper of this call is installed.
+        pub installed: [bool; 18],
+        pub custom_errno: [i32; 18],
+    }
+
+    pub(super) static G: Mutex<Global> = Mutex::new(Global {
+        persist: false,
+        count: 0,
+        fail: 0,
+        pgsz: 0,
+        installed: [false; 18],
+        custom_errno: [0; 18],
+    });
+
+    pub(super) fn lock() -> std::sync::MutexGuard<'static, Global> {
+        G.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `tsIsFail()` + `tsErrno()`: `Some(errno)` when the call must fail.
+    pub(super) fn is_fail(call: usize) -> Option<i32> {
+        let mut g = lock();
+        g.count = g.count.wrapping_sub(1);
+        if g.count == 0 || (g.fail != 0 && g.persist) {
+            g.fail = g.fail.saturating_add(1);
+            return Some(g.custom_errno[call]);
+        }
+        None
+    }
+}
+
+/// test_syscall.c `test_syscall`: `fault`, `install`, `uninstall`, `reset`, `errno`,
+/// `exists`, `list`, `defaultvfs`, `pagesize`.
+#[cfg(unix)]
+fn cmd_test_syscall(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    use test_syscall_state as ts;
+    let wrong = |rest: &str| {
+        TclControl::Error(format!(
+            "wrong # args: should be \"test_syscall {rest}\""
+        ))
+    };
+    let Some(sub) = args.first() else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"test_syscall SUB-COMMAND ...\"".to_owned(),
+        ));
+    };
+    let subs = ["fault", "install", "uninstall", "reset", "errno", "exists", "list", "defaultvfs", "pagesize"];
+    let names: Vec<&str> = ts::CALLS.iter().map(|c| c.0).collect();
+    let call_index = |v: &str| tcl_index_of(v, &names, "system-call");
+    let int = |v: &String| {
+        parse_tcl_int(v.trim()).ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))
+    };
+    match tcl_index_of(sub, &subs, "sub-command")? {
+        0 => {
+            // test_syscall_fault
+            if args.len() != 1 && args.len() != 3 {
+                return Err(wrong("fault ?COUNT PERSIST?"));
+            }
+            let (mut count, mut persist) = (0i64, false);
+            if args.len() == 3 {
+                count = int(&args[1])?;
+                persist = match args[2].trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => true,
+                    "0" | "false" | "no" | "off" => false,
+                    _ => {
+                        return Err(TclControl::Error(format!(
+                            "expected boolean value but got \"{}\"",
+                            args[2]
+                        )));
+                    }
+                };
+            }
+            let mut g = ts::lock();
+            let before = g.fail;
+            g.count = count as i32;
+            g.persist = persist;
+            g.fail = 0;
+            Ok(before.to_string())
+        }
+        1 => {
+            // test_syscall_install
+            if args.len() != 2 {
+                return Err(wrong("install SYSCALL-LIST"));
+            }
+            let list = parse_list(&args[1]).map_err(TclControl::Error)?;
+            for item in &list {
+                let i = call_index(item)?;
+                let mut g = ts::lock();
+                if !g.installed[i] {
+                    g.installed[i] = true;
+                    drop(g);
+                    sqliters_vfs::set_system_call(
+                        Some(ts::CALLS[i].0),
+                        Some(std::sync::Arc::new(move || ts::is_fail(i))),
+                    );
+                    g = ts::lock();
+                }
+                g.custom_errno[i] = ts::CALLS[i].1;
+            }
+            Ok(String::new())
+        }
+        2 => {
+            // test_syscall_uninstall
+            if args.len() != 1 {
+                return Err(wrong("uninstall "));
+            }
+            let installed = ts::lock().installed;
+            for (i, on) in installed.iter().enumerate() {
+                if *on {
+                    sqliters_vfs::set_system_call(Some(ts::CALLS[i].0), None);
+                    ts::lock().installed[i] = false;
+                }
+            }
+            Ok(String::new())
+        }
+        3 => {
+            // test_syscall_reset
+            if args.len() != 1 && args.len() != 2 {
+                return Err(wrong("reset "));
+            }
+            let found = if args.len() == 1 {
+                sqliters_vfs::set_system_call(None, None);
+                ts::lock().installed = [false; 18];
+                true
+            } else {
+                let ok = sqliters_vfs::set_system_call(Some(&args[1]), None);
+                if ok && let Some(i) = ts::CALLS.iter().position(|c| c.0 == args[1]) {
+                    ts::lock().installed[i] = false;
+                }
+                ok
+            };
+            if found { Ok(String::new()) } else { Err(TclControl::Error("SQLITE_NOTFOUND".to_owned())) }
+        }
+        4 => {
+            // test_syscall_errno
+            if args.len() != 3 {
+                return Err(wrong("errno SYSCALL ERRNO"));
+            }
+            let call = call_index(&args[1])?;
+            let errnos = [
+                ("EACCES", 13), ("EINTR", 4), ("EIO", 5), ("EOVERFLOW", 75), ("ENOMEM", 12),
+                ("EAGAIN", 11), ("ETIMEDOUT", 110), ("EBUSY", 16), ("EPERM", 1), ("EDEADLK", 35),
+                ("ENOLCK", 37),
+            ];
+            let enames: Vec<&str> = errnos.iter().map(|e| e.0).collect();
+            let e = tcl_index_of(&args[2], &enames, "errno")?;
+            ts::lock().custom_errno[call] = errnos[e].1;
+            Ok(String::new())
+        }
+        5 => {
+            if args.len() != 2 {
+                return Err(wrong("exists "));
+            }
+            Ok(if sqliters_vfs::system_call_exists(&args[1]) { "1" } else { "0" }.to_owned())
+        }
+        6 => {
+            if args.len() != 1 {
+                return Err(wrong("list "));
+            }
+            let mut out = Vec::new();
+            let mut cur = sqliters_vfs::next_system_call(None);
+            while let Some(name) = cur {
+                out.push(name.to_owned());
+                cur = sqliters_vfs::next_system_call(Some(name));
+            }
+            Ok(format_list(&out))
+        }
+        7 => {
+            if args.len() != 1 {
+                return Err(wrong("defaultvfs "));
+            }
+            Ok(host.borrow().vfs_order.first().cloned().unwrap_or_default())
+        }
+        _ => {
+            // test_syscall_pagesize
+            if args.len() != 2 {
+                return Err(wrong("pagesize PGSZ"));
+            }
+            let pgsz = int(&args[1])?;
+            if pgsz < 0 {
+                sqliters_vfs::set_system_call(Some("getpagesize"), None);
+            } else {
+                if pgsz < 512 || (pgsz & (pgsz - 1)) != 0 {
+                    return Err(TclControl::Error("pgsz out of range".to_owned()));
+                }
+                ts::lock().pgsz = pgsz as i32;
+                // ts_getpagesize(): the override reports the size instead of failing
+                sqliters_vfs::set_system_call(
+                    Some("getpagesize"),
+                    Some(std::sync::Arc::new(|| Some(ts::lock().pgsz))),
+                );
+            }
+            Ok(String::new())
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn cmd_test_syscall(_host: &SharedHost, _args: &[String]) -> TclResult<String> {
+    Err(TclControl::Error("invalid command name \"test_syscall\"".to_owned()))
 }
 
 /// Tcl_GetIndexFromObj(interp, obj, TABLE, MSG, 0, &i): an exact name or unique prefix.
@@ -7678,6 +8156,7 @@ fn cmd_superlock(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> 
         let h = host.borrow();
         let vfs = match vfs_name.as_deref() {
             None => h.disk_vfs(),
+            Some(n) if h.unix_family_vfs(n).is_some() && cfg!(unix) => h.unix_family_vfs(n).expect("checked"),
             Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
             Some("apndvfs") if h.apnd_vfs.is_some() => h.apnd_vfs.clone().expect("checked"),
             Some("crash") if crate::crash::current().is_some() => {
@@ -10023,6 +10502,27 @@ fn cmd_bind_param_index(host: &SharedHost, args: &[String]) -> TclResult<String>
     Ok(idx.to_string())
 }
 
+/// test1.c test_transfer_bind: `sqlite3_transfer_bindings FROM-STMT TO-STMT`.
+fn cmd_transfer_bindings(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    let [from_id, to_id] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_transfer_bindings FROM-STMT TO-STMT\"".to_string(),
+        ));
+    };
+    let mut h = host.borrow_mut();
+    let present = |h: &SqliteTestHost, id: &str| matches!(h.stmts.get(id), Some(StmtSlot::Present(_)));
+    if !present(&h, from_id) || !present(&h, to_id) || from_id == to_id {
+        return Err(TclControl::Error("bad statement handle".to_string()));
+    }
+    let Some(StmtSlot::Present(mut from)) = h.stmts.remove(from_id) else { unreachable!() };
+    let rc = match h.stmts.get_mut(to_id) {
+        Some(StmtSlot::Present(to)) => sqliters_core::Statement::transfer_bindings(&mut from.stmt, &mut to.stmt),
+        _ => unreachable!(),
+    };
+    h.stmts.insert(from_id.clone(), StmtSlot::Present(from));
+    Ok(rc.to_string())
+}
+
 fn cmd_clear_bindings(host: &SharedHost, args: &[String]) -> TclResult<String> {
     if args.len() != 1 {
         return Err(TclControl::Error(
@@ -12272,6 +12772,33 @@ fn cmd_add_test_collate(
         }
     }
     match rc {
+        Ok(()) => Ok(String::new()),
+        Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code & 0xff).to_string())),
+    }
+}
+
+/// test1.c:3472-3510 `add_test_utf16bin_collate DB`: a UTF-16 collation "utf16bin" that compares
+/// the native-order bytes the way the built-in "binary" does: memcmp over the shorter length,
+/// then the difference of the lengths.
+fn cmd_add_test_utf16bin_collate(
+    host: &SharedHost,
+    invoked_name: &str,
+    args: &[String],
+) -> TclResult<String> {
+    let [db_tok] = args else {
+        return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db_tok)?;
+    let cb: sqliters_core::execution_context::CollationFn =
+        std::sync::Arc::new(|a: &str, b: &str| {
+            let native = |s: &str| -> Vec<u8> {
+                s.encode_utf16()
+                    .flat_map(|u| if cfg!(target_endian = "little") { u.to_le_bytes() } else { u.to_be_bytes() })
+                    .collect()
+            };
+            Ok(native(a).cmp(&native(b)))
+        });
+    match conn.create_collation_for_encoding("utf16bin", NATIVE_UTF16, Some(cb)) {
         Ok(()) => Ok(String::new()),
         Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code & 0xff).to_string())),
     }
@@ -15190,6 +15717,7 @@ fn api_open_impl(
         let mut vfs_error = None;
         let vfs = match wanted.as_deref() {
             None | Some("") | Some("memdb") => h.disk_vfs(),
+            Some(n) if h.unix_family_vfs(n).is_some() && cfg!(unix) => h.unix_family_vfs(n).expect("checked"),
             Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
             Some("crash") if crate::crash::current().is_some() => {
                 crate::crash::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
@@ -15244,6 +15772,11 @@ fn api_open_impl(
     };
     let (conn, failure) = match opened {
         Ok(conn) => (conn, None),
+        Err(e) if e.code == ErrorCode::NoMem => {
+            // main.c openDatabase() at opendb_out: "if( (rc&0xff)==SQLITE_NOMEM ){
+            // sqlite3_close(db); db = 0; }" - the caller gets no handle at all
+            return Ok("0".to_owned());
+        }
         Err(e) => {
             // (C returns a connection that holds the error; an unopened in-memory
             // connection stands in for it)

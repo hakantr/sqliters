@@ -79,12 +79,11 @@ pub(crate) fn rollback_all_databases_trip(
     if reload_schemas_if_changed && ctx.inner.schema_changed_in_tx {
         // sqlite3RollbackAll(): schemaChange -> sqlite3ResetAllSchemasOfConnection()
         ctx.inner.db_set.c_reset_all_schemas();
+        // (the schema is read again by the next sqlite3Init(), prepare.c:459-478, where a failure
+        // such as NOMEM is that statement's error: nothing is read here)
         for slot in ctx.inner.db_set.slots_mut() {
-            if let Some(ref mut bt) = slot.btree
-                && let Ok(mut fresh) = Schema::load_for_schema(bt, Some(&slot.name))
-            {
-                fresh.rebind_collations(&ctx.inner.collations);
-                slot.replace_schema(fresh);
+            if slot.btree.is_some() {
+                slot.replace_schema(Schema::default());
             }
         }
         let _ = ctx.inner.db_set.reconcile_temp_triggers();

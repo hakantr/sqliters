@@ -994,6 +994,30 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
             };
             replace_bytes(&s, &pat, &rep, 1_000_000_000).map(text_value)
         }
+        // fpdecodeFunc (func.c:3348, SQLITE_DEBUG): "%c%.*s/%d" of sqlite3FpDecode(), or "NaN".
+        "FPDECODE" if args.len() == 3 && sqliters_types::debug_enabled() => {
+            use crate::vdbemem::Mem;
+            let x = Mem::from_value(&args[0]).real_value();
+            let mut y = Mem::from_value(&args[1]).int_value() as i32;
+            let mut z = Mem::from_value(&args[2]).int_value() as i32;
+            if z <= 0 {
+                z = 1;
+            }
+            if y < -100_000_000 {
+                y = -100_000_000; // same limit as printf()
+            }
+            let s = sqliters_types::fp_decode(x, y, z);
+            Ok(Value::Text(if s.special == 2 {
+                "NaN".to_owned()
+            } else {
+                format!(
+                    "{}{}/{}",
+                    if s.negative { '-' } else { '+' },
+                    String::from_utf8_lossy(s.digits()),
+                    s.dp
+                )
+            }))
+        }
         "INSTR" if args.len() == 2 => {
             if args[0].is_null() || args[1].is_null() {
                 return Some(Ok(Value::Null));

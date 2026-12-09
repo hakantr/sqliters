@@ -30,6 +30,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use sqliters_types::{ErrorCode, Result, SqliteError, extended};
 
+use super::syscall::{self, Sys};
+
 const SEEK_SET: i16 = 0;
 
 /// `O_NOFOLLOW` of `open(2)` (C passes it on every open in `unixOpen` and for the `-shm` file):
@@ -244,8 +246,6 @@ mod platform {
     pub(crate) const F_SETLK: i32 = 6;
 
     pub(crate) const EINTR: i32 = 4;
-    pub(crate) const EAGAIN: i32 = 11;
-    pub(crate) const EACCES: i32 = 13;
     pub(crate) const ENOSPC: i32 = 28;
 
     pub(crate) const PROT_READ: i32 = 0x01;
@@ -281,7 +281,7 @@ mod platform {
 use super::macos as platform;
 
 use platform::{
-    EACCES, EAGAIN, EINTR, ENOSPC, F_GETLK, F_SETLK, MAP_SHARED, PROT_READ, PROT_WRITE, PosixFlock,
+    EINTR, ENOSPC, F_GETLK, F_SETLK, MAP_SHARED, PROT_READ, PROT_WRITE, PosixFlock,
     SC_PAGESIZE,
 };
 pub(crate) use platform::{F_RDLCK, F_UNLCK, F_WRLCK};
@@ -332,6 +332,63 @@ unsafe extern "C" {
     fn fstatfs(fd: i32, buf: *mut LinuxStatfsBuf) -> i32;
 }
 
+/// `robust_open()` (`os_unix.c:830-880`): "Invoke open(). Do so multiple times, until it either
+/// succeeds or fails for some reason other than EINTR."
+pub(crate) fn robust_open(opts: &std::fs::OpenOptions, path: &Path) -> std::io::Result<File> {
+    loop {
+        // fd = osOpen(z, f|O_CLOEXEC, m2)
+        let res = match syscall::fails(Sys::Open) {
+            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+            None => opts.open(path),
+        };
+        match res {
+            Err(ref e) if e.raw_os_error() == Some(EINTR) => continue,
+            Ok(f) => {
+                // robust_open() (os_unix.c:861-868): "if( osFstat(fd, &statbuf)==0 && ..." is
+                // one more fstat() per open (m!=0 for every unixOpen); its failure is ignored.
+                let _ = syscall::fails(Sys::Fstat);
+                return Ok(f);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// `osMkdir(zLockFile, 0777)` of `dotlockLock()`.
+pub(crate) fn dotlock_mkdir(path: &Path) -> std::io::Result<()> {
+    match syscall::fails(Sys::Mkdir) {
+        Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+        None => {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o777).create(path)
+        }
+    }
+}
+
+/// `osRmdir(zLockFile)` of `dotlockUnlock()`.
+pub(crate) fn dotlock_rmdir(path: &Path) -> std::io::Result<()> {
+    match syscall::fails(Sys::Rmdir) {
+        Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+        None => fs::remove_dir(path),
+    }
+}
+
+/// `osAccess(zPath, 0)==0` (`F_OK`).
+pub(crate) fn access_exists(path: &Path) -> bool {
+    match syscall::fails(Sys::Access) {
+        Some(_) => false,
+        None => path_access(path, 0),
+    }
+}
+
+/// `osFstat(fd, &buf)` of a file that is open: the metadata, or the failure (`errno`).
+pub(crate) fn fstat(file: &File) -> std::io::Result<fs::Metadata> {
+    match syscall::fails(Sys::Fstat) {
+        Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+        None => file.metadata(),
+    }
+}
+
 /// Applies a non-blocking POSIX advisory byte-range lock (`F_SETLK`) on `fd`.
 pub(crate) fn set_posix_lock(
     fd: RawFd,
@@ -345,25 +402,26 @@ pub(crate) fn set_posix_lock(
     }
     loop {
         let mut fl = PosixFlock::new(l_type, SEEK_SET, l_start, l_len);
+        // osFcntl(h, F_SETLK, pLock): an installed override may fail the call
+        let injected = syscall::fails(Sys::Fcntl);
         // SAFETY: `fl` is a stack-owned, fully initialized, naturally aligned `#[repr(C)]`
         // `PosixFlock` valid for read/write for the duration of this `fcntl(F_SETLK)` call;
         // `fd` is an open file descriptor kept alive by the caller; `F_SETLK` is non-blocking
         // and safe across Rust threads and cross-process C SQLite 3.54.1 advisory locks; on
         // error no memory ownership changes and `EINTR` is safely retried.
-        let rc = unsafe { fcntl(fd, F_SETLK, &mut fl as *mut PosixFlock) };
+        let rc = if injected.is_some() { -1 } else { unsafe { fcntl(fd, F_SETLK, &mut fl as *mut PosixFlock) } };
         if rc == 0 {
             return Ok(());
         }
-        let err = std::io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(e) if e == EINTR => continue,
-            Some(e) if e == EACCES || e == EAGAIN => {
-                return Err(SqliteError::new(ErrorCode::Busy, "database is locked"));
-            }
-            _ => {
-                return Err(SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()));
-            }
-        }
+        let err = injected.map_or_else(std::io::Error::last_os_error, std::io::Error::from_raw_os_error);
+        // sqliteErrorFromPosixError() (os_unix.c:1026-1048): EACCES, EAGAIN, ETIMEDOUT, EBUSY,
+        // EINTR and ENOLCK are SQLITE_BUSY, EPERM is SQLITE_PERM, anything else is the I/O
+        // error code of the caller. unixLock() does not retry an EINTR.
+        return Err(match err.raw_os_error() {
+            Some(13 | 11 | 110 | 16 | 4 | 37) => SqliteError::new(ErrorCode::Busy, "database is locked"),
+            Some(1) => SqliteError::new(ErrorCode::Perm, "access permission denied"),
+            _ => SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()),
+        });
     }
 }
 
@@ -383,18 +441,20 @@ pub(crate) fn get_posix_lock_type(
     }
     loop {
         let mut fl = PosixFlock::new(F_WRLCK, SEEK_SET, l_start, l_len);
+        // osFcntl(h, F_GETLK, &lock): an installed override may fail the call
+        let injected = syscall::fails(Sys::Fcntl);
         // SAFETY: `fl` is a stack-owned, fully initialized, naturally aligned `#[repr(C)]`
         // `PosixFlock` valid for kernel read/write during `fcntl(F_GETLK)`; `fd` is a valid
         // open file descriptor kept alive by the caller; `F_GETLK` does not mutate file state
         // or block, is safe concurrently with C SQLite processes, and safely retries `EINTR`.
-        let rc = unsafe { fcntl(fd, F_GETLK, &mut fl as *mut PosixFlock) };
+        let rc = if injected.is_some() { -1 } else { unsafe { fcntl(fd, F_GETLK, &mut fl as *mut PosixFlock) } };
         if rc == 0 {
             return Ok(fl.l_type);
         }
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(EINTR) {
-            continue;
-        }
+        let err = injected.map_or_else(std::io::Error::last_os_error, std::io::Error::from_raw_os_error);
+        // unixCheckReservedLock(): "if( osFcntl(pFile->h, F_GETLK, &lock) ){ rc =
+        // SQLITE_IOERR_CHECKRESERVEDLOCK; storeLastErrno(pFile, errno); }" - no EINTR retry
+        crate::store_last_errno(&err);
         return Err(SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()));
     }
 }
@@ -415,7 +475,12 @@ pub(crate) fn pread_until_eof(file: &File, buf: &mut [u8], offset: u64) -> Resul
         let cur_off = offset.checked_add(total as u64).ok_or_else(|| {
             SqliteError::with_extended(extended::SQLITE_IOERR_READ, "read offset overflow")
         })?;
-        match file.read_at(&mut buf[total..], cur_off) {
+        // osPread64(id->h, pBuf, cnt, offset)
+        let got = match syscall::fails(Sys::Pread64) {
+            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+            None => file.read_at(&mut buf[total..], cur_off),
+        };
+        match got {
             Ok(0) => break,
             Ok(n) => total += n,
             Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -443,7 +508,12 @@ pub(crate) fn pwrite_all(file: &File, buf: &[u8], offset: u64, ioerr_code: i32) 
         let cur_off = offset
             .checked_add(written as u64)
             .ok_or_else(|| SqliteError::with_extended(ioerr_code, "write offset overflow"))?;
-        match file.write_at(&buf[written..], cur_off) {
+        // osPwrite64(fd, pBuf, nBuf, iOff)
+        let put = match syscall::fails(Sys::Pwrite64) {
+            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+            None => file.write_at(&buf[written..], cur_off),
+        };
+        match put {
             Ok(0) => {
                 return Err(SqliteError::with_extended(
                     ioerr_code,
@@ -468,14 +538,16 @@ pub(crate) fn ftruncate_fd(fd: RawFd, size: u64, ioerr_code: i32) -> Result<()> 
     let len = i64::try_from(size)
         .map_err(|_| SqliteError::with_extended(ioerr_code, "ftruncate length overflows i64"))?;
     loop {
+        // robust_ftruncate(): "do{ rc = osFtruncate(h,sz); }while( rc<0 && errno==EINTR );"
+        let injected = syscall::fails(Sys::Ftruncate);
         // SAFETY: `fd` is a valid open writable file descriptor borrowed from the caller, and
         // `len >= 0` was validated via `i64::try_from`; `ftruncate` touches no user pointers,
         // is safe across threads when coordinated by SQLite/DMS locks, and safely retries `EINTR`.
-        let rc = unsafe { ftruncate(fd, len) };
+        let rc = if injected.is_some() { -1 } else { unsafe { ftruncate(fd, len) } };
         if rc == 0 {
             return Ok(());
         }
-        let err = std::io::Error::last_os_error();
+        let err = injected.map_or_else(std::io::Error::last_os_error, std::io::Error::from_raw_os_error);
         match err.raw_os_error() {
             Some(e) if e == EINTR => continue,
             Some(e) if e == ENOSPC => {
@@ -563,10 +635,13 @@ pub(crate) fn close_file_fd(file: File) -> Result<()> {
     // out of `File` without running `Drop`. We invoke `close(fd)` exactly once and never touch
     // `fd` afterward, preventing double-close or concurrent FD-reuse races across threads.
     let rc = unsafe { close(fd) };
-    if rc == 0 {
+    // ts_close(): "Even if simulating an error, close the original file-descriptor" and then
+    // report the failure
+    let injected = syscall::fails(Sys::Close);
+    if rc == 0 && injected.is_none() {
         return Ok(());
     }
-    let err = std::io::Error::last_os_error();
+    let err = injected.map_or_else(std::io::Error::last_os_error, std::io::Error::from_raw_os_error);
     if err.raw_os_error() == Some(EINTR) {
         return Ok(());
     }
@@ -578,6 +653,15 @@ pub(crate) fn close_file_fd(file: File) -> Result<()> {
 
 /// Returns the OS virtual-memory page size (`sysconf(_SC_PAGESIZE)`), guaranteed to be a power
 /// of two `>= 4096`.
+/// `osGetpagesize()` as `unixShmRegionPerMap()` calls it: the `test_syscall pagesize` override
+/// (aSyscall "getpagesize", whose wrapper returns the page size) or the real page size.
+pub(crate) fn current_page_size() -> usize {
+    match syscall::fails(Sys::Getpagesize) {
+        Some(sz) if sz > 0 => sz as usize,
+        _ => os_page_size(),
+    }
+}
+
 pub(crate) fn os_page_size() -> usize {
     static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
     *PAGE_SIZE.get_or_init(|| {
@@ -695,12 +779,26 @@ impl DbPathBuilder {
         self.out.extend_from_slice(elem);
 
         let current = Path::new(OsStr::from_bytes(&self.out));
-        match fs::symlink_metadata(current) {
+        // osLstat(zIn, &buf)
+        let stat = match syscall::fails(Sys::Lstat) {
+            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+            None => fs::symlink_metadata(current),
+        };
+        match stat {
             Err(e) => {
-                if e.kind() != ErrorKind::NotFound {
+                // "if( errno!=ENOENT ){ pPath->rc = unixLogError(SQLITE_CANTOPEN_BKPT, "lstat",
+                // zIn); }" (os_unix.c:6974-6976)
+                if e.raw_os_error() != Some(2) {
+                    crate::unix_log_error(
+                        ErrorCode::CantOpen as i32,
+                        "lstat",
+                        &current.to_string_lossy(),
+                        6975,
+                        &e,
+                    );
                     self.err = Some(SqliteError::new(
                         ErrorCode::CantOpen,
-                        format!("unable to open database file: {e}"),
+                        ErrorCode::CantOpen.as_str(),
                     ));
                 }
             }
@@ -714,12 +812,25 @@ impl DbPathBuilder {
                     ));
                     return;
                 }
-                let link_target = match fs::read_link(current) {
+                // osReadlink(zIn, zLnk, sizeof(zLnk)-2)
+                let link_target = match match syscall::fails(Sys::Readlink) {
+                    Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+                    None => fs::read_link(current),
+                } {
                     Ok(t) => t,
                     Err(e) => {
+                        // "pPath->rc = unixLogError(SQLITE_CANTOPEN_BKPT, "readlink", zIn);"
+                        // (os_unix.c:6986)
+                        crate::unix_log_error(
+                            ErrorCode::CantOpen as i32,
+                            "readlink",
+                            &current.to_string_lossy(),
+                            6986,
+                            &e,
+                        );
                         self.err = Some(SqliteError::new(
                             ErrorCode::CantOpen,
-                            format!("unable to open database file: {e}"),
+                            ErrorCode::CantOpen.as_str(),
                         ));
                         return;
                     }
@@ -771,11 +882,21 @@ pub(crate) fn unix_full_pathname(path: &Path) -> Result<(PathBuf, bool)> {
 
     let mut builder = DbPathBuilder::new();
     if raw[0] != b'/' {
-        let cwd = std::env::current_dir().map_err(|e| {
-            SqliteError::new(
-                ErrorCode::CantOpen,
-                format!("unable to open database file: {e}"),
-            )
+        // osGetcwd(zPwd, sizeof(zPwd)-2)
+        let cwd = match syscall::fails(Sys::Getcwd) {
+            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+            None => std::env::current_dir(),
+        }
+        .map_err(|e| {
+            // "return unixLogError(SQLITE_CANTOPEN_BKPT, "getcwd", zPath);" (os_unix.c:7044)
+            crate::unix_log_error(
+                ErrorCode::CantOpen as i32,
+                "getcwd",
+                &path.to_string_lossy(),
+                7044,
+                &e,
+            );
+            SqliteError::new(ErrorCode::CantOpen, ErrorCode::CantOpen.as_str())
         })?;
         let cwd_bytes = cwd.as_os_str().as_bytes();
         if cwd_bytes.is_empty() || cwd_bytes.contains(&0) {
@@ -991,24 +1112,30 @@ pub(crate) fn can_copy_self_bytes() -> bool {
 }
 
 impl ReadMapping {
-    pub(crate) fn map(file: &File, len: usize) -> Option<Self> {
+    pub(crate) fn map(file: &File, len: usize) -> std::io::Result<Self> {
         debug_assert!(len > 0 && len as u64 <= crate::SQLITE_MAX_MMAP_SIZE as u64);
         // SAFETY: the caller established a nonzero file-backed length; offset
         // zero is page aligned. The kernel chooses the address. The successful
         // mapping is owned here and unmapped exactly once in Drop.
-        let raw = unsafe {
-            mmap(core::ptr::null_mut(), len, PROT_READ, MAP_SHARED, file.as_raw_fd(), 0)
+        // osMmap(0, nNew, flags, MAP_SHARED, h, 0)
+        let injected = syscall::fails(Sys::Mmap);
+        let raw = if injected.is_some() {
+            MAP_FAILED_ADDR as *mut core::ffi::c_void
+        } else {
+            unsafe {
+                mmap(core::ptr::null_mut(), len, PROT_READ, MAP_SHARED, file.as_raw_fd(), 0)
+            }
         };
         if raw as usize == MAP_FAILED_ADDR {
-            return None;
+            return Err(injected.map_or_else(std::io::Error::last_os_error, std::io::Error::from_raw_os_error));
         }
         let Some(ptr) = NonNull::new(raw.cast::<u8>()) else {
             // SAFETY: even a null successful mapping must be unmapped before
             // declining it; Rust's NonNull cannot represent that address.
             let _ = unsafe { munmap(raw, len) };
-            return None;
+            return Err(std::io::Error::from_raw_os_error(12));
         };
-        Some(Self { ptr, len })
+        Ok(Self { ptr, len })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1143,19 +1270,25 @@ impl SysMapView {
             // virtual address range without clobbering existing mappings; `MAP_SHARED` shares
             // coherent page-cache pages with C SQLite processes; we check `MAP_FAILED` and null
             // before constructing `NonNull<u8>`.
-            let raw = unsafe {
-                mmap(
-                    core::ptr::null_mut(),
-                    len,
-                    prot,
-                    MAP_SHARED,
-                    file.as_raw_fd(),
-                    off_i64,
-                )
+            // osMmap(0, nMap, ..., pShmNode->hShm, szRegion*iRegion) (os_unix.c:5209)
+            let injected = syscall::fails(Sys::Mmap);
+            let raw = if injected.is_some() {
+                MAP_FAILED_ADDR as *mut core::ffi::c_void
+            } else {
+                unsafe {
+                    mmap(
+                        core::ptr::null_mut(),
+                        len,
+                        prot,
+                        MAP_SHARED,
+                        file.as_raw_fd(),
+                        off_i64,
+                    )
+                }
             };
             if (raw as usize) == MAP_FAILED_ADDR {
                 // os_unix.c:5212: unixLogError(SQLITE_IOERR_SHMMAP, "mmap", pShmNode->zFilename)
-                let err = std::io::Error::last_os_error();
+                let err = injected.map_or_else(std::io::Error::last_os_error, std::io::Error::from_raw_os_error);
                 crate::unix_log_error(extended::SQLITE_IOERR_SHMMAP, "mmap", "", 5212, &err);
                 return Err(SqliteError::with_extended(
                     extended::SQLITE_IOERR_SHMMAP,
