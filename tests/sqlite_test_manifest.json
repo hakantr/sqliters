@@ -4530,7 +4530,7 @@
       "source_root": "sqlite/test",
       "relative_path": "json101.test",
       "source_path": "sqlite/test/json101.test",
-      "sha256": "43d8f67052e469f33c479b92fed51f53fd011228098d238ee21483238711f6e1",
+      "sha256": "efebe0966eb92cf8c0e7f60046c5cb258d35aff61c83a3fababd2eca446eb618",
       "wrapper_path": "tests/sqlite_test/json101.rs",
       "module_name": "json101",
       "test_fn": "test_json101",
