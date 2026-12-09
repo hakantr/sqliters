@@ -2,54 +2,56 @@
 
 Bu not koordinatör oturumunun (ana worktree, dal `tek-c-yolu`) devridir. Kurallar `AGENTS.md`'dedir ("Çalışma düzeni ve kararlar"); burada yalnız anlık durum, yöntem ve sıradaki adımlar var. Yeni koordinatör oturumu önce `AGENTS.md`, `docs/DURUM.md` ve bu notu okur.
 
-## 1. Anlık durum (2026-12-09)
+## 1. Anlık durum (2026-12-09 kapanış)
 
-- **Dal:** `tek-c-yolu`. Son kod birleştirmesi `dee94f9` (yetenek R59). Ana ağaç temiz; yalnız izlenmeyen `testdir/` ve `tools/c-ref/__pycache__/` var.
+- **Dal:** `tek-c-yolu`. Son kod birleştirmesi `9b8682e` (trunk-denetim R61); ondan önce `dee94f9` (yetenek R59).
+  - Ana ağaç temiz; yalnız izlenmeyen `testdir/` ve `tools/c-ref/__pycache__/` var.
+  - Bu oturumdan yarım iş, çalışan ajan ya da koşu kalmadı.
 - **C referansı:** trunk `e524460b` (fossil `f7d808fe`, 2026-12-08 20:10:26 UTC).
   - Ana ağacın `sqlite/`'i bu commit'te (detached); `target/sqlite-ref/` bu referansın ikilileri.
   - Eski referans ikilileri `target/sqlite-ref-2da5f515/`'te.
-- **Son tam denetim:** d30 (kod `78bc7039`, referans `e524460b`): 1126 dosya C ile tam eşit; sınıflar 1292/2/82/168; `cargo test` 61 hata.
+- **Son tam denetim:** d30 (kod `78bc7039`): 1126 dosya C ile tam eşit; `cargo test` 61.
+- **Son tam koşu (taban):** koord-r61, `9b8682e`'nin birleşik hali: 1137 dosya C ile tam eşit; sınıflar 1303/2/82/157; `cargo test` 59.
 - **Tabanlar** (`target/c-ref-runs/`):
 
   | Dosya | İçerik |
   |---|---|
   | `taban-c.tsv`, `c-sql.tsv` | C, referans `e524460b` |
-  | `koord-t1.tsv`, `koord-t1-sql.tsv` | tek-c-yolu `4855fb9` (d30 + R55/R56 + R58): 1126 tam eşit |
-  | `koord-r59.tsv`, `koord-r59-sql.tsv` | tek-c-yolu `dee94f9` (+R59): 1131 tam eşit, sınıflar 1297/2/82/163. **Şu anki taban** |
-  | `d30-cargo-fails.txt` | 61 ad; `cargo test` tabanı |
+  | `koord-r61.tsv`, `koord-r61-sql.tsv`, `koord-r61-cargo-fails.txt` | **Şu anki taban** |
+  | `koord-r59*`, `koord-t1*` | Öncekiler |
+  | `d30-cargo-fails.txt` | 61 ad; d30 tabanı |
 
+  koord-r61 dosyaları `sqliters-wt` ve `sqliters-ref`'in `target/c-ref-runs`'ına da kopyalandı.
 - **d30'dan beri birleşenler:**
-  - R55/R56 (`69f78fe`), WAL/pager;
+  - R55/R56 (`69f78fe`);
   - R58 (`060e3b2`), referans geçişi;
-  - R59 (`dee94f9`), test düzeneği ve üç trunk düzeltmesi.
+  - R59 (`dee94f9`): test düzeneği, bd27afc/fa4cadf/27f8ba8;
+  - R61 (`9b8682e`): Y-64 tur 1, 8 trunk değişikliği.
 
-  Bir sonraki tam denetim d31, 5–9 açık sonra yapılır. Önce referans `origin/master`'a yenilenir (§4).
+  Açık sayısı d31 eşiğine (5–9) ulaştı. Sonraki oturumda önce referans yenilenip d31 koşulması önerilir (§4).
 
-## 2. Ajanlar
+## 2. Worktree'ler (hepsi boş, ajan yok)
 
-| Worktree | Dal | Tur | Durum |
+| Worktree | Dal | Hali | Sonraki iş |
 |---|---|---|---|
-| `/home/hakan/github/sqliters-sc` | `paylasim` | R62 (29. tur) | Çalışıyor (2026-12-09 akşam). Bitince sonuç §5'e eklenir |
-| `/home/hakan/github/sqliters-ref` | `trunk-denetim` | R61 | Çalışıyor. Bitince sonuç §5'e eklenir |
-| `/home/hakan/github/sqliters-wt` | `yetenek` | — | Boş. Son iş R59, birleşti |
-| `/home/hakan/github/sqliters-y13` | `y13` | — | Boş |
+| `/home/hakan/github/sqliters-sc` | `paylasim` | `700edf88` = paylasim `2da873e1` + tek-c-yolu `02940732`. Birleşme derleniyor; tam koşusu yapılmadı | 30. tur: Y-62 (aşağıda) |
+| `/home/hakan/github/sqliters-ref` | `trunk-denetim` | = tek-c-yolu `02940732` | Y-64 tur 2 (`docs/YOL_HARITASI.md` F2.16 "Sıra") |
+| `/home/hakan/github/sqliters-wt` | `yetenek` | = tek-c-yolu `02940732` | Y-65 ya da Y-66 |
+| `/home/hakan/github/sqliters-y13` | `y13` | eski | — |
 
-- **R62 (`paylasim`, başlangıç `c307cf97` = paylasim + tek-c-yolu `19b9f1c8`).** Devir notu `docs/devir/btree-esit.md` "29. tur".
-  - İşi, öncelik sırasıyla:
-    1. SELECT probe'u ve çoklu prepare sürücüsünü kaldırıp tek `sqlite3Prepare`'a indirmek (prepare.c:690-870);
-    2. `Pager::lock_db_file` = `pagerLockDb` (pager.c:1123-1161);
-    3. fts3corrupt4 ve e_fts3'te birer alt test;
-    4. vakit kalırsa eski yükleyici ve core `schema.rs`.
-  - **Birleştirme ölçütü:** hiçbir dosya koord-r59'dan kötü olmamalı. R60 sonunda dört dosya kötüydü: dbstatus2 28/32 (taban 32/32), nolock 14/25 (17/25), fts3corrupt4 147/158 (148), e_fts3 5903 (5904).
-  - Ajanın çalışma alanı `scratchpad/ref-b/`: eski oturumun `/tmp/claude-1000/-home-hakan-github-sqliters/4a3a993e-c5d0-42cb-acb5-fe607eed28c6/scratchpad/ref-b/`; etiketler `ref-b-*`. Ana ağacın `tools/c-ref`'ini kullanır.
-- **R61 (`trunk-denetim`, başlangıç tek-c-yolu `810de590`).** Devir notu `docs/devir/trunk-denetim.md`; tabloda bir "Sıra" satırı var.
-  - **İş (Y-64):** 3.54.1 → `5af112c8` geçişini birinci ebeveyn değişiklik değişiklik denetlemek ve eksikleri port etmek.
-  - **Birim listeleri:** `/tmp/claude-1000/-home-hakan-github-sqliters/4a3a993e-c5d0-42cb-acb5-fe607eed28c6/scratchpad/ref-r/y64-{src,ext,shell,testc}.txt`; sırasıyla 326, 155, 88 ve 12 birim. Liste kaybolursa §4'teki `git log` komutlarıyla yeniden üretilir.
-  - **Worktree'nin özellikleri:**
-    - `sqliters-ref/sqlite`, C deposunun `e524460b`'deki ayrı bir git worktree'si;
-    - `sqliters-ref/target/sqlite-ref` kendi C ikilileri;
-    - `tools/c-ref/run-one.sh`, `run-all.sh` ve `report.py`'de commit edilmemiş yerel `ROOT=/home/hakan/github/sqliters-ref` değişikliği var. Birleştirmeden önce bu üç dosyanın commit'e girmediği denetlenir.
-  - Tabanları kendi `target/c-ref-runs`'ında: koord-t1, taban-c, d30-cargo-fails. Etiketler `ref-r-*`.
+**Ortak notlar:**
+- `sqliters-wt` ve `sqliters-ref`'te `tools/c-ref/run-one.sh`, `run-all.sh` ve `report.py`'de commit edilmemiş yerel `ROOT=<o worktree>` değişikliği var. Ajanlara bu üç dosyayı commit etmemeleri, `git add` ile açık yol vermeleri söylenir. Birleştirmeden önce denetlenir.
+- `sqliters-ref/sqlite` C deposunun `e524460b`'deki ayrı bir git worktree'si. `sqliters-ref/target/sqlite-ref` kendi C ikilileri.
+- **Ölçüm tuzağı (R62):** `sqliters-sc`'nin `sqlite/`'i ana ağaca sembolik bağ. `cd sqlite/test; ../../target/debug/tclsuite` ana ağacın ikilisini koşar. İkili her zaman mutlak yolla verilir.
+- **paylasim (Y-62) iki turda kapanmadı** (R60 kısmen, R62'de 0 satır silindi). Kural gereği kullanıcıya 2026-12-09'da raporlandı.
+  - Birleştirmeyi engelleyen dört dosya koord-r59/r61'den kötü: dbstatus2 28/32, nolock 14/25, fts3corrupt4 147/158, e_fts3 5903.
+  - Kök: hazırlıkta şema satırları üç kez okunuyor (probe, eski yükleyici, ikinci prefetch).
+  - Sıra `docs/devir/btree-esit.md` "29. tur"da:
+    1. eski yükleyiciyi `c_checked_rows`'tan beslemek ya da silmek;
+    2. probe'u kaldırmak;
+    3. `release_schema_cache` erken dönüşleri.
+  - Dalda bekleyen kazançlar: `pagerLockDb` (`1e47e4bc`), fuzz3 45002/45002, misc005.sql 3550.
+  - Bir sonraki turun ilk adımı: birleşik `700edf88`'in tam koşusunu koord-r61 ile karşılaştırmak.
 - **Ajan raporları:** SubagentHandback ile bir kez gelir. Sonrasında yazdıklarını almak için ajana SendMessage ile "SendMessage ile yanıtla" denir.
 
 ## 3. Doğrulama ve birleştirme yöntemi
@@ -106,20 +108,22 @@ Betikler `target/koord/`'dadır (git dışı, kalıcı):
    git log --reverse --first-parent --format='%h %ad %s' --date=short 5752022..5af112c -- 'src/test*.c'
    ```
 
-## 5. Sıradaki adımlar
+## 5. Sıradaki adımlar (yeni oturum buradan başlar)
 
-0. **Kullanıcı talimatı (2026-12-09):** çalışan ajanlar (R61, R62) bitince yeni iş başlatılmaz, beklenir. Kullanıcının bir sonraki talimatıyla buradan devam edilir.
-1. **R61 ve R62 sonuçları:** raporlarına göre doğrulanıp birleştirilir (§3). R61, `select.c`/`window.c` ya da çekirdekte paylasim ile çakışabilir; önce hangisi birleşirse öbürünün dalı güncellenir.
-2. **Sonraki ajan işleri** (iki ajan sınırı):
-   - **`paylasim`:** R62'nin bıraktığı yerden. Probe ve eski yükleyici bitince tek şema deposu birleşir; ardından paylaşımlı önbellek D4–D6 (Y-62, F4.8).
-   - **`trunk-denetim`:** Y-64'ün sonraki turu, devir notunun "Sıra" satırından.
-   - **Sıradaki açıklar:**
-     - Y-65: TEXT değerleri bayt tabanlı (badutf, tkt-3fe897352e, CLI misc004 1210-1223);
-     - Y-66: fuzz3 160, swarmvtab, uri ve VFS kayıt defteri, dbpagefault-2, walroshm, mutex, cksumvfs, misc8, dbstatus;
-     - Y-63: walfault tam akış, echo vtab okuma işlemi, sqlite_stmt, DEBUG fonksiyonları, VFS kilitleri;
-     - Y-60 (fts5/fts3 kalanları), Y-50 (savepoint4), Y-48 (fts3rnd), Y-49, Y-37;
-     - expert1, avfs, zipfile;
-     - R+ bütçe kapsamı (faultsim sayıları);
-     - load_ext ve mem5 (F4.12);
-     - CLI misc001, misc004, misc005, zipfile3.
-3. **d31:** 5–9 açık sonra; önce referans yenilenir (§4).
+1. **Referans ve d31:**
+   - `git -C sqlite fetch origin` ve `git log e524460b..origin/master`.
+   - Yeni commit varsa §4'teki gibi referans yenilenir, commit'ler tabloya dökülüp port edilir, d31 koşulur (`target/koord/d30tcl.sh` ve `d30cargo.sh` örnek).
+   - Yoksa d31, `9b8682e` üzerinde koord-r61 ile aynı sayılır; tam denetimin `cargo test` ve CLI kısmı koord-r61'de yapıldı.
+2. **İki ajan turu (en fazla iki):**
+   - **`paylasim` 30. tur (öncelik):**
+     1. `700edf88`'in koord-r61'e göre tam koşusu;
+     2. Y-62 sırası: eski yükleyici → probe → erken dönüşler. Hedef, dbstatus2, nolock, fts3corrupt4 ve e_fts3'ün tabana dönmesi.
+
+     Ardından paylaşımlı önbellek D4–D6 (F4.8) ve trunk 8500373/10c4e66 (sanal tablo gölge tablo kilitleri).
+   - **`trunk-denetim` tur 2:** F2.16 "Sıra"sı: belirlenmedi 20 → `y64-ext` → `y64-shell` → `y64-testc`. Ayrıca trunk 0a4a0aa (`isInit` sayfa denetimi, corruptH).
+     - Birim listeleri `/tmp/claude-1000/-home-hakan-github-sqliters/4a3a993e-c5d0-42cb-acb5-fe607eed28c6/scratchpad/ref-r/y64-*.txt`'te. /tmp temizlenmişse §4'teki komutlarla yeniden üretilir; yeni turda ajana yeni scratch dizini verilir.
+3. **Sonra:**
+   - Y-65: TEXT bayt tabanlı. Port'ta `Value::RawText` ve `raw_utf8_text()` kısmen var. badutf, tkt-3fe897352e, misc004.sql.
+   - Y-66: swarmvtab, uri ve VFS kayıt defteri, dbpagefault-2, walroshm, mutex, cksumvfs, misc8, dbstatus.
+   - Y-63; Y-60, Y-50, Y-48, Y-49, Y-37; expert1, avfs, zipfile.
+   - R+ bütçe kapsamı; load_ext/mem5 (F4.12); CLI misc001/misc004/misc005/zipfile3.
