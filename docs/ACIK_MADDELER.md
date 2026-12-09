@@ -359,6 +359,22 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
 - [x] **Y-61 Yedeklemenin G/Ç sırası C'den farklı (koordinatör ölçümü, 2026-12-08; Y-54'ün kalanı).** backup_ioerr döngü gövdesi `sqlite_io_error_pending`=10⁹ ile koşulup aşama başına benzetimli G/Ç sayısı okundu (kaynak 1024 bayt, hedef `cache_size=10`; birikimli step100/upd/step5000). Boş hedef: C 104/723/791, port 103/574/791. Dolu hedef, farklı sayfa boyutu: 512'de C 1108/1881/2443, port 9/478/2145; 4096'da C 128/627/1542, port 9/480/1506. Dolu hedef, 1024: C 1165, port 1025 (step100 eşit). Yedekleme yokken UPDATE (470) ve DELETE (90) eşit. Yani kaynak yazılırken C değişen sayfaları hemen hedefe itiyor (`sqlite3BackupUpdate` → `backupOnePage`, backup.c ~640-690), port bunları sonradan yeniden kopyalıyor gibi; dolu ve farklı sayfa boyutlu hedefte `B step 100` C'nin okuma, günlük ve taşma G/Ç'sini yapmıyor. backup_ioerr C 81376, port 67605 (Y-56 adım 5'ten önce 68505). R46'da.
   - **Kapandı (R46 204a0568/71e536cd/7dac81ed, birleştirme `17c8ad5`):** kilit baytı sayfasından sonraki sayfa `sqlite3PagerGet` ile (backup.c:251-262); kaynak yazılırken kopyalanmış sayfalar hemen hedefe (`sqlite3BackupUpdate` → `backupOnePage(..,1)`, pager.c:4579/2504/3303; pager'da `BackupSink`, `publications` haritası silindi); farklı sayfa boyutlu hedef C'nin `iOff` döngüsüyle (staging silindi); `backupTruncateFile` yalnız `pgszSrc<pgszDest`te, diğerinde `PagerTruncateImage` yok (backup.c:300-310, 512-560); başarısız `backupUpdate` sonraki step'te ve `finish`te `p->rc`. Altı yapılandırmanın aşama sayıları C ile eşit; backup_ioerr 81376/81376 = C. Kalan (R48): `needs_restart`/`all_dirty`/`external_change` bayrakları `sqlite3BackupRestart`'ın yerinde değil sonraki step'te işleniyor; WAL/memdb/temp kaynakta güncelleme hâlâ sonraki step'te (C `pagerWalFrames`'te hemen).
 - [ ] **Y-62 Şema iki yerde tutuluyor (R52 envanteri, 2026-12-08; Faz 1 kalıntısı).** C portu `sqlite3_init_callback`'i çalıştırıyor ama satırlarını eski motorun kataloğundan (`core/schema.rs`, ~4400 satır) `Host::schema_rows` (cgen.rs:797) ile uyduruyor; eski katalogdaki her değişiklik `c_schema_log` olaylarıyla C portuna yeniden oynatılıyor; çekirdekte ~270 `.schema` kullanımı. Paylaşımlı önbelleğin şema paylaşımı (D4) buna bağlı. Envanter ve altı adımlık plan `docs/tasarim/schema-tek.md`; R53'te.
+  - **Durum (R60, R62; 2026-12-09):** dal `paylasim` `2da873e1`. Birleştirmeyi engelleyen dört dosya koord-r59'dan kötü: dbstatus2 28/32 (32/32), nolock 14/25 (17/25), fts3corrupt4 147/158 (148), e_fts3 5903 (5904).
+    - **Kök (R62 ölçümü):** salt okunur bağlantıda `SELECT * FROM t1` hazırlanırken şema satırları üç kez okunuyor. Okumalar:
+      - probe'un `c_prefetch_schema_rows`'u;
+      - `ensure_schemas_loaded_for_prepare`'ın eski yükleyici okuması;
+      - `c_check_schema_load` ve sonundaki ikinci prefetch.
+
+      testvfs'te C 2, port 4 xLock/xUnlock çifti. dbstatus2-1.2..1.5 önbellek isabeti `{0 6 0}`, C `{0 2 0}`.
+    - **İki turda kapanmadı (kural gereği kullanıcıya raporlandı):** SELECT probe'u (`select_schema_use_of`, `catalog_rows`, `Db.schema_probe`) ve çoklu prepare sürücüsünün tek `sqlite3Prepare`'a indirilmesi. R60 kısmen yaptı, R62'de 0 satır silindi.
+    - **Sıra (`docs/devir/btree-esit.md` 29. tur):**
+      1. eski yükleyiciyi `c_checked_rows`'tan beslemek ya da silmek;
+      2. probe;
+      3. `release_schema_cache` erken dönüşleri.
+    - **Bu dalda C ile eşitlenenler:**
+      - misc005.sql 3550;
+      - fuzz3 45002/45002 (koord-r59 44842): bozuk şema hatası sarmalaması;
+      - `pagerLockDb` (`1e47e4bc`, pager.c:1151-1161; nolock-1.0 xLock 12 → 8, C 7).
 - [ ] **Y-63 WAL ve VFS'te C'nin G/Ç sırasından kalan farklar (R55/R56, 2026-12-09).**
   - **walfault tam akış:** bloklar tek başına C ile eşit, tam akışta farklı: 10-full 4/3, 10-ioerr 8/9 ve 10/9, 13.2 55/52, 13.3 43/46 ve 43/45, 14-ioerr-t 63/62, 15-ioerr-p 16/14, 9-ioerr 111/107 ve 112/109. Sayılan işlem dizisi C 28249, Rust 27287; ilk ayrılma işlem 4956: C WAL çerçevesi yazıyor, Rust okuyor.
   - **echo vtab iç deyimleri:** prepare sırasında ayrı okuma işlemi açmıyor (misc7-12/16: C 22 sayılı G/Ç, Rust 10; misc7 1092, C 1197).
