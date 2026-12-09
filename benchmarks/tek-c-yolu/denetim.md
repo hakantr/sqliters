@@ -613,3 +613,11 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 
   fuzz3 ve dbpagefault'ta betik hatası kalktı. Koşmaya başlayan alt testlerin bir kısmı düşüyor, bu yüzden araç bu ikisini "worse" sayıyor; geçen sayısı arttı.
 - Kötüleşen dosya yok. CLI koord-t1 ile aynı. `cargo test` 61 hata, d30 ile aynı adlar.
+
+### R61 birleştirmesi (`9b8682e`, trunk-denetim `179fbc07`)
+
+- Doğrulanan hal: R61 dalı + tek-c-yolu (R59) birleşik (`179fbc07`), ikililer `r61-179fbc0`. Tam Tcl JOBS=5, TIMEOUT=3000; backup_ioerr tek başına; CLI; `cargo test --workspace`.
+- Sonuç (koord-r61): eşit 1303, sapma 2, kapsam eksik 82, fark 157; 1137 dosya C ile tam eşit (koord-r59: 1131).
+- koord-r59'a göre iyileşen: backup 869 → 873/873, func7 73 → 74/74, indexA 157 → 158/158, indexexpr1 141 → 144/144, substr 103 → 106/106, window1 352 → 355/355. Kötüleşen yok.
+- CLI: misc001.sql 1 → 0 hata, misc004.sql 9 → 7 hata, diğerleri aynı.
+- `cargo test`: 59 hata; d30'a göre yeni ad yok; `upstream_window_tcl_suites_audit` ve `window1::test_window1` düzeldi.
