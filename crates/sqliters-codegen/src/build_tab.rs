@@ -2805,7 +2805,14 @@ fn value_from_expr(p: &Parse, mut e: ExprId, affinity: u8) -> Option<Value> {
         let v = value_from_expr(p, p.e(e).p_left, SQLITE_AFF_BLOB)?;
         let _ = aff;
         // sqlite3VdbeMemCast(*ppVal, aff, enc); sqlite3ValueApplyAffinity(*ppVal, affinity, enc)
-        let v = sqliters_vdbe::eval_cast(v, &z_type);
+        // (trunk ef3e33c: the value is converted with the database encoding `enc`, so a blob
+        // cast to text is read as UTF-16 in a UTF-16 database)
+        let enc = match p.db.enc {
+            2 => sqliters_types::TextEncoding::Utf16Le,
+            3 => sqliters_types::TextEncoding::Utf16Be,
+            _ => sqliters_types::TextEncoding::Utf8,
+        };
+        let v = sqliters_vdbe::eval_cast_with_encoding(v, &z_type, enc);
         return Some(apply_affinity(v, affinity));
     }
 
