@@ -5622,6 +5622,8 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         let vfs = match selected_vfs {
             None | Some("") => h.disk_vfs(),
             Some("memdb") if uri_vfs.is_some() => h.disk_vfs(),
+            // `-vfs memdb` (memdb.c memdbOpen): the file name selects the in-memory database
+            Some("memdb") => sqliters_vfs::MemoryVfs::for_sqlite_uri(raw_path, h.lock_geometry) as Arc<dyn Vfs>,
             Some(name) if h.unix_family_vfs(name).is_some() && cfg!(unix) => h.unix_family_vfs(name).expect("checked"),
             Some(name) if is_supported_default_vfs_name(name) => Arc::clone(&h.disk_vfs),
             Some("quota") if crate::quota::current().is_some() => {
