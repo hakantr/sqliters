@@ -495,3 +495,42 @@ Dal `trunk-denetim`, başlangıç d8f89600, referans C 01d2ef3c. Ajan: R66. Bağ
 1. y64-ext (155) / y64-shell (88) / y64-testc (12) birimlerinin tek tek tablosu (tur 1 biçimi). Elde: ext SQL davranışları C ile eşit (rtree, geopoly, fts3/4/aux, csv, recover SQL); CLI bu turda yalnız yukarıdaki 4 kalem farklıydı. Önceden açık: percentile/bytecode/zipfile/fossildelta/vtablog/vfslog/.dbinfo/.archive/.load yok.
 2. vtab2-5.3, fkey1-8.3, memdb1-830 inceleme.
 3. r66ext ve r66reg tamamlanınca `report.py summary r66ext taban-c` ile tam karşılaştırma (iş bitiminde arka planda sürüyordu).
+
+# Tur 4 (R69)
+
+Dal `trunk-denetim`. Birim tabloları ayrı dosyada: `docs/devir/trunk-denetim-tur4.md` (y64-ext 155, y64-shell 88, y64-testc 12; hiçbiri "belirlenmedi").
+
+## Öncelikli düzeltme (koordinatör isteği): sahte SQLITE_CORRUPT
+
+Commit 3fb1cfbe: c44215aa'nın `clearDatabasePage` referans sayısı denetimi (`page_refcount(pgno) != 1+(pgno==1)`) kaldırıldı. Port'un sayfa sabitlemeleri (deyim düzeyinde sanal imleçler, `read_scans`, `wr_roots`) C'nin `nRef`'i değil; aynı deyim dizisi DROP TABLE'da sahte "database disk image is malformed" veriyordu (`dc.sql` yeniden üretimi artık `ok`). `clearCellOverflow` ve `moveToRoot` denetimleri kaldı. corruptH 9/9 geçiyor (`shared_page_reuse_is_detected_like_c`, Tcl). Denetim, yalnız açık BtCursor'ları sayan model (Y-67, paylaşılan MemPage/nRef) gelince geri konur; `BtShared.single` alanı bu yüzden duruyor (şimdilik kullanılmıyor).
+Doğrulama: `v6b_defer_foreign_keys` (7), `phase5_analyze_and_planner`, `trunk_denetim` (17), `-p sqliters-cli --test cli_c_parity_5j` (76) geçer; Tcl corrupt2/corruptH/delete*/fkey*(fkey1-8.3 bilinen)/savepoint* geçer.
+
+## Port edilenler (commit 0863a3f1, `crates/sqliters-cli`, `misc_ext/diskused.rs`)
+
+| birim | C | düzeltme | test |
+|---|---|---|---|
+| f565c8e (bug 23d77b5d47908a41) | diskused.c:272 | %0.0001 altı `<0.0001` (Rust `1e-05.0%` yazıyordu); shell7-2.4 | `dualrep_blob_diskused_percent_and_uri_vfs_error` ve `.diskused` sondası |
+| Y-64 shell `.dbinfo` | shell.c.in:6397 | `.dbinfo ?DB?` + yardım satırı (HAVE_RECOVER; port'ta dbpage var) | `dbinfo_lists_the_header_and_schema_counts` |
+| 482fb15 dualrep | shell.c.in:5426 | `sqlite3_value_text()` BLOB'u TEXT yapar (`dualrep(x'00')` quote modda `''`) | aynı test |
+| URI açılış hatası | main.c openDatabase | `.open file:x?vfs=bogus` iletisi "no such vfs: bogus" (Rust genel "unable to open") | aynı test |
+
+## Bulunan, port edilmeyen (kök nedenli)
+
+- **eb14d27 / prepare kuyruğu (paylasim alanı):** hata veren deyimde `pzTail` C'de hatayı tetikleyen belirtecin sonudur (`sqlite3RunParser`: `zTail = zSql` döngü kırıldığında); core hata yolu kuyruk döndürmüyor (codegen `Parse.z_tail` var, `PrepareResult::Error` taşımıyor). Tcl sondası (`sqlite3_prepare db $sql -1 TAIL`): `garbage here; select 1` C `{ here; select 1}`, Rust `{}`; `select 1 2 3; select 4` C `{ 3; select 4}`, Rust `{}`; `create table x(a,a); select 5` C `{; select 5}`, Rust `{ select 5}`; `select 'abc` C `'abc`. Görünür sonuç: `sha3_query('select 1; garbage here')` iletisi (C ` garbage`, Rust ` garbage here`).
+- **b895bb3 / `.eqp full` (core stmt_explain):** C aynı deyimi mod 2 ile hazırlayıp `sqlite3_stmt_explain(1)` ile yeniden hazırlamadan listeler (vdbeapi.c:2163); EQP modunda derlenmiş programdaki `OP_Explain` satırları görünür. Rust CLI iki ayrı deyim hazırlıyor (main.rs:2014) ve `c_stmt_explain` (lib.rs:10513) her zaman yeniden hazırlıyor: `.eqp full` çıktısında `Explain` satırları ve kaymış adresler yok.
+- **vtab2-5.3 (şema yükleme):** UTF-16 veritabanında `CREATE VIRTUAL TABLE %C9` C: rc 11 "malformed database schema (X) - table X already exists" (OP_ParseSchema hatası initCallback sarmalıyla CORRUPT olur); port rc 1 "table X already exists" (sarmal yok). fkey1-8.3 (REINDEX, C düz "malformed", port "orphan index") aynı aileden: init sırasındaki hata sarmalı/kod eşlemesi. Her ikisi paylasim (şema yükleme).
+- **memdb1-830:** deserialize edilmiş (20 KB kesik) WAL başlıklı memdb, `PRAGMA locking_mode=exclusive` altında açılıyor (heap -shm); C `PRAGMA wal_checkpoint` "malformed" verir, port `0 -1 -1`. Kök neden aranmadı: pager/wal (btree-esit); olası yol lockBtree -> sqlite3PagerOpenWal -> checkpoint sırasında kesik sayfa 3.
+- **misc004.sql 2000-2004:** `percentile()` CLI'da kayıtlı değil (27eb88c); `misc005.sql 2800`: `PRAGMA hard_heap_limit` + `sha1_query(zeroblob(10000000))` C OOM, port özet verir (bellek-bayt, zeroblob bütçe dışı); 3550 (e628951) paylasim.
+- CLI profili: Rust CLI = `sqlite3_ext` (modül/işlev kümeleri birebir aynı). `bld/sqlite3`'te fazla olanlar: fts3/fts4/fts4aux/fts3tokenize, bytecode/tables_used, sqlite_stmt, zipfile, percentile*/median, sqlar_*, sqlite_offset, unknown. Özellik gelince.
+
+## Sayım
+
+y64-ext: port'ta var 127, özellik gelince 15, geçerli değil 10, port edildi 1, kaldı 2. y64-shell: port'ta var 70, geçerli değil 13, port edildi 2, özellik gelince 2, kaldı 1. y64-testc: port'ta var 10, geçerli değil 2.
+Not: kademe 3 ("testler C ile aynı") dosya düzeyinde; fts5/fts3 bozuk-kayıt sertleştirmelerinde Rust sınır denetimi CORRUPT_VTAB döndürüyor, kanıt ilgili corrupt*/secure* testleri.
+
+## Kalan
+
+1. Prepare kuyruğu (eb14d27), `.eqp full` (b895bb3), şema-yükleme sarmalı (vtab2-5.3, fkey1-8.3): paylasim.
+2. memdb1-830.
+3. `clearDatabasePage` referans denetimi: Y-67 ile.
+4. `.archive/-A`, `.load`, zipfile, percentile, bytecode, fossildelta, vtablog/vfslog/vfsstat, btreeinfo, RBU, expert, vec1: özellik gelince.

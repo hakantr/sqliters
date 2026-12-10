@@ -61,3 +61,23 @@ fn verbose_option_reports_passing_checks() {
     let (out, err, rc) = run(&["-v", ":memory:", ".testcase t1", "select 1", ".check 1"]);
     assert_eq!((out.as_str(), err.as_str(), rc), ("<cmdline>:0: testcase t1 ok\n1 test run with 0 errors\n", "", 0));
 }
+
+/// shell.c.in:6397 `.dbinfo` (SQLITE_SHELL_HAVE_RECOVER); expected text from the C shell.
+#[test]
+fn dbinfo_lists_the_header_and_schema_counts() {
+    let (out, err, rc) = run(&[":memory:", "create table t(a)", ".dbinfo"]);
+    assert_eq!((err.as_str(), rc), ("", 0));
+    assert!(out.starts_with("database page size:  4096\nwrite format:        1\nread format:         1\nreserved bytes:      0\n"), "{out}");
+    assert!(out.contains("text encoding:       1 (utf8)\n") && out.contains("number of tables:    1\n"), "{out}");
+    assert!(out.contains("schema size:         "), "{out}");
+}
+
+/// shell.c.in:5426 dualrep(): sqlite3_value_text() turns a BLOB into TEXT (diskused.c:272 shows
+/// `<0.0001` for a tiny percentage; main.c openDatabase keeps the sqlite3ParseUri message).
+#[test]
+fn dualrep_blob_diskused_percent_and_uri_vfs_error() {
+    let (out, _, _) = run(&[":memory:", ".mode quote", "select dualrep(x'41'), typeof(dualrep(x'00')), dualrep(1.5)"]);
+    assert_eq!(out, "'A','text',1.5\n");
+    let (_, err, _) = run(&["file:x.db?vfs=bogus", "select 1"]);
+    assert!(err.contains("no such vfs: bogus"), "{err}");
+}
