@@ -391,3 +391,12 @@ Baslangic 6c17c314 (trunk-denetim), referans C 01d2ef3c. (Bu bolum calisirken gu
   - Bilinen fark: xClose'ta (ana bilgisayar yok) kapanan kaynagin `openclose(1)` cagrisi bir sonraki ana bilgisayarli cagriya (filter/next/destroy) ertelenir (`pending_close`); C hemen cagirir. Yalniz birden cok imlecin maxopen'i astigi durumda gorulur.
   - Bellek-sayi: swarmvtabfault 59 vs 1507, unionvtabfault 138 vs 2187 yalniz do_faultsim_test dongu sayisi (kapsam eksik; ilgili C ayirma noktalari butceye bagli degil).
 - fts3rnd alt test sayisi (C 168896, Rust 139716): NEDEN BULUNDU, dongu kisalmiyor. 100 deneme x 5 tur x 260 = 129480 sabit alt test iki tarafta da var; fark yalniz `iTest==100 && nodesize==50` iterasyonunda (DO_MALLOC_TEST=1, `do_select_test` -> malloc_common.tcl doPassiveTest): C 50/ASC 18367 + 50/DESC 21049 = 39416 alt test, Rust 10236. doPassiveTest sayisi deyimdeki ayirma sayisinin karesi (iLimit dongusu) -> bellek-sayi sinifi (C'nin her malloc noktasi butceye bagli degil), Tcl rand/srand/expr degil. Kaydi `tools/c-ref/sapmalar.tsv`'ye koordinator yazar (ben yazmam): dosya fts3rnd, tur bellek-sayi, durum gecici (kapsam eksik).
+
+## R73 devam (commit sonrasi durum)
+- 143cf7d6 pager `header_probed_once` (vdbe.c OP_JournalMode dosyayi okumaz): dbpagefault 131/140 -> 148/148 (C 882: bellek-sayi).
+- 6c7cd04f tcltest `binary scan` -> `Rep::ByteArray` (string rep'li bytearray TEXT baglanir): types3 17/18 -> 18/18.
+- d3584087 fts3 `sqlite3Fts3FirstFilter` (fts3.c:2830) pEnd yalniz dongu siniri; bozuk listede C listenin arkasini okur: fts3corrupt4 148/158 (d31) -> 158/158.
+- Ayni degisiklikle corruptH 9/9 ve recovercorrupt2 26/26 (d31'de dusuyordu; baska turlarin duzeltmesi), corruptC/fuzzerfault kosusu sonuclari koordinatore ayrica yazilir.
+- Kalan (karar/yapi gerekir): mutex1/mutex2 (C mutex.c katmani sayaclari: sqlite3_mutex_methods yok), tkt2565 (test_pcache.c alternatif pcache: sqlite3_config_alt_pcache yok). Sayac uydurulmadi.
+- Bellek-sayi (sapmalar.tsv'ye koordinator): fts3rnd, swarmvtabfault, unionvtabfault, dbpagefault.
+- Bilinen: xClose'ta kapanan kaynagin openclose(1) cagrisi ertelenir (pending_close).
