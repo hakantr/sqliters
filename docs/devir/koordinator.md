@@ -2,28 +2,23 @@
 
 Bu not koordinatör oturumunun (ana worktree, dal `tek-c-yolu`) devridir. Kurallar `AGENTS.md`'dedir ("Çalışma düzeni ve kararlar"); burada yalnız anlık durum, yöntem ve sıradaki adımlar var. Yeni koordinatör oturumu önce `AGENTS.md`, `docs/DURUM.md` ve bu notu okur.
 
-## 0. Güncel (2026-12-10 04:10, oturum sürüyor)
+## 0. Güncel (2026-12-10 akşam, oturum kapanışı: kullanıcı oturumu tmux'a taşıyor)
 
-- **Referans `01d2ef3c`.** **d31 bitti** (`benchmarks/tek-c-yolu/denetim.md`): 1134 tam eşit; kötü 3'ü yeni C testleri (R64 kapatır).
-- **Doğrulamalar (taban d31, `target/koord/<etiket>-tcl.log`):**
-  - koord-r64: `trunk-denetim` `bebea24d` (R64 + iki reprepare beklentisi). cargo 59 = koord-r61. Tcl sürüyor.
-  - koord-r63: `paylasim` `cab9d55e` (R63 + R64). cargo 59. Tcl sürüyor.
-  - koord-r65 (`fb4ad891`): cargo 59; Tcl 382 dosyada durduruldu, k2 kapsıyor.
-  - k1 (`adebe723`): cargo 62, R66 `c44215aa` sahte CORRUPT; R69 `3fb1cfbe` düzeltti. Tcl koşulmadı.
-  - **k2** (`yetenek` `2de82e60` = k1 + trunk-denetim `c2e3e3ca` R69; ikililer `bin/k2-2de82e6`): cargo 59 = koord-r61. Tcl sürüyor (`koord-k2-tcl.log`). Fark çıkarsa dosyayı `bin/r65-fb4ad89` ile tek başına koşup kaynağı ayır.
-  - **k3** (`yetenek` `4965f30c` = k2 + paylasim `28cfb5b6` R68; ikililer `bin/k3-4965f30`): cargo 62. R68'in yeni 3 hatası (alter_table_add_column_matches_c: iç içe `pragma_quick_check` "not ported"; group64_strict_without_rowid_pk_scan… 9≠8; invalid_timeout_setter… busy 2≠1) R71'e mesajla verildi. Tcl, r63/r64 bitince koşulacak.
-  - **k7** (`yetenek` `41ce291f` = R63–R73; ikililer `bin/k7-41ce291`): cargo 61 = koord-r61 + `cleared_schema_is_loaded_before_snapshot` (R74 `6c7b92f0` düzeltti) + `p1e_identity-1.6` (dalgalı, aşağıda). Tcl sürüyor. Birleştirme bu kesimle; sonra R74 (`d5261618`), R75, R76 ayrı doğrulama (k8).
-  - **Dalgalı test:** `tests/phase1_tcl_handle_lifecycle.rs` içindeki testler süreç genelindeki `sqlite_pending_byte`'ı paylaşıyor (p1e_profile-1.3/1.4 1048576'ya çeker); paralel koşuda başka test "lock_geometry conflicts" ya da MISUSE alır (k4 p1e_profile-1.2, k7 p1e_identity-1.6). Kod gerilemesi değil; test yalıtımı sonraki bir tura (dosya içi testleri seri koşmak).
-  - **koord-r63/r64/k2 Tcl bitti** (taban d31): r64 iyi 3, r63 iyi 19, k2 iyi 31 (uri 116/116, walroshm, cksumvfs, corruptH, nolock, readonly, fts3ao/misc, fts4unicode, func, fuzz3, regexp2, reprepare …). Kötü görünenler: fts5aj zaman aşımı = yük (tek başına d31 1876 sn, r63 2022 sn, ikisi 52/52), fuzz4 boş = UTC 00-02 kendini atlama (yeniden 9/9), e_fts3 bilinen, dbstatus 2 → 143/145 (iyileşme). **Gerçek gerileme: thread3 1/3** (`sqlthread spawn` içinde MISUSE), R65'ten (`r65-fb4ad89` 1/3, `r63-cab9d55` 3/3); R78'e en öncelikli iş olarak verildi; k7 birleşmesi bunu bekliyor.
-  - **k7 Tcl bitti:** d31'e göre iyi 41, kötü 10: altermalloc/mallocH/thread3 (k8'de düzeldi), recoverfault/recoverfault2/temptrigfault yalnız faultsim toplamı (çift hazırlık kalktı, hepsi pass), dbstatus iyileşme, e_fts3 bilinen, walthread-3.t.6 dalgalı, **autoindex1-113** (`sqlite3_log` AUTOINDEX uyarısı yok; k2 90/90, k3 89/90 → R68) R77'ye mesajla verildi. k8 cargo 59 = koord-r61.
-  - **k8 birleşti (`0fc4c3a9`):** d31'e göre iyi 43, kötü 5 (açıklı; autoindex1-113 `paylasim` `7d2fcf52`'de). 1155 tam eşit. `paylasim` k8 ile güncellendi (`dc842d9d`), R81 orada. R79 (`trunk-denetim` `875f2505`) ve R77 (`5f200e1a`) k9'da birleşik ölçülecek. Y-68 (kayıt dışı pass/pass toplam farkları, 64 dosya) açıldı; boşalan ilk ajan yerine. pcache2-1.4 kalıcı `bellek-bayt` (SAPMALAR), R80'e bildirildi.
-  - **R82 bitti, R84 başladı:** düzenek `sqlite_options` C ile eşlenmemişti (Y-69; `shared_cache` 0 iken port'ta var). Blob G/Ç C'nin imleç yolunda değil (Y-70). Kök 1 (eskimiş deyim ilk adımda SQLITE_SCHEMA) sonraki `paylasim` turuna. k10 = k9 + R81 + R82 + R83 (+ R84).
-  - **k9 birleşti (`64ad2eed`):** 1170 tam eşit; kötü 11 yalnız faultsim toplamı. Sıradaki birleşik hal k10 = `tek-c-yolu` + `paylasim` (R81, R83, R85) + `trunk-denetim` (R82, R84); taban koord-k9.
-  - Birleştirme sırası: `bebea24d` (koord-r64) → `cab9d55e` (koord-r63) → `2de82e60` (k2; yetenek dalı, R65/R66/R67/R69 içerir). trunk-denetim'in `aa2ea129`'u yalnız belge birleştirmesi; R70 orada sürüyor.
-  - e_fts3 5904 → 5903: R67 analizi tamam (OOM dışı 194 alt test C ile aynı, fark 72 OOM döngüsünün sayısı); koşular bitince `sapmalar.tsv`/`SAPMALAR.md`'ye `bellek-sayi` "geçici" kaydı.
-- **Ajanlar:** R71 `paylasim` 33. tur (sqliters-sc, `f717c8f3`'ten; önce k3'ün 3 cargo hatası, sonra PRAGMA/VACUUM/ATTACH/vtab/yetkilendirici ve probe'un silinmesi; R68 bitti `28cfb5b6`), R70 FTS3 kuyruğu (sqliters-ref, dal `trunk-denetim`, `aa2ea129`'dan; Y-48 fts3rnd önce). R69 bitti (`c2e3e3ca`). Boş: `yetenek` (k2 orada; sonraki tur swarmvtab, dbpagefault-2, mutex, types3-1.6). R69'un paylasim'e bulduğu üç fark: prepare kuyruğu (eb14d27), `.eqp full` (b895bb3), şema yükleme sarmalı (vtab2-5.3, fkey1-8.3).
-- **Kullanıcıya raporlanan:** Y-62 adım 2 R63 ve R67'de başlanmadı (iki tur); R68'de kademeli plan.
-- Scratch: `/tmp/claude-1000/s/090254133245/scratchpad/`. Y-64 listeleri: `target/koord/y64/`.
+- **Kullanıcı kararı (2026-12-10):** oturum SSH altında tmux'suz çalışıyordu; terminal kapanınca bütün ajanlar ve koşular ölür. Ajanlar bitince yeni ajan başlatılmadı; kullanıcı oturumu `tmux new -s sqliters` + `claude --continue` ile taşıyıp devam notu verecek. Yeni oturum buradan başlar (§5).
+- **`tek-c-yolu`** = k9 birleştirmesi `64ad2eed` + belgeler (son `90940df5` ve sonrası). **1170 dosya C ile tam eşit** (koord-k9). Son tam denetim d31 (1134).
+- **k10** (`yetenek` `56afef91` = `tek-c-yolu` k9 + `paylasim` `d586eeeb` (R81, R83, R85) + `trunk-denetim` `e5cd0bf1` (R82, R84); ikililer `bin/k10-56afef9`):
+  - `cargo test` bitti: 63 (`koord-k10-cargo-fails.txt`). koord-k9'a göre düzelen 2 (`interrupted_prepare_…`, `private_temporary_attachment_…`), yeni 4: `c_reference_3_54_1_and_phase1_3_manifest`, `phase6_gate_1_capability_and_manifest_audit`, `phase7_gate_1_capability_crate_dag_and_manifest_audit`, `test_gate2_1_c_sqlite_3541_reference_and_phase2_manifest`. Dördü de R84'ün `sqlite_options` = test_config.c değişikliğinden: eski elle yazılmış tabloyu (`shared_cache` false, `incr_vacuum` satırı) doğruluyorlar; beklenti C testfixture'ın dizisine göre güncellenmeli (C dökümü `target/koord/arac/c-opts.txt`).
+  - **Tam Tcl, oturum yeniden başlarken 892/1544 dosyada öldü** (`target/c-ref-runs/koord-k10/` yarım). k10 yeniden koşulmaz: doğrudan k11 kurulur (§5).
+- **Birleşmeyi bekleyen ajan işleri:**
+  - `paylasim` `386bf45c` (R87, `56afef91` üstüne): iç içe hazırlık dış hazırlığın şema nesnelerini görüyor (R77'nin üç engeli kapandı; Y-62), `sqlite_stat1` ayrı okuma işleminde. G/Ç 10 senaryonun 9'unda = C. 419 hedefli dosyada kötüleşen yok.
+  - `trunk-denetim` `20298cc5` (R86, `e5cd0bf1` üstüne): paylaşımlı btree'de başarısız ikinci aşama commit'i (incrvacuum_ioerr betik hatası kapandı), blob G/Ç C'nin imleç yolunda (Y-70), düzenek `malloc_common.tcl`'yi yüklüyor (~36 dosyada ioerr/full/cantopen enjeksiyonu ilk kez). Görünür olan açıklar: fuzzerfault 224/238, unionvtabfault 590/606 (modül önekli G/Ç iletisi).
+- **Bu oturumda birleşenler:** k8 (`0fc4c3a9`, 1155), k9 (`64ad2eed`, 1170). Ajan turları R79-R87 (ayrıntı `docs/DURUM.md` ajan tablosu, `docs/devir/btree-esit.md` 37-41. tur, `docs/devir/trunk-denetim.md` Tur 7-11).
+- **Kullanıcıya raporlananlar:** Y-67 ikinci denemede kapanmadı (DURUM "Karar bekleyen konular"; öneri: iki dar tura bölmek).
+- **Sapma kayıtları:** Y-68 ile 28 dosya `bellek-sayi` geçici (R84 ad karşılaştırması + koordinatörün sıkı denetimi; dbpagefault/walfault G/Ç farkı yüzünden alınmadı). R86'nın `malloc_common` düzeltmesinden sonra bu dosyaların bir kısmı bellek dışı enjeksiyon da koşuyor: k11'den sonra yeniden denetlenmeli.
+- **Kalıcı araçlar `target/koord/arac/`** (eski scratch `/tmp/claude-1000/s/090254133245/` artık bu oturumun değil, silinebilir):
+  - `kilit/nl.sh 3|5|7 c|rs OUTDIR` (BIN=tclsuite dizini): kilit sırası günlükleri; nl3 ve nl5 C ile aynı olmalı, nl7 farkı ≤ 22 satır (k10 tabanı).
+  - `cmp-r84.py`, `cmpall-r82.py`: alt test adı karşılaştırması (Rust tarafı `RS_ENV="SQLITERS_TEST_NAMES=1"` ile koşulur; betiklerdeki yollar düzenlenmeli).
+  - `c-opts.txt`/`rs-opts.txt`/`zz_opts.test`: `sqlite_options` dökümü.
 
 ## 1. Anlık durum (2026-12-09 kapanış)
 
@@ -53,29 +48,20 @@ Bu not koordinatör oturumunun (ana worktree, dal `tek-c-yolu`) devridir. Kurall
 
   Açık sayısı d31 eşiğine (5–9) ulaştı. Sonraki oturumda önce referans yenilenip d31 koşulması önerilir (§4).
 
-## 2. Worktree'ler (hepsi boş, ajan yok)
+## 2. Worktree'ler (ajan yok)
 
 | Worktree | Dal | Hali | Sonraki iş |
 |---|---|---|---|
-| `/home/hakan/github/sqliters-sc` | `paylasim` | `700edf88` = paylasim `2da873e1` + tek-c-yolu `02940732`. Birleşme derleniyor; tam koşusu yapılmadı | 30. tur: Y-62 (aşağıda) |
-| `/home/hakan/github/sqliters-ref` | `trunk-denetim` | = tek-c-yolu `02940732` | Y-64 tur 2 (`docs/YOL_HARITASI.md` F2.16 "Sıra") |
-| `/home/hakan/github/sqliters-wt` | `yetenek` | = tek-c-yolu `02940732` | Y-65 ya da Y-66 |
+| `/home/hakan/github/sqliters-wt` | `yetenek` | `56afef91` (k10 birleşik hal) | k11 birleştirmesi burada |
+| `/home/hakan/github/sqliters-sc` | `paylasim` | `386bf45c` = k10 + R87 | 42. tur (§5) |
+| `/home/hakan/github/sqliters-ref` | `trunk-denetim` | `20298cc5` = `e5cd0bf1` + R86 | Tur 12 (§5) |
 | `/home/hakan/github/sqliters-y13` | `y13` | eski | — |
 
 **Ortak notlar:**
-- `sqliters-wt` ve `sqliters-ref`'te `tools/c-ref/run-one.sh`, `run-all.sh` ve `report.py`'de commit edilmemiş yerel `ROOT=<o worktree>` değişikliği var. Ajanlara bu üç dosyayı commit etmemeleri, `git add` ile açık yol vermeleri söylenir. Birleştirmeden önce denetlenir.
-- `sqliters-ref/sqlite` C deposunun `e524460b`'deki ayrı bir git worktree'si. `sqliters-ref/target/sqlite-ref` kendi C ikilileri.
-- **Ölçüm tuzağı (R62):** `sqliters-sc`'nin `sqlite/`'i ana ağaca sembolik bağ. `cd sqlite/test; ../../target/debug/tclsuite` ana ağacın ikilisini koşar. İkili her zaman mutlak yolla verilir.
-- **paylasim (Y-62) iki turda kapanmadı** (R60 kısmen, R62'de 0 satır silindi). Kural gereği kullanıcıya 2026-12-09'da raporlandı.
-  - Birleştirmeyi engelleyen dört dosya koord-r59/r61'den kötü: dbstatus2 28/32, nolock 14/25, fts3corrupt4 147/158, e_fts3 5903.
-  - Kök: hazırlıkta şema satırları üç kez okunuyor (probe, eski yükleyici, ikinci prefetch).
-  - Sıra `docs/devir/btree-esit.md` "29. tur"da:
-    1. eski yükleyiciyi `c_checked_rows`'tan beslemek ya da silmek;
-    2. probe'u kaldırmak;
-    3. `release_schema_cache` erken dönüşleri.
-  - Dalda bekleyen kazançlar: `pagerLockDb` (`1e47e4bc`), fuzz3 45002/45002, misc005.sql 3550.
-  - Bir sonraki turun ilk adımı: birleşik `700edf88`'in tam koşusunu koord-r61 ile karşılaştırmak.
-- **Ajan raporları:** SubagentHandback ile bir kez gelir. Sonrasında yazdıklarını almak için ajana SendMessage ile "SendMessage ile yanıtla" denir.
+- `sqliters-wt` ve `sqliters-ref`'te `tools/c-ref/run-one.sh`, `run-all.sh`, `report.py`'de commit edilmemiş yerel `ROOT=<o worktree>` değişikliği var; ajanlar commit etmez, `git add`'e açık yol verir.
+- `sqliters-sc`'nin `sqlite/`'i ana ağaca sembolik bağ; ikili her zaman mutlak yolla verilir.
+- Ajan brieflerine eklenen kurallar: dalı yeniden yazma yok (R83 `filter-branch` kullandı); test beklentisi yalnız C testfixture gösterimiyle değişir; sonuçları görmeden rapor yok.
+- **Ajan raporları:** SubagentHandback ile bir kez gelir.
 
 ## 3. Doğrulama ve birleştirme yöntemi
 
@@ -133,20 +119,10 @@ Betikler `target/koord/`'dadır (git dışı, kalıcı):
 
 ## 5. Sıradaki adımlar (yeni oturum buradan başlar)
 
-1. **Referans ve d31:**
-   - `git -C sqlite fetch origin` ve `git log e524460b..origin/master`.
-   - Yeni commit varsa §4'teki gibi referans yenilenir, commit'ler tabloya dökülüp port edilir, d31 koşulur (`target/koord/d30tcl.sh` ve `d30cargo.sh` örnek).
-   - Yoksa d31, `9b8682e` üzerinde koord-r61 ile aynı sayılır; tam denetimin `cargo test` ve CLI kısmı koord-r61'de yapıldı.
-2. **İki ajan turu (en fazla iki):**
-   - **`paylasim` 30. tur (öncelik):**
-     1. `700edf88`'in koord-r61'e göre tam koşusu;
-     2. Y-62 sırası: eski yükleyici → probe → erken dönüşler. Hedef, dbstatus2, nolock, fts3corrupt4 ve e_fts3'ün tabana dönmesi.
-
-     Ardından paylaşımlı önbellek D4–D6 (F4.8) ve trunk 8500373/10c4e66 (sanal tablo gölge tablo kilitleri).
-   - **`trunk-denetim` tur 2:** F2.16 "Sıra"sı: belirlenmedi 20 → `y64-ext` → `y64-shell` → `y64-testc`. Ayrıca trunk 0a4a0aa (`isInit` sayfa denetimi, corruptH).
-     - Birim listeleri `/tmp/claude-1000/-home-hakan-github-sqliters/4a3a993e-c5d0-42cb-acb5-fe607eed28c6/scratchpad/ref-r/y64-*.txt`'te. /tmp temizlenmişse §4'teki komutlarla yeniden üretilir; yeni turda ajana yeni scratch dizini verilir.
-3. **Sonra:**
-   - Y-65: TEXT bayt tabanlı. Port'ta `Value::RawText` ve `raw_utf8_text()` kısmen var. badutf, tkt-3fe897352e, misc004.sql.
-   - Y-66: swarmvtab, uri ve VFS kayıt defteri, dbpagefault-2, walroshm, mutex, cksumvfs, misc8, dbstatus.
-   - Y-63; Y-60, Y-50, Y-48, Y-49, Y-37; expert1, avfs, zipfile.
-   - R+ bütçe kapsamı; load_ext/mem5 (F4.12); CLI misc001/misc004/misc005/zipfile3.
+0. **Kullanıcının devam notunu bekle.** Oturum tmux içinde değilse uzun koşu başlatma (`echo $TMUX`).
+1. **k11:** `sqliters-wt`'de `yetenek` `56afef91` üstüne `paylasim` `386bf45c` ve `trunk-denetim` `20298cc5` birleştirilir (`--no-ff`, `grep -iE 'ÇAKIŞMA|CONFLICT'`, `git status` UU denetimi), `cargo check --workspace --tests`, sonra arka planda `freeze-wt.sh … k11`, `verify-cargo.sh koord-k11`, `verify-tcl.sh koord-k11 <bin> koord-k9`. Beklenen: cargo'da 4 manifest testi (yukarıda) dışında koord-k9'a göre yeni ad yok; Tcl'de fuzzerfault/unionvtabfault (R86'nın görünür kıldığı açık) ve faultsim toplam değişimleri dışında kötüleşme yok. Temizse `tek-c-yolu`'na birleştirilir; Y-68 kayıtları yeniden denetlenir (`report.py classify taban-c koord-k11`).
+2. **Ajan turları (en fazla iki; önce dallar k11 ile güncellenir):**
+   - **`trunk-denetim` Tur 12:** 4 manifest/capability testinin beklentisi C testfixture'a göre (R84 kaynaklı); fuzzerfault/unionvtabfault modül önekli G/Ç iletisi; sysfault fstat sayısı; pagerfault/dbpagefault/walfault enjeksiyon sayılarının yeniden ölçümü; dbstatus 147/153 (shared cache ile ortaya çıktı); sharedA-2.4 (`sqlthread spawn`); `stmtvtab` (önce core'da bağlantının deyim kayıt defteri, sonra ext/misc/stmt.c).
+   - **`paylasim` 42. tur:** `integrity_check` G/Ç farkı (`check_pragma_runs_once` işlemi önceden açıyor), `authorize`/`progress` geri çağrılarında ödünç verme, `Source::Refs`, 12 `c_prepare_diagnostic` ön denemesi, B listesi (`schema-tek.md` §11, `.schema` metriği 171), shared8 (şema BtShared'a ait olmalı), ioerr yineleme kayması (ioerr-6, ioerr-16; R85), savepoint4 3728 (C 3402).
+3. **Sonra:** Y-63 (sayfa önbelleği çıkarma sırası: incrvacuum_ioerr-2, ioerr2-4.3; crash, interrupt), Y-67 üçüncü deneme (iki dar tur, kullanıcı kararı bekleniyor), Y-65 (bayt tabanlı TEXT), mutex katmanı/alternatif pcache (karar bekliyor), Y-60, Y-50, Y-49, Y-37.
+4. **d32:** 5-9 kapanan açıkta bir; öncesinde `git -C sqlite fetch origin` ve `git log 01d2ef3c..origin/master`, yeni commit varsa §4'teki gibi referans yenilenir.
