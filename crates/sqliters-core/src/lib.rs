@@ -3254,6 +3254,23 @@ impl ConnectionInner {
         }
     }
 
+    /// The read transactions `schemaIsValid()` opens (prepare.c:526-545): every database without
+    /// a transaction gets `sqlite3BtreeBeginTrans(pBt, 0, 0)`; a failure ends the walk and a
+    /// success is committed again at once. Only that traffic matters when the schema read of
+    /// the prepare failed: the error stays the prepare's result.
+    fn c_schema_is_valid_probe(&mut self) {
+        for idx in 0..self.db_set.slot_count() {
+            let Some(bt) = self.db_set.slots_mut()[idx].btree.as_mut() else { continue };
+            if bt.transaction_state() != TransactionState::Open {
+                continue;
+            }
+            if self.busy_policy.retry_btree(bt, |b| b.begin_read()).is_err() {
+                return;
+            }
+            let _ = bt.end_read_if_unused();
+        }
+    }
+
     /// `sqlite3ReadSchema()` of a statement that a running statement prepares on this connection
     /// (`sqlite3_exec()`/`sqlite3_prepare()` of OP_SqlExec, alter.c's checkTypeFunc, the
     /// statements of a module or of VACUUM): a schema that is not loaded (reset by an earlier
@@ -4068,12 +4085,10 @@ impl ConnectionInner {
                         }
                     };
                     if let Err((cm_err, rb_res)) = commit_res {
-                        if let Err(rb_err) = rb_res {
-                            let root_err = if cm_err.code == ErrorCode::Busy {
-                                rb_err
-                            } else {
-                                cm_err
-                            };
+                        if rb_res.is_err() {
+                            // sqlite3VdbeHalt: `p->rc = rc` is the commit's error;
+                            // sqlite3RollbackAll() returns nothing (vdbeaux.c:2640-2650).
+                            let root_err = cm_err;
                             self.deferred_fk_suspects.clear();
                             self.schema_changed_in_tx = false;
                             self.publish(shared);
@@ -4205,9 +4220,9 @@ impl ConnectionInner {
                             {
                                 in_trans = true;
                                 // autocommit, the only writer: "sqlite3RollbackAll(db, SQLITE_OK)"
-                                if let Err(rb_err) = bt.rollback_with_trip(0, write_only, retain_read) {
-                                    return rb_err;
-                                }
+                                // (sqlite3RollbackAll() returns nothing: the statement's own error
+                                // stays the result, vdbeaux.c:3508)
+                                let _ = bt.rollback_with_trip(0, write_only, retain_read);
                             }
                         }
                     }
@@ -11169,6 +11184,18 @@ impl Statement {
             }
         };
         if let Some(e) = inner.c_schema_read_err.take() {
+            // sqlite3StartTable() ends in begin_table_error with `checkSchema = 1` when its
+            // sqlite3ReadSchema() fails (build.c:1334-1335, 1484-1485), so sqlite3Prepare runs
+            // schemaIsValid() for that error too (prepare.c:818-820): a second try to open a
+            // read transaction on every database.
+            if matches!(
+                &stmt_opt,
+                Some(Stmt::CreateTable(_) | Stmt::CreateTableAs { .. } | Stmt::CreateVirtualTable { .. } | Stmt::CreateView(_))
+            ) && !inner.c_schema_valid_checked
+            {
+                inner.c_schema_valid_checked = true;
+                inner.c_schema_is_valid_probe();
+            }
             return Err(e);
         }
         // C limits the height of expression trees (sqlite3ExprCheckHeight), the depth of its
