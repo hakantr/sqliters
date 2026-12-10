@@ -3084,6 +3084,19 @@ pub fn mem_digest(m: &Mem) -> String {
 }
 
 impl Vdbe {
+    /// What `sqlite3VdbeDelete()` frees, for `sqlite3_stmt_status(SQLITE_STMTSTATUS_MEMUSED)`
+    /// (vdbeapi.c:2233-2243, `db->pnBytesFreed`): the `Vdbe`, `aOp[]` with its run-time
+    /// counters, `aMem[]`, `aVar[]` and `apCsr[]`, counted by the capacity of the containers
+    /// the port really holds.
+    pub fn memory_used(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.prog.memory_used()
+            + self.rt.capacity() * std::mem::size_of::<OpRt>()
+            + self.a_mem.capacity() * std::mem::size_of::<Mem>()
+            + self.a_var.capacity() * std::mem::size_of::<Mem>()
+            + self.ap_csr.capacity() * std::mem::size_of::<Option<Box<VdbeCursor>>>()
+    }
+
     /// `sqlite3VdbeMakeReady` (the run-time allocation) + `sqlite3VdbeRewind`.
     pub fn new(prog: Arc<Program>) -> Vdbe {
         let n_mem = prog.n_mem.max(1) as usize;
@@ -4212,6 +4225,7 @@ impl Vdbe {
                     }
                     m.enc = encoding as u8;
                     m.set_flags(if is_blob { MEM_BLOB | MEM_TERM } else { MEM_STR | MEM_TERM });
+                    crate::functions::note_max_blobsize(&self.a_mem[op.p2 as usize]);
                 }
 
                 OP_BeginSubrtn | OP_Null => {
@@ -4256,6 +4270,7 @@ impl Vdbe {
                         }
                     }
                     m.enc = host.text_encoding() as u8;
+                    crate::functions::note_max_blobsize(&self.a_mem[op.p2 as usize]);
                 }
 
                 OP_Variable => {
@@ -4266,6 +4281,7 @@ impl Vdbe {
                     let mut m = v.clone();
                     m.flags |= MEM_FROM_BIND;
                     self.a_mem[op.p2 as usize] = m;
+                    crate::functions::note_max_blobsize(&self.a_mem[op.p2 as usize]);
                 }
 
                 OP_Move => {
@@ -4382,6 +4398,7 @@ impl Vdbe {
                         // "if( sqlite3VdbeMemGrow(pOut, (int)nByte+3, pOut==pIn2) ) goto no_mem"
                         out.account();
                     }
+                    crate::functions::note_max_blobsize(&self.a_mem[op.p3 as usize]);
                 }
 
                 OP_Add | OP_Subtract | OP_Multiply | OP_Divide | OP_Remainder => {
@@ -4557,6 +4574,7 @@ impl Vdbe {
                     let m = &mut self.a_mem[op.p1 as usize];
                     m.expand_blob();
                     m.cast_with_encoding(op.p2 as u8, host.text_encoding() as u8);
+                    crate::functions::note_max_blobsize(&self.a_mem[op.p1 as usize]);
                 }
 
                 OP_Eq | OP_Ne | OP_Lt | OP_Le | OP_Gt | OP_Ge => {
@@ -4848,6 +4866,7 @@ impl Vdbe {
                         self.a_mem[budget + 1].change_encoding(host.text_encoding() as u8);
                     }
                     check_int!();
+                    crate::functions::note_max_blobsize(&self.a_mem[(op.p1 + 1) as usize]);
                 }
 
                 OP_IsNull => {
@@ -5186,6 +5205,7 @@ impl Vdbe {
                     // "sqlite3VdbeMemGrow(pDest, len+2, 0) ... goto no_mem": the copy of the
                     // column value (`pDest->zMalloc`) is on the budget
                     self.a_mem[p3].account();
+                    crate::functions::note_max_blobsize(&self.a_mem[p3 as usize]);
                 }
 
                 OP_Affinity => {
@@ -5454,6 +5474,7 @@ impl Vdbe {
                     }
                     // "if( sqlite3VdbeMemClearAndResize(pOut, (int)nByte) ) goto no_mem"
                     out.account();
+                    crate::functions::note_max_blobsize(&self.a_mem[op.p3 as usize]);
                 }
 
                 OP_Count => {
@@ -6666,6 +6687,7 @@ impl Vdbe {
                             }
                         }
                     }
+                    crate::functions::note_max_blobsize(&self.a_mem[op.p3 as usize]);
                 }
 
                 OP_VNext => {
@@ -6859,6 +6881,7 @@ impl Vdbe {
                     let out = &mut self.a_mem[op.p2 as usize];
                     sqlite3_vdbe_mem_from_btree_zero_offset(bt, &mut pc_.cur, n, &mut out.z)?;
                     out.set_flags(MEM_BLOB);
+                    crate::functions::note_max_blobsize(&self.a_mem[op.p2 as usize]);
                 }
 
                 OP_Rowid => {
@@ -7544,6 +7567,7 @@ impl Vdbe {
                     } else {
                         self.a_agg[reg] = None;
                         self.a_mem[reg] = rv;
+                        crate::functions::note_max_blobsize(&self.a_mem[reg]);
                     }
                 }
 
@@ -7658,6 +7682,7 @@ impl Vdbe {
                     self.a_mem[op.p3 as usize] = out;
                     // the result buffer (`sqlite3VdbeMemGrow()` / `contextMalloc()`)
                     self.a_mem[op.p3 as usize].account();
+                    crate::functions::note_max_blobsize(&self.a_mem[op.p3 as usize]);
                 }
 
                 OP_ClrSubtype => {

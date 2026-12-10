@@ -1132,7 +1132,11 @@ impl Recover {
         // temp db, then using the backup API to clobber any existing output db with a copy of
         // it.
         if self.err_code() == SQLITE_OK {
-            let db2 = match Connection::open("") {
+            let db2 = match Connection::open_with_options(
+                "",
+                sqliters_vfs::OpenFlags::READWRITE | sqliters_vfs::OpenFlags::CREATE,
+                self.open_options_like_input(),
+            ) {
                 Ok(db) => db,
                 Err(e) => {
                     self.recover_db_error(&e);
@@ -1181,6 +1185,16 @@ impl Recover {
         }
     }
 
+    /// The handles the recovery opens itself share the process-wide `sqlite3PendingByte` of the
+    /// input handle (here the lock-byte geometry travels with the connection), so that the page
+    /// the pending byte falls on is skipped in the output exactly as in the input.
+    fn open_options_like_input(&self) -> crate::ConnectionOpenOptions {
+        crate::ConnectionOpenOptions {
+            lock_geometry: self.db_in.open_options().lock_geometry,
+            ..crate::ConnectionOpenOptions::default()
+        }
+    }
+
     /// `recoverOpenOutput()`: this function is a no-op if recover handle p already contains an
     /// error. Otherwise, an attempt is made to open the output database, attach and create the
     /// schema of the temporary database used to store intermediate data, and to register all
@@ -1189,7 +1203,7 @@ impl Recover {
         debug_assert!(self.db_out.is_none());
 
         let flags = sqliters_vfs::OpenFlags::URI | sqliters_vfs::OpenFlags::CREATE | sqliters_vfs::OpenFlags::READWRITE;
-        let db = match Connection::open_with_flags(self.z_uri.as_str(), flags) {
+        let db = match Connection::open_with_options(self.z_uri.as_str(), flags, self.open_options_like_input()) {
             Ok(db) => Some(db),
             Err(e) => {
                 self.recover_db_error(&e);
