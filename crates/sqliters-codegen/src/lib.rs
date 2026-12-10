@@ -27,6 +27,7 @@ pub mod exprcode;
 pub mod flatten;
 pub mod fkey;
 pub mod insert;
+pub mod mainapi;
 pub mod merge;
 pub mod parse;
 pub mod parse_tables;

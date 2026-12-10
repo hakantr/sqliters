@@ -1551,7 +1551,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         table: &str,
         column: &str,
     ) -> Result<(Option<String>, bool)> {
-        let m = crate::table_column_metadata_in(&self.ctx.inner.db_set, self.ctx.inner.runtime.effective_length_limit(), db, table, Some(column))?;
+        let m = crate::table_column_metadata_in(self.ctx.inner, db, table, Some(column))?;
         Ok((m.data_type, m.primary_key))
     }
 

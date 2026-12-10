@@ -878,7 +878,7 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
     fn table_column_metadata(&mut self, db: Option<&str>, table: &str, column: Option<&str>) -> Result<ColumnMetadata> {
         self.inner.ensure_usable()?;
         self.inner.ensure_schemas_loaded_for_prepare(false)?;
-        table_column_metadata_in(&self.inner.db_set, self.inner.runtime.effective_length_limit(), db, table, column)
+        table_column_metadata_in(self.inner, db, table, column)
     }
 
     fn blob_open(&mut self, db: &str, table: &str, column: &str, rowid: i64, rw: bool) -> Result<Blob> {
@@ -4435,20 +4435,29 @@ pub struct ColumnMetadata {
     pub autoincrement: bool,
 }
 
-/// The lookup of `sqlite3_table_column_metadata()` (`Connection::table_column_metadata`) in
-/// the schemas of `db_set`, which must be loaded.
+/// `sqlite3_table_column_metadata()` (main.c:4086): the schema lookup is the generator's
+/// ([`sqliters_codegen::mainapi`]); `inner`'s schemas are read first if need be.
 pub(crate) fn table_column_metadata_in(
-    db_set: &crate::db_set::DatabaseSet,
-    length_limit: i32,
+    inner: &mut ConnectionInner,
     db_name: Option<&str>,
     table: &str,
     column: Option<&str>,
 ) -> Result<ColumnMetadata> {
-    // main.c:4187: sqlite3MPrintf(db, "no such table column: %s.%s", ...) is bounded by
-    // aLimit[SQLITE_LIMIT_LENGTH]; TOOBIG leaves zErrMsg NULL and sqlite3ErrorWithMsg(db, rc, 0)
-    // then reports sqlite3ErrStr(rc).
-    let missing = || {
-        SqliteError::new(
+    use sqliters_codegen::mainapi::{TableColumnMetadataError, sqlite3_table_column_metadata};
+    let length_limit = inner.runtime.effective_length_limit();
+    match crate::cgen::c_generator_scope(inner, |db| sqlite3_table_column_metadata(db, db_name, table, column)) {
+        Ok(m) => Ok(ColumnMetadata {
+            data_type: m.data_type,
+            collation: m.coll_seq,
+            not_null: m.not_null,
+            primary_key: m.primary_key,
+            autoincrement: m.autoinc,
+        }),
+        Err(TableColumnMetadataError::Init(msg)) => Err(SqliteError::new(ErrorCode::Error, msg)),
+        // main.c:4187: sqlite3MPrintf(db, "no such table column: %s.%s", ...) is bounded by
+        // aLimit[SQLITE_LIMIT_LENGTH]; TOOBIG leaves zErrMsg NULL and sqlite3ErrorWithMsg(db, rc, 0)
+        // then reports sqlite3ErrStr(rc).
+        Err(TableColumnMetadataError::NoSuchTableColumn) => Err(SqliteError::new(
             ErrorCode::Error,
             sqliters_vdbe::printf::db_message(
                 b"no such table column: %s.%s",
@@ -4456,49 +4465,8 @@ pub(crate) fn table_column_metadata_in(
                 length_limit,
                 ErrorCode::Error,
             ),
-        )
-    };
-    let qn = QualifiedName { schema: db_name.map(str::to_owned), name: table.to_owned() };
-    let Some((_, crate::db_set::ResolvedRelation::Table(tbl))) =
-        db_set.find_relation_in_set(&qn).ok().flatten()
-    else {
-        return Err(missing());
-    };
-    let mut meta = ColumnMetadata {
-        data_type: None,
-        collation: "BINARY".to_owned(),
-        not_null: false,
-        primary_key: false,
-        autoincrement: false,
-    };
-    let Some(column) = column else {
-        return Ok(meta);
-    };
-    let idx = match tbl.find_column(column) {
-        Some((i, _)) => Some(i),
-        None if !tbl.without_rowid
-            && ["rowid", "_rowid_", "oid"].iter().any(|r| r.eq_ignore_ascii_case(column)) =>
-        {
-            tbl.rowid_alias_col
-        }
-        None => return Err(missing()),
-    };
-    match idx.and_then(|i| tbl.columns.get(i).map(|c| (i, c))) {
-        Some((i, col)) => {
-            meta.data_type = (!col.type_name.is_empty()).then(|| col.type_name.clone());
-            if let Some(ref c) = col.collation_spelling {
-                meta.collation.clone_from(c);
-            }
-            meta.not_null = col.not_null.is_some() || (tbl.without_rowid && col.is_primary_key);
-            meta.primary_key = col.is_primary_key || col.pk_order > 0;
-            meta.autoincrement = tbl.rowid_alias_col == Some(i) && tbl.autoincrement;
-        }
-        None => {
-            meta.data_type = Some("INTEGER".to_owned());
-            meta.primary_key = true;
-        }
+        )),
     }
-    Ok(meta)
 }
 
 /// SQLite database connection facade (`sqlite3*` in `sqlite.h.in`).
@@ -6244,7 +6212,7 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.ensure_schemas_loaded_for_prepare(false)?;
-        table_column_metadata_in(&inner.db_set, inner.runtime.effective_length_limit(), db_name, table, column)
+        table_column_metadata_in(inner, db_name, table, column)
     }
 
     /// `sqlite3_txn_state(db, zSchema)`: 0 (SQLITE_TXN_NONE), 1 (READ) or 2 (WRITE) for the
