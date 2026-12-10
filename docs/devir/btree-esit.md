@@ -1598,3 +1598,20 @@ Dal `paylasim`, başlangıç `eb197727`. Tasarım: `docs/tasarim/schema-tek.md` 
 1. Eski katalog: §15 tablosundaki "açık" gruplar. Sıra önerisi: (a) şema çerezi/`loaded` okuyucuları C `SchemaCache`ine, (b) ad aramaları (deyim sınıflaması) C şemasına, (c) çalışma anı `table_info` P4'e, (d) sıralayıcı kararı vdbesort'a, (e) `ensure_fresh_*`/`load_for_schema` ve snapshot geri yükleme.
 2. VACUUM'da C interrupt.test'te 9 interrupt kontrolü fazla yapıyor (3099 vs 3090): kök bulunmalı, sonra vacuum.rs'deki eager okuma silinir.
 3. shared8, açık deyim listesi: yapılmadı.
+
+# 44. tur (R93: checkSchema, VACUUM kesme sayısı, k11/k12 gerilemeleri)
+
+Dal `paylasim`, başlangıç `e19afd30`. Tasarım: `docs/tasarim/schema-tek.md` §16. Scratch `/home/hakan/github/sqliters/target/koord/r93/` (ikililer `bin1`..`bin9`, `binbase`; gdb betikleri `gdbcmds`, `gdb2`; koşular `r93e` tam hedefli liste `list2.txt` 553 dosya).
+
+## Yapılanlar
+- `a61f3f29` Y-71: `schemaIsValid` `Parse.checkSchema` ile (`take_check_schema`/`peek_check_schema`); `c_sets_check_schema` ve `c_schema_is_valid_probe` silindi.
+- `ff0b8d6e` `OP_Goto` P5 hata ayıklama davranışı; `a2b36019`+`3bfb9a7f`+`dab33ef6` VACUUM'un ATTACH `sqlite3Init` adımları (yalnız `ATTACH ''`), eager katalog okuması silindi. interrupt.test 3099 = C; sysfault 1380 = C.
+- `9782b092` changes2 (SQLITE_SCHEMA `changes()`'i bozmaz); `c11dc6de` bestindexH (RETURNING tetikleyici adı); `481d6143` enc-12.3/12.8/resetdb-860 (InitOne kodlama denetimi codegen'de); `0fffa29a` schemaIsValid retry yalnız çerez değişince (attachmalloc).
+- `548c9158`/`ecfae982`: c_loaded okuyucuları denendi, geri alındı.
+- Gate (553 dosya, `r93e` + hedefli yeniden koşu): k11'e göre kötüleşen yok; düzelenler bestindexH, changes2, interrupt, sysfault, unionvtabfault. pagerfault 10431 k12'de de böyle. Kilit günlükleri: nl3 0, nl5 0, nl7 22 satır. cargo test: k11 tabanına göre yeni düşen yok (58 ad, taban 72).
+- Metrik `.schema` okuyan: 165 (değişmedi).
+
+## Kalan
+1. Adlı dosya ATTACH'inde C'nin şema SELECT'i (adımlar/kilit): attach_func'ın okumasını VM okumasıyla değiştir (yuvayı önce bağla).
+2. Eski katalog (§15 tablosu): ad aramaları, çerez/`loaded` okuyucuları (önce `c_loaded` ile `schema.loaded` kurulma anlarını eşitle).
+3. enc-11.2 k11'de de düşüyor (C'de geçiyor): ayrı inceleme.
