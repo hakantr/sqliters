@@ -5755,6 +5755,11 @@ impl Vdbe {
                     // (out2Prerelease: pOut->flags = MEM_Null)
                     self.a_mem[op.p2 as usize].set_null();
                     let i_db = op.p3 as usize;
+                    // sqlite3BtreeDropTable -> sqlite3BtreeClearTable (btree.c:10447, 10385):
+                    // "rc = saveAllCursors(pBt, (Pgno)iTable, 0)" gives back the pages the open
+                    // cursors on the table hold, so that clearDatabasePage (btree.c:10320) finds
+                    // only its own reference.
+                    self.save_db_cursors(host, i_db as i8, op.p1 as Pgno, usize::MAX)?;
                     let i_moved = host.destroy_btree(i_db, op.p1 as u32)?;
                     let out = &mut self.a_mem[op.p2 as usize];
                     out.set_flags(MEM_INT);
