@@ -1550,6 +1550,12 @@ impl BtShared {
         } else {
             self.pager.rollback_retaining_read(retain_read)
         };
+        if rb_res.is_err() && !retain_read {
+            // sqlite3BtreeRollback() goes on to btreeEndTransaction() after a failed
+            // sqlite3PagerRollback() (btree.c:4597): the last page reference is dropped and the
+            // pager unlocks the file (pager_unlock).
+            let _ = self.pager.end_read_if_unused();
+        }
         rb_res?;
         trip_res
     }

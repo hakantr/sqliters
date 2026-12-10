@@ -5974,7 +5974,9 @@ impl Pager {
                 if self.uses_persistent_rollback_journal() {
                     let _ = self.close_journal_before_unlock();
                 }
-                self.unlock_db_file(LockLevel::NoLock)?;
+                // pager_unlock() has no result (pager.c:1952-1955): a failed xUnlock only makes
+                // the lock UNKNOWN_LOCK in the ERROR state; the pager is OPEN again either way.
+                let _ = self.unlock_db_file(LockLevel::NoLock);
                 self.set_state(TransactionState::Open);
             }
         } else if retain_read {
@@ -6711,6 +6713,12 @@ impl Pager {
                     self.set_state(TransactionState::Read);
                     return Err(error);
                 }
+                if downgraded.is_err() {
+                    // pager_end_transaction() ends with `pPager->eState = PAGER_READER` whatever
+                    // pagerUnlockDb() returned (pager.c:1844); the rollback that follows a failed
+                    // commit (sqlite3VdbeHalt -> sqlite3RollbackAll) unlocks the file for good.
+                    self.set_state(TransactionState::Read);
+                }
                 downgraded?;
                 if normal_rollback && retain_read {
                     self.set_state(TransactionState::Read);
@@ -7129,6 +7137,12 @@ impl Pager {
                 } else {
                     Ok(())
                 };
+                if downgraded.is_err() {
+                    // pager_end_transaction() ends with `pPager->eState = PAGER_READER`
+                    // whatever pagerUnlockDb() returned (pager.c:1844); the btree then still
+                    // ends its transaction and unlocks the file (btreeEndTransaction).
+                    self.state = TransactionState::Read;
+                }
                 finalized?;
                 downgraded?;
                 self.set_super = false;
