@@ -647,3 +647,14 @@ Ara birleşik hal; tam denetim değil, birleştirme doğrulaması. k8 = R63-R67,
 - **CLI:** misc005 2 → 1 hata; gerisi d31 ile aynı.
 - **Kayıt dışı pass/pass toplam farkları:** 64 dosya (Y-68): enjeksiyon döngüleri, G/Ç sayısı (ioerr*, misc7, incrvacuum_ioerr, incrblob_err) ve öbürleri.
 - Ham sonuçlar: `target/c-ref-runs/koord-k8/`, `koord-k8.tsv`, `koord-k8-sql.tsv`, `koord-k8-cargo-fails.txt`; günlük `target/koord/koord-k8-tcl.log`. Ara hal: `koord-k7*`.
+
+## koord-k9 (birleştirme `64ad2eed` = `yetenek` `90cba1ae`, referans `01d2ef3c`, 2026-12-10)
+
+Ara birleşik hal. k9 = k8 + R79, R80 (`trunk-denetim` `c4f6f892`) + R77 (`paylasim` `dc842d9d`).
+
+- **Rust** (ikililer `k9-90cba1a`, JOBS=5, TIMEOUT=3000; backup_ioerr tek başına; aynı sırada iki ajan çalışıyordu): eşit 1336, bilinçli sapma 2, kapsam eksik 82, fark 124; **1170 dosya C ile tam eşit** (k8: 1155).
+  - koord-k8'e göre iyi 17: recover1, recoverold, autoindex1, avfs, capi3c, dbstatus 145/145, e_expr, fallocate, fordelete, fuzzerfault, interrupt2, memdb1, misuse, pendingrace, tkt-f777251dc7a, types, zeroblob.
+  - kötü 11, hepsi faultsim toplamı (alt testlerin hepsi geçiyor): fts5fault1/3/6/7/8/A/E/I, fts5tokfail, fts3fault, sysfault; d31'deki değerlere döndüler (R79 `f2d67516` iç PRAGMA'nın TEMP'i erken açması ayırma noktalarını kaydırıyor; R80 ölçümü).
+- **`cargo test --workspace`:** 61; k8'e göre yeni 2: `interrupted_prepare_invokes_virtual_table_constructor_once` (R77, `paylasim` `5510116d` düzeltti), `private_temporary_attachment_does_not_advance_named_wal_entry` (C testfixture: geçici ek "off" kalır; R84).
+- **CLI:** k8 ile aynı.
+- Ham sonuçlar: `target/c-ref-runs/koord-k9/`, `koord-k9.tsv`, `koord-k9-sql.tsv`, `koord-k9-cargo-fails.txt`; günlük `target/koord/koord-k9-tcl.log`.
