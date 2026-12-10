@@ -444,6 +444,16 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
   - Port'ta ATTACH sonrası main şeması yüklü değil. Sonraki CREATE TABLE'ın hazırlığı `init_one(main)`'de xAccess'te IOERR alıyor. Bu bir hazırlık hatası, Halt yok; işlem açık kalıyor: autocommit 0, yineleme sayısı 2n (C'de autocommit 1, n).
   - Etkilenen ad grubu: ioerr-5. Core alanında; paylasim turuna.
   - **R93 (`dab33ef6`):** `ATTACH ''` (özel geçici dosya) C'nin şema SELECT programını çalıştırıyor; adlı dosya hâlâ `attach_func`'ın eski okumasıyla yükleniyor. Ayrım `if !z_file.is_empty()` C'de yok, geçici. `attach_func`'ın eski okuması silinip tek VM okumasına geçilecek (R96).
+  - **R96 (`paylasim` `fb09650a`, birleşmedi):**
+    - `attach_func` yalnız dosyayı açıp yuvayı yüklenmemiş bağlıyor.
+    - Şema C'nin sırasıyla `init_attached_schema`'da yükleniyor: okuma işlemi (prepare.c:360), kodlama denetimi (327-345), ayrı VM programıyla SELECT (392), commit (410-417), hata yolu (attach.c:276-290).
+    - `z_file.is_empty()` ayrımı ve eski okuma silindi. attach1-4 = C; sysfault 1380 = C.
+    - **Kalan ioerr-5 (C 43 / port 47 G/Ç):** ATTACH sonrası ilk CREATE TABLE'ın hazırlığında codegen şema önbelleği yok (`take_schema_cache` None); ana şema yeniden okunuyor. R98'de.
+- [ ] **Y-73 Harmanlama geri çağrısı baytları `&str` olarak alıyor (R96 notu, 2026-12-10).**
+  - C, UTF-8 kaydı olan bir harmanlamaya değerin baytlarını çevirmeden verir; bunlar geçersiz UTF-8 de olabilir (`vdbeCompareMemString`, `sqlite3_create_collation` xCompare `(void*,int,const void*,int,const void*)`).
+  - Port'un geri çağrısı `&str` aldığı için geçersiz UTF-8 orada yaklaşık.
+  - UTF-16 kayıtlı harmanlamada C'nin çevirisi (`READ_UTF8`, taşkın dizi) R96'da port edildi (`c_utf8_text`, enc-11.2).
+  - Kapsam R98'de çıkarılacak. Herkese açık API'yi etkiliyorsa kullanıcı kararı gerekir.
 - [x] **Y-47 Taşan bellek günlüğü yok (R30, 2026-12-07).** C geçici dosyaların ve deyim günlüklerinin günlüğünü `sqlite3JournalOpen(..., nSpill)` ile önce bellekte tutar, eşik aşılınca dosyaya taşırır (memjournal.c; `nStmtSpill` varsayılan 64 KB). Port'un geçici sayfalayıcısı günlük için hemen gerçek dosya açıyor: vacuum5-3.2'de beklenen açılış sırası `test.db test.db-journal test.db-journal {} test.db-journal`, port `… {} {}` (VACUUM'da zorlanan `memory` kipi kaldırılınca). memjournal.c port edilecek; deyim günlükleri de dahil kullanım yerleri envantere alınacak.
   - **Kapandı (R36 b89f39a0, birleştirme `3015f4a`):** memjournal.c portu (`sqlite3JournalOpen` nSpill: 0 doğrudan dosya, <0 hep bellek, >0 eşik aşılınca `memjrnlCreateFile`); geçici pager günlüğü nStmtSpill ile; VACUUM'un zorlanmış `journal_mode=memory`'si kalktı (vacuum5 21/21, PRNG akışı 8+4+4). Alt günlük dosyası ve oynatması (R38 58b37edc). Kalan ayrı iş: `journal_mode=MEMORY`'de ana günlük ve canlı geri alma hâlâ `tx_preimages`'tan (Y-56).
 - [x] **Y-48 fts3rnd DESC sıralamasında düşüyor (R32 bulgusu, 2026-12-07).** d27'de zaman aşımıydı; birleşik ağacın ikilisiyle de (ref-s-rnd-main) 42250 alt test düşüyor (DESC sıralaması). Y-13 ile ilgisiz. FTS3 kuyruğunda.
