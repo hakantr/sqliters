@@ -1573,7 +1573,11 @@ impl DatabaseSet {
             return false;
         }
         let cache = self.c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match cache.as_ref().and_then(|c| c.position(i_db)) {
+        // (a prepare in progress lends its schema objects to the statements its callbacks
+        // prepare: they are C's loaded schema, not one to read again - prepare.c:392 runs only
+        // for a schema that is not loaded)
+        let lent = self.c_schema_lent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cache.as_ref().or(lent.as_ref()).and_then(|c| c.position(i_db)) {
             None => true,
             Some(at) => !slot.c_position_valid(at),
         }
