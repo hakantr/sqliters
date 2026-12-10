@@ -751,14 +751,11 @@ macro_rules! host_common {
         }
 
         fn btree_max_page_count(&mut self, i_db: usize, mx_page: u32) -> Result<u32> {
-            // sqlite3PagerMaxPageCount(): "if( mxPage>0 ) pPager->mxPgno = mxPage"
-            let Some(slot) = self.dbs().slot_mut(DatabaseId(i_db)) else {
-                return Ok(0);
+            // sqlite3BtreeMaxPageCount(): the limit is the pager's (pager.c:3929)
+            let Some(bt) = self.dbs().slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) else {
+                return Ok(crate::db_set::SQLITE_MAX_PAGE_COUNT);
             };
-            if mx_page > 0 {
-                slot.max_page_count = mx_page;
-            }
-            Ok(slot.max_page_count)
+            Ok(bt.pager_mut().max_page_count(mx_page))
         }
 
         fn find_collation(&mut self, name: &str) -> Option<CollRt> {
@@ -2106,7 +2103,7 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn max_page_count(&self, i_db: usize) -> Option<u32> {
-        self.ctx.inner.db_set.slot(DatabaseId(i_db)).map(|s| s.max_page_count)
+        self.ctx.inner.db_set.slot(DatabaseId(i_db)).and_then(|s| s.btree.as_ref()).map(|bt| bt.pager().mx_pgno())
     }
 
     fn update_hook(&mut self, op: i32, i_db: usize, table: &str, rowid: i64) -> Result<()> {
@@ -3020,28 +3017,7 @@ fn with_write_host<R>(
     run: impl FnOnce(&mut WriteHost<'_, '_>) -> R,
 ) -> R {
     let encoding = ctx.encoding();
-    // PRAGMA max_page_count: the pagers refuse a page past the limit when it is fetched
-    // (getPageNormal), for every write of the statement
-    let mx: Vec<(usize, u32)> = ctx
-        .inner.db_set
-        .slots()
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.btree.is_some())
-        .map(|(i, s)| (i, s.max_page_count))
-        .collect();
-    for &(i, m) in &mx {
-        if let Some(bt) = ctx.inner.db_set.slot_mut(DatabaseId(i)).and_then(|s| s.btree.as_mut()) {
-            bt.pager_mut().set_mx_pgno(m);
-        }
-    }
-    let result = run(&mut WriteHost { ctx, encoding, control: false, sp_pos: 0 });
-    for slot in ctx.inner.db_set.slots_mut() {
-        if let Some(bt) = slot.btree.as_mut() {
-            bt.pager_mut().set_mx_pgno(u32::MAX);
-        }
-    }
-    result
+    run(&mut WriteHost { ctx, encoding, control: false, sp_pos: 0 })
 }
 
 /// Runs C's program of a PRAGMA on the no-lock lease (PRAGMA journal_mode: OP_JournalMode for

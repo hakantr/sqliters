@@ -287,8 +287,8 @@ pub fn sqlite3_pragma(
     if i_db < 0 {
         return;
     }
-    if i_db == 1 {
-        sqlite3_open_temp_database(p);
+    if i_db == 1 && sqlite3_open_temp_database(p) != 0 {
+        return;
     }
     let name = sqlite3_name_from_token(p, Some(&name_token)).unwrap_or_default();
     let right = if minus {
