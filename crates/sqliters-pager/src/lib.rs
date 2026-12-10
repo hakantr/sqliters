@@ -7585,7 +7585,7 @@ impl Pager {
         // from the main journal starting at PagerSavepoint.iOffset", in journal order. Pages
         // past `nOrig` are skipped, each page is played back once (`pDone`).
         let mut done: FastPgnoMap<()> = FastPgnoMap::default();
-        let main_recs = if wal { Vec::new() } else { self.read_savepoint_main_records(sp)? };
+        let main_recs = if wal { Vec::new() } else { self.read_savepoint_main_records(sp, is_tx_slot)? };
         // pager.c:3571-3583: "Finally, rollback pages from the sub-journal": the records
         // `iSubRec..nSubRec` of `sjfd`, in the order they were written (not for the
         // transaction savepoint, which is no savepoint in C: `pSavepoint` is NULL there).
@@ -8472,7 +8472,11 @@ impl Pager {
     /// from `jfd` the way `pager_playback_one_page` does (pager.c:2380-2392). Records of pages
     /// past `nOrig` are skipped there (`pgno>dbSize`); there is no checksum test for a
     /// savepoint (`isSavepnt`). Returns `(end offset, pgno, page image)` in journal order.
-    fn read_savepoint_main_records(&self, sp: &SubsavepointSlot) -> Result<Vec<(u64, Pgno, Vec<u8>)>> {
+    fn read_savepoint_main_records(
+        &self,
+        sp: &SubsavepointSlot,
+        is_tx_slot: bool,
+    ) -> Result<Vec<(u64, Pgno, Vec<u8>)>> {
         let mut out = Vec::new();
         let sz_j = self.journal_off;
         let Some(jfd) = self.journal_file.as_deref() else {
@@ -8494,7 +8498,7 @@ impl Pager {
                 return Ok(false);
             }
             // "if( pgno>(Pgno)pPager->dbSize || sqlite3BitvecTest(pDone, pgno) ) return OK"
-            if pgno > sp.orig_page_count || done.contains_key(&pgno) {
+            if pgno > sp.orig_page_count || (!is_tx_slot && done.contains_key(&pgno)) {
                 return Ok(true);
             }
             // "if( isMainJrnl ){ rc = read32bits(jfd, (*pOffset)-4, &cksum)" (pager.c:2406-2408);
@@ -8505,8 +8509,16 @@ impl Pager {
             Ok(true)
         };
         // "iHdrOff = pSavepoint->iHdrOffset ? pSavepoint->iHdrOffset : szJ"
-        let hdr_off = if sp.hdr_offset != 0 { sp.hdr_offset } else { sz_j };
-        let mut pos = sp.journal_off;
+        // `pSavepoint` is NULL for the transaction savepoint: "pPager->journalOff = 0" and every
+        // record is read from the first journal header on (pager.c:3526-3535)
+        let hdr_off = if is_tx_slot {
+            0
+        } else if sp.hdr_offset != 0 {
+            sp.hdr_offset
+        } else {
+            sz_j
+        };
+        let mut pos = if is_tx_slot { 0 } else { sp.journal_off };
         while pos < hdr_off {
             if !one_page(&mut pos, &mut out)? {
                 return Ok(out);
@@ -8528,6 +8540,22 @@ impl Pager {
                 }
             }
             let mut n_rec = Self::read_hot_header_word(jfd, off + 8)?;
+            // readJournalHdr (pager.c:3290-3295, 3299-3307): the checksum seed and the original
+            // database size are read too; the sector size and the page size of the first header
+            // are read and checked
+            let _cksum_init = Self::read_hot_header_word(jfd, off + 12)?;
+            let _db_size = Self::read_hot_header_word(jfd, off + 16)?;
+            if off == 0 {
+                let sector = Self::read_hot_header_word(jfd, 20)?;
+                let page_size = Self::read_hot_header_word(jfd, 24)?;
+                if !(32..=MAX_JOURNAL_SECTOR_BYTES).contains(&sector)
+                    || !sector.is_power_of_two()
+                    || (page_size != 0 && !(512..=65536).contains(&page_size))
+                    || !page_size.is_power_of_two() && page_size != 0
+                {
+                    break;
+                }
+            }
             pos = off + hdr_sz;
             if n_rec == 0 && off == self.journal_hdr {
                 n_rec = ((sz_j - pos) / rec_size) as u32;
