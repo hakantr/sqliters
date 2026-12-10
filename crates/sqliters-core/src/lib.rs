@@ -2889,10 +2889,9 @@ impl ConnectionInner {
                 .find(|(inst, _)| *inst == slot.schema_instance_id)
             {
                 slot.replace_schema(saved.clone());
-            } else if let Some(ref mut bt) = slot.btree
-                && let Ok(fresh) = Schema::load_for_schema(bt, Some(&slot.name))
-            {
-                slot.replace_schema(fresh);
+            } else if slot.btree.is_some() {
+                // (sqlite3ResetAllSchemasOfConnection: the next prepare reads it)
+                slot.replace_schema(Schema::default());
             }
         }
         self.db_set.sync_temp_trigger_bindings_from_schema();
@@ -3803,12 +3802,9 @@ impl ConnectionInner {
         // statement failed (an OP_Destroy moved a root page) is read again, now that the
         // statement's rollback has restored the file.
         for slot in self.db_set.slots_mut() {
-            if std::mem::take(&mut slot.reset_on_fault)
-                && let Some(ref mut bt) = slot.btree
-                && let Ok(mut fresh) = Schema::load_for_schema(bt, Some(&slot.name))
-            {
-                fresh.rebind_collations(&self.collations);
-                slot.replace_schema(fresh);
+            if std::mem::take(&mut slot.reset_on_fault) && slot.btree.is_some() {
+                // (sqlite3ResetOneSchema cleared it; the next prepare reads it)
+                slot.replace_schema(Schema::default());
                 self.schema_generation += 1;
                 self.v1_expire_generation += 1;
             }
@@ -3901,13 +3897,6 @@ impl ConnectionInner {
             // the statements that run on (vdbe.c:4584 OP_OpenRead) then abort with ABORT_ROLLBACK
             self.db_set.c_expire_all();
             self.restore_schemas_snapshot(&snap.schemas_before);
-            for slot in self.db_set.slots_mut() {
-                if let Some(ref mut bt) = slot.btree
-                    && let Ok(s) = Schema::load_for_schema(bt, Some(&slot.name))
-                {
-                    slot.replace_schema(s);
-                }
-            }
             self.db_set.rebind_all_collations(&self.collations);
             let _ = self.db_set.reconcile_temp_triggers();
             self.schema_generation += 1;
@@ -8935,41 +8924,10 @@ fn check_c_prepare_error(
             result => Ok(VtabReadPrepare { machine: Some(result) }),
         };
     }
-    if !matches!(stmt, Some(Stmt::Select(_)))
-        || !usage.is_some_and(|u| u.btree_mask.is_none())
-        || inner.authorizer.is_some()
-        || matches!(stmt, Some(Stmt::Explain { .. }))
-    {
-        return Ok(VtabReadPrepare::default());
-    }
-    let (result, _, _) = match bound_pattern_values {
-        Some(values) => cgen::c_prepare_bound(inner, sql, values),
-        None => cgen::c_prepare_quiet(inner, sql),
-    };
-    apply_codegen_pragma_effects(inner)?;
-    match result {
-        sqliters_codegen::PrepareResult::Error { code, message, offset }
-            if code == sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ
-                || message.eq_ignore_ascii_case("wrong number of arguments to function sqlite_compileoption_get()")
-                || message.eq_ignore_ascii_case("wrong number of arguments to function sqlite_compileoption_used()")
-                || message.eq_ignore_ascii_case("no such function: regexp")
-                || message.eq_ignore_ascii_case("wrong number of arguments to function regexp()")
-                || (code == ErrorCode::Error as i32
-                    && matches!(stmt, Some(Stmt::Select(_)))
-                    && (message.eq_ignore_ascii_case(
-                        "second argument to likelihood() must be a constant between 0.0 and 1.0",
-                    ) || message == "ON clause references tables to its right")) =>
-        {
-            Err(SqliteError::with_extended(code, message)
-                .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }))
-        }
-        sqliters_codegen::PrepareResult::Program(prog)
-            if !cgen::prepare_dump_requested(sql) =>
-        {
-            Ok(VtabReadPrepare { machine: Some(sqliters_codegen::PrepareResult::Program(prog)) })
-        }
-        _ => Ok(VtabReadPrepare::default()),
-    }
+    // (a SELECT whose one prepare was not made first is prepared by the program run that follows:
+    // the statement is never prepared twice, prepare.c sqlite3Prepare)
+    let _ = (sql, bound_pattern_values);
+    Ok(VtabReadPrepare::default())
 }
 
 fn apply_select_schema_use(artifacts: &mut CompiledArtifacts, usage: Option<&cgen::SelectSchemaUse>) {
@@ -9607,10 +9565,8 @@ fn prepare_pragma_program(
     inner: &mut ConnectionInner, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
 ) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
     // (the statement was prepared once, first: that result is the program)
-    let result = match usage.and_then(|u| u.prepared.take()) {
-        Some(result) => result,
-        None => cgen::c_prepare_quiet(inner, sql).0,
-    };
+    let Some(result) = usage.and_then(|u| u.prepared.take()) else { return Ok(None); };
+    let _ = sql;
     finish_pragma_prepare(inner, result)
 }
 
@@ -9619,10 +9575,8 @@ fn prepare_pragma_program(
 fn prepare_machine_pragma_program(
     inner: &mut ConnectionInner, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
 ) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
-    let result = match usage.and_then(|u| u.prepared.take()) {
-        Some(result) => result,
-        None => cgen::c_prepare_with_file_control(inner, sql).0,
-    };
+    let Some(result) = usage.and_then(|u| u.prepared.take()) else { return Ok(None); };
+    let _ = sql;
     finish_pragma_prepare(inner, result)
 }
 

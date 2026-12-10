@@ -68,10 +68,8 @@ pub(crate) fn machine_program_with_prepare(
         if schema.eq_ignore_ascii_case("main") && name.eq_ignore_ascii_case("quick_check"))
     {
         // (the statement was prepared once, first: that result is the program)
-        let result = match prepared {
-            Some(result) => result,
-            None => crate::cgen::c_prepare_quiet(inner, raw_sql).0,
-        };
+        let Some(result) = prepared else { return Ok(None); };
+        let _ = raw_sql;
         return match result {
             PrepareResult::Program(program)
                 if program.read_only && program.btree_mask == 1 && program.n_var as usize == n_param
@@ -2226,10 +2224,9 @@ impl VdbeHost for WriteHost<'_, '_> {
                 if let Some((_, saved_schema)) = saved.iter().find(|(inst, _)| *inst == db_slot.schema_instance_id) {
                     db_slot.replace_schema(saved_schema.clone());
                     db_slot.schema.rebind_collations(&self.ctx.inner.collations);
-                } else if let Some(ref mut bt) = db_slot.btree {
-                    let schema = crate::schema::Schema::load_for_schema(bt, Some(&db_slot.name))?;
-                    db_slot.replace_schema(schema);
-                    db_slot.schema.rebind_collations(&self.ctx.inner.collations);
+                } else if db_slot.btree.is_some() {
+                    // (sqlite3ResetAllSchemasOfConnection: the next prepare reads it)
+                    db_slot.replace_schema(crate::schema::Schema::default());
                 }
             }
             self.ctx.inner.db_set.sync_temp_trigger_bindings_from_schema();

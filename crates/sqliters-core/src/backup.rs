@@ -590,27 +590,18 @@ impl Backup {
                 // and invalidate any open blobs/prepared statements on `dst`.
                 {
                     let dst_slot = dst_inner.db_set.slot_mut(dst_db_id).unwrap();
-                    let slot_name = dst_slot.name.clone();
                     if let Some(ref mut dst_bt) = dst_slot.btree {
                         if dst_db_id == DatabaseId::MAIN && dst_bt.pager().page_count() > 0 {
                             dst_inner.connection_encoding = dst_bt.encoding();
                         }
+                        // (sqlite3ResetAllSchemasOfConnection: the catalog is read again by the
+                        // next prepare, not here)
                         if dst_bt.pager().db_kind() == DatabaseKind::NamedDisk
                             && !dst_bt.pager().is_wal_mode()
                         {
                             dst_bt.pager_mut().invalidate_header_loaded();
-                            dst_slot.replace_schema(Schema::default());
-                        } else {
-                            match Schema::load_for_schema(dst_bt, Some(&slot_name)) {
-                                Ok(mut fresh) => {
-                                    fresh.rebind_collations(&dst_inner.collations);
-                                    dst_slot.replace_schema(fresh);
-                                }
-                                Err(_) => {
-                                    dst_slot.replace_schema(Schema::default());
-                                }
-                            }
                         }
+                        dst_slot.replace_schema(Schema::default());
                     }
                 }
                 // (C's schema objects of every database of the connection are cleared, with

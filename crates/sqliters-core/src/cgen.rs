@@ -1285,24 +1285,6 @@ impl Drop for PreviewScope {
     fn drop(&mut self) { C_PREVIEW.with(|c| c.set(self.0)); }
 }
 
-/// [`c_prepare`] for a side effect of C's prepare only (the program is not used): the
-/// verification dumps of the planner are not written.
-pub(crate) fn c_prepare_quiet(inner: &mut ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
-    C_QUIET.with(|c| c.set(true));
-    let r = c_prepare(inner, sql);
-    C_QUIET.with(|c| c.set(false));
-    r
-}
-
-/// [`c_prepare_quiet`] for the prepare whose program the machine runs: sqlite3Pragma first
-/// offers the pragma to the VFS (SQLITE_FCNTL_PRAGMA), as C does.
-pub(crate) fn c_prepare_with_file_control(inner: &mut ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
-    C_FILE_CONTROL.with(|c| c.set(true));
-    let r = c_prepare_quiet(inner, sql);
-    C_FILE_CONTROL.with(|c| c.set(false));
-    r
-}
-
 /// Run C's parser and code generator over one statement (`sqlite3Prepare`).
 /// The third value: C's `sqlite3Init()` loaded the schemas during this prepare.
 pub(crate) fn c_prepare(inner: &mut ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
