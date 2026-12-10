@@ -1609,6 +1609,13 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         if !prog.read_only || sqliters_vdbe::vdbe::unsupported_reason(&prog).is_some() {
             return self.query_sql(sql, &[]);
         }
+        // build.c sqlite3CodeVerifySchemaAtToplevel -> sqlite3OpenTempDatabase: the generator
+        // opens TEMP for a statement that verifies it (PRAGMA integrity_check names every
+        // database), so its b-tree exists when the program runs (OP_IntegrityCk, vdbe.c:7626).
+        if prog.btree_mask & 0b10 != 0 && !self.ctx.inner.db_set.is_temp_open() {
+            let (encoding, writable_schema) = (self.ctx.inner.effective_encoding(), self.ctx.inner.writable_schema);
+            self.ctx.inner.db_set.ensure_temp_open(encoding, writable_schema)?;
+        }
         // (the statement pragmaVtabFilter prepares is traced as C traces a nested statement)
         let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
         let result = crate::vdbe_host::run_shadow_query(self.ctx, std::sync::Arc::new(*prog), &[], false);
