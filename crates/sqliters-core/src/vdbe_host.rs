@@ -920,6 +920,7 @@ macro_rules! host_common {
                 };
                 let mut bt = Btree::open_private_temporary(Arc::clone(self.dbs().disk_vfs()), opts)?;
                 let _ = bt.pager_mut().set_locking_mode(LockingMode::Exclusive);
+                bt.mark_single();
                 bt.begin_write()?;
                 return Ok(bt);
             }
@@ -928,6 +929,7 @@ macro_rules! host_common {
                 ..PagerOpenOptions::default()
             };
             let mut index = Btree::open_transient_index(Arc::clone(self.dbs().disk_vfs()), opts)?;
+            index.mark_single();
             index.begin_write()?;
             Ok(index)
         }

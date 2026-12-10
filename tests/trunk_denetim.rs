@@ -314,3 +314,15 @@ finish_test
     let report = sqliters_tcltest::evaluate_test_script("td_fts3ren", script);
     assert!(report.is_ok(), "{report:?}");
 }
+
+/// corruptH-1.3, 2.3, 3.3 (btree.c clearDatabasePage, clearCellOverflow, moveToRoot; 0a4a0aa
+/// belongs to the same family): a page that another cursor holds is not cleared or freed
+/// (reference count), and a held root page that is reused by another b-tree is detected
+/// (`intKey` of the shared `MemPage`). The cases are the ones of the C test file.
+#[test]
+fn shared_page_reuse_is_detected_like_c() {
+    let script = std::fs::read_to_string("sqlite/test/corruptH.test").expect("sqlite/test/corruptH.test");
+    let report = sqliters_tcltest::evaluate_test_script("corruptH", &script);
+    assert!(report.is_ok(), "{report:?}");
+    assert_eq!(report.passed, 9);
+}

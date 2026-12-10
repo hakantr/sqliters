@@ -921,6 +921,7 @@ impl BtShared {
     /// `moveToRoot`: `Ok(false)` is `SQLITE_EMPTY`.
     fn bc_move_to_root(&mut self, cur: &mut BtCursor) -> Result<bool> {
         self.bc_live(cur);
+        let was_loaded = cur.i_page >= 0;
         let mut skip_init = false;
         if cur.i_page >= 0 {
             if cur.i_page > 0 {
@@ -953,7 +954,20 @@ impl BtShared {
                 }
             }
         }
-        let root = cur.ap[0];
+        let mut root = cur.ap[0];
+        if !skip_init && was_loaded {
+            // C's `MemPage` of a page the cursor still holds is shared with every other user of
+            // the page: when another statement reuses it (the free list, a page of a second
+            // b-tree) `btreeInitPage` / `zeroPage` change `intKey`, and this check is what
+            // sees it ("page pRoot is linked into a second b-tree table or the freelist").
+            let d = self.pager.pinned_page(root.pgno, root.source)?;
+            let flag = d[if root.pgno == 1 { 100 } else { 0 }] & !0x08;
+            match flag {
+                0x05 => root.int_key = true,
+                0x02 => root.int_key = false,
+                _ => return Err(corrupt()),
+            }
+        }
         if !skip_init && cur.has_key_info == root.int_key {
             return Err(corrupt());
         }
