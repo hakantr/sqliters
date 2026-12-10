@@ -547,8 +547,10 @@ pub(crate) fn doclist_phrase_merge(desc: bool, n_dist: i32, left: &[u8], right: 
     *right = out;
 }
 
-/// `sqlite3Fts3FirstFilter` (fts3.c:1616).
-pub(crate) fn first_filter(delta: i64, list: &[u8], out: &mut Vec<u8>) -> usize {
+/// `sqlite3Fts3FirstFilter` (fts3.c:2830). `list` starts at `pList` and holds the bytes after
+/// the `n_list` bytes of the position list too: C's `pEnd` only bounds the loop, and a malformed
+/// list is read on into whatever follows it.
+pub(crate) fn first_filter(delta: i64, list: &[u8], n_list: usize, out: &mut Vec<u8>) -> usize {
     let start = out.len();
     let mut written = false;
     let mut p = 0usize;
@@ -560,7 +562,7 @@ pub(crate) fn first_filter(delta: i64, list: &[u8], out: &mut Vec<u8>) -> usize 
         }
         columnlist_copy(None, list, &mut p);
     }
-    while p < list.len() {
+    while p < n_list {
         p += 1;
         let (col, n) = get_varint(list, p);
         p += n;

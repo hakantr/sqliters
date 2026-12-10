@@ -675,15 +675,15 @@ impl ShellState {
             n_line = self.lineno;
         }
         let stdin = io::stdin();
-        let mut stdin_lock;
+        // (one lock of stdin at a time: the lock is not reentrant)
+        let mut stdin_lock: Option<io::StdinLock<'_>> = None;
         let from_input = file_in.is_none();
         let r: &mut dyn BufRead = if let Some(f) = file_in.as_mut() {
             f
         } else if let Some(i) = self.input.as_mut() {
             i.as_mut()
         } else {
-            stdin_lock = stdin.lock();
-            &mut stdin_lock
+            stdin_lock.get_or_insert_with(|| stdin.lock())
         };
         let result = (|| {
             n_line += 1;
@@ -715,8 +715,7 @@ impl ShellState {
                     let r: &mut dyn BufRead = if let Some(i) = self.input.as_mut() {
                         i.as_mut()
                     } else {
-                        stdin_lock = stdin.lock();
-                        &mut stdin_lock
+                        stdin_lock.get_or_insert_with(|| stdin.lock())
                     };
                     while let Some(line) = fgets(r) {
                         n_line += 1;
@@ -736,8 +735,7 @@ impl ShellState {
         } else if let Some(i) = self.input.as_mut() {
             i.as_mut()
         } else {
-            stdin_lock = stdin.lock();
-            &mut stdin_lock
+            stdin_lock.get_or_insert_with(|| stdin.lock())
         };
         let mut i_offset: i64 = 0;
         n_line += 1;
@@ -1123,10 +1121,14 @@ impl ShellState {
             match res {
                 Ok(c) => self.db = Some(c),
                 Err(e) => {
-                    // sqlite3_errmsg() of a failed open is the text of the result code.
+                    // sqlite3_errmsg() of a failed open is the text of the result code, except
+                    // that sqlite3ParseUri() failures (SQLITE_ERROR: "no such vfs: X",
+                    // "invalid uri authority: X") keep their own message (main.c openDatabase,
+                    // sqlite3ErrorWithMsg(db, rc, "%s", zErrMsg)).
                     let msg = match e.code {
                         sqliters::ErrorCode::NoMem
                         | sqliters::ErrorCode::NotADb
+                        | sqliters::ErrorCode::Error
                         | sqliters::ErrorCode::Misuse => e.message.clone(),
                         _ => "unable to open database file".to_owned(),
                     };
@@ -2013,34 +2015,30 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
             p.fail_if_safe_mode(&msg);
             return Ok(());
         }
+        // (shell.c.in:4252-4290: "Show the EXPLAIN QUERY PLAN if .eqp is on": the statement itself
+        // is switched with sqlite3_stmt_explain(), the parameters stay bound)
+        bind_prepared_stmt(p, &mut stmt);
         if p.mode.auto_eqp != 0 && is_explain == 0 && p.dot.n_arg == 0 {
             let saved_timer = p.enable_timer;
             p.enable_timer = 0;
             let mut s2 = spec.clone();
             s2.e_style = QRF_STYLE_AUTO;
-            // (the parameters are bound before the EXPLAIN QUERY PLAN is produced: binding
-            // can change the bytecode)
-            let eqp_sql = format!("EXPLAIN QUERY PLAN {stmt_sql}");
-            if let Ok(mut es) = p.db().prepare(&eqp_sql) {
-                bind_prepared_stmt(p, &mut es);
+            let _ = stmt.reset();
+            let _ = stmt.c_stmt_explain(2);
+            let mut buf = Vec::new();
+            let _ = qrf::format_query_result(&mut stmt, 2, &s2, &mut buf);
+            eqp_write(p, &buf);
+            if p.mode.auto_eqp >= 3 {
+                let _ = stmt.reset();
+                let _ = stmt.c_stmt_explain(1);
                 let mut buf = Vec::new();
-                let _ = qrf::format_query_result(&mut es, 2, &s2, &mut buf);
-                let _ = es.finalize();
+                let _ = qrf::format_query_result(&mut stmt, 1, &s2, &mut buf);
                 eqp_write(p, &buf);
             }
-            if p.mode.auto_eqp >= 3 {
-                let ex_sql = format!("EXPLAIN {stmt_sql}");
-                if let Ok(mut es) = p.db().prepare(&ex_sql) {
-                    bind_prepared_stmt(p, &mut es);
-                    let mut buf = Vec::new();
-                    let _ = qrf::format_query_result(&mut es, 1, &s2, &mut buf);
-                    let _ = es.finalize();
-                    eqp_write(p, &buf);
-                }
-            }
+            let _ = stmt.reset();
+            let _ = stmt.c_stmt_explain(0);
             p.enable_timer = saved_timer;
         }
-        bind_prepared_stmt(p, &mut stmt);
         let mut s2 = spec.clone();
 
         let rc = if is_explain != 0 && p.mode.auto_explain != 0 {

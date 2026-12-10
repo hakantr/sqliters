@@ -20,7 +20,8 @@ impl Host for DmlHost {
     fn find_collation(&self, _name: &str) -> Option<String> {
         None
     }
-    fn schema_rows(&self, i_db: usize) -> Vec<SchemaRow> {
+    fn schema_rows(&self, i_db: usize) -> Result<Vec<SchemaRow>, crate::build_tab::SchemaReadError> {
+        Ok((|| -> Vec<SchemaRow> {
         if i_db != 0 {
             return Vec::new();
         }
@@ -29,8 +30,7 @@ impl Host for DmlHost {
             name: name.to_owned(),
             tbl_name: tbl.to_owned(),
             rootpage,
-            sql: sql.map(str::to_owned),
-        };
+            sql: sql.map(str::to_owned), ..Default::default() };
         vec![
             row("table", "t", "t", 2, Some("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE, c)")),
             row("index", "sqlite_autoindex_t_1", "t", 3, None),
@@ -39,6 +39,7 @@ impl Host for DmlHost {
             row("table", "p", "p", 5, Some("CREATE TABLE p(id INTEGER PRIMARY KEY)")),
             row("table", "ch", "ch", 6, Some("CREATE TABLE ch(pid REFERENCES p(id) ON DELETE CASCADE, z)")),
         ]
+    })())
     }
 }
 

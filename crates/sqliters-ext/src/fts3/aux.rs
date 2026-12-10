@@ -121,7 +121,7 @@ fn snippet_func(ctx: &mut dyn VTabHostContext, args: &[RuntimeValue]) -> Result<
         i_col = -1;
     }
     let n_token = n_token.clamp(-64, 64) as i32;
-    let r = snippet(&mut csr, cstr(&z_start), cstr(&z_end), cstr(&z_ellipsis), i_col as i32, n_token)?;
+    let r = snippet(&mut csr, ctx, cstr(&z_start), cstr(&z_end), cstr(&z_ellipsis), i_col as i32, n_token)?;
     Ok(text_result(r))
 }
 
@@ -130,7 +130,7 @@ fn offsets_func(ctx: &mut dyn VTabHostContext, args: &[RuntimeValue]) -> Result<
     let csr_arc = function_arg("offsets", &args[0])?;
     let mut csr = lock_csr(&csr_arc);
     csr.cursor_seek(ctx)?;
-    let r = offsets(&mut csr)?;
+    let r = offsets(&mut csr, ctx)?;
     Ok(text_result(r))
 }
 
@@ -208,25 +208,62 @@ fn get_delta_position(a: &[u8], p: &mut usize, pos: &mut i64) {
     *pos += (v as i64) - 2;
 }
 
-/// `fts3EvalRestart` (fts3.c:5851) without incremental phrases.
-fn eval_restart(tree: &mut ExprTree, e: Option<usize>) {
-    let Some(e) = e else { return };
-    if let Some(p) = tree.nodes[e].phrase.as_mut() {
-        p.poslist.clear();
-        p.has_list = false;
-        p.doclist.n_list = 0;
+/// `fts3EvalRestart` (fts3.c:5876): restart iteration for expression `e` so that the next
+/// `fts3EvalNextRow()` visits the first row. Incremental phrases are restarted as ordinary
+/// (whole-doclist) phrases.
+fn eval_restart(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: Option<usize>) -> Result<()> {
+    let Some(e) = e else { return Ok(()) };
+    let mut res = Ok(());
+    if csr.tree.nodes[e].phrase.is_some() {
+        {
+            let p = csr.tree.nodes[e].phrase.as_mut().unwrap();
+            p.poslist.clear();
+            p.has_list = false;
+            p.doclist.n_list = 0;
+        }
+        if csr.tree.nodes[e].phrase.as_ref().unwrap().b_incr {
+            let st = Arc::clone(&csr.st);
+            let mut tab = lock(&st);
+            tab.b_lock += 1;
+            res = eval_restart_incr(&mut tab, ctx, &mut csr.tree, e, csr.b_desc);
+            tab.b_lock -= 1;
+        }
+        let p = csr.tree.nodes[e].phrase.as_mut().unwrap();
         p.doclist.next_docid = None;
         p.doclist.i_docid = 0;
         p.or_poslist = None;
         p.or_docid = 0;
     }
-    let n = &mut tree.nodes[e];
+    let n = &mut csr.tree.nodes[e];
     n.i_docid = 0;
     n.b_eof = false;
     n.b_start = false;
     let (l, r) = (n.left, n.right);
-    eval_restart(tree, l);
-    eval_restart(tree, r);
+    res?;
+    eval_restart(csr, ctx, l)?;
+    eval_restart(csr, ctx, r)
+}
+
+/// `sqlite3Fts3MsrCancel` (fts3.c:5917): restart the incremental phrase node `e` as a
+/// regular phrase query.
+fn msr_cancel(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize) -> Result<()> {
+    if !csr.tree.nodes[e].b_eof {
+        let i_docid = csr.tree.nodes[e].i_docid;
+        eval_restart(csr, ctx, Some(e))?;
+        let st = Arc::clone(&csr.st);
+        let (b_desc_idx, b_desc) = (lock(&st).b_desc_idx, csr.b_desc);
+        let ev = Eval { b_desc, b_desc_idx };
+        loop {
+            ev.next_row(&mut csr.tree, e);
+            if csr.tree.nodes[e].b_eof {
+                return Err(corrupt());
+            }
+            if csr.tree.nodes[e].i_docid == i_docid {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The range of the column list that starts at `start` of `buf`, with its terminator.
@@ -241,7 +278,7 @@ type Poslist = Vec<u8>;
 
 /// `sqlite3Fts3EvalPhrasePoslist` (fts3.c:6144): the position list of the phrase node `e` in
 /// column `i_col` of the current row (`Fts3Cursor.iPrevId`), if any.
-fn eval_phrase_poslist(csr: &mut Fts3Csr, e: usize, i_col: usize) -> Result<Option<Poslist>> {
+fn eval_phrase_poslist(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize, i_col: usize) -> Result<Option<Poslist>> {
     let (n_col, b_desc_idx) = {
         let p = lock(&csr.st);
         (p.az_column.len(), p.b_desc_idx)
@@ -288,8 +325,23 @@ fn eval_phrase_poslist(csr: &mut Fts3Csr, e: usize, i_col: usize) -> Result<Opti
         while csr.tree.nodes[p_run].b_deferred {
             p_run = csr.tree.nodes[p_run].parent.unwrap();
         }
+        let ev = Eval { b_desc, b_desc_idx };
+        // "This is the descendent of an OR node. In this case we cannot use an incremental
+        // phrase. Load the entire doclist for the phrase into memory in this case."
+        if csr.tree.nodes[e].phrase.as_ref().unwrap().b_incr {
+            let b_eof_save = csr.tree.nodes[p_run].b_eof;
+            eval_restart(csr, ctx, Some(p_run))?;
+            while !csr.tree.nodes[p_run].b_eof {
+                ev.next_row(&mut csr.tree, p_run);
+                if !b_eof_save && csr.tree.nodes[p_run].i_docid == i_docid {
+                    break;
+                }
+            }
+            if csr.tree.nodes[p_run].b_eof != b_eof_save {
+                return Err(corrupt());
+            }
+        }
         if b_tree_eof {
-            let ev = Eval { b_desc, b_desc_idx };
             while !csr.tree.nodes[p_run].b_eof {
                 ev.next_row(&mut csr.tree, p_run);
             }
@@ -455,7 +507,7 @@ fn eval_gather_stats(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize)
             stack.extend(n.left);
         }
     }
-    eval_restart(&mut csr.tree, Some(p_root));
+    eval_restart(csr, ctx, Some(p_root))?;
     let mut is_eof = false;
     let _root = csr.tree.root.unwrap();
     while !is_eof {
@@ -480,7 +532,7 @@ fn eval_gather_stats(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize)
     if b_eof {
         csr.tree.nodes[p_root].b_eof = b_eof;
     } else {
-        eval_restart(&mut csr.tree, Some(p_root));
+        eval_restart(csr, ctx, Some(p_root))?;
         loop {
             ev.next_row(&mut csr.tree, p_root);
             if csr.tree.nodes[p_root].b_eof {
@@ -611,6 +663,7 @@ fn snippet_details(it: &SnippetIter, m_covered: u64) -> (i32, i32, u64, u64) {
 fn best_snippet(
     n_snippet: i32,
     csr: &mut Fts3Csr,
+    ctx: &mut dyn VTabHostContext,
     i_col: i32,
     m_covered: u64,
     pm_seen: &mut u64,
@@ -624,7 +677,7 @@ fn best_snippet(
         for (i, &e) in nodes.iter().enumerate() {
             let n_token = csr.tree.nodes[e].phrase.as_ref().unwrap().tokens.len() as i32;
             let mut sp = SnippetPhrase { n_token, ..Default::default() };
-            if let Some(list) = eval_phrase_poslist(csr, e, i_col as usize)? {
+            if let Some(list) = eval_phrase_poslist(csr, ctx, e, i_col as usize)? {
                 let mut p = 0usize;
                 let mut i_first: i64 = 0;
                 get_delta_position(&list, &mut p, &mut i_first);
@@ -795,6 +848,7 @@ fn snippet_text(
 /// `sqlite3Fts3Snippet` (fts3_snippet.c:1137). `None` is a NULL result.
 fn snippet(
     csr: &mut Fts3Csr,
+    ctx: &mut dyn VTabHostContext,
     z_start: &[u8],
     z_end: &[u8],
     z_ellipsis: &[u8],
@@ -823,7 +877,7 @@ fn snippet(
                     continue;
                 }
                 let mut sf = SnippetFragment::default();
-                let i_s = best_snippet(n_ftoken, csr, i_read, m_covered, &mut m_seen, &mut sf)?;
+                let i_s = best_snippet(n_ftoken, csr, ctx, i_read, m_covered, &mut m_seen, &mut sf)?;
                 if i_s > i_best_score {
                     frag = sf;
                     i_best_score = i_s;
@@ -864,7 +918,7 @@ struct TermOffset {
 }
 
 /// `sqlite3Fts3Offsets` (fts3_snippet.c:1353). `None` is a NULL result.
-fn offsets(csr: &mut Fts3Csr) -> Result<Option<Vec<u8>>> {
+fn offsets(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext) -> Result<Option<Vec<u8>>> {
     if csr.tree.root.is_none() || !csr.has_expr {
         return Ok(Some(Vec::new()));
     }
@@ -873,12 +927,21 @@ fn offsets(csr: &mut Fts3Csr) -> Result<Option<Vec<u8>>> {
         (p.az_column.len(), Arc::clone(&p.tokenizer))
     };
     let nodes = phrase_nodes(&csr.tree);
+    // fts3ExprRestartIfCb: "If a query restart will be required, do it here, rather than
+    // later or after pointers to poslist buffers that may be invalidated by a restart have
+    // been saved."
+    for &e in &nodes {
+        if csr.tree.nodes[e].phrase.as_ref().unwrap().b_incr {
+            msr_cancel(csr, ctx, e)?;
+            csr.tree.nodes[e].phrase.as_mut().unwrap().b_incr = false;
+        }
+    }
     let mut res: Option<Vec<u8>> = None;
     for i_col in 0..n_column {
         // fts3ExprTermOffsetInit
         let mut a_term: Vec<TermOffset> = Vec::new();
         for &e in &nodes {
-            let list = eval_phrase_poslist(csr, e, i_col)?;
+            let list = eval_phrase_poslist(csr, ctx, e, i_col)?;
             let n_term = csr.tree.nodes[e].phrase.as_ref().unwrap().tokens.len();
             let mut i_pos = 0i64;
             let mut l = list.map(|l| (l, 0usize));
@@ -1062,7 +1125,7 @@ fn lcs_advance(it: &mut LcsIter) -> bool {
 }
 
 /// `fts3MatchinfoLcs` (fts3_snippet.c:1108)
-fn matchinfo_lcs(csr: &mut Fts3Csr, n_col: usize, n_phrase: usize, out: &mut [u32]) -> Result<()> {
+fn matchinfo_lcs(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, n_col: usize, n_phrase: usize, out: &mut [u32]) -> Result<()> {
     let nodes = phrase_nodes(&csr.tree);
     let mut a_iter: Vec<LcsIter> =
         nodes.iter().map(|&e| LcsIter { expr: e, pos_offset: 0, read: None, pos: 0 }).collect();
@@ -1076,7 +1139,7 @@ fn matchinfo_lcs(csr: &mut Fts3Csr, n_col: usize, n_phrase: usize, out: &mut [u3
         let mut n_live = 0;
         for i in 0..n_phrase {
             let e = a_iter[i].expr;
-            let pl = eval_phrase_poslist(csr, e, i_col)?;
+            let pl = eval_phrase_poslist(csr, ctx, e, i_col)?;
             a_iter[i].read = pl.map(|l| (l, 0));
             if a_iter[i].read.is_some() {
                 a_iter[i].pos = a_iter[i].pos_offset;
@@ -1244,7 +1307,7 @@ fn matchinfo_values(
                 }
             }
             FTS3_MATCHINFO_LCS => {
-                matchinfo_lcs(csr, n_col, n_phrase, o)?;
+                matchinfo_lcs(csr, ctx, n_col, n_phrase, o)?;
             }
             FTS3_MATCHINFO_LHITS_BM | FTS3_MATCHINFO_LHITS => {
                 for x in o[..slice_len].iter_mut() {
@@ -1295,7 +1358,7 @@ fn matchinfo_values(
                 for (i_phrase, &e) in nodes.iter().enumerate() {
                     let i_start = i_phrase * n_col * 3;
                     for i in 0..n_col {
-                        let pl = eval_phrase_poslist(csr, e, i)?;
+                        let pl = eval_phrase_poslist(csr, ctx, e, i)?;
                         o[i_start + i * 3] = match pl {
                             Some(l) => {
                                 let mut p = 0;

@@ -82,3 +82,23 @@ close $fo
 
 ## Gerileme kontrolü
 fts3-c-9 tam koşuda fts3 dışı dosyalara bakılmadı; önceki tur: fts5ab 286/286, fts5ea 32/32, fts5aa 1015/1021, rtree1 352/378, vtab1 1 hata, vtabA 18/18 (değişmedi).
+
+## R70 (dal trunk-denetim, worktree sqliters-ref)
+Yapılanlar (commit sırası):
+1. `47364865` tcltest `lsort` kısaltılmış seçenekleri (`-int`, `-dec`) tanır (Tcl_GetIndexFromObj). **Y-48 fts3rnd kök nedeni:** `do_orderbydocid_test` `lsort -int -dec` kullanır; `-int` yok sayılınca beklenen DESC listeleri string sırasıyla üretiliyordu (42250 sahte düşme). FTS3 hatası değildi. Küçültülmüş fts3rnd (3 deneme, 50/DESC ve 50/ASC) 1560/1560 geçer.
+2. `b0a81e56` fts3SpecialInsert (fts3_write.c:5486): `zVal` NUL'da biten C dizgisi, `nVal` tüm bayt sayısı; `merge=1\0\0\0` (fts3corrupt4-24.7, 25.6a/b, 28.8).
+3. `35678b78` tcltest `register_fs_module` artık test_fs.c `fs` modülünü de kaydeder (`fs_metadata_fixture.rs`): fts4content bölüm 10 (136/136).
+4. `b7d3f74a` **Artımlı doclist** (C'de `bIncr`; Rust'ta hiç yoktu, her öbek bütün yükleniyordu): `segment.rs` msr_incr_start/next/restart (fts3_write.c:2707-2900), `eval.rs` eval_phrase_start (fts3.c:4599 bIncrOk), incr_phrase_token_next/incr_phrase_next (4825-4960), `aux.rs` eval_restart (5876), msr_cancel (5917), eval_phrase_poslist'in bIncr parçası (6206), offsets()'te fts3ExprRestartIfCb. Yaprak düğümler hâlâ bütün okunur (fts3SegReaderIncrRead/nPopulate yok). fts3corrupt4 9.1, 43.2, 47.3, 51.1 düzeldi.
+5. `eval.rs` poslist kuyruğu (fts3corrupt4-11.1): C okuyucuya doclist tamponuna işaretçi verir; bozuk sütun başlığı sonraki kayda taşar. `Phrase::poslist` artık 0x00'dan sonra 64 bayt kuyruk taşır (`POSLIST_TAIL`).
+6. `a01096b1` tcltest `fts3_test_varint` 64 bit işaretsiz tamsayı kabul eder (fts3varint 67/67).
+
+Sonuçlar (Rust, bu dal): fts3corrupt4 157/158, fts4content 136/136, fts3ao 40/40, fts3misc 50/50, fts4unicode 103/103, fts3varint 67/67, fts3comp1 34/34 (zaten geçiyordu; 3.4/4.2/4.3 sorunu yok).
+
+Kalan / kaydedilenler:
+- **fts3corrupt4-50.1: btree.** `SELECT count(*) FROM t1_segdir` (bozuk 7. sayfa: hücre göstergeleri içerik alanı dışında) C'de 2 döner, Rust btree `page::parse` "malformed" verir; C hücreyi yalnız erişirken ayrıştırır, içerik başlangıcı denetimi yalnız integrity_check'tedir. FTS3 dışı; btree sahibine.
+- **fts4merge4 (C 17/17, Rust SKIP):** `ifcapable shared_cache` ve `sqlite3_enable_shared_cache`; kaldı (paylasim). fts3shared aynı.
+- **vtab2-5.3:** şema yükleme ("malformed database schema ... already exists"); kaldı (paylasim).
+- **Faultsim/malloc sayıları** (e_fts3 91734/5904, fts3cov, fts3fault*, fts3malloc, fts3snippet, fts3expr*, fts3tok_err, fts3defer, fts4merge2, vtab_err): hepsi `pass`; fark yalnız `do_malloc_test`/`do_faultsim_test` döngü sayısı (bellek-sayi, R+ kapsamı). Eksik alt test yok.
+- fts3rnd: bkz. son rapor (koşu sonucu).
+- Artımlı yaprak okuma (fts3SegReaderIncrRead, `fts3_configure_incr_load` etkisi) portlanmadı: yalnız çok büyük (>chunksize) düğümlerde bozuk veri davranışını etkiler.
+- NEAR kırpma (fts3EvalNearTrim) C'de doclist tamponunu yerinde düzenler; artımlı okumada tampon düğümün kendisidir (fts3SegReaderNextDocid'deki "edited in place" notu). Rust kopya üzerinde çalışır; sonraki docid'in ayrıştırılması yalnız bozuk veride farklanabilir.

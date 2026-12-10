@@ -379,6 +379,8 @@ pub struct Pager {
     /// be set because the file could only be opened for reading.
     readonly_requested: bool,
     immutable: bool,
+    /// `Pager.noLock` (pager.c:5078,5099): the VFS is never asked to lock the database file.
+    no_lock: bool,
     immutable_uri: bool,
     readonly_shm: bool,
     persist_wal: bool,
@@ -396,6 +398,9 @@ pub struct Pager {
     synchronous_user_set: bool,
     default_wal_synchronous: u8,
     locking_mode: LockingMode,
+    /// The mode last asked for with `set_locking_mode`, even where the pager ignores it
+    /// (memdb pagers are always exclusive here, while C's start in NORMAL mode and take PRAGMA).
+    locking_mode_requested: LockingMode,
     journal_mode: JournalMode,
     // The target is visible while the page-one write belongs to the
     // statement paused at its result row.
@@ -729,7 +734,23 @@ impl Pager {
             }
         };
 
-        let readonly = readonly || options.immutable;
+        // pager.c:5078-5083: a named file honours the `nolock` URI parameter, and a file whose
+        // device reports SQLITE_IOCAP_IMMUTABLE is opened read-only and treated like a temp file
+        // (act_like_temp_file: eState READER, eLock EXCLUSIVE, noLock 1).
+        let mut no_lock = false;
+        let mut immutable = options.immutable;
+        let mut immutable_uri = false;
+        if db_kind == DatabaseKind::NamedDisk {
+            no_lock = sqliters_vfs::uri_boolean(&sqliters_vfs::open_uri_params(), "nolock", false);
+            if file.as_deref().is_some_and(|f| f.device_characteristics() & sqliters_vfs::IOCAP_IMMUTABLE != 0) {
+                immutable = true;
+                immutable_uri = true;
+            }
+        }
+        if immutable {
+            no_lock = true;
+        }
+        let readonly = readonly || immutable;
         let readonly_requested = flags.is_readonly();
 
         let mem_vfs = vfs.is_sqlite_memdb();
@@ -771,7 +792,7 @@ impl Pager {
             is_memstore: false,
             memstore_vfs: None,
             mem_vfs,
-            mx_pgno: Pgno::MAX,
+            mx_pgno: sqliters_types::limits::SQLITE_MAX_PAGE_COUNT, // pager.c:5140
             db_path,
             journal_path,
             wal_path,
@@ -784,8 +805,9 @@ impl Pager {
             wal: None,
             readonly,
             readonly_requested,
-            immutable: options.immutable,
-            immutable_uri: false,
+            immutable,
+            no_lock,
+            immutable_uri,
             readonly_shm: options.readonly_shm,
             persist_wal: options.persist_wal,
             suppress_auto_wal: false,
@@ -800,6 +822,7 @@ impl Pager {
             default_wal_synchronous: options.default_wal_synchronous.min(3),
             // pager.c:5067,5118: memory, private TEMP and immutable files
             // use tempFile semantics, including exclusiveMode=1.
+            locking_mode_requested: LockingMode::Normal,
             locking_mode: if is_memdb_backing || db_kind == DatabaseKind::PrivateTemporary || options.immutable {
                 LockingMode::Exclusive
             } else { LockingMode::Normal },
@@ -943,7 +966,7 @@ impl Pager {
     #[inline]
     #[allow(unexpected_cfgs)]
     fn lock_db_file(&self, level: LockLevel) -> Result<()> {
-        if self.uses_temp_file_semantics() {
+        if self.uses_temp_file_semantics() || self.no_lock {
             return Ok(());
         }
         if let Some(ref f) = self.file {
@@ -971,7 +994,11 @@ impl Pager {
                     return res;
                 }
             }
-            f.lock(level)?;
+            // pagerLockDb (pager.c:1151-1161): xLock only when the requested level is
+            // stronger than the held one (UNKNOWN_LOCK has no counterpart here).
+            if f.lock_level() < level {
+                f.lock(level)?;
+            }
         }
         Ok(())
     }
@@ -983,7 +1010,7 @@ impl Pager {
         }
         // pagerUnlockDb resets this even when xUnlock fails.
         self.change_count_done = self.uses_temp_file_semantics();
-        if self.uses_temp_file_semantics() {
+        if self.uses_temp_file_semantics() || self.no_lock {
             return Ok(());
         }
         if let Some(ref f) = self.file {
@@ -995,7 +1022,7 @@ impl Pager {
     /// Acquires `LockLevel::Exclusive` on `.db`, restoring the prior lock level (and releasing any
     /// intermediate `Pending` lock) on failure (`pagerExclusiveLock` in `sqlite/src/pager.c:7635`).
     fn acquire_exclusive_lock_or_restore(&mut self) -> Result<()> {
-        if self.uses_temp_file_semantics() {
+        if self.uses_temp_file_semantics() || self.no_lock {
             return Ok(());
         }
         if let Some(ref f) = self.file {
@@ -1328,7 +1355,9 @@ impl Pager {
             let _ = jf.close();
         }
         if let Some(mut df) = self.file.take() {
-            let _ = df.unlock(LockLevel::NoLock);
+            if !self.no_lock {
+                let _ = df.unlock(LockLevel::NoLock);
+            }
             let _ = df.close();
         }
 
@@ -1509,6 +1538,7 @@ impl Pager {
     /// Updates the pager locking mode (`sqlite3PagerLockingMode`, `pager.c:7404-7415`), returning
     /// the resulting active [`LockingMode`].
     pub fn set_locking_mode(&mut self, mode: LockingMode) -> LockingMode {
+        self.locking_mode_requested = mode;
         if self.can_set_locking_mode() {
             self.locking_mode = mode;
         }
@@ -1939,7 +1969,11 @@ impl Pager {
         {
             return false;
         }
-        true
+        // pager.c:819-823 (case 2): a file that does not take sub-page reads has its overflow
+        // pages read through the page cache
+        self.file
+            .as_ref()
+            .is_some_and(|f| f.device_characteristics() & sqliters_vfs::IOCAP_SUBPAGE_READ != 0)
     }
 
     /// Read an overflow page prefix when direct_overflow_read_ok permits it.
@@ -2826,6 +2860,10 @@ impl Pager {
     }
 
     fn wal_supported(&self) -> bool {
+        // pager.c:7661
+        if self.no_lock {
+            return false;
+        }
         if self.is_pager_memdb() {
             return false;
         }
@@ -2979,13 +3017,6 @@ impl Pager {
     /// idle on a `NamedDisk` database, then applies [`Self::set_journal_mode`] (`OP_JournalMode` semantics).
     pub fn transition_journal_mode(&mut self, mode: JournalMode) -> Result<JournalMode> {
         self.ensure_not_closed()?;
-        if self.state == TransactionState::Open
-            && !self.header_loaded
-            && !self.has_sql_journal_mode_after_busy()
-            && self.db_kind == DatabaseKind::NamedDisk
-        {
-            let _ = self.ensure_header_loaded()?;
-        }
         self.set_journal_mode(mode)
     }
 
@@ -3831,6 +3862,7 @@ impl Pager {
     /// Starts a read transaction (`SHARED` lock + two-phase WAL discovery + hot-journal recovery
     /// + authoritative 100-byte header validation).
     pub fn begin_read(&mut self) -> Result<()> {
+
         self.ensure_open_for_lock_recovery()?;
         if self.state != TransactionState::Open {
             return Ok(());
@@ -4072,6 +4104,7 @@ impl Pager {
                 u64::from(self.db_size) * u64::from(self.header.page_size)
             } else { self.db_file()?.file_size()? };
             self.db_size = file_len.div_ceil(u64::from(self.header.page_size)) as Pgno;
+            self.raise_mx_pgno(self.db_size); // pagerPagecount, pager.c:3391
             self.has_held_shared_lock = true;
             self.reader_snapshot_held = true;
             *snapshot_established = true;
@@ -4153,6 +4186,17 @@ impl Pager {
                     && self.db_kind == DatabaseKind::NamedDisk
                     && (disk_hdr.is_wal() || self.journal_mode == JournalMode::Wal)
                 {
+                    self.open_wal_under_shared_lock()?;
+                } else if discover_wal
+                    && disk_hdr.is_wal()
+                    && !self.immutable
+                    && self.locking_mode_requested != LockingMode::Exclusive
+                    && (self.is_memdb_backing || self.mem_vfs)
+                {
+                    // lockBtree (btree.c:3371-3375): a header whose read version is 2 calls
+                    // sqlite3PagerOpenWal(), which fails with SQLITE_CANTOPEN (pager.c:7754,
+                    // sqlite3PagerWalSupported) on a pager whose VFS has no shared memory
+                    // (memdb) unless the locking mode is exclusive (memdb1-810/820).
                     self.open_wal_under_shared_lock()?;
                 } else {
                     let ps = u64::from(disk_hdr.page_size);
@@ -4238,7 +4282,10 @@ impl Pager {
 
         let previous_extent = self.db_size;
         let wal_pages = self.wal.as_ref().unwrap().db_size();
-        if wal_pages > 0 { self.db_size = wal_pages; }
+        if wal_pages > 0 {
+            self.db_size = wal_pages;
+            self.raise_mx_pgno(wal_pages); // pagerPagecount, pager.c:3391
+        }
         if !changed
             && !self.reset_database
             && self.header_loaded
@@ -4254,6 +4301,7 @@ impl Pager {
         let file_len = if wal_pages == 0 { self.db_file()?.file_size()? } else { 0 };
         if wal_pages == 0 {
             self.db_size = file_len.div_ceil(u64::from(self.header.page_size)) as Pgno;
+            self.raise_mx_pgno(self.db_size); // pagerPagecount, pager.c:3391
         }
         self.reader_snapshot_held = true;
         *snapshot_established = true;
@@ -5378,15 +5426,26 @@ impl Pager {
         set
     }
 
-    /// `sqlite3PagerMaxPageCount`-like setter of `mxPgno` for the duration of a statement of
-    /// the port of C's VDBE (`Pgno::MAX`: no limit).
     /// `pPager->mxPgno`
     pub const fn mx_pgno(&self) -> Pgno {
         self.mx_pgno
     }
 
-    pub fn set_mx_pgno(&mut self, mx: Pgno) {
-        self.mx_pgno = mx;
+    /// `sqlite3PagerMaxPageCount()` (pager.c:3929-3939): "if( mxPage>0 ){ pPager->mxPgno =
+    /// mxPage; } return pPager->mxPgno;". The limit lives and stays in the pager.
+    pub fn max_page_count(&mut self, mx_page: Pgno) -> Pgno {
+        if mx_page > 0 {
+            self.mx_pgno = mx_page;
+        }
+        self.mx_pgno
+    }
+
+    /// pager.c:2990 (`pager_playback`: "if( pPager->mxPgno<mxPg ) pPager->mxPgno = mxPg") and
+    /// pager.c:3391 (`pagerPagecount`: "if( nPage>pPager->mxPgno ) pPager->mxPgno = nPage").
+    fn raise_mx_pgno(&mut self, n_page: Pgno) {
+        if self.mx_pgno < n_page {
+            self.mx_pgno = n_page;
+        }
     }
 
     /// Appends a brand-new zeroed page at the end of the database file, skipping the runtime
@@ -6996,6 +7055,7 @@ impl Pager {
                     self.page_count = orig_count;
                     // pager_playback(): "pPager->dbSize = mxPg" (the size in the journal header)
                     self.db_size = orig_count;
+                    self.raise_mx_pgno(orig_count); // pager.c:2990
                     self.header = self.tx_orig_header.clone();
                 } else {
                 }

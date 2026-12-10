@@ -648,17 +648,16 @@ pub fn vdbe_record_compare_string(a_key1: &[u8], p: &mut UnpackedRecord<'_>) -> 
 pub fn vdbe_record_compare_string_n(a_key1: &[u8], n_key1: usize, p: &mut UnpackedRecord<'_>) -> i32 {
     let n_key1 = n_key1 as i32;
     let mut serial_type = i32::from(byte(a_key1, 1) as i8);
-    loop {
-        if serial_type < 12 {
-            if serial_type < 0 {
-                serial_type = get_varint32(a_key1, 1).0 as i32;
-                if serial_type >= 12 {
-                    continue;
-                }
-            }
-            return i32::from(p.r1); // (pKey1/nKey1) is a number or a null
+    if serial_type < 0 {
+        // vdbeaux.c:5113-5122 (trunk 8e6c3d1): decode a two-byte serial type here and pass
+        // anything larger to the general routine.
+        if byte(a_key1, 2) >= 0x80 {
+            return sqlite3_vdbe_record_compare_with_skip_n(a_key1, n_key1 as usize, p, false);
         }
-        break;
+        serial_type = ((i32::from(byte(a_key1, 1)) & 0x7f) << 7) | i32::from(byte(a_key1, 2));
+    }
+    if serial_type < 12 {
+        return i32::from(p.r1); // (pKey1/nKey1) is a number or a null
     }
     if serial_type & 0x01 == 0 {
         return i32::from(p.r2); // (pKey1/nKey1) is a blob

@@ -29,6 +29,8 @@ pub mod dbdata;
 pub mod recover;
 #[cfg(feature = "ext-unionvtab")]
 pub mod unionvtab;
+#[cfg(feature = "ext-cksumvfs")]
+pub mod cksumvfs;
 #[cfg(feature = "ext-amatch")]
 pub mod amatch;
 #[cfg(feature = "ext-nextchar")]

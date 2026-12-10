@@ -314,9 +314,20 @@ pub(crate) fn register_capable(db: &Connection, state: std::sync::Arc<std::sync:
 }
 
 /// `dualrep(X)` (shell.c.in:5426): returns X.  C returns a value that is both numeric and
-/// text at the same time; the core's value type cannot hold both, so X is returned as is.
+/// text at the same time; the core's value type cannot hold both, so a number is returned as
+/// is.  `sqlite3_value_text()` on a BLOB sets MEM_Str next to MEM_Blob, which
+/// `sqlite3_value_type()` reports as TEXT (vdbemem.c `aType[]`): the blob comes back as TEXT
+/// with the same bytes (`.mode quote` shows `''` for `dualrep(x'00')`, not `x'00'`).
 pub(crate) fn register_dualrep(db: &Connection) -> Result<()> {
-    db.create_scalar_function("dualrep", 1, FunctionFlags::NONE, |args| Ok(args[0].clone()))
+    db.create_scalar_function("dualrep", 1, FunctionFlags::NONE, |args| {
+        Ok(match &args[0].value {
+            Value::Blob(b) => match String::from_utf8(b.clone()) {
+                Ok(s) => Value::Text(s).into(),
+                Err(e) => Value::RawText(e.into_bytes()).into(),
+            },
+            _ => args[0].clone(),
+        })
+    })
 }
 
 /// ext/misc/tryeval.c: shared with the testfixture (`sqliters::core::misc_ext::tryeval`).

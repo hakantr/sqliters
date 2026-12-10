@@ -116,3 +116,260 @@ fn substr_zero_length_blob() {
         vec!["x''|x''|x''|x''"]
     );
 }
+
+/// 60a897a, func.c:512-520: one-argument round() truncates and steps away from zero when the
+/// fraction is at least one half, so values just below one half round down and a negative
+/// value that rounds to zero is +0.0 (func.test 4.41-4.43).
+#[test]
+fn round_one_argument_fast_path() {
+    let conn = Connection::open_in_memory().unwrap();
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT round(0.49999999999999994), round(-0.49999999999999994), round(2.5), round(-2.5), \
+             CAST(round(4503599627370495.5) AS INTEGER), CAST(round(-4503599627370495.5) AS INTEGER)"
+        ),
+        vec!["0.0|0.0|3.0|-3.0|4503599627370496|-4503599627370496"]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT printf('%.1f', round(-0.25)), printf('%.1f', round(-0.0)), printf('%.1f', round(-0.5))"),
+        vec!["'0.0'|'0.0'|'-1.0'"]
+    );
+}
+
+/// cde531c, ext/misc/regexp.c re_end_quantifier(): "?" after a quantifier is non-greedy and
+/// another quantifier applies to the whole quantified term (regexp2.test).
+#[test]
+fn regexp_quantifier_after_quantifier() {
+    let conn = Connection::open_in_memory().unwrap();
+    sqliters::core::misc_ext::regexp::register_regexp(&conn).unwrap();
+    let cases = [
+        ("a*?b", "aab", 1), ("a+?b", "aab", 1), ("a??b", "b", 1), ("a{2,3}?b", "aaab", 1),
+        ("a{2,}?b", "ab", 0), ("(ab)+*c", "ababc", 1), ("^(ab)+*c$", "c", 1), ("^a+?*$", "aaa", 1),
+        ("^a{1,2}+$", "aaaa", 1),
+    ];
+    for (re, text, want) in cases {
+        let got = rows(&conn, &format!("SELECT '{text}' REGEXP '{re}'"));
+        assert_eq!(got, vec![want.to_string()], "{re} on {text}");
+    }
+}
+
+/// ca41026, e82aba8, 4739a1f (vdbeapi.c:1745-1765, 1883-1902, vdbeaux.c sqlite3VdbeReprepareOnBind):
+/// the reprepare-on-bind flags live per parameter (Mem.uTemp), so parameters above 31 behave like
+/// the others, a binding is compared with the value the statement was prepared with and a
+/// small-integer parameter expires the statement only on a change to or from 0/1 (reprepare.test 1.5-1.7).
+#[test]
+fn reprepare_on_bind_per_parameter_flags() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t1(id INTEGER PRIMARY KEY, nm); INSERT INTO t1 VALUES(1,'a'),(2,'b'),(5,'c');")
+        .unwrap();
+    // Run one step sequence, returning the reprepare counter after each binding sequence.
+    fn run(conn: &Connection, sql: &str, seq: &[&[(usize, Option<i64>)]]) -> Vec<u32> {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let mut out = Vec::new();
+        for binds in seq {
+            let before = stmt.c_reprepare_status().0;
+            for (i, v) in *binds {
+                match v {
+                    Some(v) => stmt.bind(*i, *v).unwrap(),
+                    None => stmt.bind(*i, Value::Null).unwrap(),
+                };
+            }
+            while let sqliters::StepResult::Row(_) = stmt.step().unwrap() {}
+            stmt.reset().unwrap();
+            out.push(stmt.c_reprepare_status().0 - before);
+        }
+        out
+    }
+    // Equality on a rowid-like column: small-integer (0/1) transitions only.
+    let sql = "SELECT a.nm, b.nm FROM t1 a, t1 b WHERE a.id=?40 AND b.id=a.id";
+    assert_eq!(
+        run(&conn, sql, &[&[(40, Some(5))], &[(40, Some(5))], &[(40, Some(6))], &[(40, Some(1))], &[(40, Some(0))]]),
+        vec![0, 0, 0, 1, 0]
+    );
+    // LIMIT ?33 reprepares on any change, and does not disturb parameter 34.
+    let sql = "SELECT a.nm FROM t1 a, t1 b WHERE a.id=?34 AND b.id=a.id LIMIT ?33";
+    assert_eq!(
+        run(&conn, sql, &[&[(33, Some(10))], &[(34, Some(5))], &[(34, Some(6))], &[(33, Some(10))], &[(33, Some(11))], &[(34, Some(7))]]),
+        vec![1, 0, 0, 0, 1, 0]
+    );
+    // sqlite3_clear_bindings() followed by the same value does not reprepare more than once.
+    let sql = "SELECT a.nm, b.nm FROM t1 a, t1 b WHERE a.id=?1 AND b.id=a.id";
+    let mut stmt = conn.prepare(sql).unwrap();
+    stmt.bind(1, 1i64).unwrap();
+    while let sqliters::StepResult::Row(_) = stmt.step().unwrap() {}
+    stmt.reset().unwrap();
+    let after_first = stmt.c_reprepare_status().0;
+    stmt.clear_bindings().unwrap();
+    stmt.bind(1, 1i64).unwrap();
+    while let sqliters::StepResult::Row(_) = stmt.step().unwrap() {}
+    stmt.reset().unwrap();
+    assert_eq!(stmt.c_reprepare_status().0, after_first);
+}
+
+/// 8f524bd, dbpage.c:262-267: the dbpage virtual table names a page only by an INTEGER (or text
+/// that converts to one without loss); `'2abc'`, `2.0`, `2.5`, `'3e0'` select page 0 (no rows).
+#[test]
+fn dbpage_pgno_must_be_an_integer() {
+    sqliters::core::set_dbpage_vtab_enabled(true);
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES(1),(2); CREATE TABLE t2(b); INSERT INTO t2 VALUES(randomblob(5000));")
+        .unwrap();
+    let cases = [
+        ("2", "1|2|2"), ("'2'", "1|2|2"), ("'2abc'", "0||NULL"), ("2.0", "0||NULL"), ("2.5", "0||NULL"),
+        ("' 3 '", "1|3|3"), ("x'33'", "0||NULL"), ("NULL", "0||NULL"), ("'0x3'", "0||NULL"), ("'3e0'", "0||NULL"),
+    ];
+    for (arg, want) in cases {
+        let got = rows(&conn, &format!("SELECT count(*), min(pgno), max(pgno) FROM sqlite_dbpage WHERE pgno={arg}"));
+        let want = want.replace("||NULL", "|NULL|NULL");
+        assert_eq!(got, vec![want], "pgno={arg}");
+    }
+}
+
+/// 774768a, window.c:2482 windowExprGtZero(): sqlite3_value_int64(), so a frame start of
+/// 4294967296 FOLLOWING counts as greater than zero (rows are deleted as they are returned), so
+/// its program is the one of `1 FOLLOWING` (the int32 truncation gave one with two instructions fewer).
+#[test]
+fn window_frame_offset_beyond_32_bits() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(x);").unwrap();
+    let n = |off: &str| {
+        conn.query(&format!("EXPLAIN SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN {off} FOLLOWING AND UNBOUNDED FOLLOWING) FROM t"), &[])
+            .unwrap()
+            .rows
+            .len()
+    };
+    assert_eq!(n("4294967296"), n("1"));
+}
+
+/// 775f787, expr.c:3027: sqlite3ExprIsConstantOrGroupBy() gives up when the Parse already has an
+/// error; the statement fails with the first error, as in C.
+#[test]
+fn constant_or_group_by_after_error() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a,b);").unwrap();
+    let err = conn.query("SELECT a, nosuchcol FROM t GROUP BY a", &[]).unwrap_err();
+    assert_eq!(err.message, "no such column: nosuchcol");
+}
+
+/// recovercorrupt2-4.1, btree.c:3371-3375: a deserialized (memdb) database whose header has read
+/// version 2 reaches sqlite3PagerOpenWal(), which fails with SQLITE_CANTOPEN (pager.c:7754)
+/// because the memdb VFS has no shared memory. The port reported SQLITE_CORRUPT.
+#[test]
+fn memdb_with_wal_header_cannot_open() {
+    let mut page = vec![0u8; 4096];
+    page[..16].copy_from_slice(b"SQLite format 3\0");
+    page[16..32].copy_from_slice(&[0x00, 0x01, 0x01, 0x02, 0x00, 0x40, 0x20, 0x20, 0x01, 0x00, 0xff, 0x00, 0x42, 0x01, 0x10, 0x01]);
+    let conn = Connection::open_in_memory().unwrap();
+    conn.deserialize(&page, false).unwrap();
+    let err = conn.query("SELECT count(*) FROM sqlite_master", &[]).unwrap_err();
+    assert_eq!(err.to_string(), "unable to open database file");
+}
+
+/// fts3misc-7.1, fts4unicode-12.1, fts3_write.c:5397: the integrity-check tokenizes the text of a
+/// row up to the first NUL (xOpen(..., -1)), as indexing does; the port compared a checksum of the
+/// whole value and reported SQLITE_CORRUPT_VTAB.
+#[test]
+fn fts3_integrity_check_stops_at_nul() {
+    let script = r#"
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+set testprefix td_fts3nul
+do_execsql_test 1.0 {
+  CREATE VIRTUAL TABLE vt0 USING fts3(c0);
+  INSERT INTO vt0 VALUES (x'00');
+  INSERT INTO vt0(vt0) VALUES('integrity-check');
+} {}
+do_execsql_test 2.0 {
+  CREATE VIRTUAL TABLE t12 USING fts4;
+  INSERT INTO t12 VALUES('abc' || char(0) || 'def');
+  INSERT INTO t12(t12) VALUES('integrity-check');
+  CREATE VIRTUAL TABLE t12aux USING fts4aux(t12);
+  SELECT * FROM t12aux;
+} {abc * 1 1 abc 0 1 1}
+finish_test
+"#;
+    let report = sqliters_tcltest::evaluate_test_script("td_fts3nul", script);
+    assert!(report.is_ok(), "{report:?}");
+    assert_eq!(report.passed, 2);
+}
+
+/// fts3ao-2.5, 2.9, fts3.c:3969 fts3DbExec(): xRename returns the bare result code, so a rename
+/// that collides with an existing shadow table reports "SQL logic error", not the inner message.
+#[test]
+fn fts3_rename_failure_reports_bare_result_code() {
+    let script = r#"
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+set testprefix td_fts3ren
+do_execsql_test 1.0 {
+  CREATE VIRTUAL TABLE fts_t1 USING fts3(a, b);
+}
+do_catchsql_test 1.1 {
+  CREATE TABLE t1_segdir(a, b, c);
+  ALTER TABLE fts_t1 RENAME to t1;
+} {1 {SQL logic error}}
+finish_test
+"#;
+    let report = sqliters_tcltest::evaluate_test_script("td_fts3ren", script);
+    assert!(report.is_ok(), "{report:?}");
+}
+
+/// corruptH-1.3, 2.3, 3.3 (btree.c clearDatabasePage, clearCellOverflow, moveToRoot; 0a4a0aa
+/// belongs to the same family): a page that another cursor holds is not cleared or freed
+/// (reference count), and a held root page that is reused by another b-tree is detected
+/// (`intKey` of the shared `MemPage`). The cases are the ones of the C test file.
+#[test]
+fn shared_page_reuse_is_detected_like_c() {
+    let script = std::fs::read_to_string("sqlite/test/corruptH.test").expect("sqlite/test/corruptH.test");
+    let report = sqliters_tcltest::evaluate_test_script("corruptH", &script);
+    assert!(report.is_ok(), "{report:?}");
+    assert_eq!(report.passed, 9);
+}
+
+/// readonly-1.3 (os_unix.c:6730 findReusableFd on the read-only retry): reopening a read-only
+/// database through a read-write request must reuse the parked descriptor, not leak one per open.
+#[test]
+fn readonly_fallback_reuses_parked_descriptor() {
+    let script = std::fs::read_to_string("sqlite/test/readonly.test").expect("readonly.test");
+    let report = sqliters_tcltest::evaluate_test_script("readonly", &script);
+    assert!(report.is_ok(), "{report:?}");
+}
+
+/// btree.c:10447/10385: `sqlite3BtreeDropTable` -> `sqlite3BtreeClearTable` runs `saveAllCursors`,
+/// which gives back the pages the statement's open cursors hold, so `clearDatabasePage`'s
+/// reference-count check (btree.c:10320) sees only its own reference. DROP TABLE after a DELETE
+/// with a deferred foreign key (the foreign-key drop program keeps a cursor on the table) is `ok`.
+#[test]
+fn drop_table_with_open_cursor_passes_clear_database_page_check() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE first_child(id INTEGER PRIMARY KEY, pid REFERENCES parent(id));
+         CREATE TABLE second_child(id INTEGER PRIMARY KEY, pid REFERENCES parent(id));
+         INSERT INTO parent VALUES(1);
+         INSERT INTO first_child VALUES(11,1);
+         INSERT INTO second_child VALUES(21,1);
+         BEGIN;
+         PRAGMA defer_foreign_keys=ON;
+         DELETE FROM parent;
+         SAVEPOINT before_drop;
+         DROP TABLE first_child;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT 'ok'"), vec!["'ok'"]);
+}
+
+/// corruptC-2.2 (btree.c:9693, findCell): replacing a row through a cell pointer that points
+/// past the page (`maskPage & get2byte(..)` wraps it into the page) is not an error of the UPDATE;
+/// only the following integrity_check reports "Offset .. out of range" (check-in 0b86fbca66).
+#[test]
+fn replace_through_wrapped_cell_pointer_like_c() {
+    let script = std::fs::read_to_string("sqlite/test/corruptC.test").expect("sqlite/test/corruptC.test");
+    let end = script.find("# test that a corrupt free cell size is handled (seed 13329)").expect("corruptC-2.3");
+    let script = format!("{}\nfinish_test\n", &script[..end]);
+    let report = sqliters_tcltest::evaluate_test_script("corruptC", &script);
+    assert!(report.is_ok(), "{report:?}");
+    assert_eq!(report.passed, 4);
+}

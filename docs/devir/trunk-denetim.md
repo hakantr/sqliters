@@ -377,3 +377,205 @@ Dosya bu dalda **değiştirilmedi**: fa4cadf port'u `yetenek` dalında ve o dal 
 - `y64-src.txt` 326 birimin hepsine sınıf verildi; **20 birim "belirlenmedi"** (7fd436e, 3bc2ad3, 58626f6, 31ebfdf, 08389a7, adb82e4, 016f94d, 815fb4e, 8f524bd, 774768a, b3b913b, 775f787, 9ab9d68 ve tabloda "belirlenmedi" yazan diğerleri): sonraki tur önce bunları sonda/okumayla kapatır.
 - Kademe 2 ve 3 ile "port'ta var" sayılan 233 birimin koşul düzeyinde doğrulaması yapılmadı; sonda yazılabilecekler (SQL'den görünenler) için sonraki tur sonda dosyaları ekler. Tur 1'in en verimli bulgu kaynağı **test düzeyi farklar** oldu (koord-t1 ile taban-c farkı olan dosyaların alt testleri): `fts3*`, `types`, `badutf`, `zeroblob`, `recover*`, `fts4*` farkları bu turda trunk ile ilişkilendirilmedi (çoğu test düzeneği ya da ext).
 - **Sonraki tur `y64-ext.txt` birim 1'den başlar** (155 birim), ardından `y64-shell.txt` (88), `y64-testc.txt` (12). Ext'te iki bulgu bu turda erken görüldü: 7ee00cd (port edildi) ve 27eb88c (port'ta var).
+
+# Tur 2 (R64)
+
+Dal `trunk-denetim`, worktree `/home/hakan/github/sqliters-ref`, taban `tek-c-yolu` acb2e108 (referans C `01d2ef3c`).
+
+## F2.17: trunk `e524460b` -> `01d2ef3c` (15 commit, 2026-12-08 .. 2026-12-09)
+
+Sayım: **port edildi 7** (ca41026, e6f06a2, e82aba8, eb1e19b, 4739a1f, cde531c, 60a897a), **port'ta var 1** (cb28ed8), **port edildi (test düzeyinde doğrulandı) 1** (8e6c3d1), **geçerli değil 5** (b4925aa, 1827d15, 0df8a19, 693d346, 01d2ef3), **özellik gelince 1** (3e11a82), **kaldı 0**. Toplam 15.
+
+| C commit | Konu | C dosyası:satır | Sınıf | Kanıt | Port commit'i |
+|---|---|---|---|---|---|
+| b4925aa | Cygwin düzeltmeleri (Jan Nijtmans) | os_win.c (cyg* adları, osGetenv), os_win.h, shell.c.in:843, fp-speed-1/2.c | geçerli değil (platform) | Yalnız `__CYGWIN__` ve `_WIN64` derleme koşulları; port'un Windows VFS'i `os_win.c`'nin Cygwin kolunu taşımaz, `timeOfDay` yalnız `_WIN64` kolunda `GetSystemTimePreciseAsFileTime` seçer (CLI `.timer` süresi, çıktı biçimi aynı). Gözlenebilir çıktı aynı. | - |
+| 3e11a82 | vec1: VEC1_THREADS=0 derlemesi | ext/vec1/vec1.c:2227 | özellik gelince | `grep -ri vec1 crates` boş; OZELLIKLER'de vec1 "yok". Düzeltme yalnız derleme hatası (kullanılmayan `vec1JobQueueNew`) ve iş parçacığı sayısı. | - |
+| cb28ed8 | unixClose: POSIX danışma kilidi yarışı | os_unix.c:2356-2376 (unixClose), 3403-3421 (afpClose) | port'ta var | C düzeltmesi: sürücüyü `pLockMutex` tutarken kapatmak. Port `UnixFile::close` (sqliters-vfs/src/lib.rs:3666-3705) `inode_info` kilidini bütün blok boyunca tutar: `n_lock>0` ise dosya `pending_close_fds`'e, değilse `close_unix_files(closed)` aynı kilit altında çağrılır (`close_res = {...}` bloğu `inode` korumasını `close_file_fd` dönene kadar bırakmaz). `lock()` (lib.rs:3225) aynı mutex'i tutarak fcntl'i çağırır; yani başka bağlantının kilidi, kapatma ile araya giremez. afp macOS'a özgü (port'ta yok). `test/c/unix-closerace1.c` C iş parçacığı programı, Tcl paketinde değil. | - |
+| 60a897a | round(X): tek argümanlı hızlı yol | func.c:512-520, func.test 4.41-4.43 | port edildi | Port, 439cec3'ten önceki `r+0.5` kesmesini taşıyordu (0.49999999999999994 -> 1.0, yanlış). C'nin yeni yolu `(i64)r` kesme + `f>=0.5`/`f<=-0.5` ile `i++/i--`. func.test: eski port 15032/15033, yeni 15033/15033. | 1ea0b318 |
+| 1827d15 | Cygwin düzeltmeleri 2 | os_win.c, os_win.h, shell.c.in, fp-speed-*.c | geçerli değil (platform) | b4925aa ile aynı dosyalar; walsetlk testi Cygwin'e özgü. | - |
+| ca41026 | bağlama değişince yeniden hazırlama: bayraklar Mem.uTemp'te | expr.c:3274, prepare.c:621, sqliteInt.h:4033, vdbeInt.h:229-280, vdbeapi.c:155-185, 1745-1765, 1883-1902, 2080-2116, vdbeaux.c:2205-2222, 2793-2800, 5480-5520 | port edildi | Port'taki u32 `expmask`/`smimask` (vdbeaux.rs `Vdbe`/`Program`, core `c_small_int_bind_mask`) kalktı. `Parse.var_rep` (aVarRep, `Parse::reprepare_on_bind` = `sqlite3VdbeReprepareOnBind`) -> `Program.var_rep` (MakeReady: yalnız SAVESQL ve `min(nVarRep,nVar)`) -> `Statement.c_var_rep`. `expire_for_binding` = vdbeUnbind + bind_int64 (ANY: tür/değer değişti; SMALL: `(0..=1)!=WAS01`), `clear_bindings_expires` = `uTemp&ANY`, `transfer_bindings` = `uTemp!=0`. Alt ayrıştırma (tetikleyici) kendi `var_rep`'ini taşır, atılır (C: sSubParse.aVarRep). `sqlite3_expr_is_integer` bağlı tamsayıyı bRSI=0'da da döndürür, `vv<=1` ise bRSI=2. Test: reprepare.test C 56/56, eski port 51/56 (1.5, 1.6, 1.7 düşüyordu), yeni 56/56; `tests/trunk_denetim.rs::reprepare_on_bind_per_parameter_flags`. | 61b6f97a |
+| eb1e19b | sqlite3VdbeSetSql aVar'a dokunmaz | vdbeaux.c:70-76 | port edildi | Eski `expmask=0` sıfırlaması SAVESQL'siz deyim içindi; port'ta bayraklar yalnız SAVESQL ise programa girer (`make_ready`), `c_var_rep_of` V1'de 0 döner. | 61b6f97a |
+| 0df8a19 | msys için UNUSED_PARAMETER | os_win.c | geçerli değil (platform) | Yalnız derleyici uyarısı. | - |
+| 4739a1f | ca41026'nın performans düzeltmeleri | vdbeaux.c:2205-2222 (`initVarArray`) | geçerli değil (performans) | `initVarArray` yalnız `initMemArray`'in gereksiz alanlarını atlar; sonuç (`flags=MEM_Null`, `uTemp=0`) aynı. Port'ta aVar `Vec<Value>`, başlatma Null. | - |
+| cde531c | regexp: niceleyiciden sonra niceleyici | ext/misc/regexp.c:504-515, 553-603 (`re_end_quantifier`), regexp2.test | port edildi | `a*?`, `a+?`, `a??`, `a{m,n}?` ve `X+*` artık bozuk atlama üretmez. Eski port regexp2: 84/92; yeni 92/92. C `sqlite3_ext` ile 9 desen karşılaştırıldı. | 4f372d59 |
+| e6f06a2 | kod sadeleştirme ve açıklamalar | vdbeInt.h, vdbeapi.c, vdbeaux.c | port edildi | ca41026/e82aba8'in net sonucu uygulandı. | 61b6f97a |
+| e82aba8 | bağlama-expire mekanizması: gereksiz yeniden hazırlamayı azalt, genelleştir | expr.c, prepare.c, sqliteInt.h, vdbeInt.h, vdbeapi.c, vdbeaux.c, analyze3.test, reprepare.test | port edildi | ca41026 ile aynı mekanizma; WAS01 ölçütü (`bRSI==2`) ve `sqlite3_clear_bindings`'in yalnız ANY ile expire etmesi bu commit'te. analyze3.test: stat4 derlenmediği için C'de de boş (0 alt test). | 61b6f97a |
+| 8e6c3d1 | vdbeRecordCompareString küçültme/hızlandırma | vdbeaux.c:5110-5125, index.test 24 | port edildi | İki baytlık seri tür satır içi çözülür, `aKey1[2]>=0x80` ise genel rutine düşülür. index.test: 302/302 (eski port da 302/302, davranış aynı). | 8dfb7033 |
+| 693d346 | gereksiz memset'i atla | btree.c:7173 | geçerli değil (performans) | `memset(p,0,0)` işlem yapmaz; `fillInCell` çıktısı aynı. Port `fill_in_cell` (btree/src/insert.rs:343) yerel yükü `memset` ile değil `local_zero` ile (sıfır baytları ayrı sayılır) kurar; yerel veride gözlenebilir fark yok. | - |
+| 01d2ef3 | balance_nonroot döngü açma | btree.c:8253-8283, 8545-8563 (`balanceLoadCells`) | geçerli değil (performans) | `apCell[]` dolumunun dörderli açılımı, aynı işaretçileri aynı sırayla yazar; yalnız `assert(b.nCell+limit<=nMaxCells)` eklenir. Gözlenebilir sonuç aynı; port `balance_nonroot_inner` (btree/src/balance.rs:1655) hücreleri kendi vektör yapısıyla toplar, açılım karşılığı gerekmez. | - |
+
+### Faultsim toplamları ve tkt-9f2eb3abac
+
+Yeni C tabanında değişen faultsim dosyaları (fts5fault1-9/A/B/E/F/G/H/I, fts5securefault, rtree3, crash, fts3fault*, fts4merge2) ve tkt-9f2eb3abac (220 -> 222) **rastgelelik değil, ayırma noktası değişikliğidir**. Aralıkta C'nin hazırlık yolunda ayırma ekleyen tek değişiklik ca41026/e82aba8: `sqlite3VdbeReprepareOnBind` (vdbeaux.c:5503-5509) ilk işaretlemede `sqlite3DbRealloc(aVarRep)` yapar ve `sqlite3ParseObjectReset` (prepare.c:621) serbest bırakır; bu SAVESQL ile hazırlanan ve WHERE/LIMIT/LIKE'ta bağlı parametre kullanan her deyimde (FTS5 ve rtree'nin kendi deyimleri dahil) bir OOM noktası ekler. tkt-9f2eb3abac 3.x gövdesi `a=? AND b=? ...` (beş parametre, `OP_Variable` yerine eşitlik kısıtı) bu yolu kullanır: ayırma sayısı +1 (ilk işaretlemede realloc); +2 farkı bu realloc'un iki ayrı hazırlamada (ilk hazırlama ve schema sonrası yeniden hazırlama) çalışmasından beklenir. Bu bölüm kaynak okumasına dayanır: aralığın eski C ikilisi `d31-df2a503/testfixture` yeni test dizinini kuramadığı için ara C derlemesi (commit bisect) yapılmadı. Diğer 13 commit ayırma yolunu değiştirmez (vdbeRecordCompareString, balance, round, regexp, Windows). Port tarafı: bayraklar `Vec<u8>`, ayırma bütçeli nokta değil (küçük sabit ayırma, "hayalet bayt yasak" ile uyumlu); faultsim sayıları zaten `bellek-sayi` sapma sınıfında (docs/SAPMALAR.md) ve bu fark yeni bir kapsam eksiği doğurmaz. Bu dosyaların Rust toplamı değişmez.
+
+### Doğrulama
+
+- C (testfixture 01d2ef3c) / koord-r61 (eski port, eski referans) / bu dal (`target/debug/tclsuite`): reprepare 56/56 | 42/42 | 56/56; regexp2 92/92 | 81/81 | 92/92; func 15033 | 15030 | 15033/15033; index 302 | 120 | 302/302; regexp1 106/106; bind 118, bindxfer 8; tkt-9f2eb3abac 222 | 6 | 6/6 (sayı bellek-sayi). where*/like*/limit/select*/analyze*/rowvalue*/indexedby/e_resolve/e_select/e_vacuum/expr/bestindex*/corrupt*: koord-r61 ile aynı (e_expr-22.1.1 ve corruptH 1.3/2.3/3.3 koord-r61'de de düşüyor, bu turdan bağımsız).
+- `cargo test --test trunk_denetim`: 9/9. `explain_equals_c` (`-p sqliters -p sqliters-codegen`, özellik birleşimi için): geçiyor; `explain_cases.txt` yeni C ikilisinden yeniden üretildi, gerçek fark yok (3 fark: regexp'in `sqlite3_ext`'te yüklü olması, `Blob` P4 kaçışı yapıntısı, çok deyimli girdi yapıntısı).
+- `tests/sqlite_test_manifest.json` yeniden üretildi (`--check` 341 giriş senkron), kaynak kimlikleri `ffdcaad7...` (`sqlite_source_id` ve `fts5_source_id`).
+
+## Iş B (F2.16 "Sıra"): 20 "belirlenmedi" birim kapatıldı
+
+Kanıt: C ikilisi (`sqlite3_ext`) ile Rust CLI/tclsuite aynı girdide karşılaştırıldı (scratch `p*.sql`). Sınıf sayımı: **port edildi 4** (016f94d, 8f524bd, 774768a, 775f787), **port'ta var 13**, **geçerli değil 3**; kaldı 0.
+
+| # | C commit | Konu | Sınıf | Kanıt | Port commit'i |
+|---|---|---|---|---|---|
+| 32 | 7fd436e | UTF-16 BOM, sütun önbelleği | port'ta var | BOM'lu 3000 karakterlik UTF-16 metin (taşma sayfası), `length`/`hex`/`substr`: C ile aynı; bind2.test 15/15. Port metni bayt tamponu olarak taşır, BOM'u `MemSetStr` gibi yutmaz. | - |
+| 34 | 3bc2ad3 | branch-3.54 birleştirme (= 78793be, clear_bindings) | port'ta var | vdbetrunk.test 78793be; e82aba8 ile yeniden yazıldı (61b6f97a). | - |
+| 40 | 58626f6 | where.c whereLoopAddOr: `EP_OuterON` | port'ta var | where_.rs:2606 (trunk 58f8fe5 yorumu): aynı koşul. | - |
+| 43 | 1f3e5e7 | ALTER DROP COLUMN: RealAffinity silinir | port'ta var | alter.rs:629 `delete_prior_opcode(OP_RealAffinity)` (trunk cc04298). | - |
+| 63 | 31ebfdf | integrity_check sayaçları, materialize CTE `OP_Once` | port'ta var | select.rs:4311-4325 ve pragma.rs:1120; `EXPLAIN PRAGMA integrity_check` (153 satır) ve materialize CTE EXPLAIN'i C ile bayt bayt aynı (p63). | - |
+| 68 | 1778ff4 | ENC_KEEPBOM (bind_value UTF-16) | port'ta var | bind2.test 15/15 (UTF-16 `bind_value` BOM testleri). | - |
+| 69 | 19e832b | WAL salt okunur -shm yarışları | port'ta var | wal.rs:882 (`memcmp` başlık denetimi, READONLY_CANTINIT) ve wal.rs:1016 (`HeaderNowValid`). walroshm.test 2/6 yalnız test düzeneği yüzünden (testvfs `xShmMap` READONLY `WAL_SHM_RDONLY` kurmuyor; ACIK_MADDELER Y-66, devir btree-esit.md "Kalan 1"); olay enjeksiyonsuz tek okuma bile düşüyor (scratch `ro1.test`). | - |
+| 80 | 814fd8e | parse.y BETWEEN: `EP_Collate` | port'ta var | parse.rs:1040. | - |
+| 99 | 08389a7 | `-DevTest` optimizasyon bayrağı | port'ta var | optname.rs:29 (`1<<20`); `.testctrl optimizations` listesi C ile aynı. | - |
+| 134 | adb82e4 | Parse.sNameToken alan yeri | geçerli değil | Yalnız struct düzeni, "harmless UBSAN". | - |
+| 135 | b1f0aa4 | OP_SeekRowid, derleme-hata ayıklama | geçerli değil | vdbe.c:5726 koşulu yalnız `assert` düşürür: `Str|Int` birlikte iken önceki kod metni yeniden çözüp aynı tamsayıyı verir; `Str|Real` için ikinci dal aynı sonucu verir. | - |
+| 151 | 5753ef1 | analyzeAggregate: alt sorguda indeks ifadesi çevirme | port'ta var | expr.rs:2520 (`walker_depth>0`); indexexpr1 144/144. | - |
+| 161 | 016f94d | clearOuterOnExpr: seçim geri çağrısı yok | port edildi | select.c:522; walker `x_select_callback=None` alt sorguyu gezmez (walker.rs:164). Gözlenebilir fark yok (alt sorgu imleç numaraları dış `iTable` ile çakışmaz); test yok. | 0455f5fb |
+| 185 | 815fb4e | pragma.c her zaman doğru dal -> assert | geçerli değil | `mxCol>=0` her zaman; kod aynı programı üretir (integrity_check EXPLAIN aynı). | - |
+| 193 | 8f524bd | dbpage: pgno tamsayı olmalı | port edildi | **Gerçek fark bulundu**: `pgno='2abc'`, `2.0`, `2.5`, `'3e0'` port'ta sayfa 2'yi/3'ü seçiyordu, C hiçbir satır. `numeric_integer()` = `sqlite3_value_numeric_type()==SQLITE_INTEGER`. `tests/trunk_denetim.rs::dbpage_pgno_must_be_an_integer`. | 5cbc704e |
+| 239 | 7dd0055 | DBCONFIG_FP_DIGITS kapalı, TESTCTRL_FP_DIGITS | port'ta var | `.testctrl fp_digits`, `-unsafe-testing` ve `capable('unsafe-testing')` C ile aynı çıktı; `test_control_fp_digits` (tek_c_yolu_tests.rs:198); `.dbconfig`'te fp_digits yok. | - |
+| 255 | 774768a | windowExprGtZero int64 | port edildi | `ROWS BETWEEN 4294967296 FOLLOWING ...` programı iki komut eksikti (84/82); artık `1 FOLLOWING` ile aynı. `window_frame_offset_beyond_32_bits`. | 9aab4d7b |
+| 273 | b3b913b | UNION-LIMIT köşe durumları | port'ta var | select.rs:3090 `select_is_union_and_union_all`, merge.rs:151 `SRT_Table` koşulsuz; 4 bileşik için EXPLAIN (360 satır) ve sonuç C ile aynı. | - |
+| 285 | 775f787 | ExprIsConstantOrGroupBy önceki hatada çıkar | port edildi | expr.c:3027; `constant_or_group_by_after_error` (kendi başına düşmeyen bir bekçi, hata mesajı aynı). | 9aab4d7b |
+| 310 | 9ab9d68 | MAX_MMAP_SIZE 64 GiB | port'ta var | `PRAGMA mmap_size` ilk değer 0, 999999999999999 -> 68719476736; C ile aynı. | - |
+
+Not: `cargo test -p sqliters-core --lib` içinde üç test (`main_integrity_check_has_c_one_shot_prepare_lifecycle`, `main_check_pragma_{decimal,numeric}_limit_has_c_one_shot_prepare_lifecycle`) düşüyor; bunlar d31 tam denetiminde de düşüyor (`d31-cargo-fails.txt`), bu turun değişikliklerinden bağımsız (vdbeRecordCompareString'i geri alarak ayrıca denendi).
+
+## Tur 2: durum ve kalan işler (R64 sonu)
+
+**Yapılan (dal commit'leri, tabana göre):** 1ea0b318 (round), 4f372d59 (regexp), 8dfb7033 (vdbeRecordCompareString), 61b6f97a (bağlama-expire bayrakları, 5 C commit), bf93918b (kaynak kimlikleri + manifest), 7b498a7c (F2.17 tablosu), 0455f5fb (clearOuterOnExpr), 5cbc704e (dbpage pgno), 9aab4d7b (window int64 + ExprIsConstantOrGroupBy), bu not. `tests/trunk_denetim.rs`: 12/12.
+
+**Şu anki durum:** çalışma ağacı temiz (yalnız koordinatörün yerel `ROOT=` değişikliği olan `tools/c-ref/{run-one.sh,run-all.sh,report.py}` ve `ref-*.log` izlenmeyen dosyaları var; commit edilmedi). Yarım iş yok.
+
+**Değişen paylasim alanı dosyaları:** `crates/sqliters-core/src/lib.rs` içinde yalnız bağlama/expire yolu: `Statement.c_var_rep` alanı (:8375 çevresi), `bind_var_rep()` (eski `small_int_extremum_bind_mask`, :8570), `c_var_rep_of`/`c_any_var_rep`/`clear_bindings_expires`/`expire_for_binding` (:10423 çevresi, eski `c_bind_expmask` ailesi), `transfer_bindings` (:12372). Hazırlama sürücüsünün (:11400-13100) içinde yalnız iki satır: `let c_var_rep = bind_var_rep(...)` (:11713) ve `self.c_var_rep = bind_var_rep(...)` (:12838) çağrıları. `cgen.rs`: `SelectSchemaUse.smimask` -> `var_rep`. Birleştirmede paylasim dalı bu satırlara dokunduysa elle çözülmeli.
+
+**Kalan işler (öncelik sırasıyla):**
+
+1. **Test düzeyi fark listesi (en verimli kaynak).** `taban-c.tsv` ile `koord-r61.tsv` arasında 245 dosya farklı; bellek-sayi, Y-65 (badutf), Y-66 (swarmvtab, uri, mutex, cksumvfs, dbstatus, walroshm, misc8, dbpagefault) dışında trunk'la ilişkilendirilmemiş, kısa alt test listeleri: recover1-12.2/14.2, recovercorrupt2-4.1, recoverold-2.6 (recover.rs; "database disk image is malformed", ACIK_MADDELER:332 `>=100` / C `>=108` ile ilişkili olabilir; recover trunk commit'leri d246ad4, cc6c325, 1c59e60, ccfe1df, 007df2b, a4b453a), capi3-10-1..6 ve capi3c-14.1, fts3ao-2.5/2.9, fts3corrupt4 (10 alt test), fts4content-10.x, fts3misc-7.1, fts4unicode-12.1, interrupt2-3.1.2, misuse-1.4, readonly-1.3, tkt-f7772-2.2, tkt-fc62af4523.5/.6, vtab2-5.3, fkey1-8.3, fordelete-3.1/3.2, memdb1-830, types-2.x.3, types3-1.6, zeroblob-1.x, fuzz3-261.*, fuzzerfault, unionvtabfault. Her biri C karar noktasına bağlanıp kapatılmalı (C ile aynı çıktı kuralı).
+2. **`y64-ext.txt` (155), `y64-shell.txt` (88), `y64-testc.txt` (12) birimleri sistematik geçilmedi.** Bu turda yalnız SQL'den görünen ext birimleri C `sqlite3_ext` ile Rust CLI'de karşılaştırıldı (aynı): decimal (NULL, -0, decimal_cmp, collation), ieee754*, uint collation, regexp `|`/`^` önceliği, generate_series dize/blob kısıtı ve `ORDER BY rowid DESC`, `.testctrl optimizations`. CLI'de `csv`, `zipfile`, `fts4` yok; bunlar için Tcl testleri (`zipfile*.test` 0 alt test, port'ta "empty": test düzeneği) gerekir. Shell tarafında `c-sql.tsv` ile `koord-r61-sql.tsv` farkı yalnız bilinen misc004/misc005/zipfile3 ve fkey08/09/misc002/003 alt test sayıları (özellik varlığına bağlı).
+3. **0a4a0aa** (`MemPage.isInit` sayfa denetimi, corruptH 1.3/2.3/3.3): bu turda dokunulmadı; btree-esit alanı.
+4. **walroshm.test (Y-66):** kod tarafı (wal.rs:882, 1016) var; eksik olan testvfs `xShmMap` SQLITE_READONLY -> `WAL_SHM_RDONLY` ve `xFileControl(LOCK_TIMEOUT)` düzeneği (harness.rs). Olay enjeksiyonsuz tek okuma düşüyor (scratch `ro1.test`: `sqlite3 db2 test.db -vfs tvfs -readonly 1` + xShmMap READONLY -> "attempt to write a readonly database").
+5. Ara C derlemesi: faultsim sayı değişiminin ca41026/e82aba8'e bağlanması kaynak okumasına dayanır; kanıt için commit-başına testfixture derlemesi (instrumented) yapılabilir (düşük öncelik, R+ kararı sayıları taklit etmeyi yasaklar).
+
+# Tur 3 (R66)
+
+Dal `trunk-denetim`, başlangıç d8f89600, referans C 01d2ef3c. Ajan: R66. Bağlam dolduğu için not erken yazıldı; **y64-ext/y64-shell/y64-testc birim listeleri birim birim tabloya dökülmedi** (aşağıda "Kalan"). Yapılanlar test düzeyi fark -> kök neden -> port yoluyla yürütüldü; her satır bir commit.
+
+## Yapılanlar (test düzeyi fark -> birim bağlantısı)
+
+| # | birim | konu | C dosyaları | sınıf | kanıt | port commit |
+|---|---|---|---|---|---|---|
+| 1 | recovercorrupt2-4.1 (ext/recover) | WAL başlıklı memdb açılışı CANTOPEN | btree.c:3371 lockBtree, pager.c:7754 | port edildi | tests/trunk_denetim.rs `memdb_with_wal_header_cannot_open`; memdb1-810/820 korunur | git log: "memdb" |
+| 2 | fts3misc-7.1, fts4unicode-12.1 | integrity-check metni ilk NUL'da kesilir (tokenizer nText=-1) | fts3_write.c / fts3.c | port edildi | `fts3_integrity_check_stops_at_nul` | git log |
+| 3 | fts3ao-2.5/2.9 | xRename hatası çıplak rc (fts3DbExec) | fts3.c:3969 | port edildi | `fts3_rename_failure_reports_bare_result_code` | git log |
+| 4 | shell.c.in: .help usage (.check/.testcase/.clone/.eqp/.safe), `.selftest`, hexdb stdin kilit, `-v` .check | CLI | shell.c.in | port edildi | crates/sqliters-cli/tests/cli_trunk_denetim.rs (3 test) | git log |
+| 5 | corruptH-1.3/2.3/3.3; 0a4a0aa ailesi | clearDatabasePage refcount, clearCellOverflow refcount, moveToRoot'ta yüklü kök sayfanın intKey denetimi; `Btree::mark_single` (BTREE_SINGLE) | btree.c:10313, 7024, 5595 | port edildi (MemPage.isInit yok: canlı bayrak baytı okunur) | `shared_page_reuse_is_detected_like_c`; corruptH 9/9, delete*, corrupt2, tkt3918 geçer | c44215aa |
+| 6 | readonly-1.3 | RDWR açılış düşünce salt okunur park edilmiş fd'yi yeniden kullan | os_unix.c:6730 findReusableFd | port edildi | `readonly_fallback_reuses_parked_descriptor`; readonly 4/4 | abefffb9 |
+
+## Test düzeyi farklar: bağlantı / durum
+
+- recover1-12.2/14.2, recoverold-2.6: recover çıktı bağlantısı varsayılan VFS'te, tester pending-byte sayfası (0x10000) yalnız harness VFS'inde -> **kaldı (R65/yetenek alanı)**.
+- fts4content-10: `fs` modülü (tcltest harness) -> kaldı (R65).
+- capi3-10 (OOM enjeksiyonu), capi3c-14.1 (sqlite3_bind_text 0: Tcl tarafı MISUSE'u hata saymıyor), interrupt2-3.1.2, misuse-1.4 (`x_sqlite_exec`, tcltest komutu), tkt-fc62af4523.5/6 (`sqlite_abort`, tcltest), fordelete-3.x ve types-2.x (`btree_cursor`/`btree_open` tcltest komutları yok), zeroblob-1.x, types3-1.6 (bytearray tipi): tcltest/test*.c alanı -> **kaldı (R65/yetenek)**; hiçbiri bu turda trunk birimine bağlanmadı.
+- vtab2-5.3: hata metninde bozuk ad ("table \xNN already exists") -> yalnız C'de "malformed database schema ... already exists"; inceleme bekliyor (şema yükleme, paylasim alanı olabilir).
+- fkey1-8.3: C `database disk image is malformed`, port `malformed database schema (sqlite_autoindex_sqlite_stat1_1) - orphan index`; REINDEX yolu; incelenmedi (paylasim/schema).
+- memdb1-830: önceden açık, incelenmedi.
+- corruptC-2.2, fuzz3-261/962: koord-r61'de de aynı (beklenen), yeni gerileme yok.
+
+## Doğrulama
+
+- Dar Tcl koşuları (JOBS=2/3): r66reg (corrupt*, btree*, delete*, insert*, update, vacuum*, savepoint*, trans*, index* ... 72 dosya) tamamlanan 35+ dosyada taban-c'ye göre yeni fark yok (collate1 bellek-sayi, corruptC-2.2, fuzz3 = bilinen); r66ext (155'e yakın ext/fts3/rtree/geopoly dosyası) tamamlananlarda yeni başarısızlık yok; fts5aj timeout (I/O yükü), expert1 empty bilinen.
+- C ile karşılaştırma betikleri (rtree/geopoly 27 test, fts3/4/aux 25 test): fark 0.
+- `cargo test -p sqliters-btree`, `-p sqliters-vfs`, `--test trunk_denetim` (17 test) geçer.
+
+## Kalan (öncelik sırasıyla)
+
+1. y64-ext (155) / y64-shell (88) / y64-testc (12) birimlerinin tek tek tablosu (tur 1 biçimi). Elde: ext SQL davranışları C ile eşit (rtree, geopoly, fts3/4/aux, csv, recover SQL); CLI bu turda yalnız yukarıdaki 4 kalem farklıydı. Önceden açık: percentile/bytecode/zipfile/fossildelta/vtablog/vfslog/.dbinfo/.archive/.load yok.
+2. vtab2-5.3, fkey1-8.3, memdb1-830 inceleme.
+3. r66ext ve r66reg tamamlanınca `report.py summary r66ext taban-c` ile tam karşılaştırma (iş bitiminde arka planda sürüyordu).
+
+# Tur 4 (R69)
+
+Dal `trunk-denetim`. Birim tabloları ayrı dosyada: `docs/devir/trunk-denetim-tur4.md` (y64-ext 155, y64-shell 88, y64-testc 12; hiçbiri "belirlenmedi").
+
+## Öncelikli düzeltme (koordinatör isteği): sahte SQLITE_CORRUPT
+
+Commit 3fb1cfbe: c44215aa'nın `clearDatabasePage` referans sayısı denetimi (`page_refcount(pgno) != 1+(pgno==1)`) kaldırıldı. Port'un sayfa sabitlemeleri (deyim düzeyinde sanal imleçler, `read_scans`, `wr_roots`) C'nin `nRef`'i değil; aynı deyim dizisi DROP TABLE'da sahte "database disk image is malformed" veriyordu (`dc.sql` yeniden üretimi artık `ok`). `clearCellOverflow` ve `moveToRoot` denetimleri kaldı. corruptH 9/9 geçiyor (`shared_page_reuse_is_detected_like_c`, Tcl). Denetim, yalnız açık BtCursor'ları sayan model (Y-67, paylaşılan MemPage/nRef) gelince geri konur; `BtShared.single` alanı bu yüzden duruyor (şimdilik kullanılmıyor).
+Doğrulama: `v6b_defer_foreign_keys` (7), `phase5_analyze_and_planner`, `trunk_denetim` (17), `-p sqliters-cli --test cli_c_parity_5j` (76) geçer; Tcl corrupt2/corruptH/delete*/fkey*(fkey1-8.3 bilinen)/savepoint* geçer.
+
+## Port edilenler (commit 0863a3f1, `crates/sqliters-cli`, `misc_ext/diskused.rs`)
+
+| birim | C | düzeltme | test |
+|---|---|---|---|
+| f565c8e (bug 23d77b5d47908a41) | diskused.c:272 | %0.0001 altı `<0.0001` (Rust `1e-05.0%` yazıyordu); shell7-2.4 | `dualrep_blob_diskused_percent_and_uri_vfs_error` ve `.diskused` sondası |
+| Y-64 shell `.dbinfo` | shell.c.in:6397 | `.dbinfo ?DB?` + yardım satırı (HAVE_RECOVER; port'ta dbpage var) | `dbinfo_lists_the_header_and_schema_counts` |
+| 482fb15 dualrep | shell.c.in:5426 | `sqlite3_value_text()` BLOB'u TEXT yapar (`dualrep(x'00')` quote modda `''`) | aynı test |
+| URI açılış hatası | main.c openDatabase | `.open file:x?vfs=bogus` iletisi "no such vfs: bogus" (Rust genel "unable to open") | aynı test |
+
+## Bulunan, port edilmeyen (kök nedenli)
+
+- **eb14d27 / prepare kuyruğu (paylasim alanı):** hata veren deyimde `pzTail` C'de hatayı tetikleyen belirtecin sonudur (`sqlite3RunParser`: `zTail = zSql` döngü kırıldığında); core hata yolu kuyruk döndürmüyor (codegen `Parse.z_tail` var, `PrepareResult::Error` taşımıyor). Tcl sondası (`sqlite3_prepare db $sql -1 TAIL`): `garbage here; select 1` C `{ here; select 1}`, Rust `{}`; `select 1 2 3; select 4` C `{ 3; select 4}`, Rust `{}`; `create table x(a,a); select 5` C `{; select 5}`, Rust `{ select 5}`; `select 'abc` C `'abc`. Görünür sonuç: `sha3_query('select 1; garbage here')` iletisi (C ` garbage`, Rust ` garbage here`).
+- **b895bb3 / `.eqp full` (core stmt_explain):** C aynı deyimi mod 2 ile hazırlayıp `sqlite3_stmt_explain(1)` ile yeniden hazırlamadan listeler (vdbeapi.c:2163); EQP modunda derlenmiş programdaki `OP_Explain` satırları görünür. Rust CLI iki ayrı deyim hazırlıyor (main.rs:2014) ve `c_stmt_explain` (lib.rs:10513) her zaman yeniden hazırlıyor: `.eqp full` çıktısında `Explain` satırları ve kaymış adresler yok.
+- **vtab2-5.3 (şema yükleme):** UTF-16 veritabanında `CREATE VIRTUAL TABLE %C9` C: rc 11 "malformed database schema (X) - table X already exists" (OP_ParseSchema hatası initCallback sarmalıyla CORRUPT olur); port rc 1 "table X already exists" (sarmal yok). fkey1-8.3 (REINDEX, C düz "malformed", port "orphan index") aynı aileden: init sırasındaki hata sarmalı/kod eşlemesi. Her ikisi paylasim (şema yükleme).
+- **memdb1-830:** deserialize edilmiş (20 KB kesik) WAL başlıklı memdb, `PRAGMA locking_mode=exclusive` altında açılıyor (heap -shm); C `PRAGMA wal_checkpoint` "malformed" verir, port `0 -1 -1`. Kök neden aranmadı: pager/wal (btree-esit); olası yol lockBtree -> sqlite3PagerOpenWal -> checkpoint sırasında kesik sayfa 3.
+- **misc004.sql 2000-2004:** `percentile()` CLI'da kayıtlı değil (27eb88c); `misc005.sql 2800`: `PRAGMA hard_heap_limit` + `sha1_query(zeroblob(10000000))` C OOM, port özet verir (bellek-bayt, zeroblob bütçe dışı); 3550 (e628951) paylasim.
+- CLI profili: Rust CLI = `sqlite3_ext` (modül/işlev kümeleri birebir aynı). `bld/sqlite3`'te fazla olanlar: fts3/fts4/fts4aux/fts3tokenize, bytecode/tables_used, sqlite_stmt, zipfile, percentile*/median, sqlar_*, sqlite_offset, unknown. Özellik gelince.
+
+## Sayım
+
+y64-ext: port'ta var 127, özellik gelince 15, geçerli değil 10, port edildi 1, kaldı 2. y64-shell: port'ta var 70, geçerli değil 13, port edildi 2, özellik gelince 2, kaldı 1. y64-testc: port'ta var 10, geçerli değil 2.
+Not: kademe 3 ("testler C ile aynı") dosya düzeyinde; fts5/fts3 bozuk-kayıt sertleştirmelerinde Rust sınır denetimi CORRUPT_VTAB döndürüyor, kanıt ilgili corrupt*/secure* testleri.
+
+## Kalan
+
+1. Prepare kuyruğu (eb14d27), `.eqp full` (b895bb3), şema-yükleme sarmalı (vtab2-5.3, fkey1-8.3): paylasim.
+2. memdb1-830.
+3. `clearDatabasePage` referans denetimi: Y-67 ile.
+4. `.archive/-A`, `.load`, zipfile, percentile, bytecode, fossildelta, vtablog/vfslog/vfsstat, btreeinfo, RBU, expert, vec1: özellik gelince.
+
+# Tur 5 (R75, btree/pager: sayfa modeli, tembel hücre, OP_JournalMode)
+
+Dal `trunk-denetim`, başlangıç 74a96045, referans C 01d2ef3c. Commitler: bb93739e, bff01275, 200894ff, 71b3cf87 (+ bu not).
+
+## Yapılanlar
+
+| # | konu | C karar noktası | sonuç | commit |
+|---|---|---|---|---|
+| 3 | OP_JournalMode yoklaması kaldırıldı (`transition_journal_mode`, `apply_journal_mode_on_slot`, `Pager.header_probed_once`) | vdbe.c:8392 OP_JournalMode dosyayı okumaz; WAL kipi yalnız `lockBtree` (btree.c:3371-3386) öğrenir; `journal_mode` pragma bayrağı `NeedSchema` (tool/mkpragmatab.tcl:186), yani hazırlık şemayı okur | dbpagefault 148/148 kaldı; journal*/pager*/pragma*/wal* d31'le aynı; CLI WAL açılış denemeleri C ile aynı | bb93739e |
+| 1 | `clearDatabasePage` referans denetimi geri kondu | btree.c:10320 `(openFlags&BTREE_SINGLE)==0 && PagerPageRefcount != 1+(pgno==1)`; `sqlite3BtreeDropTable` (10447) önce `sqlite3BtreeClearTable` (10385) çağırır, o da `saveAllCursors` ile açık imleçlerin sayfalarını bırakır | Sahte CORRUPT'un kökü denetim değil, port'un OP_Destroy'unda `saveAllCursors`'un olmamasıydı (FK düşürme programının imleci sayfa 3'te ikinci başvuruyu tutuyordu). `OP_Destroy` artık `save_db_cursors` çağırıyor. dc.sql `ok`, corruptH 9/9 | bff01275 |
+| 2 | corruptC-2.2: `replace_cell` hücre göstergesini `findCell` gibi maskeler, aralık denetimi yok | btree.c:9693 yalnız `idx>=nCell`; `findCell` = `aData + (maskPage & get2byteAligned(..))`; aralık denetimi yalnız `PRAGMA cell_size_check` altında `btreeCellSizeCheck`'te (btree.c:2208) | UPDATE geçer, integrity_check çıktısı ve veritabanı baytları C ile aynı; corruptC 99676/99676 | 200894ff |
+
+Testler: `tests/trunk_denetim.rs` `drop_table_with_open_cursor_passes_clear_database_page_check`, `replace_through_wrapped_cell_pointer_like_c` (71b3cf87).
+
+## Y-67 değerlendirmesi (paylaşılan MemPage)
+
+- Port'ta `isInit` paylaşımı kısmen var: `bc_page_is_init`/`bc_mark_page_init` (btcursor.rs, `init_pages` + `pcache_epoch`) C'nin `MemPage.isInit` baytını sayfa önbelleği dönemine bağlı küme olarak tutar. Eksik olan sayfa başına paylaşılan `intKey/leaf/nCell` kopyası: her `PageMeta` imleç başınadır, yazma yolları (`PgKind::decode`) ham bayttan yeniden çözer.
+- `clearDatabasePage` denetimini gerektiren asıl neden (açık imleç sayfası) C'nin `saveAllCursors` akışıyla çözüldü; başka pin (`read_scans`, `wr_roots`) bu denetime girmiyor (dc.sql, delete*/drop*/fkey* sonuçları aşağıda).
+- `moveToRoot`'taki canlı bayrak okuması (c44215aa) kalır: imlecin kendi `PageMeta`'sını sayfanın o anki bayt değeriyle tazeler. C ile ayrım yalnız sayfa baytlarının `btreeInitPage`/`pageReinit` olmadan değişmesinde (sqlite_dbpage UPDATE gibi) görünür; C orada eski `intKey`'i kullanır, port yeni baytı. Tam model (pcache ek alanında paylaşılan MemPage) kalan iş.
+- `ParsedPage::parse` (page.rs) yalnız `scan_table` (testlerde), `ptrmap::relocate` ve eski indeks silme yolunda (lib.rs `Step::Parsed`) kalıyor; hepsi hücreleri hevesle çözer ve `raw_cell_offset` ile `off < ptr_end || off >= usable` reddeder. C'de bu denetim yok (findCell maskeler). corrupt*.test dosyalarında bunlar görünür fark üretmiyor; ayrıca `insert.rs` eski yollarında (satır ~104-119, ~1158-1183, ~1367, ~1651) benzer aralık denetimleri var. Kapsamlı lazy-cell portu için sonraki adım: bu fonksiyonları `bc_find_cell` (maskeli) üzerine kurmak.
+
+## Bulgu (kapsam dışı): pager1-44.3
+
+d31'de de düşüyor (`[31 16]`, C `[31 31]`). Neden: `PRAGMA max_page_count` sınırı core'da `slot.max_page_count` olarak tutuluyor ve her yazma deyiminde pager'a itilip sonra sıfırlanıyor (`with_write_host`, vdbe_host.rs:3018-3039); C'de `Pager.mxPgno` pager'da kalıcıdır ve `pager_playback` (pager.c:2990) ile `pagerPagecount` (pager.c:3391) onu yukarı çeker. ROLLBACK sonrası bu yükseltme slot'a yansımıyor. Düzeltme: `mxPgno`'yu pager'a taşımak (slot alanını kaldırmak; VACUUM'da pager değişimi dikkate alınmalı).
+
+## Kalan
+
+1. Tam paylaşılan MemPage modeli (yukarıda), `ParsedPage` ve eski `raw_cell_offset` yollarının `bc_find_cell` maskesine geçirilmesi.
+2. pager1-44.3 (mxPgno taşıma).
+
+# Tur 6 (R78, btree/pager)
+
+Dal `trunk-denetim`, başlangıç d299f51b.
+
+| konu | C karar noktası | sonuç | commit |
+|---|---|---|---|
+| mallocH-5.transient.0 (kök: R71 732873f7, k3 40/40 -> k4 39/40) | build.c:5482-5504 `sqlite3OpenTempDatabase`: `sqlite3BtreeOpen` hatası `sqlite3OomFault` + `return 1`; pragma.c:471 ve vacuum.c:131 kodüretimi keser | prepare-first TEMP'i üretecin içinde açıp sonucu atıyordu; `Host::note_temp_opened` artık rc döner, prepare "out of memory" ile biter. malloc*, vacuum, pragma, attach geçiyor | 6ae60dfd |
+| thread3 1/3 (kök: R65 c0294ea8 süreç VFS kaydı) | os.c:373-456 `vfsList` süreçte bir kez tohumlanır | her `SqliteTestHost` listeyi boşaltıp yeniden tohumluyordu; worker iş parçacığı listeyi boşaltınca öbür iş parçacığında `vfs_find(None)==None` -> MISUSE. Worker artık tohumlamaz (`new_worker_shared`). thread3 3/3 x4 | 94a21c6f |
+| pager1-44.3 | pager.c:3929, 5140, 2990, 3391 | `mxPgno` pager'da kalıcı; `DbSlot.max_page_count` ve `with_write_host` itme/sıfırlama silindi | (mxPgno commit) |
+| phase1_tcl_handle_lifecycle dalgalanması | sqlite3PendingByte süreç geneli | dosya içi `RwLock`; 10 koşu art arda 10/10 | (test commit) |
+
+Doğrulama: pager1 1372/1372, pager*, pragma*, attach*, vacuum*, savepoint*, wal*, journal*, trans*, backup*, malloc* geçiyor; memdb1-830 d31'de de düşüyordu; capi3/capi3c d31 ile aynı; corrupt*, btree*, ioerr* d31'le aynı. `cargo test -p sqliters-btree -p sqliters-pager`, `--test trunk_denetim` geçti.
+
+Kalan: Y-67 (paylaşılan MemPage, `ParsedPage::parse`/`raw_cell_offset`/`insert.rs` eski yolların `bc_find_cell` maskesine geçirilmesi) bu turda yapılmadı.

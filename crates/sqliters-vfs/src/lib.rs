@@ -74,6 +74,8 @@ mod sys {
 
 pub use sqliters_types::prng;
 pub mod shm;
+mod registry;
+pub use registry::{vfs_find, vfs_list, vfs_register, vfs_replace, vfs_unregister};
 
 #[cfg(unix)]
 pub use sys::syscall::{
@@ -86,6 +88,8 @@ mod fetch;
 /// `ext/misc/appendvfs.c`
 #[cfg(feature = "appendvfs")]
 pub mod appendvfs;
+#[cfg(feature = "cksumvfs")]
+pub mod cksumvfs;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -121,6 +125,10 @@ pub const IOCAP_SAFE_APPEND: u32 = 0x0000_0200;
 pub const IOCAP_SEQUENTIAL: u32 = 0x0000_0400;
 /// Device characteristic bit indicating power-safe overwrites (`SQLITE_IOCAP_POWERSAFE_OVERWRITE`).
 pub const IOCAP_POWERSAFE_OVERWRITE: u32 = 0x0000_1000;
+/// `SQLITE_IOCAP_SUBPAGE_READ`: a read of less than a page is fine (`sqlite3PagerDirectReadOk`).
+pub const IOCAP_SUBPAGE_READ: u32 = 0x0000_8000;
+/// `SQLITE_IOCAP_IMMUTABLE`: the file cannot change while open.
+pub const IOCAP_IMMUTABLE: u32 = 0x0000_2000;
 /// Device characteristic bit for files that cannot be unlinked while open.
 pub const IOCAP_UNDELETABLE_WHEN_OPEN: u32 = 0x0000_0800;
 
@@ -4233,8 +4241,9 @@ impl VfsFile for OsFile {
     }
 
     fn device_characteristics(&self) -> u32 {
-        // (unixDeviceCharacteristics: SQLITE_IOCAP_POWERSAFE_OVERWRITE while UNIXFILE_PSOW is set)
-        if self.psow.load(AtomicOrdering::Relaxed) { IOCAP_POWERSAFE_OVERWRITE } else { 0 }
+        // (setDeviceCharacteristics, os_unix.c:4387-4391: SQLITE_IOCAP_POWERSAFE_OVERWRITE while
+        // UNIXFILE_PSOW is set, and SQLITE_IOCAP_SUBPAGE_READ)
+        IOCAP_SUBPAGE_READ | if self.psow.load(AtomicOrdering::Relaxed) { IOCAP_POWERSAFE_OVERWRITE } else { 0 }
     }
 }
 
@@ -4676,13 +4685,39 @@ impl Vfs for OsVfs {
                 {
                     // Fallback to read-only for existing non-exclusive database opens (`unixOpen` in `os_unix.c:6692`).
                     readonly = true;
-                    let mut ro = OpenOptions::new();
-                    ro.read(true);
+                    // (os_unix.c:6730 "pReadonly = findReusableFd(zName, flags)": the read-only
+                    // retry reuses a parked read-only descriptor of the same inode)
                     #[cfg(unix)]
-                    let reopened = sys::unix::robust_open(&ro, &target_path);
+                    let mut parked = None;
+                    #[cfg(unix)]
+                    if reusable_db_fd && let Ok(meta) = fs::metadata(&target_path) {
+                        use std::os::unix::fs::MetadataExt;
+                        let key = (meta.dev(), meta.ino());
+                        let info = lookup_inode_info(key);
+                        if let Ok(mut guard) = info.lock()
+                            && guard.lock_geometry == Some(self.lock_geometry)
+                            && fs::symlink_metadata(&target_path)
+                                .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == key)
+                        {
+                            parked = guard.take_reusable_db_fd(true);
+                        }
+                    }
+                    #[cfg(unix)]
+                    if let Some(f) = parked {
+                        f
+                    } else {
+                        let mut ro = OpenOptions::new();
+                        ro.read(true);
+                        sys::unix::robust_open(&ro, &target_path)
+                            .map_err(|error| native_open_error(error, Some(&target_path)))?
+                    }
                     #[cfg(not(unix))]
-                    let reopened = ro.open(&target_path);
-                    reopened.map_err(|error| native_open_error(error, Some(&target_path)))?
+                    {
+                        let mut ro = OpenOptions::new();
+                        ro.read(true);
+                        ro.open(&target_path)
+                            .map_err(|error| native_open_error(error, Some(&target_path)))?
+                    }
                 }
                 Err(error) => return Err(native_open_error(error, Some(&target_path))),
             }

@@ -133,6 +133,23 @@ fn int64(v: Option<&Value>) -> i64 {
     v.map_or(0, Value::to_integer_lossy)
 }
 
+/// `sqlite3_value_numeric_type(v)==SQLITE_INTEGER ? sqlite3_value_int64(v) : 0` (the value gets
+/// numeric affinity first, so `'2'` is the integer 2 but `'2abc'`, `'3e0'` and `2.0` are not).
+fn numeric_integer(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Integer(i)) => *i,
+        Some(Value::Text(s)) => match sqliters_types::parse_numeric_text(s) {
+            Some(Value::Integer(i)) => i,
+            _ => 0,
+        },
+        Some(Value::RawText(b)) => match sqliters_types::parse_numeric_text(&String::from_utf8_lossy(b)) {
+            Some(Value::Integer(i)) => i,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
 impl VirtualTable for DbpageTable {
     /// `dbpageBestIndex()`
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
@@ -309,7 +326,9 @@ impl VirtualCursor for DbpageCursor {
         self.sz_page = sz_page;
         self.mx_pgno = last_page;
         if idx_num & 1 != 0 {
-            let i_pg = int64(args.get((idx_num >> 1) as usize));
+            // dbpage.c:262-267 (trunk 8f524bd): only an INTEGER, or text that converts to one
+            // without loss, names a page; anything else is page 0.
+            let i_pg = numeric_integer(args.get((idx_num >> 1) as usize));
             if i_pg < 1 || i_pg > i64::from(self.mx_pgno) {
                 self.pgno = 1;
                 self.mx_pgno = 0;

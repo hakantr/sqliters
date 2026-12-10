@@ -338,39 +338,6 @@ impl AuthorizerSlot {
         Ok(res)
     }
 
-    /// Invokes the authorizer callback for a column read (`sqlite3AuthReadCol` in `auth.c:104-125`).
-    pub fn check_read(
-        &mut self,
-        table_name: &str,
-        column_name: &str,
-        db_name: &str,
-        has_attached_or_non_main: bool,
-        auth_context: Option<&str>,
-    ) -> Result<AuthorizerResult> {
-        let Some(res) = self.run(
-            None,
-            AuthorizerAction::Read,
-            Some(table_name),
-            Some(column_name),
-            Some(db_name),
-            auth_context,
-        ) else {
-            return Ok(AuthorizerResult::Ok);
-        };
-        let res = res?;
-        if res == AuthorizerResult::Deny {
-            let target = if has_attached_or_non_main {
-                format!("{db_name}.{table_name}.{column_name}")
-            } else {
-                format!("{table_name}.{column_name}")
-            };
-            return Err(SqliteError::new(
-                ErrorCode::Auth,
-                format!("access to {target} is prohibited"),
-            ));
-        }
-        Ok(res)
-    }
 }
 
 /// Runs a scoped authorizer on the connection `session` lends it (`db->xAuth`, auth.c:228).

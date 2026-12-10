@@ -599,15 +599,15 @@ impl Backup {
                             && !dst_bt.pager().is_wal_mode()
                         {
                             dst_bt.pager_mut().invalidate_header_loaded();
-                            dst_slot.schema = Schema::default();
+                            dst_slot.replace_schema(Schema::default());
                         } else {
                             match Schema::load_for_schema(dst_bt, Some(&slot_name)) {
                                 Ok(mut fresh) => {
                                     fresh.rebind_collations(&dst_inner.collations);
-                                    dst_slot.schema = fresh;
+                                    dst_slot.replace_schema(fresh);
                                 }
                                 Err(_) => {
-                                    dst_slot.schema = Schema::default();
+                                    dst_slot.replace_schema(Schema::default());
                                 }
                             }
                         }

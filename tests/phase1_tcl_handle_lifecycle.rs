@@ -18,6 +18,20 @@ use sqliters_types::{LockGeometry, Value};
 
 static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
+/// `sqlite3PendingByte` is process-wide in C (one testfixture interpreter) and here too: a test
+/// that moves it (`sqlite3_test_control_pending_byte`) must not overlap a test that opens a
+/// database. Tests that only use databases hold the shared guard, the one that moves the byte
+/// holds the exclusive one.
+static PENDING_BYTE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn pending_byte_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    PENDING_BYTE.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn pending_byte_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
+    PENDING_BYTE.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct TempTestDir {
     path: PathBuf,
 }
@@ -65,6 +79,7 @@ fn assert_tcl_script_passes(name: &str, script: &str, expected_subtests: usize) 
 
 #[test]
 fn prepare_v1_v2_utf8_tail_and_unstepped_handle_semantics() {
+    let _pending = pending_byte_shared();
     let script = r#"
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
@@ -174,6 +189,7 @@ finish_test
 
 #[test]
 fn prepare_v1_vs_v2_schema_change_and_autoreset_lifecycle() {
+    let _pending = pending_byte_shared();
     let script = r#"
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
@@ -262,6 +278,7 @@ finish_test
 
 #[test]
 fn lock6_and_lock7_real_statement_shared_lock_and_write_to_read_downgrade() {
+    let _pending = pending_byte_shared();
     let script = r#"
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
@@ -372,6 +389,7 @@ finish_test
 
 #[test]
 fn streaming_db_eval_reentrancy_locks_and_control_flow_cleanup() {
+    let _pending = pending_byte_shared();
     let script = r#"
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
@@ -494,6 +512,7 @@ finish_test
 
 #[test]
 fn db_close_busy_preserves_intact_handle_and_rename_delete_hook_semantics() {
+    let _pending = pending_byte_shared();
     let script = r#"
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
@@ -624,6 +643,7 @@ finish_test
 
 #[test]
 fn db_transaction_tcl10_nested_savepoints_control_flow_and_busy_commit_rollback() {
+    let _pending = pending_byte_shared();
     let script = r#"
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
@@ -845,6 +865,7 @@ finish_test
 
 #[test]
 fn testfixture_1024_page_size_vs_production_4096_and_pending_byte_controls() {
+    let _pending = pending_byte_exclusive();
     let tmp = TempTestDir::new("pagesize_pbyte");
 
     // 1. Production `Connection::open` defaults to 4096-byte pages + 1 GiB pending byte.
@@ -947,6 +968,7 @@ finish_test
 
 #[test]
 fn explicit_capability_table_and_zero_subtest_guard() {
+    let _pending = pending_byte_shared();
     // 1. Direct Rust API audit of Phase 1.1 + Phase 1.2 capabilities.
     assert_eq!(phase1_capability("autoreset"), Some(true));
     assert_eq!(phase1_capability("foreignkey"), Some(true));
@@ -1066,6 +1088,7 @@ finish_test
 #[test]
 #[should_panic(expected = "Zero subtests executed")]
 fn run_test_script_panics_when_zero_subtests_execute() {
+    let _pending = pending_byte_shared();
     run_test_script(
         "p1e_zero_panic",
         r#"
@@ -1219,6 +1242,7 @@ int main(int argc, char **argv) {
 
     #[test]
     fn schema_free_prepare_and_open_succeed_under_c_sqlite_exclusive_lock_at_64k() {
+        let _pending = super::pending_byte_shared();
         let tmp = TempTestDir::new("c_excl");
         let db_path = tmp.path().join("test.db");
 

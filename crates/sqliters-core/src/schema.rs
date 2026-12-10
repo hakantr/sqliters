@@ -18,7 +18,7 @@ use sqliters_syntax::{
 };
 use sqliters_types::{
     Collation, CustomCollation, ErrorCode, KeySortOrder, Pgno, Result,
-    SqliteError, TypeAffinity, Value, decode_record_with_encoding, encode_record_with_encoding,
+    SqliteError, TypeAffinity, Value, decode_record_with_encoding,
 };
 
 use crate::execution_context::CollationRegistry;
@@ -115,30 +115,6 @@ impl ColumnSchema {
                 .map(CustomCollation::unbound),
         }
     }
-    /// Estimates column width (`pCol->szEst` in `sqlite/src/build.c:1559-1775`), where 1 unit = 4 bytes.
-    pub fn estimated_width(&self) -> u32 {
-        let trimmed = self.type_name.trim();
-        if trimmed.is_empty() {
-            return 1;
-        }
-        if matches!(self.affinity, TypeAffinity::Text | TypeAffinity::Blob) {
-            let upper = trimmed.to_ascii_uppercase();
-            if let Some(pos) = upper.find("CHAR").or_else(|| upper.find("BLOB")) {
-                let tail = &upper[pos + 4..];
-                if let Some(dpos) = tail.find(|c: char| c.is_ascii_digit()) {
-                    let digits: String = tail[dpos..]
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect();
-                    if let Ok(v) = digits.parse::<u32>() {
-                        return (v / 4 + 1).clamp(1, 255);
-                    }
-                }
-            }
-            return 5;
-        }
-        1
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -162,13 +138,6 @@ pub enum TableRowKey {
 }
 
 impl TableRowKey {
-    #[inline]
-    pub fn rowid_or_zero(&self) -> i64 {
-        match self {
-            Self::Rowid(r) => *r,
-            Self::WithoutRowidPk(_) => 0,
-        }
-    }
 }
 
 /// Table-level `sqlite_stat1` statistics (`pTable->nRowLogEst`, `pTable->szTabRow`, `TF_HasStat1`).
@@ -235,80 +204,6 @@ pub fn sqlite_log_est(mut x: u64) -> i16 {
         x >>= i as u32;
     }
     A[(x & 7) as usize] + y - 10
-}
-
-/// Log-space addition `10 * log2(2^(a/10) + 2^(b/10))` matching `sqlite3LogEstAdd` (`sqlite/src/util.c:2055-2076`).
-pub fn sqlite_log_est_add(a: i16, b: i16) -> i16 {
-    const X: [u8; 32] = [
-        10, 10, 9, 9, 8, 8, 7, 7, 7, 6, 6, 6, 5, 5, 5, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2,
-        2, 2,
-    ];
-    if a >= b {
-        if a > b + 49 {
-            return a;
-        }
-        if a > b + 31 {
-            return a + 1;
-        }
-        a + i16::from(X[(a - b) as usize])
-    } else {
-        if b > a + 49 {
-            return b;
-        }
-        if b > a + 31 {
-            return b + 1;
-        }
-        b + i16::from(X[(b - a) as usize])
-    }
-}
-
-/// Converts a `LogEst` back to an integer estimate (`sqlite3LogEstToInt` in `sqlite/src/util.c:2102-2115`).
-pub fn sqlite_log_est_to_int(mut x: i16) -> u64 {
-    let mut n = i64::from(x % 10);
-    x /= 10;
-    if n >= 5 {
-        n -= 2;
-    } else if n >= 1 {
-        n -= 1;
-    }
-    if x > 60 {
-        return i64::MAX as u64;
-    }
-    if x >= 3 {
-        ((n + 8) as u64) << ((x - 3) as u32)
-    } else {
-        ((n + 8) as u64) >> ((3 - x) as u32)
-    }
-}
-
-/// Builds default `aiRowLogEst` for an index without `sqlite_stat1` (`sqlite3DefaultRowEst` in `sqlite/src/build.c:4632-4670`).
-pub fn default_index_row_log_est(
-    table_row_log_est: i16,
-    n_key_col: usize,
-    unique: bool,
-    is_partial: bool,
-) -> Vec<i16> {
-    const A_VAL: [i16; 5] = [33, 32, 30, 28, 26];
-    let mut a = vec![0i16; n_key_col + 1];
-    let mut x = table_row_log_est;
-    if x < 99 {
-        x = 99;
-    }
-    if is_partial {
-        x -= 10;
-    }
-    a[0] = x;
-    for i in 1..=n_key_col {
-        if i <= 5 {
-            a[i] = A_VAL[i - 1];
-        } else {
-            a[i] = 23;
-        }
-    }
-    if unique && n_key_col > 0 {
-        a[n_key_col] = 0;
-    }
-    a
 }
 
 /// Decodes a `sqlite_stat1.stat` string matching `decodeIntArray` (`sqlite/src/analyze.c:1520-1580`).
@@ -480,15 +375,6 @@ impl TableSchema {
         }
     }
 
-    /// Whether any column has REAL affinity (C stores integral values of such columns as
-    /// integers in some statements and converts them back when the column is read).
-    #[inline]
-    pub fn has_real_col(&self) -> bool {
-        self.columns
-            .iter()
-            .any(|c| c.affinity == TypeAffinity::Real)
-    }
-
     /// Built-in descriptor for `sqlite_schema` / `sqlite_master` stored on root page 1.
     pub fn sqlite_schema_table() -> Self {
         let mk_col = |name: &str, ty: &str, aff: TypeAffinity| ColumnSchema {
@@ -535,56 +421,11 @@ impl TableSchema {
         }
     }
 
-    pub fn default_sz_tab_row(&self) -> i16 {
-        let mut w_table: u64 = self
-            .columns
-            .iter()
-            .map(|c| u64::from(c.estimated_width()))
-            .sum();
-        if self.rowid_alias_col.is_none() && !self.without_rowid {
-            w_table += 1;
-        }
-        sqlite_log_est(w_table.max(1) * 4)
-    }
-
-    pub fn effective_sz_tab_row(&self) -> i16 {
-        self.stat1
-            .sz_tab_row
-            .unwrap_or_else(|| self.default_sz_tab_row())
-    }
-
     pub fn find_column(&self, name: &str) -> Option<(usize, &ColumnSchema)> {
         self.columns
             .iter()
             .enumerate()
             .find(|(_, c)| c.name.eq_ignore_ascii_case(name))
-    }
-
-    /// Returns `true` if `name` refers to the implicit B+Tree rowid (`rowid`, `_rowid_`, or `oid`)
-    /// and is NOT shadowed by an explicit user column of the same name.
-    pub fn is_implicit_rowid_name(&self, name: &str) -> bool {
-        if self.without_rowid || self.find_column(name).is_some() {
-            return false;
-        }
-        name.eq_ignore_ascii_case("rowid")
-            || name.eq_ignore_ascii_case("_rowid_")
-            || name.eq_ignore_ascii_case("oid")
-    }
-
-    /// Key sort orders of the primary Index B-Tree (`nKeyField == without_rowid_pk_cols.len()`) for `WITHOUT ROWID`.
-    pub fn without_rowid_pk_orders(&self) -> Vec<KeySortOrder> {
-        self.without_rowid_pk_cols
-            .iter()
-            .map(|ic| ic.sort_order.clone())
-            .collect()
-    }
-
-    /// Extracts the `nPk` primary key values from a full logical table row (`columns.len()`).
-    pub fn extract_without_rowid_pk(&self, logical_vals: &[Value]) -> Vec<Value> {
-        self.without_rowid_pk_cols
-            .iter()
-            .map(|ic| logical_vals[ic.col_idx.expect("PK col has col_idx")].clone())
-            .collect()
     }
 
     /// Maps a 0-based logical table column index (`col_idx`) to its physical record slot in
@@ -665,57 +506,7 @@ pub struct IndexSchema {
 }
 
 impl IndexSchema {
-    pub fn effective_row_log_est(&self, tbl: &TableSchema) -> Vec<i16> {
-        if let Some(ref s) = self.stat1
-            && s.has_stat1
-            && s.row_log_est.len() > self.columns.len()
-        {
-            return s.row_log_est.clone();
-        }
-        default_index_row_log_est(
-            tbl.stat1.n_row_log_est,
-            self.columns.len(),
-            self.unique,
-            self.where_clause.is_some(),
-        )
-    }
 
-    pub fn is_unordered(&self) -> bool {
-        self.stat1.as_ref().is_some_and(|s| s.unordered)
-    }
-
-    pub fn is_no_skip_scan(&self) -> bool {
-        self.stat1.as_ref().is_some_and(|s| s.no_skip_scan)
-    }
-
-    pub fn default_sz_idx_row(&self, tbl: &TableSchema) -> i16 {
-        if self.origin == "pk" && self.table_without_rowid && self.root_pgno == tbl.root_pgno {
-            return tbl.default_sz_tab_row();
-        }
-        let mut w_index: u64 = 0;
-        for ic in self.columns.iter().chain(self.trailing_pk_cols.iter()) {
-            w_index += match ic.col_idx {
-                Some(ci) => tbl
-                    .columns
-                    .get(ci)
-                    .map_or(1, |c| u64::from(c.estimated_width())),
-                None => 1,
-            };
-        }
-        if !self.table_without_rowid {
-            // build.c `estimateIndexWidth` sums over all `nColumn` entries of `aiColumn`: for a
-            // rowid table the last one is the rowid (`x < 0` counts 1).
-            w_index += 1;
-        }
-        sqlite_log_est(w_index.max(1) * 4)
-    }
-
-    pub fn effective_sz_idx_row(&self, tbl: &TableSchema) -> i16 {
-        self.stat1
-            .as_ref()
-            .and_then(|s| s.sz_idx_row)
-            .unwrap_or_else(|| self.default_sz_idx_row(tbl))
-    }
     /// Returns the full `KeySortOrder` slice for the on-disk Index B-Tree record:
     /// - Rowid table index: `[indexed_col_0, ..., indexed_col_{k-1}, trailing_rowid]`
     /// - `WITHOUT ROWID` index: `[indexed_col_0, ..., indexed_col_{k-1}, trailing_pk_cols...]`
@@ -731,51 +522,6 @@ impl IndexSchema {
         orders
     }
 
-    /// Reconstructs the `nPk` primary key tuple of `tbl` from a decoded index record `hit`
-    /// (`[columns..., trailing_pk_cols...]`, or `[pk_cols..., extra_cols...]` when `self.root_pgno == tbl.root_pgno`).
-    pub fn extract_without_rowid_pk_from_hit(
-        &self,
-        tbl: &TableSchema,
-        hit: &[Value],
-    ) -> Vec<Value> {
-        if self.origin == "pk" && self.root_pgno == tbl.root_pgno {
-            let n = tbl.without_rowid_pk_cols.len().min(hit.len());
-            return hit[..n].to_vec();
-        }
-        let mut pk = Vec::with_capacity(tbl.without_rowid_pk_cols.len());
-        for pk_col in &tbl.without_rowid_pk_cols {
-            if let Some(slot) = self.without_rowid_pk_slot_in_index(pk_col) {
-                pk.push(hit.get(slot).cloned().unwrap_or(Value::Null));
-            } else {
-                pk.push(Value::Null);
-            }
-        }
-        pk
-    }
-
-    /// Locates the physical record slot (`[columns..., trailing_pk_cols...]`) in this secondary
-    /// index that stores `pk_col` of its `WITHOUT ROWID` table.
-    pub fn without_rowid_pk_slot_in_index(&self, pk_col: &IndexedColSchema) -> Option<usize> {
-        if let Some(pos) = self.columns.iter().position(|ic| {
-            ic.col_idx == pk_col.col_idx
-                && ic
-                    .sort_order
-                    .collation_name()
-                    .eq_ignore_ascii_case(pk_col.sort_order.collation_name())
-        }) {
-            return Some(pos);
-        }
-        self.trailing_pk_cols
-            .iter()
-            .position(|tc| {
-                tc.col_idx == pk_col.col_idx
-                    && tc
-                        .sort_order
-                        .collation_name()
-                        .eq_ignore_ascii_case(pk_col.sort_order.collation_name())
-            })
-            .map(|tpos| self.columns.len() + tpos)
-    }
 }
 
 /// Pending inline autoindex (`sqlite_autoindex_<table>_<n>`) derived from `CREATE TABLE` constraints.
@@ -879,6 +625,11 @@ thread_local! {
 
 /// True when the last schema load of this thread reached the row callback (C sets
 /// `DBFLAG_EncodingFixed` there, so a load that fails later still fixes the encoding).
+/// Records that `sqlite3InitCallback()` ran for a row of the load now ending.
+pub(crate) fn set_init_callback_ran(ran: bool) {
+    INIT_CALLBACK_RAN.with(|c| c.set(ran));
+}
+
 pub(crate) fn init_callback_ran() -> bool {
     INIT_CALLBACK_RAN.with(std::cell::Cell::get)
 }
@@ -922,33 +673,15 @@ impl Schema {
             .find(|t| t.name.eq_ignore_ascii_case(name))
     }
 
-    pub fn find_user_table_mut(&mut self, name: &str) -> Option<&mut TableSchema> {
-        self.tables
-            .iter_mut()
-            .find(|t| t.name.eq_ignore_ascii_case(name))
-    }
-
     pub fn find_virtual_table(&self, name: &str) -> Option<&VirtualTableDef> {
         self.virtual_tables
             .iter()
             .find(|vt| vt.name.eq_ignore_ascii_case(name))
     }
 
-    pub fn find_virtual_table_mut(&mut self, name: &str) -> Option<&mut VirtualTableDef> {
-        self.virtual_tables
-            .iter_mut()
-            .find(|vt| vt.name.eq_ignore_ascii_case(name))
-    }
-
     pub fn find_view(&self, name: &str) -> Option<&ViewSchema> {
         self.views
             .iter()
-            .find(|v| v.name.eq_ignore_ascii_case(name))
-    }
-
-    pub fn find_view_mut(&mut self, name: &str) -> Option<&mut ViewSchema> {
-        self.views
-            .iter_mut()
             .find(|v| v.name.eq_ignore_ascii_case(name))
     }
 
@@ -982,40 +715,6 @@ impl Schema {
             .find(|tr| tr.is_active() && tr.name.eq_ignore_ascii_case(name))
     }
 
-    pub fn find_trigger_mut(&mut self, name: &str) -> Option<&mut TriggerSchema> {
-        self.triggers
-            .iter_mut()
-            .find(|tr| tr.is_active() && tr.name.eq_ignore_ascii_case(name))
-    }
-
-    pub fn triggers_for_table(&self, table_name: &str) -> Vec<TriggerSchema> {
-        self.triggers
-            .iter()
-            .filter(|tr| {
-                tr.is_active()
-                    && !tr.detached_to_temp
-                    && tr.tbl_name.eq_ignore_ascii_case(table_name)
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Returns all active B-Tree root page numbers (`[1, tables..., indexes...]`) for `PRAGMA integrity_check`.
-    pub fn all_btree_roots(&self) -> Vec<Pgno> {
-        let mut roots = vec![1];
-        for t in &self.tables {
-            if t.root_pgno > 1 {
-                roots.push(t.root_pgno);
-            }
-        }
-        for idx in &self.indexes {
-            if idx.root_pgno > 1 {
-                roots.push(idx.root_pgno);
-            }
-        }
-        roots
-    }
-
     /// Re-binds all custom collation comparators on tables and indexes in this schema against `collations`.
     pub fn rebind_collations(&mut self, collations: &CollationRegistry) {
         let has_custom = collations.get_custom("BINARY").is_some() || self.tables.iter().any(|t| {
@@ -1043,15 +742,6 @@ impl Schema {
         }
     }
 
-    /// Ensures `self` matches the on-disk `schema_cookie` and page presence inside an active read/write transaction.
-    pub fn ensure_fresh_in_tx(&mut self, btree: &mut Btree) -> Result<()> {
-        let cur_cookie = btree.pager().header().schema_cookie;
-        if !self.loaded || self.schema_cookie != cur_cookie {
-            *self = Self::load(btree)?;
-        }
-        Ok(())
-    }
-
     /// Ensures `self` matches the on-disk `schema_cookie` and page presence inside an active
     /// read/write transaction, validating permanent-view `SchemaFixer` constraints against `db_schema_name`.
     pub fn ensure_fresh_in_tx_for_schema(
@@ -1059,9 +749,21 @@ impl Schema {
         btree: &mut Btree,
         db_schema_name: &str,
     ) -> Result<()> {
+        self.ensure_fresh_with_rows(btree, db_schema_name, None)
+    }
+
+    /// [`Self::ensure_fresh_in_tx_for_schema`] building the catalog from the rows a load of
+    /// C's schema read (prepare.c:392), when there are such: the schema table is read once per
+    /// load (one scan, one read transaction), not once for C's schema and once for this one.
+    pub(crate) fn ensure_fresh_with_rows(
+        &mut self,
+        btree: &mut Btree,
+        db_schema_name: &str,
+        pre: Option<&crate::db_set::LoadRows>,
+    ) -> Result<()> {
         let cur_cookie = btree.pager().header().schema_cookie;
         if !self.loaded || self.schema_cookie != cur_cookie {
-            *self = Self::load_for_schema(btree, Some(db_schema_name))?;
+            *self = Self::load_rows(btree, Some(db_schema_name), false, pre)?;
         }
         Ok(())
     }
@@ -1073,8 +775,15 @@ impl Schema {
 
     /// Loads the schema catalog from Page 1 (`sqlite_schema`), validating views against
     /// `db_schema_name` (`sqlite3InitOne` / `sqlite3FixInit` parity).
+    /// [`Self::load_for_schema`] from the rows of a load that read the schema table already.
+    pub(crate) fn load_with_rows(
+        btree: &mut Btree, db_schema_name: Option<&str>, pre: &crate::db_set::LoadRows,
+    ) -> Result<Self> {
+        Self::load_rows(btree, db_schema_name, false, Some(pre))
+    }
+
     pub fn load_for_schema(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
-        Self::load_rows(btree, db_schema_name, false)
+        Self::load_rows(btree, db_schema_name, false, None)
     }
 
     /// The schema read again for `OP_ParseSchema` with a WHERE clause (vdbe.c:7468): C reads
@@ -1083,11 +792,13 @@ impl Schema {
     /// that `CREATE TABLE ... AS SELECT` inserts first (build.c nullRow, sqlite3StartTable)
     /// and updates when the statement ends; a statement run by the SELECT sees it.
     pub fn load_for_parse_schema(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
-        Self::load_rows(btree, db_schema_name, true)
+        Self::load_rows(btree, db_schema_name, true, None)
     }
 
-    fn load_rows(btree: &mut Btree, db_schema_name: Option<&str>, where_selects: bool) -> Result<Self> {
-        let need_read_tx = btree.transaction_state() == sqliters_pager::TransactionState::Open;
+    fn load_rows(
+        btree: &mut Btree, db_schema_name: Option<&str>, where_selects: bool, pre: Option<&crate::db_set::LoadRows>,
+    ) -> Result<Self> {
+        let need_read_tx = pre.is_none() && btree.transaction_state() == sqliters_pager::TransactionState::Open;
         if need_read_tx {
             btree.begin_read()?;
         }
@@ -1116,7 +827,7 @@ impl Schema {
                 c_collation_entries: Vec::new(),
             }))
         } else {
-            Self::load_inner(btree, db_schema_name, where_selects)
+            Self::load_inner(btree, db_schema_name, where_selects, pre)
         });
 
         if need_read_tx {
@@ -1210,7 +921,9 @@ impl Schema {
         Ok(true)
     }
 
-    fn load_inner(btree: &mut Btree, db_schema_name: Option<&str>, where_selects: bool) -> Result<Self> {
+    fn load_inner(
+        btree: &mut Btree, db_schema_name: Option<&str>, where_selects: bool, pre: Option<&crate::db_set::LoadRows>,
+    ) -> Result<Self> {
         INIT_CALLBACK_RAN.with(|c| c.set(false));
         // sqlite3InitOne() first builds the schema table from its CREATE statement, which
         // sqlite3RunParser() rejects above SQLITE_LIMIT_SQL_LENGTH
@@ -1230,7 +943,10 @@ impl Schema {
         }
         let enc = btree.encoding();
         let writable_schema = btree.writable_schema();
-        let raw_rows = scan_table_incremental(btree, 1)?;
+        let raw_rows = match pre {
+            Some(p) => p.raw.clone(),
+            None => scan_table_incremental(btree, 1)?,
+        };
         let mut tables = Vec::new();
         let mut c_collation_entries = Vec::new();
         let mut virtual_tables = Vec::new();
@@ -1505,6 +1221,15 @@ impl Schema {
                                 tbl.schema_rowid = rowid;
                                 tbl.name = name.clone();
                                 tbl.raw_sql = sql_text;
+                                // convertToWithoutRowidTable keeps the PRIMARY KEY index in the
+                                // schema under its automatic name (build.c): an sqlite_schema
+                                // row with that name and an empty sql finds it (prepare.c:185
+                                // sqlite3FindIndex), it is not an orphan.
+                                if tbl.without_rowid && !tbl.without_rowid_pk_autoindex_name.is_empty() {
+                                    linked_index_roots.push(&name, &tbl.without_rowid_pk_autoindex_name, rootpage);
+                                    auto_index_names
+                                        .insert(tbl.without_rowid_pk_autoindex_name.to_ascii_lowercase());
+                                }
                                 for auto in &autos {
                                     let tnum = if tbl.without_rowid && auto.origin == "pk" { rootpage } else { 0 };
                                     linked_index_roots.push(&name, &auto.name, tnum);
@@ -1902,13 +1627,19 @@ impl Schema {
             stat1_rows: Vec::new(),
             c_collation_entries,
         });
-        let _ = schema.reload_stat1(btree);
+        let _ = schema.reload_stat1_with(btree, pre.and_then(|p| p.stat_raw.as_ref()));
         Ok(schema)
     }
 
     /// Reloads `sqlite_stat1` statistics from disk into `self.tables` and `self.indexes`
     /// (`sqlite3AnalysisLoad` / `analysisLoader` in `sqlite/src/analyze.c:1593-1701`).
     pub fn reload_stat1(&mut self, btree: &mut Btree) -> Result<()> {
+        self.reload_stat1_with(btree, None)
+    }
+
+    /// [`Self::reload_stat1`] with the records of the table's scan when a load of C's schema
+    /// made it (analyze.c:1850): `pre` is (root page, payloads), used if the table is that one.
+    fn reload_stat1_with(&mut self, btree: &mut Btree, pre: Option<&(u32, Vec<Vec<u8>>)>) -> Result<()> {
         let stat_tbl_opt = self
             .tables
             .iter()
@@ -1956,6 +1687,9 @@ impl Schema {
                 Ok(keys) => keys,
                 Err(_) => return Ok(()),
             }
+        } else if let Some((root, payloads)) = pre.filter(|(root, _)| *root == stat_tbl.root_pgno) {
+            let _ = root;
+            payloads.clone()
         } else {
             match scan_table_incremental(btree, stat_tbl.root_pgno) {
                 Ok(rows) => rows.into_iter().map(|(_, p)| p).collect(),
@@ -3037,18 +2771,6 @@ pub fn rebind_table_collations(tbl: &mut TableSchema, collations: &CollationRegi
     }
 }
 
-pub fn rebind_pending_autoindex_collations(
-    auto: &mut PendingAutoIndex,
-    collations: &CollationRegistry,
-) {
-    for ic in &mut auto.columns {
-        rebind_indexed_col_collation(ic, collations);
-    }
-    for ic in &mut auto.trailing_pk_cols {
-        rebind_indexed_col_collation(ic, collations);
-    }
-}
-
 pub fn rebind_index_collations(idx: &mut IndexSchema, collations: &CollationRegistry) {
     for ic in &mut idx.columns {
         rebind_indexed_col_collation(ic, collations);
@@ -3068,88 +2790,9 @@ pub fn rebind_index_collations(idx: &mut IndexSchema, collations: &CollationRegi
     }
 }
 
-pub fn validate_table_collations(
-    tbl: &TableSchema,
-    autos: &[PendingAutoIndex],
-    collations: &CollationRegistry,
-) -> Result<()> {
-    for col in &tbl.columns {
-        if let Some(ref cname) = col.custom_collation
-            && !collations.has_collation(cname)
-        {
-            return Err(SqliteError::with_extended(
-                sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
-                format!("no such collation sequence: {cname}"),
-            ));
-        }
-    }
-    for ic in &tbl.without_rowid_pk_cols {
-        if let Some(ref cc) = ic.sort_order.custom_collation
-            && !collations.has_collation(&cc.name)
-        {
-            return Err(SqliteError::with_extended(
-                sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
-                format!("no such collation sequence: {}", cc.name),
-            ));
-        }
-    }
-    for auto in autos {
-        for ic in auto.columns.iter().chain(auto.trailing_pk_cols.iter()) {
-            if let Some(ref cc) = ic.sort_order.custom_collation
-                && !collations.has_collation(&cc.name)
-            {
-                return Err(SqliteError::with_extended(
-                    sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
-                    format!("no such collation sequence: {}", cc.name),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_index_collations(idx: &IndexSchema, collations: &CollationRegistry) -> Result<()> {
-    for ic in idx.columns.iter().chain(idx.trailing_pk_cols.iter()) {
-        if let Some(ref cc) = ic.sort_order.custom_collation
-            && !collations.has_collation(&cc.name)
-        {
-            return Err(SqliteError::with_extended(
-                sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
-                format!("no such collation sequence: {}", cc.name),
-            ));
-        }
-    }
-    Ok(())
-}
-
 // ============================================================================
 // Mutating `sqlite_schema` on Page 1 & Bumping `schema_cookie`
 // ============================================================================
-
-pub fn insert_schema_entry(
-    btree: &mut Btree,
-    obj_type: &str,
-    name: &str,
-    tbl_name: &str,
-    rootpage: Pgno,
-    sql: Option<&str>,
-) -> Result<i64> {
-    let enc = btree.encoding();
-    let rowid = btree.next_rowid(1)?;
-    let rec = encode_record_with_encoding(
-        &[
-            Value::Text(obj_type.to_owned()),
-            Value::Text(name.to_owned()),
-            Value::Text(tbl_name.to_owned()),
-            Value::Integer(i64::from(rootpage)),
-            sql.map_or(Value::Null, |s| Value::Text(s.to_owned())),
-        ],
-        enc,
-    );
-    btree.insert_table(1, rowid, &rec)?;
-    bump_schema_cookie(btree)?;
-    Ok(rowid)
-}
 
 /// `strHash` of `hash.c`: case-insensitive Knuth multiplicative hash of a schema object name.
 fn c_str_hash(key: &str) -> u32 {
@@ -3259,77 +2902,6 @@ pub(crate) fn c_hash_iteration_order(keys: &[&str]) -> Vec<usize> {
         elem = elems[elem].next;
     }
     out
-}
-
-/// The placeholder row `sqlite3StartTable` writes for a table being created (`OP_Blob 6
-/// nullRow`: a record of five NULLs); [`update_schema_entry`] replaces it with the real row.
-/// Does not touch the schema cookie.
-pub fn insert_schema_placeholder(btree: &mut Btree) -> Result<i64> {
-    let rowid = btree.next_rowid(1)?;
-    btree.insert_table(1, rowid, &[6, 0, 0, 0, 0, 0])?;
-    Ok(rowid)
-}
-
-/// [`insert_schema_entry`] the way C writes the row of a view or virtual table: the placeholder
-/// of `sqlite3StartTable` first, then the real row over it (`sqlite3EndTable` /
-/// `sqlite3VtabFinishParse`).
-pub fn insert_schema_entry_over_placeholder(
-    btree: &mut Btree,
-    obj_type: &str,
-    name: &str,
-    tbl_name: &str,
-    rootpage: Pgno,
-    sql: Option<&str>,
-) -> Result<i64> {
-    let rowid = insert_schema_placeholder(btree)?;
-    update_schema_entry(btree, rowid, obj_type, name, tbl_name, rootpage, sql)?;
-    Ok(rowid)
-}
-
-pub fn update_schema_entry(
-    btree: &mut Btree,
-    schema_rowid: i64,
-    obj_type: &str,
-    name: &str,
-    tbl_name: &str,
-    rootpage: Pgno,
-    sql: Option<&str>,
-) -> Result<()> {
-    let enc = btree.encoding();
-    let rec = encode_record_with_encoding(
-        &[
-            Value::Text(obj_type.to_owned()),
-            Value::Text(name.to_owned()),
-            Value::Text(tbl_name.to_owned()),
-            Value::Integer(i64::from(rootpage)),
-            sql.map_or(Value::Null, |s| Value::Text(s.to_owned())),
-        ],
-        enc,
-    );
-    btree.insert_table(1, schema_rowid, &rec)?;
-    bump_schema_cookie(btree)
-}
-
-/// Deletes a catalogue row without changing the schema cookie (the caller changes it where C
-/// codes its `OP_SetCookie`).
-pub fn delete_schema_row(btree: &mut Btree, schema_rowid: i64) -> Result<()> {
-    btree.delete_table(1, schema_rowid)?;
-    Ok(())
-}
-
-pub fn delete_schema_entry(btree: &mut Btree, schema_rowid: i64) -> Result<()> {
-    btree.delete_table(1, schema_rowid)?;
-    bump_schema_cookie(btree)
-}
-
-pub fn bump_schema_cookie(btree: &mut Btree) -> Result<()> {
-    btree.change_schema_cookie()?;
-    let format = btree.pager().new_file_format();
-    let hdr = btree.pager_mut().header_mut()?;
-    // The first schema row of a database is a table, view or virtual table: this is where C
-    // records the schema format and the text encoding in the header (`sqlite3StartTable`).
-    hdr.set_file_format_for_first_table(format);
-    Ok(())
 }
 
 /// Scans all `(rowid, payload)` entries of a Table B+Tree using an incremental `BtreeCursor`,

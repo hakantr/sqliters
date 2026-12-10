@@ -139,9 +139,6 @@ pub fn sqlite3_finish_coding(p: &mut Parse) {
 /// finished program out of the Parse.
 pub fn sqlite3_vdbe_make_ready(p: &mut Parse) -> Program {
     crate::trigger::finish_sub_programs(p);
-    let unconditional = p.pending_expmask.take();
-    p.v.expmask |= unconditional;
-    p.v.smimask &= !unconditional;
     let mut v = std::mem::take(&mut p.v);
     // sqlite3VdbeSetSql(): p->prepFlags
     v.prep_flags = p.prep_flags;
@@ -155,6 +152,7 @@ pub fn sqlite3_vdbe_make_ready(p: &mut Parse) -> Program {
         omit_stmt_jrnl_disabled: p.db.optimization_disabled(SQLITE_OmitStmtJrnl),
         explain: p.explain,
         p_vlist: std::mem::take(&mut p.p_v_list),
+        var_rep: std::mem::take(&mut *p.var_rep.borrow_mut()),
     })
 }
 
@@ -233,11 +231,23 @@ pub fn sqlite3_code_verify_schema(p: &mut Parse, i_db: i32) {
 /// `sqlite3OpenTempDatabase(pParse)`: make sure the TEMP database is open and available for
 /// use. C opens the btree while the statement is prepared (not under EXPLAIN; a nested parse
 /// clears `explain`); the core is told so that it opens its temp database as well.
-pub fn sqlite3_open_temp_database(p: &mut Parse) {
+///
+/// build.c:5482-5504: when `sqlite3BtreeOpen()` fails (always an allocation: the assert says
+/// `rc==SQLITE_NOMEM`) C calls `sqlite3OomFault(db)` and returns 1; `aDb[1].pBt` stays unset
+/// and the prepare ends with `SQLITE_NOMEM` (prepare.c: `if( db->mallocFailed ) rc = NOMEM`).
+pub fn sqlite3_open_temp_database(p: &mut Parse) -> i32 {
     if p.db.a_db.len() > 1 && !p.db.a_db[1].has_bt && p.explain == 0 && !p.is_nested_trigger {
+        let rc = p.db.host.note_temp_opened();
+        if rc != SQLITE_OK {
+            // sqlite3OomFault(db)
+            p.n_err += 1;
+            p.z_err_msg = Some("out of memory".to_owned());
+            p.rc = rc;
+            return 1;
+        }
         p.db.a_db[1].has_bt = true;
-        p.db.host.note_temp_opened();
     }
+    0
 }
 
 /// `sqlite3BeginWriteOperation(pParse, setStatement, iDb)`: generate VDBE code that prepares

@@ -1885,6 +1885,10 @@ fn expr_node_is_constant_or_group_by(p: &mut Parse, w: &mut Walker, e: ExprId) -
 /// be BINARY assumes that no other collating sequence will have a finer-grained grouping than
 /// BINARY. In other words (A=B COLLATE binary) implies A=B in every other collating sequence.
 pub fn sqlite3_expr_is_constant_or_group_by(p: &mut Parse, e: ExprId, group_by: ExprListId) -> i32 {
+    // expr.c:3027 (trunk 775f787): "The sequel depends on a valid AST"
+    if p.n_err != 0 {
+        return 0;
+    }
     let mut w = Walker {
         e_code: 1,
         x_expr_callback: Some(expr_node_is_constant_or_group_by),
@@ -2010,15 +2014,20 @@ pub fn sqlite3_expr_is_integer(p: &mut Parse, mut e: ExprId, mut use_parse: bool
                 break;
             }
             let i_var = x.i_column as i32;
-            p.v.reprepare_on_bind_with_selectivity(i_var, b_rsi);
-            // The selectivity estimate reads the original type, without affinity.
-            if b_rsi
-                && let Some(sqliters_types::Value::Integer(value)) = p.db.host.bound_value(i_var as usize)
-                && value >= 0
+            // pVal = sqlite3VdbeGetBoundValue(pParse->pReprepare, p->iColumn, SQLITE_AFF_BLOB)
+            let mut rc = None;
+            let mut b_rsi = i32::from(b_rsi);
+            if let Some(sqliters_types::Value::Integer(vv)) = p.db.host.bound_value(i_var as usize)
+                && (0..=0x7fff_ffff).contains(&vv)
             {
-                return i32::try_from(value).ok();
+                rc = Some(vv as i32);
+                // "if( bRSI && vv<=1 ) bRSI = 2;" (expr.c:3274)
+                if b_rsi != 0 && vv <= 1 {
+                    b_rsi = 2;
+                }
             }
-            return None;
+            p.reprepare_on_bind(i_var, b_rsi);
+            return rc;
         }
         break;
     }
@@ -2111,8 +2120,7 @@ fn expr_compare(p: &Parse, use_parse: bool, a: ExprId, b: ExprId, i_tab: i32) ->
             // sqlite3VdbeReprepareOnBind(pParse->pVdbe, iVar, 0): binding a new value to the
             // variable may change the plan.
             let i_var = pa.i_column as i32;
-            let m: u32 = if i_var >= 32 { 0x8000_0000 } else { 1u32 << (i_var - 1) };
-            p.pending_expmask.set(p.pending_expmask.get() | m);
+            p.reprepare_on_bind(i_var, 0);
             // pL = sqlite3VdbeGetBoundValue(pParse->pReprepare, iVar, SQLITE_AFF_BLOB)
             if let Some(value) = p.db.host.bound_value(i_var as usize) {
                 // "The bound value and the literal must be interchangeable, not just compare

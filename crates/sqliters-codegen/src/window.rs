@@ -1572,7 +1572,8 @@ fn window_code_op(p: &mut Parse, s: &WindowCodeArg, op: i32, reg_countdown: i32,
 /// expression pExpr evaluates to a value that, when cast to an integer, is greater than zero.
 fn window_expr_gt_zero(p: &mut Parse, e: ExprId) -> bool {
     match crate::build_tab::sqlite3_value_from_expr(p, e, SQLITE_AFF_NUMERIC) {
-        Some(v) => (Mem::from_value(&v).int_value() as i32) > 0,
+        // window.c:2482 (trunk 774768a): sqlite3_value_int64(), not sqlite3_value_int()
+        Some(v) => Mem::from_value(&v).int_value() > 0,
         None => false,
     }
 }

@@ -185,6 +185,7 @@ pub mod extended {
     pub const SQLITE_IOERR_MMAP: i32 = (ErrorCode::IoErr as i32) | (24 << 8);
     pub const SQLITE_IOERR_GETTEMPPATH: i32 = (ErrorCode::IoErr as i32) | (25 << 8);
     pub const SQLITE_IOERR_CONVPATH: i32 = (ErrorCode::IoErr as i32) | (26 << 8);
+    pub const SQLITE_IOERR_DATA: i32 = (ErrorCode::IoErr as i32) | (32 << 8);
     pub const SQLITE_IOERR_IN_PAGE: i32 = (ErrorCode::IoErr as i32) | (34 << 8);
 
     pub const SQLITE_BUSY_RECOVERY: i32 = (ErrorCode::Busy as i32) | (1 << 8);
@@ -244,6 +245,10 @@ pub struct SqliteError {
     pub extended_code: i32,
     pub message: String,
     pub offset: Option<usize>,
+    /// `*pzTail` of a failed `sqlite3_prepare()`: the byte offset in the SQL text where C's
+    /// parser stopped (tokenize.c sqlite3RunParser `pParse->zTail = zSql`, prepare.c
+    /// sqlite3Prepare `*pzTail`), set only by the prepare path.
+    pub tail: Option<usize>,
     pub conflict_effect: ConflictResolutionEffect,
 }
 
@@ -260,6 +265,7 @@ impl SqliteError {
             extended_code: code as i32,
             message,
             offset: None,
+            tail: None,
             conflict_effect: ConflictResolutionEffect::Abort,
         }
     }
@@ -272,6 +278,7 @@ impl SqliteError {
             extended_code,
             message,
             offset: None,
+            tail: None,
             conflict_effect: ConflictResolutionEffect::Abort,
         }
     }
@@ -304,6 +311,14 @@ impl SqliteError {
     #[inline(never)]
     pub fn with_offset(mut self, offset: usize) -> Self {
         self.offset = Some(offset);
+        self
+    }
+
+    /// The `pzTail` of the failed prepare (see [`SqliteError::tail`]).
+    #[cold]
+    #[inline(never)]
+    pub fn with_tail(mut self, tail: usize) -> Self {
+        self.tail = Some(tail);
         self
     }
 

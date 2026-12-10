@@ -216,7 +216,7 @@ fn hash_query(
             Err(e) => {
                 // (trunk eb14d27) "error SQL statement [%.*s]", (int)(zSql-zStart), zStart: the
                 // text of the statement that failed to prepare, up to its tail
-                let end = sqliters_syntax::first_statement_end_offset(rest).min(rest.len());
+                let end = e.tail.unwrap_or_else(|| sqliters_syntax::first_statement_end_offset(rest)).min(rest.len());
                 return Err(err(format!("error SQL statement [{}]: {}", &rest[..end], e.message)));
             }
         };
@@ -329,7 +329,7 @@ pub fn sha3_query_digest(conn: &Connection, sql: &str, i_size: i32) -> std::resu
             Ok(s) => s,
             Err(e) => {
                 // (trunk eb14d27) the text of the statement that failed, not what follows it
-                let end = sqliters_syntax::first_statement_end_offset(rest).min(rest.len());
+                let end = e.tail.unwrap_or_else(|| sqliters_syntax::first_statement_end_offset(rest)).min(rest.len());
                 return Err(format!("error SQL statement [{}]: {}", &rest[..end], e.message));
             }
         };

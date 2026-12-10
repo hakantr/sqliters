@@ -68,22 +68,9 @@ pub(crate) fn apply_journal_mode_on_slot(
         let enc = ctx.encoding();
         ctx.inner.db_set.ensure_temp_open(enc, ctx.inner.writable_schema)?;
     }
-    {
-        let bt = ctx
-            .inner.db_set
-            .slot_mut(db_id)
-            .and_then(|s| s.btree.as_mut())
-            .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
-        if bt.pager().transaction_state() == TransactionState::Open
-            && !bt.pager().is_header_loaded()
-            && !bt.pager().has_sql_journal_mode_after_busy()
-            && bt.pager().db_kind() == DatabaseKind::NamedDisk
-        {
-            ctx.inner.busy_policy
-                .retry_btree(bt, |b| b.pager_mut().ensure_header_loaded().map(|_| ()))?;
-        }
-    }
-
+    // OP_JournalMode never reads the file (vdbe.c:8392): WAL mode was discovered by lockBtree()
+    // (btree.c:3371-3386) in the read transaction of the schema load that the PRAGMA's
+    // preparation ran (PragFlg_NeedSchema).
     let Some(target) = target_opt else {
         let cur = ctx
             .inner.db_set

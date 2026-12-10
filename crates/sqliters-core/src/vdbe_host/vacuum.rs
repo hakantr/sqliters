@@ -62,6 +62,7 @@ impl WriteHost<'_, '_> {
     }
 
     fn vacuum_exec_sql_once(&mut self, sql: &str) -> Result<()> {
+        self.ctx.inner.c_read_pending_schema_rows()?;
         let (res, _) = {
             let ctx = &*self.ctx;
             crate::cgen::prepare_nested(
@@ -212,7 +213,8 @@ impl WriteHost<'_, '_> {
                 if let Some(schema) = new_schema
                     && let Some(slot) = ctx.inner.db_set.slot_mut(main_id)
                 {
-                    slot.schema = schema;
+                    // (the C schema was reset above, sqlite3ResetAllSchemasOfConnection)
+                    slot.replace_schema(schema);
                     slot.schema.rebind_collations(&ctx.inner.collations);
                 }
                 if let Some(inst) = ctx.inner.db_set.slot(main_id).map(|s| s.schema_instance_id) {

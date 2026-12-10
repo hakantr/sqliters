@@ -714,6 +714,7 @@ pub fn sqlite_rename_column(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
     }
     let mut p = Parse::new(db, z_sql);
     p.db.x_auth = false;
+    p.adopt_schema_cache();
     crate::schema::sqlite3_read_schema(&mut p);
     let tab = crate::schema::sqlite3_find_table(&mut p, z_table, z_db.as_deref());
     if tab.is_null() || i_col as usize >= p.tab(tab).a_col.len() {
@@ -897,6 +898,7 @@ pub fn sqlite_rename_table(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
     let b_quote = true;
     let mut p = Parse::new(db, z_input);
     p.db.x_auth = false;
+    p.adopt_schema_cache();
     crate::schema::sqlite3_read_schema(&mut p);
     let old_tab = crate::schema::sqlite3_find_table(&mut p, z_old, Some(z_db));
     p.rename_ctx = RenameCtx { p_tab: old_tab, ..RenameCtx::default() };
@@ -1009,6 +1011,7 @@ pub fn sqlite_rename_quotefix(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
     };
     let mut p = Parse::new(db, z_input);
     p.db.x_auth = false;
+    p.adopt_schema_cache();
     crate::schema::sqlite3_read_schema(&mut p);
     let mut rc = rename_parse_sql(&mut p, z_db, false);
     let mut out = FuncOutcome::Null;
@@ -1083,6 +1086,7 @@ pub fn sqlite_rename_test(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
     let b_no_dqs = argv[6].int as i32 != 0;
     let mut p = Parse::new(db, z_input);
     p.db.x_auth = false;
+    p.adopt_schema_cache();
     crate::schema::sqlite3_read_schema(&mut p);
     let mut out = FuncOutcome::Null;
     let flags = p.db.flags;
@@ -1175,6 +1179,7 @@ pub fn sqlite_drop_column(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
     let z_db = db.a_db.get(i_schema.max(0) as usize).map(|d| d.z_db_s_name.clone()).unwrap_or_default();
     let mut p = Parse::new(db, &z_sql);
     p.db.x_auth = false;
+    p.adopt_schema_cache();
     crate::schema::sqlite3_read_schema(&mut p);
     let mut rc = rename_parse_sql(&mut p, &z_db, i_schema == 1);
     'done: {
