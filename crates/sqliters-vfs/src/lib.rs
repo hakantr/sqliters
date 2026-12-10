@@ -121,6 +121,8 @@ pub const IOCAP_SAFE_APPEND: u32 = 0x0000_0200;
 pub const IOCAP_SEQUENTIAL: u32 = 0x0000_0400;
 /// Device characteristic bit indicating power-safe overwrites (`SQLITE_IOCAP_POWERSAFE_OVERWRITE`).
 pub const IOCAP_POWERSAFE_OVERWRITE: u32 = 0x0000_1000;
+/// `SQLITE_IOCAP_IMMUTABLE`: the file cannot change while open.
+pub const IOCAP_IMMUTABLE: u32 = 0x0000_2000;
 /// Device characteristic bit for files that cannot be unlinked while open.
 pub const IOCAP_UNDELETABLE_WHEN_OPEN: u32 = 0x0000_0800;
 
