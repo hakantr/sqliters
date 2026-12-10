@@ -27,3 +27,29 @@ fn selftest_runs_default_and_stored_checks() {
     let (_, err, rc) = run(&[":memory:", ".selftest -x"]);
     assert_eq!((err.as_str(), rc), ("Unknown option \"-x\" on \"selftest\"\nShould be one of: --init -v\n", 1));
 }
+
+/// shell.c.in:5320 readHexDb(): an empty standard input is an error ("Error on line 1 of
+/// --hexdb input"). The port took the (not reentrant) lock of stdin twice and hung.
+#[test]
+fn open_hexdb_on_empty_stdin_reports_the_error() {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sqliters"))
+        .args([":memory:", ".open --hexdb"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let t0 = std::time::Instant::now();
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            assert!(st.success());
+            break;
+        }
+        assert!(t0.elapsed().as_secs() < 30, "hung");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
+    assert_eq!(err, "Error on line 1 of --hexdb input\n");
+}
