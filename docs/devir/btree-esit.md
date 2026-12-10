@@ -1322,3 +1322,16 @@ Denenip kapanmayan: yok; başlanmadı. Bu turda gösterilen: kilit çiftleri dü
 2. nolock URI + IOCAP_IMMUTABLE (yukarıda), nolock 25/25 için.
 3. Probe kaldırma (yukarıdaki sıra), `schema.rs` (core) silinmesi: önce kalan `load_for_schema` çağrıları satırlardan.
 4. Paylaşımlı önbellek D4-D6; trunk 8500373/10c4e66 (misc004.sql 2100/2110); misc005.sql 3550 (e628951 şema yükleyici kısmı): BAŞLANMADI.
+
+# 31. tur (R67: nolock 25/25; e_fts3 analysis; probe removal NOT started)
+
+Dal `paylasim`, başlangıç `1eb795f4` (referans C `01d2ef3c`). Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r67/`.
+
+## Yapılanlar
+- **nolock 25/25** (C 25/25, koord-r61 17, r63 19). Pager'da `Pager.noLock` karşılığı `no_lock` (pager.c:5078 `sqlite3_uri_boolean(zFilename,"nolock")`; pager.c:5079-5083, 5094-5101 `act_like_temp_file`: IOCAP_IMMUTABLE aygıtı salt okunur açılır, `noLock=1`, immutable gibi davranır: hot-journal/WAL xAccess yok). `lock_db_file`/`unlock_db_file`/`acquire_exclusive_lock_or_restore`/kapanışta unlock `no_lock` iken xLock/xUnlock çağırmaz (pager.c:1141, 1166); `wal_supported` `no_lock` iken false (pager.c:7661; nolock-4.1/4.3). URI `nolock` pager'da `sqliters_vfs::open_uri_params()`tan okunur (open_named_btree'nin ayarladığı iş parçacığı yerel liste; `yetenek` kayıt defteriyle çakışmaz, yalnız bu okuma). `sqliters_vfs::IOCAP_IMMUTABLE` (0x2000) eklendi.
+
+## e_fts3 sapma gerekçesi (kayıt için)
+C (`target/c-ref-runs/taban-c/sqlite__test__e_fts3.test.txt`, 91734 alt test) ile Rust (r63 ad listesi `names_new.txt`, 5903) karşılaştırması: adında `.transient.`/`.persistent.` geçmeyen (OOM döngüsü dışı, DO_MALLOC_TEST=0 geçişi ve nofail'ler) alt testler C'de 194, Rust'ta 194; ad listeleri AYNI ve SIRASI AYNI (`ca==ra`). Fark tamamı OOM döngülerinden: C 91540, Rust 5709 (72 döngü grubunun ikisinde de aynı 72 adı var; yinelemeler C'de bütün ayırma noktalarını, Rust'ta bütçeli noktaları dolaşır). Yani fark `bellek-sayi` tanımına uyuyor: iki tarafta pass, başarısız alt test yok, yalnız OOM döngü yinelemesi sayısı farklı.
+
+## Probe (Y-62 adım 2): BAŞLANMADI, değerlendirme
+Denenmedi; engel 30. turdaki gibi ve ölçüldü (kod okuma): `select_schema_use_of` (lib.rs ~5161, ~11555, ~12867) hazırlık sürücüsünün ortasında; ondan sonra `needs_schema`/`c_reads_schema`/`c_first_load`/`refresh_open_tx_schemas`/`ensure_schemas_loaded_for_prepare`, `check_c_prepare_error`, `c_explain_of`, `prepare_row_pragma`, `prepare_constant_pragma`, `prepare_integer_collation_select`, `prepare_vacuum_program`, `prepare_nolock_pragma_program`, `prepare_header_write_pragma` gibi 10+ ayrı "program kurucusu" gelir; her biri kendi AST sezgisiyle (`stmt_loads_schema_on_prepare`, `c_pragma_reads_schema`, `journal_mode_needs_schema`) yükleme kararını verir. Probe `cgen::c_prepare_probe` (Source::Refs, `&ConnectionInner`) ile derler; Lent `c_prepare` ancak bu sürücü tek bir "C hazırlığı"na indirilirse ilk iş olabilir. Bu, sürücünün (lib.rs ~11400-12000 ve ~12800-13000 yeniden hazırlama kopyası) yeniden yazımıdır; tek commit'te güvenle yapılamaz, kısmi geçiş iki yürütücü bırakır. Önerilen ilk adım: yalnız düz SELECT (EXPLAIN'siz, vtab'sız, yetkilendirici'siz) için sürücünün başında `c_prepare(Lent)` koşmak ve `reads_schema`i oradan almak; diğer dallar mevcut yolda kalır; sonra deyim türü deyim türü genişletmek.

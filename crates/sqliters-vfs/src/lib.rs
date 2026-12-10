@@ -127,6 +127,8 @@ pub const IOCAP_SEQUENTIAL: u32 = 0x0000_0400;
 pub const IOCAP_POWERSAFE_OVERWRITE: u32 = 0x0000_1000;
 /// `SQLITE_IOCAP_SUBPAGE_READ`: a read of less than a page is fine (`sqlite3PagerDirectReadOk`).
 pub const IOCAP_SUBPAGE_READ: u32 = 0x0000_8000;
+/// `SQLITE_IOCAP_IMMUTABLE`: the file cannot change while open.
+pub const IOCAP_IMMUTABLE: u32 = 0x0000_2000;
 /// Device characteristic bit for files that cannot be unlinked while open.
 pub const IOCAP_UNDELETABLE_WHEN_OPEN: u32 = 0x0000_0800;
 
