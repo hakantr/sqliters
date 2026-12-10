@@ -2343,17 +2343,10 @@ impl VdbeHost for WriteHost<'_, '_> {
         // attach.c:226-240: "rc = sqlite3Init(db, &zErrDyn)" runs sqlite3InitOne()'s sqlite3_exec()
         // of the schema table of the new database (prepare.c:392) as a program of its own: its
         // steps count for sqlite_interrupt_count (vdbe.c:1025) and an interrupt fails the load
-        // (only for a file without pages: the legacy loader of attach_func() read the pages of any
-        // other file already, and a second read would add file system calls C does not make;
-        // docs/tasarim/schema-tek.md 16)
-        let empty = {
-            let ds = &self.ctx.inner.db_set;
-            ds.find_db_id(z_name)
-                .and_then(|id| ds.slot(id))
-                .and_then(|s| s.btree.as_ref())
-                .is_some_and(|b| b.pager().page_count() == 0)
-        };
-        if !empty {
+        // (only for a private temporary file, which takes no file locks: attach_func() read any
+        // other file with the legacy loader already, and a second read adds the lock and read
+        // calls C does not make: sysfault-2.x, nl5; docs/tasarim/schema-tek.md 16)
+        if !z_file.is_empty() {
             return Ok(());
         }
         let z_sql = self.schema_select_sql(z_name, None)?;
