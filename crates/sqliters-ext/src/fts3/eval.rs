@@ -566,10 +566,10 @@ impl Eval {
             p.doclist = dl;
         } else if let Some(csr) = p.tokens[i_token].segcsr.as_mut() {
             match msr_incr_next(self.b_desc_idx, csr) {
-                Some((docid, list, n)) => {
-                    a.i_docid = docid;
-                    a.list = list;
-                    a.n_list = n;
+                Some(e) => {
+                    a.i_docid = e.i_docid;
+                    a.list = e.list;
+                    a.n_list = e.n_list;
                 }
                 None => {
                     a.list = Vec::new();
@@ -587,13 +587,15 @@ impl Eval {
         let mut b_eof = false;
         if n_token == 1 {
             match p.tokens[0].segcsr.as_mut().and_then(|c| msr_incr_next(self.b_desc_idx, c)) {
-                Some((docid, list, n)) => {
-                    p.doclist.i_docid = docid;
-                    p.poslist = list;
-                    p.doclist.n_list = n;
+                Some(e) => {
+                    p.doclist.i_docid = e.i_docid;
+                    p.poslist = e.list;
+                    p.doclist.n_list = e.n_list;
+                    p.poslist_src = e.src;
                 }
                 None => {
                     p.poslist.clear();
+                    p.poslist_src = None;
                     b_eof = true;
                 }
             }
@@ -659,6 +661,7 @@ impl Eval {
                 }
                 if i == n_token - 1 {
                     p.doclist.i_docid = i_max;
+                    p.poslist_src = None;
                     p.poslist = a_doclist;
                     p.doclist.n_list = n_list;
                     break;
@@ -702,6 +705,19 @@ impl Eval {
         p.doclist.n_list = 0;
     }
 
+    /// The in-place edit of `fts3EvalNearTrim()`: a one-token incremental phrase's position
+    /// list lives in the node of its segment reader, so the bytes are written back there
+    /// (a later restart of the phrase reads the edited list).
+    fn poke_phrase_list(phrase: &mut Phrase, bytes: &[u8]) {
+        if phrase.b_incr
+            && phrase.tokens.len() == 1
+            && let Some((i_idx, off)) = phrase.poslist_src
+            && let Some(csr) = phrase.tokens[0].segcsr.as_mut()
+        {
+            csr.poke_node(i_idx, off, bytes);
+        }
+    }
+
     /// `fts3EvalNearTrim` (fts3.c:3311). `poslist` is `*paPoslist`, `n_token` is `*pnToken`.
     fn near_trim(n_near: i32, poslist: &mut Vec<u8>, n_token: &mut i32, phrase: &mut Phrase) -> bool {
         let n_param1 = n_near + phrase.tokens.len() as i32;
@@ -710,6 +726,7 @@ impl Eval {
         let mut p1 = 0usize;
         let mut p2 = 0usize;
         let pl = std::mem::take(poslist);
+        let old_n_list = phrase.doclist.n_list;
         let (res, merged) = poslist_near_merge(&mut out, n_param1, n_param2, &pl, &mut p1, &phrase.poslist, &mut p2);
         if res && !merged {
             // fts3PoslistMerge returned FTS_CORRUPT_VTAB (ignored by fts3PoslistNearMerge) before
@@ -717,12 +734,17 @@ impl Eval {
             // written went over the phrase's own list (fts3.c:5383, in-place output)
             let n = out.len().min(phrase.poslist.len());
             phrase.poslist[..n].copy_from_slice(&out[..n]);
+            Self::poke_phrase_list(phrase, &out[..n]);
             *poslist = phrase.poslist.clone();
             *n_token = phrase.tokens.len() as i32;
         } else if res {
             // nNew = (pOut - pList) - 1 where the output starts at the phrase's own list
             let n_new = out.len().saturating_sub(1);
             out.truncate(n_new);
+            // memset(&pList[nNew], 0, nList-nNew): the edit is made in the list's own memory
+            let mut edited = out.clone();
+            edited.resize(old_n_list.max(n_new), 0);
+            Self::poke_phrase_list(phrase, &edited);
             phrase.poslist = out;
             phrase.doclist.n_list = n_new;
             *poslist = phrase.poslist.clone();

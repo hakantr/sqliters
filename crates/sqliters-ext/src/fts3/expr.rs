@@ -64,6 +64,10 @@ pub(crate) struct Phrase {
     pub or_docid: i64,
     /// `bIncr`: the doclist is loaded incrementally
     pub b_incr: bool,
+    /// for a one-token incremental phrase: where the current position list lives in the
+    /// token reader's segment node (`(Fts3SegReader.iIdx, offset)`); `fts3EvalNearTrim()`
+    /// edits the list in place there
+    pub poslist_src: Option<(i32, usize)>,
 }
 
 /// `Fts3Expr`

@@ -751,11 +751,38 @@ pub(crate) fn msr_incr_start(
     Ok(())
 }
 
+/// One entry returned by [`msr_incr_next`].
+pub(crate) struct IncrEntry {
+    pub i_docid: i64,
+    /// the position list, followed by the bytes that follow it in the node (they stay visible
+    /// in C, which hands out a pointer into the node)
+    pub list: Vec<u8>,
+    /// the list length without the terminator
+    pub n_list: usize,
+    /// where the list lives in a segment node: `(Fts3SegReader.iIdx, offset in aNode)`, so that
+    /// an in-place edit by `fts3EvalNearTrim()` can be written back (`None` for a pending-terms
+    /// segment, whose list is copied into `aBuffer`)
+    pub src: Option<(i32, usize)>,
+}
+
+impl MultiSegReader {
+    /// Write `bytes` into the node of the segment `i_idx` at `off` (an in-place edit of a
+    /// position list handed out by [`msr_incr_next`]).
+    pub(crate) fn poke_node(&mut self, i_idx: i32, off: usize, bytes: &[u8]) {
+        if let Some(seg) = self.segs.iter_mut().find(|s| s.i_idx == i_idx)
+            && let Some(node) = seg.a_node.as_mut()
+        {
+            let end = (off + bytes.len()).min(node.len());
+            if off < end {
+                node[off..end].copy_from_slice(&bytes[..end - off]);
+            }
+        }
+    }
+}
+
 /// `sqlite3Fts3MsrIncrNext` (fts3_write.c:2707): the next docid of an incrementally read
-/// term. Returns the docid, the position list (followed by the bytes that follow it in the
-/// node, which stay visible in C) and the list length (without the terminator), or `None`
-/// at the end.
-pub(crate) fn msr_incr_next(desc_idx: bool, csr: &mut MultiSegReader) -> Option<(i64, Vec<u8>, usize)> {
+/// term, or `None` at the end.
+pub(crate) fn msr_incr_next(desc_idx: bool, csr: &mut MultiSegReader) -> Option<IncrEntry> {
     let n_merge = csr.n_advance;
     let cmp: fn(&SegReader, &SegReader) -> i32 = if desc_idx { seg_reader_doclist_cmp_rev } else { seg_reader_doclist_cmp };
     if n_merge == 0 {
@@ -766,11 +793,12 @@ pub(crate) fn msr_incr_next(desc_idx: bool, csr: &mut MultiSegReader) -> Option<
             return None;
         }
         let i_docid = csr.segs[0].i_docid;
+        let seg_idx = csr.segs[0].i_idx;
         let (ls, ln) = csr.segs[0].next_docid(desc_idx, true).unwrap_or((0, 0));
         // the list as the node holds it (fts3ColumnFilter on a malformed list reads on into
         // the bytes that follow)
-        let src: Vec<u8> = csr.segs[0].node().get(ls.min(csr.segs[0].node().len())..).unwrap_or(&[]).to_vec();
-        let mut list = src;
+        let node_len = csr.segs[0].node().len();
+        let mut list: Vec<u8> = csr.segs[0].node().get(ls.min(node_len)..).unwrap_or(&[]).to_vec();
         list.truncate(ln.max(list.len().min(ln + 64)));
         let mut j = 1;
         while j < n_merge && csr.segs[j].p_offset_list.is_some() && csr.segs[j].i_docid == i_docid {
@@ -779,21 +807,30 @@ pub(crate) fn msr_incr_next(desc_idx: bool, csr: &mut MultiSegReader) -> Option<
         }
         seg_reader_sort(&mut csr.segs, n_merge, j, cmp);
         let mut n_list = ln;
+        let mut src = Some((seg_idx, ls));
         if n_list > 0 && csr.segs[0].is_pending() {
             // fts3MsrBufferData: nList+1 bytes then zero padding
             list.truncate(n_list + 1);
             list.resize(n_list + 1 + FTS3_NODE_PADDING, 0);
+            src = None;
         }
         let mut lstart = 0usize;
         if csr.i_col_filter >= 0 {
+            let before = list.clone();
             let (s, l) = column_filter(csr.i_col_filter, true, &mut list, 0, n_list);
             lstart = s;
             n_list = l;
+            // fts3ColumnFilter(.., bZero=1) zeroes the node's own bytes
+            if let Some((idx, off)) = src
+                && list != before
+            {
+                csr.poke_node(idx, off, &list[..ln.min(list.len())]);
+            }
         }
         if n_list > 0 {
             let end = (lstart + n_list + 64).min(list.len());
             let out = list.get(lstart..end).unwrap_or(&[]).to_vec();
-            return Some((i_docid, out, n_list));
+            return Some(IncrEntry { i_docid, list: out, n_list, src: src.map(|(i, o)| (i, o + lstart)) });
         }
     }
 }
