@@ -4620,6 +4620,7 @@ fn dispatch_host_builtin(
                     Rep::Int => "int",
                     Rep::Double => "double",
                     Rep::List => "list",
+                    Rep::ByteArray => "bytearray",
                     Rep::Infer | Rep::Str | Rep::Lit => "",
                 }
             }
@@ -6735,7 +6736,7 @@ pub(crate) fn tcl_sql_parameter_value(interp: &TclInterp, name: &str) -> Option<
         // dbPrepareAndBind (tclsqlite.c:1498-1545) binds by the object's typePtr: a pure
         // string object is TEXT even when it looks like a number; int/wideInt/boolean objects
         // bind as INTEGER (their value, not their text), double objects as REAL.
-        Ok(value) if matches!(value.rep, crate::interp::Rep::Str | crate::interp::Rep::Lit | crate::interp::Rep::List) => Value::Text(value.text),
+        Ok(value) if matches!(value.rep, crate::interp::Rep::Str | crate::interp::Rep::Lit | crate::interp::Rep::List | crate::interp::Rep::ByteArray) => Value::Text(value.text),
         Ok(value) if value.rep == crate::interp::Rep::Int => match parse_tcl_int(value.text.trim()) {
             Some(i) => Value::Integer(i),
             None => tcl_string_to_sqlite_value(&value.text),
