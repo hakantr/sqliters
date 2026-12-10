@@ -410,6 +410,10 @@ pub struct Pager {
 
     header: DatabaseHeader,
     header_loaded: bool,
+    /// A read transaction has read the header since the pager was opened or
+    /// `invalidate_header_loaded`: C's `lockBtree()` has run, so the journal mode (WAL or not)
+    /// is known and `OP_JournalMode` does not read the file (vdbe.c OP_JournalMode).
+    header_probed_once: bool,
     page_size_fixed: bool,
     /// `Pager.iDataVersion` (`pager.c:669`), the value behind `PRAGMA data_version`: starts at 1
     /// (C resets the cache once while opening) and is incremented wherever C calls
@@ -832,6 +836,7 @@ impl Pager {
             journal_size_limit: -1,
             header: candidate_header,
             header_loaded: false,
+            header_probed_once: false,
             page_size_fixed: false,
             data_version: 1,
             pending_encoding: None,
@@ -3019,6 +3024,7 @@ impl Pager {
         self.ensure_not_closed()?;
         if self.state == TransactionState::Open
             && !self.header_loaded
+            && !self.header_probed_once
             && !self.has_sql_journal_mode_after_busy()
             && self.db_kind == DatabaseKind::NamedDisk
         {
@@ -3690,11 +3696,19 @@ impl Pager {
         self.header_loaded
     }
 
+    /// Whether a read transaction has read the header since the pager was opened (see
+    /// `header_probed_once`).
+    #[inline]
+    pub const fn is_header_probed_once(&self) -> bool {
+        self.header_probed_once
+    }
+
     /// Marks the cached database header as unloaded so the next read/write or pragma
     /// re-reads Page 1 from disk (and attaches WAL if Page 1 now has `write_version = 2`).
     #[inline]
     pub fn invalidate_header_loaded(&mut self) {
         self.header_loaded = false;
+        self.header_probed_once = false;
     }
 
     #[inline]
@@ -3869,6 +3883,14 @@ impl Pager {
     /// Starts a read transaction (`SHARED` lock + two-phase WAL discovery + hot-journal recovery
     /// + authoritative 100-byte header validation).
     pub fn begin_read(&mut self) -> Result<()> {
+        let r = self.begin_read_inner();
+        if r.is_ok() && self.header_loaded {
+            self.header_probed_once = true;
+        }
+        r
+    }
+
+    fn begin_read_inner(&mut self) -> Result<()> {
         self.ensure_open_for_lock_recovery()?;
         if self.state != TransactionState::Open {
             return Ok(());

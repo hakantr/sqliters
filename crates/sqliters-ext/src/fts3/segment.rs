@@ -930,7 +930,7 @@ pub(crate) fn seg_reader_step(
                     lstart = s;
                     n_list = l;
                 }
-                let Some(list) = list.get(lstart..lstart + n_list) else {
+                let Some(list) = list.get(lstart..).filter(|l| l.len() >= n_list) else {
                     return Err(corrupt());
                 };
                 if !is_ignore_empty || n_list > 0 {
@@ -947,7 +947,7 @@ pub(crate) fn seg_reader_step(
                         delta = (i_docid as u64).wrapping_sub(i_prev as u64) as i64;
                     }
                     if is_first {
-                        let n = first_filter(delta, list, &mut doclist);
+                        let n = first_filter(delta, list, n_list, &mut doclist);
                         if n > 0 {
                             i_prev = i_docid;
                         }
@@ -955,7 +955,7 @@ pub(crate) fn seg_reader_step(
                         put_varint(&mut doclist, delta);
                         i_prev = i_docid;
                         if is_require_pos {
-                            doclist.extend_from_slice(list);
+                            doclist.extend_from_slice(&list[..n_list]);
                             doclist.push(0);
                         }
                     }

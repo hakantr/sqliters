@@ -73,6 +73,10 @@ pub(crate) enum Rep {
     Int,
     /// `double`: REAL.
     Double,
+    /// A byte-array object that has a string representation (`binary scan` shimmered a string
+    /// to it, Tcl_GetByteArrayFromObj): `typePtr` is the byte-array type but `bytes` is set, so
+    /// tclsqlite binds it as TEXT (tclsqlite.c:1524).
+    ByteArray,
 }
 
 impl From<String> for TclScalar {
@@ -897,6 +901,12 @@ impl<'scope> TclInterp<'scope> {
     /// (Tcl shimmers the variable's object: `Tcl_GetNumberFromObj`).
     pub(crate) fn shimmer_last_var(&mut self, rep: Rep) {
         let Some(name) = self.last_var_name.clone() else { return };
+        self.shimmer_var(&name, rep);
+    }
+
+    /// The object of variable `name` acquires representation `rep`.
+    pub(crate) fn shimmer_var(&mut self, name: &str, rep: Rep) {
+        let name = name.to_owned();
         if rep == Rep::Str {
             return;
         }
@@ -2135,7 +2145,19 @@ impl<'scope> TclInterp<'scope> {
             "scan" => self.cmd_scan(args),
             "regexp" => self.cmd_regexp(args),
             "regsub" => self.cmd_regsub(args),
-            "binary" => self.cmd_binary(args),
+            "binary" => {
+                let r = self.cmd_binary(args);
+                // (`binary scan DATA ...` takes the byte array of DATA: a variable's string
+                // object becomes a byte-array object that keeps its string representation)
+                if r.is_ok()
+                    && args.first().is_some_and(|a| a == "scan")
+                    && let Some(Some(var)) = word_vars.get(2)
+                    && self.get_scalar(var).is_ok_and(|v| !v.bytearray)
+                {
+                    self.shimmer_var(var, Rep::ByteArray);
+                }
+                r
+            }
             "file" => self.cmd_file(args),
             "glob" => self.cmd_glob(args),
             "cd" => {
