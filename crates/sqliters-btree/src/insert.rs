@@ -23,7 +23,7 @@
 
 use super::*;
 use crate::balance::{
-    BalCursor, CellInfo, OvflCells, PgKind, SLOT_GAP, allocate_space, compute_free_space,
+    BalCursor, CellInfo, OvflCells, PgKind, SLOT_GAP, allocate_space, at, compute_free_space,
     drop_cell, get2, get4, hdr_of, parse_cell, put2,
 };
 
@@ -680,6 +680,7 @@ impl BtShared {
         overwrite: bool,
     ) -> Result<bool> {
         let usable = self.pager.usable_size() as usize;
+        let mask_page = self.pager.page_size() as usize - 1;
         let hdr = hdr_of(pgno);
         let ptr0 = hdr + 8 + k.child_ptr;
         let auto_vac = self.is_auto_vacuum();
@@ -692,18 +693,19 @@ impl BtShared {
                 return Err(corrupt("b-tree page buffer too small"));
             }
             let n_cell = get2(d, hdr + 3);
-            if idx >= n_cell || ptr0 + 2 * n_cell > usable {
+            // "if( idx>=pPage->nCell ) return SQLITE_CORRUPT_PAGE(pPage)" (btree.c:9693)
+            if idx >= n_cell {
                 return Err(corrupt("cell index out of range in insert"));
             }
-            let off = get2(d, ptr0 + 2 * idx);
-            if off < ptr0 + 2 * n_cell || off + 4 > usable {
-                return Err(corrupt("cell offset out of range in insert"));
-            }
+            // findCell(): "(P)->aData + ((P)->maskPage & get2byteAligned(&(P)->aCellIdx[2*(I)]))";
+            // C never range-checks the pointer here (only PRAGMA cell_size_check does, in
+            // btreeInitPage), a pointer past the page wraps into it.
+            let off = get2(d, ptr0 + 2 * idx) & mask_page;
             let info = parse_cell(k, usable as u32, d, off)?;
             if overwrite && info.n_payload == n_payload_new {
                 (n_cell, off, info, [0u8; 4], true)
             } else {
-                let child = [d[off], d[off + 1], d[off + 2], d[off + 3]];
+                let child = [at(d, off), at(d, off + 1), at(d, off + 2), at(d, off + 3)];
                 // Size of the cell `fillInCell` is going to build.
                 let n_local_new = local_len(k, usable as u32, n_payload_new) as usize;
                 let n_head = k.child_ptr
