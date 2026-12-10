@@ -564,6 +564,13 @@ pub fn p4_table_of(p: &Parse, tab: TableId) -> P4 {
         return P4::Table(t);
     }
     // SQLITE_ENABLE_PREUPDATE_HOOK: the pre-update functions read the columns of the Table.
+    P4::Table(Arc::new(P4Table { name: t.name.clone(), no_cols: false, pre: Some(Arc::new(preupdate_table_of(p, tab))) }))
+}
+
+/// The fields of `Table` the pre-update functions read (`sqlite3_preupdate_old/new`:
+/// `nCol`, `iPKey`, the affinities, `sqlite3TableColumnToStorage()`, the primary key of a
+/// WITHOUT ROWID table, the DEFAULT values of the columns).
+pub fn preupdate_table_of(p: &Parse, tab: TableId) -> sqliters_types::PreUpdateTable {
     let tb = p.tab(tab);
     let pk = sqlite3_primary_key_index(p, tab);
     let pk_cols = (!tb.has_rowid() && !pk.is_null())
@@ -577,18 +584,14 @@ pub fn p4_table_of(p: &Parse, tab: TableId) -> P4 {
             crate::build_tab::sqlite3_value_from_expr(p, e, c.affinity)
         }));
     }
-    P4::Table(Arc::new(P4Table {
-        name: t.name.clone(),
-        no_cols: false,
-        pre: Some(Arc::new(sqliters_types::PreUpdateTable {
-            n_col: n_col as i32,
-            i_pkey: i32::from(tb.i_p_key),
-            affinity: tb.a_col.iter().map(|c| c.affinity).collect(),
-            storage: (0..n_col as i32).map(|i| sqlite3_table_column_to_storage(tb, i)).collect(),
-            pk_cols,
-            defaults,
-        })),
-    }))
+    sqliters_types::PreUpdateTable {
+        n_col: n_col as i32,
+        i_pkey: i32::from(tb.i_p_key),
+        affinity: tb.a_col.iter().map(|c| c.affinity).collect(),
+        storage: (0..n_col as i32).map(|i| sqlite3_table_column_to_storage(tb, i)).collect(),
+        pk_cols,
+        defaults,
+    }
 }
 
 /// The P4_INDEX operand for an index (`OP_IdxDelete`).

@@ -5,34 +5,10 @@
 use std::sync::Arc;
 
 use sqliters_pager::TransactionState;
-use sqliters_syntax::QualifiedName;
 use sqliters_types::{DatabaseId, ErrorCode, Result, SqliteError};
 
-use crate::db_set::{OpenBlobState, ResolvedRelation};
+use crate::db_set::OpenBlobState;
 use crate::{Connection, ConnectionInner, ConnectionShared, HandleId, HandleKind, PendingDrop, SchemaInstanceId};
-
-/// Returns `true` if `name` is a built-in eponymous virtual table name in SQLite 3.54.1
-/// (`pragma_*`, `json_each`, `json_tree`, `generate_series`, `sqlite_dbpage`, `dbstat`).
-/// `sqlite3ErrorMsg(&sParse, fmt, ...)` / `sqlite3MPrintf(db, fmt, ...)` of `sqlite3_blob_open()` (vdbeblob.c:177-217),
-/// then `sqlite3ErrorWithMsg(db, rc, zErr ? "%s" : 0, zErr)` (vdbeblob.c:373): the text goes through
-/// `sqlite3VMPrintf()` under `aLimit[SQLITE_LIMIT_LENGTH]`; a TOOBIG result is NULL and the error text is
-/// `sqlite3ErrStr(SQLITE_ERROR)`. The `%s` of the second call can only fail where the first did.
-fn blob_msg(inner: &crate::ConnectionInner, fmt: &[u8], args: &[&str]) -> SqliteError {
-    let args: Vec<sqliters_types::Value> = args.iter().map(|a| sqliters_types::Value::RawText(a.as_bytes().to_vec())).collect();
-    SqliteError::new(
-        ErrorCode::Error,
-        sqliters_vdbe::printf::db_message(fmt, &args, inner.runtime.effective_length_limit(), ErrorCode::Error),
-    )
-}
-
-fn is_eponymous_vtab_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("pragma_")
-        || matches!(
-            lower.as_str(),
-            "json_each" | "json_tree" | "generate_series" | "sqlite_dbpage" | "dbstat"
-        )
-}
 
 /// Incremental BLOB I/O handle (`sqlite3_blob*` in `sqlite/src/vdbeblob.c`).
 ///
@@ -128,71 +104,24 @@ impl Blob {
         // still current is OP_Transaction's question (below).
         let _ = inner.ensure_schemas_loaded_for_blob(recheck_schema)?;
 
-        let qname = if db_name.is_empty() {
-            QualifiedName::unqualified(table_name.to_owned())
-        } else {
-            QualifiedName::qualified(db_name.to_owned(), table_name.to_owned())
+        // sqlite3LocateTable() and the checks on the table and column (vdbeblob.c:162-218),
+        // through the generator's own schema objects.
+        let located = crate::cgen::c_generator_scope(inner, |db| {
+            sqliters_codegen::vdbeblob::sqlite3_blob_open_locate(
+                db,
+                (!db_name.is_empty()).then_some(db_name),
+                table_name,
+                column_name,
+                read_write,
+            )
+        });
+        let target = match located {
+            Ok(t) => t,
+            Err(msg) => return Err(SqliteError::new(ErrorCode::Error, msg)),
         };
-
-        if let Some(ref s) = qname.schema
-            && inner.db_set.find_db_id(s).is_none()
-        {
-            return Err(blob_msg(inner, b"no such table: %s.%s", &[s, table_name]));
-        }
-
-        // Resolve `(db_name, table_name)` across `db_set` (`sqlite3LocateTable` in `vdbeblob.c:162-194`).
-        let (db_id, tbl) = match inner.db_set.find_relation_in_set(&qname)? {
-            Some((_, ResolvedRelation::View(_))) => {
-                return Err(blob_msg(inner, b"cannot open view: %s", &[table_name]));
-            }
-            Some((id, ResolvedRelation::Table(t))) => (id, *t),
-            None => {
-                // sqlite3LocateTable() also finds a declared virtual table: IsVirtual(pTab)
-                let declared_vtab = inner.db_set.slots().iter().any(|slot| {
-                    qname.schema.as_deref().is_none_or(|s| slot.name.eq_ignore_ascii_case(s))
-                        && slot.schema.find_virtual_table(table_name).is_some()
-                });
-                if declared_vtab || is_eponymous_vtab_name(table_name) {
-                    return Err(blob_msg(inner, b"cannot open virtual table: %s", &[table_name]));
-                }
-                // sqlite3LocateTable() (build.c:`"no such table: %s.%s"` / `"no such table: %s"`)
-                return Err(if db_name.is_empty() {
-                    blob_msg(inner, b"no such table: %s", &[table_name])
-                } else {
-                    blob_msg(inner, b"no such table: %s.%s", &[db_name, table_name])
-                });
-            }
-        };
-
-        // Virtual table check (`IsVirtual(pTab)` in `vdbeblob.c:163-166`).
-        let raw_upper = tbl.raw_sql.trim_start().to_ascii_uppercase();
-        if raw_upper.starts_with("CREATE VIRTUAL TABLE") {
-            return Err(blob_msg(inner, b"cannot open virtual table: %s", &[table_name]));
-        }
-
-        // `WITHOUT ROWID` check (`!HasRowid(pTab)` in `vdbeblob.c:167-170`).
-        if tbl.without_rowid {
-            return Err(blob_msg(inner, b"cannot open table without rowid: %s", &[table_name]));
-        }
-
-        // Generated column check (`(pTab->tabFlags & TF_HasGenerated) != 0` in `vdbeblob.c:171-175`).
-        if tbl.columns.iter().any(|c| c.generated.is_some()) {
-            return Err(blob_msg(inner, b"cannot open table with generated columns: %s", &[table_name]));
-        }
-
-        // Ensure `"temp"` is open if targeting `"temp"` (`vdbeblob.c:183-184`).
-        if db_id == DatabaseId::TEMP && !inner.db_set.is_temp_open() {
-            let enc = inner.effective_encoding();
-            let ws = inner.writable_schema;
-            inner.db_set.ensure_temp_open(enc, ws)?;
-        }
-
-        // Locate target column (`sqlite3ColumnIndex(pTab, zColumn)` in `vdbeblob.c:199-206`).
-        let Some((col_idx, col_schema)) = tbl.find_column(column_name) else {
-            // vdbeblob.c:217 sqlite3MPrintf(db, "no such column: \"%s\"", zColumn)
-            return Err(blob_msg(inner, b"no such column: \"%s\"", &[column_name]));
-        };
-        let canonical_col_name = col_schema.name.clone();
+        let db_id = DatabaseId(target.i_db);
+        let (col_idx, canonical_col_name) = (target.i_col, target.z_col_name.clone());
+        let tbl_name = target.z_name.clone();
 
         // Additional guards when opening for read-write (`wrFlag != 0` in `vdbeblob.c:211-248`).
         if read_write {
@@ -207,63 +136,10 @@ impl Blob {
                     "attempt to write a readonly database",
                 ));
             }
-            if database_set_is_catalog(db_id, &tbl.name) && !inner.writable_schema {
+            if database_set_is_catalog(db_id, &tbl_name) && !inner.writable_schema {
                 return Err(SqliteError::new(
                     ErrorCode::Error,
-                    format!("table {} may not be modified", tbl.name),
-                ));
-            }
-
-            let mut z_fault: Option<&'static str> = None;
-
-            if inner.foreign_keys {
-                let is_child_fk = tbl.foreign_keys.iter().any(|fk| {
-                    fk.from_cols.contains(&col_idx)
-                        || fk
-                            .from_col_names
-                            .iter()
-                            .any(|fc| fc.eq_ignore_ascii_case(&canonical_col_name))
-                });
-                // (vdbeblob.c: a parent key column need not be checked, parent keys are indexed)
-                if is_child_fk {
-                    z_fault = Some("foreign key");
-                }
-            }
-
-            // (vdbeblob.c walks pTab->pIndex only: an INTEGER PRIMARY KEY is not an index column)
-            let is_indexed = inner.db_set.slot(db_id).is_some_and(|slot| {
-                slot.schema.indexes_for_table(&tbl.name).iter().any(|idx| {
-                    idx.columns
-                        .iter()
-                        .any(|ic| ic.col_idx == Some(col_idx) || ic.expr.is_some())
-                })
-            });
-            // vdbeblob.c (a837fbd): a column read by a partial index WHERE clause decides which
-            // rows belong in the index, so it cannot be changed either (blobColumnRef walk).
-            let in_partial_where = inner.db_set.slot(db_id).is_some_and(|slot| {
-                slot.schema.indexes_for_table(&tbl.name).iter().any(|idx| {
-                    idx.where_clause.as_ref().is_some_and(|w| {
-                        let mut hit = false;
-                        crate::ast_walk::walk_expr(w, &mut |e| {
-                            if let sqliters_syntax::ast::Expr::Column(c) = e {
-                                if c.column.eq_ignore_ascii_case(&canonical_col_name) {
-                                    hit = true;
-                                }
-                            }
-                            crate::ast_walk::Walk::Shallow
-                        });
-                        hit
-                    })
-                })
-            });
-            if is_indexed || in_partial_where {
-                z_fault = Some("indexed");
-            }
-
-            if let Some(fault) = z_fault {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("cannot open {fault} column for writing"),
+                    format!("table {} may not be modified", tbl_name),
                 ));
             }
         }
@@ -273,12 +149,10 @@ impl Blob {
                 .db_set
                 .slot(db_id)
                 .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
-            let live_root = if database_set_is_catalog(db_id, &tbl.name) {
+            let live_root = if database_set_is_catalog(db_id, &tbl_name) {
                 1
             } else {
-                slot.schema
-                    .find_user_table(&tbl.name)
-                    .map_or(tbl.root_pgno, |t| t.root_pgno)
+                target.tnum
             };
             (slot.schema_instance_id, slot.name.clone(), live_root)
         };
@@ -393,7 +267,8 @@ impl Blob {
                 handle_id: hid.0,
                 schema_instance_id: inst_id,
                 db_name: slot_name,
-                table_name: tbl.name,
+                table_name: tbl_name,
+                preupdate_table: target.pre,
                 column_name: canonical_col_name,
                 col_idx,
                 root_pgno,
@@ -765,12 +640,8 @@ impl Blob {
         if inner.mutation_pipeline.has_preupdate_hook() {
             let slot = inner.db_set.slot_mut(db_id).unwrap();
             let db_name = slot.name.clone();
-            let table = slot
-                .schema
-                .tables
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(&state.table_name))
-                .map(|t| (t.name.clone(), t.preupdate_table()));
+            // (pBlob->pTab: the table as the blob was opened on it)
+            let table = state.preupdate_table.clone().map(|t| (state.table_name.clone(), t));
             let rec = slot.btree.as_mut().unwrap().with_table_row_payload(state.root_pgno, state.rowid, |r| Ok(r.to_vec()));
             if let (Some((tname, ptab)), Ok(Some(rec))) = (table, rec) {
                 let n_field = if ptab.pk_cols.is_some() {
@@ -784,7 +655,7 @@ impl Blob {
                     state.col_idx as i32,
                     if ptab.pk_cols.is_some() { 0 } else { state.rowid },
                     if ptab.pk_cols.is_some() { 0 } else { state.rowid },
-                    std::sync::Arc::new(ptab),
+                    ptab,
                     n_field,
                     rec,
                     Vec::new(),

@@ -1559,7 +1559,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         table: &str,
         column: &str,
     ) -> Result<(Option<String>, bool)> {
-        let m = crate::table_column_metadata_in(&self.ctx.inner.db_set, self.ctx.inner.runtime.effective_length_limit(), db, table, Some(column))?;
+        let m = crate::table_column_metadata_in(self.ctx.inner, db, table, Some(column))?;
         Ok((m.data_type, m.primary_key))
     }
 
@@ -1767,6 +1767,13 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
 
 }
 
+/// The virtual table the schema declares (`Table.u.vtab`: `azArg[0]`, `azArg[3..]`).
+struct VirtualTableRef {
+    name: String,
+    module_name: String,
+    args: Vec<String>,
+}
+
 /// Ensures that a persistent virtual table `(db_id, vt_def)` or an eponymous module is connected
 /// in `ctx.inner.db_set.vtab_registry`, returning its [`VTabDeclaredSchema`] and effective [`VTabRiskFlags`].
 #[allow(clippy::type_complexity)]
@@ -1783,15 +1790,21 @@ pub fn ensure_vtab_connected(
             .slot(db_id)
             .map(|s| s.name.as_str())
             .unwrap_or("main");
+        let connected = ctx.inner.db_set.vtab_registry().get_connected(db_name_ref, table_name).is_some();
+        // (sqlite3FindTable(): the table is still in the schema)
+        let still_in_schema = connected
+            && crate::cgen::c_find_table(ctx.inner, db_id, table_name)
+                .is_some_and(|t| t.kind == sqliters_codegen::mainapi::SchemaTableKind::Virtual);
+        let db_name_ref = ctx
+            .inner.db_set
+            .slot(db_id)
+            .map(|s| s.name.as_str())
+            .unwrap_or("main");
         if let Some(entry) = ctx
             .inner.db_set
             .vtab_registry()
             .get_connected(db_name_ref, table_name)
         {
-            let still_in_schema = ctx
-                .inner.db_set
-                .slot(db_id)
-                .is_some_and(|s| s.schema.find_virtual_table(table_name).is_some());
             if still_in_schema || (allow_eponymous && entry.is_eponymous) {
                 let found = Some((
                     entry.db_name.clone(),
@@ -1815,10 +1828,9 @@ pub fn ensure_vtab_connected(
         .unwrap_or_else(|| "main".to_owned());
 
     // 2. Check if `(db_id, table_name)` is a persistent `VirtualTableDef` in `slot.schema`
-    let vt_def_opt = ctx
-        .inner.db_set
-        .slot(db_id)
-        .and_then(|s| s.schema.find_virtual_table(table_name).cloned());
+    let vt_def_opt = crate::cgen::c_find_table(ctx.inner, db_id, table_name)
+        .filter(|t| t.kind == sqliters_codegen::mainapi::SchemaTableKind::Virtual)
+        .map(|t| VirtualTableRef { name: t.z_name, module_name: t.module_name, args: t.args });
 
     if let Some(vt_def) = vt_def_opt {
         let module = ctx

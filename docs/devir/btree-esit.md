@@ -1465,3 +1465,28 @@ Gerekli tasarım: şema nesnelerini `Parse`ın dışında, `Db.pSchema` gibi ba�
 - `c_prepare_diagnostic` kalan 9 çağrısı (`c_rejects_aggregate_order_by`, `column_names` yedeği, 6 "legacy hazırlık reddetti" tanısı, `Statement` 12137): hepsi çekirdek ayrıştırıcının/doğrulayıcının reddinden SONRA C'ye sorar; ilk hazırlık sonucu (`usage.prepared`) bu noktalarda henüz yok (`compile_in_session` sırası). Silmek, eski doğrulayıcının (`parse_one_for_prepare_limited` sonrası kontroller) önce C'yi sormasını gerektirir; bir sonraki adım olarak `select_schema_use_of`'u `parse_one`ın hemen ardına almak ve her `c_rejects_*`i `usage.prepared`dan beslemek.
 - `c_prepare_while_interrupted` (lib.rs ~11369), `Source::Refs`: iç içe hazırlık, alter işlevleri ve vtab için gerekli (yukarıdaki sahiplik tasarımı olmadan kalkmaz).
 - `Schema::load_for_schema` çağrıları (backup.rs 604, vacuum.rs 430, vdbe_host.rs 2311, db_set.rs 443/453, lib.rs 2899/3785/3879/6076): eski yükleyicinin doğrudan okumaları; C'nin satır okumasına (`c_read_schema_rows`) bağlamak için de aynı sahiplik değişikliği gerekir (çoğu `&mut Btree` ile çalışır, bağlantıyı ödünç almaz).
+
+# 37. tur (R77: Y-62 schema ownership and the next B groups)
+
+Dal `paylasim`, başlangıç `840a2cb4`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r77/`, dondurulmuş ikililer `r77/a`..`r77/d`, koşular `r77-a`, `r77-c`, `r77-d`. Tasarım: `docs/tasarim/schema-tek.md` bölüm 9.
+
+## Yapılanlar
+- Sahiplik biçimi: şema nesneleri bağlantıya aittir (`DatabaseSet.c_schema_cache`), `Parse` taşıma ile ödünç alır ve `Drop`ta geri koyar; hazırlık dışı kullanıcılar da C'deki gibi kendi `Parse`ıyla aynı yoldan alır (`cgen::c_generator_scope`). Ayrıntı ve iç içe hazırlığın neden bitmediği schema-tek.md bölüm 9'da.
+- `sqlite3_blob_open` -> codegen `vdbeblob::sqlite3_blob_open_locate` (vdbeblob.c:162-273: sqlite3LocateTable, IsVirtual/HasRowid/TF_HasGenerated/IsView, sqlite3ColumnIndex, FK ve indeks hatası, blobColumnRef); blob yazmasının pre-update tablosu açılışta alınır (pBlob->pTab). `TableSchema::preupdate_table` silindi.
+- module_blob.rs (fts5/rtree) aynı aramayı kullanır; ikinci eski katalog kopyası silindi.
+- `table_column_metadata_in` -> `mainapi::sqlite3_table_column_metadata` (main.c:4086-4187).
+- `vtab_call_create`, `ensure_vtab_connected`, rtreecheck: `mainapi::sqlite3_find_table_info` (sqlite3FindTable; `Table.eTabType`, `vtab_args`).
+
+## Yapılmayanlar (değerlendirme)
+1. İç içe hazırlıkta paylaşım (`Source::Refs`, `c_prepare_while_interrupted` kalkması): schema-tek.md bölüm 9'daki üç engel çözülmeli.
+2. Yazma ön kilidi (madde 5): schema-tek.md bölüm 9 "Yazma ön kilidi". `OP_Transaction` ön kilidin yaptığı beş işi üstlenmeden silinemez.
+3. Kalan 9 `c_prepare_diagnostic` çağrısı: `compile_in_session` hâlâ çekirdek ayrıştırıcıyla (`parse_one_for_prepare_limited`) ve eski doğrulayıcılarla sürülüyor; `select_schema_use_of`'u öne almak yetmez, her `c_rejects_*`in eski doğrulayıcıdan önce C'ye sorması gerekir.
+4. Doğrudan `Schema::load_for_schema` çağrıları: eski katalog yükleyicisinin parçası; eski katalog silinene kadar kalır.
+5. Hâlâ eski kataloğu okuyanlar: `db_set` `find_*_in_set` zinciri (lib.rs 9113, 11522, 12131, 15371, stmt_class.rs:232, `target_write_db_for_stmt`), `c_integrity_check_collation_error`, `c_reindex_collation_error`.
+
+## Ek: autoindex1-113 (R68 gerilemesi, 7d2fcf52)
+Neden: `PRAGMA automatic_index=ON` önbellekteki SELECT'i süresi doldurur (pragma.c OP_Expire); Tcl `db eval` aynı SQL'in önbellekteki deyimini kullanır ve ilk `sqlite3_step` `sqlite3Reprepare` yapar. Port'ta `reprepare_in_open_tx` log yakalama kapsamı dışındaydı (`log_codegen` `capturing=false` ile iletiyi atıyordu); R68'den önce yeniden hazırlık bir yakalama içinden geçiyordu. Düzeltme: `reprepare_in_open_tx` bir `begin/end_codegen_log_capture` ile sarıldı. autoindex1 90/90; 69 günlüklü dosyada (autoindex*, where*, e_*, ...) C/d31/r76-c'ye göre kötüleşme yok.
+
+## Doğrulama (37. tur sonu)
+- `r77-d` (533 dosya: fts5/rtree/fts3/vtab/dbstat/swarm/json/pragma/alter/trigger/view/attach/temp/tkt/blob): C, d31 ve r76-c'ye göre kötüleşen yok. fts5aj `r77-d` içinde zaman aşımı (JOBS=3 yükü); tek başına geçti (52/52, 1395 s; r76-c'de 947 s: yük). dbstatus 143/145 r76-c ile aynı; fts3rnd zaman aşımı yükten (d31 zaten fail). İyileşenler: dbpagefault, fts3ao, fts3corrupt4, fts3misc, swarmvtab*, unionvtabfault.
+- Kilit günlükleri: zz_nl3, zz_nl5 C ile aynı; zz_nl7 14 satır fark.

@@ -1839,6 +1839,56 @@ fn c_prepare_impl(
 }
 
 
+/// Runs `f` on the code generator's view of the connection (C's `sqlite3 *db` with its
+/// `Parse`-less callers: `sqlite3_blob_open()` builds a `Parse` of its own, vdbeblob.c:156).
+/// The connection is lent, so a load the generator does (`sqlite3ReadSchema()`) or the TEMP
+/// database it opens (`sqlite3OpenTempDatabase()`) are the connection's own.
+pub(crate) fn c_generator_scope<R>(inner: &mut ConnectionInner, f: impl for<'a> FnOnce(Db<'a>) -> R) -> R {
+    let (busy_timeout, wal_autocheckpoint, default_locking_mode) = (
+        match inner.busy_policy { crate::busy::BusyPolicy::TimeoutMs(ms, _) => i32::try_from(ms).ok().map(i64::from), _ => Some(0) },
+        inner.wal_autocheckpoint_threshold,
+        i64::from(inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
+    );
+    let host = CgenHost {
+        bindings: PrepareBindings::Unbound,
+        src: Source::Lent { inner: std::cell::RefCell::new(inner), use_auth: false },
+        busy_timeout,
+        wal_autocheckpoint,
+        default_locking_mode,
+        explain_file_control: false,
+        schema_loaded: std::cell::Cell::new(false),
+        schema_read: std::cell::Cell::new(false),
+        callback_ran: std::cell::Cell::new(false),
+        suppress_vtab_callbacks: false,
+        deferred_vtab_connect: None,
+        vtab_misses: None,
+        vtabs: std::cell::RefCell::new(Vec::new()),
+        imposters: std::cell::OnceCell::new(),
+    };
+    let db = match &host.src {
+        Source::Lent { inner, .. } => make_db(&inner.borrow(), &host),
+        _ => unreachable!(),
+    };
+    let r = f(db);
+    // prepare.c:104: the first schema row a load read fixes the connection's encoding
+    if host.callback_ran.get()
+        && let Source::Lent { inner, .. } = &host.src
+    {
+        inner.borrow_mut().db_set.c_set_encoding_fixed();
+    }
+    r
+}
+
+/// The table, view or virtual table `name` of database `i_db` in the generator's schema
+/// objects (`sqlite3FindTable()`, build.c:370), `None` if the database has no such object.
+pub(crate) fn c_find_table(
+    inner: &mut ConnectionInner, i_db: sqliters_types::DatabaseId, name: &str,
+) -> Option<sqliters_codegen::mainapi::SchemaTableInfo> {
+    let db_name = inner.db_set.slot(i_db)?.name.clone();
+    c_generator_scope(inner, |db| sqliters_codegen::mainapi::sqlite3_find_table_info(db, Some(&db_name), name))
+        .filter(|t| t.i_db == i_db.index())
+}
+
 /// The program C builds for the PRAGMA `sql` of a nested statement (pragmaVtabFilter prepares
 /// "PRAGMA ..." against the connection).
 pub(crate) fn prepare_nested_pragma_program(ctx: &crate::exec_ctx::ExecContext<'_>, sql: &str) -> Option<Box<Program>> {
