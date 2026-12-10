@@ -191,7 +191,10 @@ pub fn sqlite3_add_returning(p: &mut Parse, list: ExprListId) {
     while p.a_schema.len() < 2 {
         p.a_schema.push(SchemaState::default());
     }
-    p.a_schema[1].trig_hash.insert("sqlite_returning", trig);
+    // (build.c:1555 names it "sqlite_returning_%p": one name per Parse, so that a statement
+    // prepared inside this one, from a virtual table's xBestIndex, neither replaces nor removes
+    // this one's entry; the arena index of the trigger is unique while both exist)
+    p.a_schema[1].trig_hash.insert(&format!("sqlite_returning_{}", trig.ix()), trig);
 }
 
 /// `isAsteriskTerm(pParse, pTerm)`: return true if the pExpr term from the RETURNING clause

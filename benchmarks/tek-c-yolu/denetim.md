@@ -658,3 +658,37 @@ Ara birleşik hal. k9 = k8 + R79, R80 (`trunk-denetim` `c4f6f892`) + R77 (`payla
 - **`cargo test --workspace`:** 61; k8'e göre yeni 2: `interrupted_prepare_invokes_virtual_table_constructor_once` (R77, `paylasim` `5510116d` düzeltti), `private_temporary_attachment_does_not_advance_named_wal_entry` (C testfixture: geçici ek "off" kalır; R84).
 - **CLI:** k8 ile aynı.
 - Ham sonuçlar: `target/c-ref-runs/koord-k9/`, `koord-k9.tsv`, `koord-k9-sql.tsv`, `koord-k9-cargo-fails.txt`; günlük `target/koord/koord-k9-tcl.log`.
+
+## koord-k11, koord-k12 (ara haller, birleşmedi; referans `01d2ef3c`, 2026-12-10)
+
+- **k10** (`56afef91` = k9 + paylasim R81/R83/R85 + trunk-denetim R82/R84): yalnız `cargo test` 63 bitti. Tcl koşusu oturum tmux'a taşınırken sahipsiz kaldı ve durduruldu.
+- **k11** (`0c896954` = k10 + R87 + R86):
+  - **Tcl:** 1190 C ile tam eşit; koord-k9'a göre iyi 54, kötü 27.
+  - **11 dosya disk dolu iken koştu:** fts5aj, fts5secure7, fts5update, recovercorrupt, recoverfault, rtree1/2/3/4/8/9. Tek başına hepsi k9 sayılarıyla geçti.
+  - **Gerçek gerilemeler:** bestindexH paniği ve changes2 1.3/2.4; R93 düzeltti.
+  - **İlk kez koşanlar** (`shared_cache`=1): shared8, sharedA, shared_err, thread001/002/005, dbstatus 4.x.
+  - **cargo:** 72; 9 codegen `vtab_tests` paniği, R90 düzeltti.
+- **k12** (`c9aaff5b` = k11 + R88 + R91 + R89):
+  - **Tcl:** 1200 C ile tam eşit; koord-k11'e göre iyi 15, kötü 7.
+  - **Gerileme:** enc-12.3/12.8 ve resetdb-860, kodlama denetimi; R93 düzeltti.
+  - **Yalnız sayı farkı (5 dosya):** faultsim toplamı.
+  - **cargo:** 69. `pragma_programs_match_c_*` ortamdan düştü: cargo clean `target/sqlite-ref` bağını silmişti.
+- Ham sonuçlar: `target/c-ref-runs/koord-k11*`, `koord-k12*`, `koord-k11-rerun/`.
+
+## koord-k13 (birleştirme `1102db8f` = `yetenek` `30ea9fbb`, referans `01d2ef3c`, 2026-12-10)
+
+Birleşik hal. k13 = k12 + paylasim `cf31d6ee` (R90, R93) + trunk-denetim `d5eb8ac3` (R92, R94).
+
+- **Rust** (ikililer `k13-30ea9fb`, JOBS=5, TIMEOUT=3000; backup_ioerr tek başına; iki ajan çalışıyordu):
+  - eşit 1370, bilinçli sapma 3 (dbstatus `bellek-bayt` kaydıyla), kapsam eksik 110, fark 61;
+  - **1204 dosya C ile tam eşit** (k9: 1170, k12: 1200).
+  - **koord-k12'ye göre iyi 7.**
+  - **Kötü 4, hepsi pass, yalnız yineleme sayısı:**
+    - btreefault 298 → 262 (C 530);
+    - incrvacuum_ioerr 4965 → 4561 (C 4393);
+    - ioerr 10952 → 10900 (C 10884);
+    - vacuum3 3322 → 3298 (C 5979).
+    - G/Ç toplamları C'ye yaklaştı. btreefault ve vacuum3'te bellek yinelemeleri azaldı; bellek dışı adlar R94/R95'te C'ye eşitlendi.
+- **`cargo test --workspace`:** 59 (k12: 69; 9 `vtab_tests` ve `pragma_programs_match_c_*` düzeldi; yeni ad yok).
+- **CLI:** k12 ile aynı.
+- **Ham sonuçlar:** `target/c-ref-runs/koord-k13/`, `koord-k13.tsv`, `koord-k13-sql.tsv`, `koord-k13-cargo-fails.txt`.

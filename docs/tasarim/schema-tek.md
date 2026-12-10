@@ -252,3 +252,87 @@ prepare.c:392 şema tablosunu `sqlite3_exec` ile okur, deyim halt'ında işlem b
 | `ANALYZE` / `DROP TABLE e1` / `CREATE VIRTUAL TABLE e2` | 32 / 33 / 25 | 28 / 29 / 21 | 32 / 33 / 25 |
 | `PRAGMA integrity_check` | 25 | 21 | 21 (kalan: pragma yolu işlemi önceden açıyor, `opened=false`) |
 Önceki 4 eksik, tamamen sqlite_stat1'in tek işlemde okunmasındandı (echo senaryosunda iç içe yeniden yükleme G/Ç doğurmuyordu; çünkü iç yükleme tutulan satırlardan okurdu). Paylaşımın kendisinin kanıtı: iç içe `Parse` artık yeniden yükleme yapmıyor (`adopt` ödünç nesneleri `loaded=[true,true]` ile alıyor) ve xBestIndex içinde yükleme yoktu; paylaşım eksik kalan bir ilk denemede (xBestIndex ödünç vermeden) echo `SELECT` +4 G/Ç yaptı.
+
+## 14. Uygulama durumu (42. tur, R89)
+
+### Hazırlık dışı ön denemeler (`c_prepare_diagnostic` ve akrabaları)
+Her ön denemenin neyi taklit ettiği ve ne yapıldığı. Ortak neden: çekirdeğin eski doğrulayıcısı bir deyimi reddederdi, ön deneme C'nin iletisini/konumunu "iyileştirirdi". Doğrulayıcı kalktığı için (`statement_not_prepared`) çekirdekten çıkan hata yalnız "not ported: ..." ve C'nin kendi hazırlık hatalarıdır; iyileştirme dalları ulaşılamazdı.
+| Yer | Taklit ettiği | Karar |
+|---|---|---|
+| `refine_prepare_error` (7 `c_prepare_diagnostic` çağrısı: row value misused, BY term out of range, misuse of aggregate, unknown database, ALTER ADD CHECK konumu, `create_name`/`view_upsert` yeniden hazırlığı) | C'nin ileti ve konumu; ileti eşleşmesi çekirdeğin eski iletilerine bağlıydı | silindi (kimlik işlemiydi) |
+| `prepare_name_error_offset`, `returning_qualified_column_offset`, `vdbe_host::scalar_when_row_subquery_error` | aynı | silindi |
+| `c_rejects_aggregate_order_by` | sqlite3ExprCodeTarget TK_AGG_FUNCTION "misuse of aggregate" | silindi; hata deyimin tek hazırlığından gelir |
+| `apply_select_column_names` yedeği | generateColumnNames | silindi; program zaten `c_machine` |
+| `Statement::column_decltype` yedeği + AST ile tür çıkarımı (~150 satır) | generateColumnTypes | silindi; yalnız programın `COLNAME_DECLTYPE`ı |
+| `prepare_constant_pragma` "unknown database" | sqlite3TwoPartName | yedek silindi; ilk hazırlığın hatası kullanılır |
+| `check_create_generated_column_errors` (`c_prepare_quiet`) | CREATE TABLE'ın C hatası (generated column, CHECK parametre/alt sorgu) | silindi; `c_write_of` aynı hatayı deyimin tek hazırlığından verir |
+| `prepare_integer_collation_select` (ikinci `c_prepare_quiet`) | sabit tamsayı SELECT'in COLLATE ile "veri yok" yolu | silindi |
+| `read_machine_program` quick_check(x) dalı | ikinci hazırlık | `precompiled` (ilk hazırlık) kullanılır |
+| `c_integrity_check_collation_error` | pragma.c integrity_check: `sqlite3OpenTableAndIndices` -> `sqlite3KeyInfoOfIndex` -> `sqlite3LocateCollSeq` | silindi; hazırlığın kendisi verir |
+`c_prepare_diagnostic`, `c_prepare_shared`, `PrepInner::Shared`, `without_authorizer` ve `ast_walk` modülü ölü kaldı, silindi. Yeni ön deneme eklenmedi.
+
+### `PRAGMA integrity_check` G/Ç (C 25, port 21 -> 25)
+Neden pragma yolunun "işlemi önceden açması" değildi: `compile_in_session`ın `c_integrity_check_collation_error` ön denemesi `ensure_schemas_loaded_for_prepare`ı C'nin hazırlığından ÖNCE çağırıyor, çekirdeğin eski şema yükleyicisi sqlite_stat1'i şema satırlarıyla aynı işlemde okuyordu (C: ayrı işlem, prepare.c:392 / :411). Ön deneme silinince hazırlıktaki `c_read_schema_rows` bölünmüş işlemleri kurdu. Ölçüm: `PRAGMA integrity_check`, `quick_check`, `integrity_check(t1)`, `integrity_check(5)`, `main.integrity_check` hepsi C ile aynı (25/25/15/25/25 echo'lu; 17 echo'suz, strace izi aynı sırada).
+Yan etki: corruptL-14.1. C'nin hazırlığı başarılı (`extra_schema_checks 0`); çekirdeğin eski yükleyicisi (`ensure_schemas_loaded_for_prepare`) `DBFLAG_EncodingFixed` C'nin yüklemesinde kurulduktan sonra aynı şemayı yeniden yükleyip kodlama denetimini ikinci kez yapıyordu ("attached databases must use the same text encoding"; C yalnız bir kez, prepare.c:327-345). Denetim, C'nin kendi `sqlite3InitOne`ının zaten yüklediği şema için (`DbSlot.c_loaded`) çekirdek yükleyicisinde atlanır. Bir deneme (kontrol pragmaları için ikinci yüklemeyi atlamak) fazladan okuma işlemi doğurdu (nl5: integrity_check 3 xLock çifti), bırakıldı. Kilit günlükleri: nl3 0, nl5 0, nl7 14 satır fark.
+
+### Yapılmayanlar
+- Paylaşımlı önbellekte şema `BtShared`a ait (shared8, C 10/10, port 5/10): ölçülmedi/uygulanmadı. Port'ta iki ayrı şema yapısı bağlantıya ait: C'nin nesneleri (`DatabaseSet.c_schema_cache`, arenalar `Parse`a taşınır) ve çekirdeğin eski kataloğu (`DbSlot.schema`). Paylaşım için ikisinin de bağlantılar arası paylaşılan, `Arc` altında bir yapıya (BtShared'da) taşınması ve taşıma (move) modelinin kilitlere dönüşmesi gerekir; arena erişimcileri `&Table` döndürdüğü için (bkz. §9) tasarım kararı gerektirir.
+- Bağlantının açık deyim listesi (`sqlite3_next_stmt`, stmt vtab): yapılmadı.
+
+## 15. Uygulama durumu (43. tur, R90)
+
+### Kalan ikinci hazırlıklar
+| Yer | Taklit ettiği | Karar |
+|---|---|---|
+| `c_reindex_collation_error` (compile_in_session, REINDEX'ten önce eski yükleyici) | build.c:5762 `sqlite3FindCollSeq(create=0)` + sqlite3RefillIndex'in `sqlite3LocateCollSeq`ı | silindi. C'nin kararı için `Host::note_collation_entry`/`has_collation_entry`: callback.c:262 (`db->init.busy` iken `findCollSeqEntry(create=1)`) şema yüklenirken kaydı yapar, `sqlite3_reindex` (`coll_seq_exists`) onu görür. Kayıt bağlantının `CollationRegistry.c_entries`inde kalır (aCollSeq). |
+| `check_c_prepare_error` ikinci `c_prepare_quiet` | deyimi ikinci kez hazırlamak | silindi; `r90-trace` koşusu (566 dosya: R89'un 540'ı, reindex*, collate*, shell*) hiçbir ikinci hazırlığa uğramadı |
+| `prepare_pragma_program` / `prepare_machine_pragma_program` / quick_check yedekleri | aynı | silindi (`c_prepare_quiet`, `c_prepare_with_file_control` ile) |
+
+G/Ç (`sqlite_io_error_pending`, taze bağlantıda ilk deyim, doğrudan ve prepare/step; ANALYZE'lı veritabanı; 27 deyim: REINDEX [yok/t1/i1/collation/yok-ad], SELECT [4 tür], PRAGMA [12 tür], VACUUM, EXPLAIN, INSERT, DROP INDEX, CREATE TABLE, görünüme INSERT): taban 5 deyim farklıydı (REINDEX 32/27/27/27/5, C 36/31/31/31/9: sqlite_stat1 şema işleminde okunuyordu), son: hepsi C ile aynı.
+
+### Eski katalog (`DbSlot.schema`) envanteri
+Okuyan/yazan 165 yer (metrik, başlangıç 170). Gruplar ve C karşılığı:
+| Grup | Yer (adet) | C karşılığı | Durum |
+|---|---|---|---|
+| Ad aramaları (`find_relation_in_set`, `find_view_in_set`, `find_user_table_in_set`, `find_virtual_table_in_set`, `resolve_catalog_table`) | db_set.rs ~2200-2480 (~40) | `sqlite3FindTable`/`sqlite3LocateTable` (build.c:370, 421) | açık; kullanıcıları: deyim sınıflaması (lib.rs 9145-9403), stmt_class.rs:169, vdbe_host.rs:191, vtab.rs:1667, lib.rs:12358. `cgen::c_find_table` yalnız tür/sütun sayısı/modül verir: sınıflama için yetmez. |
+| Çalışma anı tablo bilgisi (`Host::table_info` STRICT, `index_expr_mask`, without_rowid) | vdbe_host.rs 901-945, 2036, 2334 (~8) | C bu bilgiyi programın P4'ünde taşır (OP_TypeCheck `Table*`, OP_IdxInsert `KeyInfo`) | açık; gerekli iş: programa P4 olarak tablo bilgisi |
+| Sıralayıcı iş parçacığı kararı (`has_declared_unique_sort_key`, `binary_without_rowid_sort_table`) | vdbe_host.rs 90-150, 1074 | vdbesort.c'nin kararı, katalogla taklit | açık (AGENTS: karar C'nin yerinde) |
+| Şema çerezi/`loaded` | lib.rs 3294-3323, vdbe_host.rs 1119-1123, 1499-1504, 3086, db_set.rs 1387, 1521, 2086 (~15) | `DB_SchemaLoaded`, `pSchema->schema_cookie` | açık; C şemasının `schema_cookie`si `SchemaCache`te var, okuyucular oraya çevrilecek |
+| Yükleyici ve "taze" tutma (`ensure_fresh_in_tx_for_schema`, `ensure_fresh_with_rows`, `reload_schema*`, `rebind_collations`) | exec_ctx.rs 399-504, lib.rs 3005-3165, db_set.rs 432-451, 2883 | `sqlite3Init` | açık; `Schema::load_for_schema` kalan çağrıları: `DbSlot::reload_schema` (vtab_calls.rs:254 xCreate sonrası, db_set.rs:2861 TEMP), `Connection::reload_schema` (lib.rs:6098, genel API), `ensure_*` yolları |
+| Geçici (TEMP) tetikleyici bağları | db_set.rs 2610-2863 (~15) | `sqlite3FixTriggerStep`/ `pSchema` ayrımı | açık |
+| `c_collation_entries` yeniden oynatımı | attach.rs:254, lib.rs 3165/3323/12733, vdbe_host.rs:3695 | aCollSeq (callback.c:262) | C yolu artık Lent kaynakta kaydı kendisi yapıyor; `Source::Refs` için hâlâ yükleyiciden |
+| Geri yükleme/sıfırlama | lib.rs `restore_schemas_snapshot`, vdbe_host.rs `savepoint_schema_reset` | `sqlite3ResetAllSchemasOfConnection`, `sqlite3ResetOneSchema` | **bu tur**: eski yükleyiciyi eager çağıran 6 yer kalktı (aşağıda); anlık görüntüyle geri yükleme (`schemas_before`, `schemas_at_open`) duruyor |
+| recover.rs, amatch.rs, dbpage.rs, trigger.rs, blob.rs, module_blob.rs | ~25 | çoğu başka `.schema` (ad alanı); `module_blob.rs`, `blob.rs`: tablo adı/kök sayfa | açık |
+
+### Silinen çağrı ailesi: sıfırlamalarda eager eski yükleyici
+`Schema::load_for_schema` çağıranları 9 -> 4 (kalkanlar: backup.rs, lib.rs `restore_schemas_snapshot`, `abort_write_statement` `reset_on_fault`, geri alma sonrası döngü, `savepoint_schema_reset`; kalanlar: `DbSlot::reload_schema`, `Connection::reload_schema`, `ensure_*` yolları ve `vacuum.rs`). C sıfırlamada (backup.c:454, main.c:1548-1550, vdbe.c:9656, vacuum.c) şemayı okumaz; sonraki hazırlık okur. Yuvaya `Schema::default()` (yüklenmemiş) konur, sonraki hazırlık yükler. **VACUUM'daki eager okuma (vacuum.rs, yeni dosyanın katalogu) geri kondu:** kaldırınca interrupt.test 3090 -> 3083 (C 3099): eski yükleyicinin okuması `sqlite3_interrupt_count`u azaltan işlemler yapıyor ve C'nin VACUUM'da yaptığı, port'ta karşılığı olmayan VDBE adımlarını (ATTACH'in `sqlite3Init`i, vacuum.c execSql'ler) kazara kısmen taklit ediyor. Asıl fark: VACUUM'da C 9 interrupt kontrolü daha fazla yapıyor; kök bulunmadan bu okuma silinemez.
+Hedefli koşular: vacuum/vacuum2/backup/backup2/savepoint/savepoint2/rollback/schema/schema2/trans/trans2/alter/alter3/attach/attach3 hepsi k9 ile aynı sayıda.
+
+### Yapılmayanlar
+- Tek C şemasının `BtShared` düzeyine taşınması (shared8) ve açık deyim listesi: yapılmadı. Ön koşul: yukarıdaki tablodaki "açık" gruplar, özellikle ad aramaları ve çerez okuyucuları.
+- Bu turun başında k11 gerilemesi: codegen birim testi host'ları `lend_schema_cache`ı düşürüyordu; sözleşme (iki yöntem zorunlu, `LentSchemaSlot`) `b44fab4b`.
+
+## 16. 44. tur (R93)
+
+### checkSchema (Y-71)
+| C karar noktası | Port |
+|---|---|
+| `Parse.checkSchema` koyan yerler (build.c:1334-1335, 1484-1485 begin_table_error; sqlite3LocateTable "no such table"; ...) | codegen zaten koyuyor (`Parse.check_schema`); `sqliters_codegen::take_check_schema()` hazırlığın sonunda `check_schema && !init_busy` bayrağını verir (prepare.c:818) |
+| `sqlite3Prepare`: `if( pParse->checkSchema && db->init.busy==0 ) schemaIsValid(pParse)` (prepare.c:818-820) | `prepare_program_in_session`: bayrak varsa `c_schema_valid_check` |
+| `sqlite3LockAndPrepare`: yalnız `rc==SQLITE_SCHEMA` ise yeniden hazırlık (prepare.c:860-875) | `c_schema_valid_check()` true (şema sıfırlandı) ise ikinci `compile_in_session` |
+Silinenler: `c_sets_check_schema` (ileti metnine bakan), `c_schema_is_valid_probe` (deyim türüne bakan), "açık işlem var" koşulu (lib.rs ~10999). İç içe hazırlıklar (`prepare_nested`) kendi bayrağını tutar, dışarıdakini bozmaz.
+
+### VACUUM kesme sayısı
+Kök: (1) ATTACH'in `sqlite3Init` -> `sqlite3InitOne` şema SELECT'i (prepare.c:392) C'de ayrı bir VDBE programı; adımları `sqlite_interrupt_count`u azaltır (vdbe.c:1025). Port'ta eski yükleyici okuyordu, adım yoktu (8 adım). VACUUM'un ATTACH''i için (özel geçici dosya, kilit almaz) artık `read_schema_table` ile çalışıyor; sonunda C gibi okuma işlemi bitiriliyor. (2) C testfixture hata ayıklama derlemesi: `OP_Goto` P5 != 0 iken önceki `OP_ReleaseReg`e döner (vdbe.c:1125-1135); INSERT...SELECT'in her satırında fazladan bir adım. gdb ile (`sqlite3.c:99103` kesme noktası) C'nin VACUUM'u 350 adım, port şimdi 350. interrupt.test 3099 = C. Eski yükleyicinin eager okuması silindi.
+Kalan engel: adlı bir dosyanın ATTACH'inde (boş ya da dolu) C'nin şema SELECT adımları hâlâ yok (attach_func eski yükleyiciyle okuyor; ikinci okuma sysfault-2.x'e bir yineleme, nl5'e fazladan xLock/xUnlock çifti ekliyor). Çözüm: attach_func'ın okumasını VM okumasıyla değiştirmek (yuva önce bağlanır, satırlar `read_schema_table`dan gelir).
+
+### Eski katalog
+Denendi, kapanmadı: dört `ReadSchema` yerinde `slot.schema.loaded` yerine `slot.c_loaded` (C `DB_SchemaLoaded` aynası) okumak alter2, corrupt2, dbstatus2, e_uri, lock, schema3, shared, temptable dosyalarını k11'e göre düşürdü (iki aynanın anlamı henüz aynı değil: `c_loaded` C yüklemesiyle, `schema.loaded` eski yükleyiciyle işaretleniyor); geri alındı. Kalan `schema.loaded`/`schema_cookie` okuyucuları: lib.rs ensure_*/refresh_open_tx_schemas, exec_ctx.rs ensure_read_db/ensure_write_db, vdbe_host.rs meta_and_generation/cookie yazma, cgen.rs 1440/2136 (veritabanı bilgisi), db_set.rs TEMP/çerez. Engel: C şemasının `schema_cookie`si `SchemaCache`te ama codegen `DatabaseInfo` ve `OP_Transaction` karşılaştırması hâlâ eski çerezi kullanıyor; ad aramaları (`find_relation_*`) için deyim sınıflaması C şemasından tür/sütun/modül dışında bilgi gerektiriyor.
+
+### Ek bulgular (R93)
+- `schemaIsValid` yalnız yüklü şemanın çerezi değişmişse SQLITE_SCHEMA verir (prepare.c:556-558); `c_schema_valid_check` buna göre (`c_schema_cookie_changed`).
+- InitOne kodlama denetimi (prepare.c:336-344) codegen `init_one`'da, host yöntemi `file_text_encoding`; R89'un `!c_loaded_before` koşulu yüzünden çekirdekteki tek kopya hiç çalışmıyordu.
+- RETURNING geçici tetikleyicisi: `sqlite_returning_<indeks>` adı Parse başınadır (build.c:1555), her iki bırakma dalında silinir.
+- OP_Transaction SQLITE_SCHEMA: `changeCntOn=0` (vdbe.c:4392-4395) => `changes()` korunur.
+- C'nin testfixture'ı SQLITE_DEBUG: `OP_Goto` P5 fazladan `OP_ReleaseReg` adımı (vdbe.c:1125-1135) `sqlite_interrupt_count`u etkiler. gdb ile adım izi: `sqlite3.c:99103` kesme noktası (`target/koord/r93/gdb2`).
+- Eski katalog metriği 165 (değişmedi). `c_loaded` aynasını `schema.loaded` okuyucularının yerine koymak (4 yer) alter2/corrupt2/dbstatus2/e_uri/lock/schema3/shared/temptable'ı düşürdü; iki bayrağın kurulduğu anlar eşitlenmeden denenmemeli.

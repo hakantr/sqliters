@@ -26,7 +26,7 @@ fn main() {
         }
         let _ = writeln!(out, "=== {}", i + 1);
         if tree {
-            let (r, _, dump) = sqliters_codegen::prepare_with_tree_dump(Db::new(&NoHost), &sql, true);
+            let (r, _, dump) = sqliters_codegen::prepare_with_tree_dump(Db::new(&NoHost::default()), &sql, true);
             for l in dump {
                 let _ = writeln!(out, "{l}");
             }
@@ -35,7 +35,7 @@ fn main() {
             }
             continue;
         }
-        match prepare(Db::new(&NoHost), &sql) {
+        match prepare(Db::new(&NoHost::default()), &sql) {
             PrepareResult::Program(prog) => {
                 for l in explain_bytes(&prog) {
                     let _ = out.write_all(&l);

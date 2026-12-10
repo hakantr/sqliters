@@ -13,11 +13,18 @@ use crate::sqliteint::{VTable, VtabConnect, VtabModule};
 use crate::vtab::{IndexInfo, IndexInfoHidden};
 use crate::{Db, DbInfo, Host, PrepareResult};
 
-struct VtHost;
+#[derive(Default)]
+struct VtHost(crate::sqliteint::LentSchemaSlot);
 
 const SERIES_ID: u64 = 0x5C0B_3D35_4148;
 
 impl Host for VtHost {
+    fn lend_schema_cache(&self, cache: Box<crate::sqliteint::SchemaCache>) {
+        self.0.lend(cache);
+    }
+    fn take_lent_schema_cache(&self) -> Option<Box<crate::sqliteint::SchemaCache>> {
+        self.0.take()
+    }
     fn user_functions(&self, _name: &str) -> Vec<Arc<FuncDef>> {
         Vec::new()
     }
@@ -162,7 +169,7 @@ fn db(host: &VtHost) -> Db<'_> {
 }
 
 fn rows(sql: &str) -> Vec<String> {
-    let host = VtHost;
+    let host = VtHost::default();
     match crate::prepare(db(&host), sql) {
         PrepareResult::Program(prog) if prog.explain == 2 => prog
             .list(2)
@@ -185,7 +192,7 @@ fn rows(sql: &str) -> Vec<String> {
 }
 
 fn where_dump(sql: &str) -> Vec<String> {
-    let host = VtHost;
+    let host = VtHost::default();
     let (_, _, dump) = crate::prepare_with_where_dump(db(&host), sql);
     dump
 }
@@ -268,11 +275,18 @@ fn table_valued_function_errors() {
 // the reference build does. The host below answers xBestIndex with the same logic. Schema: CREATE TABLE t(a INTEGER
 // PRIMARY KEY, b TEXT DEFAULT 'x', c REAL, d) (cookie 1).
 
-struct VtxHost;
+#[derive(Default)]
+struct VtxHost(crate::sqliteint::LentSchemaSlot);
 
 const VTX_ID: u64 = 0x5C81_0A32_DF38;
 
 impl Host for VtxHost {
+    fn lend_schema_cache(&self, cache: Box<crate::sqliteint::SchemaCache>) {
+        self.0.lend(cache);
+    }
+    fn take_lent_schema_cache(&self) -> Option<Box<crate::sqliteint::SchemaCache>> {
+        self.0.take()
+    }
     fn user_functions(&self, _name: &str) -> Vec<Arc<FuncDef>> {
         Vec::new()
     }
@@ -349,7 +363,7 @@ impl Host for VtxHost {
 }
 
 fn vtx(sql: &str) -> (Vec<String>, Vec<String>) {
-    let host = VtxHost;
+    let host = VtxHost::default();
     let mut db = Db::new(&host);
     db.a_db = vec![
         DbInfo { z_db_s_name: "main".into(), has_bt: true, file_format: 4, schema_cookie: 1, ..DbInfo::default() },

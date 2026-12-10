@@ -1570,3 +1570,48 @@ Dal `paylasim`, başlangıç `56afef91`. Scratch `/tmp/claude-1000/s/09025413324
 3. `PRAGMA integrity_check` G/Ç C 25, port 21: pragma yolu işlemi önceden açıyor (`check_pragma_runs_once`).
 4. `grew` yolu (iç hazırlık şemayı büyütürse dış nesneleri bırakmaz) hiçbir senaryoda tetiklenmedi, testi yok.
 5. cargo: `-p sqliters --tests` k9 listesine göre yeni ad: `c_reference_3_54_1_and_phase1_3_manifest`, `phase6_gate_1_...manifest_audit`, `phase7_gate_1_...manifest_audit`, `test_gate2_1_...manifest` (shared_cache/incr_vacuum bildirimi, R84 kaynaklı görünüyor; bu turun değil).
+
+# 42. tur (R89: hazırlık ön denemeleri, integrity_check G/Ç)
+
+Dal `paylasim`, başlangıç `0c896954`. Tasarım: `docs/tasarim/schema-tek.md` §14. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r89/` (ikili `bin3`, liste `l3.lst` 540 dosya, koşu `r89-c`).
+
+## Yapılanlar
+- `3c3d8b64`: `c_prepare_diagnostic` ve akrabaları (refine_prepare_error, c_rejects_aggregate_order_by, check_create_generated_column_errors, prepare_integer_collation_select, column_decltype/column_names yedekleri, c_integrity_check_collation_error ...) silindi; `PRAGMA integrity_check` G/Ç C ile aynı (25/25); corruptL-14.1 için çekirdek yükleyicisinin ikinci kodlama denetimi atlandı.
+- Doğrulama: 540 dosyalık hedefli koşu C/k9/d31'e göre kötüleşen yok (altermalloc, e_fts3, pagerfault, dbstatus, unionvtabfault, walfault farkları k11 ikilisiyle aynı: R89'dan bağımsız; shell1 CLI ikilisi ister, geçiyor 200/200). cargo `-p sqliters --tests`: k10 listesine göre yeni başarısız yok. Kilit günlükleri nl3 0, nl5 0, nl7 14.
+
+## Kalan
+1. shared8 (5/10): paylaşımlı önbellekte şema BtShared'da. Yapılmadı. İki şema yapısı bağlantıya ait (C `SchemaCache` arenaları ve çekirdeğin `DbSlot.schema` kataloğu); ikisi de `Arc` ile BtShared'da paylaşılmalı, arena taşıma modeli (§9) kilide dönmeli. Tasarım turu gerekir.
+2. Bağlantının açık deyim listesi (`sqlite3_next_stmt`, stmt vtab): yapılmadı.
+3. Hâlâ ikinci hazırlık yapanlar: `check_c_prepare_error` (`c_prepare_quiet`, lib.rs ~8944), `prepare_pragma_program` yedeği, `c_reindex_collation_error` (REINDEX için eski yükleyiciyi C'nin hazırlığından önce çağırır: integrity_check ile aynı sorun sınıfı).
+
+# 43. tur (R90: ikinci hazırlıklar ve eski yükleyicinin eager çağrıları)
+
+Dal `paylasim`, başlangıç `eb197727`. Tasarım: `docs/tasarim/schema-tek.md` §15. Scratch `/home/hakan/github/sqliters/target/koord/r90/` (G/Ç sondası `zz_io.test` + `runio.sh c|rs <bindir> <out>` + `cmpio.sh`; liste `list.txt` 566 dosya; ikililer `target/c-ref-runs/bin/r90c`; koşular `r90-trace`, `r90-c`).
+
+## Yapılanlar
+- `b44fab4b`: k11 gerilemesi: `Host::lend_schema_cache`/`take_lent_schema_cache` zorunlu çift, test host'ları `LentSchemaSlot` tutuyor (vtab_tests 9 test geçiyor; `-p sqliters -p sqliters-codegen -p sqliters-core --lib`: codegen 48/48, core'da yalnız taban 3 `one_shot_prepare_lifecycle`).
+- `6beb4ae8`: `c_reindex_collation_error` silindi; REINDEX G/Ç C ile aynı; `Host::note_collation_entry/has_collation_entry`.
+- `2409a878`: eager eski yükleyici çağrıları (6) ve ikinci hazırlık yedekleri silindi. Sonradan VACUUM'daki eager okuma geri kondu (interrupt.test 3090 -> 3083 oluyordu, C 3099; bkz. §15), yani net 5 çağrı kalktı.
+- Metrik `.schema` okuyan: 170 -> 165.
+
+## Kalan
+1. Eski katalog: §15 tablosundaki "açık" gruplar. Sıra önerisi: (a) şema çerezi/`loaded` okuyucuları C `SchemaCache`ine, (b) ad aramaları (deyim sınıflaması) C şemasına, (c) çalışma anı `table_info` P4'e, (d) sıralayıcı kararı vdbesort'a, (e) `ensure_fresh_*`/`load_for_schema` ve snapshot geri yükleme.
+2. VACUUM'da C interrupt.test'te 9 interrupt kontrolü fazla yapıyor (3099 vs 3090): kök bulunmalı, sonra vacuum.rs'deki eager okuma silinir.
+3. shared8, açık deyim listesi: yapılmadı.
+
+# 44. tur (R93: checkSchema, VACUUM kesme sayısı, k11/k12 gerilemeleri)
+
+Dal `paylasim`, başlangıç `e19afd30`. Tasarım: `docs/tasarim/schema-tek.md` §16. Scratch `/home/hakan/github/sqliters/target/koord/r93/` (ikililer `bin1`..`bin9`, `binbase`; gdb betikleri `gdbcmds`, `gdb2`; koşular `r93e` tam hedefli liste `list2.txt` 553 dosya).
+
+## Yapılanlar
+- `a61f3f29` Y-71: `schemaIsValid` `Parse.checkSchema` ile (`take_check_schema`/`peek_check_schema`); `c_sets_check_schema` ve `c_schema_is_valid_probe` silindi.
+- `ff0b8d6e` `OP_Goto` P5 hata ayıklama davranışı; `a2b36019`+`3bfb9a7f`+`dab33ef6` VACUUM'un ATTACH `sqlite3Init` adımları (yalnız `ATTACH ''`), eager katalog okuması silindi. interrupt.test 3099 = C; sysfault 1380 = C.
+- `9782b092` changes2 (SQLITE_SCHEMA `changes()`'i bozmaz); `c11dc6de` bestindexH (RETURNING tetikleyici adı); `481d6143` enc-12.3/12.8/resetdb-860 (InitOne kodlama denetimi codegen'de); `0fffa29a` schemaIsValid retry yalnız çerez değişince (attachmalloc).
+- `548c9158`/`ecfae982`: c_loaded okuyucuları denendi, geri alındı.
+- Gate (553 dosya, `r93e` + hedefli yeniden koşu): k11'e göre kötüleşen yok; düzelenler bestindexH, changes2, interrupt, sysfault, unionvtabfault. pagerfault 10431 k12'de de böyle. Kilit günlükleri: nl3 0, nl5 0, nl7 22 satır. cargo test: k11 tabanına göre yeni düşen yok (58 ad, taban 72).
+- Metrik `.schema` okuyan: 165 (değişmedi).
+
+## Kalan
+1. Adlı dosya ATTACH'inde C'nin şema SELECT'i (adımlar/kilit): attach_func'ın okumasını VM okumasıyla değiştir (yuvayı önce bağla).
+2. Eski katalog (§15 tablosu): ad aramaları, çerez/`loaded` okuyucuları (önce `c_loaded` ile `schema.loaded` kurulma anlarını eşitle).
+3. enc-11.2 k11'de de düşüyor (C'de geçiyor): ayrı inceleme.

@@ -1030,6 +1030,7 @@ fn coll_seq_exists(p: &Parse, z: &str) -> bool {
         .iter()
         .any(|b| b.eq_ignore_ascii_case(z))
         || p.db.host.find_collation(z).is_some()
+        || p.db.host.has_collation_entry(z)
 }
 
 /// `sqlite3Reindex(pParse, pName1, pName2)`: generate code for the REINDEX command.

@@ -1337,6 +1337,10 @@ pub trait Host {
     /// `sqlite3InitOne()` (prepare.c:331-345): the main database's recorded text encoding becomes
     /// `ENC(db)` while the encoding is not fixed yet; `None`: it stays.
     fn load_text_encoding(&self, _i_db: usize) -> Option<u8> { None }
+    /// `meta[BTREE_TEXT_ENCODING-1] & 3` of a non-empty database whose encoding is recorded
+    /// (prepare.c:331-345), what an attached database (or main once DBFLAG_EncodingFixed) is
+    /// compared with `ENC(db)`; `None` for an empty file or a host that does not know it.
+    fn file_text_encoding(&self, _i_db: usize) -> Option<u8> { None }
     /// `sqlite3OpenTempDatabase()` opened the temp database (`db->aDb[1].pBt`) while the
     /// statement was prepared: C's connection has it open from now on. Returns the result code
     /// of `sqlite3BtreeOpen()` (btree.c), `SQLITE_OK` when it opened.
@@ -1377,6 +1381,12 @@ pub trait Host {
     /// (`sqlite3FindCollSeq`; the lookup ignores ASCII case). BINARY, NOCASE and RTRIM are
     /// known to the code generator itself.
     fn find_collation(&self, name: &str) -> Option<String>;
+    /// `sqlite3FindCollSeq(db, enc, name, 0)!=0` for an entry without a comparison function:
+    /// callback.c:262 `findCollSeqEntry(create=1)` makes one of the name a schema being loaded
+    /// uses (`sqlite3LocateCollSeq` while `db->init.busy`), and it stays in `db->aCollSeq`.
+    fn has_collation_entry(&self, _name: &str) -> bool { false }
+    /// The entry `sqlite3LocateCollSeq()` makes while `db->init.busy` (see [`Self::has_collation_entry`]).
+    fn note_collation_entry(&self, _name: &str) {}
     /// The rows of `sqlite_schema` of database `i_db` in rowid order ("SELECT*FROM
     /// sqlite_schema ORDER BY rowid" of `sqlite3InitOne()`): the generator builds its schema
     /// objects from the SQL text of these rows exactly as `sqlite3InitCallback()` does.
@@ -1409,12 +1419,12 @@ pub trait Host {
     /// The schema objects a prepare in progress lends to the statements that prepare inside
     /// it ([`Parse::with_schema_lent`]): C's `db->aDb[].pSchema` is one object for the outer
     /// and the nested prepare alike.
-    fn lend_schema_cache(&self, _cache: Box<SchemaCache>) {}
+    /// A host must keep what it is lent until [`Host::take_lent_schema_cache`] asks for it:
+    /// [`Parse::lend_schema_back`] relies on getting the objects back.
+    fn lend_schema_cache(&self, cache: Box<SchemaCache>);
     /// What [`Host::lend_schema_cache`] lent, or what a nested prepare gave back; `None` when
     /// there is none (a nested prepare holds it).
-    fn take_lent_schema_cache(&self) -> Option<Box<SchemaCache>> {
-        None
-    }
+    fn take_lent_schema_cache(&self) -> Option<Box<SchemaCache>>;
     /// `sqlite3InitCallback()` ran for a schema row (prepare.c:104: the connection's
     /// `DBFLAG_EncodingFixed` is set at the first row, a load that fails later included).
     fn note_init_callback(&self) {}
@@ -1474,9 +1484,28 @@ pub trait Host {
     }
 }
 
+/// The place a [`Host`] keeps the schema objects a prepare lends to its nested prepares.
+#[derive(Default)]
+pub struct LentSchemaSlot(std::cell::RefCell<Option<Box<SchemaCache>>>);
+impl LentSchemaSlot {
+    pub fn lend(&self, cache: Box<SchemaCache>) {
+        *self.0.borrow_mut() = Some(cache);
+    }
+    pub fn take(&self) -> Option<Box<SchemaCache>> {
+        self.0.borrow_mut().take()
+    }
+}
+
 /// A [`Host`] with no application-defined functions or collations.
-pub struct NoHost;
+#[derive(Default)]
+pub struct NoHost(LentSchemaSlot);
 impl Host for NoHost {
+    fn lend_schema_cache(&self, cache: Box<SchemaCache>) {
+        self.0.lend(cache);
+    }
+    fn take_lent_schema_cache(&self) -> Option<Box<SchemaCache>> {
+        self.0.take()
+    }
     fn user_functions(&self, _name: &str) -> Vec<Arc<FuncDef>> {
         Vec::new()
     }
@@ -2315,6 +2344,16 @@ impl<'a> Parse<'a> {
         }
     }
 
+    /// `sqlite3DeleteReturning()`: "sqlite3HashInsert(&db->aDb[1].pSchema->trigHash, pRet->zName, 0)".
+    fn remove_returning_from_trig_hash(&mut self) {
+        if let Some(r) = &self.p_returning {
+            let name = format!("sqlite_returning_{}", r.ret_trig.ix());
+            if let Some(s) = self.a_schema.get_mut(1) {
+                s.trig_hash.remove(&name);
+            }
+        }
+    }
+
     /// Leaves the schema objects for the next run (see [`Self::adopt_schema_cache`]), when
     /// every schema is loaded.
     pub fn release_schema_cache(&mut self) {
@@ -2323,6 +2362,9 @@ impl<'a> Parse<'a> {
         if let Some(l) = self.schema_lent_in.take() {
             self.schema_cache_key = None;
             let grew = self.schema_arena_lens != Some(l.at_adopt);
+            // (sqlite3DeleteReturning, build.c: the RETURNING trigger of this statement leaves
+            // the TEMP schema's trigHash)
+            self.remove_returning_from_trig_hash();
             self.truncate_to_schema_arena_end();
             let key = self.schema_cache_key();
             let mut c = self.take_schema_arenas(key);
@@ -2344,9 +2386,7 @@ impl<'a> Parse<'a> {
         // (sqlite3DeleteReturning, a cleanup of the parse: the RETURNING trigger leaves the
         // TEMP schema's trigHash)
         // (no schema trigger has that name: "sqlite_" names are reserved)
-        if let Some(s) = self.a_schema.get_mut(1) {
-            s.trig_hash.remove("sqlite_returning");
-        }
+        self.remove_returning_from_trig_hash();
         // (the statement's objects are not kept)
         self.truncate_to_schema_arena_end();
         let c = self.take_schema_arenas(key);

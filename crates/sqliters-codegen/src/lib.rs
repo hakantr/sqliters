@@ -182,7 +182,32 @@ fn prepare_result(mut p: Parse<'_>) -> PrepareResult {
     r
 }
 
+thread_local! {
+    /// `Parse.checkSchema` of the last statement prepared on this thread (see [`take_check_schema`]).
+    static CHECK_SCHEMA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `Parse.checkSchema` of the statements prepared since the last call, cleared by the call:
+/// sqlite3Prepare() runs schemaIsValid() when the parser set it and `db->init.busy` is 0
+/// (prepare.c:818-820), whatever became of the statement.
+pub fn take_check_schema() -> bool {
+    CHECK_SCHEMA.with(|c| c.replace(false))
+}
+
+/// [`take_check_schema`] without clearing it.
+pub fn peek_check_schema() -> bool {
+    CHECK_SCHEMA.with(|c| c.get())
+}
+
+/// Sets what [`take_check_schema`] reports; a nested prepare puts back what was pending before it.
+pub fn set_check_schema(v: bool) {
+    CHECK_SCHEMA.with(|c| c.set(v));
+}
+
 fn prepare_result_of(p: &mut Parse<'_>) -> PrepareResult {
+    if p.check_schema && !p.db.init_busy {
+        CHECK_SCHEMA.with(|c| c.set(true));
+    }
     #[cfg(test)]
     for e in &p.init_errors {
         eprintln!("schema load: {e}");
