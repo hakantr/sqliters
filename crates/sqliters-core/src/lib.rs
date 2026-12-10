@@ -12039,8 +12039,13 @@ impl Statement {
 
     /// `sqlite3_stmt_status(pStmt, op, resetFlg)`: the statement's `Vdbe.aCounter[op]`
     /// (FULLSCAN_STEP 1 ... FILTER_HIT 8), cleared after it is read when `reset` is set.
-    /// SQLITE_STMTSTATUS_MEMUSED (99) and unknown ops report 0.
+    /// SQLITE_STMTSTATUS_MEMUSED (99) is the bytes the statement's program and registers occupy
+    /// (vdbeapi.c:2233-2243 counts what `sqlite3VdbeDelete()` frees); unknown ops report 0.
     pub fn stmt_status(&mut self, op: i32, reset: bool) -> i32 {
+        if op == 99 {
+            let program = self.c_machine.as_ref().or(self.c_machine_write.as_ref());
+            return program.map_or(0, |p| i32::try_from(p.memory_used()).unwrap_or(i32::MAX));
+        }
         let Some(idx) = usize::try_from(op).ok().filter(|i| (1..=8).contains(i)) else {
             return 0;
         };
