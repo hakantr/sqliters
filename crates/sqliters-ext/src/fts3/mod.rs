@@ -991,7 +991,8 @@ impl VirtualTable for Fts3Vtab {
                 sq(&format!("{new_name}_{s}"))
             );
             if let Err(e) = ctx.execute_sql(&sql, &[]) {
-                r = Err(e);
+                // fts3DbExec returns the bare result code (fts3.c:3969)
+                r = Err(table::bare_rc(e));
                 break;
             }
         }

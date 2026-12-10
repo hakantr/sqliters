@@ -293,3 +293,24 @@ finish_test
     assert!(report.is_ok(), "{report:?}");
     assert_eq!(report.passed, 2);
 }
+
+/// fts3ao-2.5, 2.9, fts3.c:3969 fts3DbExec(): xRename returns the bare result code, so a rename
+/// that collides with an existing shadow table reports "SQL logic error", not the inner message.
+#[test]
+fn fts3_rename_failure_reports_bare_result_code() {
+    let script = r#"
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+set testprefix td_fts3ren
+do_execsql_test 1.0 {
+  CREATE VIRTUAL TABLE fts_t1 USING fts3(a, b);
+}
+do_catchsql_test 1.1 {
+  CREATE TABLE t1_segdir(a, b, c);
+  ALTER TABLE fts_t1 RENAME to t1;
+} {1 {SQL logic error}}
+finish_test
+"#;
+    let report = sqliters_tcltest::evaluate_test_script("td_fts3ren", script);
+    assert!(report.is_ok(), "{report:?}");
+}
