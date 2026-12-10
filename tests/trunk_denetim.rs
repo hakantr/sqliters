@@ -335,3 +335,41 @@ fn readonly_fallback_reuses_parked_descriptor() {
     let report = sqliters_tcltest::evaluate_test_script("readonly", &script);
     assert!(report.is_ok(), "{report:?}");
 }
+
+/// btree.c:10447/10385: `sqlite3BtreeDropTable` -> `sqlite3BtreeClearTable` runs `saveAllCursors`,
+/// which gives back the pages the statement's open cursors hold, so `clearDatabasePage`'s
+/// reference-count check (btree.c:10320) sees only its own reference. DROP TABLE after a DELETE
+/// with a deferred foreign key (the foreign-key drop program keeps a cursor on the table) is `ok`.
+#[test]
+fn drop_table_with_open_cursor_passes_clear_database_page_check() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE first_child(id INTEGER PRIMARY KEY, pid REFERENCES parent(id));
+         CREATE TABLE second_child(id INTEGER PRIMARY KEY, pid REFERENCES parent(id));
+         INSERT INTO parent VALUES(1);
+         INSERT INTO first_child VALUES(11,1);
+         INSERT INTO second_child VALUES(21,1);
+         BEGIN;
+         PRAGMA defer_foreign_keys=ON;
+         DELETE FROM parent;
+         SAVEPOINT before_drop;
+         DROP TABLE first_child;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT 'ok'"), vec!["'ok'"]);
+}
+
+/// corruptC-2.2 (btree.c:9693, findCell): replacing a row through a cell pointer that points
+/// past the page (`maskPage & get2byte(..)` wraps it into the page) is not an error of the UPDATE;
+/// only the following integrity_check reports "Offset .. out of range" (check-in 0b86fbca66).
+#[test]
+fn replace_through_wrapped_cell_pointer_like_c() {
+    let script = std::fs::read_to_string("sqlite/test/corruptC.test").expect("sqlite/test/corruptC.test");
+    let end = script.find("# test that a corrupt free cell size is handled (seed 13329)").expect("corruptC-2.3");
+    let script = format!("{}\nfinish_test\n", &script[..end]);
+    let report = sqliters_tcltest::evaluate_test_script("corruptC", &script);
+    assert!(report.is_ok(), "{report:?}");
+    assert_eq!(report.passed, 4);
+}
