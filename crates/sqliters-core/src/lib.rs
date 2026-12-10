@@ -11547,6 +11547,9 @@ impl Statement {
                     // (C's sqlite3InitCallback() counts the rows the core reads here)
                     inner.ensure_schemas_loaded_for_prepare(false)?;
                 }
+                // (the diagnostic prepare only sees the connection: the schema it loads is read here,
+                // where C's sqlite3Init() reads it, prepare.c:392-404)
+                let _ = inner.c_read_pending_schema_rows();
                 if let sqliters_codegen::PrepareResult::Error { code, message, offset } =
                     cgen::c_prepare_diagnostic(inner, sql)
                     && (message == "Recursion limit"
