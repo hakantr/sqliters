@@ -2958,9 +2958,9 @@ impl Pager {
         &mut self,
         honor_persistence: bool,
         wal_close_failed: &mut bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         *wal_close_failed = true;
-        let acquired_shared = self.wal.is_none() && self.db_file()?.lock_level() == LockLevel::NoLock;
+        let mut closed_wal = false;
         if self.wal.is_none() {
             self.lock_db_file(LockLevel::Shared)?;
             let exists_res = match self.wal_path.as_deref() {
@@ -3002,21 +3002,13 @@ impl Pager {
                 }
                 return Err(e);
             }
-        } else {
-            // With no WAL to close, the exclusive lock belongs to the
-            // page-one rewrite (sqlite3BtreeSetVersion).
-            *wal_close_failed = false;
-            if let Err(error) = self.acquire_exclusive_lock_or_restore() {
-                // The xAccess probe acquired SHARED without opening a B-tree
-                // reader. Release it so the other connection can close its WAL.
-                if acquired_shared && self.locking_mode == LockingMode::Normal {
-                    let _ = self.unlock_db_file(LockLevel::NoLock);
-                }
-                return Err(error);
-            }
+            closed_wal = true;
         }
+        // With no WAL object nothing is closed and no EXCLUSIVE lock is taken:
+        // sqlite3PagerCloseWal() (pager.c:7780-7810) only did pagerLockDb(SHARED) +
+        // xAccess; the page-one rewrite (sqlite3BtreeSetVersion) takes its own locks.
         *wal_close_failed = false;
-        Ok(())
+        Ok(closed_wal)
     }
 
     /// Resolves `mode` against backing-store capabilities (`vdbe.c:8261-8272`, `pager.c:7440`),
@@ -3295,7 +3287,7 @@ impl Pager {
                 ));
             }
 
-            self.close_wal_for_mode_switch(honor_persistence, wal_close_failed)?;
+            let closed_wal = self.close_wal_for_mode_switch(honor_persistence, wal_close_failed)?;
             if std::mem::take(&mut self.dv_wal_page1_written) {
                 // `sqlite3PagerSharedLock` of the header rewrite below: the database file now
                 // carries the page 1 this connection committed through the WAL, which is not
@@ -3313,8 +3305,10 @@ impl Pager {
             };
             self.journal_mode = tx_rb_mode;
             self.suppress_auto_wal = true;
-            self.header_loaded = false;
-            self.pcache_reset();
+            if closed_wal {
+                self.header_loaded = false;
+                self.pcache_reset();
+            }
 
             let step_res: Result<()> = (|| {
                 if honor_persistence
