@@ -251,3 +251,87 @@ fn constant_or_group_by_after_error() {
     let err = conn.query("SELECT a, nosuchcol FROM t GROUP BY a", &[]).unwrap_err();
     assert_eq!(err.message, "no such column: nosuchcol");
 }
+
+/// recovercorrupt2-4.1, btree.c:3371-3375: a deserialized (memdb) database whose header has read
+/// version 2 reaches sqlite3PagerOpenWal(), which fails with SQLITE_CANTOPEN (pager.c:7754)
+/// because the memdb VFS has no shared memory. The port reported SQLITE_CORRUPT.
+#[test]
+fn memdb_with_wal_header_cannot_open() {
+    let mut page = vec![0u8; 4096];
+    page[..16].copy_from_slice(b"SQLite format 3\0");
+    page[16..32].copy_from_slice(&[0x00, 0x01, 0x01, 0x02, 0x00, 0x40, 0x20, 0x20, 0x01, 0x00, 0xff, 0x00, 0x42, 0x01, 0x10, 0x01]);
+    let conn = Connection::open_in_memory().unwrap();
+    conn.deserialize(&page, false).unwrap();
+    let err = conn.query("SELECT count(*) FROM sqlite_master", &[]).unwrap_err();
+    assert_eq!(err.to_string(), "unable to open database file");
+}
+
+/// fts3misc-7.1, fts4unicode-12.1, fts3_write.c:5397: the integrity-check tokenizes the text of a
+/// row up to the first NUL (xOpen(..., -1)), as indexing does; the port compared a checksum of the
+/// whole value and reported SQLITE_CORRUPT_VTAB.
+#[test]
+fn fts3_integrity_check_stops_at_nul() {
+    let script = r#"
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+set testprefix td_fts3nul
+do_execsql_test 1.0 {
+  CREATE VIRTUAL TABLE vt0 USING fts3(c0);
+  INSERT INTO vt0 VALUES (x'00');
+  INSERT INTO vt0(vt0) VALUES('integrity-check');
+} {}
+do_execsql_test 2.0 {
+  CREATE VIRTUAL TABLE t12 USING fts4;
+  INSERT INTO t12 VALUES('abc' || char(0) || 'def');
+  INSERT INTO t12(t12) VALUES('integrity-check');
+  CREATE VIRTUAL TABLE t12aux USING fts4aux(t12);
+  SELECT * FROM t12aux;
+} {abc * 1 1 abc 0 1 1}
+finish_test
+"#;
+    let report = sqliters_tcltest::evaluate_test_script("td_fts3nul", script);
+    assert!(report.is_ok(), "{report:?}");
+    assert_eq!(report.passed, 2);
+}
+
+/// fts3ao-2.5, 2.9, fts3.c:3969 fts3DbExec(): xRename returns the bare result code, so a rename
+/// that collides with an existing shadow table reports "SQL logic error", not the inner message.
+#[test]
+fn fts3_rename_failure_reports_bare_result_code() {
+    let script = r#"
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+set testprefix td_fts3ren
+do_execsql_test 1.0 {
+  CREATE VIRTUAL TABLE fts_t1 USING fts3(a, b);
+}
+do_catchsql_test 1.1 {
+  CREATE TABLE t1_segdir(a, b, c);
+  ALTER TABLE fts_t1 RENAME to t1;
+} {1 {SQL logic error}}
+finish_test
+"#;
+    let report = sqliters_tcltest::evaluate_test_script("td_fts3ren", script);
+    assert!(report.is_ok(), "{report:?}");
+}
+
+/// corruptH-1.3, 2.3, 3.3 (btree.c clearDatabasePage, clearCellOverflow, moveToRoot; 0a4a0aa
+/// belongs to the same family): a page that another cursor holds is not cleared or freed
+/// (reference count), and a held root page that is reused by another b-tree is detected
+/// (`intKey` of the shared `MemPage`). The cases are the ones of the C test file.
+#[test]
+fn shared_page_reuse_is_detected_like_c() {
+    let script = std::fs::read_to_string("sqlite/test/corruptH.test").expect("sqlite/test/corruptH.test");
+    let report = sqliters_tcltest::evaluate_test_script("corruptH", &script);
+    assert!(report.is_ok(), "{report:?}");
+    assert_eq!(report.passed, 9);
+}
+
+/// readonly-1.3 (os_unix.c:6730 findReusableFd on the read-only retry): reopening a read-only
+/// database through a read-write request must reuse the parked descriptor, not leak one per open.
+#[test]
+fn readonly_fallback_reuses_parked_descriptor() {
+    let script = std::fs::read_to_string("sqlite/test/readonly.test").expect("readonly.test");
+    let report = sqliters_tcltest::evaluate_test_script("readonly", &script);
+    assert!(report.is_ok(), "{report:?}");
+}
