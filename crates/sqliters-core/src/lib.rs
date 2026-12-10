@@ -12043,8 +12043,11 @@ impl Statement {
     /// (vdbeapi.c:2233-2243 counts what `sqlite3VdbeDelete()` frees); unknown ops report 0.
     pub fn stmt_status(&mut self, op: i32, reset: bool) -> i32 {
         if op == 99 {
-            let program = self.c_machine.as_ref().or(self.c_machine_write.as_ref());
-            return program.map_or(0, |p| i32::try_from(p.memory_used()).unwrap_or(i32::MAX));
+            let used = match self.c_machine_vm.as_ref() {
+                Some(vm) => vm.memory_used(),
+                None => self.c_machine.as_ref().or(self.c_machine_write.as_ref()).map_or(0, |p| p.memory_used()),
+            };
+            return i32::try_from(used).unwrap_or(i32::MAX);
         }
         let Some(idx) = usize::try_from(op).ok().filter(|i| (1..=8).contains(i)) else {
             return 0;

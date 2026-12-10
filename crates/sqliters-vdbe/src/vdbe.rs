@@ -3084,6 +3084,19 @@ pub fn mem_digest(m: &Mem) -> String {
 }
 
 impl Vdbe {
+    /// What `sqlite3VdbeDelete()` frees, for `sqlite3_stmt_status(SQLITE_STMTSTATUS_MEMUSED)`
+    /// (vdbeapi.c:2233-2243, `db->pnBytesFreed`): the `Vdbe`, `aOp[]` with its run-time
+    /// counters, `aMem[]`, `aVar[]` and `apCsr[]`, counted by the capacity of the containers
+    /// the port really holds.
+    pub fn memory_used(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.prog.memory_used()
+            + self.rt.capacity() * std::mem::size_of::<OpRt>()
+            + self.a_mem.capacity() * std::mem::size_of::<Mem>()
+            + self.a_var.capacity() * std::mem::size_of::<Mem>()
+            + self.ap_csr.capacity() * std::mem::size_of::<Option<Box<VdbeCursor>>>()
+    }
+
     /// `sqlite3VdbeMakeReady` (the run-time allocation) + `sqlite3VdbeRewind`.
     pub fn new(prog: Arc<Program>) -> Vdbe {
         let n_mem = prog.n_mem.max(1) as usize;

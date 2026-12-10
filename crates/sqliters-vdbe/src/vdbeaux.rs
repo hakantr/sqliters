@@ -980,14 +980,9 @@ pub const EXPLAIN_COLUMN_NAMES: [&str; 12] = [
 ];
 
 impl Program {
-    /// The bytes the statement's program and register file occupy: what deleting the `Vdbe`
-    /// frees for `sqlite3_stmt_status(SQLITE_STMTSTATUS_MEMUSED)` (vdbeapi.c:2233-2243):
-    /// the `Vdbe` itself, `aOp[]`, `aMem[]`, `aVar[]` and `apCsr[]`.
+    /// The bytes of `aOp[]` (the real capacity of the operation vector).
     pub fn memory_used(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.a_op.capacity() * std::mem::size_of::<VdbeOp>()
-            + (self.n_mem.max(0) as usize + self.n_var.max(0) as usize) * std::mem::size_of::<crate::vdbemem::Mem>()
-            + self.n_cursor.max(0) as usize * std::mem::size_of::<usize>()
+        self.a_op.capacity() * std::mem::size_of::<VdbeOp>()
     }
 
     /// The tables (database, root page) this program or one of its sub-programs opens a write
