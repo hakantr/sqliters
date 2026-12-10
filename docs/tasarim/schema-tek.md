@@ -184,3 +184,23 @@ Port şemayı hemen yeniden yüklediği için `sqlite3SchemaClear` karşılığ�
 | `check_pragma_runs_once` (~13171) | integrity_check hedef tablosu var mı | pragma.c integrity_check: `sqlite3LocateTable`/`sqlite3FindTable(zRight)` | kaldı: `&ConnectionInner` ile `c_generator_scope` (`&mut`) uyuşmaz |
 | `vdbe_host.rs:187`, `stmt_class.rs:216` | WITHOUT ROWID seek eşleştirmesi, dtrace | yok (hızlı yol artığı) / yalnız dtrace | kaldı |
 | `vtab.rs:1667` | modül deyimi sanal tabloya yazıyorsa `SQLITE_LOCKED` | vtab.c `sqlite3VtabLock`/`sqlite3_declare_vtab` kilidi (`VTable` kullanımda) | kaldı |
+
+## 12. Uygulama durumu (40. tur, R85)
+
+### Eskimiş deyim: C'nin karar tablosu
+| Koşul | Sonuç | C satırı | Port |
+|---|---|---|---|
+| deyim `p->expired` (OP_Expire, ExpirePreparedStatements) | `SQLITE_SCHEMA`, program koşmaz | vdbeapi.c:795-810 | `is_advisory_expired` / `c_expire_seq` / `c_expire_using` (adım başı) |
+| `OP_Transaction`: dosya çerezi != P3 ya da oluşum != P4 | "database schema has changed", yalnız iç bellek çerezi de farklıysa `sqlite3ResetOneSchema`, `expired=1`, `SQLITE_SCHEMA` | vdbe.c:4366-4398 | `OP_Transaction` (vdbe.rs), `schema_mismatch` |
+| `SQLITE_SCHEMA` ve sqlite3_prepare_v2 | `sqlite3VdbeHalt` (işlem biter), `sqlite3Reprepare`, yeniden çalıştır; en çok `SQLITE_MAX_SCHEMA_RETRY` | vdbeapi.c sqlite3Step ~820-870, 978-1010 | `machine_start_inner` SQLITE_SCHEMA kolu |
+| legacy prepare | yeniden hazırlanmaz, `SQLITE_SCHEMA` döner | vdbeapi.c:848-870 | V1 kolu |
+Adımdan önce çerez karşılaştıran her şey (`needs_reprepare`nin geri kalanı, `PreparedReadSchema`, `compiled_slot_cookies`) C'de yoktu; silindi. Eskiden bulan işlem içinde yeniden hazırlama yapılıyordu, bu yüzden tek okuma işlemi vardı (C: iki).
+
+### Modül deyimi işlemleri
+C'de xConnect/xBestIndex içindeki her `sqlite3_prepare/step/finalize` kendi işlemini açar ve `sqlite3VdbeHalt` ile kapatır (başka çalışan deyim yoksa; `btreeEndTransaction`, nVdbeRead>1). Port'un `run_module_program`ı işlemi dış `ExecContext`e bırakıyordu; şimdi kendi başlattığı okuma işlemlerini halt'ta bitirir.
+
+### Echo test modülü (test8.c)
+`getColumnNames` (`SELECT * FROM %Q` hazırlanır, adımlanmaz), `getIndexArray` (`PRAGMA index_list` açıkken `index_info` adımlanır: tek işlem), `echoBestIndex` (`SELECT count(*) FROM %Q`, `echo_module_cost` yoksa, lent bağlantıda). Önbellekli satır sayısı ve `sqlite_temp_schema` yedek araması C'de yoktu; silindi.
+
+### İç içe hazırlıkta şema paylaşımı: çözümleme (yapılmadı)
+Kalan `Source::Refs` kullanıcıları (`prepare_nested`, `c_prepare_shared`, `c_prepare_while_interrupted`) çalışan bir deyimin içinden hazırlar ve dış `Parse` yokken şemayı `db_set.c_schema_cache`ten alır; sorun yalnız dış `Parse`ın şemayı tuttuğu durumda (vtab xConnect/`LentSql` hazırlıkları, kesilmiş hazırlık). Üç engel (§9) hâlâ geçerli: (1) iç `release_schema_cache` şema yüklü değilse nesneleri bırakır, (2) iç `adopt` `vtab`/`view_busy`/`n_tab_ref` sıfırlar, (3) iç deyim şemayı değiştirirse dış `schema_arena_lens` kayar. Önerilen sıra: `Parse`a "ödünç alınmış önbellek" bayrağı (iç adopt dış önbelleği `Rc`-benzeri değil, `SchemaCache`i bağlantıya geri verip dönüşte alan bir `with_shared_cache` ile); önce (1)+(2), sonra (3).

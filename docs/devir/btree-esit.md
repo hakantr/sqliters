@@ -1531,3 +1531,17 @@ Dal `paylasim`, başlangıç `91064d1f`. Scratch `/tmp/claude-1000/s/09025413324
 2. İç içe hazırlıkta şema paylaşımı (§9 üç engel): bu turda dokunulmadı; gerilemenin kök nedeni de bu.
 3. B listesi: PreparedReadSchema ön denetimleri, `column_decltype`, `check_pragma_runs_once` (`&ConnectionInner` ile uyuşmaz), `vdbe_host.rs:187`.
 4. Ertelenmiş sıfırlama için doğrudan bir test yok (üretmesi zor).
+
+# 40. tur (R85: stale statement at OP_Transaction, nested prepare sharing)
+
+Dal `paylasim`, başlangıç `9d72a9ce`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r85/` (ikililer `bin0` taban .. `bin10` son, koşu `r85-b`, hedefli liste `hed.lst` = R83'ün 370 dosyası + misc7). Tasarım: `docs/tasarim/schema-tek.md` bölüm 12.
+
+## Yapılanlar
+- `c3aa9d01`: eskimiş deyimin C sırası. Ön denetimler silindi (`needs_reprepare`'in çerez/üretim karşılaştırması, `PreparedReadSchema(s)`, `compiled_slot_cookies`, `slot_cookies_changed*`, `has_detached_slot`, adım öncesi `refresh_open_tx_schemas_as_current`, `walk_select_level`); makinenin SQLITE_SCHEMA kolu C'nin sırasını izler (halt, reprepare, yeni işlemle yeniden çalıştır). Modül deyimi (xConnect/xBestIndex) halt'ta kendi başlattığı okuma işlemini bitirir (`run_module_program`). Echo test modülü test8.c gibi (bkz. bölüm 12).
+- Ölçüm: CREATE TABLE sonrası ilk `SELECT * FROM sqlite_master` 4 -> 8 G/Ç (C 8); misc7-12 10 -> 22 G/Ç (C 22); misc7 1092 -> 1128 (C 1128).
+
+## Kalan
+1. İç içe hazırlıkta şema paylaşımı (§9 üç engel) bu turda yapılmadı; ayrıntılı çözümleme bölüm 12'de.
+2. B listesi (§11 "kaldı" satırları): `column_decltype`, `check_pragma_runs_once`, tanı sırası taklitleri.
+3. ROLLBACK G/Ç sayısı (port 8, C 12) `trunk-denetim` dalında (8d0f686e) düzeltildi; bu dala gelince kapanır.
+4. Bağlantılar arası eskimiş şemada reprepare, C'de ayrı bir okuma işleminde şemayı yükler (port: bulan işlemde); `zz_cnt2`'de fark yok ama G/Ç sayısı 4 eksik olabilir.
