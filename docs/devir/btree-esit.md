@@ -1428,3 +1428,10 @@ Dal `paylasim`, başlangıç `50d99790`. Scratch `/tmp/claude-1000/s/09025413324
 - `c_prepare_diagnostic` (12 çağrı) ve `c_prepare_while_interrupted`: ölçüldü (hedefli listede 11548 `nesting_near_c_limits` dalı 736 çağrı, çoğu Program; 8856 9 çağrı; hata verenler "variable number", "too many terms" vb.). Bu dallar çekirdek ayrıştırıcının sonucundan SONRA, `select_schema_use_of`tan ÖNCE koşar; silmek için sınır kontrolünü ilk hazırlığın sonucundan beslemek gerekir (`prepare_program_in_session` sırası değişmeli). `Source::Refs` hâlâ yuvalanmış hazırlıklar, alter işlevleri ve vtab için gerekli.
 - `Schema::load_for_schema` çağrıları (backup, vacuum, reload_schema, restore_schemas_snapshot, vdbe_host:2304): eski katalog yükleyicisinin parçası; schema-tek.md adım 3/5 ile birlikte gider.
 - schema-tek.md planının adım 3 (B listesi) başlanmadı.
+
+## Doğrulama (35. tur sonu)
+- Son ikili `target/c-ref-runs/bin/r74j/`, koşu `target/c-ref-runs/r74-j1` (376 dosya: hedefli liste + with*, limit*, pragma*, select1, selectA, func*; TSV `r74-j1.tsv`). d31'e ve koord-r61'e göre kötüleşen yok; e_fts3 5903 (r63'ten beri bilinen). İyileşenler: fkey1 26/26, func 15033/15033, nolock 25/25 (d31: 25, 15032, 17). mallocAll.test (meta dosya, d31'de yok) script-error 1308/1328.
+- İlk koşuda with2-14.x (kapsam dışı dosya) "out of memory" verdi: yuvalanmış sınırlara yakın tanı hazırlığı (`nesting_near_c_limits`) yüklenmemiş şemada kept satırı bulamıyordu; eski katalog yedeği gizliyordu. `ca7a5d9f` ile düzeldi, with2 74/74.
+- Kilit çiftleri `r63/zz_nl3`, `zz_nl5` C ile aynı; `r71/zz_nl7` 14 farklı satır (bilinen 22'yi aşmaz).
+- cargo (`-p sqliters`, `PATH=target/sqlite-ref/cbin`): k6 başarısız listesinden yeni başarısız yok; `cleared_schema_is_loaded_before_snapshot` geçiyor. `cargo test -p sqliters-core --lib` özellik gerektiren c_align testleri düşer (-p sqliters ile koşulmalı).
+- Commit'ler: d44ceee7, 6c7b92f0, 52ce5c69, 868eb15a, ca7a5d9f.
