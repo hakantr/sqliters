@@ -1157,6 +1157,14 @@ pub struct CoreVTabHostContext<'a, 'b, 'c> {
 /// "vtable constructor failed: %s", zModuleName); } }" - an xCreate / xConnect that fails
 /// without a message gets this one (`z_module_name` is the table name).
 pub fn constructor_failed(err: SqliteError, z_module_name: &str) -> SqliteError {
+    if err.code == ErrorCode::NoMem {
+        // vtabCallConstructor (vtab.c:620): "if( rc==SQLITE_NOMEM ) sqlite3OomFault(db);" the
+        // statement then ends in sqlite3ApiExit's "out of memory", whatever message the
+        // constructor left (fuzzer's "fuzzer: out of memory").
+        let mut e = SqliteError::new(ErrorCode::NoMem, "out of memory");
+        e.extended_code = err.extended_code;
+        return e;
+    }
     if err.message.is_empty() {
         let mut e = SqliteError::new(err.code, format!("vtable constructor failed: {z_module_name}"));
         e.extended_code = err.extended_code;
