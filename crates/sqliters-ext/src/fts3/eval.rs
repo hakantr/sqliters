@@ -170,6 +170,92 @@ fn eval_phrase_load(
     Ok(())
 }
 
+/// `FTS3_BUFFER_PADDING` (fts3Int.h)
+const FTS3_BUFFER_PADDING: usize = 8;
+
+/// `MAX_INCR_PHRASE_TOKENS` (fts3Int.h)
+const MAX_INCR_PHRASE_TOKENS: usize = 4;
+
+/// `fts3EvalPhraseStart` (fts3.c:4599): decides whether the doclists of the phrase of node
+/// `idx` are read incrementally (the readers move into the tokens' `segcsr`) or loaded whole.
+/// `readers` are the phrase's token readers (`pSegcsr`); `b_desc` is `pCsr->bDesc`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_phrase_start(
+    tab: &mut Fts3Table,
+    ctx: &mut dyn VTabHostContext,
+    tree: &mut ExprTree,
+    idx: usize,
+    b_desc: bool,
+    b_opt_ok: bool,
+    readers: &mut [Option<MultiSegReader>],
+) -> Result<()> {
+    let (n_tok, i_column) = {
+        let p = tree.nodes[idx].phrase.as_ref().unwrap();
+        (p.tokens.len(), p.i_column)
+    };
+    let mut incr_ok = b_opt_ok
+        && b_desc == tab.b_desc_idx
+        && n_tok <= MAX_INCR_PHRASE_TOKENS
+        && n_tok > 0
+        && !tab.b_no_incr_doclist;
+    let mut have_incr = false;
+    {
+        let p = tree.nodes[idx].phrase.as_ref().unwrap();
+        let mut i = 0;
+        while incr_ok && i < n_tok {
+            let reader = readers[i].as_ref();
+            if p.tokens[i].b_first || reader.is_some_and(|c| !c.b_lookup) {
+                incr_ok = false;
+            }
+            if reader.is_some() {
+                have_incr = true;
+            }
+            i += 1;
+        }
+    }
+    if incr_ok && have_incr {
+        // Use the incremental approach.
+        let i_col = if i_column as usize >= tab.az_column.len() { -1 } else { i_column };
+        let mut res = Ok(());
+        for i_token in 0..n_tok {
+            if let Some(mut csr) = readers[i_token].take() {
+                if res.is_ok() {
+                    let z = tree.nodes[idx].phrase.as_ref().unwrap().tokens[i_token].z.clone();
+                    res = msr_incr_start(tab, ctx, &mut csr, i_col, &z);
+                }
+                tree.nodes[idx].phrase.as_mut().unwrap().tokens[i_token].segcsr = Some(Box::new(csr));
+            }
+        }
+        tree.nodes[idx].phrase.as_mut().unwrap().b_incr = true;
+        res
+    } else {
+        // Load the full doclist for the phrase into memory.
+        tree.nodes[idx].phrase.as_mut().unwrap().b_incr = false;
+        eval_phrase_load(tab, ctx, tree, idx, readers)
+    }
+}
+
+/// The part of `fts3EvalRestart` (fts3.c:5876) for a phrase that reads incrementally: restart
+/// every token reader, then `fts3EvalPhraseStart(pCsr, 0, pPhrase)`.
+pub(crate) fn eval_restart_incr(
+    tab: &mut Fts3Table,
+    ctx: &mut dyn VTabHostContext,
+    tree: &mut ExprTree,
+    idx: usize,
+    b_desc: bool,
+) -> Result<()> {
+    let mut readers: Vec<Option<MultiSegReader>> = Vec::new();
+    for tok in tree.nodes[idx].phrase.as_mut().unwrap().tokens.iter_mut() {
+        if let Some(mut csr) = tok.segcsr.take() {
+            msr_incr_restart(&mut csr);
+            readers.push(Some(*csr));
+        } else {
+            readers.push(None);
+        }
+    }
+    eval_phrase_start(tab, ctx, tree, idx, b_desc, false, &mut readers)
+}
+
 /// `Fts3TokenAndCost` (fts3.c:5041)
 struct TokenAndCost {
     node: usize,
@@ -372,6 +458,7 @@ pub(crate) fn eval_start(
     tab: &mut Fts3Table,
     ctx: &mut dyn VTabHostContext,
     langid: i32,
+    b_desc: bool,
     tree: &mut ExprTree,
 ) -> Result<()> {
     // fts3EvalAllocateReaders
@@ -405,7 +492,7 @@ pub(crate) fn eval_start(
     }
     for idx in 0..tree.nodes.len() {
         if tree.nodes[idx].e_type == FTSQUERY_PHRASE {
-            eval_phrase_load(tab, ctx, tree, idx, &mut readers[idx])?;
+            eval_phrase_start(tab, ctx, tree, idx, b_desc, true, &mut readers[idx])?;
         }
     }
     Ok(())
@@ -417,6 +504,15 @@ pub(crate) struct Eval {
     pub b_desc: bool,
     /// `pTab->bDescIdx`
     pub b_desc_idx: bool,
+}
+
+/// `TokenDoclist` (fts3.c:4796)
+#[derive(Default, Clone)]
+struct TokenDoclist {
+    b_ignore: bool,
+    i_docid: i64,
+    list: Vec<u8>,
+    n_list: usize,
 }
 
 fn docid_cmp(desc: bool, i1: i64, i2: i64) -> i32 {
@@ -452,10 +548,126 @@ impl Eval {
         false
     }
 
-    /// `fts3EvalPhraseNext` (fts3.c:3073) for the non-incremental case. Returns `bEof`.
+    /// `incrPhraseTokenNext` (fts3.c:4825)
+    fn incr_phrase_token_next(&self, p: &mut Phrase, i_token: usize, a: &mut TokenDoclist, eof: &mut bool) {
+        if p.i_doclist_token == i_token as i32 {
+            let mut dl = std::mem::take(&mut p.doclist);
+            let mut list = Vec::new();
+            *eof = self.dl_phrase_next(&mut dl, &mut list);
+            a.n_list = dl.n_list;
+            a.i_docid = dl.i_docid;
+            a.list = list;
+            p.doclist = dl;
+        } else if let Some(csr) = p.tokens[i_token].segcsr.as_mut() {
+            match msr_incr_next(self.b_desc_idx, csr) {
+                Some((docid, list, n)) => {
+                    a.i_docid = docid;
+                    a.list = list;
+                    a.n_list = n;
+                }
+                None => {
+                    a.list = Vec::new();
+                    *eof = true;
+                }
+            }
+        } else {
+            a.b_ignore = true;
+        }
+    }
+
+    /// `fts3EvalIncrPhraseNext` (fts3.c:4865). Returns `bEof`.
+    fn incr_phrase_next(&self, p: &mut Phrase) -> bool {
+        let n_token = p.tokens.len();
+        let mut b_eof = false;
+        if n_token == 1 {
+            match p.tokens[0].segcsr.as_mut().and_then(|c| msr_incr_next(self.b_desc_idx, c)) {
+                Some((docid, list, n)) => {
+                    p.doclist.i_docid = docid;
+                    p.poslist = list;
+                    p.doclist.n_list = n;
+                }
+                None => {
+                    p.poslist.clear();
+                    b_eof = true;
+                }
+            }
+            return b_eof;
+        }
+        let mut a: Vec<TokenDoclist> = vec![TokenDoclist::default(); n_token];
+        while !b_eof {
+            let mut b_max_set = false;
+            let mut i_max = 0i64;
+            // Advance the iterator for each token in the phrase once.
+            let mut i = 0;
+            while i < n_token && !b_eof {
+                let mut ai = std::mem::take(&mut a[i]);
+                self.incr_phrase_token_next(p, i, &mut ai, &mut b_eof);
+                if !ai.b_ignore && (!b_max_set || docid_cmp(self.b_desc, i_max, ai.i_docid) < 0) {
+                    i_max = ai.i_docid;
+                    b_max_set = true;
+                }
+                a[i] = ai;
+                i += 1;
+            }
+            // Keep advancing iterators until they all point to the same document
+            let mut i = 0;
+            while i < n_token {
+                while !b_eof && !a[i].b_ignore && docid_cmp(self.b_desc, a[i].i_docid, i_max) < 0 {
+                    let mut ai = std::mem::take(&mut a[i]);
+                    self.incr_phrase_token_next(p, i, &mut ai, &mut b_eof);
+                    a[i] = ai;
+                    if docid_cmp(self.b_desc, a[i].i_docid, i_max) > 0 {
+                        i_max = a[i].i_docid;
+                        i = 0;
+                    }
+                }
+                i += 1;
+            }
+            // Check if the current entries really are a phrase match
+            if !b_eof {
+                let last = &a[n_token - 1];
+                let n_byte = last.n_list;
+                let mut a_doclist: Vec<u8> = last.list.iter().copied().take(n_byte + 1).collect();
+                a_doclist.resize(n_byte + 1, 0);
+                a_doclist.resize(n_byte + 1 + FTS3_BUFFER_PADDING, 0);
+                let mut n_list = 0usize;
+                let mut i = 0;
+                while i < n_token - 1 {
+                    if !a[i].b_ignore {
+                        let n_dist = (n_token - 1 - i) as i32;
+                        let (mut p1, mut p2) = (0usize, 0usize);
+                        let mut out = Vec::new();
+                        let right = a_doclist.clone();
+                        let res = poslist_phrase_merge(&mut out, n_dist, false, true, &a[i].list, &mut p1, &right, &mut p2);
+                        if !res {
+                            break;
+                        }
+                        // the output overwrites the start of the buffer (pOut == aDoclist)
+                        n_list = out.len();
+                        if a_doclist.len() < out.len() {
+                            a_doclist.resize(out.len(), 0);
+                        }
+                        a_doclist[..out.len()].copy_from_slice(&out);
+                    }
+                    i += 1;
+                }
+                if i == n_token - 1 {
+                    p.doclist.i_docid = i_max;
+                    p.poslist = a_doclist;
+                    p.doclist.n_list = n_list;
+                    break;
+                }
+            }
+        }
+        b_eof
+    }
+
+    /// `fts3EvalPhraseNext` (fts3.c:4963). Returns `bEof`.
     fn phrase_next(&self, p: &mut Phrase) -> bool {
         let desc_differs = self.b_desc != self.b_desc_idx;
-        if desc_differs && p.doclist.a_all.as_ref().is_some_and(|a| !a.is_empty()) {
+        if p.b_incr {
+            self.incr_phrase_next(p)
+        } else if desc_differs && p.doclist.a_all.as_ref().is_some_and(|a| !a.is_empty()) {
             let all = p.doclist.a_all.as_ref().unwrap();
             let mut it = p.doclist.next_docid;
             let mut eof = false;

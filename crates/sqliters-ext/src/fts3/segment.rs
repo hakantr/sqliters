@@ -37,7 +37,7 @@ pub(crate) struct SegFilter {
 }
 
 /// `Fts3SegReader`
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct SegReader {
     pub i_idx: i32,
     pub b_lookup: bool,
@@ -80,9 +80,11 @@ impl SegReader {
 }
 
 /// `Fts3MultiSegReader`
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct MultiSegReader {
     pub segs: Vec<SegReader>,
+    /// `iColFilter` (set by `sqlite3Fts3MsrIncrStart`)
+    pub i_col_filter: i32,
     pub filter: SegFilter,
     pub n_advance: usize,
     pub b_restart: bool,
@@ -713,6 +715,98 @@ pub(crate) fn seg_reader_start_filter(
     let term = filter.z_term.clone();
     csr.filter = filter;
     seg_reader_start(tab, ctx, csr, term.as_deref())
+}
+
+/// `sqlite3Fts3MsrIncrStart` (fts3_write.c:2816). The leaf nodes are read whole: the
+/// incremental BLOB reads of `fts3SegReaderIncrRead` (`nPopulate`) are not ported, so every
+/// doclist is fully populated.
+pub(crate) fn msr_incr_start(
+    tab: &mut Fts3Table,
+    ctx: &mut dyn VTabHostContext,
+    csr: &mut MultiSegReader,
+    i_col: i32,
+    term: &[u8],
+) -> Result<()> {
+    let n_segment = csr.segs.len();
+    let desc = tab.b_desc_idx;
+    let cmp: fn(&SegReader, &SegReader) -> i32 = if desc { seg_reader_doclist_cmp_rev } else { seg_reader_doclist_cmp };
+    // Advance each segment iterator until it points to the term zTerm/nTerm.
+    seg_reader_start(tab, ctx, csr, Some(term))?;
+    // Determine how many of the segments actually point to zTerm/nTerm.
+    let mut i = 0;
+    while i < n_segment {
+        let seg = &csr.segs[i];
+        if seg.a_node.is_none() || seg_reader_term_cmp(seg, term) != 0 {
+            break;
+        }
+        i += 1;
+    }
+    csr.n_advance = i;
+    // Advance each of the segments to point to the first docid.
+    for j in 0..csr.n_advance {
+        csr.segs[j].first_docid(desc);
+    }
+    seg_reader_sort(&mut csr.segs, i, i, cmp);
+    csr.i_col_filter = i_col;
+    Ok(())
+}
+
+/// `sqlite3Fts3MsrIncrNext` (fts3_write.c:2707): the next docid of an incrementally read
+/// term. Returns the docid, the position list (followed by the bytes that follow it in the
+/// node, which stay visible in C) and the list length (without the terminator), or `None`
+/// at the end.
+pub(crate) fn msr_incr_next(desc_idx: bool, csr: &mut MultiSegReader) -> Option<(i64, Vec<u8>, usize)> {
+    let n_merge = csr.n_advance;
+    let cmp: fn(&SegReader, &SegReader) -> i32 = if desc_idx { seg_reader_doclist_cmp_rev } else { seg_reader_doclist_cmp };
+    if n_merge == 0 {
+        return None;
+    }
+    loop {
+        if csr.segs[0].p_offset_list.is_none() {
+            return None;
+        }
+        let i_docid = csr.segs[0].i_docid;
+        let (ls, ln) = csr.segs[0].next_docid(desc_idx, true).unwrap_or((0, 0));
+        // the list as the node holds it (fts3ColumnFilter on a malformed list reads on into
+        // the bytes that follow)
+        let src: Vec<u8> = csr.segs[0].node().get(ls.min(csr.segs[0].node().len())..).unwrap_or(&[]).to_vec();
+        let mut list = src;
+        list.truncate(ln.max(list.len().min(ln + 64)));
+        let mut j = 1;
+        while j < n_merge && csr.segs[j].p_offset_list.is_some() && csr.segs[j].i_docid == i_docid {
+            csr.segs[j].next_docid(desc_idx, false);
+            j += 1;
+        }
+        seg_reader_sort(&mut csr.segs, n_merge, j, cmp);
+        let mut n_list = ln;
+        if n_list > 0 && csr.segs[0].is_pending() {
+            // fts3MsrBufferData: nList+1 bytes then zero padding
+            list.truncate(n_list + 1);
+            list.resize(n_list + 1 + FTS3_NODE_PADDING, 0);
+        }
+        let mut lstart = 0usize;
+        if csr.i_col_filter >= 0 {
+            let (s, l) = column_filter(csr.i_col_filter, true, &mut list, 0, n_list);
+            lstart = s;
+            n_list = l;
+        }
+        if n_list > 0 {
+            let end = (lstart + n_list + 64).min(list.len());
+            let out = list.get(lstart..end).unwrap_or(&[]).to_vec();
+            return Some((i_docid, out, n_list));
+        }
+    }
+}
+
+/// `sqlite3Fts3MsrIncrRestart` (fts3_write.c:2871)
+pub(crate) fn msr_incr_restart(csr: &mut MultiSegReader) {
+    csr.n_advance = 0;
+    csr.b_restart = true;
+    for seg in csr.segs.iter_mut() {
+        seg.p_offset_list = None;
+        seg.n_offset_list = 0;
+        seg.i_docid = 0;
+    }
 }
 
 /// `sqlite3Fts3SegReaderStep` (fts3_write.c:1684). `Ok(true)` is `SQLITE_ROW`.

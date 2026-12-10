@@ -30,7 +30,7 @@ use sqliters_types::{
     VirtualTable, VirtualTableModule, RuntimeValue, VTabScalarFunction, SQLITE_INDEX_SCAN_UNIQUE,
 };
 
-use self::eval::{Eval, eval_start};
+use self::eval::{Eval, eval_restart_incr, eval_start};
 use self::expr::{ExprTree, expr_parse};
 use self::table::*;
 use self::tokenizer::{TokenizerRegistry, dequote, init_tokenizer, is_id_char, next_token};
@@ -1239,7 +1239,7 @@ impl Fts3Csr {
             if self.tree.root.is_some() {
                 p.b_lock += 1;
                 let langid = self.lang;
-                let r = eval_start(&mut p, ctx, langid, &mut self.tree);
+                let r = eval_start(&mut p, ctx, langid, self.b_desc, &mut self.tree);
                 p.b_lock -= 1;
                 r?;
                 self.has_expr = true;
