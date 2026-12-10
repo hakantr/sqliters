@@ -396,6 +396,12 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
     - **Bellek dışı ad farkları:** ioerr2 51 → 0, savepoint4 502 → 0, btreefault 4 → 0, tempfault 254 → 172, incrvacuum_ioerr 168 → 148; pagerfault 230 → 233.
     - **Kilit günlükleri** (koordinatör, R95 ikilisi): nl3 18/18 satır fark 0, nl5 36/36 fark 0, nl7 59/59 fark 14.
     - **Kalan:** önbellek taşması sırası (incrvacuum-ioerr-2: C 973 / Rust 1008), ioerr2-3 5.4 okuma sırası, pagerfault-10 bağlam etkisi; R97'de.
+  - **R97 (`trunk-denetim` `27344549`, birleşmedi):**
+    - **C sırasına çekilenler:** relocatePage `iPtrPage`'i alıp bırakıyor (btree.c:4040-4054; kirli liste sırası taşma kurbanını belirliyor). Anahtarsız OP_OpenEphemeral kök sayfa 1'i kullanıyor (vdbe.c). Geçici veritabanı bağlantının varsayılan sayfa boyutunu alıyor (btree.c sqlite3BtreeOpen). Dosya sonuna eklenen sayfa okunmadan sıfırlanıyor (getPageNormal `dbSize<pgno`). WRITER_LOCKED rollback yalnız `pager_end_transaction` çalıştırıyor (pager.c:2519-2543). Düzenekte okuma hatası gerçek pread'den sonra geliyor (seekAndRead). unixSync önce fsync sonucunu denetliyor, dizini sonra açıyor (os_unix.c:3929-3978).
+    - **Sonuç:** incrvacuum-ioerr-2 gövdesi C 973 = Rust 973. Bellek dışı ad farkları: incrvacuum_ioerr 148 → 0, windowfault 24 → 0, ioerr2 0 kaldı. tempfault 172 ve pagerfault 233 değişmedi. ioerr2-3 5.x döngüsü C ile aynı G/Ç sırasında.
+    - **Kilit günlükleri** (koordinatör, R97 ikilisi): nl3 18/18 satır fark 0, nl5 36/36 fark 0, nl7 59/59 fark 14.
+    - **Ajanın tempfault yorumu:** fark PRNG tüketiminden geliyor; ajan bunu sapma sınıfı olarak önerdi. Koordinatör kararı: sapma değil. C testfixture'da tohum sabit (`unixRandomness`, SQLITE_TEST), bu yüzden fark `sqlite3_randomness`'ın çağrıldığı noktalardan gelir. Bu bir C karar eşliği açığıdır, R99'da.
+    - **Kalan:** `allocate_page`'de `page_count` geri alma sadeleştirmesi; journal açılışında C'de olmayan stat/fstat çağrıları; ioerr2-3 6.208 (C nRec okuyor); vacuum3-ioerr-1.221. Hepsi R99'da.
 - [ ] **Y-64 İlk trunk geçişi (3.54.1 → `5af112c8`) commit commit denetlenmedi (R59 bulgusu, 2026-12-09).**
   - **Bulgu:** O geçiş C dosyası bazında izlendi (F2.1 satır sayıları), commit bazında tablo çıkmadı. R59 üç trunk commit'inin port'ta hiç olmadığını buldu ve port etti:
     - bd27afc (2026-10-20) ve fa4cadf (2026-10-29): bileşik SELECT'te birleştirme sırasının harmanlaması; select.c:2975-2993, 3166-3168, 3549-3556, 3613-3618;

@@ -44,7 +44,12 @@ Bu not koordinatör oturumunun (ana worktree, dal `tek-c-yolu`) devridir. Kurall
   - R97 (`trunk-denetim`, taban `285de3ba` = R95): önbellek taşma sırası, ioerr2-3 okuma sırası.
   - R98 (`paylasim`, taban `e27f1608` = R96): ATTACH sonrası şema önbelleği, tek C bayrağı, eski katalog.
   - R95 ve R96 bitti, k13'e girmedi.
-- **d32 planı:** R97 ve R98 bitince yeni ajan başlatma.
+- **Değişiklik (R97 bitince):** yenileme hazırlığı ana ağaca dokunmadan trunk-denetim worktree'sinde yapılabildiği için R99 hemen başlatıldı. R99 sırasıyla:
+  - `target/koord/ref32.sh` ile C ikililerini ve C tabanını `sqliters-ref`'te üretir;
+  - F2.18 tablosunu çıkarıp eksikleri port eder;
+  - PRNG tüketim noktalarını eşler.
+  Ana ağaç geçişi (ref31-main.sh gibi bir `ref32-main.sh`) k14 koşusu bittikten sonra, paylasim ajanının koşusu yokken yapılır. paylasim'in koşuları ana ağacın `sqlite/test`'ini kullanır.
+- **d32 planı (ilk hali):** R97 ve R98 bitince yeni ajan başlatma.
   1. k14 = k13 + trunk-denetim (R95, R97) + paylasim (R96, R98).
   2. Referansı yenile. `origin/master` 6 commit önde (`28836e0` 2026-12-10):
      - `13c5b82`: sum() 128 bit tamsayı;
