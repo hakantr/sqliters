@@ -202,8 +202,6 @@ pub struct DbSlot {
     /// right after the schema rows, prepare.c:550, analyze.c:1850): handed over by the
     /// generator's `Host::schema_rows`, taken by its `Host::stat1_rows`.
     pub(crate) c_stat_load: std::sync::Mutex<Option<StatRows>>,
-    /// Per-database `PRAGMA [schema.]max_page_count` limit.
-    pub max_page_count: u32,
     /// Whether URI `8_3_names=1` short super-journal/sidecar naming is enabled on this slot.
     pub enable_8_3_names: bool,
     /// Number of active [`crate::backup::Backup`] handles using this slot as source or destination.
@@ -724,7 +722,6 @@ impl DatabaseSet {
                 c_schema_rows: Default::default(),
                 c_schema_rows_used: Default::default(),
                 c_stat_load: Default::default(),
-                max_page_count: SQLITE_MAX_PAGE_COUNT,
                 enable_8_3_names: main_enable_8_3_names,
                 active_backups: 0,
                 backup_trackers: Vec::new(),
@@ -750,7 +747,6 @@ impl DatabaseSet {
                 c_schema_rows: Default::default(),
                 c_schema_rows_used: Default::default(),
                 c_stat_load: Default::default(),
-                max_page_count: SQLITE_MAX_PAGE_COUNT,
                 enable_8_3_names: false,
                 active_backups: 0,
                 backup_trackers: Vec::new(),
@@ -2748,7 +2744,6 @@ impl DatabaseSet {
                 c_schema_rows: Default::default(),
                 c_schema_rows_used: Default::default(),
                 c_stat_load: Default::default(),
-            max_page_count: SQLITE_MAX_PAGE_COUNT,
             enable_8_3_names,
             active_backups: 0,
             backup_trackers: Vec::new(),

@@ -792,7 +792,7 @@ impl Pager {
             is_memstore: false,
             memstore_vfs: None,
             mem_vfs,
-            mx_pgno: Pgno::MAX,
+            mx_pgno: sqliters_types::limits::SQLITE_MAX_PAGE_COUNT, // pager.c:5140
             db_path,
             journal_path,
             wal_path,
@@ -4104,6 +4104,7 @@ impl Pager {
                 u64::from(self.db_size) * u64::from(self.header.page_size)
             } else { self.db_file()?.file_size()? };
             self.db_size = file_len.div_ceil(u64::from(self.header.page_size)) as Pgno;
+            self.raise_mx_pgno(self.db_size); // pagerPagecount, pager.c:3391
             self.has_held_shared_lock = true;
             self.reader_snapshot_held = true;
             *snapshot_established = true;
@@ -4281,7 +4282,10 @@ impl Pager {
 
         let previous_extent = self.db_size;
         let wal_pages = self.wal.as_ref().unwrap().db_size();
-        if wal_pages > 0 { self.db_size = wal_pages; }
+        if wal_pages > 0 {
+            self.db_size = wal_pages;
+            self.raise_mx_pgno(wal_pages); // pagerPagecount, pager.c:3391
+        }
         if !changed
             && !self.reset_database
             && self.header_loaded
@@ -4297,6 +4301,7 @@ impl Pager {
         let file_len = if wal_pages == 0 { self.db_file()?.file_size()? } else { 0 };
         if wal_pages == 0 {
             self.db_size = file_len.div_ceil(u64::from(self.header.page_size)) as Pgno;
+            self.raise_mx_pgno(self.db_size); // pagerPagecount, pager.c:3391
         }
         self.reader_snapshot_held = true;
         *snapshot_established = true;
@@ -5421,15 +5426,26 @@ impl Pager {
         set
     }
 
-    /// `sqlite3PagerMaxPageCount`-like setter of `mxPgno` for the duration of a statement of
-    /// the port of C's VDBE (`Pgno::MAX`: no limit).
     /// `pPager->mxPgno`
     pub const fn mx_pgno(&self) -> Pgno {
         self.mx_pgno
     }
 
-    pub fn set_mx_pgno(&mut self, mx: Pgno) {
-        self.mx_pgno = mx;
+    /// `sqlite3PagerMaxPageCount()` (pager.c:3929-3939): "if( mxPage>0 ){ pPager->mxPgno =
+    /// mxPage; } return pPager->mxPgno;". The limit lives and stays in the pager.
+    pub fn max_page_count(&mut self, mx_page: Pgno) -> Pgno {
+        if mx_page > 0 {
+            self.mx_pgno = mx_page;
+        }
+        self.mx_pgno
+    }
+
+    /// pager.c:2990 (`pager_playback`: "if( pPager->mxPgno<mxPg ) pPager->mxPgno = mxPg") and
+    /// pager.c:3391 (`pagerPagecount`: "if( nPage>pPager->mxPgno ) pPager->mxPgno = nPage").
+    fn raise_mx_pgno(&mut self, n_page: Pgno) {
+        if self.mx_pgno < n_page {
+            self.mx_pgno = n_page;
+        }
     }
 
     /// Appends a brand-new zeroed page at the end of the database file, skipping the runtime
@@ -7039,6 +7055,7 @@ impl Pager {
                     self.page_count = orig_count;
                     // pager_playback(): "pPager->dbSize = mxPg" (the size in the journal header)
                     self.db_size = orig_count;
+                    self.raise_mx_pgno(orig_count); // pager.c:2990
                     self.header = self.tx_orig_header.clone();
                 } else {
                 }
