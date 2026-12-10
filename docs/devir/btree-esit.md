@@ -1490,3 +1490,128 @@ Neden: `PRAGMA automatic_index=ON` önbellekteki SELECT'i süresi doldurur (prag
 ## Doğrulama (37. tur sonu)
 - `r77-d` (533 dosya: fts5/rtree/fts3/vtab/dbstat/swarm/json/pragma/alter/trigger/view/attach/temp/tkt/blob): C, d31 ve r76-c'ye göre kötüleşen yok. fts5aj `r77-d` içinde zaman aşımı (JOBS=3 yükü); tek başına geçti (52/52, 1395 s; r76-c'de 947 s: yük). dbstatus 143/145 r76-c ile aynı; fts3rnd zaman aşımı yükten (d31 zaten fail). İyileşenler: dbpagefault, fts3ao, fts3corrupt4, fts3misc, swarmvtab*, unionvtabfault.
 - Kilit günlükleri: zz_nl3, zz_nl5 C ile aynı; zz_nl7 14 satır fark.
+
+# 38. tur (R81: removal of the write pre-lock)
+
+Dal `paylasim`, başlangıç `dc842d9d`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r81/`, ikililer `a`..`d` (son `d`), koşular `r81-a`..`r81-d` (hedefli liste `hed.lst`, 367 dosya). Tasarım: `docs/tasarim/schema-tek.md` bölüm 10.
+
+## Yapılanlar
+- `34a6e0ae`: `StmtCategory::Write` ön kilidi silindi (`target_write_db_for_stmt`, `prelocked_write`, `prelock_sp`, `cleanup_unstarted_write`, ikinci `refresh/needs_reprepare` geçişi, `program_opens_write_transaction`); ölü `find_index_in_set`, `find_index_including_without_rowid_pk_in_set`, `find_trigger_in_set`, schema.rs `find_index_including_without_rowid_pk`/`without_rowid_pk_as_index`. Ön kilidin (a) sp_depth ile yazma başlatma, (b) deyim günlüğü, (c) çerez/yeniden hazırlama, (d) başarısızlıkta geri alma işleri programın `OP_Transaction`ına (`begin_write_trans` -> `ensure_write_db`, `abort_write_statement`, V2 `c_write_schema_retries`) bırakıldı: bunlar zaten orada vardı, ön kilit onları yineliyordu.
+- `b520ae9d`: ön kilit gidince çıkan iki fark: `DB_ResetWanted`/`sqlite3VdbeSchemaInUse` ve program `btreeMask`lı kira (bkz. schema-tek.md "Bulgu"). İki test C testfixture'a göre düzeltildi (`test_audit2_begin_deferred_cleanup...`, `prepare_v1_vs_v2_schema_change...`).
+- Silinen: yaklaşık 530 satır (lib.rs ~395, db_set.rs ~65, schema.rs ~33). `.schema` ölçütü 201 -> 182.
+
+## Doğrulama
+- `r81-d` (367 dosya): C, d31 ve koord-k7'ye göre kötüleşen yok (e_fts3 5903 r63'ten beri bilinen). İyileşen: fkey1, mallocH, pager1, walroshm, walthread. Kilit günlükleri zz_nl3, zz_nl5 C ile aynı; zz_nl7 14 satır.
+- cargo (`-p sqliters`, hedef listesi): k8 listesine yeni başarısız yok. `interrupted_prepare_invokes_virtual_table_constructor_once` temel `dc842d9d`de de düşüyor (k8 listesinde yok; bu turun değil).
+
+## Kalan
+- Ertelenen şema sıfırlamasının deyim bitince yeniden denenmesi (vdbeaux.c:3605).
+- B listesi: `find_relation_in_set` kullanıcıları (lib.rs ~9113, 11522, 12131, 15371; stmt_class.rs:232) ve `find_*` zinciri artık ön kilide bağlı değil, ama çağrıcıları `SchemaState` aramasına çevrilmeli.
+- Aynı desendeki `IncrementalVacuum` ön kilidi (lib.rs ~14122) dokunulmadı.
+
+# 39. tur (R83: R77/R81 remainders)
+
+Dal `paylasim`, başlangıç `91064d1f`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r83/`, ikililer `b` (75cc73c5 sonrası + ertelenmiş sıfırlama), `c` (HEAD), koşular `r83-a`, `r83-b` (hedefli liste `hed2.lst`, 370 dosya). Tasarım: `docs/tasarim/schema-tek.md` bölüm 11.
+
+## Yapılanlar
+- `5510116d`: `interrupted_prepare_invokes_virtual_table_constructor_once` gerilemesi. Kaynak `41a57e47` (R77, bisect: dfa554f9 geçer). `ensure_vtab_connected` iç içe şema yüklemesiyle tablo arıyordu; kesilmiş hazırlıkta dış `Parse` şemayı tuttuğu için iç kapsam yeniden okuyup kesintiye çarpıyordu. Düzeltme: `ensure_vtab_connected_found`, generator'ın `Table`ı (vtab.c:698 sqlite3VtabCallConnect, :1302 sqlite3VtabEponymousTableInit) taşınır. Test değişmedi.
+- `3b6c5337`: `PRAGMA incremental_vacuum` ikinci yürütücüsü silindi (~340 satır); program Write kategorisinde (pragma.c:873, vdbe.c:8512).
+- `2dd6d0a8`: `compute_op_transaction_db_mask` INSERT tahmini silindi (btreeMask, vdbeaux.c:2074).
+- `c56f0851`: ertelenmiş şema sıfırlaması deyim bitince yeniden denenir (vdbeaux.c:3604).
+- B listesi kararları: schema-tek.md §11 (çoğu "kaldı": tanı sırası taklitleri ve `PreparedReadSchema` ön denetimi; atıflar ön değerlendirme).
+- `.schema` ölçütü 182 (değişmedi; silinenler `find_relation_in_set` yanındaydı).
+
+## Doğrulama
+- `r83-a` (b ikilisi, 370 dosya): C, k8 ve d31'e göre kötüleşen yok (C'den farklı olanların hepsi k8 ile aynı sonuçta; e_fts3 5903 bilinen). İyileşenler (r81-d'ye göre): capi3c, e_expr, tkt-f777251dc7a; interrupt/interrupt2/reprepare geçiyor.
+- Kilit günlükleri: zz_nl3 ve zz_nl5 C ile aynı; zz_nl7 14 satır.
+- cargo (`-p sqliters -p sqliters-core`, `--tests`): k8 listesine göre yeni ad: `private_temporary_attachment_does_not_advance_named_wal_entry` (v6b_locking_mode_prepare). Bu tur değil: `91064d1f` temelinde de düşüyor (R79/R80/R81 kaynaklı; ayrı iş). `interrupted_prepare...` geçiyor.
+
+## Kalan
+1. `private_temporary_attachment_does_not_advance_named_wal_entry` (temelden gelen; `PRAGMA journal_mode=wal` iken geçici ek veritabanının kipi "wal" oluyor, C "off" tutar).
+2. İç içe hazırlıkta şema paylaşımı (§9 üç engel): bu turda dokunulmadı; gerilemenin kök nedeni de bu.
+3. B listesi: PreparedReadSchema ön denetimleri, `column_decltype`, `check_pragma_runs_once` (`&ConnectionInner` ile uyuşmaz), `vdbe_host.rs:187`.
+4. Ertelenmiş sıfırlama için doğrudan bir test yok (üretmesi zor).
+
+# 40. tur (R85: stale statement at OP_Transaction, nested prepare sharing)
+
+Dal `paylasim`, başlangıç `9d72a9ce`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r85/` (ikililer `bin0` taban .. `bin10` son, koşu `r85-b`, hedefli liste `hed.lst` = R83'ün 370 dosyası + misc7). Tasarım: `docs/tasarim/schema-tek.md` bölüm 12.
+
+## Yapılanlar
+- `c3aa9d01`: eskimiş deyimin C sırası. Ön denetimler silindi (`needs_reprepare`'in çerez/üretim karşılaştırması, `PreparedReadSchema(s)`, `compiled_slot_cookies`, `slot_cookies_changed*`, `has_detached_slot`, adım öncesi `refresh_open_tx_schemas_as_current`, `walk_select_level`); makinenin SQLITE_SCHEMA kolu C'nin sırasını izler (halt, reprepare, yeni işlemle yeniden çalıştır). Modül deyimi (xConnect/xBestIndex) halt'ta kendi başlattığı okuma işlemini bitirir (`run_module_program`). Echo test modülü test8.c gibi (bkz. bölüm 12).
+- Ölçüm: CREATE TABLE sonrası ilk `SELECT * FROM sqlite_master` 4 -> 8 G/Ç (C 8); misc7-12 10 -> 22 G/Ç (C 22); misc7 1092 -> 1128 (C 1128).
+
+## Kalan
+1. İç içe hazırlıkta şema paylaşımı (§9 üç engel) bu turda yapılmadı; ayrıntılı çözümleme bölüm 12'de.
+2. B listesi (§11 "kaldı" satırları): `column_decltype`, `check_pragma_runs_once`, tanı sırası taklitleri.
+3. ROLLBACK G/Ç sayısı (port 8, C 12) `trunk-denetim` dalında (8d0f686e) düzeltildi; bu dala gelince kapanır.
+4. Bağlantılar arası eskimiş şemada reprepare, C'de ayrı bir okuma işleminde şemayı yükler (port: bulan işlemde); `zz_cnt2`'de fark yok ama G/Ç sayısı 4 eksik olabilir.
+
+## 40. tur sonuçları (R85)
+- Commit'ler: `c3aa9d01` (eskimiş deyim C sırası, echo test modülü test8.c), `b6c669c3` (cherry-pick `d4235e97`, SQLITERS_TEST_NAMES; trunk-denetim'deki aynı yama), bu belge commit'leri, ve `db_config` bayrak değişiminde `c_expire_all` (main.c:1041) / ATTACH'ın deyim süresi doldurmaması / reprepare sayacının bir kez sayılması.
+- Hedefli koşu `r85-c` (371 dosya, bin11): C, d31 ve k8'e göre kötüleşen yok. k8'e göre iyileşen: capi3c, e_expr, interrupt2, tkt-f777251dc7a, tkt-fc62af4523, ioerr (10878 -> 10928; C 10884), misc7 (1092 -> 1128; C 1197), savepoint4 (3440 -> 3728; C 3402). capi3 242/248 ve diğer bilinen farklar k8 ile aynı.
+- Kilit günlükleri: zz_nl3, zz_nl5 C ile aynı; zz_nl7 farkı 22 satır, ana dal temeliyle (bin0) aynı.
+- cargo: `-p sqliters` v6b_/phase1_/phase2_/phase6_/sqlite_test_suite: k9 listesine göre yeni başarısız yok; `interrupted_prepare_invokes_virtual_table_constructor_once` geçiyor. `-p sqliters-core --lib` tek başına rtree/fts5 yokluğundan 108 düşüyor (ortam; eklentisiz).
+- G/Ç sayıları: CREATE TABLE sonrası SELECT sqlite_master: C 8 / k8 4 / şimdi 8. misc7-12: C 22 / k8 10 / şimdi 22.
+- Açık: ioerr hâlâ C'den farklı yinelemelerle koşuyor (yinelemeler `ioerr-N.M`: 1.88-91 ve 6.10-53 ve 10.38-42 C'de var, port'ta yok; 2.180-181, 5.45-48, 12.36-38, 16.41-50 port'ta var, C'de yok). Kaynağı belirlenmedi; sıradaki iş: ioerr-6 (db2 ile cache_size) ve ioerr-16'nın deyim başına G/Ç sayıları (zz_cnt yöntemi).
+- Test beklentisi değişmedi. Silinen ön denetimler: bkz. c3aa9d01 mesajı (~430 satır).
+
+# 41. tur (R87: nested prepare schema sharing)
+
+Dal `paylasim`, başlangıç `56afef91`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r87/` (ikililer `bin0` taban, `bin2` son; koşu `r87-b`, liste `hed.lst` 419 dosya). Tasarım: `docs/tasarim/schema-tek.md` bölüm 13.
+
+## Yapılanlar
+- `bebadcba`: iç içe hazırlık dış hazırlığın şema nesnelerini görür (`Parse::with_schema_lent`, `lend_schema_out/back`, `DatabaseSet.c_schema_lent`); üç engel çözüldü (bölüm 13). xConnect, xBestIndex (geri çağrılarla), xFindFunction ödünç veriyor. Silinen yamalar: R83 `ensure_vtab_connected_found`, `c_prepare_while_interrupted` + `deferred_vtab_connect` (kesinti `Host::prepare_interrupt_pending` ile).
+- `30336632`: sqlite_stat1 ayrı okuma işleminde (prepare.c:392/411, analyze.c:1979). ANALYZE'lı veritabanında taze bağlantı hazırlığı C ile aynı G/Ç.
+- `f261f397`: belge.
+
+## Kalan
+1. `Source::Refs` silinemez (yürütme sırasında `&ConnectionInner`; şema paylaşımından bağımsız).
+2. `authorize`/`progress` geri çağrılarında iç hazırlık ödünç görmez.
+3. `PRAGMA integrity_check` G/Ç C 25, port 21: pragma yolu işlemi önceden açıyor (`check_pragma_runs_once`).
+4. `grew` yolu (iç hazırlık şemayı büyütürse dış nesneleri bırakmaz) hiçbir senaryoda tetiklenmedi, testi yok.
+5. cargo: `-p sqliters --tests` k9 listesine göre yeni ad: `c_reference_3_54_1_and_phase1_3_manifest`, `phase6_gate_1_...manifest_audit`, `phase7_gate_1_...manifest_audit`, `test_gate2_1_...manifest` (shared_cache/incr_vacuum bildirimi, R84 kaynaklı görünüyor; bu turun değil).
+
+# 42. tur (R89: hazırlık ön denemeleri, integrity_check G/Ç)
+
+Dal `paylasim`, başlangıç `0c896954`. Tasarım: `docs/tasarim/schema-tek.md` §14. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r89/` (ikili `bin3`, liste `l3.lst` 540 dosya, koşu `r89-c`).
+
+## Yapılanlar
+- `3c3d8b64`: `c_prepare_diagnostic` ve akrabaları (refine_prepare_error, c_rejects_aggregate_order_by, check_create_generated_column_errors, prepare_integer_collation_select, column_decltype/column_names yedekleri, c_integrity_check_collation_error ...) silindi; `PRAGMA integrity_check` G/Ç C ile aynı (25/25); corruptL-14.1 için çekirdek yükleyicisinin ikinci kodlama denetimi atlandı.
+- Doğrulama: 540 dosyalık hedefli koşu C/k9/d31'e göre kötüleşen yok (altermalloc, e_fts3, pagerfault, dbstatus, unionvtabfault, walfault farkları k11 ikilisiyle aynı: R89'dan bağımsız; shell1 CLI ikilisi ister, geçiyor 200/200). cargo `-p sqliters --tests`: k10 listesine göre yeni başarısız yok. Kilit günlükleri nl3 0, nl5 0, nl7 14.
+
+## Kalan
+1. shared8 (5/10): paylaşımlı önbellekte şema BtShared'da. Yapılmadı. İki şema yapısı bağlantıya ait (C `SchemaCache` arenaları ve çekirdeğin `DbSlot.schema` kataloğu); ikisi de `Arc` ile BtShared'da paylaşılmalı, arena taşıma modeli (§9) kilide dönmeli. Tasarım turu gerekir.
+2. Bağlantının açık deyim listesi (`sqlite3_next_stmt`, stmt vtab): yapılmadı.
+3. Hâlâ ikinci hazırlık yapanlar: `check_c_prepare_error` (`c_prepare_quiet`, lib.rs ~8944), `prepare_pragma_program` yedeği, `c_reindex_collation_error` (REINDEX için eski yükleyiciyi C'nin hazırlığından önce çağırır: integrity_check ile aynı sorun sınıfı).
+
+# 43. tur (R90: ikinci hazırlıklar ve eski yükleyicinin eager çağrıları)
+
+Dal `paylasim`, başlangıç `eb197727`. Tasarım: `docs/tasarim/schema-tek.md` §15. Scratch `/home/hakan/github/sqliters/target/koord/r90/` (G/Ç sondası `zz_io.test` + `runio.sh c|rs <bindir> <out>` + `cmpio.sh`; liste `list.txt` 566 dosya; ikililer `target/c-ref-runs/bin/r90c`; koşular `r90-trace`, `r90-c`).
+
+## Yapılanlar
+- `b44fab4b`: k11 gerilemesi: `Host::lend_schema_cache`/`take_lent_schema_cache` zorunlu çift, test host'ları `LentSchemaSlot` tutuyor (vtab_tests 9 test geçiyor; `-p sqliters -p sqliters-codegen -p sqliters-core --lib`: codegen 48/48, core'da yalnız taban 3 `one_shot_prepare_lifecycle`).
+- `6beb4ae8`: `c_reindex_collation_error` silindi; REINDEX G/Ç C ile aynı; `Host::note_collation_entry/has_collation_entry`.
+- `2409a878`: eager eski yükleyici çağrıları (6) ve ikinci hazırlık yedekleri silindi. Sonradan VACUUM'daki eager okuma geri kondu (interrupt.test 3090 -> 3083 oluyordu, C 3099; bkz. §15), yani net 5 çağrı kalktı.
+- Metrik `.schema` okuyan: 170 -> 165.
+
+## Kalan
+1. Eski katalog: §15 tablosundaki "açık" gruplar. Sıra önerisi: (a) şema çerezi/`loaded` okuyucuları C `SchemaCache`ine, (b) ad aramaları (deyim sınıflaması) C şemasına, (c) çalışma anı `table_info` P4'e, (d) sıralayıcı kararı vdbesort'a, (e) `ensure_fresh_*`/`load_for_schema` ve snapshot geri yükleme.
+2. VACUUM'da C interrupt.test'te 9 interrupt kontrolü fazla yapıyor (3099 vs 3090): kök bulunmalı, sonra vacuum.rs'deki eager okuma silinir.
+3. shared8, açık deyim listesi: yapılmadı.
+
+# 44. tur (R93: checkSchema, VACUUM kesme sayısı, k11/k12 gerilemeleri)
+
+Dal `paylasim`, başlangıç `e19afd30`. Tasarım: `docs/tasarim/schema-tek.md` §16. Scratch `/home/hakan/github/sqliters/target/koord/r93/` (ikililer `bin1`..`bin9`, `binbase`; gdb betikleri `gdbcmds`, `gdb2`; koşular `r93e` tam hedefli liste `list2.txt` 553 dosya).
+
+## Yapılanlar
+- `a61f3f29` Y-71: `schemaIsValid` `Parse.checkSchema` ile (`take_check_schema`/`peek_check_schema`); `c_sets_check_schema` ve `c_schema_is_valid_probe` silindi.
+- `ff0b8d6e` `OP_Goto` P5 hata ayıklama davranışı; `a2b36019`+`3bfb9a7f`+`dab33ef6` VACUUM'un ATTACH `sqlite3Init` adımları (yalnız `ATTACH ''`), eager katalog okuması silindi. interrupt.test 3099 = C; sysfault 1380 = C.
+- `9782b092` changes2 (SQLITE_SCHEMA `changes()`'i bozmaz); `c11dc6de` bestindexH (RETURNING tetikleyici adı); `481d6143` enc-12.3/12.8/resetdb-860 (InitOne kodlama denetimi codegen'de); `0fffa29a` schemaIsValid retry yalnız çerez değişince (attachmalloc).
+- `548c9158`/`ecfae982`: c_loaded okuyucuları denendi, geri alındı.
+- Gate (553 dosya, `r93e` + hedefli yeniden koşu): k11'e göre kötüleşen yok; düzelenler bestindexH, changes2, interrupt, sysfault, unionvtabfault. pagerfault 10431 k12'de de böyle. Kilit günlükleri: nl3 0, nl5 0, nl7 22 satır. cargo test: k11 tabanına göre yeni düşen yok (58 ad, taban 72).
+- Metrik `.schema` okuyan: 165 (değişmedi).
+
+## Kalan
+1. Adlı dosya ATTACH'inde C'nin şema SELECT'i (adımlar/kilit): attach_func'ın okumasını VM okumasıyla değiştir (yuvayı önce bağla).
+2. Eski katalog (§15 tablosu): ad aramaları, çerez/`loaded` okuyucuları (önce `c_loaded` ile `schema.loaded` kurulma anlarını eşitle).
+3. enc-11.2 k11'de de düşüyor (C'de geçiyor): ayrı inceleme.

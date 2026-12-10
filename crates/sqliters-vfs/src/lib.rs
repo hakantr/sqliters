@@ -83,6 +83,23 @@ pub use sys::syscall::{
 };
 
 pub use sys::localtime::local_time_parts;
+/// `-DSQLITE_NO_SYNC=1` (os_unix.c `full_fsync()`): the process syncs nothing and only `fstat()`s.
+#[cfg(unix)]
+pub use sys::unix::set_no_sync;
+/// `seekAndRead()`'s `osPread64()` (os_unix.c:3697): the `SQLITE_DEBUG` check of unixWrite
+/// reads the change counter through the system-call table; the harness, which emulates that
+/// check, asks here whether a test made the call fail (the result is ignored there).
+#[cfg(unix)]
+pub fn debug_counter_read_syscall() {
+    let _ = sys::syscall::fails(sys::syscall::Sys::Pread64);
+}
+/// `osGetcwd()` of `unixFullPathname()` (os_unix.c:7060): whether a test made it fail. The Tcl
+/// harness resolves a relative name against its own working directory, which stands for the
+/// process's, and asks here where C's `unixFullPathname()` would call `getcwd()`.
+#[cfg(unix)]
+pub fn getcwd_fails() -> bool {
+    sys::syscall::fails(sys::syscall::Sys::Getcwd).is_some()
+}
 #[cfg(unix)]
 mod fetch;
 /// `ext/misc/appendvfs.c`
@@ -1933,8 +1950,9 @@ impl shm::ShmBackend for UnixShmSession {
         let req_total_bytes = req_total_bytes_usize as u64;
 
         let file_large_enough = self.node.backing.with_file(|file| {
-            let cur_size = file
-                .metadata()
+            // unixShmMap: "if( osFstat(pShmNode->hShm, &sStat) ){ rc = SQLITE_IOERR_SHMSIZE;"
+            // (os_unix.c:5174)
+            let cur_size = sys::unix::fstat(file)
                 .map_err(|e| {
                     store_last_errno(&e);
                     SqliteError::with_extended(extended::SQLITE_IOERR_SHMSIZE, ErrorCode::IoErr.as_str())
@@ -2676,6 +2694,8 @@ struct OsFile {
     /// SQLITE_POWERSAFE_OVERWRITE = 1), changed by SQLITE_FCNTL_POWERSAFE_OVERWRITE.
     psow: AtomicBool,
     pending_dir_sync: AtomicBool,
+    /// `!(ctrlFlags & UNIXFILE_NOLOCK)`: only a main database (`verifyDbFile()` runs for it).
+    verify_db_file: bool,
     #[cfg(windows)]
     mmap_size_max: AtomicI64,
     #[cfg(unix)]
@@ -2722,6 +2742,14 @@ impl OsFile {
         l_len: i64,
         fallback_ioerr: i32,
     ) -> Result<()> {
+        // posixUnlock reports a failed F_UNLCK request as the fixed SQLITE_IOERR_UNLOCK and a
+        // failed downgrade to a shared lock as the fixed SQLITE_IOERR_RDLOCK (os_unix.c:2037-2042,
+        // 2209-2218, 2227-2229, 2252-2258): sqliteErrorFromPosixError() is not applied, so
+        // EAGAIN and friends do not become SQLITE_BUSY there.
+        let fixed_error = l_type == sys::unix::F_UNLCK || fallback_ioerr == extended::SQLITE_IOERR_RDLOCK;
+        let on_unlock_failure = |e: SqliteError| {
+            if fixed_error { SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()) } else { e }
+        };
         if self.style == UnixLockStyle::Excl && !self.readonly {
             if !inode.b_process_lock {
                 sys::unix::set_posix_lock(
@@ -2730,13 +2758,14 @@ impl OsFile {
                     self.lock_geometry.shared_first_offset() as i64,
                     self.lock_geometry.shared_size() as i64,
                     fallback_ioerr,
-                )?;
+                )
+                .map_err(on_unlock_failure)?;
                 inode.b_process_lock = true;
                 inode.n_lock += 1;
             }
             return Ok(());
         }
-        sys::unix::set_posix_lock(fd, l_type, l_start, l_len, fallback_ioerr)
+        sys::unix::set_posix_lock(fd, l_type, l_start, l_len, fallback_ioerr).map_err(on_unlock_failure)
     }
 }
 
@@ -3676,6 +3705,11 @@ impl VfsFile for OsFile {
             return Ok(());
         }
 
+        // unixClose: "verifyDbFile(pFile);" first (os_unix.c:2349)
+        #[cfg(unix)]
+        if self.verify_db_file {
+            sys::unix::verify_db_file_fstat();
+        }
         // unixClose unmaps before closing the descriptor. A caller must return
         // all xFetch leases first; retain their owner defensively if it did not.
         #[cfg(unix)]
@@ -3791,6 +3825,17 @@ impl VfsFile for OsFile {
                     .inode_info
                     .lock()
                     .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned inode mutex"))?;
+                // unixOpenSharedMemory (os_unix.c:5003): "if( osFstat(pDbFd->h, &sStat) ){ rc =
+                // SQLITE_IOERR_FSTAT;" runs where C has no shm node yet for the inode
+                if inode.heap_shm_entry.is_none()
+                    && inode.b_process_lock
+                    && sys::unix::verify_db_file_fstat_fails()
+                {
+                    return Err(SqliteError::with_extended(
+                        extended::SQLITE_IOERR_FSTAT,
+                        ErrorCode::IoErr.as_str(),
+                    ));
+                }
                 if inode.b_process_lock {
                     Some(Arc::clone(
                         inode.heap_shm_entry.get_or_insert_with(|| Arc::new(MemEntry::new())),
@@ -3826,6 +3871,12 @@ impl VfsFile for OsFile {
                 inode.shm_node.clone()
             };
 
+            if existing_node.is_none() && sys::unix::verify_db_file_fstat_fails() {
+                return Err(SqliteError::with_extended(
+                    extended::SQLITE_IOERR_FSTAT,
+                    ErrorCode::IoErr.as_str(),
+                ));
+            }
             if let Some(node) = existing_node {
                 // Prevent split-brain across hardlinks / moved `-shm` sidecars!
                 if node.backing.shm_path() != shm_path {
@@ -3903,7 +3954,7 @@ impl VfsFile for OsFile {
                     }
                 }
                 sqliters_types::dtrace!("TR|open|mode|o=shm-db-mode m={:o}", shm_mode);
-                match shm_opts.open(&shm_path).inspect(|f| {
+                match sys::unix::robust_open(&shm_opts, &shm_path, true).inspect(|f| {
                     sys::unix::apply_created_file_mode(
                         f,
                         shm_mode,
@@ -3916,9 +3967,7 @@ impl VfsFile for OsFile {
                             || e.kind() == ErrorKind::ReadOnlyFilesystem =>
                     {
                         shm_readonly = true;
-                        OpenOptions::new()
-                            .read(true)
-                            .open(&shm_path)
+                        sys::unix::robust_open(OpenOptions::new().read(true), &shm_path, true)
                             .map_err(|err| {
                                 SqliteError::new(
                                     ErrorCode::CantOpen,
@@ -3934,7 +3983,7 @@ impl VfsFile for OsFile {
                     }
                 }
             } else {
-                OpenOptions::new().read(true).open(&shm_path).map_err(|e| {
+                sys::unix::robust_open(OpenOptions::new().read(true), &shm_path, true).map_err(|e| {
                     SqliteError::new(
                         ErrorCode::CantOpen,
                         format!("unable to open {}: {e}", shm_path.display()),
@@ -4649,7 +4698,7 @@ impl Vfs for OsVfs {
                 }
             }
             #[cfg(unix)]
-            let opened = sys::unix::robust_open(&opts, &target_path);
+            let opened = sys::unix::robust_open(&opts, &target_path, created_mode.is_some());
             #[cfg(not(unix))]
             let opened = opts.open(&target_path);
             match opened {
@@ -4708,7 +4757,7 @@ impl Vfs for OsVfs {
                     } else {
                         let mut ro = OpenOptions::new();
                         ro.read(true);
-                        sys::unix::robust_open(&ro, &target_path)
+                        sys::unix::robust_open(&ro, &target_path, created_mode.is_some())
                             .map_err(|error| native_open_error(error, Some(&target_path)))?
                     }
                     #[cfg(not(unix))]
@@ -4725,7 +4774,7 @@ impl Vfs for OsVfs {
             let mut ro = OpenOptions::new();
             ro.read(true);
             #[cfg(unix)]
-            let opened = sys::unix::robust_open(&ro, &target_path);
+            let opened = sys::unix::robust_open(&ro, &target_path, created_mode.is_some());
             #[cfg(not(unix))]
             let opened = ro.open(&target_path);
             opened.map_err(|error| native_open_error(error, Some(&target_path)))?
@@ -4759,6 +4808,11 @@ impl Vfs for OsVfs {
                     ));
                 }
             };
+            // fillInUnixFile() ends with verifyDbFile(pNew) (os_unix.c:6282): one more osFstat()
+            // of a main database whose failure is only logged
+            if flags.contains(OpenFlags::MAIN_DB) {
+                sys::unix::verify_db_file_fstat();
+            }
             // (unixOpen: a directory opened read-only is a file descriptor like any other; the
             // first read of it fails - EISDIR - with SQLITE_IOERR_READ. A read-write open of
             // it failed with EISDIR above.)
@@ -4859,6 +4913,7 @@ impl Vfs for OsVfs {
             // URI database)
             psow: AtomicBool::new(!flags.contains(OpenFlags::MAIN_DB) || uri_boolean(&open_uri_params(), "psow", true)),
             pending_dir_sync: AtomicBool::new(pending_dir_sync),
+            verify_db_file: flags.contains(OpenFlags::MAIN_DB),
             #[cfg(windows)]
             mmap_size_max: AtomicI64::new(0),
             #[cfg(unix)]

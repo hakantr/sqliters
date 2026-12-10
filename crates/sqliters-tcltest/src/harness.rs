@@ -313,6 +313,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("randstr", "randstr"),
     ("hexio_read", "hexio_read"),
     ("hexio_write", "hexio_write"),
+    ("fake_big_file", "fake_big_file"),
     ("hexio_get_int", "hexio_get_int"),
     ("hexio_render_int32", "hexio_render_int32"),
     ("hexio_render_int16", "hexio_render_int16"),
@@ -529,6 +530,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_soft_heap_limit64", "sqlite3_soft_heap_limit64"),
     ("sqlite3_hard_heap_limit64", "sqlite3_hard_heap_limit64"),
     ("sqlite3_release_memory", "sqlite3_release_memory"),
+    ("sqlite3_thread_cleanup", "sqlite3_thread_cleanup"),
     ("sqlite3_db_release_memory", "sqlite3_db_release_memory"),
     ("sqlite3_enable_shared_cache", "sqlite3_enable_shared_cache"),
     ("sqlite3_shared_cache_report", "sqlite3_shared_cache_report"),
@@ -691,160 +693,147 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_db_status", "sqlite3_db_status"),
 ];
 
-/// Explicit harness capability table (`sqlite_options` / `ifcapable`).
+/// Harness capability table (`sqlite_options` / `ifcapable`).
 ///
-/// Only genuinely implemented and verified Phase 1.1..Phase 7 features are mapped to `true`.
-/// Every unverified, future-phase, or out-of-scope capability is explicitly `false`,
-/// and any unknown capability name evaluates to `None` (`false` + recorded in diagnostics).
+/// The key set and the values are exactly those the C testfixture produces in
+/// `sqlite/src/test_config.c` (`Sqlitetest_config_Init`): one entry per `SQLITE_ENABLE_*` /
+/// `SQLITE_OMIT_*` decision there. The `configslower` and `worker_threads` entries that carry a
+/// value rather than 0/1 are set separately. A name that is not in the table is not defined in
+/// `::sqlite_options`, so `ifcapable` on it fails the way tester.tcl's `fix_ifcapable_expr` does
+/// in C ("no such element in array"). Entries marked "C: 1. Port: 0" are documented decisions
+/// (docs/OZELLIKLER.md), not omissions.
 pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
-    // Verified Phase 1.1..Phase 7 SQL, B-tree, pager, WAL, VFS, lifecycle, VTab, and extension capabilities:
+    ("8_3_names", false),
+    ("allow_rowid_in_view", false),
     ("altertable", true),
     ("analyze", true),
+    ("api_armor", false),
+    ("atomicwrite", false),
     ("attach", true),
     ("auth", true),
     ("autoinc", true),
+    ("autoindex", true),
     ("autoreset", true),
     ("autovacuum", true),
+    ("batchatomicwrite", false),
     ("between_opt", true),
     ("bloblit", true),
-    ("bounded_vars", true),
+    ("builtin_test", true),
+    ("carray", true),
+    ("casesensitivelike", false),
     ("cast", true),
     ("check", true),
+    ("columnmetadata", false),
+    ("compileoption_diags", true),
     ("complete", true),
     ("compound", true),
     ("conflict", true),
     ("crashtest", true),
     ("cte", true),
     ("curdir", true),
+    ("cursorhints", false),
     ("datetime", true),
-    ("dbstat", true),
-    ("default_cksum", true),
-    ("descidx", true),
-    ("dirsync", cfg!(unix)),
+    ("debug", true),
+    ("decltype", true),
+    ("default_autovacuum", false),
+    ("default_ckptfullfsync", false),
+    ("deprecated", true),
+    ("deserialize", true),
     ("direct_read", true),
+    ("dirsync", cfg!(unix)),
     ("diskio", true),
     ("explain", true),
-    ("expr_depth", true),
+    ("fast_secure_delete", false),
     ("floatingpoint", true),
     ("foreignkey", true),
     ("fts3", true),
     ("fts3_unicode", true),
     ("fts4_deferred", true),
     ("fts5", true),
-    ("generated", true),
-    ("incr_vacuum", true),
-    ("incrblob", true),
-    ("integrityck", true),
-    ("json", true),
-    ("json1", true),
-    ("lfs", true),
-    ("like_match_blobs", true),
-    ("like_opt", true),
-    ("localtime", true),
-    ("mathlib", true),
-    ("memorydb", true),
-    ("mergesort", true),
-    ("or_opt", true),
-    ("pager_pragmas", true),
-    ("pragma", true),
-    ("preupdate", true),
-    ("printf", true),
-    ("progress", true),
-    ("reindex", true),
-    ("returning", true),
-    ("rowvalue", true),
-    ("rtree", true),
-    ("savepoint", true),
-    ("session", true),
-    ("schema_pragmas", true),
-    ("schema_version", true),
-    ("subquery", true),
-    ("tclvar", true),
-    ("tempdb", true),
-    ("wsd", true),
-    ("threadsafe", true),
-    ("trace", true),
-    ("trigger", true),
-    ("truncate_opt", true),
-    ("upsert", true),
-    ("vacuum", true),
-    ("view", true),
-    ("vtab", true),
-    ("wal", true),
-    ("setlk_timeout", false),
-    ("windowfunc", true),
-    // UTF-16 APIs (sqlite3_prepare16, sqlite3_column_text16, ...) and Tcl `encoding`
-    ("utf16", true),
-    ("xfer_opt", true),
-    // Explicitly disabled (out of scope):
-    ("atomicwrite", false),
-    ("bitvec_test", false),
-    ("builtin_test", true),
-    ("debug", true),
-    ("case_sensitive_like", false),
-    ("casesensitivelike", false),
-    ("codec", false),
-    ("columnmetadata", false),
-    ("default_autovacuum", false),
-    ("deprecated", true),
-    ("deserialize", true),
-    ("empty_result_callbacks", false),
     ("geopoly", true),
-    ("carray", true),
-    ("get_table", false),
-    ("icu", false),
-    ("load_ext", false),
-    ("lock_proxy_pragmas", false),
-    ("lookaside", false),
-    ("mem3", false),
-    ("mem5", false),
-    ("memdebug", false),
-    ("memorymanage", false),
-    ("offset_sql_func", false),
-    ("prefer_proxy_locking", false),
-    ("proxy_locking", false),
-    ("rtree_int_only", false),
-    ("shared_cache", false),
-    ("stat4", false),
-    ("unlock_notify", false),
-    ("update_delete_limit", false),
-    // (test_config.c values of the reference testfixture)
-    ("8_3_names", false),
-    ("allow_rowid_in_view", false),
-    ("api_armor", false),
-    ("autoindex", true),
-    ("compileoption_diags", true),
-    ("cursorhints", false),
-    ("decltype", true),
-    ("default_ckptfullfsync", false),
-    ("fast_secure_delete", false),
     ("gettable", true),
     ("has_codec", false),
     ("hiddencolumns", false),
+    ("icu", false),
     ("icu_collations", false),
+    ("incrblob", true),
+    ("integrityck", true),
+    ("json1", true),
     ("legacyformat", false),
+    ("lfs", true),
+    ("like_match_blobs", true),
+    ("like_opt", true),
+    // C: 1. Port: 0, loading C shared objects needs FFI; recorded in docs/OZELLIKLER.md (LOAD_EXTENSION)
+    ("load_ext", false),
+    ("localtime", true),
+    ("lock_proxy_pragmas", false),
+    // C: 1. Port: 0, lookaside slots are not ported; the decision is recorded in docs/OZELLIKLER.md (LOOKASIDE)
+    ("lookaside", false),
     ("malloc_usable_size", false),
+    ("mathlib", true),
+    ("mem3", false),
+    // C: 1. Port: 0, SQLITE_ENABLE_MEMSYS5 allocator is not ported; recorded in docs/OZELLIKLER.md (MEMSYS5)
+    ("mem5", false),
+    ("memdebug", false),
+    ("memorydb", true),
+    ("memorymanage", false),
+    ("mergesort", true),
     ("mmap", true),
     ("multiplex_ext_overwrite", false),
     ("mutex", true),
     ("mutex_noop", false),
     ("normalize", false),
     ("null_trim", false),
+    ("offset_sql_func", false),
+    ("or_opt", true),
     ("ordered_set_aggregates", false),
     ("ordered_set_funcs", false),
     ("oversize_cell_check", false),
     ("pagecache_overflow_stats", true),
+    ("pager_pragmas", true),
+    ("pragma", true),
+    ("prefer_proxy_locking", false),
+    ("preupdate", true),
+    ("progress", true),
     ("rbu", false),
+    ("reindex", true),
     ("rowid32", false),
+    ("rtree", true),
+    ("rtree_int_only", false),
+    ("sandbox", false),
     ("scanstatus", false),
+    ("schema_pragmas", true),
+    ("schema_version", true),
     ("secure_delete", false),
+    ("session", true),
+    ("setlk_timeout", false),
+    ("shared_cache", true),
     ("snapshot", false),
     ("sqllog", false),
+    ("stat4", false),
+    // C: 1. ext/misc/stmt.c, not yet ported
+    ("stmtvtab", false),
+    ("subquery", true),
+    ("tclvar", true),
+    ("tempdb", true),
     ("thread_misuse_warnings", false),
+    ("threadsafe", true),
     ("threadsafe1", true),
     ("threadsafe2", false),
+    ("trace", true),
+    ("trigger", true),
+    ("truncate_opt", true),
+    ("unlock_notify", false),
+    ("update_delete_limit", false),
     ("uri_00_error", false),
+    ("utf16", true),
+    ("vacuum", true),
+    ("view", true),
+    ("vtab", true),
+    ("wal", true),
     ("win32malloc", false),
+    ("windowfunc", true),
+    ("wsd", true),
     ("yytrackmaxstackdepth", false),
 ];
 
@@ -1187,8 +1176,8 @@ impl HarnessVfsFile {
                         Ok(r)
                     })
                 }
-                WalShmEvent::Map { region, extend } if simulated => {
-                    let pos = format!("{region} {SHM_CHUNK_SIZE} {}", u8::from(extend));
+                WalShmEvent::Map { region, write_lock } if simulated => {
+                    let pos = format!("{region} {SHM_CHUNK_SIZE} {write_lock}");
                     TestVfsEvent::ShmMap.call(&script, &[&name, &id, &pos]).and_then(|r| {
                         test_vfs_ioerr_fault(&script, TestVfsEvent::ShmMap, ErrorCode::IoErr as i32)?;
                         Ok(r)
@@ -1244,6 +1233,8 @@ impl HarnessVfsFile {
         // operation whose failure is ignored and not a hard hit
         if self.in_normal_write.load(Ordering::Acquire) && offset <= 24 && offset + buf.len() as u64 >= 27 {
             let _ = self.counters.check_io_fault(extended::SQLITE_IOERR_READ, false);
+            #[cfg(unix)]
+            sqliters_vfs::debug_counter_read_syscall();
         }
         // unixWrite (os_unix.c:3703-3711): the write is done first; then
         // "SimulateIOError(( wrote=(-1), amt=1 )); SimulateDiskfullError(( wrote=0, amt=1 ))"
@@ -2094,6 +2085,9 @@ impl SqliteTestHost {
         // unixRandomness), so testfixture's sqlite3_randomness() sequence starts the same in
         // every run; each test file starts from a fresh generator.
         sqliters_vfs::prng::set_zero_entropy(true);
+        // main.mk:1865: the reference testfixture is linked with -DSQLITE_NO_SYNC=1
+        #[cfg(unix)]
+        sqliters_vfs::set_no_sync(true);
         // testfixture is compiled with SQLITE_ENABLE_DBPAGE_VTAB (the reference CLI is not).
         sqliters_core::set_dbpage_vtab_enabled(true);
         // ... and with SQLITE_ENABLE_FTS3 and SQLITE_ENABLE_FTS4 (no PARENTHESIS, no TOKENIZER).
@@ -2377,11 +2371,6 @@ impl SqliteTestHost {
         }
     }
 
-    fn record_unknown_capability(&mut self, cap: &str) {
-        if !self.report.unknown_capabilities.iter().any(|c| c == cap) {
-            self.report.unknown_capabilities.push(cap.to_string());
-        }
-    }
 
     fn next_rand(&mut self) -> u64 {
         let mut x = self.prng_state;
@@ -3128,7 +3117,6 @@ pub fn bootstrap_tester(
     // sourced, i.e. tester.tcl itself
     let tester_script = host.borrow().sqlite_test_dir.join("tester.tcl");
     interp.set_array_entry("cmdlinearg", "INFO_SCRIPT", tester_script.to_string_lossy().into_owned());
-    interp.set_array_entry("G", "savepoint6_iterations", "100".to_string());
 
     for &(cap, enabled) in PHASE1_CAPABILITY_TABLE {
         interp.set_array_entry(
@@ -3853,6 +3841,7 @@ fn dispatch_host_builtin(
         "randstr" => cmd_randstr(host, args),
         "hexio_read" => cmd_hexio_read(interp, args),
         "hexio_write" => cmd_hexio_write(interp, args),
+        "fake_big_file" => cmd_fake_big_file(interp, args),
         "hexio_get_int" => {
             let hex = args.first().map_or("0", String::as_str);
             let val = i64::from_str_radix(hex.trim(), 16).unwrap_or(0);
@@ -5152,6 +5141,8 @@ fn dispatch_host_builtin(
         // SQLITE_ENABLE_MEMORY_MANAGEMENT (not set in this build), so the command checks no
         // arguments and returns the empty result
         "sqlite3_release_memory" => Ok(String::new()),
+        // test1.c test_thread_cleanup: sqlite3_thread_cleanup() is a no-op (main.c:4078)
+        "sqlite3_thread_cleanup" => Ok(String::new()),
         // test_malloc.c test_malloc / test_realloc / test_free: raw sqlite3_malloc() & co on the
         // memory budget; the "pointer" is a text key of the held buffer ("0" is NULL)
         "sqlite3_malloc" | "sqlite3_realloc" | "sqlite3_free" => {
@@ -5700,6 +5691,12 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     } else if opts.uri && raw_path.starts_with("file:") {
         Some(PathBuf::from(resolve_file_uri_in_cwd(raw_path, &interp.cwd)))
     } else {
+        // unixFullPathname(): "osGetcwd(zPwd, ...)" for a relative name; failure is
+        // SQLITE_CANTOPEN (os_unix.c:7060-7064)
+        #[cfg(unix)]
+        if !raw_path.starts_with('/') && sqliters_vfs::getcwd_fails() {
+            return Err(TclControl::Error(ErrorCode::CantOpen.as_str().to_owned()));
+        }
         Some(interp.resolve_path(raw_path))
     };
     let conn = {
@@ -7309,6 +7306,10 @@ fn cmd_do_test(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         Err(e) => format!("TCL Error: {}", e.err_msg()),
         Ok(result) if check_expected(&result, expected) => {
             host.borrow_mut().report.passed += 1;
+            // Opt-in: print "name... Ok" like tester.tcl so subtest names can be diffed against C.
+            if std::env::var_os("SQLITERS_TEST_NAMES").is_some() {
+                println!("{name}... Ok");
+            }
             return Ok(String::new());
         }
         Ok(result) => result,
@@ -7347,7 +7348,19 @@ fn cmd_source(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tcl
         .unwrap_or_default();
 
     match file_tail.as_str() {
-        "tester.tcl" | "thread_common.tcl" => Ok(String::new()),
+        "thread_common.tcl" => Ok(String::new()),
+        "tester.tcl" => {
+            // The prelude of this harness stands for tester.tcl, which ends with
+            // "source $testdir/malloc_common.tcl" (tester.tcl:2624): the fault types of the
+            // real do_faultsim_test (ioerr, shmerr, full, cantopen, ...) belong to every test
+            // that sources tester.tcl, not only to those that source malloc_common.tcl too.
+            if interp.var_exists("::sqliters_malloc_common_sourced") {
+                return Ok(String::new());
+            }
+            interp.eval("set ::sqliters_malloc_common_sourced 1")?;
+            let common = Path::new(target).with_file_name("malloc_common.tcl");
+            cmd_source(host, interp, &[common.to_string_lossy().into_owned()])
+        }
         _ => {
             let source_roots = host.borrow().source_roots.clone();
             let candidate = {
@@ -9502,7 +9515,7 @@ fn cmd_ifcapable(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> 
     }
 }
 
-fn eval_capable_expr(host: &SharedHost, interp: &mut TclInterp, raw: &str) -> TclResult<bool> {
+fn eval_capable_expr(_host: &SharedHost, interp: &mut TclInterp, raw: &str) -> TclResult<bool> {
     let mut rewritten = String::new();
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
@@ -9516,16 +9529,9 @@ fn eval_capable_expr(host: &SharedHost, interp: &mut TclInterp, raw: &str) -> Tc
             }
             let word: String = chars[start..i].iter().collect();
             let key = format!("::sqlite_options({word})");
-            let v = match interp.get_var(&key) {
-                Ok(val) => val,
-                Err(_) => match phase1_capability(&word) {
-                    Some(b) => if b { "1" } else { "0" }.to_string(),
-                    None => {
-                        host.borrow_mut().record_unknown_capability(&word);
-                        "0".to_string()
-                    }
-                },
-            };
+            // tester.tcl: `$::sqlite_options(name)`; a name test_config.c does not define is an
+            // "no such element in array" error
+            let v = interp.get_var(&key).map_err(TclControl::Error)?;
             rewritten.push_str(&v);
         } else {
             rewritten.push(chars[i]);
@@ -10956,6 +10962,31 @@ fn cmd_hexio_read(interp: &TclInterp, args: &[String]) -> TclResult<String> {
         let _ = write!(&mut out, "{b:02X}");
     }
     Ok(out)
+}
+
+/// test2.c fake_big_file N FILENAME: writes "Hello, World!\0" (14 bytes) at the N megabyte
+/// point of FILENAME, which makes a sparse file of N MB.
+fn cmd_fake_big_file(interp: &TclInterp, args: &[String]) -> TclResult<String> {
+    use std::os::unix::fs::FileExt;
+    if args.len() != 2 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"fake_big_file N-MEGABYTES FILE\"".to_string(),
+        ));
+    }
+    let Some(n) = parse_tcl_int(&args[0]) else {
+        return Err(TclControl::Error(format!("expected integer but got \"{}\"", args[0])));
+    };
+    let path = interp.resolve_path(&args[1]);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&path)
+        .map_err(|_| TclControl::Error("open failed: SQLITE_CANTOPEN".to_string()))?;
+    let offset = (n.max(0) as u64) * 1024 * 1024;
+    file.write_all_at(b"Hello, World!\0", offset)
+        .map_err(|_| TclControl::Error("write failed: SQLITE_IOERR_WRITE".to_string()))?;
+    Ok(String::new())
 }
 
 fn cmd_hexio_write(interp: &TclInterp, args: &[String]) -> TclResult<String> {
@@ -13892,6 +13923,15 @@ fn cmd_db_status(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclR
         // (sqlite3_db_status reports an int)
         return Ok(format!("0 {} 0", current as i32));
     }
+    if op == "CACHE_USED_SHARED" || number == Some(11) {
+        // test1.c test_db_status: `[list SQLITE_OK cur hi]`
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+        let reset = parse_tcl_bool(reset).map_err(TclControl::Error)?;
+        let (cur, hi) = conn
+            .db_status64(11, reset)
+            .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+        return Ok(format!("0 {} {}", cur as i32, hi as i32));
+    }
     if op != "CACHE_USED" && number != Some(1) && cache_stat.is_none() {
         // test1.c test_db_status: `[list SQLITE_OK cur hi]` for the remaining counters
         // (LOOKASIDE_*, SCHEMA_USED, STMT_USED, ...)
@@ -14432,6 +14472,12 @@ pub fn sqlite_err_name(code: i32) -> &'static str {
         extended::SQLITE_CONSTRAINT_TRIGGER => "SQLITE_CONSTRAINT_TRIGGER",
         extended::SQLITE_NOTICE_RECOVER_WAL => "SQLITE_NOTICE_RECOVER_WAL",
         extended::SQLITE_NOTICE_RECOVER_ROLLBACK => "SQLITE_NOTICE_RECOVER_ROLLBACK",
+        // main.c sqlite3ErrName(): SQLITE_LOCKED_SHAREDCACHE, SQLITE_CONSTRAINT_FUNCTION,
+        // SQLITE_CONSTRAINT_VTAB, SQLITE_NOTICE_RBU
+        262 => "SQLITE_LOCKED_SHAREDCACHE",
+        1043 => "SQLITE_CONSTRAINT_FUNCTION",
+        2323 => "SQLITE_CONSTRAINT_VTAB",
+        795 => "SQLITE_NOTICE_RBU",
         // (SQLITE_WARNING | (1<<8))
         284 => "SQLITE_WARNING_AUTOINDEX",
         other => match other & 0xff {
@@ -16092,7 +16138,7 @@ fn api_open_impl(
     let v2_flags = v2.as_ref().map(|(f, _)| *f);
     let uri_enabled = host.borrow().default_uri
         || v2_flags.is_some_and(|f| f.contains(OpenFlags::URI));
-    let (mut opts, vfs, vfs_error) = {
+    let (mut opts, vfs, mut vfs_error) = {
         let mut h = host.borrow_mut();
         h.sqlite_initialized = true;
         // (sqlite3_open with SQLITE_CONFIG_URI: a file: name is a URI, and its vfs= parameter
@@ -16125,7 +16171,7 @@ fn api_open_impl(
             if (1u32 << mode) & 0x46 == 0 {
                 return Ok("0".to_owned());
             }
-            OpenFlags(f.0 & (0x1 | 0x2 | 0x4 | 0x80 | 0x40))
+            OpenFlags(f.0 & (0x1 | 0x2 | 0x4 | 0x80 | 0x40 | 0x2_0000 | 0x4_0000))
         }
         None => OpenFlags::READWRITE | OpenFlags::CREATE,
     };
@@ -16142,6 +16188,16 @@ fn api_open_impl(
     } else {
         Some(interp.resolve_path(&name))
     };
+    // unixFullPathname(): "osGetcwd(zPwd, ...)" for a relative name; failure is SQLITE_CANTOPEN
+    #[cfg(unix)]
+    if vfs_error.is_none()
+        && path.is_some()
+        && !name.starts_with('/')
+        && !name.starts_with("file:")
+        && sqliters_vfs::getcwd_fails()
+    {
+        vfs_error = Some(sqliters_types::SqliteError::new(ErrorCode::CantOpen, ErrorCode::CantOpen.as_str()));
+    }
     let opened = match vfs_error {
         Some(e) => Err(e),
         None => {

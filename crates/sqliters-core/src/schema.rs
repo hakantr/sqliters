@@ -397,29 +397,6 @@ impl TableSchema {
         col_idx
     }
 
-    /// Synthesizes an [`IndexSchema`] descriptor representing the `WITHOUT ROWID` primary B-Tree
-    /// (`root_pgno`) for query planning (`IndexSeek`) and `PRAGMA index_list`.
-    pub fn without_rowid_pk_as_index(&self) -> Option<IndexSchema> {
-        if !self.without_rowid {
-            return None;
-        }
-        Some(IndexSchema {
-            schema_rowid: 0,
-            name: self.without_rowid_pk_autoindex_name.clone(),
-            table_name: self.name.clone(),
-            root_pgno: self.root_pgno,
-            unique: true,
-            conflict: self.without_rowid_pk_conflict,
-            columns: self.without_rowid_pk_cols.clone(),
-            where_clause: None,
-            is_autoindex: true,
-            origin: "pk",
-            raw_sql: None,
-            table_without_rowid: true,
-            trailing_pk_cols: Vec::new(),
-            stat1: self.without_rowid_pk_stat1.clone(),
-        })
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -633,16 +610,6 @@ impl Schema {
     pub fn find_index(&self, name: &str) -> Option<&IndexSchema> {
         self.indexes
             .iter()
-            .find(|idx| idx.name.eq_ignore_ascii_case(name))
-    }
-
-    pub fn find_index_including_without_rowid_pk(&self, name: &str) -> Option<IndexSchema> {
-        if let Some(idx) = self.find_index(name) {
-            return Some(idx.clone());
-        }
-        self.tables
-            .iter()
-            .filter_map(TableSchema::without_rowid_pk_as_index)
             .find(|idx| idx.name.eq_ignore_ascii_case(name))
     }
 

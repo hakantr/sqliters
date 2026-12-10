@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use sqliters_core::{Connection, FunctionFlags, RuntimeValue};
 use sqliters_types::{
@@ -1796,7 +1796,6 @@ struct EchoSharedMeta {
     is_pattern: bool,
     cols: Vec<String>,
     has_index: Vec<bool>,
-    row_count: AtomicI64,
     in_tx: AtomicBool,
 }
 
@@ -1886,6 +1885,56 @@ fn check_echo_simulated_error(method: &str, backing: Option<&str>) -> Result<()>
     Ok(())
 }
 
+/// test8.c `getColumnNames` and `getIndexArray`: the column names of "SELECT * FROM %Q" (prepared,
+/// not stepped) and, for each index of "PRAGMA index_list(%s)", whether its left-most column is
+/// indexed. `index_info` of each index is stepped while the `index_list` statement is still
+/// open, so both run in the one transaction (nVdbeRead>1, vdbeaux.c btreeEndTransaction).
+fn echo_columns_and_indexes(sql: &mut dyn sqliters_types::LentSql, tbl: &str) -> Result<(Vec<String>, Vec<bool>)> {
+    // (the legacy sqlite3_prepare(): V1)
+    let stmt = sql.prepare_stmt(&format!("SELECT * FROM {}", quote_sql_str(tbl)), false, 0)?;
+    let cols = stmt
+        .downcast_ref::<sqliters_core::Statement>()
+        .map_or_else(Vec::new, |s| s.column_names().to_vec());
+    let _ = sql.finalize_stmt(stmt);
+
+    let mut has_index = vec![false; cols.len()];
+    let mut list = sql.prepare_stmt(&format!("PRAGMA index_list({tbl})"), false, 0)?;
+    let mut rc: Result<()> = Ok(());
+    loop {
+        let row = match sql.step_stmt(&mut *list) {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            // ("while( pStmt && sqlite3_step(pStmt)==SQLITE_ROW )": sqlite3_finalize() reports it)
+            Err(error) => {
+                rc = Err(error);
+                break;
+            }
+        };
+        let Some(Value::Text(idx_name)) = row.get(1).cloned() else { continue };
+        let mut info = match sql.prepare_stmt(&format!("PRAGMA index_info({idx_name})"), false, 0) {
+            Ok(info) => info,
+            Err(error) => {
+                rc = Err(error);
+                break;
+            }
+        };
+        if let Ok(Some(info_row)) = sql.step_stmt(&mut *info) {
+            let cid = info_row.get(1).map_or(-1, Value::to_integer_lossy);
+            if cid >= 0 && (cid as usize) < has_index.len() {
+                has_index[cid as usize] = true;
+            }
+        }
+        if let Err(error) = sql.finalize_stmt(info) {
+            rc = Err(error);
+            break;
+        }
+    }
+    let finalized = sql.finalize_stmt(list);
+    rc?;
+    finalized?;
+    Ok((cols, has_index))
+}
+
 fn echo_hash_string(s: &str) -> i32 {
     let mut val = 0u32;
     for &b in s.as_bytes() {
@@ -1926,19 +1975,22 @@ impl EchoTestModule {
 
         let mut cols = Vec::new();
         let mut has_index = Vec::new();
-        let mut initial_rows = 0i64;
 
         if let Some(ref tbl) = backing_table {
-            let mut schema_rows = ctx.query_sql(
-                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?",
-                &[Value::Text(tbl.clone())],
-            )?;
-            if schema_rows.is_empty() {
-                schema_rows = ctx.query_sql(
-                    "SELECT sql FROM sqlite_temp_schema WHERE type = 'table' AND name = ?",
-                    &[Value::Text(tbl.clone())],
-                )?;
+            // echoDeclareVtab: "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?"
+            // is prepared, bound and stepped once on the connection (test8.c:259-284); the
+            // statement runs in a transaction of its own
+            let select_sql = format!(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = {}",
+                quote_sql_str(tbl)
+            );
+            let mut schema_rows = None;
+            if !ctx.with_lent_sql(&mut |sql| {
+                schema_rows = Some(sql.execute_one(&select_sql, true, &mut |_| None).map(|(_, _, rows)| rows));
+            }) {
+                schema_rows = Some(ctx.query_sql(&select_sql, &[]));
             }
+            let schema_rows = schema_rows.expect("ran")?;
             let Some(first_row) = schema_rows.first() else {
                 return Err(SqliteError::new(
                     ErrorCode::Error,
@@ -1954,40 +2006,16 @@ impl EchoTestModule {
                 SqliteError::new(ErrorCode::Error, format!("vtable constructor failed: {this_name}"))
             })?;
 
-            let ti_rows =
-                ctx.query_sql(&format!("PRAGMA table_info({})", quote_sql_ident(tbl)), &[])?;
-            for r in ti_rows {
-                cols.push(r.get(1).map_or_else(String::new, value_as_tcl_text));
+            // getColumnNames, getIndexArray (test8.c:160-330)
+            let mut shape = None;
+            if !ctx.with_lent_sql(&mut |sql| {
+                shape = Some(echo_columns_and_indexes(sql, tbl));
+            }) {
+                return Err(SqliteError::misuse("no SQL access here"));
             }
-            has_index.resize(cols.len(), false);
+            (cols, has_index) = shape.expect("ran")?;
 
-            let il_rows =
-                ctx.query_sql(&format!("PRAGMA index_list({})", quote_sql_ident(tbl)), &[])?;
-            for r in il_rows {
-                let idx_name = r.get(1).map_or_else(String::new, value_as_tcl_text);
-                if idx_name.is_empty() {
-                    continue;
-                }
-                let ii_rows = ctx.query_sql(
-                    &format!("PRAGMA index_info({})", quote_sql_ident(&idx_name)),
-                    &[],
-                )?;
-                if let Some(first_col) = ii_rows.first() {
-                    let cid = first_col.get(1).map_or(-1, Value::to_integer_lossy);
-                    if cid >= 0 && (cid as usize) < has_index.len() {
-                        has_index[cid as usize] = true;
-                    }
-                }
-            }
-
-            // (test8.c counts in xBestIndex, not here; a failed count, e.g. NOMEM, is an error
-            // of the constructor and is not dropped)
-            let cnt_rows =
-                ctx.query_sql(&format!("SELECT count(*) FROM {}", quote_sql_str(tbl)), &[])?;
-            initial_rows = cnt_rows
-                .first()
-                .and_then(|r| r.first())
-                .map_or(0, Value::to_integer_lossy);
+            // (test8.c counts in xBestIndex (echoBestIndex), not in the constructor)
         }
 
         let mut log_table = None;
@@ -2008,7 +2036,6 @@ impl EchoTestModule {
             is_pattern,
             cols,
             has_index,
-            row_count: AtomicI64::new(initial_rows),
             in_tx: AtomicBool::new(is_create),
         });
         Ok(Box::new(EchoTestTable { meta }))
@@ -2062,140 +2089,31 @@ impl VirtualTable for EchoTestTable {
     }
 
     fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
-        let backing = self
-            .meta
-            .backing_table
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        check_echo_simulated_error("xBestIndex", backing.as_deref())?;
-
-        let (ignore_usable, custom_cost) = with_active_interp(|interp| {
-            let ign = interp.get_var("::echo_module_ignore_usable").is_ok();
-            let cost_opt = interp
-                .get_var("::echo_module_cost")
-                .ok()
-                .and_then(|s| parse_tcl_float(&s));
-            (ign, cost_opt)
-        })
-        .unwrap_or((false, None));
-
-        let tbl = backing.unwrap_or_default();
-        let n_row = self.meta.row_count.load(Ordering::Relaxed).max(0);
-
-        let mut z_col = String::new();
-        for (i, col_name) in self.meta.cols.iter().enumerate() {
-            let bit = 1u64 << i.min(63);
-            if (info.col_used & bit) != 0 {
-                z_col.push_str(", ");
-                z_col.push_str(col_name);
-            } else {
-                z_col.push_str(", NULL");
-            }
-        }
-        let mut z_query = format!("SELECT rowid{z_col} FROM {}", quote_sql_str(&tbl));
-        let mut z_sep = "WHERE";
-        let mut n_arg = 0usize;
-        let mut use_idx = false;
-
-        for (i, c) in info.constraints.iter().enumerate() {
-            if !ignore_usable && !c.usable {
-                continue;
-            }
-            let i_col = c.i_column;
-            let indexed = i_col < 0
-                || (i_col >= 0
-                    && self
-                        .meta
-                        .has_index
-                        .get(i_col as usize)
-                        .copied()
-                        .unwrap_or(false));
-            if !indexed {
-                continue;
-            }
-            let col_expr = if i_col >= 0 {
-                self.meta
-                    .cols
-                    .get(i_col as usize)
-                    .map_or("rowid", String::as_str)
-            } else {
-                "rowid"
-            };
-            let op_opt = match c.op {
-                VTabConstraintOp::Eq => Some("="),
-                VTabConstraintOp::Lt => Some("<"),
-                VTabConstraintOp::Gt => Some(">"),
-                VTabConstraintOp::Le => Some("<="),
-                VTabConstraintOp::Ge => Some(">="),
-                VTabConstraintOp::Match => Some("LIKE"),
-                VTabConstraintOp::Like => Some("like"),
-                VTabConstraintOp::Glob => Some("glob"),
-                VTabConstraintOp::Regexp => Some("regexp"),
-                _ => None,
-            };
-            if let Some(z_op) = op_opt {
-                use_idx = true;
-                if z_op == "LIKE" {
-                    z_query.push_str(&format!(" {z_sep} {col_expr} LIKE (SELECT '%'||?||'%')"));
-                } else {
-                    z_query.push_str(&format!(" {z_sep} {col_expr} {z_op} ?"));
-                }
-                z_sep = "AND";
-                n_arg += 1;
-                info.constraint_usage[i] = VTabConstraintUsage {
-                    argv_index: n_arg,
-                    omit: true,
-                };
-            }
-        }
-
-        if info.order_by.len() == 1 {
-            let ob = info.order_by[0];
-            let indexed = ob.i_column < 0
-                || (ob.i_column >= 0
-                    && self
-                        .meta
-                        .has_index
-                        .get(ob.i_column as usize)
-                        .copied()
-                        .unwrap_or(false));
-            if indexed {
-                let col_expr = if ob.i_column >= 0 {
-                    self.meta
-                        .cols
-                        .get(ob.i_column as usize)
-                        .map_or("rowid", String::as_str)
-                } else {
-                    "rowid"
-                };
-                let dir = if ob.desc { "DESC" } else { "ASC" };
-                z_query.push_str(&format!(" ORDER BY {col_expr} {dir}"));
-                info.order_by_consumed = true;
-            }
-        }
-
-        append_to_echo_module("xBestIndex");
-        append_to_echo_module(&z_query);
-
-        info.idx_num = echo_hash_string(&z_query);
-        info.idx_str = Some(z_query);
-        info.estimated_cost = if let Some(cost) = custom_cost {
-            cost
-        } else if use_idx {
-            let mut log2_est = 0.0;
-            for bit in 0..31 {
-                if (n_row & (1i64 << bit)) != 0 {
-                    log2_est = f64::from(bit);
-                }
-            }
-            log2_est
-        } else {
-            n_row as f64
-        };
-        Ok(())
+        self.echo_best_index(info, None)
     }
 
+    /// test8.c echoBestIndex: "SELECT count(*) FROM %Q" is prepared and stepped on the connection
+    /// the generator lends (where.c:1775) unless `echo_module_cost` is set.
+    fn best_index_lent(
+        &self,
+        info: &mut VTabIndexInfo,
+        _calls: &mut dyn VTabIndexInfoCalls,
+        sql: &mut dyn sqliters_types::LentSql,
+    ) -> Result<()> {
+        let has_cost = with_active_interp(|interp| interp.get_var("::echo_module_cost").is_ok())
+            .unwrap_or(false);
+        let backing = self.meta.backing_table.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // (echoBestIndex simulates its error before it counts)
+        check_echo_simulated_error("xBestIndex", backing.as_deref())?;
+        let count = if has_cost {
+            None
+        } else {
+            let query = format!("SELECT count(*) FROM {}", quote_sql_str(&backing.unwrap_or_default()));
+            let (_, _, rows) = sql.execute_one(&query, true, &mut |_| None)?;
+            Some(rows.first().and_then(|r| r.first()).map_or(0, Value::to_integer_lossy))
+        };
+        self.echo_best_index(info, count)
+    }
     fn open(&self) -> Result<Box<dyn VirtualCursor>> {
         let backing = self
             .meta
@@ -2291,17 +2209,6 @@ impl VirtualTable for EchoTestTable {
             error.message = format!("echo-vtab-error: {}", sqlite_err_text(&error));
             error
         })?;
-
-        if let Ok(cnt_rows) = ctx.query_sql(
-            &format!("SELECT count(*) FROM {}", quote_sql_str(&tbl)),
-            &[],
-        ) {
-            let cnt = cnt_rows
-                .first()
-                .and_then(|r| r.first())
-                .map_or(0, Value::to_integer_lossy);
-            self.meta.row_count.store(cnt, Ordering::Relaxed);
-        }
 
         Ok(returned_rowid)
     }
@@ -2444,6 +2351,143 @@ impl VirtualTable for EchoTestTable {
     }
 }
 
+impl EchoTestTable {
+    fn echo_best_index(&self, info: &mut VTabIndexInfo, counted: Option<i64>) -> Result<()> {
+        let backing = self
+            .meta
+            .backing_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        check_echo_simulated_error("xBestIndex", backing.as_deref())?;
+
+        let (ignore_usable, custom_cost) = with_active_interp(|interp| {
+            let ign = interp.get_var("::echo_module_ignore_usable").is_ok();
+            let cost_opt = interp
+                .get_var("::echo_module_cost")
+                .ok()
+                .and_then(|s| parse_tcl_float(&s));
+            (ign, cost_opt)
+        })
+        .unwrap_or((false, None));
+
+        let tbl = backing.unwrap_or_default();
+        let n_row = counted.unwrap_or(0).max(0);
+
+        let mut z_col = String::new();
+        for (i, col_name) in self.meta.cols.iter().enumerate() {
+            let bit = 1u64 << i.min(63);
+            if (info.col_used & bit) != 0 {
+                z_col.push_str(", ");
+                z_col.push_str(col_name);
+            } else {
+                z_col.push_str(", NULL");
+            }
+        }
+        let mut z_query = format!("SELECT rowid{z_col} FROM {}", quote_sql_str(&tbl));
+        let mut z_sep = "WHERE";
+        let mut n_arg = 0usize;
+        let mut use_idx = false;
+
+        for (i, c) in info.constraints.iter().enumerate() {
+            if !ignore_usable && !c.usable {
+                continue;
+            }
+            let i_col = c.i_column;
+            let indexed = i_col < 0
+                || (i_col >= 0
+                    && self
+                        .meta
+                        .has_index
+                        .get(i_col as usize)
+                        .copied()
+                        .unwrap_or(false));
+            if !indexed {
+                continue;
+            }
+            let col_expr = if i_col >= 0 {
+                self.meta
+                    .cols
+                    .get(i_col as usize)
+                    .map_or("rowid", String::as_str)
+            } else {
+                "rowid"
+            };
+            let op_opt = match c.op {
+                VTabConstraintOp::Eq => Some("="),
+                VTabConstraintOp::Lt => Some("<"),
+                VTabConstraintOp::Gt => Some(">"),
+                VTabConstraintOp::Le => Some("<="),
+                VTabConstraintOp::Ge => Some(">="),
+                VTabConstraintOp::Match => Some("LIKE"),
+                VTabConstraintOp::Like => Some("like"),
+                VTabConstraintOp::Glob => Some("glob"),
+                VTabConstraintOp::Regexp => Some("regexp"),
+                _ => None,
+            };
+            if let Some(z_op) = op_opt {
+                use_idx = true;
+                if z_op == "LIKE" {
+                    z_query.push_str(&format!(" {z_sep} {col_expr} LIKE (SELECT '%'||?||'%')"));
+                } else {
+                    z_query.push_str(&format!(" {z_sep} {col_expr} {z_op} ?"));
+                }
+                z_sep = "AND";
+                n_arg += 1;
+                info.constraint_usage[i] = VTabConstraintUsage {
+                    argv_index: n_arg,
+                    omit: true,
+                };
+            }
+        }
+
+        if info.order_by.len() == 1 {
+            let ob = info.order_by[0];
+            let indexed = ob.i_column < 0
+                || (ob.i_column >= 0
+                    && self
+                        .meta
+                        .has_index
+                        .get(ob.i_column as usize)
+                        .copied()
+                        .unwrap_or(false));
+            if indexed {
+                let col_expr = if ob.i_column >= 0 {
+                    self.meta
+                        .cols
+                        .get(ob.i_column as usize)
+                        .map_or("rowid", String::as_str)
+                } else {
+                    "rowid"
+                };
+                let dir = if ob.desc { "DESC" } else { "ASC" };
+                z_query.push_str(&format!(" ORDER BY {col_expr} {dir}"));
+                info.order_by_consumed = true;
+            }
+        }
+
+        append_to_echo_module("xBestIndex");
+        append_to_echo_module(&z_query);
+
+        info.idx_num = echo_hash_string(&z_query);
+        info.idx_str = Some(z_query);
+        info.estimated_cost = if let Some(cost) = custom_cost {
+            cost
+        } else if use_idx {
+            let mut log2_est = 0.0;
+            for bit in 0..31 {
+                if (n_row & (1i64 << bit)) != 0 {
+                    log2_est = f64::from(bit);
+                }
+            }
+            log2_est
+        } else {
+            n_row as f64
+        };
+        Ok(())
+    }
+}
+
 impl VirtualCursor for EchoTestCursor {
     fn filter(
         &mut self,
@@ -2469,20 +2513,18 @@ impl VirtualCursor for EchoTestCursor {
             append_to_echo_module(&value_as_tcl_text(a));
         }
 
-        self.rows = ctx.query_sql(z_sql, args)?;
+        // echoFilter: prepareAndCollectError() keeps the message of a failed prepare in
+        // zErrMsg; a failed sqlite3_step() (a table lock held by another connection, tested by
+        // vtab_shared-1.8.2) only returns its code, so the statement reports the code's text.
+        self.rows = ctx.query_sql(z_sql, args).map_err(|e| {
+            if e.code == ErrorCode::Locked && e.message.starts_with("database table is locked") {
+                SqliteError::with_extended(e.extended_code.max(e.code as i32), ErrorCode::Locked.as_str())
+            } else {
+                e
+            }
+        })?;
         self.pos = 0;
         self.trip_seq = ctx.read_cursor_trips();
-
-        if let Some(ref tbl) = backing
-            && let Ok(cnt_rows) =
-                ctx.query_sql(&format!("SELECT count(*) FROM {}", quote_sql_str(tbl)), &[])
-        {
-            let cnt = cnt_rows
-                .first()
-                .and_then(|r| r.first())
-                .map_or(0, Value::to_integer_lossy);
-            self.meta.row_count.store(cnt, Ordering::Relaxed);
-        }
 
         check_echo_simulated_error("xNext", backing.as_deref())?;
         Ok(())

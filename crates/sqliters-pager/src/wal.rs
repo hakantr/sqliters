@@ -629,6 +629,23 @@ impl Wal {
         v
     }
 
+    /// Assigns `pWal->exclusiveMode` and mirrors it into the wal-index handle, whose backend
+    /// then drops xShmLock calls (walLockShared & co, wal.c:1119-1155).
+    /// Assigns `pWal->writeLock` (wal.c:3834) and mirrors it for xShmMap's last argument.
+    fn set_write_lock(&mut self, held: bool) {
+        self.write_lock = held;
+        if let Some(shm) = &self.shm {
+            shm.set_write_lock_value(u8::from(held));
+        }
+    }
+
+    fn set_exclusive_mode(&mut self, mode: WalExclusiveMode) {
+        self.exclusive_mode = mode;
+        if let Some(shm) = &self.shm {
+            shm.set_exclusive_locking(mode != WalExclusiveMode::Normal);
+        }
+    }
+
     /// Inspects the underlying `Arc<WalShm>` if attached (for diagnostics and protocol tests).
     pub fn shm_handle(&self) -> Option<&Arc<WalShm>> {
         self.shm.as_ref()
@@ -647,6 +664,7 @@ impl Wal {
         if opened.is_readonly() {
             self.read_only_flags |= WAL_SHM_RDONLY;
         }
+        opened.set_exclusive_locking(self.exclusive_mode != WalExclusiveMode::Normal);
         let arc = Arc::new(opened);
         self.shm = Some(Arc::clone(&arc));
         Ok(arc)
@@ -670,14 +688,16 @@ impl Wal {
         }
         if op == 0 {
             if self.exclusive_mode == WalExclusiveMode::Exclusive {
+                // wal.c:4574-4579: exclusiveMode is cleared BEFORE walLockShared and set again
+                // when that fails.
+                self.set_exclusive_mode(WalExclusiveMode::Normal);
                 if let ActiveShmLock::Reader(ref mut rg) = self.active_lock {
                     if rg.exit_exclusive_mode().is_ok() {
-                        self.exclusive_mode = WalExclusiveMode::Normal;
                         return Ok(true);
                     }
+                    self.set_exclusive_mode(WalExclusiveMode::Exclusive);
                     return Ok(false);
                 }
-                self.exclusive_mode = WalExclusiveMode::Normal;
                 return Ok(true);
             }
             return Ok(false);
@@ -685,10 +705,11 @@ impl Wal {
 
         // `op > 0`: `Normal -> Exclusive`
         if self.exclusive_mode == WalExclusiveMode::Normal {
+            // wal.c:4585-4587: walUnlockShared runs while exclusiveMode is still 0.
             if let ActiveShmLock::Reader(ref mut rg) = self.active_lock {
                 rg.enter_exclusive_mode()?;
             }
-            self.exclusive_mode = WalExclusiveMode::Exclusive;
+            self.set_exclusive_mode(WalExclusiveMode::Exclusive);
             return Ok(true);
         }
         Ok(false)
@@ -1317,7 +1338,7 @@ impl Wal {
         }
 
         if self.exclusive_mode == WalExclusiveMode::HeapMemory {
-            self.write_lock = true;
+            self.set_write_lock(true);
             self.i_re_cksum = 0;
             return Ok(());
         }
@@ -1368,7 +1389,7 @@ impl Wal {
         }
 
         self.active_lock = ActiveShmLock::Writer(wg);
-        self.write_lock = true;
+        self.set_write_lock(true);
         self.i_re_cksum = 0;
         Ok(())
     }
@@ -1380,7 +1401,7 @@ impl Wal {
             return Ok(());
         }
         if self.exclusive_mode == WalExclusiveMode::HeapMemory {
-            self.write_lock = false;
+            self.set_write_lock(false);
             self.i_re_cksum = 0;
             self.truncate_on_commit = false;
             return Ok(());
@@ -1392,14 +1413,14 @@ impl Wal {
                 let rg = wg.downgrade_to_reader()?;
                 self.read_lock = Some(rg.slot());
                 self.active_lock = ActiveShmLock::Reader(rg);
-                self.write_lock = false;
+                self.set_write_lock(false);
                 self.i_re_cksum = 0;
                 self.truncate_on_commit = false;
                 Ok(())
             }
             other => {
                 self.active_lock = other;
-                self.write_lock = false;
+                self.set_write_lock(false);
                 Ok(())
             }
         }
@@ -1484,7 +1505,7 @@ impl Wal {
                 Ok(TryBeginOutcome::Retry) => continue,
                 Err(err) => {
                     // Clean up `WAL_WRITE_LOCK` on fatal error (`wal.c:3995-3996`).
-                    self.write_lock = false;
+                    self.set_write_lock(false);
                     self.read_lock = None;
                     if let ActiveShmLock::Writer(wg) =
                         std::mem::replace(&mut self.active_lock, ActiveShmLock::None)
@@ -3008,7 +3029,7 @@ impl Wal {
 
             if got_exclusive {
                 if self.exclusive_mode == WalExclusiveMode::Normal {
-                    self.exclusive_mode = WalExclusiveMode::Exclusive;
+                    self.set_exclusive_mode(WalExclusiveMode::Exclusive);
                 }
                 match self.checkpoint(db_file, WalCheckpointMode::Passive, None, sync_flags, interrupt_flag) {
                     Ok((res, _)) if !res.busy => {

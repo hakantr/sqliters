@@ -828,6 +828,15 @@ pub struct SchemaPos {
     pub generation: u64,
 }
 
+/// What a run that adopted lent schema objects gives back with them.
+#[derive(Clone, Copy)]
+pub struct LentIn {
+    /// where the lender's schema objects end ([`Parse::schema_arena_lens`])
+    lender_lens: Option<[usize; 14]>,
+    /// the arena lengths when this run adopted: what it adds after them is its own
+    at_adopt: [usize; 14],
+}
+
 #[derive(Default)]
 pub struct SchemaCache {
     pub key: u64,
@@ -846,6 +855,14 @@ pub struct SchemaCache {
     pub(crate) a_upsert: Vec<Upsert>,
     pub(crate) a_trigger: Vec<Trigger>,
     pub(crate) a_schema: Vec<SchemaState>,
+    /// Lent by a prepare in progress ([`Parse::with_schema_lent`]): the arenas also hold that
+    /// prepare's own objects, and its tables are as it left them.
+    pub(crate) lent: bool,
+    /// Where the lending prepare's schema objects end in the arenas (`schema_arena_lens`).
+    pub(crate) lens: Option<[usize; 14]>,
+    /// A nested prepare added schema objects (a load, an applied change): they are
+    /// interleaved with the lender's own objects, which cannot be cut off any more.
+    pub(crate) grew: bool,
 }
 
 impl SchemaCache {
@@ -1320,6 +1337,10 @@ pub trait Host {
     /// `sqlite3InitOne()` (prepare.c:331-345): the main database's recorded text encoding becomes
     /// `ENC(db)` while the encoding is not fixed yet; `None`: it stays.
     fn load_text_encoding(&self, _i_db: usize) -> Option<u8> { None }
+    /// `meta[BTREE_TEXT_ENCODING-1] & 3` of a non-empty database whose encoding is recorded
+    /// (prepare.c:331-345), what an attached database (or main once DBFLAG_EncodingFixed) is
+    /// compared with `ENC(db)`; `None` for an empty file or a host that does not know it.
+    fn file_text_encoding(&self, _i_db: usize) -> Option<u8> { None }
     /// `sqlite3OpenTempDatabase()` opened the temp database (`db->aDb[1].pBt`) while the
     /// statement was prepared: C's connection has it open from now on. Returns the result code
     /// of `sqlite3BtreeOpen()` (btree.c), `SQLITE_OK` when it opened.
@@ -1360,6 +1381,12 @@ pub trait Host {
     /// (`sqlite3FindCollSeq`; the lookup ignores ASCII case). BINARY, NOCASE and RTRIM are
     /// known to the code generator itself.
     fn find_collation(&self, name: &str) -> Option<String>;
+    /// `sqlite3FindCollSeq(db, enc, name, 0)!=0` for an entry without a comparison function:
+    /// callback.c:262 `findCollSeqEntry(create=1)` makes one of the name a schema being loaded
+    /// uses (`sqlite3LocateCollSeq` while `db->init.busy`), and it stays in `db->aCollSeq`.
+    fn has_collation_entry(&self, _name: &str) -> bool { false }
+    /// The entry `sqlite3LocateCollSeq()` makes while `db->init.busy` (see [`Self::has_collation_entry`]).
+    fn note_collation_entry(&self, _name: &str) {}
     /// The rows of `sqlite_schema` of database `i_db` in rowid order ("SELECT*FROM
     /// sqlite_schema ORDER BY rowid" of `sqlite3InitOne()`): the generator builds its schema
     /// objects from the SQL text of these rows exactly as `sqlite3InitCallback()` does.
@@ -1389,6 +1416,15 @@ pub trait Host {
     }
     /// Keeps the schema objects of a generator run for the next one.
     fn keep_schema_cache(&self, _cache: Box<SchemaCache>) {}
+    /// The schema objects a prepare in progress lends to the statements that prepare inside
+    /// it ([`Parse::with_schema_lent`]): C's `db->aDb[].pSchema` is one object for the outer
+    /// and the nested prepare alike.
+    /// A host must keep what it is lent until [`Host::take_lent_schema_cache`] asks for it:
+    /// [`Parse::lend_schema_back`] relies on getting the objects back.
+    fn lend_schema_cache(&self, cache: Box<SchemaCache>);
+    /// What [`Host::lend_schema_cache`] lent, or what a nested prepare gave back; `None` when
+    /// there is none (a nested prepare holds it).
+    fn take_lent_schema_cache(&self) -> Option<Box<SchemaCache>>;
     /// `sqlite3InitCallback()` ran for a schema row (prepare.c:104: the connection's
     /// `DBFLAG_EncodingFixed` is set at the first row, a load that fails later included).
     fn note_init_callback(&self) {}
@@ -1448,9 +1484,28 @@ pub trait Host {
     }
 }
 
+/// The place a [`Host`] keeps the schema objects a prepare lends to its nested prepares.
+#[derive(Default)]
+pub struct LentSchemaSlot(std::cell::RefCell<Option<Box<SchemaCache>>>);
+impl LentSchemaSlot {
+    pub fn lend(&self, cache: Box<SchemaCache>) {
+        *self.0.borrow_mut() = Some(cache);
+    }
+    pub fn take(&self) -> Option<Box<SchemaCache>> {
+        self.0.borrow_mut().take()
+    }
+}
+
 /// A [`Host`] with no application-defined functions or collations.
-pub struct NoHost;
+#[derive(Default)]
+pub struct NoHost(LentSchemaSlot);
 impl Host for NoHost {
+    fn lend_schema_cache(&self, cache: Box<SchemaCache>) {
+        self.0.lend(cache);
+    }
+    fn take_lent_schema_cache(&self) -> Option<Box<SchemaCache>> {
+        self.0.take()
+    }
     fn user_functions(&self, _name: &str) -> Vec<Arc<FuncDef>> {
         Vec::new()
     }
@@ -1762,6 +1817,12 @@ pub struct Parse<'a> {
     pub init_imposter_readonly: bool,
     /// The key of the schema objects this run adopted or loaded ([`SchemaCache`])
     pub schema_cache_key: Option<u64>,
+    /// The schema objects this run adopted were lent by a prepare in progress (see
+    /// [`Parse::with_schema_lent`])
+    pub schema_lent_in: Option<LentIn>,
+    /// The schema objects are with the connection for a nested prepare
+    /// ([`Parse::lend_schema_out`])
+    pub schema_out: bool,
     /// `sqlite3InitOne()` failed reading the schema table (prepare.c:392-410): `rc` and no zErrMsg.
     pub init_read_err: bool,
     /// `InitData.rc` and `*pzErrMsg` of a plain load whose row failed (prepare.c:151-158).
@@ -1977,6 +2038,8 @@ impl<'a> Parse<'a> {
             init_imposter: false,
             init_imposter_readonly: false,
             schema_cache_key: None,
+            schema_lent_in: None,
+            schema_out: false,
             init_read_err: false,
             init_load_err: None,
             schema_arena_lens: None,
@@ -2104,11 +2167,66 @@ impl<'a> Parse<'a> {
     pub fn adopt_schema_cache(&mut self) {
         let key = self.schema_cache_key();
         self.schema_cache_key = Some(key);
-        let Some(c) = self.db.host.take_schema_cache() else { return };
+        // (a prepare that began inside another one sees the schema objects of that one:
+        // `with_schema_lent`)
+        let (c, lent) = match self.db.host.take_lent_schema_cache() {
+            Some(c) => (c, true),
+            None => match self.db.host.take_schema_cache() {
+                Some(c) => (c, false),
+                None => return,
+            },
+        };
         if c.key != key {
+            if lent {
+                self.db.host.lend_schema_cache(c);
+            }
             return;
         }
         let c = *c;
+        let lender_lens = c.lens;
+        self.put_schema_arenas(c);
+        if !lent {
+            // (a virtual table is reached through the instance the connection hands this run;
+            // the view a statement was expanding is not busy in the next one)
+            for t in &mut self.a_tab {
+                t.vtab = None;
+                t.view_busy = false;
+                // (sqlite3DeleteTable() at the end of each statement takes back the references
+                // it held)
+                t.n_tab_ref = 1;
+            }
+            for s in &self.a_schema {
+                for (id, t) in &s.vtab_loaded {
+                    self.a_tab[id.ix()] = t.clone();
+                }
+            }
+        }
+        // (what a prepare in progress lends is the schema it is using: it checked the position
+        // of each database itself)
+        let n_db = self.db.a_db.len();
+        self.a_schema.truncate(n_db);
+        for i in 0..n_db {
+            if i >= self.a_schema.len() {
+                self.a_schema.push(SchemaState::default());
+                continue;
+            }
+            if lent {
+                continue;
+            }
+            // (C's schema of a database is kept until it is cleared)
+            match self.a_schema[i].at {
+                Some(at) if self.a_schema[i].loaded && self.db.host.schema_position_valid(i, at) => {}
+                _ => self.a_schema[i] = SchemaState::default(),
+            }
+        }
+        self.note_schema_arena_end();
+        if lent {
+            let at_adopt = self.schema_arena_lens.expect("noted above");
+            self.schema_lent_in = Some(LentIn { lender_lens, at_adopt });
+        }
+    }
+
+    fn put_schema_arenas(&mut self, c: SchemaCache) {
         self.a_expr = c.a_expr;
         self.a_list = c.a_list;
         self.a_select = c.a_select;
@@ -2124,82 +2242,10 @@ impl<'a> Parse<'a> {
         self.a_upsert = c.a_upsert;
         self.a_trigger = c.a_trigger;
         self.a_schema = c.a_schema;
-        // (a virtual table is reached through the instance the connection hands this run;
-        // the view a statement was expanding is not busy in the next one)
-        for t in &mut self.a_tab {
-            t.vtab = None;
-            t.view_busy = false;
-            // (sqlite3DeleteTable() at the end of each statement takes back the references
-            // it held)
-            t.n_tab_ref = 1;
-        }
-        for s in &self.a_schema {
-            for (id, t) in &s.vtab_loaded {
-                self.a_tab[id.ix()] = t.clone();
-            }
-        }
-        let n_db = self.db.a_db.len();
-        self.a_schema.truncate(n_db);
-        for i in 0..n_db {
-            if i >= self.a_schema.len() {
-                self.a_schema.push(SchemaState::default());
-                continue;
-            }
-            // (C's schema of a database is kept until it is cleared)
-            match self.a_schema[i].at {
-                Some(at) if self.a_schema[i].loaded && self.db.host.schema_position_valid(i, at) => {}
-                _ => self.a_schema[i] = SchemaState::default(),
-            }
-        }
-        self.note_schema_arena_end();
     }
 
-    /// The schema objects end here in the arenas (see `schema_arena_lens`).
-    pub(crate) fn note_schema_arena_end(&mut self) {
-        self.schema_arena_lens = Some([
-            self.a_expr.len(), self.a_list.len(), self.a_select.len(), self.a_src.len(),
-            self.a_idlist.len(), self.a_with.len(), self.a_win.len(), self.a_tab.len(),
-            self.a_idx.len(), self.a_coll.len(), self.a_func.len(), self.a_cte_use.len(),
-            self.a_upsert.len(), self.a_trigger.len(),
-        ]);
-    }
-
-    /// Leaves the schema objects for the next run (see [`Self::adopt_schema_cache`]), when
-    /// every schema is loaded.
-    pub fn release_schema_cache(&mut self) {
-        if self.schema_cache_key.take().is_none() {
-            return;
-        }
-        // (prepare.c:331-345: a load that adopted the file's text encoding made its objects under
-        // it: the objects are C's schema of that encoding, not of the one the prepare began with)
-        let key = self.schema_cache_key();
-        if self.a_schema.len() != self.db.a_db.len() || self.a_schema.iter().any(|s| !s.loaded) {
-            return;
-        }
-        // (sqlite3DeleteReturning, a cleanup of the parse: the RETURNING trigger leaves the
-        // TEMP schema's trigHash)
-        // (no schema trigger has that name: "sqlite_" names are reserved)
-        if let Some(s) = self.a_schema.get_mut(1) {
-            s.trig_hash.remove("sqlite_returning");
-        }
-        // (the statement's objects are not kept)
-        if let Some(l) = self.schema_arena_lens {
-            self.a_expr.truncate(l[0]);
-            self.a_list.truncate(l[1]);
-            self.a_select.truncate(l[2]);
-            self.a_src.truncate(l[3]);
-            self.a_idlist.truncate(l[4]);
-            self.a_with.truncate(l[5]);
-            self.a_win.truncate(l[6]);
-            self.a_tab.truncate(l[7]);
-            self.a_idx.truncate(l[8]);
-            self.a_coll.truncate(l[9]);
-            self.a_func.truncate(l[10]);
-            self.a_cte_use.truncate(l[11]);
-            self.a_upsert.truncate(l[12]);
-            self.a_trigger.truncate(l[13]);
-        }
-        let c = SchemaCache {
+    fn take_schema_arenas(&mut self, key: u64) -> SchemaCache {
+        SchemaCache {
             key,
             a_expr: std::mem::take(&mut self.a_expr),
             a_list: std::mem::take(&mut self.a_list),
@@ -2216,7 +2262,134 @@ impl<'a> Parse<'a> {
             a_upsert: std::mem::take(&mut self.a_upsert),
             a_trigger: std::mem::take(&mut self.a_trigger),
             a_schema: std::mem::take(&mut self.a_schema),
-        };
+            lent: false,
+            lens: None,
+            grew: false,
+        }
+    }
+
+    fn truncate_to_schema_arena_end(&mut self) {
+        if let Some(l) = self.schema_arena_lens {
+            self.a_expr.truncate(l[0]);
+            self.a_list.truncate(l[1]);
+            self.a_select.truncate(l[2]);
+            self.a_src.truncate(l[3]);
+            self.a_idlist.truncate(l[4]);
+            self.a_with.truncate(l[5]);
+            self.a_win.truncate(l[6]);
+            self.a_tab.truncate(l[7]);
+            self.a_idx.truncate(l[8]);
+            self.a_coll.truncate(l[9]);
+            self.a_func.truncate(l[10]);
+            self.a_cte_use.truncate(l[11]);
+            self.a_upsert.truncate(l[12]);
+            self.a_trigger.truncate(l[13]);
+        }
+    }
+
+    /// The schema objects end here in the arenas (see `schema_arena_lens`).
+    pub(crate) fn note_schema_arena_end(&mut self) {
+        self.schema_arena_lens = Some([
+            self.a_expr.len(), self.a_list.len(), self.a_select.len(), self.a_src.len(),
+            self.a_idlist.len(), self.a_with.len(), self.a_win.len(), self.a_tab.len(),
+            self.a_idx.len(), self.a_coll.len(), self.a_func.len(), self.a_cte_use.len(),
+            self.a_upsert.len(), self.a_trigger.len(),
+        ]);
+    }
+
+    /// Runs `f`, which prepares statements (a module's constructor, vtab.c:698, a callback
+    /// that runs SQL), with the schema objects of this run in the connection's hands: in C
+    /// the nested `sqlite3_prepare()` sees the same `db->aDb[].pSchema` the outer one is
+    /// using, so it neither loads the schema again nor starts from the tables as they were
+    /// before this run touched them. The objects return when `f` does. A nested run that
+    /// loaded or changed schema objects leaves them after this run's own objects, where
+    /// they cannot be told apart: this run's objects are then not kept past it.
+    pub fn with_schema_lent<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        let out = self.lend_schema_out();
+        let r = f();
+        if out {
+            self.lend_schema_back();
+        }
+        r
+    }
+
+    /// The first half of [`Self::with_schema_lent`], for a callback that gives the objects
+    /// back for a moment ([`Self::lend_schema_back`]) when the nested statement is the
+    /// module's and the callback is this run's. Returns whether the objects went out.
+    pub fn lend_schema_out(&mut self) -> bool {
+        if self.schema_cache_key.is_none() || self.schema_out {
+            return false;
+        }
+        let key = self.schema_cache_key();
+        let mut c = self.take_schema_arenas(key);
+        c.lent = true;
+        c.lens = self.schema_arena_lens;
+        self.db.host.lend_schema_cache(Box::new(c));
+        self.schema_out = true;
+        true
+    }
+
+    /// Takes the objects [`Self::lend_schema_out`] lent back (`false` when they are here).
+    pub fn lend_schema_back(&mut self) {
+        if !self.schema_out {
+            return;
+        }
+        self.schema_out = false;
+        let c = self.db.host.take_lent_schema_cache().expect("the nested prepare gave the schema objects back");
+        let (grew, lens) = (c.grew, c.lens);
+        self.put_schema_arenas(*c);
+        self.schema_arena_lens = lens;
+        if grew {
+            self.schema_cache_key = None;
+        }
+    }
+
+    /// `sqlite3DeleteReturning()`: "sqlite3HashInsert(&db->aDb[1].pSchema->trigHash, pRet->zName, 0)".
+    fn remove_returning_from_trig_hash(&mut self) {
+        if let Some(r) = &self.p_returning {
+            let name = format!("sqlite_returning_{}", r.ret_trig.ix());
+            if let Some(s) = self.a_schema.get_mut(1) {
+                s.trig_hash.remove(&name);
+            }
+        }
+    }
+
+    /// Leaves the schema objects for the next run (see [`Self::adopt_schema_cache`]), when
+    /// every schema is loaded.
+    pub fn release_schema_cache(&mut self) {
+        // (a run that adopted what a prepare in progress lent gives it back whatever
+        // happened: the lender goes on with its objects)
+        if let Some(l) = self.schema_lent_in.take() {
+            self.schema_cache_key = None;
+            let grew = self.schema_arena_lens != Some(l.at_adopt);
+            // (sqlite3DeleteReturning, build.c: the RETURNING trigger of this statement leaves
+            // the TEMP schema's trigHash)
+            self.remove_returning_from_trig_hash();
+            self.truncate_to_schema_arena_end();
+            let key = self.schema_cache_key();
+            let mut c = self.take_schema_arenas(key);
+            c.lent = true;
+            c.lens = l.lender_lens;
+            c.grew = grew;
+            self.db.host.lend_schema_cache(Box::new(c));
+            return;
+        }
+        if self.schema_cache_key.take().is_none() {
+            return;
+        }
+        // (prepare.c:331-345: a load that adopted the file's text encoding made its objects under
+        // it: the objects are C's schema of that encoding, not of the one the prepare began with)
+        let key = self.schema_cache_key();
+        if self.a_schema.len() != self.db.a_db.len() || self.a_schema.iter().any(|s| !s.loaded) {
+            return;
+        }
+        // (sqlite3DeleteReturning, a cleanup of the parse: the RETURNING trigger leaves the
+        // TEMP schema's trigHash)
+        // (no schema trigger has that name: "sqlite_" names are reserved)
+        self.remove_returning_from_trig_hash();
+        // (the statement's objects are not kept)
+        self.truncate_to_schema_arena_end();
+        let c = self.take_schema_arenas(key);
         self.db.host.keep_schema_cache(Box::new(c));
     }
 

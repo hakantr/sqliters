@@ -6,7 +6,7 @@
 use crate::{Db, NoHost, PrepareResult, explain_text, prepare};
 
 fn run(sql: &str) -> Vec<String> {
-    match prepare(Db::new(&NoHost), sql) {
+    match prepare(Db::new(&NoHost::default()), sql) {
         PrepareResult::Program(prog) => explain_text(&prog),
         PrepareResult::Error { message, offset, .. } => vec![format!("ERR {offset} {message}")],
         PrepareResult::Unsupported(why) => vec![format!("UNSUPPORTED {why}")],
@@ -86,7 +86,7 @@ fn explain_select_with_in_list_and_factored_constants() {
 
 #[test]
 fn program_sizing() {
-    let PrepareResult::Program(p) = prepare(Db::new(&NoHost), "select ?3, :a, ?, :a, 1 in (select 2)") else {
+    let PrepareResult::Program(p) = prepare(Db::new(&NoHost::default()), "select ?3, :a, ?, :a, 1 in (select 2)") else {
         panic!("not compiled")
     };
     // ?3, :a (=4), ? (=5): nVar is 5; the name of parameter 4 is ":a"
@@ -95,7 +95,7 @@ fn program_sizing() {
     assert_eq!(p.n_cursor, 1);
     assert!(p.read_only && !p.b_is_reader);
     assert_eq!(p.explain, 0);
-    let PrepareResult::Program(p) = prepare(Db::new(&NoHost), "begin immediate") else { panic!("not compiled") };
+    let PrepareResult::Program(p) = prepare(Db::new(&NoHost::default()), "begin immediate") else { panic!("not compiled") };
     assert!(!p.read_only && p.b_is_reader);
     assert_eq!(p.btree_mask, 0b11);
 }
@@ -103,26 +103,26 @@ fn program_sizing() {
 #[test]
 fn unsupported_statements_are_reported_not_approximated() {
     for sql in ["pragma page_size"] {
-        assert!(matches!(prepare(Db::new(&NoHost), sql), PrepareResult::Unsupported(_)), "{sql}");
+        assert!(matches!(prepare(Db::new(&NoHost::default()), sql), PrepareResult::Unsupported(_)), "{sql}");
     }
     // DDL is compiled since step V6 (C 3.54.1: CREATE TABLE compiles; "drop table t" without a
     // schema is "Parse error ...: no such table: t", no error offset).
     assert!(matches!(
-        prepare(Db::new(&NoHost), "create table t(x)"),
+        prepare(Db::new(&NoHost::default()), "create table t(x)"),
         PrepareResult::Program(_)
     ));
-    let PrepareResult::Error { message, offset, .. } = prepare(Db::new(&NoHost), "drop table t") else {
+    let PrepareResult::Error { message, offset, .. } = prepare(Db::new(&NoHost::default()), "drop table t") else {
         panic!("drop table t")
     };
     assert_eq!((message.as_str(), offset), ("no such table: t", -1));
     // DML is compiled since step V5: with no schema it is C's error (C 3.54.1:
     // "Parse error near line 1: no such table: t", no error offset).
-    let PrepareResult::Error { message, offset, .. } = prepare(Db::new(&NoHost), "insert into t values(1)") else {
+    let PrepareResult::Error { message, offset, .. } = prepare(Db::new(&NoHost::default()), "insert into t values(1)") else {
         panic!("insert into t values(1)")
     };
     assert_eq!((message.as_str(), offset), ("no such table: t", -1));
     // A table in FROM is compiled since step V2: with no schema it is C's error.
-    let PrepareResult::Error { message, offset, .. } = prepare(Db::new(&NoHost), "select a from t") else {
+    let PrepareResult::Error { message, offset, .. } = prepare(Db::new(&NoHost::default()), "select a from t") else {
         panic!("select a from t")
     };
     assert_eq!((message.as_str(), offset), ("no such table: t", -1));
@@ -131,7 +131,7 @@ fn unsupported_statements_are_reported_not_approximated() {
 /// A window function without a FROM clause (step V4a): the listing of the C library.
 #[test]
 fn window_function_without_from() {
-    let PrepareResult::Program(p) = prepare(Db::new(&NoHost), "EXPLAIN SELECT row_number() OVER ()") else {
+    let PrepareResult::Program(p) = prepare(Db::new(&NoHost::default()), "EXPLAIN SELECT row_number() OVER ()") else {
         panic!("not compiled")
     };
     assert_eq!(

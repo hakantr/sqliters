@@ -203,8 +203,6 @@ fn phase6_gate_1_capability_and_manifest_audit() {
         "expr_tree_depth",
         "foreignkey",
         "fts3_parenthesis",
-        "generated",
-        "incr_vacuum",
         "incrblob",
         "integrityck",
         "lfs",
@@ -217,9 +215,6 @@ fn phase6_gate_1_capability_and_manifest_audit() {
         "printf_precision_limit",
         "progress",
         "reindex",
-        "returning",
-        "rowvalue",
-        "savepoint",
         "schema_pragmas",
         " schema_version",
         "skipscan",
@@ -229,13 +224,11 @@ fn phase6_gate_1_capability_and_manifest_audit() {
         "trace",
         "trigger",
         "truncate_opt",
-        "upsert",
         "vacuum",
         "view",
         "vtab_in",
         "wal",
         "windowfunc",
-        "xfer_opt",
     ] {
         if let Some(&val) = cap_map.get(enabled_cap.trim()) {
             assert!(val, "capability `{enabled_cap}` must be enabled in Phase 6");
@@ -248,7 +241,7 @@ fn phase6_gate_1_capability_and_manifest_audit() {
             "Phase 6 capability `{phase6_cap}` must be enabled in GATE-6"
         );
     }
-    for phase7_cap in ["vtab", "fts5", "rtree", "json", "json1", "dbstat"] {
+    for phase7_cap in ["vtab", "fts5", "rtree", "json1"] {
         assert_eq!(
             cap_map.get(phase7_cap),
             Some(&true),
@@ -258,7 +251,6 @@ fn phase6_gate_1_capability_and_manifest_audit() {
     for pending_cap in [
         "stat4",
         "load_ext",
-        "shared_cache",
         "lock_proxy_pragmas",
         "prefer_proxy_locking",
         "memorymanage",

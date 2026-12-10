@@ -81,12 +81,21 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
             db_kind: Some(DatabaseKind::Memory),
             ..PagerOpenOptions::default()
         };
-        Btree::open_with_options(
-            mem_vfs,
-            Some(Path::new(":memory:")),
-            OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MEMORY | OpenFlags::MAIN_DB,
-            opts,
-        )
+        let mem_flags = OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MEMORY | OpenFlags::MAIN_DB;
+        // btree.c:2640-2650: an `isMemdb` database is sharable only with SQLITE_OPEN_URI
+        let share = ctx.uri_enabled
+            && !parsed.path.is_empty()
+            && crate::share_requested(ctx.inner.db_set.open_cache_flags, parsed.cache_shared);
+        if share {
+            let connected = |slot: &Arc<sqliters_btree::SharedSlot>| {
+                ctx.inner.db_set.slots().iter().any(|s| {
+                    s.btree.as_ref().and_then(|bt| bt.shared_slot()).is_some_and(|other| Arc::ptr_eq(other, slot))
+                })
+            };
+            Btree::open_memory_sharing(mem_vfs, &parsed.path, Path::new(":memory:"), mem_flags, opts, connected)
+        } else {
+            Btree::open_with_options(mem_vfs, Some(Path::new(":memory:")), mem_flags, opts)
+        }
     } else if parsed.is_private_temp {
         if parsed.readonly && !parsed.create_if_missing {
             Err(unable_to_open(ctx, &z_file))
@@ -244,7 +253,7 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
     for i in std::iter::once(0).chain((1..n).rev()) {
         ctx.stmt_tx.c_collation_entries.extend(ctx.inner.db_set.slots()[i].schema.c_collation_entries.iter().cloned());
     }
-    // (the core's compiled statements are built for the old set of databases)
+    // (ATTACH expires no statement: a statement keeps the databases it was prepared for)
     ctx.inner.schema_generation += 1;
     Ok(())
 }
@@ -287,6 +296,7 @@ pub(crate) fn detach_func(ctx: &mut ExecContext<'_>, z_name: &str) -> Result<()>
     ctx.inner.db_set.invalidate_blobs_for_instance(detached_inst_id);
     // (the core's compiled statements are built for the old set of databases)
     ctx.inner.schema_generation += 1;
+    ctx.inner.db_set.c_expire_all();
     Ok(())
 }
 

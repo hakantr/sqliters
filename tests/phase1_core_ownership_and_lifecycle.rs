@@ -2325,8 +2325,10 @@ fn test_audit2_begin_deferred_cleanup_unstarted_write_preserves_open_and_read_st
     )
     .unwrap();
 
-    // Case A: `BEGIN DEFERRED;` (`Open` / `unlocked`) -> pre-execution V1 `Schema` & V2 `reprepare` failure
-    // MUST roll back the unstarted `Write` back to `Open` (`unlocked`) while keeping `!is_autocommit()`!
+    // Case A: `BEGIN DEFERRED;` (`Open` / `unlocked`) -> V1 `Schema` & V2 `reprepare` failure.
+    // C: OP_Transaction takes the write lock before it compares the cookie (vdbe.c 4332-4398); the
+    // failed statement ends but the explicit transaction keeps its RESERVED lock (verified with
+    // testfixture: lock_status "reserved" after the failed step).
     let mut v1_ins = conn.prepare_v1("INSERT INTO d_tbl VALUES (10);").unwrap();
     let mut v2_ins = conn.prepare("INSERT INTO victim_tbl VALUES (20);").unwrap();
 
@@ -2351,22 +2353,16 @@ fn test_audit2_begin_deferred_cleanup_unstarted_write_preserves_open_and_read_st
     assert!(!conn.is_autocommit());
     assert_eq!(
         pragma_lock_status(&conn)[0],
-        ("main".to_owned(), "unlocked".to_owned())
+        ("main".to_owned(), "reserved".to_owned())
     );
 
     assert_eq!(v2_ins.step().unwrap_err().code, ErrorCode::Error);
     assert!(!conn.is_autocommit());
     assert_eq!(
         pragma_lock_status(&conn)[0],
-        ("main".to_owned(), "unlocked".to_owned())
+        ("main".to_owned(), "reserved".to_owned())
     );
 
-    // Confirm zero leaked `RESERVED` lock on disk: an external writer can still `BEGIN IMMEDIATE`!
-    {
-        let ext_check = Connection::open(&db_path).unwrap();
-        ext_check.execute("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
-        ext_check.try_close().unwrap();
-    }
     conn.execute("ROLLBACK;").unwrap();
     assert!(conn.is_autocommit());
     let _ = v1_ins.finalize();

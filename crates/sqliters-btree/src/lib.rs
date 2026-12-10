@@ -36,7 +36,7 @@ use sqliters_types::{
     TextEncoding, Value, compare_raw_record_range, compare_raw_records_with_encoding,
     compare_records_with_encoding, decode_record_with_encoding,
     extended, get_varint, get_varint_i64, push_varint, put_varint,
-    serial_type_len, varint_len,
+    varint_len,
 };
 use sqliters_vfs::{OpenFlags, Vfs};
 
@@ -256,6 +256,10 @@ pub struct BtShared {
     /// The insert being run stores a cell prepared by `sqlite3BtreeTransferRow`
     /// (`BTREE_PREFORMAT`): its overflow pages are allocated with `nearby = 0`.
     preformat: bool,
+    /// `sqlite3BtreeTransferRow` is reading the source row: its overflow pages come from the
+    /// page cache (`sqlite3PagerGet(.., PAGER_GET_READONLY)`, btree.c:9893), never the direct
+    /// read of `accessPayload` (btree.c:5296).
+    transfer_read: bool,
     /// `BtreePayload.nZero` of the insert being run (`sqlite3BtreeInsert`): the payload is
     /// the data followed by this many zero bytes, which no caller buffer holds.
     pay_zero: usize,
@@ -467,6 +471,9 @@ pub struct Btree {
     id: u64,
     /// `Btree.inTrans` (0 none, 1 read, 2 write), kept for sharable handles.
     in_trans: u8,
+    /// `-Btree.iBDataVersion` (btree.c:4454): the commits of this handle, which
+    /// `sqlite3BtreeGetMeta(BTREE_DATA_VERSION)` leaves out of `pPager->iDataVersion`.
+    b_commits: u32,
 }
 
 static NEXT_HANDLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -474,13 +481,13 @@ static NEXT_HANDLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 impl Btree {
     /// A handle that owns its `BtShared` (`sqlite3BtreeOpen` without `p->sharable`).
     pub fn from_shared(shared: BtShared) -> Self {
-        Self { shared: Some(shared), slot: None, sharable: false, locked: false, want_to_lock: 0, closed: false, id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), in_trans: 0 }
+        Self { shared: Some(shared), slot: None, sharable: false, locked: false, want_to_lock: 0, closed: false, id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), in_trans: 0, b_commits: 0 }
     }
 
     /// A sharable handle on a registry entry (`p->sharable=1`, `p->pBt=pBt`, btree.c:2685-2824);
     /// it holds nothing until [`Self::enter`].
     pub fn attach(slot: Arc<SharedSlot>) -> Self {
-        Self { shared: None, slot: Some(slot), sharable: true, locked: false, want_to_lock: 0, closed: false, id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), in_trans: 0 }
+        Self { shared: None, slot: Some(slot), sharable: true, locked: false, want_to_lock: 0, closed: false, id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), in_trans: 0, b_commits: 0 }
     }
 
     /// The sharing part of `sqlite3BtreeOpen` (btree.c:2622-2824): looks for a `BtShared` on
@@ -525,6 +532,24 @@ impl Btree {
         let vfs_name = vfs.name().to_owned();
         Self::open_sharable(key, &vfs_name, already_connected, move || {
             BtShared::open_with_options(vfs, Some(path), flags, options)
+        })
+    }
+
+    /// `sqlite3BtreeOpen` of an in-memory database that is shared by name: a `file::memory:` or
+    /// `file:NAME?mode=memory` URI under `SQLITE_OPEN_SHAREDCACHE` (btree.c:2640-2650:
+    /// `isMemdb` with `SQLITE_OPEN_URI` keeps `sharable`, and `zFullPathname` is the file name
+    /// as given, not a full path name).
+    pub fn open_memory_sharing(
+        vfs: Arc<dyn Vfs>,
+        key: &str,
+        pager_path: &Path,
+        flags: OpenFlags,
+        options: PagerOpenOptions,
+        already_connected: impl Fn(&Arc<SharedSlot>) -> bool,
+    ) -> Result<Self> {
+        let vfs_name = vfs.name().to_owned();
+        Self::open_sharable(key.to_owned(), &vfs_name, already_connected, move || {
+            BtShared::open_with_options(vfs, Some(pager_path), flags, options)
         })
     }
 
@@ -706,6 +731,38 @@ impl Btree {
         self.in_trans = 0;
     }
 
+    /// `btreeEndTransaction` (btree.c:4381-4386) for a sharable handle: "If there are other
+    /// active statements that belong to this database handle, downgrade to a read-only
+    /// transaction" (`downgradeAllSharedCacheTableLocks`, btree.c:523-537); otherwise the
+    /// transaction ends (`sc_end_trans`). `others_reading` is `db->nVdbeRead>1`.
+    fn sc_end_or_downgrade(&mut self, others_reading: bool) {
+        if others_reading && self.in_trans > 0 {
+            let me = self.id;
+            let sh = self.shared_mut();
+            if sh.sc_writer == Some(me) {
+                sh.sc_writer = None;
+                sh.sc_exclusive = false;
+                sh.sc_pending = false;
+                for lock in &mut sh.sc_locks {
+                    lock.write = false;
+                }
+            }
+            self.in_trans = 1;
+        } else {
+            self.sc_end_trans();
+        }
+    }
+
+    /// `sqlite3BtreeGetMeta(BTREE_DATA_VERSION)` (btree.c:10562): `pPager->iDataVersion +
+    /// p->iBDataVersion`. The pager of a shared cache counts the commits of every handle on it;
+    /// each handle leaves out its own.
+    pub fn data_version(&self) -> u32 {
+        if self.sharable {
+            return self.shared.as_ref().expect("Btree used without sqlite3BtreeEnter").pager().raw_data_version().wrapping_sub(self.b_commits);
+        }
+        self.shared.as_ref().expect("Btree used without sqlite3BtreeEnter").data_version()
+    }
+
     /// `sqlite3BtreeBeginTrans(p, 0)`.
     pub fn begin_read(&mut self) -> Result<()> {
         if !self.sharable {
@@ -791,9 +848,20 @@ impl Btree {
         if self.in_trans == 2 && self.shared_mut().sc_in_transaction == 2 {
             let others = self.shared_mut().sc_n_transaction > 1;
             result = self.shared_mut().commit_phase_two(retain_read || others, cleanup_benign);
+            if result.is_err() && !cleanup_benign {
+                // btree.c:4447-4450 "if( rc!=SQLITE_OK && bCleanup==0 ){ return rc; }": the
+                // handle stays in its write transaction, so the rollback that follows a failed
+                // commit (sqlite3VdbeHalt -> sqlite3RollbackAll) still reaches the pager and
+                // pager_unlock clears its errCode.
+                return result;
+            }
+            if result.is_ok() {
+                // btree.c:4454 `p->iBDataVersion--`
+                self.b_commits = self.b_commits.wrapping_add(1);
+            }
             self.shared_mut().sc_in_transaction = 1;
         }
-        self.sc_end_trans();
+        self.sc_end_or_downgrade(retain_read);
         if self.shared_mut().sc_n_transaction == 0 && !retain_read {
             let _ = self.shared_mut().end_read_if_unused();
         }
@@ -1049,6 +1117,7 @@ impl BtShared {
             in_place_rows: Vec::new(),
             in_place_serial: 0,
             preformat: false,
+            transfer_read: false,
             pay_zero: 0,
             has_content: None,
         }
@@ -1486,6 +1555,12 @@ impl BtShared {
         } else {
             self.pager.rollback_retaining_read(retain_read)
         };
+        if rb_res.is_err() && !retain_read {
+            // sqlite3BtreeRollback() goes on to btreeEndTransaction() after a failed
+            // sqlite3PagerRollback() (btree.c:4597): the last page reference is dropped and the
+            // pager unlocks the file (pager_unlock).
+            let _ = self.pager.end_read_if_unused();
+        }
         rb_res?;
         trip_res
     }
@@ -2686,6 +2761,10 @@ impl BtShared {
             self.save_cursors_for_mutation(Some(max_root), None)?;
             self.relocate_page(max_root, PtrmapType::RootPage, 0, root_pgno, false)?;
             self.remap_open_cursor_roots(max_root, root_pgno);
+            // `btreeDropTable`: the page object went to `iTable` (`sqlite3PagerMovepage`) and
+            // `btreeGetPage(pBt, maxRootPgno)` reads the old number again, from the file,
+            // before `freePage2` (btree.c btreeDropTable).
+            self.pager.restore_stored_image(max_root)?;
             self.free_page(max_root)?;
             self.pager.header_mut()?.largest_root_btree_page = new_max;
             Ok(Some(RootPageMove {
@@ -2752,7 +2831,7 @@ impl BtShared {
 
     /// Point-lookup by `rowid` in O(log N) page reads (`sqlite3BtreeTableMoveto`).
     pub fn seek_table_rowid(&mut self, root_pgno: Pgno, rowid: i64) -> Result<Option<Vec<u8>>> {
-        // (see `locate_table_leaf_cell_layout`: the modelled cursor already found the row)
+        // (the modelled cursor already found the row)
         if let Some((pg, ix)) = self.emu_seek_rowid_pos(root_pgno, rowid)? {
             let usable = self.pager.usable_size();
             let hit = {
@@ -2888,66 +2967,6 @@ impl BtShared {
         ))
     }
 
-    /// Locates the leaf page and cell payload layout `(leaf_pgno, local_start, local_len, total_payload_len, overflow_page)`
-    /// for `rowid` in the Table B+Tree rooted at `root_pgno`.
-    #[allow(clippy::type_complexity)]
-    fn locate_table_leaf_cell_layout(
-        &mut self,
-        root_pgno: Pgno,
-        rowid: i64,
-    ) -> Result<Option<(Pgno, usize, usize, u32, Option<Pgno>)>> {
-        // The modelled cursor of the lookup has done C's `sqlite3BtreeTableMoveto`; when it
-        // stands on the row, that is where the row is (no second descent).
-        if let Some((pg, ix)) = self.emu_seek_rowid_pos(root_pgno, rowid)? {
-            let usable = self.pager.usable_size();
-            let raw = self.pager.read_page(pg)?;
-            let (_, n_cell, _) = raw_page_header(pg, usable, raw)?;
-            if ix < n_cell {
-                return table_leaf_cell_layout(pg, usable, raw, n_cell, ix).map(Some);
-            }
-        }
-        self.locate_table_leaf_cell_by_descent(root_pgno, rowid)
-    }
-
-    /// [`Self::locate_table_leaf_cell_layout`] by a plain descent from the root (no cursor
-    /// is modelled by it).
-    #[allow(clippy::type_complexity)]
-    fn locate_table_leaf_cell_by_descent(
-        &mut self,
-        root_pgno: Pgno,
-        rowid: i64,
-    ) -> Result<Option<(Pgno, usize, usize, u32, Option<Pgno>)>> {
-        if self.pager.page_count() == 0 {
-            return Ok(None);
-        }
-        let usable = self.pager.usable_size();
-        let mut cur_pgno = root_pgno;
-        loop {
-            self.check_interrupted()?;
-            let raw = self.pager.read_page(cur_pgno)?;
-            match peek_page_type(cur_pgno, usable, raw)? {
-                BtreePageType::TableLeaf => {
-                    let (_, n_cell, _) = raw_page_header(cur_pgno, usable, raw)?;
-                    let Ok(cell_idx) =
-                        binary_search_table_leaf(cur_pgno, usable, raw, n_cell, rowid)?
-                    else {
-                        return Ok(None);
-                    };
-                    return table_leaf_cell_layout(cur_pgno, usable, raw, n_cell, cell_idx).map(Some);
-                }
-                BtreePageType::TableInterior => {
-                    let (_, next_pgno) = find_table_interior_child(cur_pgno, usable, raw, rowid)?;
-                    cur_pgno = next_pgno;
-                }
-                _ => {
-                    return Err(crate::corrupt_bkpt(format!(
-                        "expected table page at {cur_pgno}"
-                    )));
-                }
-            }
-        }
-    }
-
     /// Calls `f` with the whole record of `rowid` in the Table B+Tree rooted at `root_pgno`
     /// (`None` when there is no such row). A record that lies entirely on its leaf page is
     /// passed in place, without a copy; one with overflow pages is assembled first.
@@ -2993,250 +3012,6 @@ impl BtShared {
         let mut full = vec![0u8; size as usize];
         self.bc_payload(cur, 0, &mut full)?;
         f(&full).map(Some)
-    }
-
-    /// Inspects column `col_idx` (0-based within the stored record) of `rowid` in the Table B+Tree
-    /// rooted at `root_pgno`, returning `Ok(Some((payload_offset, byte_len)))` if the row exists
-    /// and the column is `TEXT` or `BLOB`, `Ok(None)` if `rowid` is not found, or an error if the
-    /// column is `NULL`/`INTEGER`/`REAL`.
-    pub fn inspect_table_row_column(
-        &mut self,
-        root_pgno: Pgno,
-        rowid: i64,
-        col_idx: usize,
-    ) -> Result<Option<(usize, usize)>> {
-        let Some(payload) = self.seek_table_rowid(root_pgno, rowid)? else {
-            return Ok(None);
-        };
-        if payload.is_empty() {
-            return Err(crate::corrupt_bkpt("empty record payload"));
-        }
-        let (hdr_u64, mut hdr_pos) = get_varint(&payload)?;
-        let hdr_len = usize::try_from(hdr_u64)
-            .map_err(|_| crate::corrupt_bkpt("record header length overflow"))?;
-        if hdr_len > payload.len() || hdr_len < hdr_pos {
-            return Err(crate::corrupt_bkpt(format!(
-                "record header length ({hdr_len}) out of bounds (payload len {})",
-                payload.len()
-            )));
-        }
-        let mut body_offset = hdr_len;
-        let mut cur_col = 0usize;
-        while hdr_pos < hdr_len {
-            let (st, n) = get_varint(&payload[hdr_pos..hdr_len])?;
-            hdr_pos += n;
-            let byte_len = serial_type_len(st)?;
-            if body_offset
-                .checked_add(byte_len)
-                .is_none_or(|end| end > payload.len())
-            {
-                return Err(crate::corrupt_bkpt("record column extends past payload"));
-            }
-            if cur_col == col_idx {
-                if st < 12 {
-                    let ty_name = match st {
-                        0 => "null",
-                        7 => "real",
-                        _ => "integer",
-                    };
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
-                        format!("cannot open value of type {ty_name}"),
-                    ));
-                }
-                return Ok(Some((body_offset, byte_len)));
-            }
-            body_offset += byte_len;
-            cur_col += 1;
-        }
-        // Trailing omitted column (e.g. `ALTER TABLE ADD COLUMN` on an older row): serial type 0 (`NULL`).
-        Err(SqliteError::new(
-            ErrorCode::Error,
-            "cannot open value of type null",
-        ))
-    }
-
-    /// Reads `buf.len()` bytes starting at `payload_offset` from the record payload of `rowid` in
-    /// the Table B+Tree rooted at `root_pgno`.
-    pub fn read_table_payload_slice(
-        &mut self,
-        root_pgno: Pgno,
-        rowid: i64,
-        payload_offset: usize,
-        buf: &mut [u8],
-    ) -> Result<()> {
-        let Some((leaf_pgno, local_start, local_len, total_payload_len, overflow_page)) =
-            self.locate_table_leaf_cell_layout(root_pgno, rowid)?
-        else {
-            return Err(SqliteError::new(
-                ErrorCode::Abort,
-                "blob handle has expired",
-            ));
-        };
-        if buf.is_empty() {
-            return Ok(());
-        }
-        let total_len = total_payload_len as usize;
-        if payload_offset
-            .checked_add(buf.len())
-            .is_none_or(|end| end > total_len)
-        {
-            return Err(crate::corrupt_bkpt(
-                "blob read slice exceeds record payload bounds",
-            ));
-        }
-
-        let mut remaining_out = buf;
-        let mut cur_off = payload_offset;
-
-        if cur_off < local_len {
-            let take = (local_len - cur_off).min(remaining_out.len());
-            let raw = self.pager.read_page(leaf_pgno)?;
-            let src_start = local_start + cur_off;
-            remaining_out[..take].copy_from_slice(&raw[src_start..src_start + take]);
-            remaining_out = &mut remaining_out[take..];
-            cur_off += take;
-        }
-
-        if !remaining_out.is_empty() {
-            let usable = self.pager.usable_size() as usize;
-            let chunk_cap = usable - 4;
-            let mut ovfl_stream_off = local_len;
-            let mut cur_ovfl = overflow_page;
-            let mut hops = 0u32;
-            let max_pages = self.pager.page_count().max(1);
-
-            while !remaining_out.is_empty() {
-                let pgno = cur_ovfl.ok_or_else(|| {
-                    crate::corrupt_bkpt("truncated overflow chain in read_table_payload_slice")
-                })?;
-                hops += 1;
-                if hops > max_pages {
-                    return Err(crate::corrupt_bkpt("overflow chain cycle"));
-                }
-                let page_payload_len = total_len.saturating_sub(ovfl_stream_off).min(chunk_cap);
-                let next_ovfl = if cur_off < ovfl_stream_off + page_payload_len {
-                    // (accessPayload: the page holding the wanted bytes is fetched through
-                    // the pager, PAGER_GET_READONLY)
-                    let src = self.pager.pin_readonly_page(pgno)?;
-                    let copied = (|| -> Result<u32> {
-                        let raw = self.pager.pinned_page(pgno, src)?;
-                        let next = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                        let in_page_off = cur_off - ovfl_stream_off;
-                        let take = (page_payload_len - in_page_off).min(remaining_out.len());
-                        let src_start = 4 + in_page_off;
-                        remaining_out[..take].copy_from_slice(&raw[src_start..src_start + take]);
-                        remaining_out = &mut std::mem::take(&mut remaining_out)[take..];
-                        cur_off += take;
-                        Ok(next)
-                    })();
-                    self.pager.unpin_page(pgno, src);
-                    copied?
-                } else {
-                    self.bc_get_overflow_page(pgno)?
-                };
-                ovfl_stream_off += page_payload_len;
-                cur_ovfl = if next_ovfl == 0 {
-                    None
-                } else {
-                    Some(next_ovfl)
-                };
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Overwrites `data.len()` bytes in-place starting at `payload_offset` within the record
-    /// payload of `rowid` in the Table B+Tree rooted at `root_pgno` (`sqlite3_blob_write`,
-    /// `sqlite/src/vdbeblob.c:340-396`), journaling touched leaf and overflow pages via [`Pager::write_page`].
-    pub fn write_table_payload_slice(
-        &mut self,
-        root_pgno: Pgno,
-        rowid: i64,
-        payload_offset: usize,
-        data: &[u8],
-    ) -> Result<()> {
-        // sqlite3BtreePutData: "Save the positions of all other cursors open on this table.
-        // This is required in case any of them are holding references to an xFetch version
-        // of the b-tree page."
-        self.save_cursors_for_mutation(Some(root_pgno), None)?;
-        let Some((leaf_pgno, local_start, local_len, total_payload_len, overflow_page)) =
-            self.locate_table_leaf_cell_layout(root_pgno, rowid)?
-        else {
-            return Err(SqliteError::new(
-                ErrorCode::Abort,
-                "blob handle has expired",
-            ));
-        };
-        let total_len = total_payload_len as usize;
-        if payload_offset
-            .checked_add(data.len())
-            .is_none_or(|end| end > total_len)
-        {
-            return Err(crate::corrupt_bkpt(
-                "blob write slice exceeds record payload bounds",
-            ));
-        }
-        if data.is_empty() {
-            return Ok(());
-        }
-        self.invalidate_all_cursor_caches();
-
-        let mut remaining_in = data;
-        let mut cur_off = payload_offset;
-
-        if cur_off < local_len {
-            let take = (local_len - cur_off).min(remaining_in.len());
-            let page_slice = self.pager.write_page(leaf_pgno)?;
-            let dst_start = local_start + cur_off;
-            page_slice[dst_start..dst_start + take].copy_from_slice(&remaining_in[..take]);
-            remaining_in = &remaining_in[take..];
-            cur_off += take;
-        }
-
-        if !remaining_in.is_empty() {
-            let usable = self.pager.usable_size() as usize;
-            let chunk_cap = usable - 4;
-            let mut ovfl_stream_off = local_len;
-            let mut cur_ovfl = overflow_page;
-            let mut hops = 0u32;
-            let max_pages = self.pager.page_count().max(1);
-
-            while !remaining_in.is_empty() {
-                let pgno = cur_ovfl.ok_or_else(|| {
-                    crate::corrupt_bkpt("truncated overflow chain in write_table_payload_slice")
-                })?;
-                hops += 1;
-                if hops > max_pages {
-                    return Err(crate::corrupt_bkpt("overflow chain cycle"));
-                }
-                let page_payload_len = total_len.saturating_sub(ovfl_stream_off).min(chunk_cap);
-                let next_ovfl = if cur_off < ovfl_stream_off + page_payload_len {
-                    // (accessPayload eOp==1: sqlite3PagerGet without PAGER_GET_READONLY, so
-                    // never a memory-mapped page, then sqlite3PagerWrite)
-                    let in_page_off = cur_off - ovfl_stream_off;
-                    let take = (page_payload_len - in_page_off).min(remaining_in.len());
-                    let page_slice = self.pager.write_page(pgno)?;
-                    let next = u32::from_be_bytes([page_slice[0], page_slice[1], page_slice[2], page_slice[3]]);
-                    let dst_start = 4 + in_page_off;
-                    page_slice[dst_start..dst_start + take].copy_from_slice(&remaining_in[..take]);
-                    remaining_in = &remaining_in[take..];
-                    cur_off += take;
-                    next
-                } else {
-                    self.bc_get_overflow_page(pgno)?
-                };
-                ovfl_stream_off += page_payload_len;
-                cur_ovfl = if next_ovfl == 0 {
-                    None
-                } else {
-                    Some(next_ovfl)
-                };
-            }
-        }
-
-        Ok(())
     }
 
     /// Returns the maximum existing `rowid` in a Table B+Tree (`None` if empty) in O(log N) page reads.

@@ -1819,7 +1819,23 @@ impl Pager {
     /// Approximate pager and page-cache usage, as in `sqlite3PagerMemUsed`.
     pub fn cache_memory_used(&self) -> u64 {
         let page_size = u64::from(self.page_size());
-        std::mem::size_of::<Self>() as u64 + page_size + self.cache.memory_used()
+        // `sqlite3MallocSize(pPager)` (pager.c:4953-4966) is the one allocation that holds the
+        // Pager, the PCache object, the main-file and two journal-file objects and the
+        // database, journal and WAL names. The port's counterparts are the `Pager` value
+        // itself (which has the cache object inline), the boxed file objects it owns right now
+        // and the capacity of the names it keeps. Nothing is counted for an object the pager
+        // does not hold (a closed journal, a temp database's names).
+        let file_bytes = [&self.file, &self.journal_file]
+            .into_iter()
+            .flatten()
+            .map(|f| std::mem::size_of_val::<dyn VfsFile>(&**f) as u64)
+            .sum::<u64>();
+        let name_bytes = [&self.db_path, &self.journal_path, &self.wal_path]
+            .into_iter()
+            .flatten()
+            .map(|p| p.capacity() as u64)
+            .sum::<u64>();
+        std::mem::size_of::<Self>() as u64 + file_bytes + name_bytes + page_size + self.cache.memory_used()
     }
 
     /// The cache serves the page size of the header (`sqlite3PagerSetPagesize` →
@@ -2942,9 +2958,9 @@ impl Pager {
         &mut self,
         honor_persistence: bool,
         wal_close_failed: &mut bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         *wal_close_failed = true;
-        let acquired_shared = self.wal.is_none() && self.db_file()?.lock_level() == LockLevel::NoLock;
+        let mut closed_wal = false;
         if self.wal.is_none() {
             self.lock_db_file(LockLevel::Shared)?;
             let exists_res = match self.wal_path.as_deref() {
@@ -2986,21 +3002,13 @@ impl Pager {
                 }
                 return Err(e);
             }
-        } else {
-            // With no WAL to close, the exclusive lock belongs to the
-            // page-one rewrite (sqlite3BtreeSetVersion).
-            *wal_close_failed = false;
-            if let Err(error) = self.acquire_exclusive_lock_or_restore() {
-                // The xAccess probe acquired SHARED without opening a B-tree
-                // reader. Release it so the other connection can close its WAL.
-                if acquired_shared && self.locking_mode == LockingMode::Normal {
-                    let _ = self.unlock_db_file(LockLevel::NoLock);
-                }
-                return Err(error);
-            }
+            closed_wal = true;
         }
+        // With no WAL object nothing is closed and no EXCLUSIVE lock is taken:
+        // sqlite3PagerCloseWal() (pager.c:7780-7810) only did pagerLockDb(SHARED) +
+        // xAccess; the page-one rewrite (sqlite3BtreeSetVersion) takes its own locks.
         *wal_close_failed = false;
-        Ok(())
+        Ok(closed_wal)
     }
 
     /// Resolves `mode` against backing-store capabilities (`vdbe.c:8261-8272`, `pager.c:7440`),
@@ -3022,6 +3030,12 @@ impl Pager {
         } else {
             mode
         }
+    }
+
+    /// `sqlite3Strlen30(sqlite3PagerFilename(pPager, 1))==0` (pager.c:7289): a temporary file or a
+    /// `memDb` pager has no file name (a deserialized database, a memdb VFS file, has one).
+    pub fn c_filename_is_empty(&self) -> bool {
+        !self.is_memstore && self.db_path().is_none_or(|p| p.as_os_str().is_empty())
     }
 
     /// Loads the authoritative on-disk header (discovering any existing `(2, 2)` WAL state) when
@@ -3273,7 +3287,7 @@ impl Pager {
                 ));
             }
 
-            self.close_wal_for_mode_switch(honor_persistence, wal_close_failed)?;
+            let closed_wal = self.close_wal_for_mode_switch(honor_persistence, wal_close_failed)?;
             if std::mem::take(&mut self.dv_wal_page1_written) {
                 // `sqlite3PagerSharedLock` of the header rewrite below: the database file now
                 // carries the page 1 this connection committed through the WAL, which is not
@@ -3291,8 +3305,10 @@ impl Pager {
             };
             self.journal_mode = tx_rb_mode;
             self.suppress_auto_wal = true;
-            self.header_loaded = false;
-            self.pcache_reset();
+            if closed_wal {
+                self.header_loaded = false;
+                self.pcache_reset();
+            }
 
             let step_res: Result<()> = (|| {
                 if honor_persistence
@@ -3349,9 +3365,9 @@ impl Pager {
             self.suppress_auto_wal = false;
             if let Err(e) = step_res {
                 let _ = self.rollback_retaining_read(false);
-                if defer && tx_rb_mode == JournalMode::Off {
-                    self.journal_mode = old_mode;
-                }
+                // vdbe.c:8466-8476: "if( rc ) eNew = eOld; eNew = sqlite3PagerSetJournalMode(pPager, eNew)"
+                // puts the old mode back whenever sqlite3BtreeSetVersion() failed.
+                self.journal_mode = old_mode;
                 if self.locking_mode == LockingMode::Normal {
                     let _ = self.unlock_db_file(LockLevel::NoLock);
                 }
@@ -4081,7 +4097,10 @@ impl Pager {
         let discover_wal = !self.suppress_auto_wal && !self.immutable_uri;
         // Pass 1 (`pagerOpenWalIfPresent`, `pager.c:3393-3421`):
         // Check `<db>-wal` under the database's `SHARED` lock before Page 1.
-        if self.wal.is_none() && self.db_kind == DatabaseKind::NamedDisk && discover_wal {
+        // pager.c:5357 and 5504-5508: pagerOpenWalIfPresent runs only inside the
+        // "!pagerUseWal && eState==PAGER_OPEN" block, so a retained (exclusive-mode)
+        // PAGER_READER never looks for the -wal file again.
+        if self.wal.is_none() && self.db_kind == DatabaseKind::NamedDisk && discover_wal && !retained_reader {
             let wpath = self.wal_path.clone().expect("NamedDisk has wal_path");
             if self.vfs.exists(&wpath)? {
                 let db_bytes = self.db_file()?.file_size()?;
@@ -4741,14 +4760,11 @@ impl Pager {
 
                 self.journal_off = 0;
                 if let Err(e) = self.write_journal_hdr() {
-                    if self.journal_mode == JournalMode::Delete
-                        && let Some(mut jf) = self.journal_file.take()
-                    {
-                        let _ = jf.close();
-                        if let Some(ref jpath) = self.journal_path {
-                            let _ = self.vfs.delete(jpath, false);
-                        }
-                    }
+                    // pager_open_journal (pager.c:5922-5992): a failed `writeJournalHdr` only
+                    // resets `journalOff`; `jfd` stays open and the file stays on disk. The
+                    // rollback that follows (`sqlite3PagerRollback`, state WRITER_LOCKED ->
+                    // `pager_end_transaction`) closes and deletes it, and its failure is
+                    // `pager_error`.
                     self.journal_off = 0;
                     return Err(e);
                 }
@@ -5334,6 +5350,22 @@ impl Pager {
     pub fn write_page(&mut self, pgno: Pgno) -> Result<&mut [u8]> {
         let slot = self.mark_page_writable(pgno)?;
         Ok(self.cache.entry_data_mut(slot))
+    }
+
+    /// The part of `sqlite3PagerMovepage()` that precedes the move (pager.c:7283-7313): an
+    /// in-memory or temporary database must journal the page it moves from
+    /// (`sqlite3PagerWrite`); a dirty page not yet saved by the latest savepoint goes to the
+    /// sub-journal (`subjournalPageIfRequired`); a clean page of a file database is left
+    /// alone, nothing is written to the rollback journal for it.
+    pub fn movepage_prepare(&mut self, pgno: Pgno) -> Result<()> {
+        if self.uses_temp_file_semantics() {
+            self.mark_page_writable(pgno)?;
+        } else if let Some(slot) = self.cache.slot_of(pgno)
+            && self.cache.flags(slot) & PGHDR_DIRTY != 0
+        {
+            self.mark_page_writable(pgno)?;
+        }
+        Ok(())
     }
 
     /// What C's cache holds for page `pgno` right after its content was moved to another page
@@ -5952,7 +5984,9 @@ impl Pager {
                 if self.uses_persistent_rollback_journal() {
                     let _ = self.close_journal_before_unlock();
                 }
-                self.unlock_db_file(LockLevel::NoLock)?;
+                // pager_unlock() has no result (pager.c:1952-1955): a failed xUnlock only makes
+                // the lock UNKNOWN_LOCK in the ERROR state; the pager is OPEN again either way.
+                let _ = self.unlock_db_file(LockLevel::NoLock);
                 self.set_state(TransactionState::Open);
             }
         } else if retain_read {
@@ -6689,6 +6723,12 @@ impl Pager {
                     self.set_state(TransactionState::Read);
                     return Err(error);
                 }
+                if downgraded.is_err() {
+                    // pager_end_transaction() ends with `pPager->eState = PAGER_READER` whatever
+                    // pagerUnlockDb() returned (pager.c:1844); the rollback that follows a failed
+                    // commit (sqlite3VdbeHalt -> sqlite3RollbackAll) unlocks the file for good.
+                    self.set_state(TransactionState::Read);
+                }
                 downgraded?;
                 if normal_rollback && retain_read {
                     self.set_state(TransactionState::Read);
@@ -6760,10 +6800,13 @@ impl Pager {
                 u64::from(effective_disk_pages) * u64::from(self.header.page_size);
             // "else if( rc==SQLITE_OK && bCommit && pPager->dbFileSize>pPager->dbSize )"
             // (pager.c:2212)
+            // pager_truncate (pager.c:2761-2765) returns the xFileSize error too, so the
+            // size probe is not optional here.
             if self.db_file_size > self.page_count
                 && let Some(f) = self.file.as_deref()
-                && f.best_effort_file_size().is_ok_and(|sz| sz > target_size)
-                && let Err(error) = f.truncate(target_size)
+                && let Err(error) = f.file_size().and_then(|size| {
+                    if size > target_size { f.truncate(target_size) } else { Ok(()) }
+                })
             {
                 if let Some(failure) = vacuum_cleanup_failure
                     && observe_delete_cleanup
@@ -7043,6 +7086,7 @@ impl Pager {
                             orig_count,
                             true,
                             disk_rollback && !self.pager_no_sync(),
+                            disk_rollback && self.set_super,
                             failed_restore_io.as_deref_mut(),
                         )?;
                         replayed = true;
@@ -7064,7 +7108,7 @@ impl Pager {
                     if !replayed {
                         // (database file untouched, or a memory database: the cached pages
                         // get their original content back from `jfd` all the same)
-                        self.playback_live_main_journal(orig_count, false, false, None)?;
+                        self.playback_live_main_journal(orig_count, false, false, disk_rollback && self.set_super, None)?;
                     }
                     self.page_count = orig_count;
                     // pager_playback(): "pPager->dbSize = mxPg" (the size in the journal header)
@@ -7103,6 +7147,12 @@ impl Pager {
                 } else {
                     Ok(())
                 };
+                if downgraded.is_err() {
+                    // pager_end_transaction() ends with `pPager->eState = PAGER_READER`
+                    // whatever pagerUnlockDb() returned (pager.c:1844); the btree then still
+                    // ends its transaction and unlocks the file (btreeEndTransaction).
+                    self.state = TransactionState::Read;
+                }
                 finalized?;
                 downgraded?;
                 self.set_super = false;
@@ -7545,7 +7595,7 @@ impl Pager {
         // from the main journal starting at PagerSavepoint.iOffset", in journal order. Pages
         // past `nOrig` are skipped, each page is played back once (`pDone`).
         let mut done: FastPgnoMap<()> = FastPgnoMap::default();
-        let main_recs = if wal { Vec::new() } else { self.read_savepoint_main_records(sp)? };
+        let main_recs = if wal { Vec::new() } else { self.read_savepoint_main_records(sp, is_tx_slot)? };
         // pager.c:3571-3583: "Finally, rollback pages from the sub-journal": the records
         // `iSubRec..nSubRec` of `sjfd`, in the order they were written (not for the
         // transaction savepoint, which is no savepoint in C: `pSavepoint` is NULL there).
@@ -7568,15 +7618,16 @@ impl Pager {
                     ));
                 }
                 let pgno = u32::from_be_bytes(word);
-                if pgno == 0 || pgno > sp.orig_page_count {
-                    continue;
-                }
+                // (the page is read before any test of `pgno`: pager.c:2380-2385)
                 let mut data = vec![0u8; ps as usize];
                 if sjfd.read_at(&mut data, offset + 4)? != data.len() {
                     return Err(SqliteError::with_extended(
                         extended::SQLITE_IOERR_SHORT_READ,
                         ErrorCode::IoErr.as_str(),
                     ));
+                }
+                if pgno == 0 || pgno > sp.orig_page_count {
+                    continue;
                 }
                 sub_recs.push((pgno, data));
             }
@@ -8287,6 +8338,7 @@ impl Pager {
         orig_count: Pgno,
         write_file: bool,
         check_sync: bool,
+        super_read: bool,
         failed_restore_io: Option<&mut bool>,
     ) -> Result<()> {
         // (nothing was journalled: `journal_off == 0`, or the journal was never opened)
@@ -8298,6 +8350,7 @@ impl Pager {
             orig_count,
             write_file,
             check_sync,
+            super_read,
             failed_restore_io,
         );
         self.journal_file = Some(jfile);
@@ -8310,10 +8363,17 @@ impl Pager {
         orig_count: Pgno,
         write_file: bool,
         check_sync: bool,
+        super_read: bool,
         mut failed_restore_io: Option<&mut bool>,
     ) -> Result<()> {
         // pager_playback: "rc = sqlite3OsFileSize(pPager->jfd, &szJ)"
         let jsize = jfd.file_size()?;
+        // pager_playback (pager.c:2920): "rc = readSuperJournal(pPager->jfd, ...)" always runs
+        // (its own file size and the read of the length field at szJ-16; the caller already
+        // did it when it needed the name).
+        if !super_read {
+            super_journal::read_super_journal(jfd, super_journal::SUPER_JOURNAL_MAX_PATH_BYTES)?;
+        }
         let ps = self.tx_orig_header.page_size as usize;
         let rec_size = (4 + ps + 4) as u64;
         let sj_pgno = self.lock_geometry.sj_pgno(self.tx_orig_header.page_size);
@@ -8338,10 +8398,19 @@ impl Pager {
             }
             let n_rec_raw = Self::read_hot_header_word(jfd, off + 8)?;
             let cksum_init = Self::read_hot_header_word(jfd, off + 12)?;
+            // readJournalHdr (pager.c:1677-1679): the third field read is the database size
+            // at the start of the transaction (`pDbSize`).
+            let _db_size = Self::read_hot_header_word(jfd, off + 16)?;
             if off == 0 {
-                // "if( pPager->journalOff==0 )": the sector size of the first header
+                // "if( pPager->journalOff==0 )": the sector size and the page size of the
+                // first header (pager.c:1689-1690, read in this order)
                 let sector = Self::read_hot_header_word(jfd, 20)?;
+                let page_size = Self::read_hot_header_word(jfd, 24)?;
                 if !(32..=MAX_JOURNAL_SECTOR_BYTES).contains(&sector) || !sector.is_power_of_two() {
+                    return Ok(());
+                }
+                // (a page size of zero, written before 3.5.8, means the pager's own)
+                if page_size != 0 && !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() && page_size != 0 {
                     return Ok(());
                 }
                 hdr_sz = u64::from(sector);
@@ -8413,7 +8482,11 @@ impl Pager {
     /// from `jfd` the way `pager_playback_one_page` does (pager.c:2380-2392). Records of pages
     /// past `nOrig` are skipped there (`pgno>dbSize`); there is no checksum test for a
     /// savepoint (`isSavepnt`). Returns `(end offset, pgno, page image)` in journal order.
-    fn read_savepoint_main_records(&self, sp: &SubsavepointSlot) -> Result<Vec<(u64, Pgno, Vec<u8>)>> {
+    fn read_savepoint_main_records(
+        &self,
+        sp: &SubsavepointSlot,
+        is_tx_slot: bool,
+    ) -> Result<Vec<(u64, Pgno, Vec<u8>)>> {
         let mut out = Vec::new();
         let sz_j = self.journal_off;
         let Some(jfd) = self.journal_file.as_deref() else {
@@ -8424,6 +8497,7 @@ impl Pager {
         let hdr_sz = u64::from(self.journal_sector_size.max(MIN_JOURNAL_HEADER_BYTES as u32));
         let mut word = [0u8; 4];
         // pager_playback_one_page for one record; `false`: SQLITE_DONE.
+        let mut done: FastPgnoMap<()> = FastPgnoMap::default();
         let mut one_page = |pos: &mut u64, out: &mut Vec<(u64, Pgno, Vec<u8>)>| -> Result<bool> {
             super_journal::read_exact_from_vfs(jfd, &mut word, *pos)?;
             let pgno = u32::from_be_bytes(word);
@@ -8433,14 +8507,28 @@ impl Pager {
             if pgno == 0 {
                 return Ok(false);
             }
-            if pgno <= sp.orig_page_count {
-                out.push((*pos, pgno, page));
+            // "if( pgno>(Pgno)pPager->dbSize || sqlite3BitvecTest(pDone, pgno) ) return OK"
+            if pgno > sp.orig_page_count || (!is_tx_slot && done.contains_key(&pgno)) {
+                return Ok(true);
             }
+            // "if( isMainJrnl ){ rc = read32bits(jfd, (*pOffset)-4, &cksum)" (pager.c:2406-2408);
+            // the value is not compared for a savepoint rollback
+            super_journal::read_exact_from_vfs(jfd, &mut word, *pos - 4)?;
+            done.insert(pgno, ());
+            out.push((*pos, pgno, page));
             Ok(true)
         };
         // "iHdrOff = pSavepoint->iHdrOffset ? pSavepoint->iHdrOffset : szJ"
-        let hdr_off = if sp.hdr_offset != 0 { sp.hdr_offset } else { sz_j };
-        let mut pos = sp.journal_off;
+        // `pSavepoint` is NULL for the transaction savepoint: "pPager->journalOff = 0" and every
+        // record is read from the first journal header on (pager.c:3526-3535)
+        let hdr_off = if is_tx_slot {
+            0
+        } else if sp.hdr_offset != 0 {
+            sp.hdr_offset
+        } else {
+            sz_j
+        };
+        let mut pos = if is_tx_slot { 0 } else { sp.journal_off };
         while pos < hdr_off {
             if !one_page(&mut pos, &mut out)? {
                 return Ok(out);
@@ -8462,6 +8550,22 @@ impl Pager {
                 }
             }
             let mut n_rec = Self::read_hot_header_word(jfd, off + 8)?;
+            // readJournalHdr (pager.c:3290-3295, 3299-3307): the checksum seed and the original
+            // database size are read too; the sector size and the page size of the first header
+            // are read and checked
+            let _cksum_init = Self::read_hot_header_word(jfd, off + 12)?;
+            let _db_size = Self::read_hot_header_word(jfd, off + 16)?;
+            if off == 0 {
+                let sector = Self::read_hot_header_word(jfd, 20)?;
+                let page_size = Self::read_hot_header_word(jfd, 24)?;
+                if !(32..=MAX_JOURNAL_SECTOR_BYTES).contains(&sector)
+                    || !sector.is_power_of_two()
+                    || (page_size != 0 && !(512..=65536).contains(&page_size))
+                    || !page_size.is_power_of_two() && page_size != 0
+                {
+                    break;
+                }
+            }
             pos = off + hdr_sz;
             if n_rec == 0 && off == self.journal_hdr {
                 n_rec = ((sz_j - pos) / rec_size) as u32;

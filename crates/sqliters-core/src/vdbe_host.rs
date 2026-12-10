@@ -67,7 +67,9 @@ pub(crate) fn machine_program_with_prepare(
     if matches!(stmt, Some(Stmt::Pragma { schema: Some(schema), name, value: Some(_) })
         if schema.eq_ignore_ascii_case("main") && name.eq_ignore_ascii_case("quick_check"))
     {
-        let (result, _, _) = crate::cgen::c_prepare_quiet(inner, raw_sql);
+        // (the statement was prepared once, first: that result is the program)
+        let Some(result) = prepared else { return Ok(None); };
+        let _ = raw_sql;
         return match result {
             PrepareResult::Program(program)
                 if program.read_only && program.btree_mask == 1 && program.n_var as usize == n_param
@@ -275,65 +277,6 @@ pub(crate) fn internal_test_function_read_program(
     read_machine_program(inner, Some(stmt), sql, n_param, bound_values, None)
 }
 
-/// Replace only the confirmed prepare-time diagnostic for a row subquery
-/// compared with scalar WHEN values. The probe never supplies an executable program.
-pub(crate) fn scalar_when_row_subquery_error(
-    inner: &ConnectionInner,
-    select: &sqliters_syntax::SelectStmt,
-    sql: &str,
-    legacy_message: &str,
-) -> Option<SqliteError> {
-    use crate::ast_walk::{Walk, walk_select};
-    use sqliters_syntax::{Expr, ResultColumn, SelectCore};
-
-    let width = legacy_message.strip_prefix("sub-select returns ")?
-        .strip_suffix(" columns - expected 1")?.parse::<usize>().ok()?;
-    if width < 2 {
-        return None;
-    }
-    let mut scalar_when = false;
-    let mut custom_collation = false;
-    walk_select(select, &mut |expr| {
-        if let Expr::Case { operand: Some(operand), branches, .. } = expr
-            && let Expr::Subquery(query) = operand.as_ref()
-        {
-            // Star projection widths are decided by C after name resolution.
-            let could_return_row = match &query.body.head {
-                SelectCore::Select { projection, .. } => projection.len() > 1
-                    || projection.iter().any(|column| {
-                        matches!(column, ResultColumn::Star | ResultColumn::TableStar { .. })
-                    }),
-                SelectCore::Values(rows) => rows.first().is_some_and(|row| row.len() > 1),
-            };
-            scalar_when |= could_return_row && branches.iter().all(|(when, _)| {
-                !matches!(when, Expr::RowValue(_) | Expr::Subquery(_))
-            });
-        }
-        if let Expr::Collate { collation, .. } = expr {
-            custom_collation |= inner.collations.get_custom(collation).is_some();
-        }
-        Walk::Deep
-    });
-    if !scalar_when || custom_collation || read_codegen_blocker(inner).is_some()
-        || inner.collations.get_custom("BINARY").is_some()
-    {
-        return None;
-    }
-    match crate::cgen::c_prepare_diagnostic(inner, sql) {
-        PrepareResult::Error { code, message, offset }
-            if code == ErrorCode::Error as i32 && message == "row value misused" =>
-        {
-            Some(SqliteError::with_extended(code, message)
-                .with_offset(usize::try_from(offset).unwrap_or(SqliteError::NO_OFFSET)))
-        }
-        _ => None,
-    }
-}
-
-fn read_codegen_blocker(_inner: &ConnectionInner) -> Option<&'static str> {
-    None
-}
-
 fn read_machine_program(
     inner: &mut ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, _n_param: usize, bound_values: Option<&[Value]>,
     precompiled: Option<PrepareResult>,
@@ -371,29 +314,6 @@ fn read_machine_program(
             Ok(None)
         }
     }
-}
-
-/// Acyclic, data-free integer results do not evaluate collations or text.
-#[allow(non_upper_case_globals)]
-pub(crate) fn integer_program_path(program: &Program, rows: bool) -> bool {
-    use sqliters_vdbe::opcodes::{OP_Goto, OP_Halt, OP_Init, OP_Integer, OP_ResultRow};
-    if program.explain != 0 || program.btree_mask != 0 { return false; }
-    let mut pc = 0usize;
-    for _ in 0..program.a_op.len() {
-        let Some(op) = program.a_op.get(pc) else { return false; };
-        match op.opcode {
-            OP_Init | OP_Goto => {
-                if (op.opcode == OP_Init && pc != 0) || op.p5 != 0 { return false; }
-                let Ok(next) = usize::try_from(op.p2) else { return false; };
-                pc = next;
-            }
-            OP_Halt => return op.p1 == 0,
-            OP_Integer => pc += 1,
-            OP_ResultRow if rows => pc += 1,
-            _ => return false,
-        }
-    }
-    false
 }
 
 /// What C's compile result decides for a statement that writes, with the switch on.
@@ -1412,7 +1332,7 @@ impl WriteHost<'_, '_> {
     /// with a program of C's generator (as `sqlite3_exec()` runs the query of
     /// `sqlite3InitOne()` / `OP_ParseSchema`).
     fn read_schema_table(&mut self, z_sql: &str) -> Result<Vec<sqliters_codegen::build_tab::SchemaRow>> {
-        let no_host = sqliters_codegen::NoHost;
+        let no_host = sqliters_codegen::NoHost::default();
         let mut db = sqliters_codegen::Db::new(&no_host);
         db.enc = match self.encoding {
             TextEncoding::Utf8 => 1,
@@ -2304,10 +2224,9 @@ impl VdbeHost for WriteHost<'_, '_> {
                 if let Some((_, saved_schema)) = saved.iter().find(|(inst, _)| *inst == db_slot.schema_instance_id) {
                     db_slot.replace_schema(saved_schema.clone());
                     db_slot.schema.rebind_collations(&self.ctx.inner.collations);
-                } else if let Some(ref mut bt) = db_slot.btree {
-                    let schema = crate::schema::Schema::load_for_schema(bt, Some(&db_slot.name))?;
-                    db_slot.replace_schema(schema);
-                    db_slot.schema.rebind_collations(&self.ctx.inner.collations);
+                } else if db_slot.btree.is_some() {
+                    // (sqlite3ResetAllSchemasOfConnection: the next prepare reads it)
+                    db_slot.replace_schema(crate::schema::Schema::default());
                 }
             }
             self.ctx.inner.db_set.sync_temp_trigger_bindings_from_schema();
@@ -2420,7 +2339,29 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn attach(&mut self, z_file: &str, z_name: &str) -> Result<()> {
-        crate::attach::attach_func(self.ctx, z_file, z_name)
+        crate::attach::attach_func(self.ctx, z_file, z_name)?;
+        // attach.c:226-240: "rc = sqlite3Init(db, &zErrDyn)" runs sqlite3InitOne()'s sqlite3_exec()
+        // of the schema table of the new database (prepare.c:392) as a program of its own: its
+        // steps count for sqlite_interrupt_count (vdbe.c:1025) and an interrupt fails the load
+        // (only for a private temporary file, which takes no file locks: attach_func() read any
+        // other file with the legacy loader already, and a second read adds the lock and read
+        // calls C does not make: sysfault-2.x, nl5; docs/tasarim/schema-tek.md 16)
+        if !z_file.is_empty() {
+            return Ok(());
+        }
+        let z_sql = self.schema_select_sql(z_name, None)?;
+        let res = self.read_schema_table(&z_sql);
+        // prepare.c:360-368, 410-417: "if( openedTransaction ) sqlite3BtreeCommit(pDb->pBt)"
+        if let Some(id) = self.ctx.inner.db_set.find_db_id(z_name)
+            && let Some(bt) = self.ctx.inner.db_set.slot_mut(id).and_then(|s| s.btree.as_mut())
+        {
+            let _ = bt.end_read_if_unused();
+        }
+        if let Err(e) = res {
+            let _ = crate::attach::detach_func(self.ctx, z_name);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn detach(&mut self, z_name: &str) -> Result<()> {
@@ -2685,7 +2626,7 @@ impl VdbeHost for WriteHost<'_, '_> {
         };
         // vdbe.c:7468 sqlite3MPrintf(db, "SELECT*FROM\"%w\".%s WHERE %s ORDER BY rowid", zDbSName, zSchema, p4.z)
         let z_sql = self.schema_select_sql(&db_name, Some(where_sql))?;
-        let no_host = sqliters_codegen::NoHost;
+        let no_host = sqliters_codegen::NoHost::default();
         let mut db = sqliters_codegen::Db::new(&no_host);
         db.enc = match self.encoding {
             TextEncoding::Utf8 => 1,
@@ -3420,6 +3361,7 @@ fn run_module_program(
     if sqliters_types::membudget::take_malloc_failed() {
         return Some(Err(SqliteError::new(ErrorCode::NoMem, "out of memory")));
     }
+    let started_before = ctx.stmt_tx.started_read_mask;
     let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let result = (|| -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
@@ -3437,6 +3379,17 @@ fn run_module_program(
         vm.halt(&mut host);
     }
     host.ctx.inner.progress.add_ops(vm.n_vm_step);
+    // sqlite3VdbeHalt (vdbeaux.c:3425-3500): the module's statement is a statement of its own;
+    // when it halts in autocommit mode the read transactions its OP_Transaction began end
+    // (sqlite3BtreeCommitPhaseTwo -> btreeEndTransaction, "nVdbeRead>1" keeps those another
+    // running statement holds), so the next statement of the module begins its own
+    // (vdbe.c:4332 sqlite3BtreeBeginTrans)
+    let started_here = host.ctx.stmt_tx.started_read_mask & !started_before;
+    if started_here != 0 {
+        let activity = host.ctx.activity;
+        host.ctx.inner.end_autocommit_started_reads(started_here, activity);
+        host.ctx.stmt_tx.started_read_mask &= !started_here;
+    }
     // sqlite3VdbeHalt (vdbeaux.c): "else{ /* A(nother) error other than OE_Fail/OE_Abort: OE_Rollback
     // (or a special error) */ sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);
     // sqlite3CloseSavepoints(db); db->autoCommit = 1; p->nChange = 0; }": the module's own
@@ -3686,6 +3639,15 @@ pub(crate) fn halt_control(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) {
         let mut host = WriteHost { ctx, encoding, control: true, sp_pos: 0 };
         vm.halt(&mut host);
     }
+    rollback_failed_control(ctx, read_only);
+}
+
+/// `sqlite3VdbeHalt` (vdbeaux.c:3409-3436) of a failed transaction-control statement that is the
+/// writer of an autocommit connection (`BEGIN IMMEDIATE`/`EXCLUSIVE`, `p->readOnly==0`): "else{
+/// sqlite3RollbackAll(db, SQLITE_OK); }". It also ends the transactions an earlier
+/// `OP_Transaction` of the same program began (tkt2854-1.20: the EXCLUSIVE flag of the
+/// shared-cache main database must not stay set when the attached database is locked).
+pub(crate) fn rollback_failed_control(ctx: &mut ExecContext<'_>, read_only: bool) {
     let auto_commit = !ctx.inner.explicit_tx && !ctx.inner.implicit_savepoint_tx;
     if !read_only && auto_commit && ctx.activity.other_writers == 0 && ctx.inner.db_set.any_in_write_transaction() {
         let had_write_tx = ctx.inner.db_set.any_in_write_transaction();

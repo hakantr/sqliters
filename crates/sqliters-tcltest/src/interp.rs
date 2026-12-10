@@ -3721,7 +3721,23 @@ impl<'scope> TclInterp<'scope> {
         if args.is_empty() {
             return Err(TclControl::Error("wrong # args to info".to_string()));
         }
-        match args[0].as_str() {
+        // Tcl_GetIndexFromObj: an unambiguous prefix names the subcommand (`info command db`).
+        const INFO_SUBCOMMANDS: [&str; 24] = [
+            "args", "body", "cmdcount", "commands", "complete", "coroutine", "default",
+            "errorstack", "exists", "frame", "functions", "globals", "hostname", "level",
+            "library", "loaded", "locals", "nameofexecutable", "patchlevel", "procs", "script",
+            "sharedlibextension", "tclversion", "vars",
+        ];
+        let sub = if INFO_SUBCOMMANDS.contains(&args[0].as_str()) {
+            args[0].as_str()
+        } else {
+            let mut hits = INFO_SUBCOMMANDS.iter().filter(|name| name.starts_with(args[0].as_str()));
+            match (hits.next(), hits.next()) {
+                (Some(name), None) if !args[0].is_empty() => name,
+                _ => args[0].as_str(),
+            }
+        };
+        match sub {
             "exists" => {
                 let name = args.get(1).map_or("", String::as_str);
                 Ok(if self.var_exists(name) { "1" } else { "0" }.to_string())
@@ -3792,7 +3808,7 @@ impl<'scope> TclInterp<'scope> {
                 Ok(depth.to_string())
             }
             "script" => Ok(self.script_path.clone()),
-            "nameofexec" => Ok(resolve_testfixture_binary().to_string_lossy().into_owned()),
+            "nameofexec" | "nameofexecutable" => Ok(resolve_testfixture_binary().to_string_lossy().into_owned()),
             "patchlevel" | "tclversion" => Ok(TCL_VERSION.to_owned()),
             _ => Ok(String::new()),
         }

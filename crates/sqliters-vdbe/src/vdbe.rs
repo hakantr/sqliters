@@ -3686,6 +3686,21 @@ impl Vdbe {
     /// `sqlite3VdbeRewind(p)`: the statement is ready to run (again) from its first
     /// instruction. Bound parameters (`aVar`), the run counter of `OP_Init` and the
     /// `sqlite3_stmt_status` counters are kept, as in C.
+    /// vdbeblob.c:89-100, after the program's `OP_Column` read the header: the serial type
+    /// `pC->aType[iCol]` (0 when the header does not reach the column) and the offset
+    /// `pC->aType[iCol + pC->nField]` of the value of column `i_col` of cursor 0.
+    pub fn blob_column(&self, i_col: usize) -> Option<(u32, u32)> {
+        let pc = self.ap_csr.first()?.as_ref()?;
+        let st = if (pc.n_hdr_parsed as usize) > i_col { *pc.a_type.get(i_col)? } else { 0 };
+        Some((st, *pc.a_offset.get(i_col)?))
+    }
+
+    /// `pC->uc.pCursor` of cursor 0 (`Incrblob.pCsr`): the cursor parked in the cursor list of
+    /// its b-tree while the program is paused at its `OP_ResultRow`.
+    pub fn blob_cursor(&mut self) -> Option<&mut BcParked> {
+        self.ap_csr.first_mut()?.as_mut()?.parked.as_mut()
+    }
+
     pub fn rewind(&mut self) {
         self.pc = 0;
         self.cache_ctr = 1;
@@ -4024,7 +4039,14 @@ impl Vdbe {
                 host.interrupt_connection();
             }
             match op.opcode {
-                OP_Goto => jump_check!(op.p2),
+                OP_Goto => {
+                    // vdbe.c:1125-1135 (SQLITE_DEBUG): "when the p5 flags is set on an OP_Goto, that
+                    // means we should really jump back to the preceding OP_ReleaseReg instruction"
+                    if op.p5 != 0 && sqliters_types::debug_enabled() {
+                        jump_check!(op.p2 - 1)
+                    }
+                    jump_check!(op.p2)
+                }
 
                 // vdbe.c:8386–8393: OP_Expire.
                 OP_Expire => {
@@ -6539,7 +6561,7 @@ impl Vdbe {
                     let n = bt.bc_payload_size(&mut src.cur)? as usize;
                     self.preformat_cell.clear();
                     self.preformat_cell.resize(n, 0);
-                    bt.bc_payload(&mut src.cur, 0, &mut self.preformat_cell)?;
+                    bt.bc_transfer_payload(&mut src.cur, &mut self.preformat_cell)?;
                 }
 
                 OP_VOpen => {
