@@ -5148,12 +5148,15 @@ impl Connection {
         let _preview = cgen::PreviewScope::enter();
         let mut first_prepare = None;
         if let Ok((Some(st), _)) = parse_one_for_prepare(sql) {
+            // (as a real prepare: whether C's schema is loaded when the statement starts is
+            // known before the generator runs, prepare.c:322-330, 428 take the file's cookie
+            // only in a load it makes)
+            let unloaded = session.inner_mut().db_set.c_any_schema_unloaded();
+            session.inner_mut().db_set.set_c_prepare_unloaded(unloaded);
             let schema_use = select_schema_use_of(session.inner_mut(), &st, sql, None);
             first_prepare = schema_use.prepared.take();
             if schema_use.reads_schema {
                 let inner = session.inner_mut();
-                let unloaded = inner.db_set.c_any_schema_unloaded();
-                inner.db_set.set_c_prepare_unloaded(unloaded);
                 inner.refresh_open_tx_schemas().map_err(|e| format!("error: {}", e.message))?;
                 inner.ensure_schemas_loaded_for_prepare(false).map_err(|e| format!("error: {}", e.message))?;
                 inner.db_set.c_mark_schemas_loaded();
