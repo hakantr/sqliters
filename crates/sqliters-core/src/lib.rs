@@ -3794,9 +3794,15 @@ impl ConnectionInner {
         &mut self,
         hid: HandleId,
         err: &SqliteError,
-        snap: WriteAbortSnapshot,
+        mut snap: WriteAbortSnapshot,
         shared: &ConnectionShared,
     ) -> SqliteError {
+        // vdbe.c:4392-4395 (OP_Transaction, "database schema has changed"): "Set changeCntOn to 0 to
+        // prevent the value returned by sqlite3_changes() from being modified in this case"; the
+        // statement did nothing, so its Halt (vdbeaux.c:3566-3573) leaves db->nChange as it was
+        if err.code == ErrorCode::Schema {
+            snap.is_dml = false;
+        }
         let e = self.abort_write_statement_inner(hid, err, snap, shared);
         // vdbe.c:9656 `resetSchemaOnFault`: the schema `sqlite3ResetOneSchema()` cleared while the
         // statement failed (an OP_Destroy moved a root page) is read again, now that the
