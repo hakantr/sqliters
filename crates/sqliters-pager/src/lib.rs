@@ -7608,15 +7608,16 @@ impl Pager {
                     ));
                 }
                 let pgno = u32::from_be_bytes(word);
-                if pgno == 0 || pgno > sp.orig_page_count {
-                    continue;
-                }
+                // (the page is read before any test of `pgno`: pager.c:2380-2385)
                 let mut data = vec![0u8; ps as usize];
                 if sjfd.read_at(&mut data, offset + 4)? != data.len() {
                     return Err(SqliteError::with_extended(
                         extended::SQLITE_IOERR_SHORT_READ,
                         ErrorCode::IoErr.as_str(),
                     ));
+                }
+                if pgno == 0 || pgno > sp.orig_page_count {
+                    continue;
                 }
                 sub_recs.push((pgno, data));
             }
@@ -8482,6 +8483,7 @@ impl Pager {
         let hdr_sz = u64::from(self.journal_sector_size.max(MIN_JOURNAL_HEADER_BYTES as u32));
         let mut word = [0u8; 4];
         // pager_playback_one_page for one record; `false`: SQLITE_DONE.
+        let mut done: FastPgnoMap<()> = FastPgnoMap::default();
         let mut one_page = |pos: &mut u64, out: &mut Vec<(u64, Pgno, Vec<u8>)>| -> Result<bool> {
             super_journal::read_exact_from_vfs(jfd, &mut word, *pos)?;
             let pgno = u32::from_be_bytes(word);
@@ -8491,9 +8493,15 @@ impl Pager {
             if pgno == 0 {
                 return Ok(false);
             }
-            if pgno <= sp.orig_page_count {
-                out.push((*pos, pgno, page));
+            // "if( pgno>(Pgno)pPager->dbSize || sqlite3BitvecTest(pDone, pgno) ) return OK"
+            if pgno > sp.orig_page_count || done.contains_key(&pgno) {
+                return Ok(true);
             }
+            // "if( isMainJrnl ){ rc = read32bits(jfd, (*pOffset)-4, &cksum)" (pager.c:2406-2408);
+            // the value is not compared for a savepoint rollback
+            super_journal::read_exact_from_vfs(jfd, &mut word, *pos - 4)?;
+            done.insert(pgno, ());
+            out.push((*pos, pgno, page));
             Ok(true)
         };
         // "iHdrOff = pSavepoint->iHdrOffset ? pSavepoint->iHdrOffset : szJ"
