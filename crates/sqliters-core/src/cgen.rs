@@ -1485,7 +1485,11 @@ pub(crate) fn prepare_nested(
         db.n_analysis_limit = n;
     }
     db.schema_not_loaded = false;
+    // (a nested prepare has a Parse of its own: its checkSchema is not the outer statement's)
+    let pending_check = sqliters_codegen::take_check_schema();
     let r = sqliters_codegen::prepare_tail(db, sql);
+    let _ = sqliters_codegen::take_check_schema();
+    sqliters_codegen::set_check_schema(pending_check);
     C_QUIET.with(|c| c.set(quiet));
     C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
     C_TEMP_OPENED.with(|c| c.set(temp));
@@ -1920,7 +1924,10 @@ pub(crate) fn prepare_nested_pragma_program_with(
     db.case_sensitive_like = ctx.inner.db_set.c_case_sensitive_like();
     db.encoding_fixed = ctx.inner.db_set.c_encoding_fixed();
     db.a_db = database_infos(&ctx.inner.db_set);
+    let pending_check = sqliters_codegen::take_check_schema();
     let result = sqliters_codegen::prepare(db, sql);
+    let _ = sqliters_codegen::take_check_schema();
+    sqliters_codegen::set_check_schema(pending_check);
     // (a nested prepare leaves no PRAGMA effect behind)
     let _ = take_c_pragma_effects();
     match result {

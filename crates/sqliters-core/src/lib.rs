@@ -3255,23 +3255,6 @@ impl ConnectionInner {
         }
     }
 
-    /// The read transactions `schemaIsValid()` opens (prepare.c:526-545): every database without
-    /// a transaction gets `sqlite3BtreeBeginTrans(pBt, 0, 0)`; a failure ends the walk and a
-    /// success is committed again at once. Only that traffic matters when the schema read of
-    /// the prepare failed: the error stays the prepare's result.
-    fn c_schema_is_valid_probe(&mut self) {
-        for idx in 0..self.db_set.slot_count() {
-            let Some(bt) = self.db_set.slots_mut()[idx].btree.as_mut() else { continue };
-            if bt.transaction_state() != TransactionState::Open {
-                continue;
-            }
-            if self.busy_policy.retry_btree(bt, |b| b.begin_read()).is_err() {
-                return;
-            }
-            let _ = bt.end_read_if_unused();
-        }
-    }
-
     /// `sqlite3ReadSchema()` of a statement that a running statement prepares on this connection
     /// (`sqlite3_exec()`/`sqlite3_prepare()` of OP_SqlExec, alter.c's checkTypeFunc, the
     /// statements of a module or of VACUUM): a schema that is not loaded (reset by an earlier
@@ -10430,8 +10413,8 @@ impl Statement {
         // An error that sets Parse.checkSchema (a missing table or column, ...) makes
         // sqlite3Prepare call schemaIsValid: another connection may have changed the schema
         // since this catalogue was read, and the statement is then prepared once more.
-        if matches!(&route, vdbe_host::WriteRoute::Error { code, message, .. }
-            if *code == ErrorCode::Error as i32 && c_sets_check_schema(message))
+        if sqliters_codegen::peek_check_schema()
+            && !inner.c_schema_valid_checked
             && inner.c_schema_valid_check()?
         {
             (route, loaded) = compile(inner);
@@ -10578,15 +10561,16 @@ impl Statement {
         mode: PrepareMode,
     ) -> Result<Self> {
         inner.c_schema_valid_checked = false;
+        let _ = sqliters_codegen::take_check_schema();
         let result = match Self::compile_in_session(shared, inner, sql, mode) {
             // sqlite3Prepare(): "if( pParse->checkSchema && db->init.busy==0 ){
             // schemaIsValid(pParse); }" - a schema another connection changed is reset
             // (SQLITE_SCHEMA) and sqlite3LockAndPrepare() prepares the statement again
-            Err(e) if e.code == ErrorCode::Error
-                && c_sets_check_schema(&e.message)
+            r if sqliters_codegen::take_check_schema()
                 && !inner.c_schema_valid_checked
                 && inner.c_schema_valid_check()? =>
             {
+                drop(r);
                 Self::compile_in_session(shared, inner, sql, mode)
             }
             r => r,
@@ -10711,18 +10695,6 @@ impl Statement {
             }
         };
         if let Some(e) = inner.c_schema_read_err.take() {
-            // sqlite3StartTable() ends in begin_table_error with `checkSchema = 1` when its
-            // sqlite3ReadSchema() fails (build.c:1334-1335, 1484-1485), so sqlite3Prepare runs
-            // schemaIsValid() for that error too (prepare.c:818-820): a second try to open a
-            // read transaction on every database.
-            if matches!(
-                &stmt_opt,
-                Some(Stmt::CreateTable(_) | Stmt::CreateTableAs { .. } | Stmt::CreateVirtualTable { .. } | Stmt::CreateView(_))
-            ) && !inner.c_schema_valid_checked
-            {
-                inner.c_schema_valid_checked = true;
-                inner.c_schema_is_valid_probe();
-            }
             return Err(e);
         }
         // C limits the height of expression trees (sqlite3ExprCheckHeight), the depth of its
@@ -10996,12 +10968,8 @@ impl Statement {
             Err(err)
                 if needs_schema
                     && err.code == ErrorCode::Error
-                    && (c_sets_check_schema(&err.message)
-                        || inner.db_set.slots().iter().any(|s| {
-                            s.btree
-                                .as_ref()
-                                .is_some_and(|bt| bt.transaction_state() == TransactionState::Open)
-                        })) =>
+                    && sqliters_codegen::peek_check_schema()
+                    && !inner.c_schema_valid_checked =>
             {
                 // Cached schema might be stale due to an external writer: check on-disk cookies once!
                 if inner.c_schema_valid_check()? {
@@ -11848,8 +11816,9 @@ impl Statement {
         let _prep_flags = cgen::PrepFlagsScope::enter(self.prep_flags);
         // (sqlite3Prepare: a failed parse that set checkSchema calls schemaIsValid(); a
         // changed cookie resets the schema and the statement is prepared once more)
+        let _ = sqliters_codegen::take_check_schema();
         let result = match self.recompile_in_open_tx(inner) {
-            Err(e) if e.code == ErrorCode::Error && c_sets_check_schema(&e.message) => {
+            Err(e) if sqliters_codegen::peek_check_schema() => {
                 match inner.ensure_schemas_loaded_for_prepare(true) {
                     Ok(true) => self.recompile_in_open_tx(inner),
                     Ok(false) => Err(e),
@@ -17638,18 +17607,3 @@ fn select_has_right_join_using(sel: &sqliters_syntax::SelectStmt) -> bool {
         || sel.body.compounds.iter().any(|(_, c)| core(c))
 }
 
-/// The errors after which C's parser sets `Parse.checkSchema`, so that sqlite3Prepare calls
-/// schemaIsValid (the cookie of every database read again, a stale schema reset and the
-/// statement prepared once more): a missing table, view, column, index or trigger, and a
-/// CREATE TABLE or VIEW that fails in sqlite3StartTable (build.c begin_table_error).
-fn c_sets_check_schema(message: &str) -> bool {
-    message.starts_with("no such table: ")
-        || message.starts_with("no such view: ")
-        || message.starts_with("no such column: ")
-        || message.starts_with("no such index: ")
-        || message.starts_with("no such trigger: ")
-        || message.starts_with("there is already an index named ")
-        || (message.starts_with("table ") && message.contains(" has no column named "))
-        || (message.starts_with("table ") && message.ends_with(" already exists"))
-        || (message.starts_with("view ") && message.ends_with(" already exists"))
-}
