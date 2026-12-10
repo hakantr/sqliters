@@ -67,7 +67,11 @@ pub(crate) fn machine_program_with_prepare(
     if matches!(stmt, Some(Stmt::Pragma { schema: Some(schema), name, value: Some(_) })
         if schema.eq_ignore_ascii_case("main") && name.eq_ignore_ascii_case("quick_check"))
     {
-        let (result, _, _) = crate::cgen::c_prepare_quiet(inner, raw_sql);
+        // (the statement was prepared once, first: that result is the program)
+        let result = match prepared {
+            Some(result) => result,
+            None => crate::cgen::c_prepare_quiet(inner, raw_sql).0,
+        };
         return match result {
             PrepareResult::Program(program)
                 if program.read_only && program.btree_mask == 1 && program.n_var as usize == n_param
@@ -275,65 +279,6 @@ pub(crate) fn internal_test_function_read_program(
     read_machine_program(inner, Some(stmt), sql, n_param, bound_values, None)
 }
 
-/// Replace only the confirmed prepare-time diagnostic for a row subquery
-/// compared with scalar WHEN values. The probe never supplies an executable program.
-pub(crate) fn scalar_when_row_subquery_error(
-    inner: &ConnectionInner,
-    select: &sqliters_syntax::SelectStmt,
-    sql: &str,
-    legacy_message: &str,
-) -> Option<SqliteError> {
-    use crate::ast_walk::{Walk, walk_select};
-    use sqliters_syntax::{Expr, ResultColumn, SelectCore};
-
-    let width = legacy_message.strip_prefix("sub-select returns ")?
-        .strip_suffix(" columns - expected 1")?.parse::<usize>().ok()?;
-    if width < 2 {
-        return None;
-    }
-    let mut scalar_when = false;
-    let mut custom_collation = false;
-    walk_select(select, &mut |expr| {
-        if let Expr::Case { operand: Some(operand), branches, .. } = expr
-            && let Expr::Subquery(query) = operand.as_ref()
-        {
-            // Star projection widths are decided by C after name resolution.
-            let could_return_row = match &query.body.head {
-                SelectCore::Select { projection, .. } => projection.len() > 1
-                    || projection.iter().any(|column| {
-                        matches!(column, ResultColumn::Star | ResultColumn::TableStar { .. })
-                    }),
-                SelectCore::Values(rows) => rows.first().is_some_and(|row| row.len() > 1),
-            };
-            scalar_when |= could_return_row && branches.iter().all(|(when, _)| {
-                !matches!(when, Expr::RowValue(_) | Expr::Subquery(_))
-            });
-        }
-        if let Expr::Collate { collation, .. } = expr {
-            custom_collation |= inner.collations.get_custom(collation).is_some();
-        }
-        Walk::Deep
-    });
-    if !scalar_when || custom_collation || read_codegen_blocker(inner).is_some()
-        || inner.collations.get_custom("BINARY").is_some()
-    {
-        return None;
-    }
-    match crate::cgen::c_prepare_diagnostic(inner, sql) {
-        PrepareResult::Error { code, message, offset }
-            if code == ErrorCode::Error as i32 && message == "row value misused" =>
-        {
-            Some(SqliteError::with_extended(code, message)
-                .with_offset(usize::try_from(offset).unwrap_or(SqliteError::NO_OFFSET)))
-        }
-        _ => None,
-    }
-}
-
-fn read_codegen_blocker(_inner: &ConnectionInner) -> Option<&'static str> {
-    None
-}
-
 fn read_machine_program(
     inner: &mut ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, _n_param: usize, bound_values: Option<&[Value]>,
     precompiled: Option<PrepareResult>,
@@ -371,29 +316,6 @@ fn read_machine_program(
             Ok(None)
         }
     }
-}
-
-/// Acyclic, data-free integer results do not evaluate collations or text.
-#[allow(non_upper_case_globals)]
-pub(crate) fn integer_program_path(program: &Program, rows: bool) -> bool {
-    use sqliters_vdbe::opcodes::{OP_Goto, OP_Halt, OP_Init, OP_Integer, OP_ResultRow};
-    if program.explain != 0 || program.btree_mask != 0 { return false; }
-    let mut pc = 0usize;
-    for _ in 0..program.a_op.len() {
-        let Some(op) = program.a_op.get(pc) else { return false; };
-        match op.opcode {
-            OP_Init | OP_Goto => {
-                if (op.opcode == OP_Init && pc != 0) || op.p5 != 0 { return false; }
-                let Ok(next) = usize::try_from(op.p2) else { return false; };
-                pc = next;
-            }
-            OP_Halt => return op.p1 == 0,
-            OP_Integer => pc += 1,
-            OP_ResultRow if rows => pc += 1,
-            _ => return false,
-        }
-    }
-    false
 }
 
 /// What C's compile result decides for a statement that writes, with the switch on.

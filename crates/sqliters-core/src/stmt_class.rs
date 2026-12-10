@@ -4,7 +4,7 @@
 
 
 use sqliters_syntax::{
-    Expr, FunctionArgs, InsertStmt, PragmaValue, Stmt,
+    InsertStmt, PragmaValue, Stmt,
 };
 use sqliters_types::Value;
 
@@ -146,53 +146,6 @@ pub(crate) fn pragma_to_string(pv: &PragmaValue) -> String {
 // ============================================================================
 // Prepare-Time Static Semantic Validation & Column Metadata Inference (`prepare.c`)
 // ============================================================================
-
-/// `sqlite3ResolveSelfReference(.., NC_IsCheck, ..)` of `sqlite3EndTable`: resolveExprStep
-/// visits a node before its operands and rejects host parameters and subqueries in a CHECK
-/// constraint (`notValidImpl`: "%s prohibited in CHECK constraints").
-pub(crate) fn check_constraint_not_valid(e: &Expr) -> Option<&'static str> {
-    let any = |v: &[Expr]| v.iter().find_map(check_constraint_not_valid);
-    match e {
-        Expr::Bind(_) => Some("parameters"),
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::InTable { .. } => {
-            Some("subqueries")
-        }
-        Expr::Null | Expr::Bool(_) | Expr::Integer(_) | Expr::OversizedHex(_) | Expr::Float(_)
-        | Expr::String(_) | Expr::Blob(_) | Expr::CurrentTimeKw(_) | Expr::Column(_) => None,
-        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::IsNull { expr, .. }
-        | Expr::Cast { expr, .. } => check_constraint_not_valid(expr),
-        Expr::Binary { left, right, .. } => {
-            check_constraint_not_valid(left).or_else(|| check_constraint_not_valid(right))
-        }
-        Expr::Between { expr, low, high, .. } => check_constraint_not_valid(expr)
-            .or_else(|| check_constraint_not_valid(low))
-            .or_else(|| check_constraint_not_valid(high)),
-        Expr::InList { expr, list, .. } => check_constraint_not_valid(expr).or_else(|| any(list)),
-        Expr::Like { expr, pattern, escape, .. } => check_constraint_not_valid(expr)
-            .or_else(|| check_constraint_not_valid(pattern))
-            .or_else(|| escape.as_deref().and_then(check_constraint_not_valid)),
-        Expr::Case { operand, branches, else_expr } => operand
-            .as_deref()
-            .and_then(check_constraint_not_valid)
-            .or_else(|| {
-                branches.iter().find_map(|(w, t)| {
-                    check_constraint_not_valid(w).or_else(|| check_constraint_not_valid(t))
-                })
-            })
-            .or_else(|| else_expr.as_deref().and_then(check_constraint_not_valid)),
-        Expr::FunctionCall { args, filter, .. } => any(args.exprs())
-            .or_else(|| match args {
-                FunctionArgs::Ordered { order_by, .. } => {
-                    order_by.iter().find_map(|t| check_constraint_not_valid(&t.expr))
-                }
-                _ => None,
-            })
-            .or_else(|| filter.as_deref().and_then(check_constraint_not_valid)),
-        Expr::Raise { message, .. } => message.as_deref().and_then(check_constraint_not_valid),
-        Expr::RowValue(v) => any(v),
-    }
-}
-
 
 // ============================================================================
 // Token-Aware SQL Rewriting for `ALTER TABLE` (`sqlite/src/alter.c`)
