@@ -1232,9 +1232,11 @@ impl HarnessVfsFile {
         // rc = seekAndRead(pFile, 24, oldCntr, 4); SimulateIOErrorBenign(0);" - a counted
         // operation whose failure is ignored and not a hard hit
         if self.in_normal_write.load(Ordering::Acquire) && offset <= 24 && offset + buf.len() as u64 >= 27 {
+            // seekAndRead(pFile, 24, oldCntr, 4): the read happens (osPread64), then the
+            // simulated error replaces its result
+            let mut old_counter = [0u8; 4];
+            let _ = self.inner.read_at(&mut old_counter, 24);
             let _ = self.counters.check_io_fault(extended::SQLITE_IOERR_READ, false);
-            #[cfg(unix)]
-            sqliters_vfs::debug_counter_read_syscall();
         }
         // unixWrite (os_unix.c:3703-3711): the write is done first; then
         // "SimulateIOError(( wrote=(-1), amt=1 )); SimulateDiskfullError(( wrote=0, amt=1 ))"
@@ -1270,13 +1272,15 @@ impl HarnessVfsFile {
         // unixSync (os_unix.c:3929-3934): "SimulateDiskfullError( return SQLITE_FULL )" comes
         // before the fsync, "SimulateIOError( rc=1 )" after it
         self.counters.check_diskfull()?;
-        self.inner.sync(flags)?;
+        self.inner.sync_file_only(flags)?;
         // full_fsync (os_unix.c:3804-3805) counts, then unixSync's SimulateIOError
         self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
         if matches!(flags, SyncFlags::Full | SyncFlags::FullDataOnly) {
             self.counters.fullsync_count.fetch_add(1, Ordering::Relaxed);
         }
         self.counters.check_io_fault(extended::SQLITE_IOERR_FSYNC, true)?;
+        // (os_unix.c:3961-3978: the directory is opened and synced only after that check)
+        self.inner.sync_dir_if_pending()?;
         if self.pending_dir_sync.swap(false, Ordering::AcqRel) {
             self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -1302,8 +1306,11 @@ impl VfsFile for HarnessVfsFile {
             TestVfsEvent::Read.call(script, &[&name, &self.file_id])?;
             test_vfs_ioerr_fault(script, TestVfsEvent::Read, ErrorCode::IoErr as i32)?;
         }
+        // os_unix.c seekAndRead: "got = osPread(id->h, pBuf, cnt, offset); SimulateIOError(
+        // got = -1 );": the read is done first, the simulated error replaces its result
+        let read = self.inner.read_at(buf, offset);
         self.counters.check_io_fault(extended::SQLITE_IOERR_READ, true)?;
-        self.inner.read_at(buf, offset)
+        read
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> sqliters_types::Result<()> {

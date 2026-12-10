@@ -2838,6 +2838,68 @@ fn index_moveto<H: VdbeHost>(
     res
 }
 
+/// `sqlite3BtreeTransferRow(pDest, pSrc, iKey)` (btree.c:9814-9899): the payload of the row
+/// `src` is on goes to `rec` and, when it does not stay on one page of the destination, to the
+/// cell and the overflow pages of the destination. The source's reads and the destination's
+/// page allocations alternate as in C.
+#[allow(clippy::too_many_arguments)]
+fn transfer_row<H: VdbeHost>(
+    host: &mut H,
+    ephem: &mut [Option<EphemBt>],
+    src_at: (Option<usize>, i8),
+    dst_at: (Option<usize>, i8),
+    src: &mut BtCursor,
+    dest_is_table: bool,
+    key: i64,
+    rec: &mut Vec<u8>,
+) -> Result<()> {
+    rec.clear();
+    let mut st = btree_in(ephem, host, src_at.0, src_at.1)?.bc_transfer_src_begin(src)?;
+    let mut td = btree_in(ephem, host, dst_at.0, dst_at.1)?.bc_transfer_dest_begin(
+        dest_is_table,
+        key,
+        st.n_payload,
+        st.n_local,
+    )?;
+    let mut res: Result<()> = Ok(());
+    let mut chunk = Vec::new();
+    if let Some(td) = td.as_mut() {
+        loop {
+            chunk.clear();
+            chunk.resize(td.chunk_len(), 0);
+            let step = btree_in(ephem, host, src_at.0, src_at.1)
+                .and_then(|bt| bt.bc_transfer_src_read(&mut st, &mut chunk));
+            if let Err(e) = step {
+                res = Err(e);
+                break;
+            }
+            rec.extend_from_slice(&chunk);
+            match btree_in(ephem, host, dst_at.0, dst_at.1).and_then(|bt| bt.bc_transfer_dest_store(td, &chunk)) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+    } else {
+        // "memcpy(aOut, aIn, nIn)": the payload stays on the page
+        rec.resize(st.n_payload as usize, 0);
+        res = btree_in(ephem, host, src_at.0, src_at.1).and_then(|bt| bt.bc_transfer_src_read(&mut st, rec));
+    }
+    // releasePage(pPageOut); sqlite3PagerUnref(pPageIn);
+    if let Some(td) = td {
+        if let Ok(bt) = btree_in(ephem, host, dst_at.0, dst_at.1) {
+            bt.bc_transfer_dest_finish(td, res.is_ok());
+        }
+    }
+    if let Ok(bt) = btree_in(ephem, host, src_at.0, src_at.1) {
+        bt.bc_transfer_src_finish(&mut st);
+    }
+    res
+}
+
 /// `vdbeIsMatchingIndexKey(pCur, bInt, mask, p, &res)`: `Ok(res)`, 0 for a match.
 fn vdbe_is_matching_index_key<H: VdbeHost>(
     host: &mut H,
@@ -6025,7 +6087,10 @@ impl Vdbe {
                                 let root = bt.create_index()?;
                                 (root, false, key_sort_orders(k))
                             }
-                            None => (bt.create_table()?, true, Vec::new()),
+                            // vdbe.c OP_OpenEphemeral: "If a transient table is required, just use
+                            // the automatically created table with root-page 1 (an
+                            // BLOB_INTKEY table)": pCx->pgnoRoot = SCHEMA_ROOT.
+                            None => (1, true, Vec::new()),
                         };
                         let cur = bt.bc_cursor(root, true, key_info.is_some())?;
                         let x = match self.ephem.iter().position(Option::is_none) {
@@ -6548,20 +6613,34 @@ impl Vdbe {
                 }
 
                 OP_RowCell => {
-                    // rc = sqlite3BtreeTransferRow(pDest->uc.pCursor, pSrc->uc.pCursor, iKey): the
-                    // payload of the source cell (local part and overflow chain). The cell of the
-                    // destination is built by the OP_Insert / OP_IdxInsert with OPFLAG_PREFORMAT
-                    // that follows; its overflow pages are allocated as sqlite3BtreeTransferRow
-                    // allocates them (`nearby` 0), before that insert changes any page.
+                    // rc = sqlite3BtreeTransferRow(pDest->uc.pCursor, pSrc->uc.pCursor, iKey):
+                    // the cell of the destination is built here, its overflow pages allocated
+                    // between the reads of the source's; the OP_Insert / OP_IdxInsert with
+                    // OPFLAG_PREFORMAT that follows stores it.
+                    let key = if op.p3 != 0 { self.a_mem[op.p3 as usize].i } else { 0 };
+                    let dest_is_table = csr!(op.p1).is_table;
+                    let (dst_btx, dst_db) = {
+                        let d = csr!(op.p1);
+                        (d.btx, d.i_db)
+                    };
                     let src = csr!(op.p2);
-                    let bt = btree_of!(src);
                     if !src.cur.is_valid() {
                         return Err(corrupt());
                     }
-                    let n = bt.bc_payload_size(&mut src.cur)? as usize;
-                    self.preformat_cell.clear();
-                    self.preformat_cell.resize(n, 0);
-                    bt.bc_transfer_payload(&mut src.cur, &mut self.preformat_cell)?;
+                    let (src_btx, src_db) = (src.btx, src.i_db);
+                    let mut rec = std::mem::take(&mut self.preformat_cell);
+                    let res = transfer_row(
+                        host,
+                        &mut self.ephem,
+                        (src_btx, src_db),
+                        (dst_btx, dst_db),
+                        &mut src.cur,
+                        dest_is_table,
+                        key,
+                        &mut rec,
+                    );
+                    self.preformat_cell = rec;
+                    res?;
                 }
 
                 OP_VOpen => {

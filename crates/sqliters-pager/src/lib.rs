@@ -5352,40 +5352,75 @@ impl Pager {
         Ok(self.cache.entry_data_mut(slot))
     }
 
-    /// The part of `sqlite3PagerMovepage()` that precedes the move (pager.c:7283-7313): an
-    /// in-memory or temporary database must journal the page it moves from
-    /// (`sqlite3PagerWrite`); a dirty page not yet saved by the latest savepoint goes to the
-    /// sub-journal (`subjournalPageIfRequired`); a clean page of a file database is left
-    /// alone, nothing is written to the rollback journal for it.
-    pub fn movepage_prepare(&mut self, pgno: Pgno) -> Result<()> {
-        if self.uses_temp_file_semantics() {
-            self.mark_page_writable(pgno)?;
-        } else if let Some(slot) = self.cache.slot_of(pgno)
-            && self.cache.flags(slot) & PGHDR_DIRTY != 0
-        {
-            self.mark_page_writable(pgno)?;
+    /// `sqlite3PagerMovepage` (pager.c:7230-7330): the page object of `from` (the caller
+    /// holds a reference on it) gets the page number `to`. The references on it stay valid and
+    /// travel with the object: the caller gives them back under `to`. Page `from` is not in the
+    /// cache afterwards, a later get reads it from the file.
+    pub fn movepage(&mut self, from: Pgno, to: Pgno, is_commit: bool) -> Result<()> {
+        self.release_transient();
+        let Some(mut slot) = self.cache.slot_of(from) else {
+            return Err(SqliteError::corrupt_bkpt(format!("page {from} to move is not referenced")));
+        };
+        // "In order to be able to rollback, an in-memory database must journal the page we are
+        // moving from."
+        let temp = self.uses_temp_file_semantics();
+        if temp {
+            slot = self.mark_page_writable(from)?;
         }
-        Ok(())
-    }
-
-    /// What C's cache holds for page `pgno` right after its content was moved to another page
-    /// number (`sqlite3PagerMovepage`) and the page is fetched again: the image the database
-    /// file (or the WAL) has — the content from before this transaction, or zeroes for a page
-    /// the transaction added. The page stays writable. (A page the transaction has not
-    /// journalled still equals its stored image; with the journal switched off there is no
-    /// pre-image and the content is left as it is.)
-    pub fn restore_stored_image(&mut self, pgno: Pgno) -> Result<()> {
-        self.cache.shadow.clear();
-        let slot = self.mark_page_writable(pgno)?;
-        if self.journal_mode == JournalMode::Off && !self.use_wal() {
-            return Ok(());
+        // "If the page being moved is dirty and has not been saved by the latest savepoint,
+        // then save the current contents of the page into the sub-journal now."
+        if !temp && self.cache.flags(slot) & PGHDR_DIRTY != 0 {
+            slot = self.mark_page_writable(from)?;
         }
-        // (the image the database file or the WAL holds: `readDbPage`; a page past the end
-        // of the file reads as zeroes)
-        if self.file.is_some() {
-            self.read_db_page(slot, pgno)?;
+        // "If the journal needs to be sync()ed before page pPg->pgno can be written to, store
+        // pPg->pgno in local variable needSyncPgno" (not for isCommit)
+        let need_sync_pgno = if self.cache.flags(slot) & PGHDR_NEED_SYNC != 0 && !is_commit {
+            from
         } else {
-            self.cache.entry_data_mut(slot).fill(0);
+            0
+        };
+        *self.cache.flags_mut(slot) &= !PGHDR_NEED_SYNC;
+        // "If the cache contains a page with page-number pgno, remove it from its hash chain."
+        let old_slot = if self.page_lookup(to) { self.cache.slot_of(to) } else { None };
+        if let Some(os) = old_slot {
+            if self.cache.n_ref(os) > 1 {
+                self.page_unref(to);
+                return Err(SqliteError::corrupt_bkpt(format!("page {to} to move onto is in use")));
+            }
+            let old_flags = self.cache.flags(os);
+            *self.cache.flags_mut(slot) |= old_flags & PGHDR_NEED_SYNC;
+            if temp {
+                // "Do not discard pages from an in-memory database since we might need to
+                // rollback later. Just move the page out of the way."
+                let end = self.page_count.max(self.db_size) + 1;
+                self.cache.move_page(os, end);
+            } else {
+                self.cache.drop_page(os);
+            }
+        }
+        let orig = from;
+        self.cache.move_page(slot, to);
+        self.cache.make_dirty(slot);
+        // "For an in-memory database, make sure the original page continues to exist, in case
+        // the transaction needs to roll back."
+        if temp && let Some(os) = old_slot {
+            self.cache.move_page(os, orig);
+            self.cache.release(os);
+        }
+        if need_sync_pgno != 0 {
+            // "loading the page into the pager-cache and setting the PGHDR_NEED_SYNC flag"
+            let s = match self.pager_get(need_sync_pgno, false) {
+                Ok(s) => s,
+                Err(e) => {
+                    if need_sync_pgno <= self.tx_orig_page_count {
+                        self.tx_journaled.clear(need_sync_pgno);
+                    }
+                    return Err(e);
+                }
+            };
+            *self.cache.flags_mut(s) |= PGHDR_NEED_SYNC;
+            self.cache.make_dirty(s);
+            self.cache.release(s);
         }
         Ok(())
     }
@@ -5533,6 +5568,7 @@ impl Pager {
             // already writable, as in allocateBtreePage)
             return Err(SqliteError::new(ErrorCode::Full, "database or disk is full"));
         }
+        let size_before_alloc = self.page_count;
         self.page_count = allocated_pgno;
         self.header.database_size_pages = allocated_pgno;
         // The first page after page 1 is the root of the first table (in every state C can
@@ -5546,7 +5582,13 @@ impl Pager {
         // the image was shortened in this transaction, with the content the file holds: "this
         // causes the pager to load and journal the current page content before overwriting
         // it") and the reference stays with the caller; then `sqlite3PagerWrite`.
-        let slot = self.pager_get(allocated_pgno, !self.image_truncated)?;
+        // (pager.c getPageNormal: "if( !isOpen(pPager->fd) || pPager->dbSize<pgno || noContent )"
+        // the page is zero-filled without a read; `dbSize` still has the size before the
+        // allocation, `sqlite3PagerWrite` raises it later.)
+        self.page_count = size_before_alloc;
+        let got = self.pager_get(allocated_pgno, !self.image_truncated);
+        self.page_count = allocated_pgno;
+        let slot = got?;
         if self.db_size < allocated_pgno {
             self.db_size = allocated_pgno;
         }
@@ -7105,7 +7147,12 @@ impl Pager {
                 // and cuts the cache back to the database size.
                 self.release_transient();
                 if should_replay {
-                    if !replayed {
+                    // sqlite3PagerRollback (pager.c:2519-2543): "if( !isOpen(pPager->jfd) ||
+                    // pPager->eState==PAGER_WRITER_LOCKED )" only pager_end_transaction runs;
+                    // the journal is played back (pager_playback) from WRITER_CACHEMOD on. A
+                    // failed writeJournalHdr leaves the pager in WRITER_LOCKED.
+                    let writer_locked = disk_rollback && !self.journal_started_in_tx;
+                    if !replayed && !writer_locked {
                         // (database file untouched, or a memory database: the cached pages
                         // get their original content back from `jfd` all the same)
                         self.playback_live_main_journal(orig_count, false, false, disk_rollback && self.set_super, None)?;

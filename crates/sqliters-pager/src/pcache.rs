@@ -975,6 +975,38 @@ impl PageCache {
         self.pcache1_remove_from_hash_free(slot);
     }
 
+    /// `sqlite3PcacheMove` (pcache.c:664-685): the page object in `slot` (one or more
+    /// references, content and flags stay with it) gets the page number `new_pgno`. A page
+    /// that already has that number must be unreferenced; it is dropped (`pXPage->nRef++`,
+    /// `sqlite3PcacheDrop`). `pcache1Rekey` re-hashes the entry; a dirty page that needs a
+    /// sync goes to the front of the dirty list.
+    pub(crate) fn move_page(&mut self, slot: u32, new_pgno: Pgno) {
+        if let Some(other) = self.slot_of(new_pgno) {
+            debug_assert_eq!(self.n_ref(other), 0);
+            let oid = self.entries[other as usize].ident;
+            self.idents[oid as usize].n_ref += 1;
+            self.n_ref_sum += 1;
+            self.drop_page(other);
+        }
+        pctr!(
+            self,
+            "TR|pc|move|c={} from={} to={} fl={:x}",
+            self.tr_id,
+            self.entries[slot as usize].pgno,
+            new_pgno,
+            self.entries[slot as usize].flags
+        );
+        let old = self.entries[slot as usize].pgno;
+        self.hash_clear(old);
+        self.entries[slot as usize].pgno = new_pgno;
+        self.hash_set(new_pgno, slot);
+        let fl = self.entries[slot as usize].flags;
+        if fl & PGHDR_DIRTY != 0 && fl & PGHDR_NEED_SYNC != 0 {
+            let id = self.entries[slot as usize].ident;
+            self.dirty_list_front(id);
+        }
+    }
+
     /// `sqlite3PcacheMakeDirty`.
     pub(crate) fn make_dirty(&mut self, slot: u32) {
         let e = &mut self.entries[slot as usize];
