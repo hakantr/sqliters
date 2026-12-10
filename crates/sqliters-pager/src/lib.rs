@@ -7147,7 +7147,12 @@ impl Pager {
                 // and cuts the cache back to the database size.
                 self.release_transient();
                 if should_replay {
-                    if !replayed {
+                    // sqlite3PagerRollback (pager.c:2519-2543): "if( !isOpen(pPager->jfd) ||
+                    // pPager->eState==PAGER_WRITER_LOCKED )" only pager_end_transaction runs;
+                    // the journal is played back (pager_playback) from WRITER_CACHEMOD on. A
+                    // failed writeJournalHdr leaves the pager in WRITER_LOCKED.
+                    let writer_locked = disk_rollback && !self.journal_started_in_tx;
+                    if !replayed && !writer_locked {
                         // (database file untouched, or a memory database: the cached pages
                         // get their original content back from `jfd` all the same)
                         self.playback_live_main_journal(orig_count, false, false, disk_rollback && self.set_super, None)?;
