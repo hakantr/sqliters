@@ -4877,18 +4877,19 @@ fn where_add_indexed_expr(p: &mut Parse, idx: IndexId, i_idx_cur: i32, tab_list:
     }
 }
 
-/// `whereReverseScanOrder(pWInfo)`: set the reverse-scan order mask to one for all tables in
-/// the query with the exception of MATERIALIZED common table expressions that have their own
-/// internal ORDER BY clauses.
+/// `whereReverseScanOrder(pWInfo)` (where.c:6942, trunk bb8de29): set the reverse-scan order
+/// mask to one for all tables in the query except subqueries marked SF_OrderByReqd, such as
+/// the subquery that sqlite3WindowRewrite() creates to sort rows for window functions. The
+/// order of rows from those subqueries must be preserved.
 ///
 /// This implements the PRAGMA reverse_unordered_selects=ON setting. (Also
 /// SQLITE_DBCONFIG_REVERSE_SCANORDER).
 fn where_reverse_scan_order(p: &Parse, w: &mut WhereInfo) {
     for ii in 0..p.src(w.p_tab_list).a.len() {
         let it = &p.src(w.p_tab_list).a[ii];
-        let keep = it.is_cte && p.a_cte_use[it.p_cte_use as usize - 1].e_m10d == M10d_Yes as u8 && it.is_subquery && {
+        let keep = it.is_subquery && {
             let sub = it.p_subq.as_ref().expect("subquery").p_select;
-            p.s(sub).p_order_by.nn()
+            p.s(sub).sel_flags & SF_OrderByReqd != 0
         };
         if !keep {
             w.rev_mask |= 1u64 << ii;
