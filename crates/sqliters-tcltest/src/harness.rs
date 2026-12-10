@@ -313,6 +313,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("randstr", "randstr"),
     ("hexio_read", "hexio_read"),
     ("hexio_write", "hexio_write"),
+    ("fake_big_file", "fake_big_file"),
     ("hexio_get_int", "hexio_get_int"),
     ("hexio_render_int32", "hexio_render_int32"),
     ("hexio_render_int16", "hexio_render_int16"),
@@ -3853,6 +3854,7 @@ fn dispatch_host_builtin(
         "randstr" => cmd_randstr(host, args),
         "hexio_read" => cmd_hexio_read(interp, args),
         "hexio_write" => cmd_hexio_write(interp, args),
+        "fake_big_file" => cmd_fake_big_file(interp, args),
         "hexio_get_int" => {
             let hex = args.first().map_or("0", String::as_str);
             let val = i64::from_str_radix(hex.trim(), 16).unwrap_or(0);
@@ -10960,6 +10962,31 @@ fn cmd_hexio_read(interp: &TclInterp, args: &[String]) -> TclResult<String> {
         let _ = write!(&mut out, "{b:02X}");
     }
     Ok(out)
+}
+
+/// test2.c fake_big_file N FILENAME: writes "Hello, World!\0" (14 bytes) at the N megabyte
+/// point of FILENAME, which makes a sparse file of N MB.
+fn cmd_fake_big_file(interp: &TclInterp, args: &[String]) -> TclResult<String> {
+    use std::os::unix::fs::FileExt;
+    if args.len() != 2 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"fake_big_file N-MEGABYTES FILE\"".to_string(),
+        ));
+    }
+    let Some(n) = parse_tcl_int(&args[0]) else {
+        return Err(TclControl::Error(format!("expected integer but got \"{}\"", args[0])));
+    };
+    let path = interp.resolve_path(&args[1]);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&path)
+        .map_err(|_| TclControl::Error("open failed: SQLITE_CANTOPEN".to_string()))?;
+    let offset = (n.max(0) as u64) * 1024 * 1024;
+    file.write_all_at(b"Hello, World!\0", offset)
+        .map_err(|_| TclControl::Error("write failed: SQLITE_IOERR_WRITE".to_string()))?;
+    Ok(String::new())
 }
 
 fn cmd_hexio_write(interp: &TclInterp, args: &[String]) -> TclResult<String> {
