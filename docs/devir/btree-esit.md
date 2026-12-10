@@ -1490,3 +1490,21 @@ Neden: `PRAGMA automatic_index=ON` önbellekteki SELECT'i süresi doldurur (prag
 ## Doğrulama (37. tur sonu)
 - `r77-d` (533 dosya: fts5/rtree/fts3/vtab/dbstat/swarm/json/pragma/alter/trigger/view/attach/temp/tkt/blob): C, d31 ve r76-c'ye göre kötüleşen yok. fts5aj `r77-d` içinde zaman aşımı (JOBS=3 yükü); tek başına geçti (52/52, 1395 s; r76-c'de 947 s: yük). dbstatus 143/145 r76-c ile aynı; fts3rnd zaman aşımı yükten (d31 zaten fail). İyileşenler: dbpagefault, fts3ao, fts3corrupt4, fts3misc, swarmvtab*, unionvtabfault.
 - Kilit günlükleri: zz_nl3, zz_nl5 C ile aynı; zz_nl7 14 satır fark.
+
+# 38. tur (R81: removal of the write pre-lock)
+
+Dal `paylasim`, başlangıç `dc842d9d`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r81/`, ikililer `a`..`d` (son `d`), koşular `r81-a`..`r81-d` (hedefli liste `hed.lst`, 367 dosya). Tasarım: `docs/tasarim/schema-tek.md` bölüm 10.
+
+## Yapılanlar
+- `34a6e0ae`: `StmtCategory::Write` ön kilidi silindi (`target_write_db_for_stmt`, `prelocked_write`, `prelock_sp`, `cleanup_unstarted_write`, ikinci `refresh/needs_reprepare` geçişi, `program_opens_write_transaction`); ölü `find_index_in_set`, `find_index_including_without_rowid_pk_in_set`, `find_trigger_in_set`, schema.rs `find_index_including_without_rowid_pk`/`without_rowid_pk_as_index`. Ön kilidin (a) sp_depth ile yazma başlatma, (b) deyim günlüğü, (c) çerez/yeniden hazırlama, (d) başarısızlıkta geri alma işleri programın `OP_Transaction`ına (`begin_write_trans` -> `ensure_write_db`, `abort_write_statement`, V2 `c_write_schema_retries`) bırakıldı: bunlar zaten orada vardı, ön kilit onları yineliyordu.
+- `b520ae9d`: ön kilit gidince çıkan iki fark: `DB_ResetWanted`/`sqlite3VdbeSchemaInUse` ve program `btreeMask`lı kira (bkz. schema-tek.md "Bulgu"). İki test C testfixture'a göre düzeltildi (`test_audit2_begin_deferred_cleanup...`, `prepare_v1_vs_v2_schema_change...`).
+- Silinen: yaklaşık 530 satır (lib.rs ~395, db_set.rs ~65, schema.rs ~33). `.schema` ölçütü 201 -> 182.
+
+## Doğrulama
+- `r81-d` (367 dosya): C, d31 ve koord-k7'ye göre kötüleşen yok (e_fts3 5903 r63'ten beri bilinen). İyileşen: fkey1, mallocH, pager1, walroshm, walthread. Kilit günlükleri zz_nl3, zz_nl5 C ile aynı; zz_nl7 14 satır.
+- cargo (`-p sqliters`, hedef listesi): k8 listesine yeni başarısız yok. `interrupted_prepare_invokes_virtual_table_constructor_once` temel `dc842d9d`de de düşüyor (k8 listesinde yok; bu turun değil).
+
+## Kalan
+- Ertelenen şema sıfırlamasının deyim bitince yeniden denenmesi (vdbeaux.c:3605).
+- B listesi: `find_relation_in_set` kullanıcıları (lib.rs ~9113, 11522, 12131, 15371; stmt_class.rs:232) ve `find_*` zinciri artık ön kilide bağlı değil, ama çağrıcıları `SchemaState` aramasına çevrilmeli.
+- Aynı desendeki `IncrementalVacuum` ön kilidi (lib.rs ~14122) dokunulmadı.
