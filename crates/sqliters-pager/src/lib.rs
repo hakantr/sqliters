@@ -5352,6 +5352,22 @@ impl Pager {
         Ok(self.cache.entry_data_mut(slot))
     }
 
+    /// The part of `sqlite3PagerMovepage()` that precedes the move (pager.c:7283-7313): an
+    /// in-memory or temporary database must journal the page it moves from
+    /// (`sqlite3PagerWrite`); a dirty page not yet saved by the latest savepoint goes to the
+    /// sub-journal (`subjournalPageIfRequired`); a clean page of a file database is left
+    /// alone, nothing is written to the rollback journal for it.
+    pub fn movepage_prepare(&mut self, pgno: Pgno) -> Result<()> {
+        if self.uses_temp_file_semantics() {
+            self.mark_page_writable(pgno)?;
+        } else if let Some(slot) = self.cache.slot_of(pgno)
+            && self.cache.flags(slot) & PGHDR_DIRTY != 0
+        {
+            self.mark_page_writable(pgno)?;
+        }
+        Ok(())
+    }
+
     /// What C's cache holds for page `pgno` right after its content was moved to another page
     /// number (`sqlite3PagerMovepage`) and the page is fetched again: the image the database
     /// file (or the WAL) has — the content from before this transaction, or zeroes for a page
