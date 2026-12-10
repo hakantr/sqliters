@@ -1176,8 +1176,8 @@ impl HarnessVfsFile {
                         Ok(r)
                     })
                 }
-                WalShmEvent::Map { region, extend } if simulated => {
-                    let pos = format!("{region} {SHM_CHUNK_SIZE} {}", u8::from(extend));
+                WalShmEvent::Map { region, write_lock } if simulated => {
+                    let pos = format!("{region} {SHM_CHUNK_SIZE} {write_lock}");
                     TestVfsEvent::ShmMap.call(&script, &[&name, &id, &pos]).and_then(|r| {
                         test_vfs_ioerr_fault(&script, TestVfsEvent::ShmMap, ErrorCode::IoErr as i32)?;
                         Ok(r)
