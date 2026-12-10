@@ -490,6 +490,9 @@ pub struct Pager {
 
     /// Transaction-level undo state for atomic rollback
     tx_orig_page_count: Pgno,
+    /// `Pager.dbOrigSize` as the journal header stores it (pager.c:1576): the pager's own size
+    /// (the file's page count read by SharedLock, `pagerPagecount`), not the b-tree's image.
+    tx_orig_db_size: Pgno,
     /// pager.c `Pager.dbFileSize`: pages in the database file; valid in a write transaction
     /// (`sqlite3PagerBegin`, pager.c:6063; grown by pager_write_pagelist, pager.c:4571)
     db_file_size: Pgno,
@@ -871,6 +874,7 @@ impl Pager {
             n_read: 0,
             state: TransactionState::Open,
             tx_orig_page_count: 0,
+            tx_orig_db_size: 0,
             db_file_size: 0,
             tx_orig_header: DatabaseHeader::default(),
             tx_orig_auto_vacuum: AutoVacuumMode::None,
@@ -2677,7 +2681,7 @@ impl Pager {
             hdr[8..12].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
         }
         hdr[12..16].copy_from_slice(&self.journal_nonce.to_be_bytes());
-        hdr[16..20].copy_from_slice(&self.tx_orig_page_count.to_be_bytes());
+        hdr[16..20].copy_from_slice(&self.tx_orig_db_size.to_be_bytes());
         hdr[20..24].copy_from_slice(&self.journal_sector_size.to_be_bytes());
         hdr[24..28].copy_from_slice(&self.header.page_size.to_be_bytes());
         let mut n_write = 0usize;
@@ -4587,6 +4591,9 @@ impl Pager {
         }
 
         self.tx_orig_page_count = self.page_count;
+        // (pager.c:6065-6066 dbOrigSize = dbSize; SharedLock's pagerPagecount set dbSize from the
+        // file, which a SQLITE_FCNTL_CHUNK_SIZE file keeps larger than the image)
+        self.tx_orig_db_size = if self.db_size == 0 { self.page_count } else { self.db_size };
         // "pPager->dbFileSize = pPager->dbSize;" (pager.c:6063)
         self.db_file_size = self.page_count;
         self.tx_orig_header = self.header.clone();
