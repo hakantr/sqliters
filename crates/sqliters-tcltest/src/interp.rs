@@ -5496,7 +5496,7 @@ impl<'scope> TclInterp<'scope> {
         std::thread::Builder::new()
             .name("sqlite-tcl-worker".to_owned())
             .spawn(move || {
-                let host = crate::harness::SqliteTestHost::new_shared_with_roots(
+                let host = crate::harness::SqliteTestHost::new_worker_shared(
                     "sqlthread", sqlite_test_dir, source_roots,
                 );
                 // sqlite3PendingByte is one global of the process (sqliteInt.h): a worker

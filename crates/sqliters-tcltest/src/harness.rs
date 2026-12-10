@@ -2053,6 +2053,27 @@ impl SqliteTestHost {
         sqlite_test_dir: PathBuf,
         source_roots: Vec<PathBuf>,
     ) -> SharedHost {
+        Self::new_shared_inner(file_name, sqlite_test_dir, source_roots, true)
+    }
+
+    /// The host of an `sqlthread spawn` worker. C's VFS list (os.c `vfsList`) is one list for
+    /// the whole process, seeded once by `sqlite3_os_init`: a worker joins the interpreter's
+    /// process and must not reseed it (reseeding empties the list while the other threads open
+    /// databases: `sqlite3_vfs_find(0)==0` is SQLITE_MISUSE, thread3.test).
+    pub(crate) fn new_worker_shared(
+        file_name: &str,
+        sqlite_test_dir: PathBuf,
+        source_roots: Vec<PathBuf>,
+    ) -> SharedHost {
+        Self::new_shared_inner(file_name, sqlite_test_dir, source_roots, false)
+    }
+
+    fn new_shared_inner(
+        file_name: &str,
+        sqlite_test_dir: PathBuf,
+        source_roots: Vec<PathBuf>,
+        seed_vfs: bool,
+    ) -> SharedHost {
         // A SQLITE_TEST build's default VFS returns zeros from xRandomness (os_unix.c
         // unixRandomness), so testfixture's sqlite3_randomness() sequence starts the same in
         // every run; each test file starts from a fresh generator.
@@ -2143,7 +2164,9 @@ impl SqliteTestHost {
             prng_state: 0x1234_5678_9abc_def0,
             result_text_count: Arc::new(AtomicI64::new(0)),
         }));
-        host.borrow().seed_vfs_list();
+        if seed_vfs {
+            host.borrow().seed_vfs_list();
+        }
         host
     }
 
