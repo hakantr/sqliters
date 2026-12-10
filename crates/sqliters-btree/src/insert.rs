@@ -34,13 +34,45 @@ fn corrupt(_why: &'static str) -> SqliteError {
     crate::corrupt_bkpt("database disk image is malformed")
 }
 
+/// The destination side of `sqlite3BtreeTransferRow` while it runs.
+pub struct TransferDest {
+    head: [u8; 24],
+    n_head: usize,
+    /// `nOut`: bytes the next chunk takes.
+    n_out: usize,
+    /// `nRem`.
+    n_rem: usize,
+    local: Vec<u8>,
+    ovfl: Pgno,
+    /// `pPageOut`: the overflow page being filled (a reference is held on it).
+    page_out: Pgno,
+    first: bool,
+    overflow: bool,
+}
+
+impl TransferDest {
+    /// Bytes the next chunk takes (`nOut`).
+    pub fn chunk_len(&self) -> usize {
+        self.n_out
+    }
+}
+
+/// The cell `sqlite3BtreeTransferRow` leaves in `pBt->pTmpSpace` (`nPreformatSize`).
+pub(crate) struct TransferCell {
+    head: [u8; 24],
+    n_head: usize,
+    local: Vec<u8>,
+    ovfl: Pgno,
+    size: usize,
+}
+
 /// A cell as `fillInCell` builds it in `pBt->pTmpSpace`: header (child pointer on interior
 /// pages, payload size, rowid on table leaves), the local part of the payload and the number
 /// of the first overflow page.
 pub(crate) struct NewCell<'a> {
     head: [u8; 24],
     n_head: usize,
-    local: &'a [u8],
+    local: std::borrow::Cow<'a, [u8]>,
     /// Zero bytes after `local` (`nZero` reaching into the local part).
     local_zero: usize,
     /// First overflow page, 0 when the whole payload is local.
@@ -55,7 +87,7 @@ impl NewCell<'_> {
     fn write(&self, dst: &mut [u8]) {
         dst[..self.n_head].copy_from_slice(&self.head[..self.n_head]);
         let mut p = self.n_head;
-        dst[p..p + self.local.len()].copy_from_slice(self.local);
+        dst[p..p + self.local.len()].copy_from_slice(&self.local);
         p += self.local.len();
         dst[p..p + self.local_zero].fill(0);
         p += self.local_zero;
@@ -347,6 +379,19 @@ impl BtShared {
         rowid: i64,
         payload: &'a [u8],
     ) -> Result<NewCell<'a>> {
+        // `BTREE_PREFORMAT`: the cell `sqlite3BtreeTransferRow` left in `pBt->pTmpSpace`
+        if self.preformat
+            && let Some(tc) = self.transfer_cell.take()
+        {
+            return Ok(NewCell {
+                head: tc.head,
+                n_head: tc.n_head,
+                local: std::borrow::Cow::Owned(tc.local),
+                local_zero: 0,
+                ovfl: tc.ovfl,
+                size: tc.size,
+            });
+        }
         let usable = self.pager.usable_size();
         let n_payload = u32::try_from(payload.len() + self.pay_zero)
             .map_err(|_| SqliteError::new(ErrorCode::TooBig, "row payload exceeds 4GiB"))?;
@@ -378,7 +423,7 @@ impl BtShared {
             return Ok(NewCell {
                 head,
                 n_head: n,
-                local: payload,
+                local: std::borrow::Cow::Borrowed(payload),
                 local_zero: self.pay_zero,
                 ovfl: 0,
                 size: (n + n_local).max(4),
@@ -391,7 +436,7 @@ impl BtShared {
         Ok(NewCell {
             head,
             n_head: n,
-            local: &payload[..local_data],
+            local: std::borrow::Cow::Borrowed(&payload[..local_data]),
             local_zero,
             ovfl: first,
             size: n + n_local + 4,
@@ -1776,6 +1821,102 @@ impl BtShared {
             }
             self.bc_descend(&mut ac.cur, n_cell, child)?;
         }
+    }
+
+    /// The destination half of `sqlite3BtreeTransferRow` (btree.c:9814-9899), start. `is_table`:
+    /// `pDest->pKeyInfo==0`, `key`: `iKey`. Returns `None` when the whole payload stays on
+    /// the page (`nIn==nRem && nIn<pDest->pPage->maxLocal`): the caller then only copies the
+    /// payload and the insert builds the cell.
+    pub fn bc_transfer_dest_begin(
+        &mut self,
+        is_table: bool,
+        key: i64,
+        n_payload: u32,
+        n_local_src: u32,
+    ) -> Result<Option<TransferDest>> {
+        let usable = self.pager.usable_size();
+        let k = PgKind::decode(if is_table { 0x0d } else { 0x0a }, usable)?;
+        if n_local_src == n_payload && n_payload < k.max_local {
+            return Ok(None);
+        }
+        let mut head = [0u8; 24];
+        let mut n = put_varint(&mut head, u64::from(n_payload));
+        if is_table {
+            n += put_varint(&mut head[n..], key as u64);
+        }
+        let n_out = local_len(&k, usable, n_payload);
+        Ok(Some(TransferDest {
+            head,
+            n_head: n,
+            n_out: n_out as usize,
+            n_rem: n_payload as usize,
+            local: Vec::new(),
+            ovfl: 0,
+            page_out: 0,
+            first: true,
+            overflow: n_out < n_payload,
+        }))
+    }
+
+    /// One pass of the outer loop of `sqlite3BtreeTransferRow` on the destination side, after
+    /// the source has delivered `chunk` (`td.n_out` bytes): the chunk goes to the local part of
+    /// the cell or to the overflow page being filled, and a new overflow page is allocated
+    /// when payload remains. Returns whether more payload is to come.
+    pub fn bc_transfer_dest_store(&mut self, td: &mut TransferDest, chunk: &[u8]) -> Result<bool> {
+        // "nRem -= nOut;"
+        td.n_rem -= td.n_out;
+        if td.page_out == 0 {
+            td.local.extend_from_slice(chunk);
+        } else {
+            let d = self.pager.write_page(td.page_out)?;
+            d[4..4 + chunk.len()].copy_from_slice(chunk);
+        }
+        if td.n_rem > 0 && td.overflow {
+            // "rc = allocateBtreePage(pBt, &pNew, &pgnoNew, 0, 0); put4byte(pPgnoOut, pgnoNew);"
+            let pgno_new = self.allocate_btree_page(AllocMode::Near(0))?;
+            let linked = (|| -> Result<()> {
+                if td.page_out == 0 {
+                    td.ovfl = pgno_new;
+                } else {
+                    self.pager.write_page(td.page_out)?[..4].copy_from_slice(&pgno_new.to_be_bytes());
+                }
+                // "if( ISAUTOVACUUM(pBt) && pPageOut ) ptrmapPut(pBt, pgnoNew, PTRMAP_OVERFLOW2, pPageOut->pgno, &rc);"
+                if self.is_auto_vacuum() && td.page_out != 0 {
+                    self.ptrmap_put(pgno_new, PtrmapType::Overflow2, td.page_out)?;
+                }
+                Ok(())
+            })();
+            // "releasePage(pPageOut); pPageOut = pNew;"
+            if td.page_out != 0 {
+                self.unpin(td.page_out);
+            }
+            td.page_out = pgno_new;
+            linked?;
+            // "put4byte(pPgnoOut, 0); nOut = MIN(pBt->usableSize - 4, nRem);"
+            self.pager.write_page(pgno_new)?[..4].fill(0);
+            td.n_out = (self.pager.usable_size() as usize - 4).min(td.n_rem);
+        }
+        td.first = false;
+        Ok(td.n_rem > 0)
+    }
+
+    /// The end of `sqlite3BtreeTransferRow` on the destination side: "releasePage(pPageOut)",
+    /// and with `ok` the cell is left for the `BTREE_PREFORMAT` insert that follows.
+    pub fn bc_transfer_dest_finish(&mut self, td: TransferDest, ok: bool) {
+        if td.page_out != 0 {
+            self.unpin(td.page_out);
+        }
+        self.transfer_cell = if ok && td.overflow {
+            Some(TransferCell {
+                head: td.head,
+                n_head: td.n_head,
+                size: td.n_head + td.local.len() + 4,
+                local: td.local,
+                ovfl: td.ovfl,
+            })
+        } else {
+            None
+        };
     }
 
     /// `OP_SeekEnd` + `OP_IdxInsert` with `OPFLAG_USESEEKRESULT` on an index cursor: `record`

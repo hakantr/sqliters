@@ -127,7 +127,8 @@ pub use cursor::{
     BTCURSOR_MAX_DEPTH, BtreeCursorState, CursorId, CursorKind, CursorPagePos, CursorStack,
     SavedCursorKey, SkipNext,
 };
-pub use insert::AppendCursor;
+pub use insert::{AppendCursor, TransferDest};
+pub use btcursor::TransferSrc;
 pub use integrity::IntegrityReport;
 pub use page::{
     BtreePageType, IndexInteriorCell, IndexLeafCell, ParsedPage, PayloadBounds, RawIndexCell,
@@ -256,10 +257,8 @@ pub struct BtShared {
     /// The insert being run stores a cell prepared by `sqlite3BtreeTransferRow`
     /// (`BTREE_PREFORMAT`): its overflow pages are allocated with `nearby = 0`.
     preformat: bool,
-    /// `sqlite3BtreeTransferRow` is reading the source row: its overflow pages come from the
-    /// page cache (`sqlite3PagerGet(.., PAGER_GET_READONLY)`, btree.c:9893), never the direct
-    /// read of `accessPayload` (btree.c:5296).
-    transfer_read: bool,
+    /// The cell `sqlite3BtreeTransferRow` left in `pBt->pTmpSpace` for the insert that follows.
+    transfer_cell: Option<insert::TransferCell>,
     /// `BtreePayload.nZero` of the insert being run (`sqlite3BtreeInsert`): the payload is
     /// the data followed by this many zero bytes, which no caller buffer holds.
     pay_zero: usize,
@@ -1117,7 +1116,7 @@ impl BtShared {
             in_place_rows: Vec::new(),
             in_place_serial: 0,
             preformat: false,
-            transfer_read: false,
+            transfer_cell: None,
             pay_zero: 0,
             has_content: None,
         }
@@ -3557,6 +3556,9 @@ impl BtShared {
             (kind, n_cell, n_free, off, info, ovfl)
         };
         let _ = off;
+        // btree.c:10037 "rc = sqlite3PagerWrite(pPage->pDbPage);" comes before
+        // "BTREE_CLEAR_CELL(rc, pPage, pCell, info);" (which frees the overflow pages)
+        self.pager.write_page(pgno)?;
         if info.n_local != info.n_payload {
             let ovfl_page_size = usable as u32 - 4;
             let n_ovfl = (info.n_payload - info.n_local).div_ceil(ovfl_page_size);
@@ -5480,7 +5482,9 @@ impl BtShared {
         }
         let leaf = cur.page();
 
-        // Make the page writable, free the overflow pages of the entry, drop the cell.
+        // Make the page writable, free the overflow pages of the entry, drop the cell
+        // (btree.c:10037: the page is written before the cell is cleared).
+        self.pager.write_page(page)?;
         if info.n_local != info.n_payload {
             let ovfl_page_size = usable as u32 - 4;
             let n_ovfl = (info.n_payload - info.n_local).div_ceil(ovfl_page_size);
