@@ -1935,7 +1935,8 @@ fn fix_select(p: &mut Parse, sel: SelectId, i_db: i32) -> bool {
 /// statement names is not the one of the row, "corruptSchema() will supply the error") or the
 /// syntax error. `None` if the text parses without an error.
 pub fn sqlite3_init_row_error(sql: &str, ty: &str, name: &str, tbl_name: &str) -> Option<String> {
-    let mut p = Parse::new(Db::new(&NoHost), sql);
+    let host = NoHost::default();
+    let mut p = Parse::new(Db::new(&host), sql);
     p.a_schema.push(SchemaState::default());
     p.db.init_busy = true;
     p.init_i_db = 0;

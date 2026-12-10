@@ -332,11 +332,19 @@ pub(crate) fn registration_replaces_definition(
 }
 
 /// The function catalog used when the legacy compiler needs C's function flags.
-pub(crate) struct FunctionHost<'a>(pub &'a FunctionRegistry);
+pub(crate) struct FunctionHost<'a>(pub &'a FunctionRegistry, pub sqliters_codegen::sqliteint::LentSchemaSlot);
 
 impl Host for FunctionHost<'_> {
     fn find_collation(&self, _name: &str) -> Option<String> {
         None
+    fn lend_schema_cache(&self, cache: Box<sqliters_codegen::sqliteint::SchemaCache>) {
+        self.1.lend(cache);
+    }
+
+    fn take_lent_schema_cache(&self) -> Option<Box<sqliters_codegen::sqliteint::SchemaCache>> {
+        self.1.take()
+    }
+
     }
 
     fn deleted_user_arities(&self, name: &str) -> Vec<i16> {
@@ -836,11 +844,11 @@ impl Host for CgenHost<'_> {
     }
 
     fn deleted_user_arities(&self, name: &str) -> Vec<i16> {
-        FunctionHost(&self.functions()).deleted_user_arities(name)
+        FunctionHost(&self.functions(), Default::default()).deleted_user_arities(name)
     }
 
     fn user_functions(&self, name: &str) -> Vec<Arc<FuncDef>> {
-        FunctionHost(&self.functions()).user_functions(name)
+        FunctionHost(&self.functions(), Default::default()).user_functions(name)
     }
 
     fn find_collation(&self, name: &str) -> Option<String> {

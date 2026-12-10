@@ -1409,12 +1409,12 @@ pub trait Host {
     /// The schema objects a prepare in progress lends to the statements that prepare inside
     /// it ([`Parse::with_schema_lent`]): C's `db->aDb[].pSchema` is one object for the outer
     /// and the nested prepare alike.
-    fn lend_schema_cache(&self, _cache: Box<SchemaCache>) {}
+    /// A host must keep what it is lent until [`Host::take_lent_schema_cache`] asks for it:
+    /// [`Parse::lend_schema_back`] relies on getting the objects back.
+    fn lend_schema_cache(&self, cache: Box<SchemaCache>);
     /// What [`Host::lend_schema_cache`] lent, or what a nested prepare gave back; `None` when
     /// there is none (a nested prepare holds it).
-    fn take_lent_schema_cache(&self) -> Option<Box<SchemaCache>> {
-        None
-    }
+    fn take_lent_schema_cache(&self) -> Option<Box<SchemaCache>>;
     /// `sqlite3InitCallback()` ran for a schema row (prepare.c:104: the connection's
     /// `DBFLAG_EncodingFixed` is set at the first row, a load that fails later included).
     fn note_init_callback(&self) {}
@@ -1475,13 +1475,32 @@ pub trait Host {
 }
 
 /// A [`Host`] with no application-defined functions or collations.
-pub struct NoHost;
+#[derive(Default)]
+pub struct NoHost(LentSchemaSlot);
 impl Host for NoHost {
     fn user_functions(&self, _name: &str) -> Vec<Arc<FuncDef>> {
         Vec::new()
     }
+/// The place a [`Host`] keeps the schema objects a prepare lends to its nested prepares.
+#[derive(Default)]
+pub struct LentSchemaSlot(std::cell::RefCell<Option<Box<SchemaCache>>>);
+impl LentSchemaSlot {
+    pub fn lend(&self, cache: Box<SchemaCache>) {
+        *self.0.borrow_mut() = Some(cache);
+    }
+    pub fn take(&self) -> Option<Box<SchemaCache>> {
+        self.0.borrow_mut().take()
+    }
+}
+
     fn find_collation(&self, _name: &str) -> Option<String> {
         None
+    }
+    fn lend_schema_cache(&self, cache: Box<SchemaCache>) {
+        self.0.lend(cache);
+    }
+    fn take_lent_schema_cache(&self) -> Option<Box<SchemaCache>> {
+        self.0.take()
     }
 }
 

@@ -11,9 +11,16 @@ use crate::consts::SQLITE_ForeignKeys;
 use crate::sqliteint::*;
 use crate::PrepareResult;
 
-struct DmlHost;
+#[derive(Default)]
+struct DmlHost(crate::sqliteint::LentSchemaSlot);
 
 impl Host for DmlHost {
+    fn lend_schema_cache(&self, cache: Box<crate::sqliteint::SchemaCache>) {
+        self.0.lend(cache);
+    }
+    fn take_lent_schema_cache(&self) -> Option<Box<crate::sqliteint::SchemaCache>> {
+        self.0.take()
+    }
     fn user_functions(&self, _name: &str) -> Vec<Arc<FuncDef>> {
         Vec::new()
     }
@@ -44,7 +51,7 @@ impl Host for DmlHost {
 }
 
 fn check(sql: &str, foreign_keys: bool, want: &[&str]) {
-    let host = DmlHost;
+    let host = DmlHost::default();
     let mut db = Db::new(&host);
     db.a_db = vec![
         DbInfo { z_db_s_name: "main".into(), has_bt: true, file_format: 4, schema_cookie: 5, ..DbInfo::default() },

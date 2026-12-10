@@ -1334,7 +1334,7 @@ impl WriteHost<'_, '_> {
     /// with a program of C's generator (as `sqlite3_exec()` runs the query of
     /// `sqlite3InitOne()` / `OP_ParseSchema`).
     fn read_schema_table(&mut self, z_sql: &str) -> Result<Vec<sqliters_codegen::build_tab::SchemaRow>> {
-        let no_host = sqliters_codegen::NoHost;
+        let no_host = sqliters_codegen::NoHost::default();
         let mut db = sqliters_codegen::Db::new(&no_host);
         db.enc = match self.encoding {
             TextEncoding::Utf8 => 1,
@@ -2607,7 +2607,7 @@ impl VdbeHost for WriteHost<'_, '_> {
         };
         // vdbe.c:7468 sqlite3MPrintf(db, "SELECT*FROM\"%w\".%s WHERE %s ORDER BY rowid", zDbSName, zSchema, p4.z)
         let z_sql = self.schema_select_sql(&db_name, Some(where_sql))?;
-        let no_host = sqliters_codegen::NoHost;
+        let no_host = sqliters_codegen::NoHost::default();
         let mut db = sqliters_codegen::Db::new(&no_host);
         db.enc = match self.encoding {
             TextEncoding::Utf8 => 1,

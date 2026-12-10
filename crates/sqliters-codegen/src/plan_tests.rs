@@ -17,9 +17,16 @@ use crate::build_tab::SchemaRow;
 use crate::{Db, DbInfo, Host, PrepareResult};
 
 /// The schema above as the core hands it over: the rows of `sqlite_schema`.
-struct TestHost;
+#[derive(Default)]
+struct TestHost(crate::sqliteint::LentSchemaSlot);
 
 impl Host for TestHost {
+    fn lend_schema_cache(&self, cache: Box<crate::sqliteint::SchemaCache>) {
+        self.0.lend(cache);
+    }
+    fn take_lent_schema_cache(&self) -> Option<Box<crate::sqliteint::SchemaCache>> {
+        self.0.take()
+    }
     fn user_functions(&self, _name: &str) -> Vec<Arc<FuncDef>> {
         Vec::new()
     }
@@ -62,7 +69,7 @@ fn db(host: &TestHost) -> Db<'_> {
 /// The statement compiles to exactly C's listing (`EXPLAIN`: `addr|opcode|p1|p2|p3|p4|p5|`) or
 /// query plan (`EXPLAIN QUERY PLAN`: `id|parent|notused|detail`).
 fn check(sql: &str, want: &[&str]) {
-    let host = TestHost;
+    let host = TestHost::default();
     let prog = match crate::prepare(db(&host), sql) {
         PrepareResult::Program(prog) => prog,
         other => panic!("not compiled: {sql}: {other:?}"),
@@ -89,7 +96,7 @@ fn check(sql: &str, want: &[&str]) {
 
 /// The planner's term / loop / path dump is exactly the dump of the instrumented C library.
 fn check_where_dump(sql: &str, want: &[&str]) {
-    let host = TestHost;
+    let host = TestHost::default();
     let (r, _, dump) = crate::prepare_with_where_dump(db(&host), sql);
     assert!(matches!(r, PrepareResult::Program(_)), "{sql}");
     assert_eq!(dump, want, "{sql}");
@@ -509,7 +516,7 @@ fn planner_dump_of_a_join() {
 /// What is still not ported is reported, never approximated.
 #[test]
 fn unsupported_in_v3() {
-    let host = TestHost;
+    let host = TestHost::default();
     // (V4b: table-valued functions are ported - see vtab_tests.rs; V5: DML is ported; V6: the
     // DDL statement kinds are ported, PRAGMA is not)
     for sql in ["pragma page_size"] {
@@ -797,7 +804,7 @@ fn window_aggregate_listing() {
 /// rewrite: four nested sub-queries) are exactly those of the instrumented C library.
 #[test]
 fn window_objects_dump() {
-    let host = TestHost;
+    let host = TestHost::default();
     let sql = "EXPLAIN SELECT b, rank() OVER (PARTITION BY c ORDER BY b ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE TIES), max(a) OVER (PARTITION BY c ORDER BY b ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE TIES), lag(d, 2) OVER win, nth_value(d, 2) OVER win FROM t WINDOW win AS (ORDER BY a RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING)";
     let (r, _, dump) = crate::prepare_with_where_dump(db(&host), sql);
     assert!(matches!(r, PrepareResult::Program(_)), "{sql}");

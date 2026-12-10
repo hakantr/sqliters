@@ -9565,7 +9565,7 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
                 apply_all_pragma_pager_flags(inner);
             }
             PrepareEffect::Flags { flags, reset_deferred, reset_schema } => {
-                let defaults = sqliters_codegen::Db::new(&sqliters_codegen::NoHost).flags;
+                let defaults = sqliters_codegen::Db::new(&sqliters_codegen::NoHost::default()).flags;
                 let mask = sqliters_codegen::pragma::flag_masks().fold(0, |a, b| a | b);
                 inner.db_set.set_c_pragma_flags_at_prepare(flags ^ defaults, mask);
                 inner.foreign_keys = flags & SQLITE_ForeignKeys != 0;
