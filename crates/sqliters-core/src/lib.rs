@@ -3873,6 +3873,10 @@ impl ConnectionInner {
         }
         if schema_changed {
             self.schema_changed_in_tx = false;
+            // main.c:1548-1550 sqlite3RollbackAll: "if( schemaChange ){
+            // sqlite3ExpirePreparedStatements(db, 0); sqlite3ResetAllSchemasOfConnection(db); }";
+            // the statements that run on (vdbe.c:4584 OP_OpenRead) then abort with ABORT_ROLLBACK
+            self.db_set.c_expire_all();
             self.restore_schemas_snapshot(&snap.schemas_before);
             for slot in self.db_set.slots_mut() {
                 if let Some(ref mut bt) = slot.btree
