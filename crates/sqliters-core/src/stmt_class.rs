@@ -25,7 +25,6 @@ pub(crate) enum StmtCategory {
     /// `INSERT`, `UPDATE`, `DELETE`, DDL, `REINDEX`, and header-writing `PRAGMA`s
     Write,
     /// Streaming `PRAGMA [schema.]incremental_vacuum[(N)]`
-    IncrementalVacuum,
     /// `VACUUM [schema] [INTO expr]`
     Vacuum,
 }
@@ -50,22 +49,6 @@ pub(crate) fn stmt_requires_schema(stmt: &Stmt) -> bool {
     }
 }
 
-/// Parses `PRAGMA incremental_vacuum[(N) | = N]` matching `sqlite3GetInt32` in `pragma.c:856-859`:
-/// omitted, non-integer, out-of-`i32`-range, or `<= 0` all map to `i32::MAX as u32` (`0x7fff_ffff`).
-pub(crate) fn parse_incremental_vacuum_limit(value: Option<&PragmaValue>) -> u32 {
-    let Some(pv) = value else {
-        return i32::MAX as u32;
-    };
-    let parsed_i32: Option<i32> = match pv {
-        PragmaValue::Integer(i) => i32::try_from(*i).ok(),
-        PragmaValue::Ident(s) | PragmaValue::String(s) => s.trim().parse::<i32>().ok(),
-    };
-    match parsed_i32 {
-        Some(n) if n > 0 => n as u32,
-        _ => i32::MAX as u32,
-    }
-}
-
 /// Classifies `stmt` into its execution lease category.
 pub(crate) fn classify_stmt_category(stmt: &Stmt) -> StmtCategory {
     match stmt {
@@ -83,7 +66,8 @@ pub(crate) fn classify_stmt_category(stmt: &Stmt) -> StmtCategory {
             | "FREELIST_COUNT" | "FOREIGN_KEY_LIST" | "FOREIGN_KEY_CHECK" | "TABLE_INFO"
             | "TABLE_XINFO" | "INDEX_LIST" | "INDEX_INFO" | "INDEX_XINFO" | "DATA_VERSION"
             | "TABLE_LIST" => StmtCategory::Read,
-            "INCREMENTAL_VACUUM" => StmtCategory::IncrementalVacuum,
+            // pragma.c:861: the program begins a write operation (OP_Transaction) and steps OP_IncrVacuum
+            "INCREMENTAL_VACUUM" => StmtCategory::Write,
             "USER_VERSION" | "APPLICATION_ID" | "DEFAULT_CACHE_SIZE" | "SCHEMA_VERSION" => {
                 if value.is_some() {
                     StmtCategory::Write

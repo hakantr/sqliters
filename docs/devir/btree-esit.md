@@ -1490,3 +1490,67 @@ Neden: `PRAGMA automatic_index=ON` önbellekteki SELECT'i süresi doldurur (prag
 ## Doğrulama (37. tur sonu)
 - `r77-d` (533 dosya: fts5/rtree/fts3/vtab/dbstat/swarm/json/pragma/alter/trigger/view/attach/temp/tkt/blob): C, d31 ve r76-c'ye göre kötüleşen yok. fts5aj `r77-d` içinde zaman aşımı (JOBS=3 yükü); tek başına geçti (52/52, 1395 s; r76-c'de 947 s: yük). dbstatus 143/145 r76-c ile aynı; fts3rnd zaman aşımı yükten (d31 zaten fail). İyileşenler: dbpagefault, fts3ao, fts3corrupt4, fts3misc, swarmvtab*, unionvtabfault.
 - Kilit günlükleri: zz_nl3, zz_nl5 C ile aynı; zz_nl7 14 satır fark.
+
+# 38. tur (R81: removal of the write pre-lock)
+
+Dal `paylasim`, başlangıç `dc842d9d`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r81/`, ikililer `a`..`d` (son `d`), koşular `r81-a`..`r81-d` (hedefli liste `hed.lst`, 367 dosya). Tasarım: `docs/tasarim/schema-tek.md` bölüm 10.
+
+## Yapılanlar
+- `34a6e0ae`: `StmtCategory::Write` ön kilidi silindi (`target_write_db_for_stmt`, `prelocked_write`, `prelock_sp`, `cleanup_unstarted_write`, ikinci `refresh/needs_reprepare` geçişi, `program_opens_write_transaction`); ölü `find_index_in_set`, `find_index_including_without_rowid_pk_in_set`, `find_trigger_in_set`, schema.rs `find_index_including_without_rowid_pk`/`without_rowid_pk_as_index`. Ön kilidin (a) sp_depth ile yazma başlatma, (b) deyim günlüğü, (c) çerez/yeniden hazırlama, (d) başarısızlıkta geri alma işleri programın `OP_Transaction`ına (`begin_write_trans` -> `ensure_write_db`, `abort_write_statement`, V2 `c_write_schema_retries`) bırakıldı: bunlar zaten orada vardı, ön kilit onları yineliyordu.
+- `b520ae9d`: ön kilit gidince çıkan iki fark: `DB_ResetWanted`/`sqlite3VdbeSchemaInUse` ve program `btreeMask`lı kira (bkz. schema-tek.md "Bulgu"). İki test C testfixture'a göre düzeltildi (`test_audit2_begin_deferred_cleanup...`, `prepare_v1_vs_v2_schema_change...`).
+- Silinen: yaklaşık 530 satır (lib.rs ~395, db_set.rs ~65, schema.rs ~33). `.schema` ölçütü 201 -> 182.
+
+## Doğrulama
+- `r81-d` (367 dosya): C, d31 ve koord-k7'ye göre kötüleşen yok (e_fts3 5903 r63'ten beri bilinen). İyileşen: fkey1, mallocH, pager1, walroshm, walthread. Kilit günlükleri zz_nl3, zz_nl5 C ile aynı; zz_nl7 14 satır.
+- cargo (`-p sqliters`, hedef listesi): k8 listesine yeni başarısız yok. `interrupted_prepare_invokes_virtual_table_constructor_once` temel `dc842d9d`de de düşüyor (k8 listesinde yok; bu turun değil).
+
+## Kalan
+- Ertelenen şema sıfırlamasının deyim bitince yeniden denenmesi (vdbeaux.c:3605).
+- B listesi: `find_relation_in_set` kullanıcıları (lib.rs ~9113, 11522, 12131, 15371; stmt_class.rs:232) ve `find_*` zinciri artık ön kilide bağlı değil, ama çağrıcıları `SchemaState` aramasına çevrilmeli.
+- Aynı desendeki `IncrementalVacuum` ön kilidi (lib.rs ~14122) dokunulmadı.
+
+# 39. tur (R83: R77/R81 remainders)
+
+Dal `paylasim`, başlangıç `91064d1f`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r83/`, ikililer `b` (75cc73c5 sonrası + ertelenmiş sıfırlama), `c` (HEAD), koşular `r83-a`, `r83-b` (hedefli liste `hed2.lst`, 370 dosya). Tasarım: `docs/tasarim/schema-tek.md` bölüm 11.
+
+## Yapılanlar
+- `5510116d`: `interrupted_prepare_invokes_virtual_table_constructor_once` gerilemesi. Kaynak `41a57e47` (R77, bisect: dfa554f9 geçer). `ensure_vtab_connected` iç içe şema yüklemesiyle tablo arıyordu; kesilmiş hazırlıkta dış `Parse` şemayı tuttuğu için iç kapsam yeniden okuyup kesintiye çarpıyordu. Düzeltme: `ensure_vtab_connected_found`, generator'ın `Table`ı (vtab.c:698 sqlite3VtabCallConnect, :1302 sqlite3VtabEponymousTableInit) taşınır. Test değişmedi.
+- `3b6c5337`: `PRAGMA incremental_vacuum` ikinci yürütücüsü silindi (~340 satır); program Write kategorisinde (pragma.c:873, vdbe.c:8512).
+- `2dd6d0a8`: `compute_op_transaction_db_mask` INSERT tahmini silindi (btreeMask, vdbeaux.c:2074).
+- `c56f0851`: ertelenmiş şema sıfırlaması deyim bitince yeniden denenir (vdbeaux.c:3604).
+- B listesi kararları: schema-tek.md §11 (çoğu "kaldı": tanı sırası taklitleri ve `PreparedReadSchema` ön denetimi; atıflar ön değerlendirme).
+- `.schema` ölçütü 182 (değişmedi; silinenler `find_relation_in_set` yanındaydı).
+
+## Doğrulama
+- `r83-a` (b ikilisi, 370 dosya): C, k8 ve d31'e göre kötüleşen yok (C'den farklı olanların hepsi k8 ile aynı sonuçta; e_fts3 5903 bilinen). İyileşenler (r81-d'ye göre): capi3c, e_expr, tkt-f777251dc7a; interrupt/interrupt2/reprepare geçiyor.
+- Kilit günlükleri: zz_nl3 ve zz_nl5 C ile aynı; zz_nl7 14 satır.
+- cargo (`-p sqliters -p sqliters-core`, `--tests`): k8 listesine göre yeni ad: `private_temporary_attachment_does_not_advance_named_wal_entry` (v6b_locking_mode_prepare). Bu tur değil: `91064d1f` temelinde de düşüyor (R79/R80/R81 kaynaklı; ayrı iş). `interrupted_prepare...` geçiyor.
+
+## Kalan
+1. `private_temporary_attachment_does_not_advance_named_wal_entry` (temelden gelen; `PRAGMA journal_mode=wal` iken geçici ek veritabanının kipi "wal" oluyor, C "off" tutar).
+2. İç içe hazırlıkta şema paylaşımı (§9 üç engel): bu turda dokunulmadı; gerilemenin kök nedeni de bu.
+3. B listesi: PreparedReadSchema ön denetimleri, `column_decltype`, `check_pragma_runs_once` (`&ConnectionInner` ile uyuşmaz), `vdbe_host.rs:187`.
+4. Ertelenmiş sıfırlama için doğrudan bir test yok (üretmesi zor).
+
+# 40. tur (R85: stale statement at OP_Transaction, nested prepare sharing)
+
+Dal `paylasim`, başlangıç `9d72a9ce`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r85/` (ikililer `bin0` taban .. `bin10` son, koşu `r85-b`, hedefli liste `hed.lst` = R83'ün 370 dosyası + misc7). Tasarım: `docs/tasarim/schema-tek.md` bölüm 12.
+
+## Yapılanlar
+- `c3aa9d01`: eskimiş deyimin C sırası. Ön denetimler silindi (`needs_reprepare`'in çerez/üretim karşılaştırması, `PreparedReadSchema(s)`, `compiled_slot_cookies`, `slot_cookies_changed*`, `has_detached_slot`, adım öncesi `refresh_open_tx_schemas_as_current`, `walk_select_level`); makinenin SQLITE_SCHEMA kolu C'nin sırasını izler (halt, reprepare, yeni işlemle yeniden çalıştır). Modül deyimi (xConnect/xBestIndex) halt'ta kendi başlattığı okuma işlemini bitirir (`run_module_program`). Echo test modülü test8.c gibi (bkz. bölüm 12).
+- Ölçüm: CREATE TABLE sonrası ilk `SELECT * FROM sqlite_master` 4 -> 8 G/Ç (C 8); misc7-12 10 -> 22 G/Ç (C 22); misc7 1092 -> 1128 (C 1128).
+
+## Kalan
+1. İç içe hazırlıkta şema paylaşımı (§9 üç engel) bu turda yapılmadı; ayrıntılı çözümleme bölüm 12'de.
+2. B listesi (§11 "kaldı" satırları): `column_decltype`, `check_pragma_runs_once`, tanı sırası taklitleri.
+3. ROLLBACK G/Ç sayısı (port 8, C 12) `trunk-denetim` dalında (8d0f686e) düzeltildi; bu dala gelince kapanır.
+4. Bağlantılar arası eskimiş şemada reprepare, C'de ayrı bir okuma işleminde şemayı yükler (port: bulan işlemde); `zz_cnt2`'de fark yok ama G/Ç sayısı 4 eksik olabilir.
+
+## 40. tur sonuçları (R85)
+- Commit'ler: `c3aa9d01` (eskimiş deyim C sırası, echo test modülü test8.c), `b6c669c3` (cherry-pick `d4235e97`, SQLITERS_TEST_NAMES; trunk-denetim'deki aynı yama), bu belge commit'leri, ve `db_config` bayrak değişiminde `c_expire_all` (main.c:1041) / ATTACH'ın deyim süresi doldurmaması / reprepare sayacının bir kez sayılması.
+- Hedefli koşu `r85-c` (371 dosya, bin11): C, d31 ve k8'e göre kötüleşen yok. k8'e göre iyileşen: capi3c, e_expr, interrupt2, tkt-f777251dc7a, tkt-fc62af4523, ioerr (10878 -> 10928; C 10884), misc7 (1092 -> 1128; C 1197), savepoint4 (3440 -> 3728; C 3402). capi3 242/248 ve diğer bilinen farklar k8 ile aynı.
+- Kilit günlükleri: zz_nl3, zz_nl5 C ile aynı; zz_nl7 farkı 22 satır, ana dal temeliyle (bin0) aynı.
+- cargo: `-p sqliters` v6b_/phase1_/phase2_/phase6_/sqlite_test_suite: k9 listesine göre yeni başarısız yok; `interrupted_prepare_invokes_virtual_table_constructor_once` geçiyor. `-p sqliters-core --lib` tek başına rtree/fts5 yokluğundan 108 düşüyor (ortam; eklentisiz).
+- G/Ç sayıları: CREATE TABLE sonrası SELECT sqlite_master: C 8 / k8 4 / şimdi 8. misc7-12: C 22 / k8 10 / şimdi 22.
+- Açık: ioerr hâlâ C'den farklı yinelemelerle koşuyor (yinelemeler `ioerr-N.M`: 1.88-91 ve 6.10-53 ve 10.38-42 C'de var, port'ta yok; 2.180-181, 5.45-48, 12.36-38, 16.41-50 port'ta var, C'de yok). Kaynağı belirlenmedi; sıradaki iş: ioerr-6 (db2 ile cache_size) ve ioerr-16'nın deyim başına G/Ç sayıları (zz_cnt yöntemi).
+- Test beklentisi değişmedi. Silinen ön denetimler: bkz. c3aa9d01 mesajı (~430 satır).

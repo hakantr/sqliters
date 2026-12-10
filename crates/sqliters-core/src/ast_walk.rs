@@ -9,8 +9,6 @@ use sqliters_syntax::ast::*;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Walk {
-    /// Do not descend into sub-selects (the callback sees the node holding one).
-    Shallow,
     /// Descend into sub-selects as well.
     Deep,
 }
@@ -130,12 +128,6 @@ pub(crate) fn walk_select(sel: &SelectStmt, f: &mut dyn FnMut(&Expr) -> Walk) {
         walk_select(&cte.query, f);
     }
     walk_select_body(sel, f, true);
-}
-
-/// Walk this SELECT's expressions without entering CTE or FROM sub-selects.
-/// Return `Walk::Shallow` to handle sub-selects inside expressions explicitly.
-pub(crate) fn walk_select_level(sel: &SelectStmt, f: &mut dyn FnMut(&Expr) -> Walk) {
-    walk_select_body(sel, f, false);
 }
 
 fn walk_select_body(sel: &SelectStmt, f: &mut dyn FnMut(&Expr) -> Walk, walk_from_subqueries: bool) {

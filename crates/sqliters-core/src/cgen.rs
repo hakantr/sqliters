@@ -513,7 +513,15 @@ impl CgenHost<'_> {
             if missing && vtab_connect_error(i_db, table).is_none() {
                 let name = table.to_owned();
                 let connected = self.with_lent(|inner, shared| {
-                    crate::connect_vtab_misses(shared, inner, vec![(i_db, name.clone())], &mut Vec::new())
+                    crate::connect_vtab_misses(shared, inner, vec![(i_db, name.clone())], &mut Vec::new(), &|| {
+                        // the `Table` the generator holds (vtab.c:698): azArg[0], azArg[3..]; an
+                        // eponymous table is not in the schema
+                        (!eponymous).then(|| crate::vtab::VirtualTableRef {
+                            name: table.to_owned(),
+                            module_name: _module.to_owned(),
+                            args: _args.iter().skip(3).cloned().collect(),
+                        })
+                    })
                 });
                 if connected == Some(true) {
                     return self.vtab_connect_once(i_db, table, _module, _args, eponymous, false);

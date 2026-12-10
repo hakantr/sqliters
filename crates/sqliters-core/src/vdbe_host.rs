@@ -3420,6 +3420,7 @@ fn run_module_program(
     if sqliters_types::membudget::take_malloc_failed() {
         return Some(Err(SqliteError::new(ErrorCode::NoMem, "out of memory")));
     }
+    let started_before = ctx.stmt_tx.started_read_mask;
     let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let result = (|| -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
@@ -3437,6 +3438,17 @@ fn run_module_program(
         vm.halt(&mut host);
     }
     host.ctx.inner.progress.add_ops(vm.n_vm_step);
+    // sqlite3VdbeHalt (vdbeaux.c:3425-3500): the module's statement is a statement of its own;
+    // when it halts in autocommit mode the read transactions its OP_Transaction began end
+    // (sqlite3BtreeCommitPhaseTwo -> btreeEndTransaction, "nVdbeRead>1" keeps those another
+    // running statement holds), so the next statement of the module begins its own
+    // (vdbe.c:4332 sqlite3BtreeBeginTrans)
+    let started_here = host.ctx.stmt_tx.started_read_mask & !started_before;
+    if started_here != 0 {
+        let activity = host.ctx.activity;
+        host.ctx.inner.end_autocommit_started_reads(started_here, activity);
+        host.ctx.stmt_tx.started_read_mask &= !started_here;
+    }
     // sqlite3VdbeHalt (vdbeaux.c): "else{ /* A(nother) error other than OE_Fail/OE_Abort: OE_Rollback
     // (or a special error) */ sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);
     // sqlite3CloseSavepoints(db); db->autoCommit = 1; p->nChange = 0; }": the module's own

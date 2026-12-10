@@ -1768,10 +1768,10 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
 }
 
 /// The virtual table the schema declares (`Table.u.vtab`: `azArg[0]`, `azArg[3..]`).
-struct VirtualTableRef {
-    name: String,
-    module_name: String,
-    args: Vec<String>,
+pub(crate) struct VirtualTableRef {
+    pub(crate) name: String,
+    pub(crate) module_name: String,
+    pub(crate) args: Vec<String>,
 }
 
 /// Ensures that a persistent virtual table `(db_id, vt_def)` or an eponymous module is connected
@@ -1783,6 +1783,21 @@ pub fn ensure_vtab_connected(
     table_name: &str,
     allow_eponymous: bool,
 ) -> Result<Option<(String, String, Arc<VTabDeclaredSchema>, VTabRiskFlags)>> {
+    ensure_vtab_connected_found(ctx, db_id, table_name, allow_eponymous, None)
+}
+
+/// [`ensure_vtab_connected`] for a caller that has already looked the table up in the schema
+/// (`found`: `Some(Some(table))` the schema declares it, `Some(None)` it does not): the
+/// generator's `sqlite3VtabCallConnect()` / `sqlite3VtabEponymousTableInit()` pass the `Table`
+/// they hold to the constructor (vtab.c:698, 1121), they do not look it up again. A lookup from
+/// inside the prepare would be a second load of the schema the prepare in progress holds.
+pub(crate) fn ensure_vtab_connected_found(
+    ctx: &mut ExecContext<'_>,
+    db_id: DatabaseId,
+    table_name: &str,
+    allow_eponymous: bool,
+    found: Option<Option<VirtualTableRef>>,
+) -> Result<Option<(String, String, Arc<VTabDeclaredSchema>, VTabRiskFlags)>> {
     // 1. Zero-alloc check if already connected in `(db_name, table_name)`
     {
         let db_name_ref = ctx
@@ -1790,11 +1805,18 @@ pub fn ensure_vtab_connected(
             .slot(db_id)
             .map(|s| s.name.as_str())
             .unwrap_or("main");
-        let connected = ctx.inner.db_set.vtab_registry().get_connected(db_name_ref, table_name).is_some();
-        // (sqlite3FindTable(): the table is still in the schema)
-        let still_in_schema = connected
-            && crate::cgen::c_find_table(ctx.inner, db_id, table_name)
-                .is_some_and(|t| t.kind == sqliters_codegen::mainapi::SchemaTableKind::Virtual);
+        // (an eponymous table the statement names is not looked up in the schema: the lookup
+        // is `sqlite3FindTable()` and only a table the schema declares needs it)
+        let connected = ctx.inner.db_set.vtab_registry().get_connected(db_name_ref, table_name).map(|e| e.is_eponymous);
+        let still_in_schema = match connected {
+            Some(eponymous) if !(allow_eponymous && eponymous) => match &found {
+                Some(known) => known.is_some(),
+                // (sqlite3FindTable(): the table is still in the schema)
+                None => crate::cgen::c_find_table(ctx.inner, db_id, table_name)
+                    .is_some_and(|t| t.kind == sqliters_codegen::mainapi::SchemaTableKind::Virtual),
+            },
+            _ => false,
+        };
         let db_name_ref = ctx
             .inner.db_set
             .slot(db_id)
@@ -1828,9 +1850,12 @@ pub fn ensure_vtab_connected(
         .unwrap_or_else(|| "main".to_owned());
 
     // 2. Check if `(db_id, table_name)` is a persistent `VirtualTableDef` in `slot.schema`
-    let vt_def_opt = crate::cgen::c_find_table(ctx.inner, db_id, table_name)
-        .filter(|t| t.kind == sqliters_codegen::mainapi::SchemaTableKind::Virtual)
-        .map(|t| VirtualTableRef { name: t.z_name, module_name: t.module_name, args: t.args });
+    let vt_def_opt = match found {
+        Some(known) => known,
+        None => crate::cgen::c_find_table(ctx.inner, db_id, table_name)
+            .filter(|t| t.kind == sqliters_codegen::mainapi::SchemaTableKind::Virtual)
+            .map(|t| VirtualTableRef { name: t.z_name, module_name: t.module_name, args: t.args }),
+    };
 
     if let Some(vt_def) = vt_def_opt {
         let module = ctx

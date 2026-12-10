@@ -7309,6 +7309,10 @@ fn cmd_do_test(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         Err(e) => format!("TCL Error: {}", e.err_msg()),
         Ok(result) if check_expected(&result, expected) => {
             host.borrow_mut().report.passed += 1;
+            // Opt-in: print "name... Ok" like tester.tcl so subtest names can be diffed against C.
+            if std::env::var_os("SQLITERS_TEST_NAMES").is_some() {
+                println!("{name}... Ok");
+            }
             return Ok(String::new());
         }
         Ok(result) => result,

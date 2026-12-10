@@ -244,7 +244,7 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
     for i in std::iter::once(0).chain((1..n).rev()) {
         ctx.stmt_tx.c_collation_entries.extend(ctx.inner.db_set.slots()[i].schema.c_collation_entries.iter().cloned());
     }
-    // (the core's compiled statements are built for the old set of databases)
+    // (ATTACH expires no statement: a statement keeps the databases it was prepared for)
     ctx.inner.schema_generation += 1;
     Ok(())
 }
@@ -287,6 +287,7 @@ pub(crate) fn detach_func(ctx: &mut ExecContext<'_>, z_name: &str) -> Result<()>
     ctx.inner.db_set.invalidate_blobs_for_instance(detached_inst_id);
     // (the core's compiled statements are built for the old set of databases)
     ctx.inner.schema_generation += 1;
+    ctx.inner.db_set.c_expire_all();
     Ok(())
 }
 
