@@ -1302,8 +1302,11 @@ impl VfsFile for HarnessVfsFile {
             TestVfsEvent::Read.call(script, &[&name, &self.file_id])?;
             test_vfs_ioerr_fault(script, TestVfsEvent::Read, ErrorCode::IoErr as i32)?;
         }
+        // os_unix.c seekAndRead: "got = osPread(id->h, pBuf, cnt, offset); SimulateIOError(
+        // got = -1 );": the read is done first, the simulated error replaces its result
+        let read = self.inner.read_at(buf, offset);
         self.counters.check_io_fault(extended::SQLITE_IOERR_READ, true)?;
-        self.inner.read_at(buf, offset)
+        read
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> sqliters_types::Result<()> {
