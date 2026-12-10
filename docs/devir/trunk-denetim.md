@@ -458,3 +458,40 @@ Not: `cargo test -p sqliters-core --lib` içinde üç test (`main_integrity_chec
 3. **0a4a0aa** (`MemPage.isInit` sayfa denetimi, corruptH 1.3/2.3/3.3): bu turda dokunulmadı; btree-esit alanı.
 4. **walroshm.test (Y-66):** kod tarafı (wal.rs:882, 1016) var; eksik olan testvfs `xShmMap` SQLITE_READONLY -> `WAL_SHM_RDONLY` ve `xFileControl(LOCK_TIMEOUT)` düzeneği (harness.rs). Olay enjeksiyonsuz tek okuma düşüyor (scratch `ro1.test`: `sqlite3 db2 test.db -vfs tvfs -readonly 1` + xShmMap READONLY -> "attempt to write a readonly database").
 5. Ara C derlemesi: faultsim sayı değişiminin ca41026/e82aba8'e bağlanması kaynak okumasına dayanır; kanıt için commit-başına testfixture derlemesi (instrumented) yapılabilir (düşük öncelik, R+ kararı sayıları taklit etmeyi yasaklar).
+
+# Tur 3 (R66)
+
+Dal `trunk-denetim`, başlangıç d8f89600, referans C 01d2ef3c. Ajan: R66. Bağlam dolduğu için not erken yazıldı; **y64-ext/y64-shell/y64-testc birim listeleri birim birim tabloya dökülmedi** (aşağıda "Kalan"). Yapılanlar test düzeyi fark -> kök neden -> port yoluyla yürütüldü; her satır bir commit.
+
+## Yapılanlar (test düzeyi fark -> birim bağlantısı)
+
+| # | birim | konu | C dosyaları | sınıf | kanıt | port commit |
+|---|---|---|---|---|---|---|
+| 1 | recovercorrupt2-4.1 (ext/recover) | WAL başlıklı memdb açılışı CANTOPEN | btree.c:3371 lockBtree, pager.c:7754 | port edildi | tests/trunk_denetim.rs `memdb_with_wal_header_cannot_open`; memdb1-810/820 korunur | git log: "memdb" |
+| 2 | fts3misc-7.1, fts4unicode-12.1 | integrity-check metni ilk NUL'da kesilir (tokenizer nText=-1) | fts3_write.c / fts3.c | port edildi | `fts3_integrity_check_stops_at_nul` | git log |
+| 3 | fts3ao-2.5/2.9 | xRename hatası çıplak rc (fts3DbExec) | fts3.c:3969 | port edildi | `fts3_rename_failure_reports_bare_result_code` | git log |
+| 4 | shell.c.in: .help usage (.check/.testcase/.clone/.eqp/.safe), `.selftest`, hexdb stdin kilit, `-v` .check | CLI | shell.c.in | port edildi | crates/sqliters-cli/tests/cli_trunk_denetim.rs (3 test) | git log |
+| 5 | corruptH-1.3/2.3/3.3; 0a4a0aa ailesi | clearDatabasePage refcount, clearCellOverflow refcount, moveToRoot'ta yüklü kök sayfanın intKey denetimi; `Btree::mark_single` (BTREE_SINGLE) | btree.c:10313, 7024, 5595 | port edildi (MemPage.isInit yok: canlı bayrak baytı okunur) | `shared_page_reuse_is_detected_like_c`; corruptH 9/9, delete*, corrupt2, tkt3918 geçer | c44215aa |
+| 6 | readonly-1.3 | RDWR açılış düşünce salt okunur park edilmiş fd'yi yeniden kullan | os_unix.c:6730 findReusableFd | port edildi | `readonly_fallback_reuses_parked_descriptor`; readonly 4/4 | abefffb9 |
+
+## Test düzeyi farklar: bağlantı / durum
+
+- recover1-12.2/14.2, recoverold-2.6: recover çıktı bağlantısı varsayılan VFS'te, tester pending-byte sayfası (0x10000) yalnız harness VFS'inde -> **kaldı (R65/yetenek alanı)**.
+- fts4content-10: `fs` modülü (tcltest harness) -> kaldı (R65).
+- capi3-10 (OOM enjeksiyonu), capi3c-14.1 (sqlite3_bind_text 0: Tcl tarafı MISUSE'u hata saymıyor), interrupt2-3.1.2, misuse-1.4 (`x_sqlite_exec`, tcltest komutu), tkt-fc62af4523.5/6 (`sqlite_abort`, tcltest), fordelete-3.x ve types-2.x (`btree_cursor`/`btree_open` tcltest komutları yok), zeroblob-1.x, types3-1.6 (bytearray tipi): tcltest/test*.c alanı -> **kaldı (R65/yetenek)**; hiçbiri bu turda trunk birimine bağlanmadı.
+- vtab2-5.3: hata metninde bozuk ad ("table \xNN already exists") -> yalnız C'de "malformed database schema ... already exists"; inceleme bekliyor (şema yükleme, paylasim alanı olabilir).
+- fkey1-8.3: C `database disk image is malformed`, port `malformed database schema (sqlite_autoindex_sqlite_stat1_1) - orphan index`; REINDEX yolu; incelenmedi (paylasim/schema).
+- memdb1-830: önceden açık, incelenmedi.
+- corruptC-2.2, fuzz3-261/962: koord-r61'de de aynı (beklenen), yeni gerileme yok.
+
+## Doğrulama
+
+- Dar Tcl koşuları (JOBS=2/3): r66reg (corrupt*, btree*, delete*, insert*, update, vacuum*, savepoint*, trans*, index* ... 72 dosya) tamamlanan 35+ dosyada taban-c'ye göre yeni fark yok (collate1 bellek-sayi, corruptC-2.2, fuzz3 = bilinen); r66ext (155'e yakın ext/fts3/rtree/geopoly dosyası) tamamlananlarda yeni başarısızlık yok; fts5aj timeout (I/O yükü), expert1 empty bilinen.
+- C ile karşılaştırma betikleri (rtree/geopoly 27 test, fts3/4/aux 25 test): fark 0.
+- `cargo test -p sqliters-btree`, `-p sqliters-vfs`, `--test trunk_denetim` (17 test) geçer.
+
+## Kalan (öncelik sırasıyla)
+
+1. y64-ext (155) / y64-shell (88) / y64-testc (12) birimlerinin tek tek tablosu (tur 1 biçimi). Elde: ext SQL davranışları C ile eşit (rtree, geopoly, fts3/4/aux, csv, recover SQL); CLI bu turda yalnız yukarıdaki 4 kalem farklıydı. Önceden açık: percentile/bytecode/zipfile/fossildelta/vtablog/vfslog/.dbinfo/.archive/.load yok.
+2. vtab2-5.3, fkey1-8.3, memdb1-830 inceleme.
+3. r66ext ve r66reg tamamlanınca `report.py summary r66ext taban-c` ile tam karşılaştırma (iş bitiminde arka planda sürüyordu).
