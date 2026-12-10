@@ -30,7 +30,7 @@ use sqliters_types::{
     VirtualTable, VirtualTableModule, RuntimeValue, VTabScalarFunction, SQLITE_INDEX_SCAN_UNIQUE,
 };
 
-use self::eval::{Eval, eval_start};
+use self::eval::{Eval, eval_restart_incr, eval_start};
 use self::expr::{ExprTree, expr_parse};
 use self::table::*;
 use self::tokenizer::{TokenizerRegistry, dequote, init_tokenizer, is_id_char, next_token};
@@ -648,46 +648,49 @@ impl Fts3Vtab {
 
     /// `fts3SpecialInsert` (fts3_write.c:3646)
     fn special_insert(p: &mut Fts3Table, ctx: &mut dyn VTabHostContext, val: &Value) -> Result<()> {
-        let z = value_text_bytes(val).unwrap_or_default();
-        let zs = String::from_utf8_lossy(&z).into_owned();
-        let lower = zs.to_ascii_lowercase();
-        if lower == "optimize" {
+        // zVal is a C string (ends at the first NUL); nVal is the byte count
+        // including any embedded NULs (fts3_write.c:5488-5489).
+        let raw = value_text_bytes(val).unwrap_or_default();
+        let n_val = raw.len();
+        let z: &[u8] = &raw[..raw.iter().position(|&c| c == 0).unwrap_or(n_val)];
+        // sqlite3_strnicmp(zVal, lit, lit.len()) == 0
+        let is = |lit: &str| z.len() >= lit.len() && z[..lit.len()].eq_ignore_ascii_case(lit.as_bytes());
+        if n_val == 8 && is("optimize") {
             // fts3DoOptimize(p, 0): no SAVEPOINT (only sqlite3Fts3Optimize, behind optimize(), opens one)
             segment::do_optimize(p, ctx).map(|_| ())
-        } else if lower == "rebuild" {
+        } else if n_val == 7 && is("rebuild") {
             special::do_rebuild(p, ctx)
-        } else if lower == "integrity-check" {
+        } else if n_val == 15 && is("integrity-check") {
             special::do_integrity_check(p, ctx)
-        } else if lower == "flush" {
+        } else if n_val > 6 && is("merge=") {
+            incrmerge::do_incrmerge(p, ctx, &z[6..])
+        } else if n_val > 10 && is("automerge=") {
+            incrmerge::do_autoincrmerge(p, ctx, &z[10..])
+        } else if n_val == 5 && is("flush") {
             p.pending_terms_flush(ctx)
-        } else if z.len() > 6 && lower.starts_with("merge=") {
-            // (fts3DoIncrmerge(p, &zVal[6]) reads a C string: it ends at the first NUL, nVal
-            // counts all the value's bytes)
-            incrmerge::do_incrmerge(p, ctx, c_string_part(&z[6..]))
-        } else if z.len() > 10 && lower.starts_with("automerge=") {
-            incrmerge::do_autoincrmerge(p, ctx, c_string_part(&z[10..]))
         } else {
-            // "nodesize=" and the other test-only commands
-            if let Some(v) = lower.strip_prefix("nodesize=") {
-                let v = atoi(v);
+            // test-only commands (SQLITE_DEBUG || SQLITE_TEST)
+            let num = |off: usize| atoi(&String::from_utf8_lossy(&z[off.min(z.len())..]));
+            if n_val > 9 && is("nodesize=") {
+                let v = num(9);
                 if v >= 24 && v <= p.n_pgsz - 35 {
                     p.n_node_size = v;
                 }
                 return Ok(());
             }
-            if let Some(v) = lower.strip_prefix("maxpending=") {
-                let v = atoi(v) as i64;
+            if n_val > 11 && is("maxpending=") {
+                let v = num(11) as i64;
                 if (64..=FTS3_MAX_PENDING_DATA).contains(&v) {
                     p.n_max_pending_data = v;
                 }
                 return Ok(());
             }
-            if let Some(v) = lower.strip_prefix("test-no-incr-doclist=") {
-                p.b_no_incr_doclist = atoi(v) != 0;
+            if n_val > 21 && is("test-no-incr-doclist=") {
+                p.b_no_incr_doclist = num(21) != 0;
                 return Ok(());
             }
-            if let Some(v) = lower.strip_prefix("mergecount=") {
-                let v = atoi(v);
+            if n_val > 11 && is("mergecount=") {
+                let v = num(11);
                 if (4..=FTS3_MERGE_COUNT).contains(&v) && v & 1 == 0 {
                     p.n_merge_count = v;
                 }
@@ -696,11 +699,6 @@ impl Fts3Vtab {
             Err(err("SQL logic error"))
         }
     }
-}
-
-/// The bytes of `z` before its first NUL (what a C function sees of a `char *`).
-fn c_string_part(z: &[u8]) -> &[u8] {
-    z.iter().position(|&b| b == 0).map_or(z, |n| &z[..n])
 }
 
 fn atoi(s: &str) -> i32 {
@@ -998,7 +996,8 @@ impl VirtualTable for Fts3Vtab {
                 sq(&format!("{new_name}_{s}"))
             );
             if let Err(e) = ctx.execute_sql(&sql, &[]) {
-                r = Err(e);
+                // fts3DbExec returns the bare result code (fts3.c:3969)
+                r = Err(table::bare_rc(e));
                 break;
             }
         }
@@ -1240,7 +1239,7 @@ impl Fts3Csr {
             if self.tree.root.is_some() {
                 p.b_lock += 1;
                 let langid = self.lang;
-                let r = eval_start(&mut p, ctx, langid, &mut self.tree);
+                let r = eval_start(&mut p, ctx, langid, self.b_desc, &mut self.tree);
                 p.b_lock -= 1;
                 r?;
                 self.has_expr = true;

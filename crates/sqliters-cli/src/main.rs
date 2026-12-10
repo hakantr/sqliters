@@ -675,15 +675,15 @@ impl ShellState {
             n_line = self.lineno;
         }
         let stdin = io::stdin();
-        let mut stdin_lock;
+        // (one lock of stdin at a time: the lock is not reentrant)
+        let mut stdin_lock: Option<io::StdinLock<'_>> = None;
         let from_input = file_in.is_none();
         let r: &mut dyn BufRead = if let Some(f) = file_in.as_mut() {
             f
         } else if let Some(i) = self.input.as_mut() {
             i.as_mut()
         } else {
-            stdin_lock = stdin.lock();
-            &mut stdin_lock
+            stdin_lock.get_or_insert_with(|| stdin.lock())
         };
         let result = (|| {
             n_line += 1;
@@ -715,8 +715,7 @@ impl ShellState {
                     let r: &mut dyn BufRead = if let Some(i) = self.input.as_mut() {
                         i.as_mut()
                     } else {
-                        stdin_lock = stdin.lock();
-                        &mut stdin_lock
+                        stdin_lock.get_or_insert_with(|| stdin.lock())
                     };
                     while let Some(line) = fgets(r) {
                         n_line += 1;
@@ -736,8 +735,7 @@ impl ShellState {
         } else if let Some(i) = self.input.as_mut() {
             i.as_mut()
         } else {
-            stdin_lock = stdin.lock();
-            &mut stdin_lock
+            stdin_lock.get_or_insert_with(|| stdin.lock())
         };
         let mut i_offset: i64 = 0;
         n_line += 1;
@@ -1123,10 +1121,14 @@ impl ShellState {
             match res {
                 Ok(c) => self.db = Some(c),
                 Err(e) => {
-                    // sqlite3_errmsg() of a failed open is the text of the result code.
+                    // sqlite3_errmsg() of a failed open is the text of the result code, except
+                    // that sqlite3ParseUri() failures (SQLITE_ERROR: "no such vfs: X",
+                    // "invalid uri authority: X") keep their own message (main.c openDatabase,
+                    // sqlite3ErrorWithMsg(db, rc, "%s", zErrMsg)).
                     let msg = match e.code {
                         sqliters::ErrorCode::NoMem
                         | sqliters::ErrorCode::NotADb
+                        | sqliters::ErrorCode::Error
                         | sqliters::ErrorCode::Misuse => e.message.clone(),
                         _ => "unable to open database file".to_owned(),
                     };

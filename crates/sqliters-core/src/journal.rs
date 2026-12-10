@@ -76,6 +76,7 @@ pub(crate) fn apply_journal_mode_on_slot(
             .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
         if bt.pager().transaction_state() == TransactionState::Open
             && !bt.pager().is_header_loaded()
+            && !bt.pager().is_header_probed_once()
             && !bt.pager().has_sql_journal_mode_after_busy()
             && bt.pager().db_kind() == DatabaseKind::NamedDisk
         {

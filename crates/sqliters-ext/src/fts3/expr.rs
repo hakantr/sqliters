@@ -32,6 +32,8 @@ pub(crate) struct PhraseToken {
     pub b_first: bool,
     /// `pDeferred`: index into `ExprTree::deferred`
     pub deferred: Option<usize>,
+    /// `pSegcsr` of a token whose doclist is read incrementally (`Fts3Phrase.bIncr`)
+    pub segcsr: Option<Box<super::segment::MultiSegReader>>,
 }
 
 /// `Fts3Doclist`
@@ -60,6 +62,12 @@ pub(crate) struct Phrase {
     /// `pOrPoslist` (offset into `doclist.a_all`) and `iOrDocid`
     pub or_poslist: Option<usize>,
     pub or_docid: i64,
+    /// `bIncr`: the doclist is loaded incrementally
+    pub b_incr: bool,
+    /// for a one-token incremental phrase: where the current position list lives in the
+    /// token reader's segment node (`(Fts3SegReader.iIdx, offset)`); `fts3EvalNearTrim()`
+    /// edits the list in place there
+    pub poslist_src: Option<(i32, usize)>,
 }
 
 /// `Fts3Expr`

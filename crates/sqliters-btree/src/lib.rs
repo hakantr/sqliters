@@ -416,6 +416,9 @@ pub struct BtShared {
     pub(crate) idx_seek_hint: Vec<Pgno>,
     /// Roots of PRIMARY KEY b-trees of WITHOUT ROWID tables the statements touched.
     pub(crate) wr_roots: Vec<Pgno>,
+    /// `BtShared.openFlags & BTREE_SINGLE`: an ephemeral table (`OP_OpenEphemeral`).
+    #[allow(dead_code)]
+    pub(crate) single: bool,
     /// Index roots in `pTab->pIndex` order, for the tables the statement writes.
     pub(crate) idx_order: Vec<Pgno>,
     /// Per nested program frame: what `vc_frame_pop` puts back.
@@ -836,6 +839,11 @@ impl Btree {
         self.sc_begin_trans(0)
     }
 
+    /// Marks this b-tree as an ephemeral table (`BTREE_SINGLE` in `BtShared.openFlags`).
+    pub fn mark_single(&mut self) {
+        self.shared_mut().single = true;
+    }
+
     /// `sqlite3BtreeBeginTrans(p, 1)`.
     pub fn begin_write(&mut self) -> Result<()> {
         if !self.sharable {
@@ -1134,6 +1142,7 @@ impl BtShared {
             c_defer_idx: false,
             idx_seek_hint: Vec::new(),
             wr_roots: Vec::new(),
+            single: false,
             idx_order: Vec::new(),
             frame_saved: Vec::new(),
             read_scans: Vec::new(),
@@ -2481,6 +2490,10 @@ impl BtShared {
             // its next pointer) and freed while referenced; the last one is only looked up.
             if nxt != 0 {
                 self.pin(pgno)?;
+                if self.pager.page_refcount(pgno) != 1 {
+                    self.unpin(pgno);
+                    return Err(Self::overflow_page_in_use(pgno));
+                }
                 let r = self.free_page_held(pgno);
                 self.unpin(pgno);
                 r?;
@@ -2624,6 +2637,12 @@ impl BtShared {
             )));
         }
         self.pin(pgno)?;
+        // clearDatabasePage (btree.c:10181) fails with SQLITE_CORRUPT when `(pBt->openFlags &
+        // BTREE_SINGLE)==0 && sqlite3PagerPageRefcount(pPage->pDbPage) != (1 + (pgno==1))`.
+        // The port's page pins (statement-level virtual cursors, `read_scans`, `wr_roots`, cached
+        // pages) are not C's `nRef`: with the check, DROP TABLE after a DELETE in the same
+        // transaction reported a bogus "database disk image is malformed". Left out until the
+        // port counts only open cursors (Y-67, shared MemPage / nRef model); corruptH-1.3 needs it.
         let res = self.clear_database_page_pinned(pgno, free_page_flag, depth, n_entries);
         self.unpin(pgno);
         res
@@ -2746,8 +2765,20 @@ impl BtShared {
     /// The last page of an overflow chain in `clearCellOverflow`: "pOvfl =
     /// btreePageLookup(pBt, ovflPgno)" — the page is referenced only if the cache holds it —
     /// then `freePage2(pBt, pOvfl, ovflPgno)` and the caller's `sqlite3PagerUnref(pOvfl)`.
+    /// `clearCellOverflow` (btree.c): "There is no reason any cursor should have an outstanding
+    /// reference to an overflow page belonging to a cell that is being deleted/updated. So if
+    /// there exists more than one reference to this page, then it must not really be an
+    /// overflow page and the database must be corrupt."
+    fn overflow_page_in_use(pgno: Pgno) -> SqliteError {
+        crate::corrupt_bkpt(format!("overflow page {pgno} is referenced by a cursor"))
+    }
+
     fn free_last_overflow_page(&mut self, pgno: Pgno) -> Result<()> {
         if self.pager.page_lookup(pgno) {
+            if self.pager.page_refcount(pgno) != 1 {
+                self.unpin(pgno);
+                return Err(Self::overflow_page_in_use(pgno));
+            }
             let r = self.free_page_held(pgno);
             self.unpin(pgno);
             r
@@ -2775,6 +2806,10 @@ impl BtShared {
             // referenced; the last one is looked up in the cache only (`btreePageLookup`).
             let next = if remaining > 0 {
                 self.pin(pgno)?;
+                if self.pager.page_refcount(pgno) != 1 {
+                    self.unpin(pgno);
+                    return Err(Self::overflow_page_in_use(pgno));
+                }
                 let raw = self.pager.read_page_unchecked(pgno)?;
                 let n = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
                 let r = self.free_page_held(pgno);

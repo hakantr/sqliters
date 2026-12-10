@@ -889,7 +889,7 @@ impl Wal {
                 if unchanged {
                     return Err(SqliteError::with_extended(
                         extended::SQLITE_READONLY_CANTINIT,
-                        "no usable WAL read-mark slot available",
+                        ErrorCode::ReadOnly.as_str(),
                     ));
                 }
             }
@@ -969,6 +969,10 @@ impl Wal {
             .as_ref()
             .expect("shm attached")
             .try_read_header_and_ckpt_info();
+        // walIndexPage sets WAL_SHM_RDONLY the moment xShmMap answers SQLITE_READONLY (wal.c:822-829).
+        if self.shm.as_ref().is_some_and(|s| s.is_readonly()) {
+            self.read_only_flags |= WAL_SHM_RDONLY;
+        }
         match hdr_probe {
             Ok(Some((live_hdr, ckpt_info))) => {
                 if !self.hdr_valid || live_hdr != self.hdr {
@@ -1022,7 +1026,7 @@ impl Wal {
                 }
                 ReadonlyHeaderProbe::ReadonlyRecovery => Err(SqliteError::with_extended(
                     extended::SQLITE_READONLY_RECOVERY,
-                    "cannot recover WAL-index on read-only shared memory",
+                    ErrorCode::ReadOnly.as_str(),
                 )),
                 ReadonlyHeaderProbe::WriterActiveRetry => Ok((TryBeginOutcome::Retry, None)),
                 ReadonlyHeaderProbe::BusyRecovery => Err(SqliteError::with_extended(

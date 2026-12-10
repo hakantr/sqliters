@@ -57,7 +57,7 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
     // attachFunc opens the file with db->openFlags: a main database that fell back to
     // read-only (an unwritable file) does not make the attached one read-only
     // (VACUUM INTO: "db->openFlags &= ~SQLITE_OPEN_READONLY; |= CREATE|READWRITE", vacuum.c:206)
-    let open_flags_readonly = ctx.inner.db_set.main_btree().pager().readonly_requested()
+    let open_flags_readonly = ctx.inner.db_set.open_readonly
         && !ctx.inner.db_set.vacuum.is_some_and(|v| v.open_rw);
     let parsed = parse_sqlite_uri(
         &z_file,

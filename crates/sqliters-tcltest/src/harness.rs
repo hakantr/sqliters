@@ -500,6 +500,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_intarray_create", "sqlite3_intarray_create"),
     ("sqlite3_intarray_bind", "sqlite3_intarray_bind"),
     ("vfs_unregister_all", "vfs_unregister_all"),
+    ("sqlite3_register_cksumvfs", "sqlite3_register_cksumvfs"),
+    ("sqlite3_unregister_cksumvfs", "sqlite3_unregister_cksumvfs"),
     ("vfs_reregister_all", "vfs_reregister_all"),
     ("sqlite3_prepare_tkt3134", "sqlite3_prepare_tkt3134"),
     ("file_control_test", "file_control_test"),
@@ -1726,20 +1728,13 @@ pub struct SqliteTestHost {
     vfs_counters: Arc<HarnessVfsCounters>,
     clock_seconds: Arc<AtomicI32>,
     disk_vfs: Arc<dyn Vfs>,
+    /// The typed handles of the `testvfs`/`devsym` VFSes (their script and device controls); which
+    /// VFSes exist, and in which order, is the process-wide list of `sqliters_vfs::vfs_register`.
     named_vfs: HashMap<String, Arc<HarnessVfs>>,
     /// "apndvfs" (ext/misc/appendvfs.c), registered by `load_static_extension db appendvfs`
     apnd_vfs: Option<Arc<dyn Vfs>>,
-    default_test_vfs: Option<String>,
-    /// test_multiplex.c: the "multiplex" VFS (`crate::multiplex::current()`) is the default VFS.
-    multiplex_default: bool,
-    /// test_quota.c: the "quota" VFS (`crate::quota::current()`) is the default VFS.
-    quota_default: bool,
-    /// test6.c: the "crash" VFS (`crate::crash::current()`) is the default VFS.
-    crash_default: bool,
-    /// The registered VFS names in `sqlite3_vfs_find(0)->pNext` order (the default first).
-    vfs_order: Vec<String>,
     /// test1.c:6886 `apVfs[]`: the VFSes `vfs_unregister_all` removed, in registration-list order.
-    saved_vfs: Vec<String>,
+    saved_vfs: Vec<Arc<dyn Vfs>>,
     /// `sqlite3_memdebug_vfs_oom_test` (os.c:65), initially 1.
     memdebug_vfs_oom_test: i32,
     /// Buffers of the `sqlite3_malloc` / `sqlite3_realloc` Tcl commands, by pointer text.
@@ -2104,7 +2099,7 @@ impl SqliteTestHost {
             max_pathname: 512,
         });
 
-        Rc::new(RefCell::new(Self {
+        let host = Rc::new(RefCell::new(Self {
             fault_sim_script: None,
             cmd_table,
             dbs: HashMap::new(),
@@ -2127,14 +2122,7 @@ impl SqliteTestHost {
             disk_vfs,
             named_vfs: HashMap::new(),
             apnd_vfs: None,
-            default_test_vfs: None,
-            multiplex_default: false,
-            quota_default: false,
-            crash_default: false,
             saved_vfs: Vec::new(),
-            vfs_order: ["unix", "memdb", "unix-excl", "unix-dotfile", "unix-none"]
-                .map(str::to_owned)
-                .to_vec(),
             memdebug_vfs_oom_test: 1,
             tcl_mallocs: HashMap::new(),
             tcl_malloc_next: 0x5500_0000,
@@ -2154,7 +2142,9 @@ impl SqliteTestHost {
             source_roots,
             prng_state: 0x1234_5678_9abc_def0,
             result_text_count: Arc::new(AtomicI64::new(0)),
-        }))
+        }));
+        host.borrow().seed_vfs_list();
+        host
     }
 
     pub fn has_db(&self, name: &str) -> bool {
@@ -2187,39 +2177,26 @@ impl SqliteTestHost {
         }
     }
 
-    /// sqlite3_vfs_register(pVfs, makeDflt) (os.c:`sqlite3_vfs_register`): an existing entry of
-    /// that name is unlinked first; the VFS becomes the head when it is the default (or the list
-    /// is empty), else it goes right behind the head.
-    fn register_vfs_name(&mut self, name: &str, make_default: bool) {
-        self.vfs_order.retain(|n| n != name);
-        if make_default || self.vfs_order.is_empty() {
-            self.vfs_order.insert(0, name.to_owned());
-        } else {
-            self.vfs_order.insert(1, name.to_owned());
+    /// os_unix.c:8526-8536 `sqlite3_os_init` and memdb.c `sqlite3MemdbInit`: the VFSes a process
+    /// starts with, registered in C's order ("unix" the default; the list is then
+    /// unix memdb unix-excl unix-dotfile unix-none). The process-wide list outlives a Host, so
+    /// the VFSes an earlier Host registered are dropped first.
+    fn seed_vfs_list(&self) {
+        for vfs in sqliters_vfs::vfs_list() {
+            sqliters_vfs::vfs_unregister(vfs.name());
         }
+        sqliters_vfs::vfs_register(Arc::clone(&self.disk_vfs), true);
+        for name in ["unix-none", "unix-dotfile", "unix-excl"] {
+            if let Some(vfs) = self.unix_family_vfs(name) {
+                sqliters_vfs::vfs_register(vfs, false);
+            }
+        }
+        sqliters_vfs::vfs_register(MemoryVfs::for_sqlite_uri("", self.lock_geometry), false);
     }
 
+    /// sqlite3_vfs_find(0): the head of the registered list.
     fn disk_vfs(&self) -> Arc<dyn Vfs> {
-        if self.crash_default
-            && let Some(vfs) = crate::crash::current()
-        {
-            return vfs as Arc<dyn Vfs>;
-        }
-        if self.quota_default
-            && let Some(vfs) = crate::quota::current()
-        {
-            return vfs as Arc<dyn Vfs>;
-        }
-        if self.multiplex_default
-            && let Some(vfs) = crate::multiplex::current()
-        {
-            return vfs as Arc<dyn Vfs>;
-        }
-        self.default_test_vfs
-            .as_ref()
-            .and_then(|name| self.named_vfs.get(name))
-            .map(|vfs| vfs.clone() as Arc<dyn Vfs>)
-            .unwrap_or_else(|| Arc::clone(&self.disk_vfs))
+        sqliters_vfs::vfs_find(None).unwrap_or_else(|| Arc::clone(&self.disk_vfs))
     }
 
     /// `sqlite3_vfs_find(zName)` for the unix VFS family of os_unix.c:8526-8536: "unix" is the
@@ -2937,6 +2914,14 @@ pub(crate) fn set_pending_byte_str(host: &SharedHost, raw: &str) -> Result<u64, 
         device: None,
         max_pathname: 512,
     });
+    // the registered process VFSes follow the new geometry in place (list order is kept)
+    sqliters_vfs::vfs_replace(Arc::clone(&h.disk_vfs));
+    for name in ["unix-none", "unix-dotfile", "unix-excl"] {
+        if let Some(vfs) = h.unix_family_vfs(name) {
+            sqliters_vfs::vfs_replace(vfs);
+        }
+    }
+    sqliters_vfs::vfs_replace(MemoryVfs::for_sqlite_uri("", new_geom));
     crate::crash::rebase(Arc::clone(&h.disk_vfs) as Arc<dyn Vfs>);
     crate::crash::writecrash_rebase(Arc::clone(&h.disk_vfs) as Arc<dyn Vfs>);
     Ok(old)
@@ -3683,10 +3668,12 @@ fn dispatch_host_builtin(
             let n_write = parse_tcl_int(n_write)
                 .and_then(|n| i32::try_from(n).ok())
                 .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{n_write}\"")))?;
-            let mut h = host.borrow_mut();
+            let h = host.borrow_mut();
             let orig = h.disk_vfs();
-            if crate::crash::crash_on_write(n_write, || orig) {
-                h.register_vfs_name("writecrash", false);
+            if crate::crash::crash_on_write(n_write, || orig)
+                && let Some(vfs) = crate::crash::writecrash_current()
+            {
+                sqliters_vfs::vfs_register(vfs, false);
             }
             Ok(String::new())
         }
@@ -3706,7 +3693,8 @@ fn dispatch_host_builtin(
             }
             let mut h = host.borrow_mut();
             h.named_vfs.remove("devsym");
-            h.vfs_order.retain(|n| n != "devsym" && n != "writecrash");
+            sqliters_vfs::vfs_unregister("devsym");
+            sqliters_vfs::vfs_unregister("writecrash");
             crate::crash::writecrash_unregister();
             Ok(String::new())
         }
@@ -3746,7 +3734,7 @@ fn dispatch_host_builtin(
             let ms = crate::expr::parse_tcl_int(args[0].trim())
                 .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[0])))?;
             // (main.c sqlite3_sleep: "pVfs = sqlite3_vfs_find(0); if( pVfs==0 ) return 0;")
-            if host.borrow().vfs_order.is_empty() {
+            if sqliters_vfs::vfs_find(None).is_none() {
                 return Ok("0".to_string());
             }
             let ms = ms.clamp(0, i64::from(i32::MAX / 1000));
@@ -4267,7 +4255,8 @@ fn dispatch_host_builtin(
             if !args.is_empty() {
                 return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name}\"")));
             }
-            Ok(format_list(&host.borrow().vfs_order))
+            let names: Vec<String> = sqliters_vfs::vfs_list().iter().map(|v| v.name().to_owned()).collect();
+            Ok(format_list(&names))
         }
         // test1.c vfs_open_tempfile ?VFS?: xOpen(NULL name, TEMP_DB|READWRITE|CREATE|EXCLUSIVE|
         // DELETEONCLOSE), closed at once; returns "RC OUTFLAGS"
@@ -4275,15 +4264,7 @@ fn dispatch_host_builtin(
             if args.len() > 1 {
                 return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} ?VFS?\"")));
             }
-            let vfs = {
-                let h = host.borrow();
-                let name = args.first().map(String::as_str).or_else(|| h.vfs_order.first().map(String::as_str));
-                match name {
-                    Some(n) if h.named_vfs.contains_key(n) => Some(h.named_vfs[n].clone() as Arc<dyn Vfs>),
-                    Some(n) if h.vfs_order.iter().any(|v| v == n) => Some(h.unix_family_vfs(n).unwrap_or_else(|| Arc::clone(&h.disk_vfs))),
-                    _ => None,
-                }
-            };
+            let vfs = sqliters_vfs::vfs_find(args.first().map(String::as_str));
             let Some(vfs) = vfs else {
                 return Err(TclControl::Error("no such vfs".to_owned()));
             };
@@ -4639,6 +4620,7 @@ fn dispatch_host_builtin(
                     Rep::Int => "int",
                     Rep::Double => "double",
                     Rep::List => "list",
+                    Rep::ByteArray => "bytearray",
                     Rep::Infer | Rep::Str | Rep::Lit => "",
                 }
             }
@@ -4646,20 +4628,34 @@ fn dispatch_host_builtin(
         }
         // test1.c:6893 vfs_unregister_all: "apVfs[i] = sqlite3_vfs_find(0); if( apVfs[i]==0 )
         // break; sqlite3_vfs_unregister(apVfs[i]);" at most ArraySize(apVfs)==20 times
+        // test1.c:9103,9124 test_register_cksumvfs / test_unregister_cksumvfs
+        "sqlite3_register_cksumvfs" | "sqlite3_unregister_cksumvfs" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name}\"")));
+            }
+            let rc = if invoked_name == "sqlite3_register_cksumvfs" {
+                sqliters_core::misc_ext::cksumvfs::sqlite3_register_cksumvfs()
+            } else {
+                sqliters_core::misc_ext::cksumvfs::sqlite3_unregister_cksumvfs()
+            };
+            Ok(sqlite_err_name(rc).to_owned())
+        }
         "vfs_unregister_all" => {
             let mut h = host.borrow_mut();
             h.saved_vfs.clear();
-            while h.saved_vfs.len() < 20 && !h.vfs_order.is_empty() {
-                let name = h.vfs_order.remove(0);
-                h.saved_vfs.push(name);
+            while h.saved_vfs.len() < 20
+                && let Some(vfs) = sqliters_vfs::vfs_find(None)
+            {
+                sqliters_vfs::vfs_unregister(vfs.name());
+                h.saved_vfs.push(vfs);
             }
             Ok(String::new())
         }
         // test1.c:6911 vfs_reregister_all: "for(i=nVfs-1; i>=0; i--) sqlite3_vfs_register(apVfs[i], 1)"
         "vfs_reregister_all" => {
-            let mut h = host.borrow_mut();
-            for name in h.saved_vfs.clone().into_iter().rev() {
-                h.register_vfs_name(&name, true);
+            let h = host.borrow_mut();
+            for vfs in h.saved_vfs.clone().into_iter().rev() {
+                sqliters_vfs::vfs_register(vfs, true);
             }
             Ok(String::new())
         }
@@ -5448,9 +5444,14 @@ fn dispatch_host_builtin(
             let [arg] = args else {
                 return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} INTEGER\"")));
             };
-            let w: i64 = arg.trim().parse().map_err(|_| {
-                TclControl::Error(format!("expected integer but got \"{arg}\""))
-            })?;
+            // Tcl_GetWideIntFromObj accepts a bignum of up to 64 bits and keeps its low 64 bits
+            let t = arg.trim();
+            let w: i64 = t
+                .parse::<i64>()
+                .ok()
+                .or_else(|| t.parse::<u64>().ok().map(|u| u as i64))
+                .or_else(|| t.strip_prefix('-').and_then(|m| m.parse::<u64>().ok()).map(|u| u.wrapping_neg() as i64))
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{arg}\"")))?;
             sqliters_core::fts3_test_varint(w).map_err(TclControl::Error)?;
             Ok(String::new())
         }
@@ -5624,22 +5625,7 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
             Some("memdb") if uri_vfs.is_some() => h.disk_vfs(),
             // `-vfs memdb` (memdb.c memdbOpen): the file name selects the in-memory database
             Some("memdb") => sqliters_vfs::MemoryVfs::for_sqlite_uri(raw_path, h.lock_geometry) as Arc<dyn Vfs>,
-            Some(name) if h.unix_family_vfs(name).is_some() && cfg!(unix) => h.unix_family_vfs(name).expect("checked"),
-            Some(name) if is_supported_default_vfs_name(name) => Arc::clone(&h.disk_vfs),
-            Some("quota") if crate::quota::current().is_some() => {
-                crate::quota::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
-            }
-            Some("multiplex") if crate::multiplex::current().is_some() => {
-                crate::multiplex::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
-            }
-            Some("apndvfs") if h.apnd_vfs.is_some() => h.apnd_vfs.clone().expect("checked"),
-            Some("crash") if crate::crash::current().is_some() => {
-                crate::crash::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
-            }
-            Some("writecrash") if crate::crash::writecrash_current().is_some() => {
-                crate::crash::writecrash_current().map(|v| v as Arc<dyn Vfs>).expect("checked")
-            }
-            Some(name) => h.named_vfs.get(name).map(|vfs| vfs.clone() as Arc<dyn Vfs>)
+            Some(name) => sqliters_vfs::vfs_find(Some(name))
                 .ok_or_else(|| TclControl::Error(format!("no such vfs: {name}")))?,
         };
         (h.open_options(), vfs)
@@ -5694,22 +5680,6 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
 
     let _ = host.borrow_mut().register_new_db(handle_name, conn);
     Ok(String::new())
-}
-
-fn is_supported_default_vfs_name(name: &str) -> bool {
-    #[cfg(unix)]
-    {
-        name == "unix"
-    }
-    #[cfg(windows)]
-    {
-        name == "win32" || name == "win32-longpath"
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = name;
-        false
-    }
 }
 
 /// test6.c processDevSymArgs: `-sectorsize N` and `-characteristics LIST` pairs; the settings
@@ -5813,20 +5783,16 @@ fn cmd_crash_enable(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclRe
         Some(value) => bool_arg(value)?,
         None => false,
     };
-    let mut h = host.borrow_mut();
+    let h = host.borrow_mut();
     // (sqlite3_vfs_find(0): the default VFS at the time of enabling)
     let orig = h.disk_vfs();
     match crate::crash::enable(enable, || orig) {
         Some(true) => {
-            h.register_vfs_name("crash", make_default);
-            if make_default {
-                h.crash_default = true;
+            if let Some(vfs) = crate::crash::current() {
+                sqliters_vfs::vfs_register(vfs, make_default);
             }
         }
-        Some(false) => {
-            h.vfs_order.retain(|n| n != "crash");
-            h.crash_default = false;
-        }
+        Some(false) => sqliters_vfs::vfs_unregister("crash"),
         None => {}
     }
     Ok(String::new())
@@ -5860,8 +5826,8 @@ fn cmd_simulate_device(host: &SharedHost, args: &[String]) -> TclResult<String> 
             device: Some(Arc::new(TestDevice::new(sector_size, characteristics))),
             max_pathname: 512,
         });
-        host.named_vfs.insert("devsym".to_owned(), vfs);
-        host.register_vfs_name("devsym", false);
+        host.named_vfs.insert("devsym".to_owned(), Arc::clone(&vfs));
+        sqliters_vfs::vfs_register(vfs, false);
     }
     Ok(String::new())
 }
@@ -5961,11 +5927,8 @@ fn cmd_testvfs(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
         device: Some(Arc::new(TestDevice::new(-1, -1))),
         max_pathname,
     });
-    h.named_vfs.insert(name.clone(), vfs);
-    h.register_vfs_name(name, make_default);
-    if make_default {
-        h.default_test_vfs = Some(name.clone());
-    }
+    h.named_vfs.insert(name.clone(), Arc::clone(&vfs));
+    sqliters_vfs::vfs_register(vfs, make_default);
     h.cmd_table.insert(name.clone(), HostCmdTarget::Builtin("testvfs_instance"));
     Ok(name.clone())
 }
@@ -5974,10 +5937,7 @@ fn cmd_testvfs_instance(host: &SharedHost, interp: &mut TclInterp, name: &str, a
     if let [action] = args && action == "delete" {
         let mut h = host.borrow_mut();
         h.named_vfs.remove(name);
-        h.vfs_order.retain(|n| n != name);
-        if h.default_test_vfs.as_deref() == Some(name) {
-            h.default_test_vfs = None;
-        }
+        sqliters_vfs::vfs_unregister(name);
         h.cmd_table.remove(name);
         return Ok(String::new());
     }
@@ -6776,7 +6736,7 @@ pub(crate) fn tcl_sql_parameter_value(interp: &TclInterp, name: &str) -> Option<
         // dbPrepareAndBind (tclsqlite.c:1498-1545) binds by the object's typePtr: a pure
         // string object is TEXT even when it looks like a number; int/wideInt/boolean objects
         // bind as INTEGER (their value, not their text), double objects as REAL.
-        Ok(value) if matches!(value.rep, crate::interp::Rep::Str | crate::interp::Rep::Lit | crate::interp::Rep::List) => Value::Text(value.text),
+        Ok(value) if matches!(value.rep, crate::interp::Rep::Str | crate::interp::Rep::Lit | crate::interp::Rep::List | crate::interp::Rep::ByteArray) => Value::Text(value.text),
         Ok(value) if value.rep == crate::interp::Rep::Int => match parse_tcl_int(value.text.trim()) {
             Some(i) => Value::Integer(i),
             None => tcl_string_to_sqlite_value(&value.text),
@@ -7577,7 +7537,7 @@ fn cmd_wal_autocheckpoint(host: &SharedHost, args: &[String]) -> TclResult<Strin
 }
 
 /// test_quota.c Tcl commands (`sqlite3_quota_*`).
-fn cmd_quota(host: &SharedHost, cmd_name: &str, builtin: &str, args: &[String]) -> TclResult<String> {
+fn cmd_quota(_host: &SharedHost, cmd_name: &str, builtin: &str, args: &[String]) -> TclResult<String> {
     use crate::quota;
     let usage = |u: &str| {
         Err(TclControl::Error(format!("wrong # args: should be \"{cmd_name}{}{u}\"", if u.is_empty() { "" } else { " " })))
@@ -7595,26 +7555,16 @@ fn cmd_quota(host: &SharedHost, cmd_name: &str, builtin: &str, args: &[String]) 
             }
             let make_default = parse_tcl_bool(&args[1])
                 .map_err(|_| TclControl::Error(format!("expected boolean value but got \"{}\"", args[1])))?;
-            let mut h = host.borrow_mut();
             let rc = if quota::current().is_some() {
                 ErrorCode::Misuse as i32
             } else {
-                let orig: Option<Arc<dyn Vfs>> = match args[0].as_str() {
-                    "" => Some(h.disk_vfs()),
-                    n => match h.named_vfs.get(n) {
-                        Some(vfs) => Some(Arc::clone(vfs) as Arc<dyn Vfs>),
-                        None if n == "multiplex" => crate::multiplex::current().map(|v| v as Arc<dyn Vfs>),
-                        None if h.vfs_order.iter().any(|x| x == n) => Some(h.unix_family_vfs(n).unwrap_or_else(|| Arc::clone(&h.disk_vfs))),
-                        None => None,
-                    },
-                };
+                let orig: Option<Arc<dyn Vfs>> = sqliters_vfs::vfs_find(Some(args[0].as_str()).filter(|n| !n.is_empty()));
                 match orig {
                     None => ErrorCode::Error as i32,
                     Some(orig) => match quota::initialize(orig) {
                         Ok(_) => {
-                            h.register_vfs_name("quota", make_default);
-                            if make_default {
-                                h.quota_default = true;
+                            if let Some(vfs) = quota::current() {
+                                sqliters_vfs::vfs_register(vfs, make_default);
                             }
                             0
                         }
@@ -7630,9 +7580,7 @@ fn cmd_quota(host: &SharedHost, cmd_name: &str, builtin: &str, args: &[String]) 
             }
             let rc = quota::shutdown();
             if rc == 0 {
-                let mut h = host.borrow_mut();
-                h.vfs_order.retain(|n| n != "quota");
-                h.quota_default = false;
+                sqliters_vfs::vfs_unregister("quota");
             }
             sqlite_err_name(rc).to_owned()
         }
@@ -7750,33 +7698,24 @@ fn cmd_quota(host: &SharedHost, cmd_name: &str, builtin: &str, args: &[String]) 
 }
 
 /// test_multiplex.c `sqlite3_multiplex_initialize NAME MAKEDEFAULT`.
-fn cmd_multiplex_initialize(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclResult<String> {
+fn cmd_multiplex_initialize(_host: &SharedHost, cmd_name: &str, args: &[String]) -> TclResult<String> {
     if args.len() != 2 {
         return Err(TclControl::Error(format!("wrong # args: should be \"{cmd_name} NAME MAKEDEFAULT\"")));
     }
     let make_default = parse_tcl_bool(&args[1])
         .map_err(|_| TclControl::Error(format!("expected boolean value but got \"{}\"", args[1])))?;
     let rc = {
-        let mut h = host.borrow_mut();
         if crate::multiplex::current().is_some() {
             ErrorCode::Misuse as i32
         } else {
             // sqlite3_vfs_find(zOrigVfsName): the default VFS for NULL
-            let orig: Option<Arc<dyn Vfs>> = match args[0].as_str() {
-                "" => Some(h.disk_vfs()),
-                name => match h.named_vfs.get(name) {
-                    Some(vfs) => Some(Arc::clone(vfs) as Arc<dyn Vfs>),
-                    None if h.vfs_order.iter().any(|n| n == name) => Some(h.unix_family_vfs(name).unwrap_or_else(|| Arc::clone(&h.disk_vfs))),
-                    None => None,
-                },
-            };
+            let orig: Option<Arc<dyn Vfs>> = sqliters_vfs::vfs_find(Some(args[0].as_str()).filter(|n| !n.is_empty()));
             match orig {
                 None => ErrorCode::Error as i32,
                 Some(orig) => match crate::multiplex::initialize(orig) {
                     Ok(_) => {
-                        h.register_vfs_name("multiplex", make_default);
-                        if make_default {
-                            h.multiplex_default = true;
+                        if let Some(vfs) = crate::multiplex::current() {
+                            sqliters_vfs::vfs_register(vfs, make_default);
                         }
                         0
                     }
@@ -7789,16 +7728,14 @@ fn cmd_multiplex_initialize(host: &SharedHost, cmd_name: &str, args: &[String]) 
 }
 
 /// test_multiplex.c `sqlite3_multiplex_shutdown ?-force?`.
-fn cmd_multiplex_shutdown(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclResult<String> {
+fn cmd_multiplex_shutdown(_host: &SharedHost, cmd_name: &str, args: &[String]) -> TclResult<String> {
     if args.len() > 1 || (args.len() == 1 && args[0] != "-force") {
         return Err(TclControl::Error(format!("wrong # args: should be \"{cmd_name} ?-force?\"")));
     }
     let rc = match crate::multiplex::shutdown() {
         Ok(()) => {
             // sqlite3_vfs_unregister(&gMultiplex.sThisVfs)
-            let mut h = host.borrow_mut();
-            h.vfs_order.retain(|n| n != "multiplex");
-            h.multiplex_default = false;
+            sqliters_vfs::vfs_unregister("multiplex");
             0
         }
         Err(e) => e.extended_code,
@@ -7988,7 +7925,7 @@ mod test_syscall_state {
 /// test_syscall.c `test_syscall`: `fault`, `install`, `uninstall`, `reset`, `errno`,
 /// `exists`, `list`, `defaultvfs`, `pagesize`.
 #[cfg(unix)]
-fn cmd_test_syscall(host: &SharedHost, args: &[String]) -> TclResult<String> {
+fn cmd_test_syscall(_host: &SharedHost, args: &[String]) -> TclResult<String> {
     use test_syscall_state as ts;
     let wrong = |rest: &str| {
         TclControl::Error(format!(
@@ -8125,7 +8062,7 @@ fn cmd_test_syscall(host: &SharedHost, args: &[String]) -> TclResult<String> {
             if args.len() != 1 {
                 return Err(wrong("defaultvfs "));
             }
-            Ok(host.borrow().vfs_order.first().cloned().unwrap_or_default())
+            Ok(sqliters_vfs::vfs_find(None).map(|v| v.name().to_owned()).unwrap_or_default())
         }
         _ => {
             // test_syscall_pagesize
@@ -8353,17 +8290,8 @@ fn cmd_superlock(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> 
         let h = host.borrow();
         let vfs = match vfs_name.as_deref() {
             None => h.disk_vfs(),
-            Some(n) if h.unix_family_vfs(n).is_some() && cfg!(unix) => h.unix_family_vfs(n).expect("checked"),
-            Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
-            Some("apndvfs") if h.apnd_vfs.is_some() => h.apnd_vfs.clone().expect("checked"),
-            Some("crash") if crate::crash::current().is_some() => {
-                crate::crash::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
-            }
-            Some("writecrash") if crate::crash::writecrash_current().is_some() => {
-                crate::crash::writecrash_current().map(|v| v as Arc<dyn Vfs>).expect("checked")
-            }
-            Some(n) => match h.named_vfs.get(n) {
-                Some(v) => v.clone() as Arc<dyn Vfs>,
+            Some(n) => match sqliters_vfs::vfs_find(Some(n)) {
+                Some(v) => v,
                 None => return Err(TclControl::Error("unknown error".to_owned())),
             },
         };
@@ -13483,7 +13411,9 @@ fn cmd_load_static_extension(
             let mut h = host.borrow_mut();
             let orig = h.disk_vfs();
             h.apnd_vfs = Some(Arc::new(sqliters_vfs::appendvfs::AppendVfs::new(orig)));
-            h.register_vfs_name("apndvfs", false);
+            if let Some(vfs) = &h.apnd_vfs {
+                sqliters_vfs::vfs_register(Arc::clone(vfs), false);
+            }
             continue;
         }
         let (_db_id, conn, db_cmd_name) = match &resolved {
@@ -13724,7 +13654,23 @@ fn cmd_db_status(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclR
         return Ok(format!("0 {} 0", current as i32));
     }
     if op != "CACHE_USED" && number != Some(1) && cache_stat.is_none() {
-        return Ok("0".to_owned());
+        // test1.c test_db_status: `[list SQLITE_OK cur hi]` for the remaining counters
+        // (LOOKASIDE_*, SCHEMA_USED, STMT_USED, ...)
+        let code = match (op, number) {
+            ("LOOKASIDE_USED", _) | (_, Some(0)) => 0,
+            ("SCHEMA_USED", _) | (_, Some(2)) => 2,
+            ("STMT_USED", _) | (_, Some(3)) => 3,
+            ("LOOKASIDE_HIT", _) | (_, Some(4)) => 4,
+            ("LOOKASIDE_MISS_SIZE", _) | (_, Some(5)) => 5,
+            ("LOOKASIDE_MISS_FULL", _) | (_, Some(6)) => 6,
+            _ => return Ok("0".to_owned()),
+        };
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+        let reset = parse_tcl_bool(reset).map_err(TclControl::Error)?;
+        let (cur, hi) = conn
+            .db_status64(code, reset)
+            .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+        return Ok(format!("0 {} {}", cur as i32, hi as i32));
     }
     let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
     let reset = parse_tcl_bool(reset).map_err(TclControl::Error)?;
@@ -15919,16 +15865,8 @@ fn api_open_impl(
         let mut vfs_error = None;
         let vfs = match wanted.as_deref() {
             None | Some("") | Some("memdb") => h.disk_vfs(),
-            Some(n) if h.unix_family_vfs(n).is_some() && cfg!(unix) => h.unix_family_vfs(n).expect("checked"),
-            Some(n) if is_supported_default_vfs_name(n) => Arc::clone(&h.disk_vfs),
-            Some("crash") if crate::crash::current().is_some() => {
-                crate::crash::current().map(|v| v as Arc<dyn Vfs>).expect("checked")
-            }
-            Some("writecrash") if crate::crash::writecrash_current().is_some() => {
-                crate::crash::writecrash_current().map(|v| v as Arc<dyn Vfs>).expect("checked")
-            }
-            Some(n) => match h.named_vfs.get(n) {
-                Some(v) => v.clone() as Arc<dyn Vfs>,
+            Some(n) => match sqliters_vfs::vfs_find(Some(n)) {
+                Some(v) => v,
                 None => {
                     vfs_error = Some(sqliters_types::SqliteError::new(
                         ErrorCode::Error,

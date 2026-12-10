@@ -10,7 +10,7 @@ use sqliters_vfs::{MemoryVfs, OpenFlags, Vfs};
 
 
 /// Parsed target produced by [`parse_sqlite_uri`] (`sqlite3ParseUri` in `sqlite/src/main.c:3150-3355`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct ParsedOpenTarget {
     pub path: String,
     pub is_memory: bool,
@@ -23,6 +23,9 @@ pub(crate) struct ParsedOpenTarget {
     /// `cache=shared` (true) / `cache=private` (false), main.c:3291-3296.
     pub cache_shared: Option<bool>,
     pub(crate) sqlite_memdb: bool,
+    /// The `vfs=` name when it is not one of the library's own and not the VFS the caller
+    /// opens with: `sqlite3ParseUri` finds it with `sqlite3_vfs_find` (main.c:3340-3347).
+    pub(crate) registered_vfs: Option<Arc<dyn Vfs>>,
     /// The query parameters as sqlite3ParseUri leaves them after the file name (key, value),
     /// which `sqlite3_uri_parameter` and a VFS's xOpen of the main database see.
     pub(crate) uri_params: Vec<(String, String)>,
@@ -30,7 +33,9 @@ pub(crate) struct ParsedOpenTarget {
 
 impl ParsedOpenTarget {
     pub(crate) fn named_vfs(&self, default: &Arc<dyn Vfs>) -> Arc<dyn Vfs> {
-        if self.sqlite_memdb && !default.is_sqlite_memdb() {
+        if let Some(vfs) = &self.registered_vfs {
+            Arc::clone(vfs)
+        } else if self.sqlite_memdb && !default.is_sqlite_memdb() {
             MemoryVfs::for_sqlite_uri(&self.path, default.lock_geometry())
         } else {
             Arc::clone(default)
@@ -150,6 +155,7 @@ pub(crate) fn parse_sqlite_uri(
             enable_8_3_names: false,
             cache_shared: None,
             sqlite_memdb: false,
+            registered_vfs: None,
             uri_params: Vec::new(),
         });
     }
@@ -165,6 +171,7 @@ pub(crate) fn parse_sqlite_uri(
             enable_8_3_names: false,
             cache_shared: None,
             sqlite_memdb: false,
+            registered_vfs: None,
             uri_params: Vec::new(),
         });
     }
@@ -180,6 +187,7 @@ pub(crate) fn parse_sqlite_uri(
             enable_8_3_names: false,
             cache_shared: None,
             sqlite_memdb: false,
+            registered_vfs: None,
             uri_params: Vec::new(),
         });
     }
@@ -292,11 +300,16 @@ pub(crate) fn parse_sqlite_uri(
             }
         }
     }
+    // main.c:3337-3347: `pVfs = sqlite3_vfs_find(zVfs); if( pVfs==0 ){ "no such vfs: %s" }`
+    let mut registered_vfs = None;
     if let Some(name) = &selected_vfs
         && !matches!(name.as_str(), "unix" | "unix-none" | "unix-dotfile" | "unix-excl" | "memdb")
         && custom_vfs_name != Some(name.as_str())
     {
-        return Err(SqliteError::new(ErrorCode::Error, format!("no such vfs: {name}")));
+        registered_vfs = sqliters_vfs::vfs_find(Some(name));
+        if registered_vfs.is_none() {
+            return Err(SqliteError::new(ErrorCode::Error, format!("no such vfs: {name}")));
+        }
     }
     let sqlite_memdb = selected_vfs.as_deref() == Some("memdb");
     let uri_params = query_opt.map(c_uri_param_list).unwrap_or_default();
@@ -313,6 +326,7 @@ pub(crate) fn parse_sqlite_uri(
             enable_8_3_names,
             cache_shared,
             sqlite_memdb,
+            registered_vfs: registered_vfs.clone(),
             uri_params: uri_params.clone(),
         });
     }
@@ -330,6 +344,7 @@ pub(crate) fn parse_sqlite_uri(
             enable_8_3_names,
             cache_shared,
             sqlite_memdb,
+            registered_vfs: registered_vfs.clone(),
             uri_params: uri_params.clone(),
         });
     }
@@ -345,6 +360,7 @@ pub(crate) fn parse_sqlite_uri(
             enable_8_3_names,
             cache_shared,
             sqlite_memdb,
+            registered_vfs: registered_vfs.clone(),
             uri_params: uri_params.clone(),
         });
     }
@@ -360,6 +376,7 @@ pub(crate) fn parse_sqlite_uri(
         enable_8_3_names,
         cache_shared,
         sqlite_memdb,
+        registered_vfs,
         uri_params,
     })
 }

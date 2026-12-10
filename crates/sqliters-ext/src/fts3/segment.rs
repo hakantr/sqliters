@@ -37,7 +37,7 @@ pub(crate) struct SegFilter {
 }
 
 /// `Fts3SegReader`
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct SegReader {
     pub i_idx: i32,
     pub b_lookup: bool,
@@ -80,9 +80,11 @@ impl SegReader {
 }
 
 /// `Fts3MultiSegReader`
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct MultiSegReader {
     pub segs: Vec<SegReader>,
+    /// `iColFilter` (set by `sqlite3Fts3MsrIncrStart`)
+    pub i_col_filter: i32,
     pub filter: SegFilter,
     pub n_advance: usize,
     pub b_restart: bool,
@@ -715,6 +717,135 @@ pub(crate) fn seg_reader_start_filter(
     seg_reader_start(tab, ctx, csr, term.as_deref())
 }
 
+/// `sqlite3Fts3MsrIncrStart` (fts3_write.c:2816). The leaf nodes are read whole: the
+/// incremental BLOB reads of `fts3SegReaderIncrRead` (`nPopulate`) are not ported, so every
+/// doclist is fully populated.
+pub(crate) fn msr_incr_start(
+    tab: &mut Fts3Table,
+    ctx: &mut dyn VTabHostContext,
+    csr: &mut MultiSegReader,
+    i_col: i32,
+    term: &[u8],
+) -> Result<()> {
+    let n_segment = csr.segs.len();
+    let desc = tab.b_desc_idx;
+    let cmp: fn(&SegReader, &SegReader) -> i32 = if desc { seg_reader_doclist_cmp_rev } else { seg_reader_doclist_cmp };
+    // Advance each segment iterator until it points to the term zTerm/nTerm.
+    seg_reader_start(tab, ctx, csr, Some(term))?;
+    // Determine how many of the segments actually point to zTerm/nTerm.
+    let mut i = 0;
+    while i < n_segment {
+        let seg = &csr.segs[i];
+        if seg.a_node.is_none() || seg_reader_term_cmp(seg, term) != 0 {
+            break;
+        }
+        i += 1;
+    }
+    csr.n_advance = i;
+    // Advance each of the segments to point to the first docid.
+    for j in 0..csr.n_advance {
+        csr.segs[j].first_docid(desc);
+    }
+    seg_reader_sort(&mut csr.segs, i, i, cmp);
+    csr.i_col_filter = i_col;
+    Ok(())
+}
+
+/// One entry returned by [`msr_incr_next`].
+pub(crate) struct IncrEntry {
+    pub i_docid: i64,
+    /// the position list, followed by the bytes that follow it in the node (they stay visible
+    /// in C, which hands out a pointer into the node)
+    pub list: Vec<u8>,
+    /// the list length without the terminator
+    pub n_list: usize,
+    /// where the list lives in a segment node: `(Fts3SegReader.iIdx, offset in aNode)`, so that
+    /// an in-place edit by `fts3EvalNearTrim()` can be written back (`None` for a pending-terms
+    /// segment, whose list is copied into `aBuffer`)
+    pub src: Option<(i32, usize)>,
+}
+
+impl MultiSegReader {
+    /// Write `bytes` into the node of the segment `i_idx` at `off` (an in-place edit of a
+    /// position list handed out by [`msr_incr_next`]).
+    pub(crate) fn poke_node(&mut self, i_idx: i32, off: usize, bytes: &[u8]) {
+        if let Some(seg) = self.segs.iter_mut().find(|s| s.i_idx == i_idx)
+            && let Some(node) = seg.a_node.as_mut()
+        {
+            let end = (off + bytes.len()).min(node.len());
+            if off < end {
+                node[off..end].copy_from_slice(&bytes[..end - off]);
+            }
+        }
+    }
+}
+
+/// `sqlite3Fts3MsrIncrNext` (fts3_write.c:2707): the next docid of an incrementally read
+/// term, or `None` at the end.
+pub(crate) fn msr_incr_next(desc_idx: bool, csr: &mut MultiSegReader) -> Option<IncrEntry> {
+    let n_merge = csr.n_advance;
+    let cmp: fn(&SegReader, &SegReader) -> i32 = if desc_idx { seg_reader_doclist_cmp_rev } else { seg_reader_doclist_cmp };
+    if n_merge == 0 {
+        return None;
+    }
+    loop {
+        if csr.segs[0].p_offset_list.is_none() {
+            return None;
+        }
+        let i_docid = csr.segs[0].i_docid;
+        let seg_idx = csr.segs[0].i_idx;
+        let (ls, ln) = csr.segs[0].next_docid(desc_idx, true).unwrap_or((0, 0));
+        // the list as the node holds it (fts3ColumnFilter on a malformed list reads on into
+        // the bytes that follow)
+        let node_len = csr.segs[0].node().len();
+        let mut list: Vec<u8> = csr.segs[0].node().get(ls.min(node_len)..).unwrap_or(&[]).to_vec();
+        list.truncate(ln.max(list.len().min(ln + 64)));
+        let mut j = 1;
+        while j < n_merge && csr.segs[j].p_offset_list.is_some() && csr.segs[j].i_docid == i_docid {
+            csr.segs[j].next_docid(desc_idx, false);
+            j += 1;
+        }
+        seg_reader_sort(&mut csr.segs, n_merge, j, cmp);
+        let mut n_list = ln;
+        let mut src = Some((seg_idx, ls));
+        if n_list > 0 && csr.segs[0].is_pending() {
+            // fts3MsrBufferData: nList+1 bytes then zero padding
+            list.truncate(n_list + 1);
+            list.resize(n_list + 1 + FTS3_NODE_PADDING, 0);
+            src = None;
+        }
+        let mut lstart = 0usize;
+        if csr.i_col_filter >= 0 {
+            let before = list.clone();
+            let (s, l) = column_filter(csr.i_col_filter, true, &mut list, 0, n_list);
+            lstart = s;
+            n_list = l;
+            // fts3ColumnFilter(.., bZero=1) zeroes the node's own bytes
+            if let Some((idx, off)) = src
+                && list != before
+            {
+                csr.poke_node(idx, off, &list[..ln.min(list.len())]);
+            }
+        }
+        if n_list > 0 {
+            let end = (lstart + n_list + 64).min(list.len());
+            let out = list.get(lstart..end).unwrap_or(&[]).to_vec();
+            return Some(IncrEntry { i_docid, list: out, n_list, src: src.map(|(i, o)| (i, o + lstart)) });
+        }
+    }
+}
+
+/// `sqlite3Fts3MsrIncrRestart` (fts3_write.c:2871)
+pub(crate) fn msr_incr_restart(csr: &mut MultiSegReader) {
+    csr.n_advance = 0;
+    csr.b_restart = true;
+    for seg in csr.segs.iter_mut() {
+        seg.p_offset_list = None;
+        seg.n_offset_list = 0;
+        seg.i_docid = 0;
+    }
+}
+
 /// `sqlite3Fts3SegReaderStep` (fts3_write.c:1684). `Ok(true)` is `SQLITE_ROW`.
 pub(crate) fn seg_reader_step(
     tab: &mut Fts3Table,
@@ -799,7 +930,7 @@ pub(crate) fn seg_reader_step(
                     lstart = s;
                     n_list = l;
                 }
-                let Some(list) = list.get(lstart..lstart + n_list) else {
+                let Some(list) = list.get(lstart..).filter(|l| l.len() >= n_list) else {
                     return Err(corrupt());
                 };
                 if !is_ignore_empty || n_list > 0 {
@@ -816,7 +947,7 @@ pub(crate) fn seg_reader_step(
                         delta = (i_docid as u64).wrapping_sub(i_prev as u64) as i64;
                     }
                     if is_first {
-                        let n = first_filter(delta, list, &mut doclist);
+                        let n = first_filter(delta, list, n_list, &mut doclist);
                         if n > 0 {
                             i_prev = i_docid;
                         }
@@ -824,7 +955,7 @@ pub(crate) fn seg_reader_step(
                         put_varint(&mut doclist, delta);
                         i_prev = i_docid;
                         if is_require_pos {
-                            doclist.extend_from_slice(list);
+                            doclist.extend_from_slice(&list[..n_list]);
                             doclist.push(0);
                         }
                     }

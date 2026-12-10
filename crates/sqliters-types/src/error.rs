@@ -185,6 +185,7 @@ pub mod extended {
     pub const SQLITE_IOERR_MMAP: i32 = (ErrorCode::IoErr as i32) | (24 << 8);
     pub const SQLITE_IOERR_GETTEMPPATH: i32 = (ErrorCode::IoErr as i32) | (25 << 8);
     pub const SQLITE_IOERR_CONVPATH: i32 = (ErrorCode::IoErr as i32) | (26 << 8);
+    pub const SQLITE_IOERR_DATA: i32 = (ErrorCode::IoErr as i32) | (32 << 8);
     pub const SQLITE_IOERR_IN_PAGE: i32 = (ErrorCode::IoErr as i32) | (34 << 8);
 
     pub const SQLITE_BUSY_RECOVERY: i32 = (ErrorCode::Busy as i32) | (1 << 8);

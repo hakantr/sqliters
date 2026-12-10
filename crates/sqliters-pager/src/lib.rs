@@ -398,6 +398,9 @@ pub struct Pager {
     synchronous_user_set: bool,
     default_wal_synchronous: u8,
     locking_mode: LockingMode,
+    /// The mode last asked for with `set_locking_mode`, even where the pager ignores it
+    /// (memdb pagers are always exclusive here, while C's start in NORMAL mode and take PRAGMA).
+    locking_mode_requested: LockingMode,
     journal_mode: JournalMode,
     // The target is visible while the page-one write belongs to the
     // statement paused at its result row.
@@ -407,6 +410,10 @@ pub struct Pager {
 
     header: DatabaseHeader,
     header_loaded: bool,
+    /// A read transaction has read the header since the pager was opened or
+    /// `invalidate_header_loaded`: C's `lockBtree()` has run, so the journal mode (WAL or not)
+    /// is known and `OP_JournalMode` does not read the file (vdbe.c OP_JournalMode).
+    header_probed_once: bool,
     page_size_fixed: bool,
     /// `Pager.iDataVersion` (`pager.c:669`), the value behind `PRAGMA data_version`: starts at 1
     /// (C resets the cache once while opening) and is incremented wherever C calls
@@ -819,6 +826,7 @@ impl Pager {
             default_wal_synchronous: options.default_wal_synchronous.min(3),
             // pager.c:5067,5118: memory, private TEMP and immutable files
             // use tempFile semantics, including exclusiveMode=1.
+            locking_mode_requested: LockingMode::Normal,
             locking_mode: if is_memdb_backing || db_kind == DatabaseKind::PrivateTemporary || options.immutable {
                 LockingMode::Exclusive
             } else { LockingMode::Normal },
@@ -828,6 +836,7 @@ impl Pager {
             journal_size_limit: -1,
             header: candidate_header,
             header_loaded: false,
+            header_probed_once: false,
             page_size_fixed: false,
             data_version: 1,
             pending_encoding: None,
@@ -1534,6 +1543,7 @@ impl Pager {
     /// Updates the pager locking mode (`sqlite3PagerLockingMode`, `pager.c:7404-7415`), returning
     /// the resulting active [`LockingMode`].
     pub fn set_locking_mode(&mut self, mode: LockingMode) -> LockingMode {
+        self.locking_mode_requested = mode;
         if self.can_set_locking_mode() {
             self.locking_mode = mode;
         }
@@ -1964,7 +1974,11 @@ impl Pager {
         {
             return false;
         }
-        true
+        // pager.c:819-823 (case 2): a file that does not take sub-page reads has its overflow
+        // pages read through the page cache
+        self.file
+            .as_ref()
+            .is_some_and(|f| f.device_characteristics() & sqliters_vfs::IOCAP_SUBPAGE_READ != 0)
     }
 
     /// Read an overflow page prefix when direct_overflow_read_ok permits it.
@@ -3010,6 +3024,7 @@ impl Pager {
         self.ensure_not_closed()?;
         if self.state == TransactionState::Open
             && !self.header_loaded
+            && !self.header_probed_once
             && !self.has_sql_journal_mode_after_busy()
             && self.db_kind == DatabaseKind::NamedDisk
         {
@@ -3681,11 +3696,19 @@ impl Pager {
         self.header_loaded
     }
 
+    /// Whether a read transaction has read the header since the pager was opened (see
+    /// `header_probed_once`).
+    #[inline]
+    pub const fn is_header_probed_once(&self) -> bool {
+        self.header_probed_once
+    }
+
     /// Marks the cached database header as unloaded so the next read/write or pragma
     /// re-reads Page 1 from disk (and attaches WAL if Page 1 now has `write_version = 2`).
     #[inline]
     pub fn invalidate_header_loaded(&mut self) {
         self.header_loaded = false;
+        self.header_probed_once = false;
     }
 
     #[inline]
@@ -3860,6 +3883,14 @@ impl Pager {
     /// Starts a read transaction (`SHARED` lock + two-phase WAL discovery + hot-journal recovery
     /// + authoritative 100-byte header validation).
     pub fn begin_read(&mut self) -> Result<()> {
+        let r = self.begin_read_inner();
+        if r.is_ok() && self.header_loaded {
+            self.header_probed_once = true;
+        }
+        r
+    }
+
+    fn begin_read_inner(&mut self) -> Result<()> {
         self.ensure_open_for_lock_recovery()?;
         if self.state != TransactionState::Open {
             return Ok(());
@@ -4182,6 +4213,17 @@ impl Pager {
                     && self.db_kind == DatabaseKind::NamedDisk
                     && (disk_hdr.is_wal() || self.journal_mode == JournalMode::Wal)
                 {
+                    self.open_wal_under_shared_lock()?;
+                } else if discover_wal
+                    && disk_hdr.is_wal()
+                    && !self.immutable
+                    && self.locking_mode_requested != LockingMode::Exclusive
+                    && (self.is_memdb_backing || self.mem_vfs)
+                {
+                    // lockBtree (btree.c:3371-3375): a header whose read version is 2 calls
+                    // sqlite3PagerOpenWal(), which fails with SQLITE_CANTOPEN (pager.c:7754,
+                    // sqlite3PagerWalSupported) on a pager whose VFS has no shared memory
+                    // (memdb) unless the locking mode is exclusive (memdb1-810/820).
                     self.open_wal_under_shared_lock()?;
                 } else {
                     let ps = u64::from(disk_hdr.page_size);
