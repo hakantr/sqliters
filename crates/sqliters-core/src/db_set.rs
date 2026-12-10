@@ -535,6 +535,9 @@ pub struct DatabaseSet {
     /// The generator's schema objects (C's `Schema` of each database, see
     /// `sqliters_codegen::sqliteint::SchemaCache`): kept between generator runs.
     pub(crate) c_schema_cache: std::sync::Mutex<Option<Box<sqliters_codegen::sqliteint::SchemaCache>>>,
+    /// The schema objects a prepare in progress lent to the prepares inside it
+    /// (`sqliters_codegen::sqliteint::Parse::with_schema_lent`).
+    pub(crate) c_schema_lent: std::sync::Mutex<Option<Box<sqliters_codegen::sqliteint::SchemaCache>>>,
     slots: Vec<DbSlot>,
     max_attached: usize,
     enable_view: bool,
@@ -772,6 +775,7 @@ impl DatabaseSet {
             imposter: None,
             vacuum: None,
             c_schema_cache: std::sync::Mutex::new(None),
+            c_schema_lent: std::sync::Mutex::new(None),
             expr_depth_limit: SQLITE_MAX_EXPR_DEPTH,
             max_column_ceiling: SQLITE_MAX_COLUMN,
             column_limit: SQLITE_MAX_COLUMN,

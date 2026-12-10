@@ -2785,6 +2785,32 @@ impl IndexInfoHidden for HiddenCalls<'_, '_> {
     }
 
     fn rhs_value(&mut self, i_cons: i32) -> (i32, Option<Value>) {
+        let out = self.p.schema_out;
+        self.p.lend_schema_back();
+        let r = self.rhs_value_in(i_cons);
+        if out {
+            self.p.lend_schema_out();
+        }
+        r
+    }
+
+    fn collation(&mut self, i_cons: i32) -> Option<String> {
+        let out = self.p.schema_out;
+        self.p.lend_schema_back();
+        let r = self.collation_in(i_cons);
+        if out {
+            self.p.lend_schema_out();
+        }
+        r
+    }
+
+    fn distinct(&self) -> i32 {
+        self.h.e_distinct
+    }
+}
+
+impl HiddenCalls<'_, '_> {
+    fn rhs_value_in(&mut self, i_cons: i32) -> (i32, Option<Value>) {
         if i_cons < 0 || i_cons as usize >= self.term_offsets.len() {
             return (crate::vtab::SQLITE_MISUSE, None); // EV: R-30545-25046
         }
@@ -2803,11 +2829,7 @@ impl IndexInfoHidden for HiddenCalls<'_, '_> {
         (SQLITE_OK, v)
     }
 
-    fn distinct(&self) -> i32 {
-        self.h.e_distinct
-    }
-
-    fn collation(&mut self, i_cons: i32) -> Option<String> {
+    fn collation_in(&mut self, i_cons: i32) -> Option<String> {
         if i_cons < 0 || i_cons as usize >= self.term_offsets.len() {
             return None;
         }
@@ -3031,10 +3053,16 @@ fn vtab_best_index(p: &mut Parse, w: &WhereInfo, tab: TableId, info: &mut IndexI
     dump_index_info_inputs(p, tab, info, hidden);
     let host = p.db.host;
     let term_offsets = info.a_constraint.iter().map(|c| c.i_term_offset).collect();
+    // (the module's own statements prepare against the schema this prepare is using; its
+    // callbacks into this prepare take the objects back for the moment they run)
+    let lent = p.lend_schema_out();
     let (rc, z_err) = {
         let mut calls = HiddenCalls { p, w, h: hidden, term_offsets };
         host.vtab_best_index(vt.id, info, &mut calls)
     };
+    if lent {
+        p.lend_schema_back();
+    }
     dump_index_info_outputs(p, rc, info, hidden);
 
     if rc != SQLITE_OK && rc != crate::vtab::SQLITE_CONSTRAINT {

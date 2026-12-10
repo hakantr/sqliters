@@ -344,7 +344,7 @@ fn vtab_call_constructor(p: &mut Parse, tab: TableId, module: &VtabModule) -> (i
     let eponymous = p.tab(tab).tab_flags & TF_Eponymous != 0;
     p.vtab_ctx.push(tab);
     let host = p.db.host;
-    let r = host.vtab_connect(i_db, &z_module_name, &module.name, &args, eponymous);
+    let r = p.with_schema_lent(|| host.vtab_connect(i_db, &z_module_name, &module.name, &args, eponymous));
     p.vtab_ctx.pop();
 
     match r {
@@ -555,8 +555,9 @@ pub(crate) fn call_vtab_find_scalar(
     n_arg: i32,
     name: &str,
 ) -> Option<(i32, Option<sqliters_types::VTabScalarFunction>)> {
-    let result = sqliters_types::error::catch_callback_panic("vtab xFindFunction", || {
-        p.db.host.vtab_find_scalar(id, n_arg, name)
+    let host = p.db.host;
+    let result = p.with_schema_lent(|| {
+        sqliters_types::error::catch_callback_panic("vtab xFindFunction", || host.vtab_find_scalar(id, n_arg, name))
     });
     match result {
         Ok(result) => Some(result),

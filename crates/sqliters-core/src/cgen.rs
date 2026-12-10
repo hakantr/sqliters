@@ -135,7 +135,6 @@ struct CgenHost<'a> {
     callback_ran: std::cell::Cell<bool>,
     /// Inspect preparation without invoking application virtual-table callbacks.
     suppress_vtab_callbacks: bool,
-    deferred_vtab_connect: Option<&'a std::cell::Cell<bool>>,
     /// The virtual tables the generator needed but the registry has no connection for (an
     /// alter.c function after OP_ParseSchema cleared the schema): the caller connects them
     /// (C: `sqlite3VtabCallConnect()`) and runs the function again
@@ -493,9 +492,6 @@ impl CgenHost<'_> {
     fn vtab_connect_once(
         &self, i_db: usize, table: &str, _module: &str, _args: &[String], eponymous: bool, may_connect: bool,
     ) -> VtabConnect {
-        if let Some(deferred) = self.deferred_vtab_connect {
-            deferred.set(true);
-        }
             if self.suppress_vtab_callbacks { return VtabConnect::Unsupported; }
         // sqlite3VtabCallConnect() (vtab.c:698; build.c:3237 sqlite3ViewGetColumnNames): a virtual table
         // the statement names that is not connected is connected - xConnect runs - as the
@@ -513,15 +509,7 @@ impl CgenHost<'_> {
             if missing && vtab_connect_error(i_db, table).is_none() {
                 let name = table.to_owned();
                 let connected = self.with_lent(|inner, shared| {
-                    crate::connect_vtab_misses(shared, inner, vec![(i_db, name.clone())], &mut Vec::new(), &|| {
-                        // the `Table` the generator holds (vtab.c:698): azArg[0], azArg[3..]; an
-                        // eponymous table is not in the schema
-                        (!eponymous).then(|| crate::vtab::VirtualTableRef {
-                            name: table.to_owned(),
-                            module_name: _module.to_owned(),
-                            args: _args.iter().skip(3).cloned().collect(),
-                        })
-                    })
+                    crate::connect_vtab_misses(shared, inner, vec![(i_db, name.clone())], &mut Vec::new())
                 });
                 if connected == Some(true) {
                     return self.vtab_connect_once(i_db, table, _module, _args, eponymous, false);
@@ -597,7 +585,14 @@ impl CgenHost<'_> {
 
 impl Host for CgenHost<'_> {
     fn prepare_interrupt_pending(&self) -> bool {
-        self.deferred_vtab_connect.is_some()
+        // tokenize.c:616: "if( AtomicLoad(&db->u1.isInterrupted) )" at each token of the statement
+        match &self.src {
+            Source::Lent { inner, .. } => {
+                let inner = inner.borrow();
+                inner.shared_weak.upgrade().is_some_and(|shared| inner.default_interrupt_pending(&shared))
+            }
+            Source::Refs { .. } => false,
+        }
     }
 
     fn progress_ops(&self) -> u64 {
@@ -998,6 +993,14 @@ impl Host for CgenHost<'_> {
         *self.db_set().c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
     }
 
+    fn lend_schema_cache(&self, cache: Box<sqliters_codegen::sqliteint::SchemaCache>) {
+        *self.db_set().c_schema_lent.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
+    }
+
+    fn take_lent_schema_cache(&self) -> Option<Box<sqliters_codegen::sqliteint::SchemaCache>> {
+        self.db_set().c_schema_lent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
     fn schema_log_position(&self, i_db: usize) -> Option<sqliters_codegen::sqliteint::SchemaPos> {
         let ds = self.db_set();
         let slot = ds.slots().get(i_db)?;
@@ -1016,7 +1019,7 @@ impl Host for CgenHost<'_> {
     }
 
     fn vtab_module(&self, name: &str, lazy: bool) -> Option<VtabModule> {
-        if self.suppress_vtab_callbacks && self.deferred_vtab_connect.is_none() { return None; }
+        if self.suppress_vtab_callbacks { return None; }
         let ds = self.db_set();
         let reg = ds.vtab_registry();
         let (module, reg_name) = match reg.get_module(name) {
@@ -1288,7 +1291,7 @@ pub(crate) fn c_prepare_with_file_control(inner: &mut ConnectionInner, sql: &str
 /// Run C's parser and code generator over one statement (`sqlite3Prepare`).
 /// The third value: C's `sqlite3Init()` loaded the schemas during this prepare.
 pub(crate) fn c_prepare(inner: &mut ConnectionInner, sql: &str) -> (PrepareResult, usize, bool) {
-    let (r, tail, loaded, _) = c_prepare_impl(PrepInner::Lent(inner), sql, PrepareBindings::Unbound, None, false);
+    let (r, tail, loaded, _) = c_prepare_impl(PrepInner::Lent(inner), sql, PrepareBindings::Unbound, false);
     (r, tail, loaded)
 }
 
@@ -1299,12 +1302,12 @@ pub(crate) fn c_prepare_read(
     inner: &mut ConnectionInner, sql: &str, bound: Option<&[Value]>,
 ) -> (PrepareResult, usize, bool, bool) {
     let bindings = bound.map_or(PrepareBindings::Unbound, PrepareBindings::Read);
-    c_prepare_impl(PrepInner::Lent(inner), sql, bindings, None, false)
+    c_prepare_impl(PrepInner::Lent(inner), sql, bindings, false)
 }
 
 /// Recompile with the old statement's parameter values (pParse->pReprepare).
 pub(crate) fn c_prepare_bound(inner: &mut ConnectionInner, sql: &str, values: &[Value]) -> (PrepareResult, usize, bool) {
-    let (r, tail, loaded, _) = c_prepare_impl(PrepInner::Lent(inner), sql, PrepareBindings::Read(values), None, false);
+    let (r, tail, loaded, _) = c_prepare_impl(PrepInner::Lent(inner), sql, PrepareBindings::Read(values), false);
     (r, tail, loaded)
 }
 
@@ -1363,29 +1366,9 @@ pub(crate) fn prepared_use(result: PrepareResult, reads_schema: bool, schema_loa
     }
 }
 
-/// Resolve the parser's interrupt check. A true result defers to one real xConnect.
-pub(crate) fn c_prepare_while_interrupted(inner: &ConnectionInner, sql: &str) -> sqliters_types::Result<bool> {
-    let deferred_vtab_connect = std::cell::Cell::new(false);
-    let result = c_prepare_shared(inner, sql, Some(&deferred_vtab_connect), &inner.functions);
-    if deferred_vtab_connect.get() {
-        return Ok(true);
-    }
-    match result {
-        PrepareResult::Program(_) => Ok(false),
-        PrepareResult::Error { code, message, offset } => Err(
-            SqliteError::with_extended(code, message)
-                .with_offset(usize::try_from(offset).unwrap_or(SqliteError::NO_OFFSET)),
-        ),
-        PrepareResult::Unsupported(_) => Err(
-            SqliteError::new(ErrorCode::Interrupt, "interrupted")
-                .with_offset(usize::try_from(inner.c_error_byte_offset).unwrap_or(SqliteError::NO_OFFSET)),
-        ),
-    }
-}
-
 /// Probe the current schema without running optimizer callbacks or publishing prepare effects.
 pub(crate) fn c_prepare_diagnostic(inner: &ConnectionInner, sql: &str) -> PrepareResult {
-    c_prepare_shared(inner, sql, None, &inner.functions)
+    c_prepare_shared(inner, sql, &inner.functions)
 }
 
 /// `sqlite3_prepare()` of a statement that a running statement runs on the same connection
@@ -1495,7 +1478,6 @@ pub(crate) fn prepare_nested(
         schema_read: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: false,
-        deferred_vtab_connect: None,
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),
@@ -1543,7 +1525,6 @@ pub(crate) fn run_alter_function(
         schema_read: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: false,
-        deferred_vtab_connect: None,
         vtab_misses: Some(vtab_misses),
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),
@@ -1650,7 +1631,6 @@ pub(crate) fn run_init_check(
         schema_read: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: true,
-        deferred_vtab_connect: None,
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),
@@ -1692,7 +1672,6 @@ pub(crate) fn c_apply_schema_event(
             schema_read: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
             suppress_vtab_callbacks: false,
-            deferred_vtab_connect: None,
             vtab_misses: None,
             vtabs: std::cell::RefCell::new(Vec::new()),
             imposters: std::cell::OnceCell::new(),
@@ -1715,7 +1694,6 @@ pub(crate) fn c_apply_schema_event(
 fn c_prepare_shared(
     inner: &ConnectionInner,
     sql: &str,
-    deferred_vtab_connect: Option<&std::cell::Cell<bool>>,
     functions: &FunctionRegistry,
 ) -> PrepareResult {
     let effects = take_c_pragma_effects();
@@ -1723,7 +1701,7 @@ fn c_prepare_shared(
     let rowest = take_c_rowest_clamped();
     let quiet = C_QUIET.with(|c| c.replace(true));
     let (result, _, _, _) = without_authorizer(|| c_prepare_impl(
-        PrepInner::Shared(inner, functions), sql, PrepareBindings::Unbound, deferred_vtab_connect, true,
+        PrepInner::Shared(inner, functions), sql, PrepareBindings::Unbound, true,
     ));
     C_QUIET.with(|c| c.set(quiet));
     C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
@@ -1743,12 +1721,11 @@ fn c_prepare_impl(
     inner: PrepInner<'_>,
     sql: &str,
     bindings: PrepareBindings<'_>,
-    deferred_vtab_connect: Option<&std::cell::Cell<bool>>,
     suppress_vtab_callbacks: bool,
 ) -> (PrepareResult, usize, bool, bool) {
     #[cfg(feature = "test-diagnostics")]
     sqliters_types::test_diagnostics::new_codegen_log_pass();
-    let interrupted = deferred_vtab_connect.is_some();
+    let interrupted = matches!(&inner, PrepInner::Lent(i) if i.shared_weak.upgrade().is_some_and(|shared| i.default_interrupt_pending(&shared)));
     let use_auth = !C_NO_AUTHORIZER.with(std::cell::Cell::get);
     let (busy_timeout, wal_autocheckpoint, default_locking_mode) = {
         let i: &ConnectionInner = match &inner {
@@ -1786,7 +1763,6 @@ fn c_prepare_impl(
         schema_read: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks,
-        deferred_vtab_connect,
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),
@@ -1868,7 +1844,6 @@ pub(crate) fn c_generator_scope<R>(inner: &mut ConnectionInner, f: impl for<'a> 
         schema_read: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: false,
-        deferred_vtab_connect: None,
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),
@@ -1928,7 +1903,6 @@ pub(crate) fn prepare_nested_pragma_program_with(
         schema_read: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: !connect_vtabs,
-        deferred_vtab_connect: None,
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),

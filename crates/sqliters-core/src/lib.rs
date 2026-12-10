@@ -8819,7 +8819,6 @@ pub(crate) fn connect_vtab_misses(
     inner: &mut ConnectionInner,
     misses: Vec<(usize, String)>,
     tried: &mut Vec<(usize, String)>,
-    found: &dyn Fn() -> Option<crate::vtab::VirtualTableRef>,
 ) -> bool {
     let mut any = false;
     for (i_db, table) in misses {
@@ -8839,7 +8838,7 @@ pub(crate) fn connect_vtab_misses(
             inner.ensure_schemas_loaded_for_prepare(false).map(|_| ())
         }).and_then(|()| inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
             ctx.stmt_tx.interrupt_vtab_declaration = interrupted;
-            crate::vtab::ensure_vtab_connected_found(ctx, DatabaseId(i_db), &table, true, Some(found())).map(|_| ())
+            crate::vtab::ensure_vtab_connected(ctx, DatabaseId(i_db), &table, true).map(|_| ())
         }));
         if let Err(e) = res {
             cgen::note_vtab_connect_error(i_db, &table, e.extended_code, e.message);
@@ -10896,24 +10895,19 @@ impl Statement {
         sql: &str,
         mode: PrepareMode,
     ) -> Result<Self> {
-        let result = if inner.default_interrupt_pending(shared) {
-            cgen::c_prepare_while_interrupted(inner, sql)
-                .and_then(|_deferred_connect| Self::compile_in_session(shared, inner, sql, mode))
-        } else {
-            inner.c_schema_valid_checked = false;
-            match Self::compile_in_session(shared, inner, sql, mode) {
-                // sqlite3Prepare(): "if( pParse->checkSchema && db->init.busy==0 ){
-                // schemaIsValid(pParse); }" - a schema another connection changed is reset
-                // (SQLITE_SCHEMA) and sqlite3LockAndPrepare() prepares the statement again
-                Err(e) if e.code == ErrorCode::Error
-                    && c_sets_check_schema(&e.message)
-                    && !inner.c_schema_valid_checked
-                    && inner.c_schema_valid_check()? =>
-                {
-                    Self::compile_in_session(shared, inner, sql, mode)
-                }
-                r => r,
+        inner.c_schema_valid_checked = false;
+        let result = match Self::compile_in_session(shared, inner, sql, mode) {
+            // sqlite3Prepare(): "if( pParse->checkSchema && db->init.busy==0 ){
+            // schemaIsValid(pParse); }" - a schema another connection changed is reset
+            // (SQLITE_SCHEMA) and sqlite3LockAndPrepare() prepares the statement again
+            Err(e) if e.code == ErrorCode::Error
+                && c_sets_check_schema(&e.message)
+                && !inner.c_schema_valid_checked
+                && inner.c_schema_valid_check()? =>
+            {
+                Self::compile_in_session(shared, inner, sql, mode)
             }
+            r => r,
         };
         // (the rows the loads of this prepare read are not kept past it)
         inner.db_set.c_drop_all_kept_schema_rows();
@@ -11125,7 +11119,18 @@ impl Statement {
         let select_schema_use = match (&stmt_opt, rejected_explain_use) {
             (_, Some(usage)) => Some(usage),
             (Some(st), None) => Some(select_schema_use_of(inner, st, &raw_sql, None)),
-            (None, None) => None,
+            (None, None) => {
+                // (tokenize.c:616: sqlite3RunParser() stops at the first token of an empty
+                // statement, a comment or ";" too when an interrupt is pending)
+                if inner.default_interrupt_pending(shared)
+                    && let (sqliters_codegen::PrepareResult::Error { code, message, offset }, ..) =
+                        cgen::c_prepare_read(inner, &raw_sql, None)
+                {
+                    let ce = SqliteError::with_extended(code, message);
+                    return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
+                }
+                None
+            }
         };
         if let Some(e) = inner.c_schema_read_err.take() {
             return Err(e);
