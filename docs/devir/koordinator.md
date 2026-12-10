@@ -8,11 +8,12 @@ Bu not koordinatör oturumunun (ana worktree, dal `tek-c-yolu`) devridir. Kurall
 - **Doğrulamalar (taban d31, `target/koord/<etiket>-tcl.log`):**
   - koord-r64: `trunk-denetim` `bebea24d` (R64 + iki reprepare beklentisi). cargo 59 = koord-r61. Tcl sürüyor.
   - koord-r63: `paylasim` `cab9d55e` (R63 + R64). cargo 59. Tcl sürüyor.
-  - koord-r65: `yetenek` `fb4ad891` (R65 + R63 + R64). cargo 59. Tcl sürüyor.
-  - k1: `yetenek` `adebe723` (+ R66 `7df14ee6` + R67 `e42da621`; vfs/lib.rs IOCAP sabiti çakışması elle). cargo 62: R66 `c44215aa` DROP TABLE'da sahte CORRUPT (yeniden üretme `scratchpad/k64/dc.sql`); R69'a mesajla verildi. k1 Tcl koşulmayacak; R69 düzeltmesinden sonra k2 (R66 + düzeltme + R67 + R68) kurulup doğrulanacak.
-  - Birleştirme sırası: `bebea24d` → `cab9d55e` → `fb4ad891` (her biri temizse), sonra k2.
+  - koord-r65 (`fb4ad891`): cargo 59; Tcl 382 dosyada durduruldu, k2 kapsıyor.
+  - k1 (`adebe723`): cargo 62, R66 `c44215aa` sahte CORRUPT; R69 `3fb1cfbe` düzeltti. Tcl koşulmadı.
+  - **k2** (`yetenek` `2de82e60` = k1 + trunk-denetim `c2e3e3ca` R69; ikililer `bin/k2-2de82e6`): cargo 59 = koord-r61. Tcl sürüyor (`koord-k2-tcl.log`). Fark çıkarsa dosyayı `bin/r65-fb4ad89` ile tek başına koşup kaynağı ayır.
+  - Birleştirme sırası: `bebea24d` (koord-r64) → `cab9d55e` (koord-r63) → `2de82e60` (k2; yetenek dalı, R65/R66/R67/R69 içerir). trunk-denetim'in `aa2ea129`'u yalnız belge birleştirmesi; R70 orada sürüyor.
   - e_fts3 5904 → 5903: R67 analizi tamam (OOM dışı 194 alt test C ile aynı, fark 72 OOM döngüsünün sayısı); koşular bitince `sapmalar.tsv`/`SAPMALAR.md`'ye `bellek-sayi` "geçici" kaydı.
-- **Ajanlar:** R68 `paylasim` 32. tur (sqliters-sc, `79d56f4c`'den; Y-62 adım 2 kademeli, düz SELECT önce), R69 `trunk-denetim` tur 4 (sqliters-ref, `82fd2ed2`'den; önce c44215aa düzeltmesi, sonra y64 birim tabloları). Boş: `yetenek` (k1 orada; sonraki tur swarmvtab, dbpagefault-2, mutex, types3-1.6).
+- **Ajanlar:** R68 `paylasim` 32. tur (sqliters-sc, `79d56f4c`'den; Y-62 adım 2 kademeli, düz SELECT önce), R70 FTS3 kuyruğu (sqliters-ref, dal `trunk-denetim`, `aa2ea129`'dan; Y-48 fts3rnd önce). R69 bitti (`c2e3e3ca`). Boş: `yetenek` (k2 orada; sonraki tur swarmvtab, dbpagefault-2, mutex, types3-1.6). R69'un paylasim'e bulduğu üç fark: prepare kuyruğu (eb14d27), `.eqp full` (b895bb3), şema yükleme sarmalı (vtab2-5.3, fkey1-8.3).
 - **Kullanıcıya raporlanan:** Y-62 adım 2 R63 ve R67'de başlanmadı (iki tur); R68'de kademeli plan.
 - Scratch: `/tmp/claude-1000/s/090254133245/scratchpad/`. Y-64 listeleri: `target/koord/y64/`.
 
