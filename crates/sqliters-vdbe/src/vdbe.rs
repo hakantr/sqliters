@@ -6080,7 +6080,10 @@ impl Vdbe {
                                 let root = bt.create_index()?;
                                 (root, false, key_sort_orders(k))
                             }
-                            None => (bt.create_table()?, true, Vec::new()),
+                            // vdbe.c OP_OpenEphemeral: "If a transient table is required, just use
+                            // the automatically created table with root-page 1 (an
+                            // BLOB_INTKEY table)": pCx->pgnoRoot = SCHEMA_ROOT.
+                            None => (1, true, Vec::new()),
                         };
                         let cur = bt.bc_cursor(root, true, key_info.is_some())?;
                         let x = match self.ephem.iter().position(Option::is_none) {
