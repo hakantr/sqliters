@@ -2931,8 +2931,26 @@ impl ConnectionInner {
             }
         }
         let rows = crate::db_set::DbSlot::read_schema_rows(bt);
-        // analyze.c:1850: sqlite3AnalysisLoad() reads sqlite_stat1 in the same transaction
-        let (stat, stat_raw) = rows.as_ref().ok().map(|(r, _)| crate::db_set::DbSlot::read_stat1_rows(bt, r)).unwrap_or_default();
+        // prepare.c:392: the schema table is read with sqlite3_exec(); its statement ends the
+        // read transaction when it halts (vdbeaux.c sqlite3VdbeHalt -> btreeEndTransaction, no
+        // other statement is active)
+        let has_stat1 = rows.as_ref().is_ok_and(|(r, _)| {
+            r.iter().any(|r| r.ty == "table" && r.name.eq_ignore_ascii_case("sqlite_stat1"))
+        });
+        // (not while a statement is running or the user's transaction is open: the halt of the
+        // schema exec leaves the transaction to them, vdbeaux.c:3500 db->nVdbeActive>1)
+        let own_tx = opened && has_stat1 && !self.in_user_btree_tx && self.activity.has_no_active_tx();
+        if own_tx {
+            let _ = bt.end_read_if_unused();
+        }
+        // analyze.c:1979 (prepare.c:411): sqlite3AnalysisLoad() reads sqlite_stat1 with its own
+        // sqlite3_exec(): a read transaction of its own where the load's one is over
+        let stat_tx = if own_tx { self.busy_policy.retry_btree(bt, |b| b.begin_read()).is_ok() } else { true };
+        let (stat, stat_raw) = if stat_tx {
+            rows.as_ref().ok().map(|(r, _)| crate::db_set::DbSlot::read_stat1_rows(bt, r)).unwrap_or_default()
+        } else {
+            Default::default()
+        };
         // prepare.c:360-368, 410-417: "if( openedTransaction ) sqlite3BtreeCommit(pDb->pBt)"
         if opened {
             let _ = bt.end_read_if_unused();
