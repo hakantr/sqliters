@@ -3365,9 +3365,9 @@ impl Pager {
             self.suppress_auto_wal = false;
             if let Err(e) = step_res {
                 let _ = self.rollback_retaining_read(false);
-                if defer && tx_rb_mode == JournalMode::Off {
-                    self.journal_mode = old_mode;
-                }
+                // vdbe.c:8466-8476: "if( rc ) eNew = eOld; eNew = sqlite3PagerSetJournalMode(pPager, eNew)"
+                // puts the old mode back whenever sqlite3BtreeSetVersion() failed.
+                self.journal_mode = old_mode;
                 if self.locking_mode == LockingMode::Normal {
                     let _ = self.unlock_db_file(LockLevel::NoLock);
                 }
