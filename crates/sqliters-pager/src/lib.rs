@@ -490,6 +490,9 @@ pub struct Pager {
 
     /// Transaction-level undo state for atomic rollback
     tx_orig_page_count: Pgno,
+    /// `Pager.dbOrigSize` as the journal header stores it (pager.c:1576): the pager's own size
+    /// (the file's page count read by SharedLock, `pagerPagecount`), not the b-tree's image.
+    tx_orig_db_size: Pgno,
     /// pager.c `Pager.dbFileSize`: pages in the database file; valid in a write transaction
     /// (`sqlite3PagerBegin`, pager.c:6063; grown by pager_write_pagelist, pager.c:4571)
     db_file_size: Pgno,
@@ -871,6 +874,7 @@ impl Pager {
             n_read: 0,
             state: TransactionState::Open,
             tx_orig_page_count: 0,
+            tx_orig_db_size: 0,
             db_file_size: 0,
             tx_orig_header: DatabaseHeader::default(),
             tx_orig_auto_vacuum: AutoVacuumMode::None,
@@ -1361,7 +1365,7 @@ impl Pager {
             let _ = df.close();
         }
 
-        let store = Arc::new(MemoryVfs::with_lock_geometry(self.lock_geometry));
+        let store = MemoryVfs::for_sqlite_uri("", self.lock_geometry);
         let mem_vfs: Arc<dyn Vfs> = store.clone();
         let mem_file = mem_vfs.open(
             Some(Path::new("deserialized.db")),
@@ -2677,7 +2681,7 @@ impl Pager {
             hdr[8..12].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
         }
         hdr[12..16].copy_from_slice(&self.journal_nonce.to_be_bytes());
-        hdr[16..20].copy_from_slice(&self.tx_orig_page_count.to_be_bytes());
+        hdr[16..20].copy_from_slice(&self.tx_orig_db_size.to_be_bytes());
         hdr[20..24].copy_from_slice(&self.journal_sector_size.to_be_bytes());
         hdr[24..28].copy_from_slice(&self.header.page_size.to_be_bytes());
         let mut n_write = 0usize;
@@ -2864,13 +2868,18 @@ impl Pager {
         if self.no_lock {
             return false;
         }
-        if self.is_pager_memdb() {
-            return false;
-        }
-        if self.locking_mode == LockingMode::Exclusive {
+        // pPager->exclusiveMode (a memdb pager here is always exclusive; C's starts NORMAL and
+        // takes PRAGMA locking_mode, hence the requested mode).
+        let exclusive = if self.is_pager_memdb() {
+            self.locking_mode_requested == LockingMode::Exclusive
+        } else {
+            self.locking_mode == LockingMode::Exclusive
+        };
+        if exclusive {
             return true;
         }
-        self.file.as_ref().is_some_and(|f| f.supports_wal_shm())
+        // memdb's io methods have no xShmMap (memdb.c:176)
+        !self.is_pager_memdb() && self.file.as_ref().is_some_and(|f| f.supports_wal_shm())
     }
 
     fn open_wal_under_shared_lock(&mut self) -> Result<()> {
@@ -2892,10 +2901,12 @@ impl Pager {
             self.acquire_exclusive_lock_or_restore()?;
         }
 
-        let wpath = self
-            .wal_path
-            .as_deref()
-            .ok_or_else(|| SqliteError::misuse("NamedDisk database missing wal_path"))?;
+        let memdb_wal = PathBuf::from("deserialized.db-wal");
+        let wpath = match self.wal_path.as_deref() {
+            Some(p) => p,
+            None if self.is_memstore => memdb_wal.as_path(),
+            None => return Err(SqliteError::misuse("NamedDisk database missing wal_path")),
+        };
         let db_file = self
             .file
             .as_deref()
@@ -3896,6 +3907,7 @@ impl Pager {
         // (a memory database whose page 1 is not read yet but has content, the image
         // `sqlite3_deserialize` installed, reads its header like a file does below)
         if self.is_memdb_backing
+            && self.wal.is_none()
             && (self.header_loaded
                 || self.file.as_ref().is_none_or(|f| f.file_size().unwrap_or(0) == 0))
         {
@@ -4038,7 +4050,7 @@ impl Pager {
     }
 
     fn begin_read_under_shared_lock(&mut self, retained_reader: bool, snapshot_established: &mut bool) -> Result<()> {
-        if (self.is_memdb_backing && self.header_loaded)
+        if (self.is_memdb_backing && self.header_loaded && self.wal.is_none())
             || (self.db_kind == DatabaseKind::PrivateTemporary && self.file.is_none())
         {
             self.header_loaded = true;
@@ -4190,7 +4202,6 @@ impl Pager {
                 } else if discover_wal
                     && disk_hdr.is_wal()
                     && !self.immutable
-                    && self.locking_mode_requested != LockingMode::Exclusive
                     && (self.is_memdb_backing || self.mem_vfs)
                 {
                     // lockBtree (btree.c:3371-3375): a header whose read version is 2 calls
@@ -4587,6 +4598,9 @@ impl Pager {
         }
 
         self.tx_orig_page_count = self.page_count;
+        // (pager.c:6065-6066 dbOrigSize = dbSize; SharedLock's pagerPagecount set dbSize from the
+        // file, which a SQLITE_FCNTL_CHUNK_SIZE file keeps larger than the image)
+        self.tx_orig_db_size = if self.db_size == 0 { self.page_count } else { self.db_size };
         // "pPager->dbFileSize = pPager->dbSize;" (pager.c:6063)
         self.db_file_size = self.page_count;
         self.tx_orig_header = self.header.clone();
@@ -7740,6 +7754,17 @@ impl Pager {
     /// Closes the pager using the connection's WAL checkpoint-on-close policy.
     #[doc(hidden)]
     pub fn close_with_wal_checkpoint(&mut self, checkpoint: bool) -> Result<()> {
+        self.close_with_wal_checkpoint_interruptible(checkpoint, None)
+    }
+
+    /// [`Self::close_with_wal_checkpoint`] with the connection's interrupt flag: `sqlite3WalClose`
+    /// gets `db` "for interrupt flag" (wal.c:2597) and its checkpoint stops on it (wal.c:2396).
+    #[doc(hidden)]
+    pub fn close_with_wal_checkpoint_interruptible(
+        &mut self,
+        checkpoint: bool,
+        interrupt_flag: Option<&AtomicBool>,
+    ) -> Result<()> {
         if self.closed {
             return Ok(());
         }
@@ -7800,9 +7825,9 @@ impl Pager {
                             Ok(moved) => !moved,
                             Err(error) => error.extended_code == ErrorCode::NotFound as i32,
                         });
-                    wal.close_for_database(db_fd.as_ref(), ckpt_sync, persist_wal, checkpoint_on_close)
+                    wal.close_for_database(db_fd.as_ref(), ckpt_sync, persist_wal, checkpoint_on_close, interrupt_flag)
                 } else {
-                    wal.close(db_fd.as_ref(), ckpt_sync, persist_wal)
+                    wal.close_interruptible(db_fd.as_ref(), ckpt_sync, persist_wal, interrupt_flag)
                 };
                 if let Err(e) = close && first_err.is_none() {
                     first_err = Some(e);

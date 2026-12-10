@@ -3873,6 +3873,10 @@ impl ConnectionInner {
         }
         if schema_changed {
             self.schema_changed_in_tx = false;
+            // main.c:1548-1550 sqlite3RollbackAll: "if( schemaChange ){
+            // sqlite3ExpirePreparedStatements(db, 0); sqlite3ResetAllSchemasOfConnection(db); }";
+            // the statements that run on (vdbe.c:4584 OP_OpenRead) then abort with ABORT_ROLLBACK
+            self.db_set.c_expire_all();
             self.restore_schemas_snapshot(&snap.schemas_before);
             for slot in self.db_set.slots_mut() {
                 if let Some(ref mut bt) = slot.btree
@@ -6021,6 +6025,24 @@ impl Connection {
             .find(|slot| slot.schema_instance_id == instance)
             .and_then(|slot| slot.btree.as_mut())
             .map(|btree| btree.pager_mut().set_cache_size(n_cache)))
+    }
+
+    /// test3.c btree_cursor / btree_first / btree_insert ... on a b-tree obtained with
+    /// `btree_from_db`: runs `f` on the b-tree of a schema instance (`None` when it has none).
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn test_with_btree<R>(
+        &self,
+        instance: SchemaInstanceId,
+        f: impl FnOnce(&mut Btree) -> R,
+    ) -> Result<Option<R>> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        Ok(inner.db_set.slots_mut().iter_mut()
+            .find(|slot| slot.schema_instance_id == instance)
+            .and_then(|slot| slot.btree.as_mut())
+            .map(f))
     }
 
     /// `sqlite3_test_control(SQLITE_TESTCTRL_GETOPT)`: the mask of the optimizations that
@@ -12017,8 +12039,16 @@ impl Statement {
 
     /// `sqlite3_stmt_status(pStmt, op, resetFlg)`: the statement's `Vdbe.aCounter[op]`
     /// (FULLSCAN_STEP 1 ... FILTER_HIT 8), cleared after it is read when `reset` is set.
-    /// SQLITE_STMTSTATUS_MEMUSED (99) and unknown ops report 0.
+    /// SQLITE_STMTSTATUS_MEMUSED (99) is the bytes the statement's program and registers occupy
+    /// (vdbeapi.c:2233-2243 counts what `sqlite3VdbeDelete()` frees); unknown ops report 0.
     pub fn stmt_status(&mut self, op: i32, reset: bool) -> i32 {
+        if op == 99 {
+            let used = match self.c_machine_vm.as_ref() {
+                Some(vm) => vm.memory_used(),
+                None => self.c_machine.as_ref().or(self.c_machine_write.as_ref()).map_or(0, |p| p.memory_used()),
+            };
+            return i32::try_from(used).unwrap_or(i32::MAX);
+        }
         let Some(idx) = usize::try_from(op).ok().filter(|i| (1..=8).contains(i)) else {
             return 0;
         };

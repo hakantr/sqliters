@@ -296,20 +296,6 @@ impl BtShared {
         }
     }
 
-    /// Closes every cursor of the running statement on `root` that is not its write cursor.
-    pub(crate) fn vc_close_reads(&mut self, root: Pgno) {
-        let base = self.vc_frames.last().copied().unwrap_or(0);
-        for i in base..self.vcursors.len() {
-            if self.vcursors[i].root == root && self.vcursors[i].role != VC_WRITE {
-                self.vc_release_all(i);
-                self.vcursors[i].root = 0;
-            }
-        }
-        while self.vcursors.len() > base && self.vcursors.last().is_some_and(|c| c.root == 0) {
-            self.vcursors.pop();
-        }
-    }
-
     /// The references of cursor `vc` are still the ones the cache knows about (it has not
     /// been emptied as a whole since they were taken).
     #[inline]
@@ -1285,53 +1271,6 @@ impl BtShared {
     pub fn cc_mark_wr_root(&mut self, root: Pgno) {
         if !self.wr_roots.contains(&root) {
             self.wr_roots.push(root);
-        }
-    }
-
-    /// `OP_SeekRowid` of a point lookup whose own descent takes the references
-    /// (`emu_seek_child` at each step, `emu_seek_leaf` on the leaf): the cursor to move, or
-    /// `usize::MAX` when there is nothing left to do — the
-    /// cursor knew a row already (the shortcuts of `sqlite3BtreeTableMoveto` then decide, and
-    /// the whole seek ran here).
-    pub(crate) fn emu_seek_start(&mut self, root: Pgno, rowid: i64) -> Result<usize> {
-        if self.pager.page_count() == 0 || root == 0 {
-            return Ok(usize::MAX);
-        }
-        let vc = self.vc_open_read(root);
-        if self.vcursors[vc].valid
-            && self.vc_depth(vc) > 0
-            && let Some(nk) = self.vcursors[vc].nkey
-            && (nk == rowid
-                || nk.checked_add(1) == Some(rowid)
-                || (nk < rowid && self.vcursors[vc].at_last))
-        {
-            // (one of the cases in which `sqlite3BtreeTableMoveto` does not start at the root)
-            self.vc_table_moveto(vc, rowid, false)?;
-            return Ok(usize::MAX);
-        }
-        self.vc_move_to_root(vc)?;
-        self.vcursors[vc].ix = 0;
-        Ok(vc)
-    }
-
-    /// `moveToChild` of the seek started with [`Self::emu_seek_start`].
-    #[inline]
-    pub(crate) fn emu_seek_child(&mut self, vc: usize, child: Pgno, idx: usize) -> Result<()> {
-        if vc != usize::MAX {
-            self.vc_move_to_child_at(vc, child, idx)?;
-        }
-        Ok(())
-    }
-
-    /// The seek started with [`Self::emu_seek_start`] found `rowid` in cell `ix` of the leaf
-    /// the cursor is on.
-    #[inline]
-    pub(crate) fn emu_seek_leaf(&mut self, vc: usize, ix: usize, rowid: i64) {
-        if vc != usize::MAX {
-            let c = &mut self.vcursors[vc];
-            c.ix = ix as u16;
-            c.valid = true;
-            c.nkey = Some(rowid);
         }
     }
 

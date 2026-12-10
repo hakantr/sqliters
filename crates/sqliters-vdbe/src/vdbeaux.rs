@@ -980,6 +980,11 @@ pub const EXPLAIN_COLUMN_NAMES: [&str; 12] = [
 ];
 
 impl Program {
+    /// The bytes of `aOp[]` (the real capacity of the operation vector).
+    pub fn memory_used(&self) -> usize {
+        self.a_op.capacity() * std::mem::size_of::<VdbeOp>()
+    }
+
     /// The tables (database, root page) this program or one of its sub-programs opens a write
     /// cursor on: each `OP_OpenWrite` whose root is not a register (`vdbeProgramOpensWriter`).
     /// Empty for a read-only program (`p->readOnly`).

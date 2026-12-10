@@ -579,3 +579,41 @@ Dal `trunk-denetim`, başlangıç d299f51b.
 Doğrulama: pager1 1372/1372, pager*, pragma*, attach*, vacuum*, savepoint*, wal*, journal*, trans*, backup*, malloc* geçiyor; memdb1-830 d31'de de düşüyordu; capi3/capi3c d31 ile aynı; corrupt*, btree*, ioerr* d31'le aynı. `cargo test -p sqliters-btree -p sqliters-pager`, `--test trunk_denetim` geçti.
 
 Kalan: Y-67 (paylaşılan MemPage, `ParsedPage::parse`/`raw_cell_offset`/`insert.rs` eski yolların `bc_find_cell` maskesine geçirilmesi) bu turda yapılmadı.
+
+## Tur 7 (R79, küçük işlevsel farklar)
+
+Commits (branch trunk-denetim, base e8494ba1):
+- a78e12c0 testfixture: x_sqlite_exec() (test1.c:910, 1290) -> capi3c/misuse
+- ad696c72 testfixture: sqlite3_bind_* with NULL statement is a Tcl error (test1.c:4241) -> misuse
+- 73c955de pager: journal header holds the pager's own db size (pager.c:1576, 6065) -> fallocate-1.7
+- cb24e7ed wal: checkpoint at close stops on the interrupt flag (wal.c:2597, 2622, 2396) -> interrupt2-3.1.2
+- 662cd966 core: abort with schema change expires statements (main.c:1548-1550) -> tkt-f777251dc7a-2.2 (full file not yet re-run)
+- fca7a30f vdbe: UPDATE_MAX_BLOBSIZE + sqlite3_max_blobsize (vdbe.c:90-95, 124) -> zeroblob, types
+- 7f1d7c60 recover: output handles use the input's lock-byte geometry -> recover1-12.2/14.2, recoverold-2.6
+- 7adc9f68 testfixture: test3.c btree_* commands -> fordelete-3.1/3.2
+- fb84ebcf stmt_status MEMUSED (vdbeapi.c:2233-2243), real structural bytes -> dbstatus 145/145, dbstatus2 ok. Bytes-dependent: candidate for a `bellek-bayt` note.
+- f2d67516 pragma vtab: open TEMP for nested PRAGMA integrity_check (OP_IntegrityCk vdbe.c:7626) -> avfs 18/18
+
+Uncommitted (harness.rs): `db function` result typed by the Tcl object's rep (tclsqlite.c:1108-1127), for e_expr-22.1.1. Waiting on the funcs batch (128 files) before committing; if any file regresses against koord-k2, narrow to Rep::Int only.
+
+Not closed:
+- capi3-10-1..6: memdebug_fail allocation-point count (bellek-sayi / coverage).
+- enc-11.2: Y-65.
+- pcache2-1.4: PAGECACHE_USED 12 vs 13 (one slot fewer in use; page accounting).
+- pendingrace-1.3: integrity_check after a hot journal with a failed PENDING upgrade should give "database is locked", Rust gives "malformed" (pager hot-journal path with tvfs2 ioerr).
+- memdb1-830: C opens a WAL on a deserialized memdb in exclusive locking mode (page1[19]==2, btree.c:3374, pager.c:7753) and wal_checkpoint then reports malformed; Rust never opens the WAL (journal_mode memory; pager lib.rs ~4190 and wal_supported() reject memdb). Needs WAL over memdb VFS with heap shm.
+- tkt-fc62af4523: 6/6 in three solo runs (flaky under load only).
+
+## Tur 8 (R80, pager/btree kalan farklar, Y-67 ikinci deneme)
+
+Commits (dal trunk-denetim, taban 875f2505):
+- cca92e75 pager: WAL over a deserialized memdb in exclusive mode (btree.c:3374, pager.c:7659/7691, memdb.c:176/331) -> memdb1 56/56
+- 4953fa29 vfs: unixLock takes PENDING only for a SHARED request or RESERVED->EXCLUSIVE (os_unix.c:1972-1991); SHARED->EXCLUSIVE with nShared>1 leaves the level unchanged -> pendingrace 5/5
+- a8bda383 (REVERTED by e143f55c on coordinator order): pcache2-1.4 is a permanent bellek-bayt deviation; the charged buffer was bal_tmp (defragment scratch), a phantom byte
+- f021f4ed vtab: constructor NOMEM ends in "out of memory" (vtab.c:620) -> fuzzerfault 79/79 (C iterates far more alloc points: bellek-sayi)
+- 0b5ffa43 stmt_status MEMUSED counts capacity() of the real containers (Vdbe::memory_used); dbstatus 145/145, dbstatus2 32/32; byte value differs from C: `bellek-bayt` candidate
+- (btree) removal of 62 dead public fns + cascade (Y-67 old eager paths)
+
+fts3fault 1199 -> 1192 (R79): bisected (base e8494ba1 1199, 662cd966 1199, 7adc9f68 1199, fb84ebcf 1199) to f2d67516 (nested PRAGMA opens TEMP earlier; allocation points shift). bellek-sayi, all pass.
+
+Y-67 remaining (not closed, second attempt): the production write path is BtCursor (btcursor.rs, bc_*), but BtShared still carries a parallel old implementation used only by tests/ and unit tests: insert_table/delete_table/insert_index(_c)/delete_index(_raw/_impl), scan_table (ParsedPage), `vc_*` VCursor layer (pins.rs), insert.rs BalCursor-based index insert, ParsedPage::parse (ptrmap::relocate, lib.rs read_parsed_page). core still calls scan_index/create_index/create_table. Next step: re-express those test wrappers as thin wrappers over bc_cursor/bc_insert/bc_delete/bc_index_moveto (needs an IdxKeyCompare impl in btree), then run the dead-code loop (tools in R80 scratch: rmfn.py/deadloop.py idea: cargo warnings "never used" -> delete). The shared per-page MemPage (intKey/leaf/nCell in the pcache extra area) and the raw_cell_offset mask change were not started: raw_cell_offset's readers slice raw[off..usable], so the C mask needs an off<usable guard.

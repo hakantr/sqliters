@@ -1157,6 +1157,14 @@ pub struct CoreVTabHostContext<'a, 'b, 'c> {
 /// "vtable constructor failed: %s", zModuleName); } }" - an xCreate / xConnect that fails
 /// without a message gets this one (`z_module_name` is the table name).
 pub fn constructor_failed(err: SqliteError, z_module_name: &str) -> SqliteError {
+    if err.code == ErrorCode::NoMem {
+        // vtabCallConstructor (vtab.c:620): "if( rc==SQLITE_NOMEM ) sqlite3OomFault(db);" the
+        // statement then ends in sqlite3ApiExit's "out of memory", whatever message the
+        // constructor left (fuzzer's "fuzzer: out of memory").
+        let mut e = SqliteError::new(ErrorCode::NoMem, "out of memory");
+        e.extended_code = err.extended_code;
+        return e;
+    }
     if err.message.is_empty() {
         let mut e = SqliteError::new(err.code, format!("vtable constructor failed: {z_module_name}"));
         e.extended_code = err.extended_code;
@@ -1608,6 +1616,13 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         };
         if !prog.read_only || sqliters_vdbe::vdbe::unsupported_reason(&prog).is_some() {
             return self.query_sql(sql, &[]);
+        }
+        // build.c sqlite3CodeVerifySchemaAtToplevel -> sqlite3OpenTempDatabase: the generator
+        // opens TEMP for a statement that verifies it (PRAGMA integrity_check names every
+        // database), so its b-tree exists when the program runs (OP_IntegrityCk, vdbe.c:7626).
+        if prog.btree_mask & 0b10 != 0 && !self.ctx.inner.db_set.is_temp_open() {
+            let (encoding, writable_schema) = (self.ctx.inner.effective_encoding(), self.ctx.inner.writable_schema);
+            self.ctx.inner.db_set.ensure_temp_open(encoding, writable_schema)?;
         }
         // (the statement pragmaVtabFilter prepares is traced as C traces a nested statement)
         let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
