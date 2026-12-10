@@ -14,7 +14,6 @@ use sqliters_types::{
 use sqliters_vdbe::functions::is_datetime_current_value;
 use sqliters_vdbe::{
     AggregateAccumulator, AggregateKind, VmRuntimeContext, eval_scalar_function_rt_with_strict,
-    validate_function_call,
 };
 
 pub use sqliters_types::error::{catch_callback_panic, panic_payload_message};
@@ -645,90 +644,6 @@ impl FunctionRegistry {
             .or_else(|| overloads.iter().map(|entry| &entry.definition).find(|d| d.arity.is_none()))
     }
 
-    /// Validates a SQL function call at `prepare` time against registered custom scalar and
-    /// aggregate functions first, then built-in scalar and aggregate functions (`sqlite3FindFunction`).
-    pub fn validate_call(
-        &self,
-        name: &str,
-        star_args: bool,
-        arg_count: usize,
-        distinct: bool,
-        has_filter: bool,
-        allow_aggregates: bool,
-    ) -> Result<()> {
-        if let Some(error) = self.masked_scalar_error(name, if star_args { 0 } else { arg_count }) {
-            return Err(error);
-        }
-        if !star_args && self.find_scalar(name, arg_count).is_some() {
-            if has_filter {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("FILTER may not be used with non-aggregate {name}()"),
-                ));
-            }
-            if distinct {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("{name}() is not an aggregate function"),
-                ));
-            }
-            return Ok(());
-        }
-        let eff_argc = if star_args { 0 } else { arg_count };
-        if let Some(_agg) = self.find_aggregate(name, eff_argc) {
-            if star_args && eff_argc != 0 {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("wrong number of arguments to function {name}()"),
-                ));
-            }
-            if distinct && (star_args || arg_count != 1) {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    "DISTINCT aggregates must have exactly one argument",
-                ));
-            }
-            if !allow_aggregates {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("misuse of aggregate function {name}()"),
-                ));
-            }
-            return Ok(());
-        }
-        if self.test_internal_functions && name.eq_ignore_ascii_case("affinity") {
-            if star_args || arg_count != 1 {
-                return Err(SqliteError::new(ErrorCode::Error,
-                    format!("wrong number of arguments to function {name}()")));
-            }
-            if has_filter {
-                return Err(SqliteError::new(ErrorCode::Error,
-                    format!("FILTER may not be used with non-aggregate {name}()")));
-            }
-            return Ok(());
-        }
-        match validate_function_call(
-            name,
-            star_args,
-            arg_count,
-            distinct,
-            has_filter,
-            allow_aggregates,
-        ) {
-            Ok(()) => Ok(()),
-            Err(err)
-                if (self.has_scalar_name(name) || self.has_aggregate_name(name))
-                    && err.message.starts_with("no such function:") =>
-            {
-                Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("wrong number of arguments to function {name}()"),
-                ))
-            }
-            Err(err) => Err(err),
-        }
-    }
-
     /// Invokes a scalar function (`name`, `args`) enforcing `FunctionFlags::SUBTYPE` argument
     /// stripping and `FunctionFlags::RESULT_SUBTYPE` strict checking identically for custom and
     /// built-in functions.
@@ -1214,36 +1129,6 @@ impl CollationRegistry {
     #[inline]
     pub fn has_collation(&self, name: &str) -> bool {
         self.custom.contains_key(&name.to_ascii_uppercase()) || Collation::from_name(name).is_some()
-    }
-
-    /// Resolves `name` into a [`KeySortOrder`], returning an error if `name` is neither a
-    /// registered custom collation nor a built-in collation.
-    pub fn resolve_key_sort_order(
-        &self,
-        name: &str,
-        desc: bool,
-        nulls_last: bool,
-    ) -> Result<KeySortOrder> {
-        if let Some(cc) = self.get_custom(name) {
-            return Ok(KeySortOrder {
-                desc,
-                nulls_last,
-                collation: Collation::Binary,
-                custom_collation: Some(cc),
-            });
-        }
-        if let Some(coll) = Collation::from_name(name) {
-            return Ok(KeySortOrder {
-                desc,
-                nulls_last,
-                collation: coll,
-                custom_collation: None,
-            });
-        }
-        Err(SqliteError::with_extended(
-            sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
-            format!("no such collation sequence: {name}"),
-        ))
     }
 
     /// Resolves `name` into a [`KeySortOrder`], falling back to an unbound placeholder
@@ -2117,12 +2002,6 @@ impl MutationPipeline {
         self.update_hook.is_some()
     }
 
-
-    /// Returns `true` if mutation trace recording is currently active.
-    #[inline]
-    pub fn is_trace_enabled(&self) -> bool {
-        self.trace_enabled
-    }
 
     /// Drains and returns all recorded [`MutationContext`] events since the last call.
     #[inline]
