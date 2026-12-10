@@ -74,6 +74,8 @@ mod sys {
 
 pub use sqliters_types::prng;
 pub mod shm;
+mod registry;
+pub use registry::{vfs_find, vfs_list, vfs_register, vfs_replace, vfs_unregister};
 
 #[cfg(unix)]
 pub use sys::syscall::{
@@ -86,6 +88,8 @@ mod fetch;
 /// `ext/misc/appendvfs.c`
 #[cfg(feature = "appendvfs")]
 pub mod appendvfs;
+#[cfg(feature = "cksumvfs")]
+pub mod cksumvfs;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -121,6 +125,10 @@ pub const IOCAP_SAFE_APPEND: u32 = 0x0000_0200;
 pub const IOCAP_SEQUENTIAL: u32 = 0x0000_0400;
 /// Device characteristic bit indicating power-safe overwrites (`SQLITE_IOCAP_POWERSAFE_OVERWRITE`).
 pub const IOCAP_POWERSAFE_OVERWRITE: u32 = 0x0000_1000;
+/// `SQLITE_IOCAP_SUBPAGE_READ`: a read of less than a page is fine (`sqlite3PagerDirectReadOk`).
+pub const IOCAP_SUBPAGE_READ: u32 = 0x0000_8000;
+/// `SQLITE_IOCAP_IMMUTABLE`: the file cannot change while open.
+pub const IOCAP_IMMUTABLE: u32 = 0x0000_2000;
 /// Device characteristic bit for files that cannot be unlinked while open.
 pub const IOCAP_UNDELETABLE_WHEN_OPEN: u32 = 0x0000_0800;
 
@@ -4233,8 +4241,9 @@ impl VfsFile for OsFile {
     }
 
     fn device_characteristics(&self) -> u32 {
-        // (unixDeviceCharacteristics: SQLITE_IOCAP_POWERSAFE_OVERWRITE while UNIXFILE_PSOW is set)
-        if self.psow.load(AtomicOrdering::Relaxed) { IOCAP_POWERSAFE_OVERWRITE } else { 0 }
+        // (setDeviceCharacteristics, os_unix.c:4387-4391: SQLITE_IOCAP_POWERSAFE_OVERWRITE while
+        // UNIXFILE_PSOW is set, and SQLITE_IOCAP_SUBPAGE_READ)
+        IOCAP_SUBPAGE_READ | if self.psow.load(AtomicOrdering::Relaxed) { IOCAP_POWERSAFE_OVERWRITE } else { 0 }
     }
 }
 

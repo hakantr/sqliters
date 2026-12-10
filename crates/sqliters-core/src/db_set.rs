@@ -103,6 +103,25 @@ pub struct TempTriggerBinding {
 /// Default maximum page count per database (`SQLITE_MAX_PAGE_COUNT` in `sqliteLimit.h`).
 pub const SQLITE_MAX_PAGE_COUNT: u32 = 0xffff_fffe;
 
+/// The `sqlite_stat1` rows `sqlite3AnalysisLoad()` reads (`SELECT tbl,idx,stat FROM
+/// "%w".sqlite_stat1`, analyze.c:1850), in the order that scan returns them.
+pub(crate) type StatRows = Vec<(String, Option<String>, String)>;
+
+/// What a load of C's schema reads from the b-tree in its read transaction: the rows of
+/// `SELECT*FROM"%w".sqlite_master ORDER BY rowid` (prepare.c:392) and the `sqlite_stat1` rows
+/// `sqlite3AnalysisLoad()` reads right after them (prepare.c:550).
+#[derive(Clone, Default)]
+pub(crate) struct LoadRows {
+    pub rows: Vec<sqliters_codegen::build_tab::SchemaRow>,
+    pub stat: StatRows,
+    /// The records of the same scan (rowid, payload), for the catalog the old loader keeps: it
+    /// is built from the rows of this one read, not from a second scan of the b-tree.
+    pub raw: Vec<(i64, Vec<u8>)>,
+    /// The payloads of the `sqlite_stat1` scan (root page, records) when it was a rowid table.
+    pub stat_raw: Option<(u32, Vec<Vec<u8>>)>,
+}
+
+
 /// Single entry in [`DatabaseSet`] (`struct Db` in `sqlite/src/sqliteInt.h`).
 pub struct DbSlot {
     /// Schema name (`"main"`, `"temp"`, or attached alias).
@@ -123,11 +142,6 @@ pub struct DbSlot {
     /// C's `DB_SchemaLoaded` of this database as far as the core can tell: a statement that
     /// reads the schema was prepared since the schema was last cleared.
     pub c_loaded: bool,
-    /// The changes C made to its loaded schema of this database since it was loaded
-    /// (OP_ParseSchema, OP_Drop*, OP_LoadAnalysis), each with the catalog fingerprint after
-    /// it ([`DbSlot::catalog_fingerprint`]): the generator's kept schema objects take them
-    /// (`sqliters_codegen::sqliteint::SchemaCache`). Cleared with C's schema.
-    pub(crate) c_schema_log: Vec<(sqliters_codegen::sqliteint::SchemaEvent, u64)>,
     /// The number of times C's schema of this database was cleared (sqlite3SchemaClear, also
     /// when it was not loaded): the generator's kept schema objects of the database are loaded
     /// again after each.
@@ -137,10 +151,6 @@ pub struct DbSlot {
     /// them). C's code generator (the port) then reports the tables of this database as
     /// unsupported.
     pub c_stat_dirty: bool,
-    /// The `sqlite_stat1` rows C's in-memory statistics come from while `c_stat_dirty` is set:
-    /// the rows as they were when a statement first wrote the table after C last read it
-    /// (sqlite3AnalysisLoad reads them again only at ANALYZE or a schema load).
-    pub c_stat_rows: Option<Vec<(String, Option<String>, String)>>,
     /// Tables and indexes (lower case; an index as "<table>\u{1}<index>") that had
     /// statistics the last time C read `sqlite_stat1` into its current schema objects.
     pub c_stat_seen: std::collections::HashSet<String>,
@@ -180,6 +190,18 @@ pub struct DbSlot {
     /// statistics since C loaded this schema (where.c). Written while a statement is prepared
     /// (the generator sees the connection read-only), read by "PRAGMA optimize".
     pub c_maybe_reanalyze: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The rows of `SELECT*FROM"%w".sqlite_master ORDER BY rowid` (prepare.c:392) read from the
+    /// schema table b-tree for the load of C's schema the next prepare does
+    /// ([`DbSlot::c_prefetch_schema_rows`]), with the generation they were read at. The
+    /// generator sees the connection read-only, so the scan is done before the prepare.
+    pub(crate) c_schema_rows: std::sync::Mutex<Option<(u64, LoadRows)>>,
+    /// The kept rows were handed to a load of C's schema (a prepare that was lent the
+    /// connection): they are dropped when that prepare ends.
+    pub(crate) c_schema_rows_used: std::sync::atomic::AtomicBool,
+    /// The `sqlite_stat1` rows of the load in progress (`sqlite3AnalysisLoad()` reads them
+    /// right after the schema rows, prepare.c:550, analyze.c:1850): handed over by the
+    /// generator's `Host::schema_rows`, taken by its `Host::stat1_rows`.
+    pub(crate) c_stat_load: std::sync::Mutex<Option<StatRows>>,
     /// Per-database `PRAGMA [schema.]max_page_count` limit.
     pub max_page_count: u32,
     /// Whether URI `8_3_names=1` short super-journal/sidecar naming is enabled on this slot.
@@ -196,7 +218,14 @@ impl DbSlot {
     /// schema: see `c_clear_seq`).
     pub(crate) fn note_c_schema_reset(&mut self) {
         self.c_clear_seq += 1;
-        self.c_schema_log.clear();
+    }
+
+    /// Puts `schema` in place of the catalog of this database. The generator's kept schema
+    /// objects are then those of a schema C has reset (`sqlite3ResetOneSchema()` /
+    /// `sqlite3SchemaClear()`, build.c:652-690) and are loaded again by the next prepare.
+    pub(crate) fn replace_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+        self.note_c_schema_reset();
     }
 
     pub(crate) fn c_clear_schema(&mut self) {
@@ -206,9 +235,7 @@ impl DbSlot {
         }
         self.c_generation += 1;
         self.c_loaded = false;
-        self.c_schema_log.clear();
         self.c_stat_dirty = false;
-        self.c_stat_rows = None;
         self.c_stat_seen.clear();
         self.c_stat_stale.clear();
         self.c_incremental.clear();
@@ -218,36 +245,191 @@ impl DbSlot {
         self.c_maybe_reanalyze.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
-    /// The schema objects of the catalog as one number (their rows; not the statistics): the
-    /// generator's kept objects are only brought up to date by the changes of `c_schema_log`
-    /// while the catalog changed by those alone.
-    pub(crate) fn catalog_fingerprint(&self) -> u64 {
+    /// `sqlite3InitOne()` (prepare.c:392-402): the rows of `SELECT*FROM"%w".sqlite_master ORDER BY
+    /// rowid` (`WHERE type<>'trigger'` on a read-only database, prepare.c:394-399), read from the
+    /// schema table b-tree as `sqlite3_exec()` hands them to `sqlite3InitCallback()`: every
+    /// column as text (a BLOB is its bytes), the statement ending at its first NUL (`argv[]` are C
+    /// strings). The caller has the b-tree in a read transaction.
+    pub(crate) fn read_schema_rows(
+        bt: &mut Btree,
+    ) -> sqliters_types::Result<(Vec<sqliters_codegen::build_tab::SchemaRow>, Vec<(i64, Vec<u8>)>)> {
+        use sqliters_types::Value;
+        let enc = bt.encoding();
+        let writable_schema = bt.writable_schema();
+        let skip_triggers = bt.pager().is_readonly();
+        let raw = crate::schema::scan_table_incremental(bt, 1)?;
+        let mut rows = Vec::with_capacity(raw.len());
+        for (_, payload) in &raw {
+            let cols = sqliters_types::record::decode_record_with_encoding(payload, enc)?;
+            if skip_triggers
+                && match cols.first() {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Text(t)) => t == "trigger",
+                    _ => false,
+                }
+            {
+                continue;
+            }
+            // (prepare.c:114 argv[3]==0: corruptSchema(), reported by the load that gates the
+            // schema; with PRAGMA writable_schema the row is left out)
+            let root_null = cols.get(3).is_none_or(|v| matches!(v, Value::Null));
+            if root_null && writable_schema {
+                continue;
+            }
+            let text = |v: Option<&Value>| match v {
+                Some(Value::Blob(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+                Some(Value::Null) | None => None,
+                Some(other) => Some(other.as_str().map_or_else(|| other.to_text_lossy(), str::to_owned)),
+            };
+            // sqlite3GetUInt32(argv[3], ..)
+            let rootpage = match cols.get(3) {
+                Some(Value::Text(t)) => t.trim().parse::<u32>().unwrap_or(0),
+                Some(other) => other.as_i64().unwrap_or(0) as u32,
+                None => 0,
+            };
+            let sql = text(cols.get(4)).map(|mut t| {
+                if let Some(n) = t.find('\0') {
+                    t.truncate(n);
+                }
+                t
+            });
+            // sqlite3GetUInt32(argv[3], &db->init.newTnum)==0 (prepare.c:135)
+            let root_invalid = match cols.get(3) {
+                Some(Value::Text(t)) => t.trim().parse::<u32>().is_err(),
+                Some(other) => other.as_i64().is_none_or(|v| u32::try_from(v).is_err()),
+                None => false,
+            };
+            rows.push(sqliters_codegen::build_tab::SchemaRow {
+                ty: text(cols.first()).unwrap_or_default(),
+                name: text(cols.get(1)).unwrap_or_default(),
+                tbl_name: text(cols.get(2)).unwrap_or_default(),
+                rootpage,
+                sql,
+                name_null: matches!(cols.get(1), None | Some(Value::Null)),
+                root_null,
+                root_invalid,
+            });
+        }
+        Ok((rows, raw))
+    }
+
+    /// `sqlite3AnalysisLoad()` (analyze.c:1850): "SELECT tbl,idx,stat FROM %Q.sqlite_stat1" run
+    /// when "(pStat1 = sqlite3FindTable(db, "sqlite_stat1", zDb)) && IsOrdinaryTable(pStat1)",
+    /// read from the table's b-tree in the read transaction of the schema read. `schema` is the
+    /// rows [`Self::read_schema_rows`] gave (the table's `CREATE` statement names the columns).
+    pub(crate) fn read_stat1_rows(
+        bt: &mut Btree, schema: &[sqliters_codegen::build_tab::SchemaRow],
+    ) -> (StatRows, Option<(u32, Vec<Vec<u8>>)>) {
+        use sqliters_types::Value;
+        let Some(row) = schema.iter().find(|r| r.ty == "table" && r.name.eq_ignore_ascii_case("sqlite_stat1")) else {
+            return (Vec::new(), None);
+        };
+        let Some(sql) = row.sql.as_deref() else { return (Vec::new(), None) };
+        if row.rootpage <= 1 {
+            return (Vec::new(), None);
+        }
+        // column positions from the CREATE statement: "CREATE TABLE sqlite_stat1(tbl,idx,stat)"
+        let (Some(open), Some(close)) = (sql.find('('), sql.rfind(')')) else { return (Vec::new(), None) };
+        if close <= open || sql[close..].to_ascii_lowercase().contains("without") {
+            return (Vec::new(), None);
+        }
+        let mut cols: Vec<String> = Vec::new();
+        let (mut depth, mut start) = (0i32, open + 1);
+        let body = &sql[..close];
+        for (i, c) in body.char_indices().skip_while(|(i, _)| *i <= open) {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    cols.push(sql[start..i].trim().to_ascii_lowercase());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        cols.push(sql[start..close].trim().to_ascii_lowercase());
+        let pos = |n: &str| cols.iter().position(|c| {
+            let name = c.split_whitespace().next().unwrap_or("").trim_matches(|ch| ch == '"' || ch == '`' || ch == '[' || ch == ']');
+            name == n
+        });
+        let (Some(it), Some(ii), Some(is)) = (pos("tbl"), pos("idx"), pos("stat")) else { return (Vec::new(), None) };
+        let enc = bt.encoding();
+        let Ok(raw) = crate::schema::scan_table_incremental(bt, row.rootpage) else { return (Vec::new(), None) };
+        let payloads: Vec<Vec<u8>> = raw.iter().map(|(_, p)| p.clone()).collect();
+        let text = |v: Option<&Value>| match v {
+            None | Some(Value::Null) => None,
+            Some(Value::Blob(b)) | Some(Value::RawText(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+            Some(Value::Text(t)) => Some(t.clone()),
+            Some(other) => Some(other.to_text_lossy()),
+        };
+        let mut out = Vec::with_capacity(raw.len());
+        for (_, payload) in raw {
+            let Ok(vals) = sqliters_types::record::decode_record_with_encoding(&payload, enc) else { continue };
+            // analysisLoader(): "if( argv==0 || argv[0]==0 || argv[2]==0 ) return 0;"
+            let (Some(tbl), Some(stat)) = (text(vals.get(it)), text(vals.get(is))) else { continue };
+            out.push((tbl, text(vals.get(ii)), stat));
+        }
+        (out, Some((row.rootpage, payloads)))
+    }
+
+    /// Keeps the rows [`Self::read_schema_rows`] read for the load of C's schema the next
+    /// prepare does ([`Self::c_schema_rows`]).
+    pub(crate) fn c_store_schema_rows(&mut self, rows: LoadRows) {
+        let stamp = self.c_rows_stamp();
+        *self.c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((stamp, rows));
+    }
+
+    /// What the rows of [`Self::c_schema_rows`] were read at: the schema's generation and the
+    /// schema cookie (a change of either means the rows are not those of C's schema now).
+    fn c_rows_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        let schema = &self.schema;
-        for t in &schema.tables {
-            (t.schema_rowid, &t.name, t.root_pgno, &t.raw_sql, t.imposter).hash(&mut h);
-        }
-        for ix in &schema.indexes {
-            (ix.schema_rowid, &ix.name, &ix.table_name, ix.root_pgno, &ix.raw_sql).hash(&mut h);
-        }
-        for v in &schema.views {
-            (v.schema_rowid, &v.name, &v.raw_sql).hash(&mut h);
-        }
-        for vt in &schema.virtual_tables {
-            (vt.schema_rowid, &vt.name, &vt.sql).hash(&mut h);
-        }
-        for tr in &schema.triggers {
-            (tr.schema_rowid, &tr.name, &tr.tbl_name, &tr.raw_sql, tr.detached_to_temp).hash(&mut h);
-        }
+        (self.c_clear_seq, self.schema_instance_id.0, self.btree.as_ref().map(|bt| bt.pager().header().schema_cookie)).hash(&mut h);
         h.finish()
     }
 
-    /// Notes a change C made to its loaded schema of this database (see `c_schema_log`).
-    pub(crate) fn note_c_schema_event(&mut self, event: sqliters_codegen::sqliteint::SchemaEvent) {
-        let fp = self.catalog_fingerprint();
-        self.c_schema_log.push((event, fp));
+    /// Whether rows read for a load of C's schema are kept and still current (nothing changed
+    /// since: [`Self::c_take_schema_rows`] would give them).
+    pub(crate) fn c_has_schema_rows(&self) -> bool {
+        let stamp = self.c_rows_stamp();
+        self.c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|(s, _)| *s == stamp)
     }
+
+    /// Drops the rows kept for the loads of a prepare (see [`Self::c_peek_schema_rows`]).
+    pub(crate) fn c_drop_kept_schema_rows(&self) {
+        if self.c_schema_rows_used.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        }
+    }
+
+    /// [`Self::c_peek_schema_rows`] for the load of a prepare that was lent the connection.
+    pub(crate) fn c_peek_schema_rows_for_load(&self) -> Option<LoadRows> {
+        let rows = self.c_peek_schema_rows()?;
+        self.c_schema_rows_used.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(rows)
+    }
+
+    /// [`Self::c_take_schema_rows`] leaving the rows kept: the probe that only sees the
+    /// connection loads C's schema from them and discards it; the load that stays reads the
+    /// same rows (one read of the schema table per load, prepare.c:392).
+    pub(crate) fn c_peek_schema_rows(&self) -> Option<LoadRows> {
+        let guard = self.c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().filter(|(stamp, _)| *stamp == self.c_rows_stamp()).map(|(_, rows)| rows.clone())
+    }
+
+    /// The rows [`Self::c_prefetch_schema_rows`] read, if nothing changed since.
+    pub(crate) fn c_take_schema_rows(&self) -> Option<LoadRows> {
+        let (stamp, rows) = self.c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()?;
+        (stamp == self.c_rows_stamp()).then_some(rows)
+    }
+
+    /// Whether the generator's kept schema objects of this database at `at` are still C's
+    /// schema of it (not cleared since, and loaded): `false` means the next prepare loads the
+    /// schema of this database anew.
+    pub(crate) fn c_position_valid(&self, at: sqliters_codegen::sqliteint::SchemaPos) -> bool {
+        self.schema_instance_id.0 == at.database && self.c_clear_seq == at.generation && self.c_loaded
+    }
+
 
     /// Reloads `self.schema` from `self.btree` using `self.name` for `SchemaFixer` permanent-view
     /// schema validation.
@@ -256,6 +438,8 @@ impl DbSlot {
             .btree
             .as_mut()
             .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
+        // (the catalog of the old loader follows the schema C has; C's reset of it, where there is
+        // one, is noted where C makes it)
         self.schema = Schema::load_for_schema(bt, Some(&self.name))?;
         Ok(())
     }
@@ -364,6 +548,9 @@ pub struct DatabaseSet {
     legacy_file_format: bool,
     /// SQLITE_OPEN_NOFOLLOW in the connection's open flags (db->openFlags), used by ATTACH.
     pub(crate) open_nofollow: bool,
+    /// SQLITE_OPEN_READONLY in `db->openFlags` (set in openDatabase before sqlite3ParseUri, so a
+    /// `mode=ro` of the main database's URI does not reach it): what ATTACH starts from.
+    pub(crate) open_readonly: bool,
     /// `db->openFlags & (SQLITE_OPEN_SHAREDCACHE|SQLITE_OPEN_PRIVATECACHE)` (main.c:3622):
     /// what ATTACH starts its flags from (attach.c:203).
     pub(crate) open_cache_flags: u32,
@@ -524,10 +711,8 @@ impl DatabaseSet {
                 reset_on_fault: false,
                 c_generation: 0,
                 c_loaded: false,
-                c_schema_log: Vec::new(),
                 c_clear_seq: 0,
                 c_stat_dirty: false,
-                c_stat_rows: None,
                 c_stat_seen: Default::default(),
                 c_stat_stale: Default::default(),
                 c_incremental: Default::default(),
@@ -536,6 +721,9 @@ impl DatabaseSet {
                 c_rowest_clamped: false,
                 c_rowest_tables: Default::default(),
                 c_maybe_reanalyze: Default::default(),
+                c_schema_rows: Default::default(),
+                c_schema_rows_used: Default::default(),
+                c_stat_load: Default::default(),
                 max_page_count: SQLITE_MAX_PAGE_COUNT,
                 enable_8_3_names: main_enable_8_3_names,
                 active_backups: 0,
@@ -549,10 +737,8 @@ impl DatabaseSet {
                 reset_on_fault: false,
                 c_generation: 0,
                 c_loaded: false,
-                c_schema_log: Vec::new(),
                 c_clear_seq: 0,
                 c_stat_dirty: false,
-                c_stat_rows: None,
                 c_stat_seen: Default::default(),
                 c_stat_stale: Default::default(),
                 c_incremental: Default::default(),
@@ -561,6 +747,9 @@ impl DatabaseSet {
                 c_rowest_clamped: false,
                 c_rowest_tables: Default::default(),
                 c_maybe_reanalyze: Default::default(),
+                c_schema_rows: Default::default(),
+                c_schema_rows_used: Default::default(),
+                c_stat_load: Default::default(),
                 max_page_count: SQLITE_MAX_PAGE_COUNT,
                 enable_8_3_names: false,
                 active_backups: 0,
@@ -577,6 +766,7 @@ impl DatabaseSet {
             no_ckpt_on_close: false,
             legacy_file_format: false,
             open_nofollow: false,
+            open_readonly: false,
             open_cache_flags: 0,
             reset_database: false,
             imposter: None,
@@ -1141,7 +1331,6 @@ impl DatabaseSet {
             slot.c_stat_seen = cur;
             if after_analyze {
                 slot.c_stat_dirty = false;
-                slot.c_stat_rows = None;
             }
         }
     }
@@ -1278,10 +1467,6 @@ impl DatabaseSet {
     pub fn c_mark_stat_dirty(&mut self, i_db: Option<usize>) {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if i_db.is_none_or(|d| d == i) {
-                if slot.c_stat_rows.is_none() {
-                    // (the statement is being prepared: the table still holds what C read)
-                    slot.c_stat_rows = Some(slot.schema.stat1_rows.clone());
-                }
                 slot.c_stat_dirty = true;
             }
         }
@@ -1328,7 +1513,6 @@ impl DatabaseSet {
                 {
                     slot.c_generation += 1;
                     slot.c_stat_dirty = false;
-                    slot.c_stat_rows = None;
                     slot.c_stat_seen.clear();
                     slot.c_stat_stale.clear();
                     slot.c_incremental.clear();
@@ -1346,6 +1530,29 @@ impl DatabaseSet {
     /// `sqlite3ResetAllSchemasOfConnection()`: every loaded schema is cleared
     /// (`sqlite3SchemaClear`: `iGeneration++` if `DB_SchemaLoaded`). C does this when a
     /// transaction that changed the schema is rolled back and at the end of VACUUM.
+    /// Whether the next prepare loads C's schema of database `i_db` anew (the kept schema
+    /// objects are not those of its loaded schema, or cannot be brought up to date,
+    /// `Parse::adopt_schema_cache`).
+    pub(crate) fn c_rows_wanted(&self, i_db: usize) -> bool {
+        let Some(slot) = self.slots.get(i_db) else { return false };
+        if slot.btree.is_none() {
+            return false;
+        }
+        let cache = self.c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cache.as_ref().and_then(|c| c.position(i_db)) {
+            None => true,
+            Some(at) => !slot.c_position_valid(at),
+        }
+    }
+
+    /// The prepare is over: the rows its loads read are not kept (the next prepare reads the
+    /// schema table again where C's load does).
+    pub(crate) fn c_drop_all_kept_schema_rows(&self) {
+        for slot in &self.slots {
+            slot.c_drop_kept_schema_rows();
+        }
+    }
+
     pub fn c_reset_all_schemas(&mut self) {
         // sqlite3RollbackAll also calls sqlite3ExpirePreparedStatements(db, 0).
         self.c_expire_all();
@@ -1415,7 +1622,6 @@ impl DatabaseSet {
             slot.c_stat_reverse = rev;
             slot.c_generation += 1;
             slot.c_stat_dirty = false;
-            slot.c_stat_rows = None;
             slot.c_stat_seen = c_stat_names(slot);
             slot.c_stat_stale.clear();
             slot.c_incremental.clear();
@@ -1438,7 +1644,6 @@ impl DatabaseSet {
                 slot.c_stat_reverse = rev;
                 slot.c_generation += 1;
                 slot.c_stat_dirty = false;
-                slot.c_stat_rows = None;
                 // (the reload read the statistics: C's objects have the ones there are now)
                 slot.c_stat_seen = c_stat_names(slot);
                 slot.c_stat_stale.clear();
@@ -1958,7 +2163,7 @@ impl DatabaseSet {
             temp.btree = None;
             // sqlite3SchemaClear drops the catalog but leaves its cookie.
             let cookie = temp.schema.schema_cookie;
-            temp.schema = Schema::default();
+            temp.replace_schema(Schema::default());
             temp.schema.schema_cookie = cookie;
             self.temp_trigger_bindings.clear();
             let temp_inst = self.slots[1].schema_instance_id;
@@ -1984,7 +2189,7 @@ impl DatabaseSet {
         self.c_clear_all_schemas();
         for slot in &mut self.slots {
             if slot.btree.is_some() {
-                slot.schema = Schema::default();
+                slot.replace_schema(Schema::default());
             }
         }
     }
@@ -2523,10 +2728,8 @@ impl DatabaseSet {
             schema_instance_id: instance_id,
             c_generation: 0,
             c_loaded: false,
-            c_schema_log: Vec::new(),
             c_clear_seq: 0,
             c_stat_dirty: false,
-                c_stat_rows: None,
             c_stat_seen: Default::default(),
             c_stat_stale: Default::default(),
             c_incremental: Default::default(),
@@ -2535,6 +2738,9 @@ impl DatabaseSet {
             c_rowest_clamped: false,
             c_rowest_tables: Default::default(),
             c_maybe_reanalyze: Default::default(),
+                c_schema_rows: Default::default(),
+                c_schema_rows_used: Default::default(),
+                c_stat_load: Default::default(),
             max_page_count: SQLITE_MAX_PAGE_COUNT,
             enable_8_3_names,
             active_backups: 0,
@@ -2580,11 +2786,18 @@ impl DatabaseSet {
     pub fn detach_temp_triggers(&mut self, detached_schema_instance_id: SchemaInstanceId) -> usize {
         let temp_id = self.slots[1].schema_instance_id;
         let mut redirected = 0;
+        let mut changed = false;
         for tr in &mut self.slots[1].schema.triggers {
             if tr.target_schema_instance_id == Some(detached_schema_instance_id) {
                 tr.target_schema_instance_id = Some(temp_id);
                 tr.detached_to_temp = true;
+                changed = true;
             }
+        }
+        if changed {
+            // (the trigger objects of the TEMP schema now belong to it: the generator's kept
+            // objects of that schema are loaded again, as the objects of a schema C has reset)
+            self.slots[1].note_c_schema_reset();
         }
         for binding in &mut self.temp_trigger_bindings {
             if binding.target_schema_instance_id == detached_schema_instance_id {

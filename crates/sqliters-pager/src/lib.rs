@@ -379,6 +379,8 @@ pub struct Pager {
     /// be set because the file could only be opened for reading.
     readonly_requested: bool,
     immutable: bool,
+    /// `Pager.noLock` (pager.c:5078,5099): the VFS is never asked to lock the database file.
+    no_lock: bool,
     immutable_uri: bool,
     readonly_shm: bool,
     persist_wal: bool,
@@ -732,7 +734,23 @@ impl Pager {
             }
         };
 
-        let readonly = readonly || options.immutable;
+        // pager.c:5078-5083: a named file honours the `nolock` URI parameter, and a file whose
+        // device reports SQLITE_IOCAP_IMMUTABLE is opened read-only and treated like a temp file
+        // (act_like_temp_file: eState READER, eLock EXCLUSIVE, noLock 1).
+        let mut no_lock = false;
+        let mut immutable = options.immutable;
+        let mut immutable_uri = false;
+        if db_kind == DatabaseKind::NamedDisk {
+            no_lock = sqliters_vfs::uri_boolean(&sqliters_vfs::open_uri_params(), "nolock", false);
+            if file.as_deref().is_some_and(|f| f.device_characteristics() & sqliters_vfs::IOCAP_IMMUTABLE != 0) {
+                immutable = true;
+                immutable_uri = true;
+            }
+        }
+        if immutable {
+            no_lock = true;
+        }
+        let readonly = readonly || immutable;
         let readonly_requested = flags.is_readonly();
 
         let mem_vfs = vfs.is_sqlite_memdb();
@@ -787,8 +805,9 @@ impl Pager {
             wal: None,
             readonly,
             readonly_requested,
-            immutable: options.immutable,
-            immutable_uri: false,
+            immutable,
+            no_lock,
+            immutable_uri,
             readonly_shm: options.readonly_shm,
             persist_wal: options.persist_wal,
             suppress_auto_wal: false,
@@ -947,7 +966,7 @@ impl Pager {
     #[inline]
     #[allow(unexpected_cfgs)]
     fn lock_db_file(&self, level: LockLevel) -> Result<()> {
-        if self.uses_temp_file_semantics() {
+        if self.uses_temp_file_semantics() || self.no_lock {
             return Ok(());
         }
         if let Some(ref f) = self.file {
@@ -975,7 +994,11 @@ impl Pager {
                     return res;
                 }
             }
-            f.lock(level)?;
+            // pagerLockDb (pager.c:1151-1161): xLock only when the requested level is
+            // stronger than the held one (UNKNOWN_LOCK has no counterpart here).
+            if f.lock_level() < level {
+                f.lock(level)?;
+            }
         }
         Ok(())
     }
@@ -987,7 +1010,7 @@ impl Pager {
         }
         // pagerUnlockDb resets this even when xUnlock fails.
         self.change_count_done = self.uses_temp_file_semantics();
-        if self.uses_temp_file_semantics() {
+        if self.uses_temp_file_semantics() || self.no_lock {
             return Ok(());
         }
         if let Some(ref f) = self.file {
@@ -999,7 +1022,7 @@ impl Pager {
     /// Acquires `LockLevel::Exclusive` on `.db`, restoring the prior lock level (and releasing any
     /// intermediate `Pending` lock) on failure (`pagerExclusiveLock` in `sqlite/src/pager.c:7635`).
     fn acquire_exclusive_lock_or_restore(&mut self) -> Result<()> {
-        if self.uses_temp_file_semantics() {
+        if self.uses_temp_file_semantics() || self.no_lock {
             return Ok(());
         }
         if let Some(ref f) = self.file {
@@ -1332,7 +1355,9 @@ impl Pager {
             let _ = jf.close();
         }
         if let Some(mut df) = self.file.take() {
-            let _ = df.unlock(LockLevel::NoLock);
+            if !self.no_lock {
+                let _ = df.unlock(LockLevel::NoLock);
+            }
             let _ = df.close();
         }
 
@@ -1944,7 +1969,11 @@ impl Pager {
         {
             return false;
         }
-        true
+        // pager.c:819-823 (case 2): a file that does not take sub-page reads has its overflow
+        // pages read through the page cache
+        self.file
+            .as_ref()
+            .is_some_and(|f| f.device_characteristics() & sqliters_vfs::IOCAP_SUBPAGE_READ != 0)
     }
 
     /// Read an overflow page prefix when direct_overflow_read_ok permits it.
@@ -2831,6 +2860,10 @@ impl Pager {
     }
 
     fn wal_supported(&self) -> bool {
+        // pager.c:7661
+        if self.no_lock {
+            return false;
+        }
         if self.is_pager_memdb() {
             return false;
         }

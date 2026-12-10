@@ -879,6 +879,11 @@ thread_local! {
 
 /// True when the last schema load of this thread reached the row callback (C sets
 /// `DBFLAG_EncodingFixed` there, so a load that fails later still fixes the encoding).
+/// Records that `sqlite3InitCallback()` ran for a row of the load now ending.
+pub(crate) fn set_init_callback_ran(ran: bool) {
+    INIT_CALLBACK_RAN.with(|c| c.set(ran));
+}
+
 pub(crate) fn init_callback_ran() -> bool {
     INIT_CALLBACK_RAN.with(std::cell::Cell::get)
 }
@@ -1059,9 +1064,21 @@ impl Schema {
         btree: &mut Btree,
         db_schema_name: &str,
     ) -> Result<()> {
+        self.ensure_fresh_with_rows(btree, db_schema_name, None)
+    }
+
+    /// [`Self::ensure_fresh_in_tx_for_schema`] building the catalog from the rows a load of
+    /// C's schema read (prepare.c:392), when there are such: the schema table is read once per
+    /// load (one scan, one read transaction), not once for C's schema and once for this one.
+    pub(crate) fn ensure_fresh_with_rows(
+        &mut self,
+        btree: &mut Btree,
+        db_schema_name: &str,
+        pre: Option<&crate::db_set::LoadRows>,
+    ) -> Result<()> {
         let cur_cookie = btree.pager().header().schema_cookie;
         if !self.loaded || self.schema_cookie != cur_cookie {
-            *self = Self::load_for_schema(btree, Some(db_schema_name))?;
+            *self = Self::load_rows(btree, Some(db_schema_name), false, pre)?;
         }
         Ok(())
     }
@@ -1073,8 +1090,15 @@ impl Schema {
 
     /// Loads the schema catalog from Page 1 (`sqlite_schema`), validating views against
     /// `db_schema_name` (`sqlite3InitOne` / `sqlite3FixInit` parity).
+    /// [`Self::load_for_schema`] from the rows of a load that read the schema table already.
+    pub(crate) fn load_with_rows(
+        btree: &mut Btree, db_schema_name: Option<&str>, pre: &crate::db_set::LoadRows,
+    ) -> Result<Self> {
+        Self::load_rows(btree, db_schema_name, false, Some(pre))
+    }
+
     pub fn load_for_schema(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
-        Self::load_rows(btree, db_schema_name, false)
+        Self::load_rows(btree, db_schema_name, false, None)
     }
 
     /// The schema read again for `OP_ParseSchema` with a WHERE clause (vdbe.c:7468): C reads
@@ -1083,11 +1107,13 @@ impl Schema {
     /// that `CREATE TABLE ... AS SELECT` inserts first (build.c nullRow, sqlite3StartTable)
     /// and updates when the statement ends; a statement run by the SELECT sees it.
     pub fn load_for_parse_schema(btree: &mut Btree, db_schema_name: Option<&str>) -> Result<Self> {
-        Self::load_rows(btree, db_schema_name, true)
+        Self::load_rows(btree, db_schema_name, true, None)
     }
 
-    fn load_rows(btree: &mut Btree, db_schema_name: Option<&str>, where_selects: bool) -> Result<Self> {
-        let need_read_tx = btree.transaction_state() == sqliters_pager::TransactionState::Open;
+    fn load_rows(
+        btree: &mut Btree, db_schema_name: Option<&str>, where_selects: bool, pre: Option<&crate::db_set::LoadRows>,
+    ) -> Result<Self> {
+        let need_read_tx = pre.is_none() && btree.transaction_state() == sqliters_pager::TransactionState::Open;
         if need_read_tx {
             btree.begin_read()?;
         }
@@ -1116,7 +1142,7 @@ impl Schema {
                 c_collation_entries: Vec::new(),
             }))
         } else {
-            Self::load_inner(btree, db_schema_name, where_selects)
+            Self::load_inner(btree, db_schema_name, where_selects, pre)
         });
 
         if need_read_tx {
@@ -1210,7 +1236,9 @@ impl Schema {
         Ok(true)
     }
 
-    fn load_inner(btree: &mut Btree, db_schema_name: Option<&str>, where_selects: bool) -> Result<Self> {
+    fn load_inner(
+        btree: &mut Btree, db_schema_name: Option<&str>, where_selects: bool, pre: Option<&crate::db_set::LoadRows>,
+    ) -> Result<Self> {
         INIT_CALLBACK_RAN.with(|c| c.set(false));
         // sqlite3InitOne() first builds the schema table from its CREATE statement, which
         // sqlite3RunParser() rejects above SQLITE_LIMIT_SQL_LENGTH
@@ -1230,7 +1258,10 @@ impl Schema {
         }
         let enc = btree.encoding();
         let writable_schema = btree.writable_schema();
-        let raw_rows = scan_table_incremental(btree, 1)?;
+        let raw_rows = match pre {
+            Some(p) => p.raw.clone(),
+            None => scan_table_incremental(btree, 1)?,
+        };
         let mut tables = Vec::new();
         let mut c_collation_entries = Vec::new();
         let mut virtual_tables = Vec::new();
@@ -1902,13 +1933,19 @@ impl Schema {
             stat1_rows: Vec::new(),
             c_collation_entries,
         });
-        let _ = schema.reload_stat1(btree);
+        let _ = schema.reload_stat1_with(btree, pre.and_then(|p| p.stat_raw.as_ref()));
         Ok(schema)
     }
 
     /// Reloads `sqlite_stat1` statistics from disk into `self.tables` and `self.indexes`
     /// (`sqlite3AnalysisLoad` / `analysisLoader` in `sqlite/src/analyze.c:1593-1701`).
     pub fn reload_stat1(&mut self, btree: &mut Btree) -> Result<()> {
+        self.reload_stat1_with(btree, None)
+    }
+
+    /// [`Self::reload_stat1`] with the records of the table's scan when a load of C's schema
+    /// made it (analyze.c:1850): `pre` is (root page, payloads), used if the table is that one.
+    fn reload_stat1_with(&mut self, btree: &mut Btree, pre: Option<&(u32, Vec<Vec<u8>>)>) -> Result<()> {
         let stat_tbl_opt = self
             .tables
             .iter()
@@ -1956,6 +1993,9 @@ impl Schema {
                 Ok(keys) => keys,
                 Err(_) => return Ok(()),
             }
+        } else if let Some((root, payloads)) = pre.filter(|(root, _)| *root == stat_tbl.root_pgno) {
+            let _ = root;
+            payloads.clone()
         } else {
             match scan_table_incremental(btree, stat_tbl.root_pgno) {
                 Ok(rows) => rows.into_iter().map(|(_, p)| p).collect(),

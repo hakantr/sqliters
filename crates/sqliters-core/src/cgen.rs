@@ -128,6 +128,10 @@ struct CgenHost<'a> {
     explain_file_control: bool,
     /// set by [`Host::note_schema_loaded`]
     schema_loaded: std::cell::Cell<bool>,
+    /// set when [`Host::schema_rows`] had no rows read from the schema table to give
+    rows_made_up: std::cell::Cell<bool>,
+    /// `sqlite3InitCallback()` ran in this prepare (`db->mDbFlags |= DBFLAG_EncodingFixed`, prepare.c:104).
+    callback_ran: std::cell::Cell<bool>,
     /// Inspect preparation without invoking application virtual-table callbacks.
     suppress_vtab_callbacks: bool,
     deferred_vtab_connect: Option<&'a std::cell::Cell<bool>>,
@@ -491,7 +495,7 @@ impl CgenHost<'_> {
         if let Some(deferred) = self.deferred_vtab_connect {
             deferred.set(true);
         }
-        if self.suppress_vtab_callbacks { return VtabConnect::Unsupported; }
+            if self.suppress_vtab_callbacks { return VtabConnect::Unsupported; }
         // sqlite3VtabCallConnect() (vtab.c:698; build.c:3237 sqlite3ViewGetColumnNames): a virtual table
         // the statement names that is not connected is connected - xConnect runs - as the
         // statement is coded, and the coding goes on. (A prepare that owns the connection can;
@@ -757,6 +761,10 @@ impl Host for CgenHost<'_> {
         self.schema_loaded.set(true);
     }
 
+    fn note_init_callback(&self) {
+        self.callback_ran.set(true);
+    }
+
     fn note_temp_opened(&self) {
         C_TEMP_OPENED.with(|c| c.set(true));
     }
@@ -794,46 +802,52 @@ impl Host for CgenHost<'_> {
         })
     }
 
-    fn schema_rows(&self, i_db: usize) -> Vec<SchemaRow> {
-        let ds = self.db_set();
-        let Some(slot) = ds.slots().get(i_db) else { return Vec::new() };
-        let schema = &slot.schema;
-        // "SELECT*FROM sqlite_schema ORDER BY rowid": every object with its row
-        let mut rows: Vec<(i64, SchemaRow)> = Vec::new();
-        for t in &schema.tables {
-            rows.push((
-                t.schema_rowid,
-                SchemaRow { ty: "table".into(), name: t.name.clone(), tbl_name: t.name.clone(), rootpage: t.root_pgno, sql: Some(t.raw_sql.clone()) },
-            ));
+    fn schema_rows(&self, i_db: usize) -> Result<Vec<SchemaRow>, sqliters_codegen::build_tab::SchemaReadError> {
+        // prepare.c:392-404: "SELECT*FROM\"%w\".%s ORDER BY rowid" run with sqlite3_exec() on the
+        // connection: a prepare that is lent the connection reads the schema table itself; one
+        // that only sees it takes the rows read at the point where C loads the schema
+        // (`ConnectionInner::c_prefetch_schema_rows`, `c_read_pending_schema_rows`).
+        // (the rows stay kept until the prepare ends: a module's connect inside this prepare
+        // loads the schema it sees from the same read, `Statement::prepare_program_in_session`)
+        let kept = self.db_set().slots().get(i_db).and_then(|s| match &self.src {
+            Source::Lent { .. } => s.c_peek_schema_rows_for_load(),
+            Source::Refs { .. } => s.c_peek_schema_rows(),
+        });
+        let read = match &self.src {
+            Source::Lent { inner, .. } => match kept {
+                Some(k) => Some(k),
+                // (prepare.c:392-410: the failing read is the load's result)
+                None => inner.borrow_mut().c_read_schema_rows(i_db, true).map_err(|e| {
+                    sqliters_codegen::build_tab::SchemaReadError { code: e.extended_code, message: e.message }
+                })?,
+            },
+            Source::Refs { .. } => kept,
+        };
+        // TEMPORARY (with the probe): `select_schema_use_of` compiles a SELECT as if C's schema
+        // were not loaded while it is, and reads no rows then (prepare.c:392 would not run)
+        let load = read.unwrap_or_else(|| {
+            self.rows_made_up.set(true);
+            let ds = self.db_set();
+            let slot = ds.slots().get(i_db);
+            crate::db_set::LoadRows {
+                rows: slot.map_or_else(Vec::new, catalog_rows),
+                stat: slot.map_or_else(Vec::new, |s| s.schema.stat1_rows.clone()),
+                ..Default::default()
+            }
+        });
+        // (sqlite3AnalysisLoad() follows the schema rows of the same load: Host::stat1_rows)
+        if let Some(slot) = self.db_set().slots().get(i_db) {
+            *slot.c_stat_load.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(load.stat);
         }
-        for ix in &schema.indexes {
-            rows.push((
-                ix.schema_rowid,
-                SchemaRow { ty: "index".into(), name: ix.name.clone(), tbl_name: ix.table_name.clone(), rootpage: ix.root_pgno, sql: ix.raw_sql.clone() },
-            ));
-        }
-        for v in &schema.views {
-            rows.push((v.schema_rowid, SchemaRow { ty: "view".into(), name: v.name.clone(), tbl_name: v.name.clone(), rootpage: 0, sql: Some(v.raw_sql.clone()) }));
-        }
-        for vt in &schema.virtual_tables {
-            rows.push((vt.schema_rowid, SchemaRow { ty: "table".into(), name: vt.name.clone(), tbl_name: vt.name.clone(), rootpage: 0, sql: Some(vt.sql.clone()) }));
-        }
-        for tr in &schema.triggers {
-            rows.push((
-                tr.schema_rowid,
-                SchemaRow { ty: "trigger".into(), name: tr.name.clone(), tbl_name: tr.tbl_name.clone(), rootpage: 0, sql: Some(tr.raw_sql.clone()) },
-            ));
-        }
-        rows.sort_by_key(|(rowid, _)| *rowid);
-        rows.into_iter().map(|(_, r)| r).collect()
+        Ok(load.rows)
     }
 
     fn stat1_rows(&self, i_db: usize) -> Vec<(String, Option<String>, String)> {
         // analysisLoader() sees the rows in the order its "SELECT tbl,idx,stat FROM
         // sqlite_stat1" scan returned them: reversed under PRAGMA reverse_unordered_selects
         self.db_set().slots().get(i_db).map_or_else(Vec::new, |s| {
-            // (C's in-memory statistics: the rows it read, not the ones written since)
-            let mut rows = s.c_stat_rows.clone().unwrap_or_else(|| s.schema.stat1_rows.clone());
+            // analyze.c:1850: the rows the load's own read of sqlite_stat1 returned
+            let mut rows = s.c_stat_load.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
             if s.c_stat_reverse {
                 rows.reverse();
             }
@@ -890,6 +904,10 @@ impl Host for CgenHost<'_> {
         self.db_set().c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
+    fn schema_rows_made_up(&self) -> bool {
+        self.rows_made_up.get()
+    }
+
     fn keep_schema_cache(&self, cache: Box<sqliters_codegen::sqliteint::SchemaCache>) {
         *self.db_set().c_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
     }
@@ -900,31 +918,11 @@ impl Host for CgenHost<'_> {
         Some(sqliters_codegen::sqliteint::SchemaPos {
             database: slot.schema_instance_id.0,
             generation: slot.c_clear_seq,
-            n_event: slot.c_schema_log.len(),
-            fingerprint: slot.catalog_fingerprint(),
         })
     }
 
-    fn schema_events_since(&self, i_db: usize, at: sqliters_codegen::sqliteint::SchemaPos)
-        -> Option<(sqliters_codegen::sqliteint::SchemaPos, Vec<sqliters_codegen::sqliteint::SchemaEvent>)>
-    {
-        let ds = self.db_set();
-        let slot = ds.slots().get(i_db)?;
-        let n = slot.c_schema_log.len();
-        if slot.schema_instance_id.0 != at.database || slot.c_clear_seq != at.generation
-            || !slot.c_loaded || at.n_event > n
-        {
-            return None;
-        }
-        // (the schema rows changed by the noted changes only: otherwise the objects are
-        // loaded again)
-        let expected = if at.n_event < n { slot.c_schema_log[n - 1].1 } else { at.fingerprint };
-        let now = slot.catalog_fingerprint();
-        if expected != now {
-            return None;
-        }
-        let events = slot.c_schema_log[at.n_event..].iter().map(|(e, _)| e.clone()).collect();
-        Some((sqliters_codegen::sqliteint::SchemaPos { n_event: n, fingerprint: now, ..at }, events))
+    fn schema_position_valid(&self, i_db: usize, at: sqliters_codegen::sqliteint::SchemaPos) -> bool {
+        self.db_set().slots().get(i_db).is_some_and(|slot| slot.c_position_valid(at))
     }
 
     fn created_since_load(&self, i_db: usize, name: &str) -> bool {
@@ -1373,6 +1371,8 @@ pub(crate) fn prepare_nested(
         default_locking_mode: 0,
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
+        rows_made_up: std::cell::Cell::new(false),
+        callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: false,
         deferred_vtab_connect: None,
         vtab_misses: None,
@@ -1419,6 +1419,8 @@ pub(crate) fn run_alter_function(
         default_locking_mode: 0,
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
+        rows_made_up: std::cell::Cell::new(false),
+        callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: false,
         deferred_vtab_connect: None,
         vtab_misses: Some(vtab_misses),
@@ -1524,6 +1526,8 @@ pub(crate) fn run_init_check(
         default_locking_mode: 0,
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
+        rows_made_up: std::cell::Cell::new(false),
+        callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: true,
         deferred_vtab_connect: None,
         vtab_misses: None,
@@ -1536,6 +1540,52 @@ pub(crate) fn run_init_check(
     let r = sqliters_codegen::build_tab::sqlite3_init_check(db, i_db, rows, m_init_flags, mx_page);
     C_ROWEST.with(|c| *c.borrow_mut() = saved_rowest);
     r
+}
+
+/// `sqlite3InitCallback()`, `sqlite3UnlinkAndDelete*()`, `sqlite3AnalysisLoad()` or
+/// `sqlite3RootPageMoved()` of the running statement `ctx` on C's loaded schema of database
+/// `i_db` ([`sqliters_codegen::build_tab::apply_schema_event`]). When there are no kept objects
+/// to change but C's schema of the database is loaded (a generator run holds them), the schema
+/// is dropped so that the next prepare reads the change from the schema table.
+pub(crate) fn c_apply_schema_event(
+    ctx: &mut crate::exec_ctx::ExecContext<'_>,
+    i_db: usize,
+    ev: sqliters_codegen::sqliteint::SchemaEvent,
+) {
+    let applied = {
+        let ctx: &crate::exec_ctx::ExecContext<'_> = ctx;
+        let host = CgenHost {
+            bindings: PrepareBindings::Unbound,
+            src: Source::Refs {
+                authorizer: Some(&ctx.inner.authorizer),
+                progress: Some(&ctx.inner.progress),
+                functions: crate::exec_ctx::ctx_functions!(ctx),
+                collations: &ctx.inner.collations,
+                db_set: &ctx.inner.db_set,
+            },
+            busy_timeout: None,
+            wal_autocheckpoint: 0,
+            default_locking_mode: 0,
+            explain_file_control: false,
+            schema_loaded: std::cell::Cell::new(false),
+            rows_made_up: std::cell::Cell::new(false),
+        callback_ran: std::cell::Cell::new(false),
+            suppress_vtab_callbacks: false,
+            deferred_vtab_connect: None,
+            vtab_misses: None,
+            vtabs: std::cell::RefCell::new(Vec::new()),
+            imposters: std::cell::OnceCell::new(),
+        };
+        let mut db = make_db_from(&DbState::of_ctx(ctx), &host);
+        db.x_auth = false;
+        let saved_rowest = take_c_rowest_clamped();
+        let applied = sqliters_codegen::build_tab::apply_schema_event(db, i_db, ev);
+        C_ROWEST.with(|c| *c.borrow_mut() = saved_rowest);
+        applied
+    };
+    if !applied && let Some(slot) = ctx.inner.db_set.slot_mut(sqliters_types::DatabaseId(i_db)) && slot.c_loaded {
+        slot.note_c_schema_reset();
+    }
 }
 
 fn c_prepare_probe(
@@ -1611,6 +1661,8 @@ fn c_prepare_impl(
         explain_file_control: (is_explain(sql) && !C_QUIET.with(std::cell::Cell::get))
             || C_FILE_CONTROL.with(std::cell::Cell::get),
         schema_loaded: std::cell::Cell::new(false),
+        rows_made_up: std::cell::Cell::new(false),
+        callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks,
         deferred_vtab_connect,
         vtab_misses: None,
@@ -1637,6 +1689,7 @@ fn c_prepare_impl(
         // Counterfactual cache state only; EncodingFixed remains the real
         // connection's bit (parse.y:523). No connection metadata is changed.
         db.schema_not_loaded = true;
+        db.schema_probe = true;
         for d in &mut db.a_db {
             d.schema_loaded = false;
         }
@@ -1666,6 +1719,14 @@ fn c_prepare_impl(
         }
     }
     let (mut r, tail) = sqliters_codegen::prepare_tail(db, sql);
+    // prepare.c:104 "db->mDbFlags |= DBFLAG_EncodingFixed", the first thing the callback of the
+    // first schema row does, a load that fails later included (a read-only prepare reports
+    // nothing: the real prepare of the statement runs the load again)
+    if host.callback_ran.get()
+        && let Source::Lent { inner, .. } = &host.src
+    {
+        inner.borrow_mut().db_set.c_set_encoding_fixed();
+    }
     // (a panicking authorizer: the prepare fails with the panic, not "authorizer malfunction")
     if let Some(e) = host.authorizer_panic() {
         r = PrepareResult::Error { code: e.extended_code, message: e.message, offset: -1 };
@@ -1702,6 +1763,8 @@ pub(crate) fn prepare_nested_pragma_program_with(
         default_locking_mode: i64::from(ctx.inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
+        rows_made_up: std::cell::Cell::new(false),
+        callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: !connect_vtabs,
         deferred_vtab_connect: None,
         vtab_misses: None,
@@ -2097,4 +2160,39 @@ fn fill_c_limits(db: &mut Db<'_>, db_set: &crate::db_set::DatabaseSet, length_li
         db.a_limit[id as usize] = db_set.c_limits[id as usize];
     }
     db.a_limit[SQLITE_LIMIT_LENGTH as usize] = length_limit;
+}
+
+/// The rows of the schema table as the core's catalog has them (the fallback of
+/// [`Host::schema_rows`] while the core's counterfactual SELECT probe, run with C's schema still valid and
+/// no rows read, needs rows: docs/tasarim/schema-tek.md §6).
+fn catalog_rows(slot: &crate::db_set::DbSlot) -> Vec<SchemaRow> {
+    let schema = &slot.schema;
+    // "SELECT*FROM sqlite_schema ORDER BY rowid": every object with its row
+    let mut rows: Vec<(i64, SchemaRow)> = Vec::new();
+    for t in &schema.tables {
+        rows.push((
+            t.schema_rowid,
+            SchemaRow { ty: "table".into(), name: t.name.clone(), tbl_name: t.name.clone(), rootpage: t.root_pgno, sql: Some(t.raw_sql.clone()), ..Default::default() },
+        ));
+    }
+    for ix in &schema.indexes {
+        rows.push((
+            ix.schema_rowid,
+            SchemaRow { ty: "index".into(), name: ix.name.clone(), tbl_name: ix.table_name.clone(), rootpage: ix.root_pgno, sql: ix.raw_sql.clone(), ..Default::default() },
+        ));
+    }
+    for v in &schema.views {
+        rows.push((v.schema_rowid, SchemaRow { ty: "view".into(), name: v.name.clone(), tbl_name: v.name.clone(), rootpage: 0, sql: Some(v.raw_sql.clone()), ..Default::default() }));
+    }
+    for vt in &schema.virtual_tables {
+        rows.push((vt.schema_rowid, SchemaRow { ty: "table".into(), name: vt.name.clone(), tbl_name: vt.name.clone(), rootpage: 0, sql: Some(vt.sql.clone()), ..Default::default() }));
+    }
+    for tr in &schema.triggers {
+        rows.push((
+            tr.schema_rowid,
+            SchemaRow { ty: "trigger".into(), name: tr.name.clone(), tbl_name: tr.tbl_name.clone(), rootpage: 0, sql: Some(tr.raw_sql.clone()), ..Default::default() },
+        ));
+    }
+    rows.sort_by_key(|(rowid, _)| *rowid);
+    rows.into_iter().map(|(_, r)| r).collect()
 }

@@ -442,6 +442,9 @@ struct ObservedShmBackend {
     /// xShmUnmap; the port asks the backend again on every access, so only the first
     /// successful map of a region is reported to the observer.
     mapped: Mutex<std::collections::HashSet<u32>>,
+    /// An xShmMap answered SQLITE_READONLY (or an extended READONLY code): walIndexPageRealloc
+    /// sets `WAL_SHM_RDONLY` at that moment (wal.c:822-829).
+    shm_rdonly: AtomicBool,
 }
 
 impl ShmBackend for ObservedShmBackend {
@@ -455,7 +458,7 @@ impl ShmBackend for ObservedShmBackend {
     }
 
     fn is_readonly(&self) -> bool {
-        self.inner.is_readonly()
+        self.inner.is_readonly() || self.shm_rdonly.load(Ordering::Acquire)
     }
 
     fn dms_state(&self) -> ShmDmsState {
@@ -499,8 +502,17 @@ impl ShmBackend for ObservedShmBackend {
 
     fn map_region(&self, region: u32, extend: bool) -> Result<Option<ShmChunk>> {
         let known = self.mapped.lock().is_ok_and(|m| m.contains(&region));
-        if !known {
-            (self.call)(WalShmEvent::Map { region, extend })?;
+        if !known && let Err(e) = (self.call)(WalShmEvent::Map { region, extend }) {
+            // wal.c:822-829 (walIndexPageRealloc): `(rc&0xff)==SQLITE_READONLY` sets
+            // WAL_SHM_RDONLY; a plain SQLITE_READONLY becomes SQLITE_OK and the page the VFS
+            // handed back is used (test_vfs.c:931-933 maps it for READONLY too).
+            if (e.extended_code & 0xff) != ErrorCode::ReadOnly as i32 {
+                return Err(e);
+            }
+            self.shm_rdonly.store(true, Ordering::Release);
+            if e.extended_code != ErrorCode::ReadOnly as i32 {
+                return Err(e);
+            }
         }
         let chunk = self.inner.map_region(region, extend)?;
         if !known && chunk.is_some() {
@@ -582,6 +594,7 @@ impl WalShm {
             inner: Arc::clone(&self.backend),
             call: Box::new(call),
             mapped: Mutex::new(std::collections::HashSet::new()),
+            shm_rdonly: AtomicBool::new(false),
         });
         self
     }
@@ -1302,8 +1315,20 @@ impl WalShm {
     /// `Ok(None)` means "dirty/uninitialized header"; an unsupported version is `Err(CantOpen)`.
     #[inline]
     fn try_read_header_from_chunk(&self, chunk0: &ShmChunk) -> Result<Option<WalIndexHeaderData>> {
+        self.try_read_header_from_chunk_with(chunk0, true)
+    }
+
+    /// The header re-check after a read lock (wal.c:3250, 3303, 3362) is a plain
+    /// `memcmp(walIndexHdr(pWal), &pWal->hdr)` after the one `walShmBarrier` that precedes it, so
+    /// the test VFS's xShmBarrier must not see a second call: `observed` false uses the bare
+    /// fence.
+    fn try_read_header_from_chunk_with(&self, chunk0: &ShmChunk, observed: bool) -> Result<Option<WalIndexHeaderData>> {
         let copy1 = Self::load_raw_header_copy(chunk0, WALINDEX_HDR_COPY1_OFFSET)?;
-        self.backend.barrier();
+        if observed {
+            self.backend.barrier();
+        } else {
+            shm_barrier();
+        }
         let copy2 = Self::load_raw_header_copy(chunk0, WALINDEX_HDR_COPY2_OFFSET)?;
         match WalIndexHeaderData::decode_verified_pair(&copy1, &copy2) {
             Ok(h) => Ok(Some(h)),
@@ -1404,7 +1429,7 @@ impl WalShm {
         let Some(chunk0) = region0.as_ref() else {
             return Ok(false);
         };
-        let Some(live_hdr) = self.try_read_header_from_chunk(chunk0)? else {
+        let Some(live_hdr) = self.try_read_header_from_chunk_with(chunk0, false)? else {
             return Ok(false);
         };
         Ok(live_hdr == *expected_hdr)
@@ -1443,7 +1468,7 @@ impl WalShm {
         if live_mark != expected_mark {
             return Ok((n_backfill, false));
         }
-        let Some(live_hdr) = self.try_read_header_from_chunk(chunk0)? else {
+        let Some(live_hdr) = self.try_read_header_from_chunk_with(chunk0, false)? else {
             return Ok((n_backfill, false));
         };
         Ok((n_backfill, live_hdr == *expected_hdr))

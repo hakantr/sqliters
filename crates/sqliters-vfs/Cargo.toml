@@ -13,6 +13,8 @@ unsafe_op_in_unsafe_fn = "deny"
 [features]
 # ext/misc/appendvfs.c (built into the shell)
 appendvfs = []
+# ext/misc/cksumvfs.c: the "cksmvfs" checksum VFS shim
+cksumvfs = []
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }
