@@ -1402,7 +1402,7 @@ impl BtShared {
     #[doc(hidden)]
     pub fn close_with_wal_checkpoint(&mut self, checkpoint: bool) -> Result<()> {
         self.close_all_cursors();
-        self.pager.close_with_wal_checkpoint(checkpoint)
+        self.pager.close_with_wal_checkpoint_interruptible(checkpoint, self.interrupt_flag.as_deref())
     }
 
     #[inline]

@@ -272,6 +272,9 @@ enum DbSlot {
         eval_refs: usize,
         tx_depth: usize,
         cb_meta: Rc<RefCell<DbCallbackMeta>>,
+        /// sqlite3_interrupt() on the pointer works while the connection closes (a write
+        /// callback of the closing checkpoint, interrupt2-3.1.1).
+        interrupt: sqliters_core::InterruptHandle,
     },
 }
 
@@ -4181,6 +4184,7 @@ fn dispatch_host_builtin(
                     .ok_or_else(|| TclControl::Error(format!("not a database: {dbn}")))?;
                 match h.dbs.get(&db_id) {
                     Some(DbSlot::Present(db)) => db.conn.interrupt_handle(),
+                    Some(DbSlot::Closing { interrupt, .. }) => interrupt.clone(),
                     _ => return Err(TclControl::Error(format!("not a database: {dbn}"))),
                 }
             };
@@ -4200,6 +4204,7 @@ fn dispatch_host_builtin(
                     .ok_or_else(|| TclControl::Error(format!("not a database: {dbn}")))?;
                 match h.dbs.get(&db_id) {
                     Some(DbSlot::Present(db)) => db.conn.interrupt_handle().is_interrupted(),
+                    Some(DbSlot::Closing { interrupt, .. }) => interrupt.is_interrupted(),
                     _ => return Err(TclControl::Error(format!("not a database: {dbn}"))),
                 }
             };
@@ -6497,6 +6502,7 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
                 eval_refs: db.eval_refs,
                 tx_depth: db.tx_depth,
                 cb_meta: Rc::clone(&db.cb_meta),
+                interrupt: db.conn.interrupt_handle(),
             },
         );
         let DbSlot::Present(owned) = prev else {
@@ -6532,6 +6538,7 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
                         eval_refs,
                         tx_depth,
                         cb_meta,
+                        ..
                     }) => {
                         // sqlite3_close() failed with SQLITE_BUSY and the connection stays
                         // open; DB_CLOSE (delDatabaseRef) deleted the command anyway.

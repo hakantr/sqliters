@@ -7747,6 +7747,17 @@ impl Pager {
     /// Closes the pager using the connection's WAL checkpoint-on-close policy.
     #[doc(hidden)]
     pub fn close_with_wal_checkpoint(&mut self, checkpoint: bool) -> Result<()> {
+        self.close_with_wal_checkpoint_interruptible(checkpoint, None)
+    }
+
+    /// [`Self::close_with_wal_checkpoint`] with the connection's interrupt flag: `sqlite3WalClose`
+    /// gets `db` "for interrupt flag" (wal.c:2597) and its checkpoint stops on it (wal.c:2396).
+    #[doc(hidden)]
+    pub fn close_with_wal_checkpoint_interruptible(
+        &mut self,
+        checkpoint: bool,
+        interrupt_flag: Option<&AtomicBool>,
+    ) -> Result<()> {
         if self.closed {
             return Ok(());
         }
@@ -7807,9 +7818,9 @@ impl Pager {
                             Ok(moved) => !moved,
                             Err(error) => error.extended_code == ErrorCode::NotFound as i32,
                         });
-                    wal.close_for_database(db_fd.as_ref(), ckpt_sync, persist_wal, checkpoint_on_close)
+                    wal.close_for_database(db_fd.as_ref(), ckpt_sync, persist_wal, checkpoint_on_close, interrupt_flag)
                 } else {
-                    wal.close(db_fd.as_ref(), ckpt_sync, persist_wal)
+                    wal.close_interruptible(db_fd.as_ref(), ckpt_sync, persist_wal, interrupt_flag)
                 };
                 if let Err(e) = close && first_err.is_none() {
                     first_err = Some(e);
