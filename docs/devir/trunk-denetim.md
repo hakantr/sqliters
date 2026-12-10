@@ -564,3 +564,18 @@ d31'de de düşüyor (`[31 16]`, C `[31 31]`). Neden: `PRAGMA max_page_count` s�
 
 1. Tam paylaşılan MemPage modeli (yukarıda), `ParsedPage` ve eski `raw_cell_offset` yollarının `bc_find_cell` maskesine geçirilmesi.
 2. pager1-44.3 (mxPgno taşıma).
+
+# Tur 6 (R78, btree/pager)
+
+Dal `trunk-denetim`, başlangıç d299f51b.
+
+| konu | C karar noktası | sonuç | commit |
+|---|---|---|---|
+| mallocH-5.transient.0 (kök: R71 732873f7, k3 40/40 -> k4 39/40) | build.c:5482-5504 `sqlite3OpenTempDatabase`: `sqlite3BtreeOpen` hatası `sqlite3OomFault` + `return 1`; pragma.c:471 ve vacuum.c:131 kodüretimi keser | prepare-first TEMP'i üretecin içinde açıp sonucu atıyordu; `Host::note_temp_opened` artık rc döner, prepare "out of memory" ile biter. malloc*, vacuum, pragma, attach geçiyor | 6ae60dfd |
+| thread3 1/3 (kök: R65 c0294ea8 süreç VFS kaydı) | os.c:373-456 `vfsList` süreçte bir kez tohumlanır | her `SqliteTestHost` listeyi boşaltıp yeniden tohumluyordu; worker iş parçacığı listeyi boşaltınca öbür iş parçacığında `vfs_find(None)==None` -> MISUSE. Worker artık tohumlamaz (`new_worker_shared`). thread3 3/3 x4 | 94a21c6f |
+| pager1-44.3 | pager.c:3929, 5140, 2990, 3391 | `mxPgno` pager'da kalıcı; `DbSlot.max_page_count` ve `with_write_host` itme/sıfırlama silindi | (mxPgno commit) |
+| phase1_tcl_handle_lifecycle dalgalanması | sqlite3PendingByte süreç geneli | dosya içi `RwLock`; 10 koşu art arda 10/10 | (test commit) |
+
+Doğrulama: pager1 1372/1372, pager*, pragma*, attach*, vacuum*, savepoint*, wal*, journal*, trans*, backup*, malloc* geçiyor; memdb1-830 d31'de de düşüyordu; capi3/capi3c d31 ile aynı; corrupt*, btree*, ioerr* d31'le aynı. `cargo test -p sqliters-btree -p sqliters-pager`, `--test trunk_denetim` geçti.
+
+Kalan: Y-67 (paylaşılan MemPage, `ParsedPage::parse`/`raw_cell_offset`/`insert.rs` eski yolların `bc_find_cell` maskesine geçirilmesi) bu turda yapılmadı.
