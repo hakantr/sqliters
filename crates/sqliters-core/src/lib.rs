@@ -5882,9 +5882,14 @@ impl Connection {
             CACHE_USED | CACHE_USED_SHARED => {
                 let session = self.shared.enter()?;
                 let inner = session.inner();
+                // status.c:264-282: SQLITE_DBSTATUS_CACHE_USED_SHARED divides each pager's
+                // share by the number of connections on the shared b-tree
                 let used: u64 = inner.db_set.slots().iter()
                     .filter_map(|slot| slot.btree.as_ref())
-                    .map(|btree| btree.pager().cache_memory_used())
+                    .map(|btree| {
+                        let n_byte = btree.pager().cache_memory_used();
+                        if op == CACHE_USED_SHARED { n_byte / btree.connection_count().max(1) as u64 } else { n_byte }
+                    })
                     .sum();
                 Ok((used as i64, 0))
             }

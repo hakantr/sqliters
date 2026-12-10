@@ -13912,6 +13912,15 @@ fn cmd_db_status(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclR
         // (sqlite3_db_status reports an int)
         return Ok(format!("0 {} 0", current as i32));
     }
+    if op == "CACHE_USED_SHARED" || number == Some(11) {
+        // test1.c test_db_status: `[list SQLITE_OK cur hi]`
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+        let reset = parse_tcl_bool(reset).map_err(TclControl::Error)?;
+        let (cur, hi) = conn
+            .db_status64(11, reset)
+            .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+        return Ok(format!("0 {} {}", cur as i32, hi as i32));
+    }
     if op != "CACHE_USED" && number != Some(1) && cache_stat.is_none() {
         // test1.c test_db_status: `[list SQLITE_OK cur hi]` for the remaining counters
         // (LOOKASIDE_*, SCHEMA_USED, STMT_USED, ...)
