@@ -777,3 +777,22 @@ Bulgular, düzeltilmedi:
 - pagerfault 233, vacuum3-ioerr-1.221 bakılmadı.
 
 Ölçüm düzeneği: scratch target/koord/r97/ (cnt18.test, z18.test + cmpev2.py + g*.cmd: gdb ile C pcache olay izi; gate97.py; cmpg.py: fcntl/stat dahil strace karşılaştırması; trs.sh/trg.sh/seg2.py; z4/z5.test: sayılan işlem dökümü).
+
+## Tur 18 (R99, F2.18 trunk 01d2ef3c -> 28836e0, PRNG)
+
+### F2.18: trunk `01d2ef3c` -> `28836e0` (6 commit, 2026-12-10)
+
+Kaynak kimliği `2026-12-10 18:16:21 71c644e4...` (`sqlite_source_id`, `fts5_source_id`; manifest 341 giriş senkron). `compile_options`: SAME.
+
+| C commit | Konu | C dosyası:satır | Sınıf | Kanıt | Port commit'i |
+|---|---|---|---|---|---|
+| 13c5b82 | sum(): tamsayı ara toplamı işaretli 128 bit | func.c:1944-2175 (SumCtx iLo/iHi/nAll/nNonInt, sumAddInt128, sumSubInt128, sumInt128ToDouble, sumInitApprox, sumAsDouble, sumStep/Inverse/Finalize, avg/total) | port edildi | C CLI ile Rust CLI: taşan sum, total/avg, pencere çerçevesi aynı; func.test C 15040 (Rust 15039/15039), windowE 29/29. `AggCtx` bayt boyutu 40 -> 48 (sizeof SumCtx). `tests/trunk_denetim.rs::sum_keeps_a_128_bit_integer_total` | c943fe5c, test 3 commit sonra |
+| bb8de29 | reverse_unordered_selects: SF_OrderByReqd alt sorguları ve MATERIALIZED CTE ters çevrilmez | where.c:6942-6962 whereReverseScanOrder | port edildi | C ve Rust aynı çıktı (pencere, MATERIALIZED CTE, ORDER BY..LIMIT alt sorgusu). `reverse_unordered_selects_spares_order_by_required_subqueries` | 75254da6 |
+| dba2ea5 | CLI: başarılı `.parameter` hata bildirmez (d2ad6f7b68 gerilemesi) | shell.c.in:12219 | port'ta var (gerileten commit port'a girmemiş) | Port `.parameter` rc=1'i yalnız sözdizimi hatasında verir (dotcmd.rs). shell1.test C 203 / Rust 202/202 (14.1, 14.2 dahil) | - |
+| 51bbafa | CLI `.help`: `.if/.else/.elseif/.endif`, iki geçişli önek araması, `.help *` | shell.c.in:4744-4776, 4995-5060, 10470-10530 | port edildi | azHelp'e 4 satır, `aUsage` bütünüyle yeni `shell.c`'den yeniden üretildi (C sırası), `show_help` k=0/k=1 döngüsü. if.sql C 85/85, Rust 85/85 (900-932 dahil) | 450ed94f |
+| 28836e0 | vec1 assert | ext/vec1/vec1.c:11567 | özellik gelince | `grep -ri vec1 crates` boş | - |
+| a736bec | MSVC uyarıları | src/msvc.h | geçerli değil (platform) | yalnız `#pragma warning` | - |
+
+Sayım: port edildi 3, port'ta var 1, özellik gelince 1, geçerli değil 1, kaldı 0.
+
+Diğer: `explain_cases.txt` yeni C amalgamasıyla (`-DSQLITE_ENABLE_FTS5/RTREE/DBSTAT/MATH/DBPAGE`, scratch `target/koord/r99/ex/cex.c`) yeniden üretildi: eski dosyayla bayt bayt aynı (6 commit EXPLAIN'i değiştirmiyor). CLI .sql betiklerinde misc002/misc004 yeni test metni `percentile()` kullanıyor; Rust CLI percentile'sız derleniyor (bilinen derleme seçeneği farkı, ACIK_MADDELER CLI `.sql` bölümü): her iki dosyada Rust'ın tek hatası "no such function: percentile" (4 + 5).
