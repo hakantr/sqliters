@@ -11484,35 +11484,6 @@ impl Statement {
         None
     }
 
-    /// The statement just parsed nests deeply enough for C's expression-height or parser-depth
-    /// limit to apply (see `sqliters_syntax::parser::last_parse_nesting`).
-    fn nesting_near_c_limits(inner: &ConnectionInner) -> bool {
-        let nesting = sqliters_syntax::parser::last_parse_nesting();
-        let parser_depth = usize::try_from(inner.db_set.c_limits[12]).unwrap_or(0);
-        let limit = inner.db_set.expr_depth_limit().min(parser_depth);
-        if nesting.saturating_mul(3) >= limit {
-            return true;
-        }
-        // the other limits C's parser and code generator apply (SQLITE_LIMIT_SQL_LENGTH,
-        // _COMPOUND_SELECT, _VDBE_OP, _VARIABLE_NUMBER, _PARSER_DEPTH), when the statement
-        // may reach them
-        let limits = &inner.db_set.c_limits;
-        let defaults = &db_set::SQLITE_LIMIT_DEFAULTS;
-        if [1, 5, 12, 13].iter().any(|&i| limits[i] != defaults[i])
-            || inner.runtime.effective_length_limit() != defaults[0]
-        {
-            return true;
-        }
-        let counts = sqliters_syntax::parser::last_parse_counts();
-        let compound = usize::try_from(limits[4]).unwrap_or(0);
-        let variables = usize::try_from(limits[9]).unwrap_or(0);
-        // (a `?` takes the number after the largest one assigned so far: the largest number
-        // C assigns is at most the largest `?NNN` plus the number of parameters)
-        counts.compound_ops >= compound
-            || counts.variables > variables
-            || counts.max_variable_number.saturating_add(counts.variables as u64) > variables as u64
-    }
-
     fn compile_in_session(
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
@@ -11541,35 +11512,6 @@ impl Statement {
                     && let Some(e) = Self::c_integrity_check_collation_error(inner, schema.as_deref(), value.as_ref()) =>
             {
                 return Err(e);
-            }
-            Ok(x) if Self::nesting_near_c_limits(inner) => {
-                // C limits the height of expression trees (sqlite3ExprCheckHeight), the depth
-                // of its parser stack ("Recursion limit"), the terms of a compound SELECT, the
-                // host parameters, the size of the program and the length of the SQL: near
-                // those limits the port of C's parser and code generator decides.
-                if inner.db_set.c_limits[13] != db_set::SQLITE_LIMIT_DEFAULTS[13] {
-                    // (C's sqlite3InitCallback() counts the rows the core reads here)
-                    inner.ensure_schemas_loaded_for_prepare(false)?;
-                }
-                // (the diagnostic prepare only sees the connection: the schema it loads is read here,
-                // where C's sqlite3Init() reads it, prepare.c:392-404)
-                let _ = inner.c_read_pending_schema_rows();
-                if let sqliters_codegen::PrepareResult::Error { code, message, offset } =
-                    cgen::c_prepare_diagnostic(inner, sql)
-                    && (message == "Recursion limit"
-                        || message.starts_with("Expression tree is too large")
-                        || message == "too many terms in compound SELECT"
-                        || message.starts_with("variable number must be between")
-                        || message == "too many SQL variables"
-                        || message == "too many schema objects"
-                        || code == sqliters_codegen::sqliteint::SQLITE_NOMEM
-                        || code & 0xff == sqliters_codegen::sqliteint::SQLITE_TOOBIG
-                        || message.contains("string or blob too big"))
-                {
-                    let ce = SqliteError::with_extended(code, message);
-                    return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
-                }
-                x
             }
             Ok(x) => x,
             Err(e) => {
@@ -11656,6 +11598,25 @@ impl Statement {
         };
         if let Some(e) = inner.c_schema_read_err.take() {
             return Err(e);
+        }
+        // C limits the height of expression trees (sqlite3ExprCheckHeight), the depth of its
+        // parser stack ("Recursion limit"), the terms of a compound SELECT, the host parameters,
+        // the size of the program and the length of the SQL: these errors are the result of the
+        // one prepare of the statement (sqlite3RunParser, tokenize.c), made first above.
+        if let Some(usage) = select_schema_use.as_ref()
+            && let Some(sqliters_codegen::PrepareResult::Error { code, message, offset }) = &*usage.prepared.borrow()
+            && (message == "Recursion limit"
+                || message.starts_with("Expression tree is too large")
+                || message == "too many terms in compound SELECT"
+                || message.starts_with("variable number must be between")
+                || message == "too many SQL variables"
+                || message == "too many schema objects"
+                || *code == sqliters_codegen::sqliteint::SQLITE_NOMEM
+                || *code & 0xff == sqliters_codegen::sqliteint::SQLITE_TOOBIG
+                || message.contains("string or blob too big"))
+        {
+            let ce = SqliteError::with_extended(*code, message.clone());
+            return Err(ce.with_offset(if *offset >= 0 { *offset as usize } else { SqliteError::NO_OFFSET }));
         }
         // (whether the statement reads the schema is where the generator calls sqlite3ReadSchema():
         // an EXPLAIN of a PRAGMA on a TEMP database that is not open fails before that call)
