@@ -1435,3 +1435,33 @@ Dal `paylasim`, başlangıç `50d99790`. Scratch `/tmp/claude-1000/s/09025413324
 - Kilit çiftleri `r63/zz_nl3`, `zz_nl5` C ile aynı; `r71/zz_nl7` 14 farklı satır (bilinen 22'yi aşmaz).
 - cargo (`-p sqliters`, `PATH=target/sqlite-ref/cbin`): k6 başarısız listesinden yeni başarısız yok; `cleared_schema_is_loaded_before_snapshot` geçiyor. `cargo test -p sqliters-core --lib` özellik gerektiren c_align testleri düşer (-p sqliters ile koşulmalı).
 - Commit'ler: d44ceee7, 6c7b92f0, 52ce5c69, 868eb15a, ca7a5d9f.
+
+# 36. tur (R76: Y-62 step 3 (B list) and the limit errors from the first prepare)
+
+Dal `paylasim`, başlangıç `1b3d3456`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r76/`, dondurulmuş ikililer `r76/b1`, `b2`, `b3`, koşular `r76-a`, `r76-b`, `r76-c`.
+
+## Yapılanlar
+- `d516e125`: sınır hataları (ifade yüksekliği, "Recursion limit", bileşik SELECT terimleri, değişken sayısı, "too many schema objects", NOMEM, TOOBIG) deyimin İLK hazırlığının sonucundan gelir (`select_schema_use_of` sonrası `usage.prepared`; tokenize.c sqlite3RunParser). `nesting_near_c_limits` ve oradaki ikinci (tanı) hazırlık silindi. limit, sqllimits1, with2, select1, e_expr, bind, values, view vb. (17 dosya) kötüleşmedi.
+- `07bf33b8`: yazma ön kilidini atlama kararı eski katalogla (`is_noop_if_exists_ddl`: IF [NOT] EXISTS DDL'inin hedefi var mı) değil C programından: `OP_Transaction` P2!=0 yoksa kilit yok (`program_opens_write_transaction`; build.c sqlite3StartTable/sqlite3DropTable yalnız sqlite3CodeVerifySchema kodlar). Ayrıca view'a yazmada eksik collation hatası ilk hazırlıktan (`check_c_prepare_error`, bir `c_prepare_diagnostic` çağrısı daha az).
+- `16ba3bc0`, `3bfbf7c8`: eski kataloğun hiçbir çağrıcısı kalmayan kodu silindi (CREATE TRIGGER planı, trigger gövde doğrulayıcıları, şema/db_set/vtab yardımcıları; yaklaşık 2070 satır). Bulma yöntemi: tüm çalışma ağacında yalnız tanımı geçen `fn` adları (`r76/dead.py`), derleme ile doğrulandı; ardıl (çağrıcısı silinenlerin çağırdıkları) 3 turda tükendi.
+- Ölçüt: eski kataloğu okuyan `.schema` kullanımı (qname/AST alanı olanlar hariç, `git grep` süzgeci) 199 -> 175; `schema.rs` 4469 -> 3992 satır; `c_prepare_diagnostic`/sınır çağrısı 16 -> 12 satır eşleşmesi.
+
+## Doğrulama
+- Kilit çiftleri `zz_nl3`, `zz_nl5` C ile aynı; `zz_nl7` 14 farklı satır (baseline ile özdeş).
+- `r76-b` (255 dosya: alter*, attach*, capi3*, fkey*, lock*, pragma*, trigger*, view*, vtab*, tkt*, ...): C, d31 ve r74-j1'den kötüleşen yok; fkey1 d31'e göre düzeldi (26/26).
+- `r76-c` ve cargo sonuçları: bkz. bu notun sonundaki "Son durum".
+
+## B listesinin gerçek engeli (bu turun bulgusu)
+Adım 3'ün (B listesi) kalanı "çağrıcıyı `find_user_table`'dan `SchemaState` aramasına çevir" olarak yapılamıyor, çünkü codegen şema nesneleri (`SchemaCache`: `a_tab`, `a_idx`, `a_schema`) bir hazırlığın `Parse`'ına ALINIR (`take_schema_cache`) ve hazırlık bitince geri konur (`release_schema_cache`, yalnız her şema yüklüyse). Yani:
+1. İç içe hazırlıkta (sanal tablo oluşturucusu, `OP_SqlExec`, alter işlevi) dış hazırlığın nesneleri `Parse`tadır; çekirdek `db_set.c_schema_cache`ten okursa `None` görür.
+2. Hazırlıktan önce/sonra (`target_write_db_for_stmt`, `find_connected_vtab_entry_in_set`, blob, `table_column_metadata`) önbellek yüklü olmayabilir; yüklemek bir `Parse` (Lent) gerektirir.
+Gerekli tasarım: şema nesnelerini `Parse`ın dışında, `Db.pSchema` gibi bağlantıya ait ve paylaşılan (okuma için `&`, değişiklik için C'nin OP_ParseSchema/OP_Drop* noktalarında) tutmak; `Parse` onları ödünç alsın. Bundan sonra B listesi dosya dosya çevrilebilir. Bu tasarımın üç parçası:
+- (a) `SchemaCache` sahipliği `DatabaseSet`e geçer, `Parse` `&`/`&mut` ödünç alır (iç içe hazırlıkta `RefCell` ödüncü; C'de aynı `Schema` nesneleri paylaşılır).
+- (b) Çekirdek için okuma API'si: `DatabaseSet::c_table(i_db, name) -> Option<&Table>` (+ indeks, trigger), `Table.vtab_args` (modül ve argümanlar) ve `Table.p_fkey` zaten var.
+- (c) Sonra sırayla: vtab katalog okumaları (`VirtualTableDef` tümüyle `Table.vtab_args`a), blob.rs (`sqlite3_blob_open`'ın `sqlite3LocateTable` karşılığı codegen'e `blob_locate` olarak; preupdate tablo açıklaması C Table'dan), `table_column_metadata_in`, db_set `find_*`, trigger.
+- Ayrı bulgu: yazma ön kilidi (`StmtCategory::Write` dalı, lib.rs ~14343-14700) C'nin OP_Transaction'ını önceden taklit eder (`target_write_db_for_stmt` + `begin_write_with_savepoint_depth` + statement journal slotu). C'de bu program içinde `OP_Transaction`dadır; ön kilit silinmeli ve hedef veritabanı programdan okunmalı (adım 3'ün en büyük tek kullanıcısı: `find_relation_in_set` zinciri).
+
+## Yapılmayanlar
+- `c_prepare_diagnostic` kalan 9 çağrısı (`c_rejects_aggregate_order_by`, `column_names` yedeği, 6 "legacy hazırlık reddetti" tanısı, `Statement` 12137): hepsi çekirdek ayrıştırıcının/doğrulayıcının reddinden SONRA C'ye sorar; ilk hazırlık sonucu (`usage.prepared`) bu noktalarda henüz yok (`compile_in_session` sırası). Silmek, eski doğrulayıcının (`parse_one_for_prepare_limited` sonrası kontroller) önce C'yi sormasını gerektirir; bir sonraki adım olarak `select_schema_use_of`'u `parse_one`ın hemen ardına almak ve her `c_rejects_*`i `usage.prepared`dan beslemek.
+- `c_prepare_while_interrupted` (lib.rs ~11369), `Source::Refs`: iç içe hazırlık, alter işlevleri ve vtab için gerekli (yukarıdaki sahiplik tasarımı olmadan kalkmaz).
+- `Schema::load_for_schema` çağrıları (backup.rs 604, vacuum.rs 430, vdbe_host.rs 2311, db_set.rs 443/453, lib.rs 2899/3785/3879/6076): eski yükleyicinin doğrudan okumaları; C'nin satır okumasına (`c_read_schema_rows`) bağlamak için de aynı sahiplik değişikliği gerekir (çoğu `&mut Btree` ile çalışır, bağlantıyı ödünç almaz).
