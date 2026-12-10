@@ -409,7 +409,13 @@ impl BtShared {
         }
 
         if e_type != PtrmapType::RootPage {
-            self.modify_page_pointer(ptr_page, from_pgno, to_pgno, e_type)?;
+            // btree.c:4040-4054: btreeGetPage(iPtrPage), sqlite3PagerWrite, modifyPagePointer,
+            // releasePage(pPtrPage) -- the release moves the dirty page to the front of the
+            // dirty list -- and only then ptrmapPut.
+            self.pin(ptr_page)?;
+            let modified = self.modify_page_pointer(ptr_page, from_pgno, to_pgno, e_type);
+            self.unpin(ptr_page);
+            modified?;
             self.ptrmap_put(to_pgno, e_type, ptr_page)?;
         } else {
             self.ptrmap_put(to_pgno, PtrmapType::RootPage, 0)?;
