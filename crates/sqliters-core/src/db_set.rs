@@ -512,6 +512,11 @@ pub struct OpenBlobState {
     /// vdbeblob.c blobReadWrite: "v->rc = rc" - the error of a write, which
     /// sqlite3_blob_close's sqlite3VdbeFinalize() then halts the statement with.
     pub write_error: Option<sqliters_types::SqliteError>,
+    /// `Incrblob.pCsr`: the handle's b-tree cursor, parked in the cursor list of the b-tree of
+    /// `db_name` so that writes and rollbacks of other statements reach it.
+    pub cursor: Option<sqliters_btree::btcursor::BcParked>,
+    /// `Incrblob.iOffset`: where the value starts in the payload of the row.
+    pub col_offset: usize,
 }
 
 impl std::fmt::Debug for DbSlot {
@@ -1011,6 +1016,8 @@ impl DatabaseSet {
         for state in self.open_blobs.values_mut() {
             if state.schema_instance_id == schema_instance_id && state.root_pgno == old_root {
                 state.root_pgno = new_root;
+                // the cursor was opened on the old root page: the row is looked up again
+                state.moved = true;
             }
         }
     }

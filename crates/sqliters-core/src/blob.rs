@@ -223,6 +223,7 @@ impl Blob {
         }
 
         // Seek to `rowid` and verify the cell value is `TEXT` or `BLOB` (`blobSeekToRow` in `vdbeblob.c:54-116`).
+        // The cursor stays open in the handle (`Incrblob.pCsr`).
         let seek_res = if root_pgno == 0 {
             Ok(None)
         } else {
@@ -230,10 +231,10 @@ impl Blob {
             // stored as NULL there, so it is "cannot open value of type null" like any NULL)
             let slot = inner.db_set.slot_mut(db_id).unwrap();
             let bt = slot.btree.as_mut().unwrap();
-            bt.inspect_table_row_column(root_pgno, rowid, col_idx)
+            seek_blob_cursor(bt, None, root_pgno, rowid, col_idx, read_write)
         };
 
-        let (_col_offset, byte_len) = match seek_res {
+        let (cursor, col_offset, byte_len) = match seek_res {
             Ok(Some(found)) => found,
             Ok(None) => {
                 cleanup_failed_open_tx(
@@ -301,6 +302,8 @@ impl Blob {
                 moved: false,
                 table_invalidated: false,
                 write_error: None,
+                cursor: Some(cursor),
+                col_offset,
             },
         );
 
@@ -398,56 +401,9 @@ impl Blob {
             return Err(SqliteError::new(ErrorCode::Error, "blob read out of range"));
         }
         let mut state = state;
-        if state.moved {
-            // sqlite3BtreePayloadChecked() restored the saved cursor and returned SQLITE_MOVED
-            // (trunk b4b5ba2, btree.c:5391): blobReadWriteRetry() re-seeks the row with
-            // blobSeekToRow(), which recomputes the size of the value, and blobReadWrite()
-            // runs again with the new size. A row that is gone, or a column that no longer
-            // holds a text or blob value, ends the handle (trunk cb6a35b: with the error
-            // message of blobSeekToRow()).
-            let refreshed = match inner.db_set.find_db_id_by_instance(state.schema_instance_id) {
-                Some(db_id) => inner
-                    .db_set
-                    .slot_mut(db_id)
-                    .and_then(|slot| slot.btree.as_mut())
-                    .map(|bt| bt.inspect_table_row_column(state.root_pgno, state.rowid, state.col_idx)),
-                None => None,
-            };
-            match refreshed {
-                Some(Ok(Some((_, live_len)))) => {
-                    if let Some(st) = inner.db_set.open_blobs_mut().get_mut(&hid.0) {
-                        st.byte_len = live_len;
-                        st.moved = false;
-                    }
-                    state.byte_len = live_len;
-                    state.moved = false;
-                    if end > live_len {
-                        return Err(SqliteError::new(ErrorCode::Error, "blob read out of range"));
-                    }
-                }
-                other => {
-                    let err = match other {
-                        Some(Ok(None)) => SqliteError::new(
-                            ErrorCode::Error,
-                            format!("no such rowid: {}", state.rowid),
-                        ),
-                        Some(Err(e)) => e,
-                        _ => SqliteError::new(ErrorCode::Abort, "blob handle has expired"),
-                    };
-                    let _ = inner.finish_blob_activity(
-                        hid,
-                        self.schema_instance_id,
-                        self.read_write,
-                        &self.shared,
-                    );
-                    return Err(err);
-                }
-            }
-        }
-        if buf.is_empty() {
+        if buf.is_empty() && !state.moved {
             return Ok(());
         }
-
         let Some(db_id) = inner
             .db_set
             .find_db_id_by_instance(state.schema_instance_id)
@@ -464,55 +420,106 @@ impl Blob {
             ));
         };
 
-        let inspect_res = {
-            let slot = inner
-                .db_set
-                .slot_mut(db_id)
-                .ok_or_else(|| SqliteError::new(ErrorCode::Abort, "blob handle has expired"))?;
-            let bt = slot
-                .btree
-                .as_mut()
-                .ok_or_else(|| SqliteError::new(ErrorCode::Abort, "blob handle has expired"))?;
-            bt.inspect_table_row_column(state.root_pgno, state.rowid, state.col_idx)
-        };
-
-        let (col_payload_offset, live_len) = match inspect_res {
-            Ok(Some(v)) => v,
-            Ok(None) | Err(_) => {
+        // blobReadWrite() -> sqlite3BtreePayloadChecked() (vdbeblob.c:471-473; btree.c:5413): a
+        // cursor that had to be restored to its saved position (a ROLLBACK saved it) gives
+        // SQLITE_MOVED, and blobReadWriteRetry() looks the row up again with blobSeekToRow(),
+        // which recomputes the size and offset of the value. A row that is gone, or a column
+        // that no longer holds a text or blob value, ends the handle (trunk cb6a35b: with the
+        // error message of blobSeekToRow()).
+        let mut retried = false;
+        loop {
+            if state.moved {
+                match reseek_blob(inner, db_id, hid, &state) {
+                    Ok((cursor, col_offset, live_len)) => {
+                        if let Some(st) = inner.db_set.open_blobs_mut().get_mut(&hid.0) {
+                            st.cursor = Some(cursor);
+                            st.col_offset = col_offset;
+                            st.byte_len = live_len;
+                            st.moved = false;
+                        }
+                        state.cursor = Some(cursor);
+                        state.col_offset = col_offset;
+                        state.byte_len = live_len;
+                        state.moved = false;
+                        if end > live_len {
+                            return Err(SqliteError::new(ErrorCode::Error, "blob read out of range"));
+                        }
+                    }
+                    Err(err) => {
+                        let _ = inner.finish_blob_activity(
+                            hid,
+                            self.schema_instance_id,
+                            self.read_write,
+                            &self.shared,
+                        );
+                        return Err(err);
+                    }
+                }
+                if buf.is_empty() {
+                    return Ok(());
+                }
+            }
+            let Some(mut cursor) = state.cursor else {
                 let _ = inner.finish_blob_activity(
                     hid,
                     self.schema_instance_id,
                     self.read_write,
                     &self.shared,
                 );
-                return Err(SqliteError::new(
-                    ErrorCode::Abort,
-                    "blob handle has expired",
-                ));
+                return Err(SqliteError::new(ErrorCode::Abort, "blob handle has expired"));
+            };
+            let col_offset = state.col_offset;
+            let outcome = inner
+                .db_set
+                .slot_mut(db_id)
+                .and_then(|slot| slot.btree.as_mut())
+                .and_then(|bt| {
+                    bt.bc_with_parked(&mut cursor, |bt, cur| -> Result<bool> {
+                        use sqliters_btree::btcursor::{CURSOR_INVALID, CURSOR_VALID};
+                        if cur.e_state == CURSOR_VALID {
+                            let at = u32::try_from(col_offset + offset)
+                                .map_err(|_| SqliteError::new(ErrorCode::Error, "blob read out of range"))?;
+                            bt.bc_payload(cur, at, buf)?;
+                            return Ok(true);
+                        }
+                        // accessPayloadChecked()
+                        if cur.e_state == CURSOR_INVALID {
+                            return Err(SqliteError::new(ErrorCode::Abort, "query aborted"));
+                        }
+                        bt.bc_cursor_restore(cur)?;
+                        if cur.e_state != CURSOR_VALID {
+                            // the row is gone, and the cursor was restored onto a neighbor
+                            return Err(SqliteError::new(ErrorCode::Abort, "query aborted"));
+                        }
+                        Ok(false)
+                    })
+                });
+            if outcome.is_some()
+                && let Some(st) = inner.db_set.open_blobs_mut().get_mut(&hid.0)
+            {
+                st.cursor = Some(cursor);
+                state.cursor = Some(cursor);
             }
-        };
-
-        if live_len != state.byte_len {
-            let _ = inner.finish_blob_activity(
-                hid,
-                self.schema_instance_id,
-                self.read_write,
-                &self.shared,
-            );
-            return Err(SqliteError::new(
-                ErrorCode::Abort,
-                "blob handle has expired",
-            ));
+            match outcome {
+                Some(Ok(true)) => return Ok(()),
+                Some(Ok(false)) if !retried => {
+                    // SQLITE_MOVED
+                    retried = true;
+                    state.moved = true;
+                }
+                Some(Err(e)) if e.code != ErrorCode::Abort => return Err(e),
+                _ => {
+                    // blobReadWrite(): "if( rc==SQLITE_ABORT ){ sqlite3VdbeFinalize(v); p->pStmt = 0; }"
+                    let _ = inner.finish_blob_activity(
+                        hid,
+                        self.schema_instance_id,
+                        self.read_write,
+                        &self.shared,
+                    );
+                    return Err(SqliteError::new(ErrorCode::Abort, "blob handle has expired"));
+                }
+            }
         }
-
-        let slot = inner.db_set.slot_mut(db_id).unwrap();
-        let bt = slot.btree.as_mut().unwrap();
-        bt.read_table_payload_slice(
-            state.root_pgno,
-            state.rowid,
-            col_payload_offset + offset,
-            buf,
-        )
     }
 
     /// Writes `data` at 0-based `offset` into the opened BLOB/TEXT value in-place through the
@@ -606,7 +613,7 @@ impl Blob {
         };
 
         let sp_depth = inner.savepoints.len();
-        let inspect_res = {
+        {
             let slot = inner
                 .db_set
                 .slot_mut(db_id)
@@ -621,39 +628,44 @@ impl Blob {
                 }
                 return Err(e);
             }
-            bt.inspect_table_row_column(state.root_pgno, state.rowid, state.col_idx)
-        };
-
-        let (col_payload_offset, live_len) = match inspect_res {
-            Ok(Some(v)) => v,
-            Ok(None) | Err(_) => {
-                self.byte_len = 0;
-                let _ = inner.finish_blob_activity(
-                    hid,
-                    self.schema_instance_id,
-                    self.read_write,
-                    &self.shared,
-                );
-                return Err(SqliteError::new(
-                    ErrorCode::Abort,
-                    "blob handle has expired",
-                ));
-            }
-        };
-
-        if live_len != state.byte_len {
-            self.byte_len = 0;
-            let _ = inner.finish_blob_activity(
-                hid,
-                self.schema_instance_id,
-                self.read_write,
-                &self.shared,
-            );
-            return Err(SqliteError::new(
-                ErrorCode::Abort,
-                "blob handle has expired",
-            ));
         }
+        let mut state = state;
+        if state.moved {
+            // (the root page of the table moved: the row is looked up again, blobSeekToRow)
+            match reseek_blob(inner, db_id, hid, &state) {
+                Ok((cursor, col_offset, live_len)) => {
+                    if let Some(st) = inner.db_set.open_blobs_mut().get_mut(&hid.0) {
+                        st.cursor = Some(cursor);
+                        st.col_offset = col_offset;
+                        st.byte_len = live_len;
+                        st.moved = false;
+                    }
+                    state.cursor = Some(cursor);
+                    state.col_offset = col_offset;
+                    state.byte_len = live_len;
+                    state.moved = false;
+                    self.byte_len = live_len;
+                    if end > live_len {
+                        return Err(SqliteError::new(ErrorCode::Error, "blob write out of range"));
+                    }
+                }
+                Err(err) => {
+                    self.byte_len = 0;
+                    let _ = inner.finish_blob_activity(
+                        hid,
+                        self.schema_instance_id,
+                        self.read_write,
+                        &self.shared,
+                    );
+                    return Err(err);
+                }
+            }
+        }
+        let Some(mut cursor) = state.cursor else {
+            self.byte_len = 0;
+            let _ = inner.finish_blob_activity(hid, self.schema_instance_id, self.read_write, &self.shared);
+            return Err(SqliteError::new(ErrorCode::Abort, "blob handle has expired"));
+        };
 
         // sqlite3_blob_write(): "if( xCall==sqlite3BtreePutData && db->xPreUpdateCallback )":
         // the pre-update hook is passed SQLITE_DELETE, with the open column as iBlobWrite
@@ -689,18 +701,35 @@ impl Blob {
             }
         }
 
-        let slot = inner.db_set.slot_mut(db_id).unwrap();
-        let bt = slot.btree.as_mut().unwrap();
-        let res = bt.write_table_payload_slice(
-            state.root_pgno,
-            state.rowid,
-            col_payload_offset + offset,
-            data,
-        );
-        if let Err(e) = &res
+        // blobReadWrite() -> sqlite3BtreePutData()
+        let col_offset = state.col_offset;
+        let res = inner
+            .db_set
+            .slot_mut(db_id)
+            .and_then(|slot| slot.btree.as_mut())
+            .and_then(|bt| {
+                bt.bc_with_parked(&mut cursor, |bt, cur| {
+                    let at = u32::try_from(col_offset + offset)
+                        .map_err(|_| SqliteError::new(ErrorCode::Error, "blob write out of range"))?;
+                    bt.bc_put_data(cur, at, data)
+                })
+            });
+        if res.is_some()
             && let Some(st) = inner.db_set.open_blobs_mut().get_mut(&hid.0)
         {
-            st.write_error = Some(e.clone());
+            st.cursor = Some(cursor);
+        }
+        let res = res.unwrap_or_else(|| Err(SqliteError::new(ErrorCode::Abort, "blob handle has expired")));
+        if let Err(e) = &res {
+            if e.code == ErrorCode::Abort {
+                // blobReadWrite(): "if( rc==SQLITE_ABORT ){ sqlite3VdbeFinalize(v); p->pStmt = 0; }"
+                self.byte_len = 0;
+                let _ = inner.finish_blob_activity(hid, self.schema_instance_id, self.read_write, &self.shared);
+                return Err(SqliteError::new(ErrorCode::Abort, "blob handle has expired"));
+            }
+            if let Some(st) = inner.db_set.open_blobs_mut().get_mut(&hid.0) {
+                st.write_error = Some(e.clone());
+            }
         }
         res
     }
@@ -803,16 +832,19 @@ impl Blob {
                     "blob handle has expired",
                 ));
             };
-            bt.inspect_table_row_column(live_root, new_rowid, state.col_idx)
+            seek_blob_cursor(bt, state.cursor, live_root, new_rowid, state.col_idx, state.read_write)
         };
 
         match seek_res {
-            Ok(Some((_col_offset, new_len))) => {
+            Ok(Some((cursor, col_offset, new_len))) => {
                 if let Some(st) = inner.db_set.open_blobs_mut().get_mut(&hid.0) {
                     st.root_pgno = live_root;
                     st.rowid = new_rowid;
                     st.byte_len = new_len;
+                    st.cursor = Some(cursor);
+                    st.col_offset = col_offset;
                     st.expired = false;
+                    st.moved = false;
                 }
                 self.rowid = new_rowid;
                 self.byte_len = new_len;
@@ -919,5 +951,58 @@ fn cleanup_failed_open_tx(
         } else if !read_write && bt.transaction_state() == TransactionState::Read {
             let _ = bt.end_read_if_unused();
         }
+    }
+}
+
+/// `blobSeekToRow` (vdbeblob.c:54-116): a new cursor of the handle on `rowid` (the previous one,
+/// `old`, is closed), and where and how long the value of column `col_idx` is. `Ok(None)`: no such
+/// row. The cursor is left parked in the cursor list of the b-tree (`Incrblob.pCsr`).
+fn seek_blob_cursor(
+    bt: &mut sqliters_btree::Btree,
+    old: Option<sqliters_btree::btcursor::BcParked>,
+    root_pgno: sqliters_types::Pgno,
+    rowid: i64,
+    col_idx: usize,
+    read_write: bool,
+) -> Result<Option<(sqliters_btree::btcursor::BcParked, usize, usize)>> {
+    if let Some(id) = old {
+        bt.bc_close_parked(id);
+    }
+    let mut cur = Box::new(bt.bc_cursor(root_pgno, read_write, false)?);
+    let found = match bt.bc_table_moveto(&mut cur, rowid, false) {
+        Ok(0) => bt.bc_blob_column(&mut cur, col_idx).map(Some),
+        Ok(_) => Ok(None),
+        Err(e) => Err(e),
+    };
+    match found {
+        Ok(Some((col_offset, byte_len))) => Ok(Some((bt.bc_park(&mut cur), col_offset, byte_len))),
+        Ok(None) => {
+            bt.bc_close_cursor(&mut cur);
+            Ok(None)
+        }
+        Err(e) => {
+            bt.bc_close_cursor(&mut cur);
+            Err(e)
+        }
+    }
+}
+
+/// `blobReadWriteRetry` (vdbeblob.c:424): the row of a handle whose cursor was moved is looked up
+/// again. A row that is gone ends the handle with the error of `blobSeekToRow`.
+fn reseek_blob(
+    inner: &mut ConnectionInner,
+    db_id: DatabaseId,
+    hid: HandleId,
+    state: &OpenBlobState,
+) -> Result<(sqliters_btree::btcursor::BcParked, usize, usize)> {
+    let res = match inner.db_set.slot_mut(db_id).and_then(|slot| slot.btree.as_mut()) {
+        Some(bt) => seek_blob_cursor(bt, state.cursor, state.root_pgno, state.rowid, state.col_idx, state.read_write),
+        None => return Err(SqliteError::new(ErrorCode::Abort, "blob handle has expired")),
+    };
+    let _ = hid;
+    match res {
+        Ok(Some(found)) => Ok(found),
+        Ok(None) => Err(SqliteError::new(ErrorCode::Error, format!("no such rowid: {}", state.rowid))),
+        Err(e) => Err(e),
     }
 }
