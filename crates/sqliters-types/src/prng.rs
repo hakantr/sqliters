@@ -26,9 +26,11 @@ struct Global {
     seed: i32,
     /// The default VFS's xRandomness returns zeros (os_unix.c unixRandomness under SQLITE_TEST).
     zero_entropy: bool,
+    /// `randomnessPid` (os_unix.c:314): the pid when unixRandomness last ran.
+    randomness_pid: u32,
 }
 
-static GLOBAL: Mutex<Global> = Mutex::new(Global { prng: ZERO, saved: ZERO, seed: 0, zero_entropy: false });
+static GLOBAL: Mutex<Global> = Mutex::new(Global { prng: ZERO, saved: ZERO, seed: 0, zero_entropy: false, randomness_pid: 0 });
 
 fn global() -> std::sync::MutexGuard<'static, Global> {
     GLOBAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -70,15 +72,30 @@ fn chacha_block(input: &[u32; 16]) -> [u8; 64] {
 }
 
 /// `sqlite3OsRandomness(sqlite3_vfs_find(0), n, buf)`
-fn os_randomness(g: &Global, buf: &mut [u8]) {
+fn os_randomness(g: &mut Global, buf: &mut [u8]) {
     if g.seed != 0 {
         buf.fill(0);
         let k = buf.len().min(4);
         buf[..k].copy_from_slice(&g.seed.to_ne_bytes()[..k]);
     } else if g.zero_entropy {
+        // unixRandomness(): "randomnessPid = osGetpid(0)"
+        g.randomness_pid = std::process::id();
         buf.fill(0);
     } else {
+        g.randomness_pid = std::process::id();
         os_entropy(buf);
+    }
+}
+
+/// unixOpen() (os_unix.c:6636): "Detect a pid change and reset the PRNG": when
+/// `randomnessPid` is not the current pid (also before the generator was ever seeded),
+/// `randomnessPid = osGetpid(0); sqlite3_randomness(0,0)`.
+pub fn unix_open_pid_check() {
+    let pid = std::process::id();
+    let mut g = global();
+    if g.randomness_pid != pid {
+        g.randomness_pid = pid;
+        g.prng.s[0] = 0;
     }
 }
 
@@ -93,7 +110,7 @@ pub fn randomness(buf: &mut [u8]) {
     if g.prng.s[0] == 0 {
         const CHACHA20_INIT: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
         let mut seed = [0u8; 44];
-        os_randomness(&g, &mut seed);
+        os_randomness(&mut g, &mut seed);
         let p = &mut g.prng;
         p.s[..4].copy_from_slice(&CHACHA20_INIT);
         for (i, w) in seed.chunks_exact(4).enumerate() {

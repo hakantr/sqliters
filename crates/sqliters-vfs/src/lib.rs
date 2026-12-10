@@ -4564,6 +4564,8 @@ impl Vfs for OsVfs {
     }
 
     fn open(&self, path: Option<&Path>, flags: OpenFlags) -> Result<Box<dyn VfsFile>> {
+        #[cfg(unix)]
+        prng::unix_open_pid_check();
         if flags.contains(OpenFlags::AUTOPROXY) {
             return Err(SqliteError::new(
                 ErrorCode::CantOpen,
