@@ -1321,8 +1321,9 @@ pub trait Host {
     /// `ENC(db)` while the encoding is not fixed yet; `None`: it stays.
     fn load_text_encoding(&self, _i_db: usize) -> Option<u8> { None }
     /// `sqlite3OpenTempDatabase()` opened the temp database (`db->aDb[1].pBt`) while the
-    /// statement was prepared: C's connection has it open from now on.
-    fn note_temp_opened(&self) {}
+    /// statement was prepared: C's connection has it open from now on. False: the open failed
+    /// for lack of memory (`sqlite3OpenTempDatabase` returns 1 after `sqlite3OomFault`).
+    fn note_temp_opened(&self) -> bool { true }
     /// The history of C's `Schema.tblHash` of database `i_db` since its last load when it is
     /// not a fresh load of the current objects (see `DbSlot::c_tbl_hash` of the core): the
     /// names of that load in rowid order, then the names inserted (`true`) and removed.
@@ -2166,7 +2167,12 @@ impl<'a> Parse<'a> {
     /// Leaves the schema objects for the next run (see [`Self::adopt_schema_cache`]), when
     /// every schema is loaded.
     pub fn release_schema_cache(&mut self) {
-        let Some(key) = self.schema_cache_key.take() else { return };
+        if self.schema_cache_key.take().is_none() {
+            return;
+        }
+        // (prepare.c:331-345: a load that adopted the file's text encoding made its objects under
+        // it: the objects are C's schema of that encoding, not of the one the prepare began with)
+        let key = self.schema_cache_key();
         if self.a_schema.len() != self.db.a_db.len() || self.a_schema.iter().any(|s| !s.loaded) {
             return;
         }

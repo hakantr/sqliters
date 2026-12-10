@@ -512,19 +512,6 @@ impl VTabRegistry {
             .is_some_and(|module| module.automatic_pragma)
     }
 
-    /// Returns the sorted list of currently registered module names (`PRAGMA module_list`).
-    pub fn module_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.modules.values().map(|module| module.name.clone()).collect();
-        names.sort();
-        names
-    }
-
-    /// Alias for [`Self::module_names`].
-    #[inline]
-    pub fn module_names_sorted(&self) -> Vec<String> {
-        self.module_names()
-    }
-
     #[inline]
     fn get_bucket(&self, table_name: &str) -> Option<&Vec<ConnectedVTabEntry>> {
         if self.connected.is_empty() {
@@ -609,13 +596,6 @@ impl VTabRegistry {
     /// keeps one eponymous table per module, in main).
     pub fn get_connected_eponymous(&self, table_name: &str) -> Option<&ConnectedVTabEntry> {
         self.get_bucket(table_name)?.iter().find(|e| e.is_eponymous)
-    }
-
-    /// Returns `true` if a connected virtual table belongs to an eponymous-only read-only module.
-    #[inline]
-    pub fn is_connected_read_only(&self, db_name: &str, table_name: &str) -> bool {
-        self.get_connected(db_name, table_name)
-            .is_some_and(|entry| entry.is_eponymous_only || entry.is_read_only)
     }
 
     /// Returns a mutable reference to a connected virtual table entry if present.
@@ -716,15 +696,6 @@ impl VTabRegistry {
                 }
             }
             self.insert_connected(entry);
-        }
-    }
-
-    /// Invalidates shadow-table caches across all currently available virtual table instances.
-    pub fn invalidate_all_shadow_caches(&mut self) {
-        for entry in self.connected.values_mut().flatten().chain(self.retired.iter_mut()) {
-            if let VTabInstanceState::Available(ref mut vt) = entry.state {
-                vt.invalidate_shadow_cache();
-            }
         }
     }
 
@@ -1039,35 +1010,6 @@ impl VTabRegistry {
         }
     }
 
-    /// Checks out the `Box<dyn VirtualTable>` from `(db_name, table_name)`, marking the slot `Busy`.
-    /// Returns an error if the virtual table is already checked out (`Busy`) to prevent recursive aliasing.
-    pub fn checkout_vtab(
-        &mut self,
-        db_name: &str,
-        table_name: &str,
-    ) -> Result<(
-        Box<dyn VirtualTable>,
-        Arc<VTabDeclaredSchema>,
-        VTabRiskFlags,
-    )> {
-        let entry = self.get_connected_mut(db_name, table_name).ok_or_else(|| {
-            SqliteError::new(ErrorCode::Error, format!("no such table: {table_name}"))
-        })?;
-        let prev = std::mem::replace(&mut entry.state, VTabInstanceState::Busy);
-        match prev {
-            VTabInstanceState::Available(vt) => {
-                entry.busy_addr = vt_box_addr(&vt);
-                let decl = Arc::clone(&entry.declared);
-                let risk = entry.effective_risk_flags();
-                Ok((vt, decl, risk))
-            }
-            VTabInstanceState::Busy => Err(SqliteError::new(
-                ErrorCode::Locked,
-                format!("virtual table \"{table_name}\" is locked"),
-            )),
-        }
-    }
-
     /// Restores a previously checked-out `Box<dyn VirtualTable>` back into its slot. An
     /// instance retired while it was checked out goes back to its retired entry.
     #[inline]
@@ -1186,70 +1128,6 @@ impl VTabRegistry {
         self.sub_sql_cache.insert(sql.to_owned(), Arc::clone(&arc));
         Ok(CachedSubSql::Single(arc))
     }
-}
-
-/// Validates whether a virtual table or table-valued function with `effective_risk` is allowed
-/// in the current execution context (`trusted_schema` + top-level vs view/trigger).
-pub fn check_vtab_risk(
-    table_display_name: &str,
-    effective_risk: VTabRiskFlags,
-    trusted_schema: bool,
-    in_view_or_trigger: bool,
-) -> Result<()> {
-    if in_view_or_trigger {
-        match effective_risk {
-            VTabRiskFlags::DirectOnly => {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("unsafe use of virtual table \"{table_display_name}\""),
-                ));
-            }
-            VTabRiskFlags::Normal if !trusted_schema => {
-                return Err(SqliteError::new(
-                    ErrorCode::Error,
-                    format!("unsafe use of virtual table \"{table_display_name}\""),
-                ));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Checks if `(db_id, table_name)` is a shadow table of any virtual table in `db_id` when
-/// `SQLITE_DBCONFIG_DEFENSIVE` is active and not inside internal `VTabHostContext` sub-SQL.
-pub fn check_defensive_shadow_table_write(
-    db_set: &DatabaseSet,
-    db_id: DatabaseId,
-    table_name: &str,
-) -> Result<()> {
-    let reg = db_set.vtab_registry();
-    if !reg.defensive_mode || reg.internal_sql_depth > 0 {
-        return Ok(());
-    }
-    let Some(slot) = db_set.slot(db_id) else {
-        return Ok(());
-    };
-    if slot.schema.virtual_tables.is_empty() {
-        return Ok(());
-    }
-    let candidate_lower = table_name.to_ascii_lowercase();
-    for vt_def in &slot.schema.virtual_tables {
-        let prefix = format!("{}_", vt_def.name.to_ascii_lowercase());
-        if let Some(suffix) = candidate_lower.strip_prefix(&prefix)
-            && let Some(module) = reg.get_module(&vt_def.module_name)
-            && module
-                .shadow_table_suffixes()
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(suffix))
-        {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                format!("table {table_name} may not be modified"),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Concrete [`VTabHostContext`] passed to virtual table callbacks with controlled internal sub-SQL access.
@@ -2158,16 +2036,6 @@ pub fn vtab_open_savepoint_after_create(
     res
 }
 
-/// Performs `VirtualTable::update` on `(db_name, table_name)`.
-pub fn vtab_perform_update(
-    ctx: &mut ExecContext<'_>,
-    db_name: &str,
-    table_name: &str,
-    op: VTabUpdateOperation,
-) -> Result<Option<i64>> {
-    vtab_perform_update_with_conflict(ctx, db_name, table_name, op, VTabConflictMode::Abort)
-}
-
 /// Performs `VirtualTable::update` on `(db_name, table_name)` with active `conflict_mode`.
 pub fn vtab_perform_update_with_conflict(
     ctx: &mut ExecContext<'_>,
@@ -2431,16 +2299,6 @@ pub fn vtab_flush_one(ctx: &mut ExecContext<'_>, target_db: &str, target_tbl: &s
         .vtab_registry_mut()
         .restore_vtab(target_db, target_tbl, vt);
     res
-}
-
-/// Flushes buffered `in_tx` virtual tables and invalidates clean shadow caches when user SQL
-/// directly touches a shadow table.
-pub fn vtab_on_user_shadow_access(ctx: &mut ExecContext<'_>) -> Result<()> {
-    vtab_flush_shadow_all(ctx)?;
-    ctx.inner.db_set
-        .vtab_registry_mut()
-        .invalidate_all_shadow_caches();
-    Ok(())
 }
 
 // ============================================================================

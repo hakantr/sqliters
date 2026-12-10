@@ -24,7 +24,7 @@ use sqliters_vfs::Vfs;
 
 use crate::schema::{IndexSchema, Schema, TableSchema, ViewSchema};
 use crate::trigger::{
-    SQLITE_MAX_TRIGGER_DEPTH, SQLITE_MAX_TRIGGER_STEPS, TriggerEventKind, TriggerSchema,
+    SQLITE_MAX_TRIGGER_DEPTH, SQLITE_MAX_TRIGGER_STEPS, TriggerSchema,
     is_reserved_trigger_or_system_name,
 };
 
@@ -1444,18 +1444,6 @@ impl DatabaseSet {
         }
     }
 
-    /// ALTER TABLE (RENAME TO, RENAME COLUMN, DROP COLUMN) of a table of database `i_db` ran
-    /// `renameTestSchema(.., "after rename" / "after drop column", ..)` (see
-    /// [`DbSlot::c_rowest_clamped`]); for a database other than temp the test also parses the
-    /// temp schema.
-    pub fn c_note_rename_test(&mut self, i_db: usize) {
-        for i in [i_db, 1] {
-            if let Some(slot) = self.slots.get_mut(i) {
-                slot.c_rowest_clamped = true;
-            }
-        }
-    }
-
     /// A CREATE TABLE statement of this connection created `table` in database `i_db`.
     pub fn c_note_created(&mut self, i_db: usize, table: &str) {
         if let Some(slot) = self.slots.get_mut(i_db) {
@@ -1593,24 +1581,6 @@ impl DatabaseSet {
                 slot.c_clear_schema();
             }
         }
-    }
-
-    /// The running ALTER TABLE has reached its `OP_ParseSchema` (P4==0, `renameReloadSchema`):
-    /// the checks that follow (`renameTestSchema`) read the new schema, whose virtual tables
-    /// they connect anew.
-    pub fn c_alter_note_reparsed(&mut self) {
-        if !self.c_alter_reparsed {
-            self.c_alter_reparsed = true;
-            if let Some(i) = self.c_alter_db {
-                self.c_vtab_schema_clear(i);
-            }
-        }
-    }
-
-    /// `OP_ParseSchema` with P4==0 (ALTER TABLE, `renameReloadSchema()`): the schema of
-    /// database `i_db` is cleared and read again, then the same for the temp database.
-    pub fn c_reparse_schema(&mut self, i_db: usize) {
-        self.c_reparse_schema_with(i_db, true);
     }
 
     /// [`Self::c_reparse_schema`]; `clear_vtabs` is false when the ALTER TABLE that ends has
@@ -1778,12 +1748,6 @@ impl DatabaseSet {
         self.attach_page_size
     }
 
-    /// Updates the connection default page size candidate.
-    #[inline]
-    pub fn set_default_page_size(&mut self, page_size: u32) {
-        self.default_page_size = page_size;
-    }
-
     /// Whether defensive mode (`SQLITE_DBCONFIG_DEFENSIVE`) is enabled on this connection.
     #[inline]
     pub const fn defensive(&self) -> bool {
@@ -1818,50 +1782,6 @@ impl DatabaseSet {
         self.vtab_registry.writable_schema_flag && !self.vtab_registry.defensive_mode
     }
 
-    /// As [`Self::is_reserved_shadow_name`], for `ALTER TABLE ... RENAME TO name`: C looks for an
-    /// existing table or index of that name first ("there is already another table or index
-    /// with this name"), so the reservation only applies when no such table exists.
-    pub fn is_reserved_shadow_name_absent(&self, name: &str) -> bool {
-        self.is_reserved_shadow_name(name)
-            && !self.slots.iter().any(|slot| {
-                slot.btree.is_some()
-                    && (slot.schema.find_user_table(name).is_some()
-                        || slot.schema.find_index(name).is_some())
-            })
-    }
-
-    /// `sqlite3ReadOnlyShadowTables() && sqlite3ShadowTableName(db, zName)`: in defensive
-    /// mode (and outside the internal SQL of a virtual table) `name` is the name of a shadow
-    /// table of some virtual table of the connection, whether that table exists or not.
-    pub fn is_reserved_shadow_name(&self, name: &str) -> bool {
-        if !self.vtab_registry.defensive_mode || self.vtab_registry.internal_sql_depth > 0 {
-            return false;
-        }
-        // sqlite3ShadowTableName(): the part before the last '_' must name a virtual table
-        // (in any schema: sqlite3FindTable(db, zCopy, 0)).
-        let Some(pos) = name.rfind('_') else {
-            return false;
-        };
-        let (owner, suffix) = (&name[..pos], &name[pos + 1..]);
-        for slot in &self.slots {
-            if slot.btree.is_none() {
-                continue;
-            }
-            for vt in &slot.schema.virtual_tables {
-                if vt.name.eq_ignore_ascii_case(owner)
-                    && let Some(module) = self.vtab_registry.get_module(&vt.module_name)
-                    && module
-                        .shadow_table_suffixes()
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case(suffix))
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     /// Whether `PRAGMA trusted_schema` (`SQLITE_DBCONFIG_TRUSTED_SCHEMA`) is enabled on this connection.
     #[inline]
     pub const fn trusted_schema(&self) -> bool {
@@ -1873,39 +1793,6 @@ impl DatabaseSet {
     pub fn set_trusted_schema(&mut self, enabled: bool) -> bool {
         self.vtab_registry.trusted_schema = enabled;
         self.vtab_registry.trusted_schema
-    }
-
-    /// Returns `true` if `table_name` in `db_id` is a shadow table of any virtual table in that schema.
-    pub fn is_shadow_table_metadata(&self, db_id: DatabaseId, table_name: &str) -> bool {
-        let Some(slot) = self.slot(db_id) else {
-            return false;
-        };
-        for vt in &slot.schema.virtual_tables {
-            let Some(module) = self.vtab_registry.get_module(&vt.module_name) else {
-                continue;
-            };
-            let suffixes = module.shadow_table_suffixes();
-            if suffixes.is_empty() {
-                continue;
-            }
-            let prefix = format!("{}_", vt.name);
-            if table_name.len() > prefix.len()
-                && table_name[..prefix.len()].eq_ignore_ascii_case(&prefix)
-            {
-                let suffix = &table_name[prefix.len()..];
-                if suffixes.iter().any(|s| s.eq_ignore_ascii_case(suffix)) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Returns `true` if `table_name` in `db_id` is a shadow table of any virtual table in that schema
-    /// (unless currently executing inside a virtual table module's own internal sub-SQL).
-    pub fn is_shadow_table_in_db(&self, db_id: DatabaseId, table_name: &str) -> bool {
-        self.vtab_registry.internal_sql_depth == 0
-            && self.is_shadow_table_metadata(db_id, table_name)
     }
 
     /// Returns `true` if any open database slot currently holds a `Read` or `Write` B-tree transaction.
@@ -2007,12 +1894,6 @@ impl DatabaseSet {
         &self.slots[0]
     }
 
-    /// Returns mutable `"main"` slot (`0`).
-    #[inline]
-    pub fn main_slot_mut(&mut self) -> &mut DbSlot {
-        &mut self.slots[0]
-    }
-
     /// Returns `"main"` [`Btree`].
     #[inline]
     pub fn main_btree(&self) -> &Btree {
@@ -2035,12 +1916,6 @@ impl DatabaseSet {
     #[inline]
     pub fn main_schema(&self) -> &Schema {
         &self.slots[0].schema
-    }
-
-    /// Returns mutable `"main"` [`Schema`].
-    #[inline]
-    pub fn main_schema_mut(&mut self) -> &mut Schema {
-        &mut self.slots[0].schema
     }
 
     /// Returns `"temp"` [`SchemaInstanceId`] (slot `1`).
@@ -2320,18 +2195,6 @@ impl DatabaseSet {
         }
     }
 
-    /// Locates a table (catalog table, user table, or `sqlite_sequence`) across [`DatabaseSet`]
-    /// following `sqlite3LocateTable` (`temp -> main -> attached` when unqualified; exact slot when qualified).
-    pub fn find_table_in_set(
-        &self,
-        qname: &QualifiedName,
-    ) -> Result<Option<(DatabaseId, TableSchema)>> {
-        match self.find_relation_in_set(qname)? {
-            Some((db_id, ResolvedRelation::Table(tbl))) => Ok(Some((db_id, *tbl))),
-            Some((_, ResolvedRelation::View(_))) | None => Ok(None),
-        }
-    }
-
     /// Locates a relation (catalog table, user table, or view) across [`DatabaseSet`] following
     /// `sqlite3LocateTable` (`temp -> main -> attached` when unqualified; exact slot when qualified),
     /// treating tables and views as a single per-database namespace so `temp` views shadow `main`
@@ -2448,20 +2311,6 @@ impl DatabaseSet {
             }
             Ok(None)
         }
-    }
-
-    /// Returns `true` if any slot has at least one persistent virtual table in its schema.
-    #[inline]
-    pub fn has_any_virtual_tables(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|s| !s.schema.virtual_tables.is_empty())
-    }
-
-    /// Returns `true` if any slot has at least one trigger in its schema.
-    #[inline]
-    pub fn has_any_triggers(&self) -> bool {
-        self.slots.iter().any(|s| !s.schema.triggers.is_empty())
     }
 
     /// Locates a view across [`DatabaseSet`] (`temp -> main -> attached` when unqualified).
@@ -2604,41 +2453,12 @@ impl DatabaseSet {
         None
     }
 
-    /// Looks up an already-connected virtual table (persistent or eponymous) across [`DatabaseSet`].
-    pub fn find_connected_vtab_in_set(
-        &self,
-        qname: &QualifiedName,
-        allow_eponymous: bool,
-    ) -> Option<(
-        DatabaseId,
-        String,
-        String,
-        &std::sync::Arc<crate::vtab::VTabDeclaredSchema>,
-    )> {
-        self.find_connected_vtab_entry_in_set(qname, allow_eponymous)
-            .map(|(db_id, db_name, entry)| {
-                (
-                    db_id,
-                    db_name.to_owned(),
-                    entry.table_name.clone(),
-                    &entry.declared,
-                )
-            })
-    }
-
     /// Finds a database slot by its stable [`SchemaInstanceId`].
     pub fn find_db_id_by_instance(&self, instance_id: SchemaInstanceId) -> Option<DatabaseId> {
         self.slots
             .iter()
             .position(|slot| slot.schema_instance_id == instance_id)
             .map(DatabaseId)
-    }
-
-    /// Returns immutable reference to the slot with `instance_id`.
-    pub fn slot_by_instance(&self, instance_id: SchemaInstanceId) -> Option<&DbSlot> {
-        self.slots
-            .iter()
-            .find(|slot| slot.schema_instance_id == instance_id)
     }
 
     /// Returns mutable reference to the slot with `instance_id`.
@@ -2892,42 +2712,6 @@ impl DatabaseSet {
         }
 
         out
-    }
-
-    /// Returns active triggers on `(target_db_id, relation_name)` matching `(timing, event_kind)`
-    /// and (for `UPDATE`) `modified_cols` in exact execution order (`sqlite3CodeRowTrigger`).
-    pub fn matching_triggers(
-        &self,
-        target_db_id: DatabaseId,
-        relation_name: &str,
-        timing: TriggerTiming,
-        event_kind: TriggerEventKind,
-        modified_cols: Option<&[&str]>,
-    ) -> Vec<(DatabaseId, SchemaInstanceId, TriggerSchema)> {
-        self.triggers_for_relation(target_db_id, relation_name)
-            .into_iter()
-            .filter(|(_, tr)| {
-                tr.timing == timing && tr.matches_event_and_columns(event_kind, modified_cols)
-            })
-            .filter_map(|(trig_db_id, tr)| {
-                let trig_inst = self.slot(trig_db_id)?.schema_instance_id;
-                Some((trig_db_id, trig_inst, tr))
-            })
-            .collect()
-    }
-
-    /// Returns `true` when at least one active trigger exists on `(target_db_id, relation_name)`
-    /// for `(event_kind, modified_cols)` across any timing (`sqlite3TriggersExist`).
-    pub fn has_active_triggers_for_event(
-        &self,
-        target_db_id: DatabaseId,
-        relation_name: &str,
-        event_kind: TriggerEventKind,
-        modified_cols: Option<&[&str]>,
-    ) -> bool {
-        self.triggers_for_relation(target_db_id, relation_name)
-            .iter()
-            .any(|(_, tr)| tr.matches_event_and_columns(event_kind, modified_cols))
     }
 
     /// Re-synchronizes [`Self::temp_trigger_bindings`] from `slots[1].schema.triggers`.
