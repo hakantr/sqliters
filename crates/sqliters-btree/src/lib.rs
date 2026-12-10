@@ -844,6 +844,13 @@ impl Btree {
         if self.in_trans == 2 && self.shared_mut().sc_in_transaction == 2 {
             let others = self.shared_mut().sc_n_transaction > 1;
             result = self.shared_mut().commit_phase_two(retain_read || others, cleanup_benign);
+            if result.is_err() && !cleanup_benign {
+                // btree.c:4447-4450 "if( rc!=SQLITE_OK && bCleanup==0 ){ return rc; }": the
+                // handle stays in its write transaction, so the rollback that follows a failed
+                // commit (sqlite3VdbeHalt -> sqlite3RollbackAll) still reaches the pager and
+                // pager_unlock clears its errCode.
+                return result;
+            }
             if result.is_ok() {
                 // btree.c:4454 `p->iBDataVersion--`
                 self.b_commits = self.b_commits.wrapping_add(1);
