@@ -1545,3 +1545,12 @@ Dal `paylasim`, başlangıç `9d72a9ce`. Scratch `/tmp/claude-1000/s/09025413324
 2. B listesi (§11 "kaldı" satırları): `column_decltype`, `check_pragma_runs_once`, tanı sırası taklitleri.
 3. ROLLBACK G/Ç sayısı (port 8, C 12) `trunk-denetim` dalında (8d0f686e) düzeltildi; bu dala gelince kapanır.
 4. Bağlantılar arası eskimiş şemada reprepare, C'de ayrı bir okuma işleminde şemayı yükler (port: bulan işlemde); `zz_cnt2`'de fark yok ama G/Ç sayısı 4 eksik olabilir.
+
+## 40. tur sonuçları (R85)
+- Commit'ler: `c3aa9d01` (eskimiş deyim C sırası, echo test modülü test8.c), `b6c669c3` (cherry-pick `d4235e97`, SQLITERS_TEST_NAMES; trunk-denetim'deki aynı yama), bu belge commit'leri, ve `db_config` bayrak değişiminde `c_expire_all` (main.c:1041) / ATTACH'ın deyim süresi doldurmaması / reprepare sayacının bir kez sayılması.
+- Hedefli koşu `r85-c` (371 dosya, bin11): C, d31 ve k8'e göre kötüleşen yok. k8'e göre iyileşen: capi3c, e_expr, interrupt2, tkt-f777251dc7a, tkt-fc62af4523, ioerr (10878 -> 10928; C 10884), misc7 (1092 -> 1128; C 1197), savepoint4 (3440 -> 3728; C 3402). capi3 242/248 ve diğer bilinen farklar k8 ile aynı.
+- Kilit günlükleri: zz_nl3, zz_nl5 C ile aynı; zz_nl7 farkı 22 satır, ana dal temeliyle (bin0) aynı.
+- cargo: `-p sqliters` v6b_/phase1_/phase2_/phase6_/sqlite_test_suite: k9 listesine göre yeni başarısız yok; `interrupted_prepare_invokes_virtual_table_constructor_once` geçiyor. `-p sqliters-core --lib` tek başına rtree/fts5 yokluğundan 108 düşüyor (ortam; eklentisiz).
+- G/Ç sayıları: CREATE TABLE sonrası SELECT sqlite_master: C 8 / k8 4 / şimdi 8. misc7-12: C 22 / k8 10 / şimdi 22.
+- Açık: ioerr hâlâ C'den farklı yinelemelerle koşuyor (yinelemeler `ioerr-N.M`: 1.88-91 ve 6.10-53 ve 10.38-42 C'de var, port'ta yok; 2.180-181, 5.45-48, 12.36-38, 16.41-50 port'ta var, C'de yok). Kaynağı belirlenmedi; sıradaki iş: ioerr-6 (db2 ile cache_size) ve ioerr-16'nın deyim başına G/Ç sayıları (zz_cnt yöntemi).
+- Test beklentisi değişmedi. Silinen ön denetimler: bkz. c3aa9d01 mesajı (~430 satır).
