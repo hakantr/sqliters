@@ -1878,6 +1878,16 @@ pub(crate) fn c_generator_scope<R>(inner: &mut ConnectionInner, f: impl for<'a> 
     r
 }
 
+/// The table, view or virtual table `name` of database `i_db` in the generator's schema
+/// objects (`sqlite3FindTable()`, build.c:370), `None` if the database has no such object.
+pub(crate) fn c_find_table(
+    inner: &mut ConnectionInner, i_db: sqliters_types::DatabaseId, name: &str,
+) -> Option<sqliters_codegen::mainapi::SchemaTableInfo> {
+    let db_name = inner.db_set.slot(i_db)?.name.clone();
+    c_generator_scope(inner, |db| sqliters_codegen::mainapi::sqlite3_find_table_info(db, Some(&db_name), name))
+        .filter(|t| t.i_db == i_db.index())
+}
+
 /// The program C builds for the PRAGMA `sql` of a nested statement (pragmaVtabFilter prepares
 /// "PRAGMA ..." against the connection).
 pub(crate) fn prepare_nested_pragma_program(ctx: &crate::exec_ctx::ExecContext<'_>, sql: &str) -> Option<Box<Program>> {

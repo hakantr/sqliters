@@ -84,3 +84,62 @@ pub fn sqlite3_table_column_metadata(
         },
     })
 }
+
+/// `Table.eTabType`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaTableKind {
+    Ordinary,
+    View,
+    Virtual,
+}
+
+/// What a caller outside a statement reads of a table `sqlite3FindTable()` found.
+#[derive(Debug, Clone)]
+pub struct SchemaTableInfo {
+    /// `sqlite3SchemaToIndex(db, pTab->pSchema)`
+    pub i_db: usize,
+    /// `pTab->zName`
+    pub z_name: String,
+    pub kind: SchemaTableKind,
+    /// `pTab->nCol`
+    pub n_col: usize,
+    /// `pTab->u.vtab.azArg[0]`: the module name (virtual tables)
+    pub module_name: String,
+    /// `pTab->u.vtab.azArg[3..]`: the module arguments (virtual tables)
+    pub args: Vec<String>,
+}
+
+/// `sqlite3FindTable(db, zName, zDatabase)` after `sqlite3Init()` (the way main.c:4118-4124
+/// reaches a table): the table, view or virtual table of the schema, `None` if there is none.
+pub fn sqlite3_find_table_info(db: Db<'_>, z_database: Option<&str>, z_name: &str) -> Option<SchemaTableInfo> {
+    let mut p = Parse::new(db, "");
+    p.adopt_schema_cache();
+    crate::build_tab::sqlite3_init(&mut p);
+    if p.z_err_msg.is_some() {
+        return None;
+    }
+    let tab = sqlite3_find_table(&mut p, z_name, z_database);
+    if tab.is_null() {
+        return None;
+    }
+    let t = p.tab(tab);
+    let virt = t.is_virtual();
+    Some(SchemaTableInfo {
+        i_db: t.i_db.max(0) as usize,
+        z_name: t.z_name.clone(),
+        kind: if virt {
+            SchemaTableKind::Virtual
+        } else if t.is_view() {
+            SchemaTableKind::View
+        } else {
+            SchemaTableKind::Ordinary
+        },
+        n_col: t.a_col.len(),
+        module_name: if virt { t.vtab_args.first().cloned().flatten().unwrap_or_default() } else { String::new() },
+        args: if virt {
+            t.vtab_args.iter().skip(3).map(|a| a.clone().unwrap_or_default()).collect()
+        } else {
+            Vec::new()
+        },
+    })
+}
