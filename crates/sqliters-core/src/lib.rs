@@ -12954,11 +12954,16 @@ impl Statement {
             // (OP_Transaction already reset the schema whose cookie changed, sqlite3ResetOneSchema:
             // the catalog is brought up to the file before the generator reads the schema again, so
             // the generation the program is made for is the one it runs against)
-            if parsed_stmt.is_some() {
+            // (an EXPLAIN the core's parser rejects is C's to prepare, once, first, like any statement)
+            let rejected_explain = parsed_stmt.is_none() && cgen::is_explain(&self.raw_sql);
+            if parsed_stmt.is_some() || rejected_explain {
                 inner.refresh_open_tx_schemas()?;
             }
-            let select_schema_use = parsed_stmt.as_ref()
-                .map(|st| select_schema_use_of(inner, st, &self.raw_sql, bound_pattern_values));
+            let select_schema_use = match parsed_stmt.as_ref() {
+                Some(st) => Some(select_schema_use_of(inner, st, &self.raw_sql, bound_pattern_values)),
+                None if rejected_explain => Some(cgen::select_prepare(inner, &self.raw_sql, Some(&self.params), false)),
+                None => None,
+            };
             if let Some(e) = inner.c_schema_read_err.take() {
                 return Err(e);
             }
@@ -12987,7 +12992,10 @@ impl Statement {
                 bound_pattern_values,
             )?;
             let (parsed_stmt, c_explain) = match parsed_stmt {
-                None if cgen::is_explain(&self.raw_sql) => match cgen::c_explain_bound(inner, &self.raw_sql, &self.params) {
+                None if rejected_explain => match select_schema_use.as_ref().and_then(|u| u.prepared.take())
+                    .map(|prepared| cgen::explain_of_result(prepared, &self.raw_sql))
+                    .unwrap_or_else(|| cgen::c_explain_bound(inner, &self.raw_sql, &self.params))
+                {
                     cgen::CExplain::Program(prog) => {
                         (parse_one("EXPLAIN SELECT 1").ok().and_then(|(st, _)| st), Some(prog))
                     }
