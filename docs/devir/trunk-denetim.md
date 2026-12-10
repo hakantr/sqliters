@@ -786,7 +786,7 @@ Kaynak kimliği `2026-12-10 18:16:21 71c644e4...` (`sqlite_source_id`, `fts5_sou
 
 | C commit | Konu | C dosyası:satır | Sınıf | Kanıt | Port commit'i |
 |---|---|---|---|---|---|
-| 13c5b82 | sum(): tamsayı ara toplamı işaretli 128 bit | func.c:1944-2175 (SumCtx iLo/iHi/nAll/nNonInt, sumAddInt128, sumSubInt128, sumInt128ToDouble, sumInitApprox, sumAsDouble, sumStep/Inverse/Finalize, avg/total) | port edildi | C CLI ile Rust CLI: taşan sum, total/avg, pencere çerçevesi aynı; func.test C 15040 (Rust 15039/15039), windowE 29/29. `AggCtx` bayt boyutu 40 -> 48 (sizeof SumCtx). `tests/trunk_denetim.rs::sum_keeps_a_128_bit_integer_total` | c943fe5c, test 3 commit sonra |
+| 13c5b82 | sum(): tamsayı ara toplamı işaretli 128 bit | func.c:1944-2175 (SumCtx iLo/iHi/nAll/nNonInt, sumAddInt128, sumSubInt128, sumInt128ToDouble, sumInitApprox, sumAsDouble, sumStep/Inverse/Finalize, avg/total) | port edildi | C CLI ile Rust CLI: taşan sum, total/avg, pencere çerçevesi aynı; func.test C 15040 (Rust 15039/15039), windowE 29/29. `AggCtx` bayt boyutu 40 -> 48 (sizeof SumCtx). `tests/trunk_denetim.rs::sum_keeps_a_128_bit_integer_total` | c943fe5c (test: trunk_denetim.rs, c_align_m1_tests.rs güncellemesi ayrı commit) |
 | bb8de29 | reverse_unordered_selects: SF_OrderByReqd alt sorguları ve MATERIALIZED CTE ters çevrilmez | where.c:6942-6962 whereReverseScanOrder | port edildi | C ve Rust aynı çıktı (pencere, MATERIALIZED CTE, ORDER BY..LIMIT alt sorgusu). `reverse_unordered_selects_spares_order_by_required_subqueries` | 75254da6 |
 | dba2ea5 | CLI: başarılı `.parameter` hata bildirmez (d2ad6f7b68 gerilemesi) | shell.c.in:12219 | port'ta var (gerileten commit port'a girmemiş) | Port `.parameter` rc=1'i yalnız sözdizimi hatasında verir (dotcmd.rs). shell1.test C 203 / Rust 202/202 (14.1, 14.2 dahil) | - |
 | 51bbafa | CLI `.help`: `.if/.else/.elseif/.endif`, iki geçişli önek araması, `.help *` | shell.c.in:4744-4776, 4995-5060, 10470-10530 | port edildi | azHelp'e 4 satır, `aUsage` bütünüyle yeni `shell.c`'den yeniden üretildi (C sırası), `show_help` k=0/k=1 döngüsü. if.sql C 85/85, Rust 85/85 (900-932 dahil) | 450ed94f |
@@ -796,3 +796,30 @@ Kaynak kimliği `2026-12-10 18:16:21 71c644e4...` (`sqlite_source_id`, `fts5_sou
 Sayım: port edildi 3, port'ta var 1, özellik gelince 1, geçerli değil 1, kaldı 0.
 
 Diğer: `explain_cases.txt` yeni C amalgamasıyla (`-DSQLITE_ENABLE_FTS5/RTREE/DBSTAT/MATH/DBPAGE`, scratch `target/koord/r99/ex/cex.c`) yeniden üretildi: eski dosyayla bayt bayt aynı (6 commit EXPLAIN'i değiştirmiyor). CLI .sql betiklerinde misc002/misc004 yeni test metni `percentile()` kullanıyor; Rust CLI percentile'sız derleniyor (bilinen derleme seçeneği farkı, ACIK_MADDELER CLI `.sql` bölümü): her iki dosyada Rust'ın tek hatası "no such function: percentile" (4 + 5).
+
+### İş B: PRNG tüketim noktaları (tempfault, pagerfault)
+
+**Sonuç: PRNG tüketim noktaları C ile aynı; tempfault farkı PRNG kaynaklı değil, OOM yineleme sayısı farkının (bellek-sayi) basamaklanmasıdır. R97'nin "PRNG gürültüsü" sapma önerisi geri alınır: gerek yok.** Tek gerçek fark bulundu ve kapandı: `unixOpen` PRNG sıfırlaması.
+
+Kapalı envanter (`grep sqlite3_randomness|sqlite3OsRandomness|xRandomness src ext`, Windows ve JNI/wasm/derleme dışı hariç) ve port karşılığı:
+
+| C | bayt / koşul | Port |
+|---|---|---|
+| os_unix.c:6348 unixGetTempname | 8 (u64), `access` çakışırsa döngü, `iLimit>10` | sqliters-vfs/src/sys/unix.rs:110 |
+| os_unix.c:6639 unixOpen | `randomnessPid!=getpid` ise `sqlite3_randomness(0,0)` | **yoktu**; `prng::unix_open_pid_check()` (OsVfs::open başı) |
+| os_unix.c:7137 unixRandomness | SQLITE_TEST: yalnız sıfırlar, `randomnessPid` atar | prng.rs `os_randomness` (zero_entropy / os_entropy kolu `randomness_pid` atar; iPrngSeed kolu atamaz, os.c:282 gibi) |
+| pager.c:1553 writeJournalHdr | 4 (cksumInit), `journalMode!=MEMORY` | pager/lib.rs:2683 |
+| wal.c:2453 / 3990 / 4215 | 4 (checkpoint RESTART+: salt1), 4 (walRestartLog nBackfill>0), 8 (nCkpt==0 başlık salt'ı) | wal.rs:2590, 2887 / 1441, 1476 / 1564 |
+| vdbe.c:5916 OP_NewRowid | 8, rastgele rowid | btree/lib.rs:3174, vdbe_host.rs:1817 |
+| vdbeaux.c:3122 super-journal adı | 8 | pager/super_journal.rs:212 |
+| vacuum.c:228 | 8, `vacuum_%016llx` | vdbe_host/vacuum.rs:180 |
+| func.c:621, 655 random(), randomblob() | 8, n | functions.rs:857 |
+| select.c:2434 | `sizeof(cnt)` | codegen/select.rs:1553 |
+| bitvec.c:451 (test), test_func.c:63,68 (randstr), test_quota.c:1309, test6.c:211/239/324 (crash), main.c:4343 (PRNG_RESET) / 4330s (SAVE, RESTORE, SEED), fts5_main.c:3866 | | prng.rs, functions.rs:874-881, quota.rs:134, crash.rs, fts5/main.rs:1845 |
+| ext: appendvfs/cksumvfs/rbu/tmstmpvfs/uuid/diskused/expert/recover | | diskused.rs:334, recover.rs:675; geri kalan eklentiler port'ta yok |
+
+Üreteç: random.c ChaCha20 (`chacha_block`, QR, `s[15]=s[12]; s[12]=0`, n=0, çıktı sondan okunur), tohum 44 bayt `sqlite3OsRandomness`; SAVE/RESTORE/RESET/SEED aynı. Rust `prng.rs` bunların hepsini taşır.
+
+Ölçüm (gdb `break sqlite3_randomness` C testfixture'ında, Rust'ta geçici arka iz; scratch `target/koord/r99/w/`): (1) tempfault 2.1 gövdesi hatasız tek koşuda çağrı dizisi (N, çağıran, aradaki randomblob sayısı) C ile **aynı** (`z1c`/`z1r`: N=16,16,4,4,4(rb=2),4(rb=199)); (2) tempfault 1. test: 22 alt testin ilk 90 çağrısı aynı, ilk fark 4 vs 3 `writeJournalHdr` (hata yinelemesinin başarısızlık noktasına bağlı); (3) 2.1: ilk 130 olay aynı, ilk fark C `...56,56,58,58,58,59` / Rust `...56,58,56,59,58,59` randomblob/jh ara sayıları: yani journal başlığının hangi satırda yazıldığı (önbellek taşması sırası, cache_size=10), PRNG noktası değil. (4) tempfault alt test adı sayıları (C 16313 kararlı 3 koşuda; Rust 14043): test 1 ioerr/full aynı, `oom` yinelemeleri 2.1'de C 714/673, Rust 304/304 (bellek ayırma noktası sayısı; docs/SAPMALAR.md `bellek-sayi`). 2.1'de ioerr/full farkı (558/510, 545/575) bu OOM yinelemelerinin tükettiği PRNG akışından sonra başlar: veri farkı -> indeks bölünmesi -> G/Ç sayısı.
+
+Kapanmayan kısım: OOM yineleme sayısı = bellek-sayi (kapsam eksiği değil, bütçeli nokta sayısı farkı). pagerfault 233 için aynı mekanizma beklenir; ayrıca ölçülmedi. Ek not: C tabanında fts5bigtok, crash, rtree3, fts5fault1/2 koşudan koşuya değişiyor (C kendi içinde: fts5fault2 5663/5669/5662/5650, rtree3 26134/26099/26096, crash 905/884/891, fts5bigtok 292/280/295), yani "C-CHANGED" listesindeki bu 5 dosya değişiklik değil gürültü; tempfault ve pagerfault C'de kararlı.
