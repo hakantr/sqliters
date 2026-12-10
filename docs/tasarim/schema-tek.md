@@ -128,3 +128,24 @@ Doğrulanan C satırları: `sqlite3InitOne` prepare.c:220; `SELECT*FROM"%w".%s %
 
 ### Yazma ön kilidi (madde 5), değerlendirme
 `StmtCategory::Write` dalı (lib.rs ~14295-14530) yalnız "hangi veritabanı" kararını değil, `begin_write_with_savepoint_depth`, `ensure_subsavepoints`, deyim günlüğü yuvası (`stmt_journal_slot`), `refresh_open_tx_schemas`, `needs_reprepare`/`reprepare_in_open_tx` ve başarısızlıkta geri alma (`cleanup_unstarted_write`) işlerini de yapıyor. C'de bunların hepsi `OP_Transaction`'dadır (vdbe.c:3500-3600: `sqlite3BtreeBeginTrans`, `sqlite3BtreeBeginStmt`, çerez karşılaştırma ve `SQLITE_SCHEMA`). Silmek için VDBE tarafındaki `OP_Transaction`'ın bu üçünü (sp_depth ile yazma başlatma, deyim günlüğü, çerez/yeniden hazırlama) kendi başına yapması ve çekirdeğin `prelocked_write`/`prelock_sp` sonrası kullanımlarının (`stmt_sp_slot`, `StmtTxTracker`) o yola bağlanması gerekir. Tek başına bir tur işidir; hedef veritabanı kararı programdan okunabilir (`OP_Transaction` P2!=0), ama yalnız o değişiklik prelock'u silmez.
+
+## 10. Yazma ön kilidinin kaldırılması (38. tur, R81)
+
+### C'nin karar tablosu (vdbe.c `OP_Transaction`, 4305-4412)
+| Koşul | Sonuç | Satır |
+|---|---|---|
+| `p2 && (flags & (QueryOnly\|CorruptRdOnly))` | `SQLITE_READONLY` / `SQLITE_CORRUPT` | 4318-4327 |
+| `pBt` var | `sqlite3BtreeBeginTrans(pBt, p2, &iMeta)`; `rc!=OK` -> abort (BUSY ise `pc` korunur, yeniden denenir) | 4332-4339 |
+| `usesStmtJournal && p2 && (autoCommit==0 \|\| nVdbeRead>1)` | `iStatement = nSavepoint + (++nStatement)`, `sqlite3VtabSavepoint`, `sqlite3BtreeBeginStmt(pBt, iStatement)`, `nStmtDefCons` saklanır | 4341-4360 |
+| `p5 && (iMeta!=p3 \|\| iGeneration!=p4)` | "database schema has changed"; çerez farklıysa `sqlite3ResetOneSchema`; `expired=1`, `SQLITE_SCHEMA` | 4366-4398 |
+| `rc` | `abort_due_to_error` -> `sqlite3VdbeHalt`: deyim günlüğü geri alınır (`sqlite3VdbeCloseStatement`), otomatik işlemde işlem geri alınır | 4400 |
+| `SQLITE_SCHEMA` sonucu | `sqlite3_step` döngüsü: `sqlite3Reprepare` + yeniden çalıştırma, en çok `SQLITE_MAX_SCHEMA_RETRY` (vdbeapi.c `sqlite3Step`/`sqlite3_step`) | vdbeapi.c ~820-870, 978-1010 |
+
+Kilit sırası da C'nin: bir programda `OP_Transaction`lar veritabanı sırasıyla (`sqlite3FinishCoding`, btreeMask) yürür; ön kilit yalnız "hedef" veritabanını önce alıyordu.
+
+### Port'un `OP_Transaction`ı (sqliters-vdbe `vdbe.rs` 5469 ve çekirdek `vdbe_host.rs` `begin_write_trans`)
+Zaten yapıyordu: QueryOnly/CorruptRdOnly, `begin_write_trans` -> `ExecContext::ensure_write_db` (`begin_write_with_savepoint_depth(required_depth)` ya da var olan işlemde `ensure_subsavepoints`; deyim günlüğü yuvası `stmt_tx.stmt_sp_slot`), BUSY'de `pc` korunumu, çerez/oluşum (`p5`, `p3`, `p4`) karşılaştırması ve `schema_mismatch`; `SQLITE_SCHEMA` sonrası yeniden hazırlama (`machine_start_inner` okuma yolu, `run_write` sonrası V2 yolu `c_write_schema_retries`); başarısızlıkta geri alma `abort_write_statement` (`touched_write_mask`).
+Ön kilide bırakılanlar (hepsi yinelenen iş): hedef veritabanını eski katalogla bulup önce işlemi başlatmak, deyim günlüğünü önce açmak (`prelock_sp`), `refresh_open_tx_schemas`/`needs_reprepare` ile yazmadan sonra bir kez daha çerez karşılaştırmak, `cleanup_unstarted_write`.
+
+### Yapılan
+Ön kilit (`target_write_db_for_stmt` + `prelocked_write`/`prelock_sp`/`cleanup_unstarted_write` ve `else if !skip_prelock` yedek dalı) silindi. `stmt_sp_slot` doğrudan `stmt_journal_slot()` (OP_Transaction: `p->iStatement = db->nSavepoint + db->nStatement`). Program, kendi `OP_Transaction`larıyla işlemi başlatır; `initial_insts` boş başlar, işlem `stmt_tx.touched_write_mask` ile izlenir. Deyim başlamadan önceki tek çerez/yeniden hazırlama geçişi `start_execution_in_session` başındaki ortak geçiştir (okuma ve yazma aynı).

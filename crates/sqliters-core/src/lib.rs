@@ -3310,8 +3310,11 @@ impl ConnectionInner {
                 }
                 any_changed = true;
                 if cookie_changed {
-                    // (sqlite3ResetOneSchema, as in refresh_schemas)
+                    // (sqlite3ResetOneSchema, as in refresh_schemas: vdbe.c OP_Transaction 4386
+                    // expires the statements that use the database, build.c:661)
                     self.db_set.c_vtab_schema_clear(idx);
+                    // (DB_ResetWanted: expired by the statement that found it, build.c:650)
+                    self.db_set.c_note_reset_wanted(idx);
                 }
             }
         }
@@ -8538,6 +8541,8 @@ pub struct Statement {
     compiled_v1_expire_generation: u64,
     compiled_advisory_expire_generation: u64,
     compiled_c_expire_seq: u64,
+    /// `sqlite3ExpireStmtsUsingSchema` count of the databases of the program's `btreeMask`
+    compiled_c_expire_using: u64,
     compiled_slot_cookies: Vec<(SchemaInstanceId, u32)>,
     op_transaction_db_mask: Option<u32>,
     compiled_read_schemas: Option<PreparedReadSchemas>,
@@ -10705,7 +10710,7 @@ impl Statement {
                 self.c_machine_vm = Some(vm);
                 // OP_Transaction: "sqlite3ResetOneSchema(db, pOp->p1)": the next prepare reads the
                 // schema again (while the read transaction is still open)
-                let _ = inner.refresh_open_tx_schemas();
+                let _ = self.refresh_open_tx_schemas_as_current(inner);
                 let _ = inner.finish_activity(
                     hid,
                     ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
@@ -11707,6 +11712,8 @@ impl Statement {
             c_write.as_deref(),
             &inner.db_set,
         );
+        let c_btree_mask = [c_explain.as_deref(), c_machine.as_deref(), c_write.as_deref()]
+            .into_iter().flatten().fold(0, |m, p| m | p.btree_mask);
         Ok(Self {
             shared: Arc::clone(shared),
             handle_id: Some(hid),
@@ -11730,6 +11737,7 @@ impl Statement {
             compiled_v1_expire_generation: inner.v1_expire_generation,
             compiled_advisory_expire_generation: inner.advisory_expire_generation,
             compiled_c_expire_seq: inner.db_set.c_expire_seq(),
+            compiled_c_expire_using: inner.db_set.c_expire_using_stamp(c_btree_mask),
             compiled_slot_cookies: inner.snapshot_slot_cookies(),
             op_transaction_db_mask,
             compiled_read_schemas,
@@ -11859,7 +11867,34 @@ impl Statement {
         let Ok(session) = self.shared.enter() else { return false };
         let inner = session.inner();
         self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
+            || self.compiled_c_expire_using != inner.db_set.c_expire_using_stamp(self.program_btree_mask())
             || self.compiled_advisory_expire_generation != inner.advisory_expire_generation
+    }
+
+    /// `inner.refresh_open_tx_schemas()` for this statement's own `OP_Transaction`: the reset it
+    /// causes expires the other statements that use the database, not this one
+    /// (vdbe.c 4387 `sqlite3ResetOneSchema(db, pOp->p1, p)`, build.c:661 `pExcept`).
+    fn refresh_open_tx_schemas_as_current(&mut self, inner: &mut ConnectionInner) -> Result<bool> {
+        let mask = self.program_btree_mask();
+        let in_sync = self.compiled_c_expire_using == inner.db_set.c_expire_using_stamp(mask);
+        let res = inner.refresh_open_tx_schemas();
+        // sqlite3ResetOneSchema (build.c:651-668): a database a running statement uses is
+        // not reset now (sqlite3VdbeSchemaInUse, bPendingSchemaReset): nothing expires
+        let in_use = self.handle_id.map_or(0, |hid| {
+            let sum = inner.activity.summary_excluding(hid, &inner.db_set);
+            u32::from(sum.other_read_db_mask | sum.other_write_db_mask)
+        });
+        inner.db_set.c_expire_reset_wanted(in_use);
+        if in_sync {
+            self.compiled_c_expire_using = inner.db_set.c_expire_using_stamp(mask);
+        }
+        res
+    }
+
+    /// `p->btreeMask` of the statement's program.
+    fn program_btree_mask(&self) -> u32 {
+        [self.c_explain.as_deref(), self.c_machine.as_deref(), self.c_machine_write.as_deref()]
+            .into_iter().flatten().fold(0, |m, p| m | p.btree_mask)
     }
 
     /// Whether the legacy step failed before executing an instruction.
@@ -12555,6 +12590,7 @@ impl Statement {
         if self.expired
             || self.compiled_advisory_expire_generation != inner.advisory_expire_generation
             || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
+            || self.compiled_c_expire_using != inner.db_set.c_expire_using_stamp(self.program_btree_mask())
         {
             return true;
         }
@@ -12874,6 +12910,7 @@ impl Statement {
             self.compiled_v1_expire_generation = inner.v1_expire_generation;
             self.compiled_advisory_expire_generation = inner.advisory_expire_generation;
             self.compiled_c_expire_seq = inner.db_set.c_expire_seq();
+            self.compiled_c_expire_using = inner.db_set.c_expire_using_stamp(self.program_btree_mask());
             self.compiled_slot_cookies = inner.snapshot_slot_cookies();
             self.expired = false;
             self.c_write_expired_by_binding = false;
@@ -13288,7 +13325,7 @@ impl Statement {
             || (self.category != Some(StmtCategory::Control) && self.needs_reprepare(inner));
         if self.category != Some(StmtCategory::Control)
             && (self.requires_schema || !matches!(self.stmt, Some(Stmt::Select(_))))
-            && let Err(e) = inner.refresh_open_tx_schemas()
+            && let Err(e) = self.refresh_open_tx_schemas_as_current(inner)
         {
             self.read_io_during_prepare = prepare_pending;
             self.lifecycle = StatementLifecycle::Halted {
@@ -13302,6 +13339,7 @@ impl Statement {
         {
             let expired_before_run = is_advisory_expired
                 || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
+                || self.compiled_c_expire_using != inner.db_set.c_expire_using_stamp(self.program_btree_mask())
                 || !self.slot_cookies_changed(inner);
             if self.mode == PrepareMode::V1 && expired_before_run {
                 // (sqlite3_step of a legacy statement: OP_Transaction's schema check returns
@@ -14172,6 +14210,17 @@ impl Statement {
                     ..StmtTxTracker::default()
                 };
                 let initial_insts = SmallInstVec::new();
+                // The statement uses the databases of its program's `btreeMask` and writes
+                // those with an `OP_Transaction` of `P2!=0` (sqlite3VdbeUsesBtree,
+                // sqlite3VdbeSchemaInUse): what the other statements of the connection see.
+                let (lease_read, lease_write) = machine_write_ref.map_or((0u16, 0u16), |p| {
+                    let write = p.a_op.iter()
+                        .filter(|op| op.opcode == sqliters_vdbe::opcodes::OP_Transaction && op.p2 != 0)
+                        .fold(0u16, |m, op| m | 1u16.checked_shl(op.p1 as u32).unwrap_or(0));
+                    (u16::try_from(p.btree_mask & 0xffff).unwrap_or(0) | write, write)
+                });
+                let lease_read_insts = mask_to_instances(&inner.db_set, lease_read);
+                let lease_write_insts = mask_to_instances(&inner.db_set, lease_write);
 
                 let is_dml = self.stmt.as_ref().is_some_and(|st| {
                         matches!(st, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))
@@ -14192,8 +14241,8 @@ impl Statement {
                     hid,
                     true,
                     true,
-                    initial_insts.clone(),
-                    initial_insts.clone(),
+                    lease_read_insts,
+                    lease_write_insts,
                 );
                 if let Some(p) = machine_write_ref {
                     inner.activity.set_write_roots(hid, p.open_write_roots());

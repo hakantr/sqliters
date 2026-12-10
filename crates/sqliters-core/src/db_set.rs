@@ -640,6 +640,8 @@ pub struct DatabaseSet {
     pub(crate) index_searches: Vec<(usize, u32)>,
     /// `sqlite3ExpireStmtsUsingSchema(db, iDb, ...)` calls, per database (vdbeaux.c:5407)
     c_expire_using: [u64; 32],
+    /// `DB_ResetWanted` of each database (build.c sqlite3ResetOneSchema)
+    c_reset_wanted: u32,
     c_ddl_rollback_expire_seq: Option<u64>,
     /// sqlite3.nextPagesize, shared by every schema; invalid requests replace older ones.
     pub(crate) next_page_size: i32,
@@ -807,6 +809,7 @@ impl DatabaseSet {
             c_expire_seq: 0,
             index_searches: Vec::new(),
             c_expire_using: [0; 32],
+            c_reset_wanted: 0,
             c_ddl_rollback_expire_seq: None,
             next_page_size: 0,
             next_auto_vacuum: None,
@@ -1260,6 +1263,33 @@ impl DatabaseSet {
         if let Some(n) = self.c_expire_using.get_mut(i_db) {
             *n += 1;
         }
+    }
+
+    /// `DbSetProperty(db, iDb, DB_ResetWanted)`.
+    pub fn c_note_reset_wanted(&mut self, i_db: usize) {
+        self.c_reset_wanted |= 1u32.checked_shl(i_db as u32).unwrap_or(0);
+    }
+
+    /// sqlite3ResetOneSchema's loop: every database with `DB_ResetWanted` that no running
+    /// statement uses (`in_use`, sqlite3VdbeSchemaInUse) expires the statements using it; the
+    /// others stay wanted (bPendingSchemaReset).
+    pub fn c_expire_reset_wanted(&mut self, in_use: u32) {
+        let now = self.c_reset_wanted & !in_use;
+        self.c_reset_wanted &= in_use;
+        for i in 0..32 {
+            if now & (1u32 << i) != 0 {
+                self.c_expire_stmts_using_schema(i);
+            }
+        }
+    }
+
+    /// The part of [`Self::c_expire_stamp`] that only `sqlite3ExpireStmtsUsingSchema` moves: the
+    /// number of times a database in `btree_mask` was expired.
+    pub fn c_expire_using_stamp(&self, btree_mask: u32) -> u64 {
+        self.c_expire_using.iter().enumerate()
+            .filter(|(i, _)| btree_mask & (1u32 << i) != 0)
+            .map(|(_, n)| *n)
+            .sum()
     }
 
     /// What changes for a statement with `btreeMask` when it is expired: `c_expire_seq` and the

@@ -226,7 +226,9 @@ do_test 1.1 {
   sqlite3_finalize $sv2
 
   list $v1_step $v1_step_err $v1_reset $v1_reset_err $v1_b_step $v1_fin $v2_step $v2_cols $v2_vals
-} {SQLITE_ERROR SQLITE_ERROR SQLITE_SCHEMA SQLITE_SCHEMA SQLITE_ERROR SQLITE_SCHEMA SQLITE_ROW {3 a b c} {1 orig newcol}}
+# (C testfixture: the ALTER expired the statement (sqlite3ExpireStmtsUsingSchema), so the step
+# returns before it ran and leaves the connection error alone, vdbeapi.c:795-810)
+} {SQLITE_ERROR SQLITE_OK SQLITE_SCHEMA SQLITE_OK SQLITE_ERROR SQLITE_SCHEMA SQLITE_ROW {3 a b c} {1 orig newcol}}
 
 # Core autoreset on SELECT after SQLITE_DONE (without calling sqlite3_reset).
 do_test 1.2 {
