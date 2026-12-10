@@ -154,6 +154,9 @@ pub(crate) fn integrity_check(p: &mut Fts3Table, ctx: &mut dyn VTabHostContext) 
                         continue;
                     }
                     let text = value_text_bytes(&row[i_col + 1]).unwrap_or_default();
+                    // sqlite3Fts3OpenTokenizer(p->pTokenizer, iLang, zText, -1, &pT)
+                    // (fts3_write.c:5397): the text ends at the first NUL (strlen), as when indexed.
+                    let text = text.split(|&c| c == 0).next().unwrap_or(&[]).to_vec();
                     let mut cur = tokenizer.open(&text)?;
                     if tokenizer.version() >= 1 {
                         cur.set_languageid(lang)?;

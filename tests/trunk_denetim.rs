@@ -265,3 +265,31 @@ fn memdb_with_wal_header_cannot_open() {
     let err = conn.query("SELECT count(*) FROM sqlite_master", &[]).unwrap_err();
     assert_eq!(err.to_string(), "unable to open database file");
 }
+
+/// fts3misc-7.1, fts4unicode-12.1, fts3_write.c:5397: the integrity-check tokenizes the text of a
+/// row up to the first NUL (xOpen(..., -1)), as indexing does; the port compared a checksum of the
+/// whole value and reported SQLITE_CORRUPT_VTAB.
+#[test]
+fn fts3_integrity_check_stops_at_nul() {
+    let script = r#"
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+set testprefix td_fts3nul
+do_execsql_test 1.0 {
+  CREATE VIRTUAL TABLE vt0 USING fts3(c0);
+  INSERT INTO vt0 VALUES (x'00');
+  INSERT INTO vt0(vt0) VALUES('integrity-check');
+} {}
+do_execsql_test 2.0 {
+  CREATE VIRTUAL TABLE t12 USING fts4;
+  INSERT INTO t12 VALUES('abc' || char(0) || 'def');
+  INSERT INTO t12(t12) VALUES('integrity-check');
+  CREATE VIRTUAL TABLE t12aux USING fts4aux(t12);
+  SELECT * FROM t12aux;
+} {abc * 1 1 abc 0 1 1}
+finish_test
+"#;
+    let report = sqliters_tcltest::evaluate_test_script("td_fts3nul", script);
+    assert!(report.is_ok(), "{report:?}");
+    assert_eq!(report.passed, 2);
+}
