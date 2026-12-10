@@ -359,3 +359,15 @@ Kök: UTF-16 için kayıtlı harmanlama, UTF-8 değerle çağrılınca C değeri
 Kök (R93'ün 8 dosyası): iki bayrak farklı anlarda kuruluyor. (1) `c_mark_schemas_loaded` hazırlığın başında, eski yükleyiciden önce çağrılıyor (lib.rs "c_reads_schema" bloğu); (2) eski katalog çerez değişince yerinde tazeleniyor (`refresh_open_tx_schemas`, `ensure_fresh_in_tx_for_schema`), C şeması değil; (3) yükleme hatasında (`unsupported file format`) C şeması yüklenmemiş kalmalı (prepare.c initone_error_out), port `c_loaded`ı işaretli bırakıyordu.
 Yapılan: `ensure_schemas_loaded_for_prepare` `already_loaded`/`prev_loaded` = `c_loaded && schema.loaded` (ikisi birden); hata yolunda `c_clear_schema`; ReadSchema "yüklü mü" denetimleri (lib.rs, module_blob.rs) `c_loaded`; denetim hazırlık başında alınır (`c_unloaded_bt`, işaretlemeden önce). R93'ün düşen 8 dosyası = k12. `WriteHost` modül deyimi (`run_module_statement_once`) hâlâ `schema.loaded`: `c_loaded` yapınca rtreeconnect (cargo) kırılıyor (iç içe vtab connect). `replace_schema`da `c_clear_schema` denendi: group65 (cargo) kırıldı, geri alındı.
 Okuyucular silinmedi: bayrak okuyucuları yalnız C bayrağına çevrilemedi (AND hâlinde); metrik 165 -> 162.
+
+## 18. 46. tur (R98)
+
+### ATTACH sonrası şema önbelleği kaybı (Y-72, ioerr-5)
+| C karar noktası | Port |
+|---|---|
+| attach.c:271 `sqlite3Init` ATTACH'ta yeni yuvanın şemasını yükler; main'in şeması sıfırlanmaz | ATTACH sonrası ilk hazırlıkta üretecin `a_schema[2]`si yüklenmemiş (şema satırları çekirdekte, yük yok) |
+| attach.c:276-290 yalnız hata yolunda `sqlite3ResetAllSchemasOfConnection` | `Parse::release_schema_cache` `any(!loaded)` ile önbelleğin tamamını (main dahil) düşürüyordu |
+Kök: ATTACH'tan sonra şemaya ihtiyaç duymayan ilk hazırlık (SELECT 'x' gibi) yeni yuvayı yüklemeden bitiyor, `release_schema_cache` hepsini bırakıyor; sonraki CREATE main'i yeniden okuyor (+4 G/Ç). Düzeltme: yüklenmemiş ve hiç dokunulmamış (`at == None`) yuva önbelleği düşürmez; yarım kalmış yük (`init_read_err`, `at` dolu) düşürür. ioerr-5: C 219 ad, port 235 -> 219. ioerr.test C ile fark 24 -> 0.
+
+### Bayrak çifti (denendi, kapanmadı)
+`ensure_schemas_loaded_for_prepare`'in üç `c_loaded && schema.loaded` denetimi ve `run_module_statement_once` `c_loaded`a çevrildi: cargo'da 13 yeni ad düştü (taban 59): rtree_ext_rtreeconnect (sqliteint.rs adopt `a_tab[id.ix()]` sınır dışı: iç içe vtab connect'te lent önbelleğin a_tab'ı kısa), vtab6, v6b_schema_init_order (2), v6b_codegen_snapshot (OP_Transaction P2 cookie), group64_strict_without_rowid (2), schema_cookie_and_generation_follow_c, deferred_flag..., eliminated_subquery..., scalar_prepare..., temp_schema_is_checked..., values_coroutine.... Birim testler `schema.loaded`ı tek başına kurar; C bayrağı kurulmadan yüklü sayılıyor. Geri alındı. Sonraki adım: önce rtreeconnect kökü (iç içe connect'te `c_loaded` iken lent önbellek yok -> a_tab uyumsuz), sonra testlerin kurulumları `c_loaded`a çevrilir.

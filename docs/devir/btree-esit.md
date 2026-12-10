@@ -1629,3 +1629,16 @@ Dal `paylasim`, başlangıç `30ea9fbb`. Tasarım: `docs/tasarim/schema-tek.md` 
 1. ioerr-5: ATTACH sonrası ilk deyimde ana şema yeniden okunuyor (§17 "Açık"): üreteç şema önbelleği kayboluyor.
 2. Eski katalog: bayrak okuyucuları hâlâ ikili (`c_loaded && schema.loaded`); `run_module_statement_once` `schema.loaded`. Ad aramaları vb. §15 tablosu.
 3. sharedA-2.4 (sqlthread spawn çocuk yorumlayıcısı): yapılmadı.
+
+# 46. tur (R98: ATTACH sonrası şema önbelleği, bayrak çifti)
+
+Dal `paylasim`, başlangıç `e27f1608`. Tasarım: `docs/tasarim/schema-tek.md` §18. Scratch `/home/hakan/github/sqliters/target/koord/r98/` (`t5.sh bindir out` ioerr-5 tek başına, `run.sh tag list.n`, `cmp2.py`, `bin/{f,k13}`).
+
+## Yapılanlar
+- `bcb9e8e6`: önbellek ATTACH'tan sonra düşmüyor (sqliteint.rs `release_schema_cache`). ioerr-5 219 = C; ioerr.test C ile fark 0. cargo'da yeni düşen yok.
+- Bayrak çifti: denendi, kapanmadı (§18); geri alındı.
+
+## Kalan
+1. Bayrak çifti -> `c_loaded`: önce rtreeconnect kökü, sonra birim test kurulumları (13 ad §18).
+2. Eski katalog ad aramaları (`find_relation_*`): yapılmadı. Metrik 162 (değişmedi).
+3. Harmanlama bayt geçişi, sharedA-2.4: yapılmadı.
