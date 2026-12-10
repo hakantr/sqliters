@@ -2340,6 +2340,16 @@ impl<'a> Parse<'a> {
         }
     }
 
+    /// `sqlite3DeleteReturning()`: "sqlite3HashInsert(&db->aDb[1].pSchema->trigHash, pRet->zName, 0)".
+    fn remove_returning_from_trig_hash(&mut self) {
+        if let Some(r) = &self.p_returning {
+            let name = format!("sqlite_returning_{}", r.ret_trig.ix());
+            if let Some(s) = self.a_schema.get_mut(1) {
+                s.trig_hash.remove(&name);
+            }
+        }
+    }
+
     /// Leaves the schema objects for the next run (see [`Self::adopt_schema_cache`]), when
     /// every schema is loaded.
     pub fn release_schema_cache(&mut self) {
@@ -2348,6 +2358,9 @@ impl<'a> Parse<'a> {
         if let Some(l) = self.schema_lent_in.take() {
             self.schema_cache_key = None;
             let grew = self.schema_arena_lens != Some(l.at_adopt);
+            // (sqlite3DeleteReturning, build.c: the RETURNING trigger of this statement leaves
+            // the TEMP schema's trigHash)
+            self.remove_returning_from_trig_hash();
             self.truncate_to_schema_arena_end();
             let key = self.schema_cache_key();
             let mut c = self.take_schema_arenas(key);
@@ -2369,9 +2382,7 @@ impl<'a> Parse<'a> {
         // (sqlite3DeleteReturning, a cleanup of the parse: the RETURNING trigger leaves the
         // TEMP schema's trigHash)
         // (no schema trigger has that name: "sqlite_" names are reserved)
-        if let Some(s) = self.a_schema.get_mut(1) {
-            s.trig_hash.remove("sqlite_returning");
-        }
+        self.remove_returning_from_trig_hash();
         // (the statement's objects are not kept)
         self.truncate_to_schema_arena_end();
         let c = self.take_schema_arenas(key);
