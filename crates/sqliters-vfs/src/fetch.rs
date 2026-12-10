@@ -31,8 +31,8 @@ impl FetchState {
         debug_assert_eq!(self.outstanding, 0);
         let file_size = match size_hint {
             Some(size) => size,
-            None => file
-                .metadata()
+            // unixMapfile: "if( nMap<0 ){ ... osFstat(pFd->h, &statbuf)" (os_unix.c:5700)
+            None => sys::unix::fstat(file)
                 .map_err(|e| {
                     crate::store_last_errno(&e);
                     SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, ErrorCode::IoErr.as_str())
@@ -173,7 +173,8 @@ pub(crate) fn size_hint(shared: &Mutex<FetchState>, file: &File, size: u64) -> R
     let chunk = state.chunk_size;
     if chunk != 0 {
         let ioerr = extended::SQLITE_IOERR_WRITE;
-        let metadata = file.metadata().map_err(|error| {
+        // fcntlSizeHint: "if( osFstat(pFile->h, &buf) ){ return SQLITE_IOERR_FSTAT;" (os_unix.c:4074)
+        let metadata = sys::unix::fstat(file).map_err(|error| {
             crate::store_last_errno(&error);
             SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, ErrorCode::IoErr.as_str())
         })?;

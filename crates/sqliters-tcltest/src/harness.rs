@@ -1233,6 +1233,8 @@ impl HarnessVfsFile {
         // operation whose failure is ignored and not a hard hit
         if self.in_normal_write.load(Ordering::Acquire) && offset <= 24 && offset + buf.len() as u64 >= 27 {
             let _ = self.counters.check_io_fault(extended::SQLITE_IOERR_READ, false);
+            #[cfg(unix)]
+            sqliters_vfs::debug_counter_read_syscall();
         }
         // unixWrite (os_unix.c:3703-3711): the write is done first; then
         // "SimulateIOError(( wrote=(-1), amt=1 )); SimulateDiskfullError(( wrote=0, amt=1 ))"

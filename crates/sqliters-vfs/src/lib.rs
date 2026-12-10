@@ -86,6 +86,13 @@ pub use sys::localtime::local_time_parts;
 /// `-DSQLITE_NO_SYNC=1` (os_unix.c `full_fsync()`): the process syncs nothing and only `fstat()`s.
 #[cfg(unix)]
 pub use sys::unix::set_no_sync;
+/// `seekAndRead()`'s `osPread64()` (os_unix.c:3697): the `SQLITE_DEBUG` check of unixWrite
+/// reads the change counter through the system-call table; the harness, which emulates that
+/// check, asks here whether a test made the call fail (the result is ignored there).
+#[cfg(unix)]
+pub fn debug_counter_read_syscall() {
+    let _ = sys::syscall::fails(sys::syscall::Sys::Pread64);
+}
 /// `osGetcwd()` of `unixFullPathname()` (os_unix.c:7060): whether a test made it fail. The Tcl
 /// harness resolves a relative name against its own working directory, which stands for the
 /// process's, and asks here where C's `unixFullPathname()` would call `getcwd()`.
