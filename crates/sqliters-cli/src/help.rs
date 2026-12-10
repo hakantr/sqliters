@@ -19,6 +19,7 @@ pub(crate) const AZ_HELP: &[&str] = &[
     ".crlf ?on|off?           Whether or not to use \\r\\n line endings",
     ".databases               List names and files of attached databases",
     ".dbconfig ?op? ?val?     List or change sqlite3_db_config() options",
+    ".dbinfo ?DB?             Show status information about the database",
     ".dbtotxt                 Hex dump of the database file",
     ".diskused ?SCHEMA?       Report database space and size stats",
     ".dump ?OBJECTS?          Render database content as SQL",

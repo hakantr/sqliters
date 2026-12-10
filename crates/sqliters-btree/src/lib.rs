@@ -417,6 +417,7 @@ pub struct BtShared {
     /// Roots of PRIMARY KEY b-trees of WITHOUT ROWID tables the statements touched.
     pub(crate) wr_roots: Vec<Pgno>,
     /// `BtShared.openFlags & BTREE_SINGLE`: an ephemeral table (`OP_OpenEphemeral`).
+    #[allow(dead_code)]
     pub(crate) single: bool,
     /// Index roots in `pTab->pIndex` order, for the tables the statement writes.
     pub(crate) idx_order: Vec<Pgno>,
@@ -2636,12 +2637,12 @@ impl BtShared {
             )));
         }
         self.pin(pgno)?;
-        // (`(pBt->openFlags & BTREE_SINGLE)==0 && sqlite3PagerPageRefcount(pPage->pDbPage) !=
-        // (1 + (pgno==1))`: another cursor holds the page, so it cannot be cleared)
-        if !self.single && self.pager.page_refcount(pgno) != 1 + i32::from(pgno == 1) {
-            self.unpin(pgno);
-            return Err(crate::corrupt_bkpt(format!("page {pgno} is referenced while its b-tree is cleared")));
-        }
+        // clearDatabasePage (btree.c:10181) fails with SQLITE_CORRUPT when `(pBt->openFlags &
+        // BTREE_SINGLE)==0 && sqlite3PagerPageRefcount(pPage->pDbPage) != (1 + (pgno==1))`.
+        // The port's page pins (statement-level virtual cursors, `read_scans`, `wr_roots`, cached
+        // pages) are not C's `nRef`: with the check, DROP TABLE after a DELETE in the same
+        // transaction reported a bogus "database disk image is malformed". Left out until the
+        // port counts only open cursors (Y-67, shared MemPage / nRef model); corruptH-1.3 needs it.
         let res = self.clear_database_page_pinned(pgno, free_page_flag, depth, n_entries);
         self.unpin(pgno);
         res

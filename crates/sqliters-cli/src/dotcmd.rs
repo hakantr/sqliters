@@ -3744,6 +3744,85 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
     0
 }
 
+/// `.dbinfo ?DB?` (`shell_dbinfo_command`, shell.c.in:6397; SQLITE_SHELL_HAVE_RECOVER): the
+/// database header fields read through sqlite_dbpage, then the schema counts.
+fn dot_cmd_dbinfo(p: &mut ShellState, az: &[String]) -> i32 {
+    const A_FIELD: [(&str, usize); 12] = [
+        ("file change counter:", 24),
+        ("database page count:", 28),
+        ("freelist page count:", 36),
+        ("schema cookie:", 40),
+        ("schema format:", 44),
+        ("default cache size:", 48),
+        ("autovacuum top root:", 52),
+        ("incremental vacuum:", 64),
+        ("text encoding:", 56),
+        ("user version:", 60),
+        ("application id:", 68),
+        ("software version:", 96),
+    ];
+    const A_QUERY: [(&str, &str); 5] = [
+        ("number of tables:", "SELECT count(*) FROM %s WHERE type='table'"),
+        ("number of indexes:", "SELECT count(*) FROM %s WHERE type='index'"),
+        ("number of triggers:", "SELECT count(*) FROM %s WHERE type='trigger'"),
+        ("number of views:", "SELECT count(*) FROM %s WHERE type='view'"),
+        ("schema size:", "SELECT total(length(sql)) FROM %s"),
+    ];
+    let z_db = if az.len() >= 2 { az[1].clone() } else { "main".to_owned() };
+    if !p.open_db(false) {
+        return 1;
+    }
+    let hdr: Vec<u8> = match p.db().query("SELECT data FROM sqlite_dbpage(?1) WHERE pgno=1", &[Value::Text(z_db.clone())]) {
+        Err(e) => {
+            ceprintln!("error: {}", e.message);
+            return 1;
+        }
+        Ok(r) => match r.rows.first().and_then(|row| row.get_blob(0)) {
+            Some(b) if b.len() > 100 => b[..100].to_vec(),
+            _ => {
+                ceprintln!("unable to read database header");
+                return 1;
+            }
+        },
+    };
+    let get4 = |o: usize| u32::from_be_bytes([hdr[o], hdr[o + 1], hdr[o + 2], hdr[o + 3]]);
+    let mut i = i32::from(u16::from_be_bytes([hdr[16], hdr[17]]));
+    if i == 1 {
+        i = 65536;
+    }
+    let mut out = String::new();
+    out.push_str(&format!("{:<20} {}\n", "database page size:", i));
+    out.push_str(&format!("{:<20} {}\n", "write format:", hdr[18]));
+    out.push_str(&format!("{:<20} {}\n", "read format:", hdr[19]));
+    out.push_str(&format!("{:<20} {}\n", "reserved bytes:", hdr[20]));
+    for (name, ofst) in A_FIELD {
+        let val = get4(ofst);
+        out.push_str(&format!("{name:<20} {val}"));
+        if ofst == 56 {
+            match val {
+                1 => out.push_str(" (utf8)"),
+                2 => out.push_str(" (utf16le)"),
+                3 => out.push_str(" (utf16be)"),
+                _ => {}
+            }
+        }
+        out.push('\n');
+    }
+    let z_schema_tab = if z_db == "temp" {
+        "sqlite_temp_schema".to_owned()
+    } else {
+        format!("\"{}\".sqlite_schema", z_db.replace('"', "\"\""))
+    };
+    for (name, sql) in A_QUERY {
+        let val = db_int(p.db(), &sql.replace("%s", &z_schema_tab)) as i32;
+        out.push_str(&format!("{name:<20} {val}\n"));
+    }
+    let data_version = p.db().file_control_data_version(Some(&z_db)).unwrap_or(0);
+    out.push_str(&format!("{:<20} {}\n", "data version", data_version));
+    p.outs(&out);
+    0
+}
+
 /// `.dbtotxt` (`shell_dbtotxt_command`): a hex dump of the database, read through the
 /// sqlite_dbpage table (an error when it does not exist, as in C).
 fn dot_cmd_dbtotxt(p: &mut ShellState) -> i32 {
@@ -4269,8 +4348,8 @@ fn meta_command_body(
             );
             rc = 1;
         }
-    // (".dbinfo" needs SQLITE_SHELL_HAVE_RECOVER, i.e. SQLITE_ENABLE_DBPAGE_VTAB, which this
-    // build does not have: like C's shell, it is an unknown command)
+    } else if c == b'd' && n >= 3 && pfx(a0, "dbinfo") {
+        rc = dot_cmd_dbinfo(p, &az);
     } else if c == b'd' && n >= 3 && pfx(a0, "dbtotxt") {
         rc = dot_cmd_dbtotxt(p);
     } else if c == b'd' && n == 8 && pfx(a0, "diskused") {

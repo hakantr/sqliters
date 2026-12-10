@@ -1121,10 +1121,14 @@ impl ShellState {
             match res {
                 Ok(c) => self.db = Some(c),
                 Err(e) => {
-                    // sqlite3_errmsg() of a failed open is the text of the result code.
+                    // sqlite3_errmsg() of a failed open is the text of the result code, except
+                    // that sqlite3ParseUri() failures (SQLITE_ERROR: "no such vfs: X",
+                    // "invalid uri authority: X") keep their own message (main.c openDatabase,
+                    // sqlite3ErrorWithMsg(db, rc, "%s", zErrMsg)).
                     let msg = match e.code {
                         sqliters::ErrorCode::NoMem
                         | sqliters::ErrorCode::NotADb
+                        | sqliters::ErrorCode::Error
                         | sqliters::ErrorCode::Misuse => e.message.clone(),
                         _ => "unable to open database file".to_owned(),
                     };
