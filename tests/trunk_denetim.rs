@@ -326,3 +326,12 @@ fn shared_page_reuse_is_detected_like_c() {
     assert!(report.is_ok(), "{report:?}");
     assert_eq!(report.passed, 9);
 }
+
+/// readonly-1.3 (os_unix.c:6730 findReusableFd on the read-only retry): reopening a read-only
+/// database through a read-write request must reuse the parked descriptor, not leak one per open.
+#[test]
+fn readonly_fallback_reuses_parked_descriptor() {
+    let script = std::fs::read_to_string("sqlite/test/readonly.test").expect("readonly.test");
+    let report = sqliters_tcltest::evaluate_test_script("readonly", &script);
+    assert!(report.is_ok(), "{report:?}");
+}

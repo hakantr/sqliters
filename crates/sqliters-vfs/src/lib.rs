@@ -4676,13 +4676,39 @@ impl Vfs for OsVfs {
                 {
                     // Fallback to read-only for existing non-exclusive database opens (`unixOpen` in `os_unix.c:6692`).
                     readonly = true;
-                    let mut ro = OpenOptions::new();
-                    ro.read(true);
+                    // (os_unix.c:6730 "pReadonly = findReusableFd(zName, flags)": the read-only
+                    // retry reuses a parked read-only descriptor of the same inode)
                     #[cfg(unix)]
-                    let reopened = sys::unix::robust_open(&ro, &target_path);
+                    let mut parked = None;
+                    #[cfg(unix)]
+                    if reusable_db_fd && let Ok(meta) = fs::metadata(&target_path) {
+                        use std::os::unix::fs::MetadataExt;
+                        let key = (meta.dev(), meta.ino());
+                        let info = lookup_inode_info(key);
+                        if let Ok(mut guard) = info.lock()
+                            && guard.lock_geometry == Some(self.lock_geometry)
+                            && fs::symlink_metadata(&target_path)
+                                .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == key)
+                        {
+                            parked = guard.take_reusable_db_fd(true);
+                        }
+                    }
+                    #[cfg(unix)]
+                    if let Some(f) = parked {
+                        f
+                    } else {
+                        let mut ro = OpenOptions::new();
+                        ro.read(true);
+                        sys::unix::robust_open(&ro, &target_path)
+                            .map_err(|error| native_open_error(error, Some(&target_path)))?
+                    }
                     #[cfg(not(unix))]
-                    let reopened = ro.open(&target_path);
-                    reopened.map_err(|error| native_open_error(error, Some(&target_path)))?
+                    {
+                        let mut ro = OpenOptions::new();
+                        ro.read(true);
+                        ro.open(&target_path)
+                            .map_err(|error| native_open_error(error, Some(&target_path)))?
+                    }
                 }
                 Err(error) => return Err(native_open_error(error, Some(&target_path))),
             }
