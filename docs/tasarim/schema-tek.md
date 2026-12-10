@@ -278,3 +278,36 @@ Yan etki: corruptL-14.1. C'nin hazırlığı başarılı (`extra_schema_checks 0
 ### Yapılmayanlar
 - Paylaşımlı önbellekte şema `BtShared`a ait (shared8, C 10/10, port 5/10): ölçülmedi/uygulanmadı. Port'ta iki ayrı şema yapısı bağlantıya ait: C'nin nesneleri (`DatabaseSet.c_schema_cache`, arenalar `Parse`a taşınır) ve çekirdeğin eski kataloğu (`DbSlot.schema`). Paylaşım için ikisinin de bağlantılar arası paylaşılan, `Arc` altında bir yapıya (BtShared'da) taşınması ve taşıma (move) modelinin kilitlere dönüşmesi gerekir; arena erişimcileri `&Table` döndürdüğü için (bkz. §9) tasarım kararı gerektirir.
 - Bağlantının açık deyim listesi (`sqlite3_next_stmt`, stmt vtab): yapılmadı.
+
+## 15. Uygulama durumu (43. tur, R90)
+
+### Kalan ikinci hazırlıklar
+| Yer | Taklit ettiği | Karar |
+|---|---|---|
+| `c_reindex_collation_error` (compile_in_session, REINDEX'ten önce eski yükleyici) | build.c:5762 `sqlite3FindCollSeq(create=0)` + sqlite3RefillIndex'in `sqlite3LocateCollSeq`ı | silindi. C'nin kararı için `Host::note_collation_entry`/`has_collation_entry`: callback.c:262 (`db->init.busy` iken `findCollSeqEntry(create=1)`) şema yüklenirken kaydı yapar, `sqlite3_reindex` (`coll_seq_exists`) onu görür. Kayıt bağlantının `CollationRegistry.c_entries`inde kalır (aCollSeq). |
+| `check_c_prepare_error` ikinci `c_prepare_quiet` | deyimi ikinci kez hazırlamak | silindi; `r90-trace` koşusu (566 dosya: R89'un 540'ı, reindex*, collate*, shell*) hiçbir ikinci hazırlığa uğramadı |
+| `prepare_pragma_program` / `prepare_machine_pragma_program` / quick_check yedekleri | aynı | silindi (`c_prepare_quiet`, `c_prepare_with_file_control` ile) |
+
+G/Ç (`sqlite_io_error_pending`, taze bağlantıda ilk deyim, doğrudan ve prepare/step; ANALYZE'lı veritabanı; 27 deyim: REINDEX [yok/t1/i1/collation/yok-ad], SELECT [4 tür], PRAGMA [12 tür], VACUUM, EXPLAIN, INSERT, DROP INDEX, CREATE TABLE, görünüme INSERT): taban 5 deyim farklıydı (REINDEX 32/27/27/27/5, C 36/31/31/31/9: sqlite_stat1 şema işleminde okunuyordu), son: hepsi C ile aynı.
+
+### Eski katalog (`DbSlot.schema`) envanteri
+Okuyan/yazan 165 yer (metrik, başlangıç 170). Gruplar ve C karşılığı:
+| Grup | Yer (adet) | C karşılığı | Durum |
+|---|---|---|---|
+| Ad aramaları (`find_relation_in_set`, `find_view_in_set`, `find_user_table_in_set`, `find_virtual_table_in_set`, `resolve_catalog_table`) | db_set.rs ~2200-2480 (~40) | `sqlite3FindTable`/`sqlite3LocateTable` (build.c:370, 421) | açık; kullanıcıları: deyim sınıflaması (lib.rs 9145-9403), stmt_class.rs:169, vdbe_host.rs:191, vtab.rs:1667, lib.rs:12358. `cgen::c_find_table` yalnız tür/sütun sayısı/modül verir: sınıflama için yetmez. |
+| Çalışma anı tablo bilgisi (`Host::table_info` STRICT, `index_expr_mask`, without_rowid) | vdbe_host.rs 901-945, 2036, 2334 (~8) | C bu bilgiyi programın P4'ünde taşır (OP_TypeCheck `Table*`, OP_IdxInsert `KeyInfo`) | açık; gerekli iş: programa P4 olarak tablo bilgisi |
+| Sıralayıcı iş parçacığı kararı (`has_declared_unique_sort_key`, `binary_without_rowid_sort_table`) | vdbe_host.rs 90-150, 1074 | vdbesort.c'nin kararı, katalogla taklit | açık (AGENTS: karar C'nin yerinde) |
+| Şema çerezi/`loaded` | lib.rs 3294-3323, vdbe_host.rs 1119-1123, 1499-1504, 3086, db_set.rs 1387, 1521, 2086 (~15) | `DB_SchemaLoaded`, `pSchema->schema_cookie` | açık; C şemasının `schema_cookie`si `SchemaCache`te var, okuyucular oraya çevrilecek |
+| Yükleyici ve "taze" tutma (`ensure_fresh_in_tx_for_schema`, `ensure_fresh_with_rows`, `reload_schema*`, `rebind_collations`) | exec_ctx.rs 399-504, lib.rs 3005-3165, db_set.rs 432-451, 2883 | `sqlite3Init` | açık; `Schema::load_for_schema` kalan çağrıları: `DbSlot::reload_schema` (vtab_calls.rs:254 xCreate sonrası, db_set.rs:2861 TEMP), `Connection::reload_schema` (lib.rs:6098, genel API), `ensure_*` yolları |
+| Geçici (TEMP) tetikleyici bağları | db_set.rs 2610-2863 (~15) | `sqlite3FixTriggerStep`/ `pSchema` ayrımı | açık |
+| `c_collation_entries` yeniden oynatımı | attach.rs:254, lib.rs 3165/3323/12733, vdbe_host.rs:3695 | aCollSeq (callback.c:262) | C yolu artık Lent kaynakta kaydı kendisi yapıyor; `Source::Refs` için hâlâ yükleyiciden |
+| Geri yükleme/sıfırlama | lib.rs `restore_schemas_snapshot`, vdbe_host.rs `savepoint_schema_reset` | `sqlite3ResetAllSchemasOfConnection`, `sqlite3ResetOneSchema` | **bu tur**: eski yükleyiciyi eager çağıran 6 yer kalktı (aşağıda); anlık görüntüyle geri yükleme (`schemas_before`, `schemas_at_open`) duruyor |
+| recover.rs, amatch.rs, dbpage.rs, trigger.rs, blob.rs, module_blob.rs | ~25 | çoğu başka `.schema` (ad alanı); `module_blob.rs`, `blob.rs`: tablo adı/kök sayfa | açık |
+
+### Silinen çağrı ailesi: sıfırlamalarda eager eski yükleyici
+`Schema::load_for_schema` çağıranları 9 -> 3 (backup.rs, lib.rs `restore_schemas_snapshot`, `abort_write_statement` `reset_on_fault`, geri alma sonrası döngü, `savepoint_schema_reset`, `vacuum.rs`). C sıfırlamada (backup.c:454, main.c:1548-1550, vdbe.c:9656, vacuum.c) şemayı okumaz; sonraki hazırlık okur. Yuvaya `Schema::default()` (yüklenmemiş) konur, sonraki hazırlık yükler. VACUUM'da `new_schema` parametresi ve geçici dosyadan okuma kalktı.
+Hedefli koşular: vacuum/vacuum2/backup/backup2/savepoint/savepoint2/rollback/schema/schema2/trans/trans2/alter/alter3/attach/attach3 hepsi k9 ile aynı sayıda.
+
+### Yapılmayanlar
+- Tek C şemasının `BtShared` düzeyine taşınması (shared8) ve açık deyim listesi: yapılmadı. Ön koşul: yukarıdaki tablodaki "açık" gruplar, özellikle ad aramaları ve çerez okuyucuları.
+- Bu turun başında k11 gerilemesi: codegen birim testi host'ları `lend_schema_cache`ı düşürüyordu; sözleşme (iki yöntem zorunlu, `LentSchemaSlot`) `b44fab4b`.

@@ -1583,3 +1583,17 @@ Dal `paylasim`, başlangıç `0c896954`. Tasarım: `docs/tasarim/schema-tek.md` 
 1. shared8 (5/10): paylaşımlı önbellekte şema BtShared'da. Yapılmadı. İki şema yapısı bağlantıya ait (C `SchemaCache` arenaları ve çekirdeğin `DbSlot.schema` kataloğu); ikisi de `Arc` ile BtShared'da paylaşılmalı, arena taşıma modeli (§9) kilide dönmeli. Tasarım turu gerekir.
 2. Bağlantının açık deyim listesi (`sqlite3_next_stmt`, stmt vtab): yapılmadı.
 3. Hâlâ ikinci hazırlık yapanlar: `check_c_prepare_error` (`c_prepare_quiet`, lib.rs ~8944), `prepare_pragma_program` yedeği, `c_reindex_collation_error` (REINDEX için eski yükleyiciyi C'nin hazırlığından önce çağırır: integrity_check ile aynı sorun sınıfı).
+
+# 43. tur (R90: ikinci hazırlıklar ve eski yükleyicinin eager çağrıları)
+
+Dal `paylasim`, başlangıç `eb197727`. Tasarım: `docs/tasarim/schema-tek.md` §15. Scratch `/home/hakan/github/sqliters/target/koord/r90/` (G/Ç sondası `zz_io.test` + `runio.sh c|rs <bindir> <out>` + `cmpio.sh`; liste `list.txt` 566 dosya; ikililer `target/c-ref-runs/bin/r90c`; koşular `r90-trace`, `r90-c`).
+
+## Yapılanlar
+- `b44fab4b`: k11 gerilemesi: `Host::lend_schema_cache`/`take_lent_schema_cache` zorunlu çift, test host'ları `LentSchemaSlot` tutuyor (vtab_tests 9 test geçiyor; `-p sqliters -p sqliters-codegen -p sqliters-core --lib`: codegen 48/48, core'da yalnız taban 3 `one_shot_prepare_lifecycle`).
+- `6beb4ae8`: `c_reindex_collation_error` silindi; REINDEX G/Ç C ile aynı; `Host::note_collation_entry/has_collation_entry`.
+- `2409a878`: eager eski yükleyici çağrıları (6) ve ikinci hazırlık yedekleri silindi.
+- Metrik `.schema` okuyan: 170 -> 165.
+
+## Kalan
+1. Eski katalog: §15 tablosundaki "açık" gruplar. Sıra önerisi: (a) şema çerezi/`loaded` okuyucuları C `SchemaCache`ine, (b) ad aramaları (deyim sınıflaması) C şemasına, (c) çalışma anı `table_info` P4'e, (d) sıralayıcı kararı vdbesort'a, (e) `ensure_fresh_*`/`load_for_schema` ve snapshot geri yükleme.
+2. shared8, açık deyim listesi: yapılmadı.
