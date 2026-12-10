@@ -37,6 +37,26 @@ Bu not koordinatör oturumunun (ana worktree, dal `tek-c-yolu`) devridir. Kurall
   - `sqltest/artifacts` (7G, harici Python paketi, inceleme bekliyor) bırakıldı.
   - **Kapsam yalnız sqliters.** Öbür projelere dokunulmaz (kullanıcı).
 
+## 0b. k13 birleşti, d32 planı (2026-12-10 gece)
+
+- **`tek-c-yolu` = k13 birleştirmesi `1102db8f`:** 1204 dosya C ile tam eşit, cargo 59. dbstatus 4.x `bellek-bayt` kalıcı.
+- **Çalışanlar:**
+  - R97 (`trunk-denetim`, taban `285de3ba` = R95): önbellek taşma sırası, ioerr2-3 okuma sırası.
+  - R98 (`paylasim`, taban `e27f1608` = R96): ATTACH sonrası şema önbelleği, tek C bayrağı, eski katalog.
+  - R95 ve R96 bitti, k13'e girmedi.
+- **d32 planı:** R97 ve R98 bitince yeni ajan başlatma.
+  1. k14 = k13 + trunk-denetim (R95, R97) + paylasim (R96, R98).
+  2. Referansı yenile. `origin/master` 6 commit önde (`28836e0` 2026-12-10):
+     - `13c5b82`: sum() 128 bit tamsayı;
+     - `bb8de29`: reverse_unordered_selects ve SF_OrderByReqd;
+     - `dba2ea5`: CLI `.parameter`;
+     - `51bbafa`: CLI `.help` metni;
+     - `28836e0`: vec1 assert;
+     - `a736bec`: MSVC uyarıları.
+     C ikililerini yeniden derle, C tabanını yeniden koş (§4), commit tablosunu çıkar.
+  3. Eksikleri trunk-denetim ajanına port ettir.
+  4. d32'yi koş (k14 + port).
+
 ## 1. Anlık durum (2026-12-09 kapanış)
 
 - **Dal:** `tek-c-yolu`. Son kod birleştirmesi `9b8682e` (trunk-denetim R61); ondan önce `dee94f9` (yetenek R59).
