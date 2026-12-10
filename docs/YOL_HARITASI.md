@@ -257,7 +257,8 @@ Değişen satır sayısıyla `src/` dosyaları:
     - performans; gözlenebilir sonuç aynı, C satırlarıyla gösterildi: e29d448, 26f2c75, b9f1efe, f95832f, ff8c3cc, 38e34e9, 72f5e7b, d0f9199, e524460;
     - yalnız test ya da derleme: 86b64a7, 6b4ea0a, 994d594.
   - **Doğrulama:** koord-r58 (1463 dosya) d30 ile aynı.
-- [ ] **F2.17 Trunk `e524460b` → `01d2ef3c` (15 commit, 2026-12-08 18:15 - 2026-12-09 21:06 UTC, d31 öncesi).** Referans 2026-12-10'da `sqliters-ref`'te kuruldu, ana ağaç aynı gün geçti. Tablo ve port `trunk-denetim` R64'te (`docs/devir/trunk-denetim.md` Tur 2). Öne çıkanlar: bağlama sonrası yeniden hazırlama (e82aba8, ca41026; reprepare.test 42 → 56), regexp niceleyici (cde531c; regexp2 81 → 92), round() hızlı yolu (60a897a), os_unix kilit yarışı (cb28ed8), index.test 120 → 302; C tabanında faultsim toplamları değişti.
+- [x] **F2.17 Trunk `e524460b` → `01d2ef3c` (15 commit, 2026-12-08 18:15 - 2026-12-09 21:06 UTC, d31 öncesi).** Referans 2026-12-10'da `sqliters-ref`'te kuruldu, ana ağaç aynı gün geçti. Tablo ve port `trunk-denetim` R64'te (`docs/devir/trunk-denetim.md` Tur 2). Öne çıkanlar: bağlama sonrası yeniden hazırlama (e82aba8, ca41026; reprepare.test 42 → 56), regexp niceleyici (cde531c; regexp2 81 → 92), round() hızlı yolu (60a897a), os_unix kilit yarışı (cb28ed8), index.test 120 → 302; C tabanında faultsim toplamları değişti.
+  - Tamam (R64, birleştirme `0fc4c3a9`, k8): tablo `docs/devir/trunk-denetim.md` Tur 2; reprepare 56/56, regexp2 92/92, func 15033/15033, index 302/302 C ile eşit.
 - [ ] **F2.16 İlk trunk geçişinin (3.54.1 → `5af112c8`) commit commit denetimi (Y-64).** Tablo `docs/devir/trunk-denetim.md`; birimler birinci ebeveyn değişiklikleri.
   - **Tur 1 (R61, birleştirme `9b8682e`):** `y64-src` 326 birimin hepsi sınıflandı.
     - Sınıflar: port'ta var 233, geçerli değil 57, port edildi 11 (3'ü R59'da), belirlenmedi 20, özellik gelince 3, kaldı 2.

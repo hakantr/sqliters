@@ -633,3 +633,17 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 - **`cargo test --workspace`:** 64; koord-r61'e göre yeni 5'in hepsi kaynak kimliği uyuşmazlığı (Rust `e524460b`'nin kimliğini veriyordu; R64 `bf93918b` kapatır).
 - **CLI:** koord-r61 ile aynı.
 - Ham sonuçlar: `target/c-ref-runs/d31/`, `d31.tsv`, `d31-classes.txt`, `d31-sql.tsv`, `d31-cargo-test.log`, `d31-cargo-fails.txt`; günlük `target/koord/d31-tcl.log`.
+
+## koord-k8 (birleştirme `0fc4c3a9` = `yetenek` `2121a5a6`, referans `01d2ef3c`, 2026-12-10)
+
+Ara birleşik hal; tam denetim değil, birleştirme doğrulaması. k8 = R63-R67, R69 (k2) + R68, R71, R70, R72, R73, R74, R76 (`paylasim`) + R75, R78 (`trunk-denetim`).
+
+- **Rust** (ikililer `k8-2121a5a`, JOBS=5, TIMEOUT=3000; backup_ioerr tek başına; aynı sırada iki ajan çalışıyordu):
+  - eşit 1321, bilinçli sapma 2, kapsam eksik 82, fark 139; **1155 dosya C ile tam eşit** (d31: 1134);
+  - d31'e göre iyi 43: fts3rnd 97466 → 139716/139716 (Y-48), swarmvtab/2/3, swarmvtabfault, unionvtabfault, dbpagefault, uri, walroshm, nolock, reprepare, regexp2, func, fkey1, fts3ao/corrupt4/misc, fts4content, fts4unicode, readonly, types3, cksumvfs, corruptH, recovercorrupt2 ve faultsim toplamları;
+  - kötü 5: recoverfault 1338 → 1334, recoverfault2 412 → 409 (faultsim toplamı, hepsi geçiyor, geçici kayıt), dbstatus script-error → 143/145 (iyileşme), e_fts3 5904 → 5903 (bilinen), autoindex1-113 (R68'den; `sqlite3_log` AUTOINDEX uyarısı yeniden hazırlamada atılıyordu, `paylasim` `7d2fcf52` düzeltti).
+  - Ara ölçüm k7 (`41ce291f`, R63-R73) kötü 10 gösterdi; altermalloc, mallocH, thread3 (R65'in VFS listesini her host'ta yeniden tohumlaması) ve walthread k8'de düzeldi.
+- **`cargo test --workspace`:** 59, koord-r61 ile aynı adlar; dalgalı `phase1_tcl_handle_lifecycle` (pending byte) R78 ile yalıtıldı.
+- **CLI:** misc005 2 → 1 hata; gerisi d31 ile aynı.
+- **Kayıt dışı pass/pass toplam farkları:** 64 dosya (Y-68): enjeksiyon döngüleri, G/Ç sayısı (ioerr*, misc7, incrvacuum_ioerr, incrblob_err) ve öbürleri.
+- Ham sonuçlar: `target/c-ref-runs/koord-k8/`, `koord-k8.tsv`, `koord-k8-sql.tsv`, `koord-k8-cargo-fails.txt`; günlük `target/koord/koord-k8-tcl.log`. Ara hal: `koord-k7*`.
