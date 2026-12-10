@@ -1314,6 +1314,9 @@ pub trait Host {
     /// (`sqlite3InitOne()` reads it into `Schema.schema_cookie`); `None`: the connection's own
     /// value stands.
     fn load_schema_cookie(&self, _i_db: usize) -> Option<i32> { None }
+    /// `sqlite3InitOne()` (prepare.c:331-345): the main database's recorded text encoding becomes
+    /// `ENC(db)` while the encoding is not fixed yet; `None`: it stays.
+    fn load_text_encoding(&self, _i_db: usize) -> Option<u8> { None }
     /// `sqlite3OpenTempDatabase()` opened the temp database (`db->aDb[1].pBt`) while the
     /// statement was prepared: C's connection has it open from now on.
     fn note_temp_opened(&self) {}

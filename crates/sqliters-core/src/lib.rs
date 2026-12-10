@@ -8917,7 +8917,8 @@ fn check_c_prepare_error(
             result => Ok(VtabReadPrepare { machine: Some(result) }),
         };
     }
-    if !usage.is_some_and(|u| u.btree_mask.is_none())
+    if !matches!(stmt, Some(Stmt::Select(_)))
+        || !usage.is_some_and(|u| u.btree_mask.is_none())
         || inner.authorizer.is_some()
         || matches!(stmt, Some(Stmt::Explain { .. }))
     {

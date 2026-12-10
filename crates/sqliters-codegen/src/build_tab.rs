@@ -2376,6 +2376,11 @@ fn init_one(p: &mut Parse, i_db: usize) {
     if let Some(cookie) = host.load_schema_cookie(i_db) {
         p.db.a_db[i_db].schema_cookie = cookie;
     }
+    if i_db == 0 && !p.db.encoding_fixed
+        && let Some(enc) = host.load_text_encoding(0)
+    {
+        p.db.enc = enc;
+    }
     p.init_load_err = None;
     for row in rows {
         // "db->mDbFlags |= DBFLAG_EncodingFixed;" (prepare.c:104): the schema table's own row

@@ -767,6 +767,27 @@ impl Host for CgenHost<'_> {
         self.schema_read.set(true);
     }
 
+    fn load_text_encoding(&self, i_db: usize) -> Option<u8> {
+        let Source::Lent { inner, .. } = &self.src else { return None };
+        let mut inner = inner.borrow_mut();
+        // prepare.c:331-345: until the encoding is fixed the main database's recorded one is ENC(db)
+        if i_db != 0 || inner.db_set.c_encoding_fixed() {
+            return None;
+        }
+        let first = !inner.db_set.slots()[0].schema.loaded;
+        let bt = inner.db_set.main_btree();
+        if bt.pager().page_count() == 0 || bt.pager().header().text_encoding_unset {
+            return None;
+        }
+        let enc = bt.encoding();
+        inner.connection_encoding = enc;
+        if first {
+            // (callback.c:181-188: initializing the recorded encoding expires the statements)
+            inner.restore_main_schema_encoding();
+        }
+        Some(inner.effective_encoding() as u8)
+    }
+
     fn load_schema_cookie(&self, i_db: usize) -> Option<i32> {
         // (a prepare that is lent the connection reads the rows itself, from the file; one that
         // only sees it takes the cookie of the catalog)
