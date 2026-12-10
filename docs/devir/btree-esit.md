@@ -1570,3 +1570,16 @@ Dal `paylasim`, başlangıç `56afef91`. Scratch `/tmp/claude-1000/s/09025413324
 3. `PRAGMA integrity_check` G/Ç C 25, port 21: pragma yolu işlemi önceden açıyor (`check_pragma_runs_once`).
 4. `grew` yolu (iç hazırlık şemayı büyütürse dış nesneleri bırakmaz) hiçbir senaryoda tetiklenmedi, testi yok.
 5. cargo: `-p sqliters --tests` k9 listesine göre yeni ad: `c_reference_3_54_1_and_phase1_3_manifest`, `phase6_gate_1_...manifest_audit`, `phase7_gate_1_...manifest_audit`, `test_gate2_1_...manifest` (shared_cache/incr_vacuum bildirimi, R84 kaynaklı görünüyor; bu turun değil).
+
+# 42. tur (R89: hazırlık ön denemeleri, integrity_check G/Ç)
+
+Dal `paylasim`, başlangıç `0c896954`. Tasarım: `docs/tasarim/schema-tek.md` §14. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r89/` (ikili `bin3`, liste `l3.lst` 540 dosya, koşu `r89-c`).
+
+## Yapılanlar
+- `3c3d8b64`: `c_prepare_diagnostic` ve akrabaları (refine_prepare_error, c_rejects_aggregate_order_by, check_create_generated_column_errors, prepare_integer_collation_select, column_decltype/column_names yedekleri, c_integrity_check_collation_error ...) silindi; `PRAGMA integrity_check` G/Ç C ile aynı (25/25); corruptL-14.1 için çekirdek yükleyicisinin ikinci kodlama denetimi atlandı.
+- Doğrulama: 540 dosyalık hedefli koşu C/k9/d31'e göre kötüleşen yok (altermalloc, e_fts3, pagerfault, dbstatus, unionvtabfault, walfault farkları k11 ikilisiyle aynı: R89'dan bağımsız; shell1 CLI ikilisi ister, geçiyor 200/200). cargo `-p sqliters --tests`: k10 listesine göre yeni başarısız yok. Kilit günlükleri nl3 0, nl5 0, nl7 14.
+
+## Kalan
+1. shared8 (5/10): paylaşımlı önbellekte şema BtShared'da. Yapılmadı. İki şema yapısı bağlantıya ait (C `SchemaCache` arenaları ve çekirdeğin `DbSlot.schema` kataloğu); ikisi de `Arc` ile BtShared'da paylaşılmalı, arena taşıma modeli (§9) kilide dönmeli. Tasarım turu gerekir.
+2. Bağlantının açık deyim listesi (`sqlite3_next_stmt`, stmt vtab): yapılmadı.
+3. Hâlâ ikinci hazırlık yapanlar: `check_c_prepare_error` (`c_prepare_quiet`, lib.rs ~8944), `prepare_pragma_program` yedeği, `c_reindex_collation_error` (REINDEX için eski yükleyiciyi C'nin hazırlığından önce çağırır: integrity_check ile aynı sorun sınıfı).

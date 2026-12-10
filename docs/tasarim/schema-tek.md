@@ -252,3 +252,29 @@ prepare.c:392 şema tablosunu `sqlite3_exec` ile okur, deyim halt'ında işlem b
 | `ANALYZE` / `DROP TABLE e1` / `CREATE VIRTUAL TABLE e2` | 32 / 33 / 25 | 28 / 29 / 21 | 32 / 33 / 25 |
 | `PRAGMA integrity_check` | 25 | 21 | 21 (kalan: pragma yolu işlemi önceden açıyor, `opened=false`) |
 Önceki 4 eksik, tamamen sqlite_stat1'in tek işlemde okunmasındandı (echo senaryosunda iç içe yeniden yükleme G/Ç doğurmuyordu; çünkü iç yükleme tutulan satırlardan okurdu). Paylaşımın kendisinin kanıtı: iç içe `Parse` artık yeniden yükleme yapmıyor (`adopt` ödünç nesneleri `loaded=[true,true]` ile alıyor) ve xBestIndex içinde yükleme yoktu; paylaşım eksik kalan bir ilk denemede (xBestIndex ödünç vermeden) echo `SELECT` +4 G/Ç yaptı.
+
+## 14. Uygulama durumu (42. tur, R89)
+
+### Hazırlık dışı ön denemeler (`c_prepare_diagnostic` ve akrabaları)
+Her ön denemenin neyi taklit ettiği ve ne yapıldığı. Ortak neden: çekirdeğin eski doğrulayıcısı bir deyimi reddederdi, ön deneme C'nin iletisini/konumunu "iyileştirirdi". Doğrulayıcı kalktığı için (`statement_not_prepared`) çekirdekten çıkan hata yalnız "not ported: ..." ve C'nin kendi hazırlık hatalarıdır; iyileştirme dalları ulaşılamazdı.
+| Yer | Taklit ettiği | Karar |
+|---|---|---|
+| `refine_prepare_error` (7 `c_prepare_diagnostic` çağrısı: row value misused, BY term out of range, misuse of aggregate, unknown database, ALTER ADD CHECK konumu, `create_name`/`view_upsert` yeniden hazırlığı) | C'nin ileti ve konumu; ileti eşleşmesi çekirdeğin eski iletilerine bağlıydı | silindi (kimlik işlemiydi) |
+| `prepare_name_error_offset`, `returning_qualified_column_offset`, `vdbe_host::scalar_when_row_subquery_error` | aynı | silindi |
+| `c_rejects_aggregate_order_by` | sqlite3ExprCodeTarget TK_AGG_FUNCTION "misuse of aggregate" | silindi; hata deyimin tek hazırlığından gelir |
+| `apply_select_column_names` yedeği | generateColumnNames | silindi; program zaten `c_machine` |
+| `Statement::column_decltype` yedeği + AST ile tür çıkarımı (~150 satır) | generateColumnTypes | silindi; yalnız programın `COLNAME_DECLTYPE`ı |
+| `prepare_constant_pragma` "unknown database" | sqlite3TwoPartName | yedek silindi; ilk hazırlığın hatası kullanılır |
+| `check_create_generated_column_errors` (`c_prepare_quiet`) | CREATE TABLE'ın C hatası (generated column, CHECK parametre/alt sorgu) | silindi; `c_write_of` aynı hatayı deyimin tek hazırlığından verir |
+| `prepare_integer_collation_select` (ikinci `c_prepare_quiet`) | sabit tamsayı SELECT'in COLLATE ile "veri yok" yolu | silindi |
+| `read_machine_program` quick_check(x) dalı | ikinci hazırlık | `precompiled` (ilk hazırlık) kullanılır |
+| `c_integrity_check_collation_error` | pragma.c integrity_check: `sqlite3OpenTableAndIndices` -> `sqlite3KeyInfoOfIndex` -> `sqlite3LocateCollSeq` | silindi; hazırlığın kendisi verir |
+`c_prepare_diagnostic`, `c_prepare_shared`, `PrepInner::Shared`, `without_authorizer` ve `ast_walk` modülü ölü kaldı, silindi. Yeni ön deneme eklenmedi.
+
+### `PRAGMA integrity_check` G/Ç (C 25, port 21 -> 25)
+Neden pragma yolunun "işlemi önceden açması" değildi: `compile_in_session`ın `c_integrity_check_collation_error` ön denemesi `ensure_schemas_loaded_for_prepare`ı C'nin hazırlığından ÖNCE çağırıyor, çekirdeğin eski şema yükleyicisi sqlite_stat1'i şema satırlarıyla aynı işlemde okuyordu (C: ayrı işlem, prepare.c:392 / :411). Ön deneme silinince hazırlıktaki `c_read_schema_rows` bölünmüş işlemleri kurdu. Ölçüm: `PRAGMA integrity_check`, `quick_check`, `integrity_check(t1)`, `integrity_check(5)`, `main.integrity_check` hepsi C ile aynı (25/25/15/25/25 echo'lu; 17 echo'suz, strace izi aynı sırada).
+Yan etki: corruptL-14.1. C'nin hazırlığı başarılı (`extra_schema_checks 0`); çekirdeğin eski yükleyicisi (`ensure_schemas_loaded_for_prepare`) `DBFLAG_EncodingFixed` C'nin yüklemesinde kurulduktan sonra aynı şemayı yeniden yükleyip kodlama denetimini ikinci kez yapıyordu ("attached databases must use the same text encoding"; C yalnız bir kez, prepare.c:327-345). Denetim, C'nin kendi `sqlite3InitOne`ının zaten yüklediği şema için (`DbSlot.c_loaded`) çekirdek yükleyicisinde atlanır. Bir deneme (kontrol pragmaları için ikinci yüklemeyi atlamak) fazladan okuma işlemi doğurdu (nl5: integrity_check 3 xLock çifti), bırakıldı. Kilit günlükleri: nl3 0, nl5 0, nl7 14 satır fark.
+
+### Yapılmayanlar
+- Paylaşımlı önbellekte şema `BtShared`a ait (shared8, C 10/10, port 5/10): ölçülmedi/uygulanmadı. Port'ta iki ayrı şema yapısı bağlantıya ait: C'nin nesneleri (`DatabaseSet.c_schema_cache`, arenalar `Parse`a taşınır) ve çekirdeğin eski kataloğu (`DbSlot.schema`). Paylaşım için ikisinin de bağlantılar arası paylaşılan, `Arc` altında bir yapıya (BtShared'da) taşınması ve taşıma (move) modelinin kilitlere dönüşmesi gerekir; arena erişimcileri `&Table` döndürdüğü için (bkz. §9) tasarım kararı gerektirir.
+- Bağlantının açık deyim listesi (`sqlite3_next_stmt`, stmt vtab): yapılmadı.

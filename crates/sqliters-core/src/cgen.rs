@@ -1165,20 +1165,6 @@ pub(crate) fn take_c_temp_opened() -> bool {
 }
 
 thread_local! {
-    /// [`without_authorizer`] is running
-    static C_NO_AUTHORIZER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Run `f` with generator runs that do not call the connection's authorizer (a measurement
-/// that is not a statement of the application).
-pub(crate) fn without_authorizer<T>(f: impl FnOnce() -> T) -> T {
-    let prev = C_NO_AUTHORIZER.with(|c| c.replace(true));
-    let r = f();
-    C_NO_AUTHORIZER.with(|c| c.set(prev));
-    r
-}
-
-thread_local! {
     /// Tables whose row estimate a generator prepare found C's CREATE INDEX raising (see
     /// [`take_c_rowest_clamped`]).
     static C_ROWEST: std::cell::RefCell<Vec<(usize, String)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1364,11 +1350,6 @@ pub(crate) fn prepared_use(result: PrepareResult, reads_schema: bool, schema_loa
         reads_schema, btree_mask, is_reader, var_rep, prepared: std::cell::RefCell::new(Some(result)), schema_loaded,
         file_control: None, prepared_first: true,
     }
-}
-
-/// Probe the current schema without running optimizer callbacks or publishing prepare effects.
-pub(crate) fn c_prepare_diagnostic(inner: &ConnectionInner, sql: &str) -> PrepareResult {
-    c_prepare_shared(inner, sql, &inner.functions)
 }
 
 /// `sqlite3_prepare()` of a statement that a running statement runs on the same connection
@@ -1688,32 +1669,9 @@ pub(crate) fn c_apply_schema_event(
     }
 }
 
-/// A prepare that only sees the connection (`&ConnectionInner`): no effect of the prepare is
-/// published and the authorizer is not asked. The schema it needs is the kept rows or, for a
-/// connection whose rows were not read, the old catalog's.
-fn c_prepare_shared(
-    inner: &ConnectionInner,
-    sql: &str,
-    functions: &FunctionRegistry,
-) -> PrepareResult {
-    let effects = take_c_pragma_effects();
-    let temp = take_c_temp_opened();
-    let rowest = take_c_rowest_clamped();
-    let quiet = C_QUIET.with(|c| c.replace(true));
-    let (result, _, _, _) = without_authorizer(|| c_prepare_impl(
-        PrepInner::Shared(inner, functions), sql, PrepareBindings::Unbound, true,
-    ));
-    C_QUIET.with(|c| c.set(quiet));
-    C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
-    C_TEMP_OPENED.with(|c| c.set(temp));
-    C_ROWEST.with(|c| *c.borrow_mut() = rowest);
-    result
-}
-
 /// The connection a prepare runs on: read only, or owned (`&mut`) so that the callbacks of the
 /// prepare can be lent it.
 enum PrepInner<'x> {
-    Shared(&'x ConnectionInner, &'x FunctionRegistry),
     Lent(&'x mut ConnectionInner),
 }
 
@@ -1726,10 +1684,9 @@ fn c_prepare_impl(
     #[cfg(feature = "test-diagnostics")]
     sqliters_types::test_diagnostics::new_codegen_log_pass();
     let interrupted = matches!(&inner, PrepInner::Lent(i) if i.shared_weak.upgrade().is_some_and(|shared| i.default_interrupt_pending(&shared)));
-    let use_auth = !C_NO_AUTHORIZER.with(std::cell::Cell::get);
+    let use_auth = true;
     let (busy_timeout, wal_autocheckpoint, default_locking_mode) = {
         let i: &ConnectionInner = match &inner {
-            PrepInner::Shared(i, _) => i,
             PrepInner::Lent(i) => i,
         };
         (
@@ -1739,16 +1696,6 @@ fn c_prepare_impl(
         )
     };
     let (src, read_only) = match inner {
-        PrepInner::Shared(inner, functions) => (
-            Source::Refs {
-                authorizer: use_auth.then_some(&inner.authorizer),
-                progress: Some(&inner.progress),
-                functions,
-                collations: &inner.collations,
-                db_set: &inner.db_set,
-            },
-            Some(inner),
-        ),
         PrepInner::Lent(inner) => (Source::Lent { inner: std::cell::RefCell::new(inner), use_auth }, None),
     };
     let host = CgenHost {
