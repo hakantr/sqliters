@@ -1554,3 +1554,19 @@ Dal `paylasim`, başlangıç `9d72a9ce`. Scratch `/tmp/claude-1000/s/09025413324
 - G/Ç sayıları: CREATE TABLE sonrası SELECT sqlite_master: C 8 / k8 4 / şimdi 8. misc7-12: C 22 / k8 10 / şimdi 22.
 - Açık: ioerr hâlâ C'den farklı yinelemelerle koşuyor (yinelemeler `ioerr-N.M`: 1.88-91 ve 6.10-53 ve 10.38-42 C'de var, port'ta yok; 2.180-181, 5.45-48, 12.36-38, 16.41-50 port'ta var, C'de yok). Kaynağı belirlenmedi; sıradaki iş: ioerr-6 (db2 ile cache_size) ve ioerr-16'nın deyim başına G/Ç sayıları (zz_cnt yöntemi).
 - Test beklentisi değişmedi. Silinen ön denetimler: bkz. c3aa9d01 mesajı (~430 satır).
+
+# 41. tur (R87: nested prepare schema sharing)
+
+Dal `paylasim`, başlangıç `56afef91`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r87/` (ikililer `bin0` taban, `bin2` son; koşu `r87-b`, liste `hed.lst` 419 dosya). Tasarım: `docs/tasarim/schema-tek.md` bölüm 13.
+
+## Yapılanlar
+- `bebadcba`: iç içe hazırlık dış hazırlığın şema nesnelerini görür (`Parse::with_schema_lent`, `lend_schema_out/back`, `DatabaseSet.c_schema_lent`); üç engel çözüldü (bölüm 13). xConnect, xBestIndex (geri çağrılarla), xFindFunction ödünç veriyor. Silinen yamalar: R83 `ensure_vtab_connected_found`, `c_prepare_while_interrupted` + `deferred_vtab_connect` (kesinti `Host::prepare_interrupt_pending` ile).
+- `30336632`: sqlite_stat1 ayrı okuma işleminde (prepare.c:392/411, analyze.c:1979). ANALYZE'lı veritabanında taze bağlantı hazırlığı C ile aynı G/Ç.
+- `f261f397`: belge.
+
+## Kalan
+1. `Source::Refs` silinemez (yürütme sırasında `&ConnectionInner`; şema paylaşımından bağımsız).
+2. `authorize`/`progress` geri çağrılarında iç hazırlık ödünç görmez.
+3. `PRAGMA integrity_check` G/Ç C 25, port 21: pragma yolu işlemi önceden açıyor (`check_pragma_runs_once`).
+4. `grew` yolu (iç hazırlık şemayı büyütürse dış nesneleri bırakmaz) hiçbir senaryoda tetiklenmedi, testi yok.
+5. cargo: `-p sqliters --tests` k9 listesine göre yeni ad: `c_reference_3_54_1_and_phase1_3_manifest`, `phase6_gate_1_...manifest_audit`, `phase7_gate_1_...manifest_audit`, `test_gate2_1_...manifest` (shared_cache/incr_vacuum bildirimi, R84 kaynaklı görünüyor; bu turun değil).
