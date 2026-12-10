@@ -204,3 +204,51 @@ C'de xConnect/xBestIndex içindeki her `sqlite3_prepare/step/finalize` kendi iş
 
 ### İç içe hazırlıkta şema paylaşımı: çözümleme (yapılmadı)
 Kalan `Source::Refs` kullanıcıları (`prepare_nested`, `c_prepare_shared`, `c_prepare_while_interrupted`) çalışan bir deyimin içinden hazırlar ve dış `Parse` yokken şemayı `db_set.c_schema_cache`ten alır; sorun yalnız dış `Parse`ın şemayı tuttuğu durumda (vtab xConnect/`LentSql` hazırlıkları, kesilmiş hazırlık). Üç engel (§9) hâlâ geçerli: (1) iç `release_schema_cache` şema yüklü değilse nesneleri bırakır, (2) iç `adopt` `vtab`/`view_busy`/`n_tab_ref` sıfırlar, (3) iç deyim şemayı değiştirirse dış `schema_arena_lens` kayar. Önerilen sıra: `Parse`a "ödünç alınmış önbellek" bayrağı (iç adopt dış önbelleği `Rc`-benzeri değil, `SchemaCache`i bağlantıya geri verip dönüşte alan bir `with_shared_cache` ile); önce (1)+(2), sonra (3).
+
+## 13. Uygulama durumu (41. tur, R87)
+
+### C'nin kuralı ve port'un karşılığı
+C'de `db->aDb[i].pSchema` bağlantının tek nesnesidir: hazırlık içinden başlayan `sqlite3_prepare` (vtab.c:698 `sqlite3VtabCallConnect` -> xConnect, where.c:1775 `vtabBestIndex` -> xBestIndex, vtab.c:1241 xFindFunction) dış `sqlite3RunParser`ın kullandığı tabloları olduğu gibi görür; şemayı yeniden yüklemez. Port'ta nesneler dış `Parse`ın arenalarındadır (§9). Çözüm "ödünç verme": `Parse::with_schema_lent` (`lend_schema_out` + `lend_schema_back`) arenaları çağrı süresince `DatabaseSet.c_schema_lent`e koyar; iç `adopt_schema_cache` önce oradan alır, iç `release_schema_cache` oraya geri koyar.
+
+### Üç engelin çözümü
+1. **İç `release` dış arenaları bırakıyordu** (şema yüklü değilse `None` bırakılıyordu): ödünç alınmış nesneler (`Parse.schema_lent_in`) yüklü olsun olmasın, her koşulda geri verilir; `sqlite3_init_check`in `schema_cache_key=None` yolu da buna dokunmaz.
+2. **İç `adopt` `vtab`/`view_busy`/`n_tab_ref` ve `a_schema` konum denetimini sıfırlıyordu**: ödünç nesnelerde yapılmaz (ödünç veren konumu kendisi denetledi; tablo durumu dış hazırlığın yarım işidir).
+3. **İç deyim şemayı büyütürse (yükleme, OP_ParseSchema olayı) dış `schema_arena_lens` kayar**: dış nesneler ve iç şema nesneleri arenada iç içe geçer, ayrılamaz. `SchemaCache.grew` iç çalışmanın `schema_arena_lens`inin adopt andakinden farklı bittiğini taşır; dış hazırlık o durumda nesnelerini kendinden sonrasına bırakmaz (C'de karşılığı yok; sonraki hazırlık yeniden yükler). Bu tur ölçülen hiçbir senaryoda tetiklenmedi.
+xBestIndex'in dış hazırlığa geri çağrıları (`sqlite3_vtab_rhs_value`, `sqlite3_vtab_collation`) `HiddenCalls` içinde arenaları o an geri alıp tekrar verir.
+
+### Envanter: hazırlık içinden iç içe hazırlık ya da şema araması
+| Yer (port) | C karşılığı | Durum |
+|---|---|---|
+| `vtab_call_constructor` -> `Host::vtab_connect` -> `connect_vtab_misses` -> xConnect | vtab.c:559 `vtabCallConstructor`, :698 `sqlite3VtabCallConnect`, :1302 `sqlite3VtabEponymousTableInit` | ödünç veriyor |
+| `vtab_best_index` -> xBestIndex (echo: `SELECT count(*) FROM %Q`) | where.c:1775 | ödünç veriyor; geri çağrılar arenaları geri alıyor |
+| `call_vtab_find_scalar` -> xFindFunction | vtab.c:1241 `sqlite3VtabOverloadFunction` | ödünç veriyor |
+| `sqlite3_declare_vtab` | vtab.c:`sqlite3_declare_vtab` (aynı `Parse` içinde `sParse`) | dış `Parse`ı kullanıyor, iç hazırlık yok |
+| `ensure_vtab_connected` -> `c_find_table` (xConnect içinde, `sqlite3FindTable`) | vtab.c:698 pTab'ı verir | artık ödünç şemayı görüyor; R83'ün `ensure_vtab_connected_found` yolu silindi |
+| `prepare_nested` (OP_SqlExec, modül deyimi, ALTER/VACUUM `execSql`, `run_alter_function`) | vdbe.c OP_SqlExec, alter.c `renameEditSql`, vacuum.c | **çalışma anı**, dış `Parse` yok: `c_schema_cache`ten alıyor (zaten paylaşımlı) |
+| `sqlite3AnalysisLoad` | prepare.c:411, analyze.c:1979 | aynı `Parse` içinde; C'de ayrı okuma işlemi (aşağıda) |
+| `c_prepare_diagnostic` (lib.rs, 12 yer) | yok | hazırlık dışı ön deneme (kendi `Parse`ı); C'de karşılığı yok, bu tur kapsamı dışı |
+| `authorize` / `progress_invoke` geri çağrıları | auth.c, util.c | **ödünç verilmiyor**: bu geri çağrılarda kullanıcı SQL hazırlarsa iç hazırlık yeniden yükler (C paylaşır). Her sütun okumasında ödünç verme maliyeti ve kullanım yok. |
+
+### Silinen yamalar
+- `ensure_vtab_connected_found` ve `connect_vtab_misses`in `found` parametresi, `VirtualTableRef` taşıması (R83, `5510116d` geri alındı): -37/+12 satır (`vtab.rs`), `lib.rs`/`cgen.rs`te kapanış.
+- `c_prepare_while_interrupted`, `CgenHost.deferred_vtab_connect`, `prepare_program_in_session`teki kesinti ön hazırlığı (prob): `cgen.rs` -50, `lib.rs` -20. Kesinti artık `Host::prepare_interrupt_pending` ile bağlantının bayrağını okur (tokenize.c:616: her belirteçte `AtomicLoad(&db->u1.isInterrupted)`); boş/yorum deyimi için (`Stmt` yok) üreteci çağırır.
+- **`Source::Refs` silinemedi.** Çalışan bir deyimin içinden hazırlayanlar (`prepare_nested`, `run_alter_function`, `prepare_nested_pragma_program_with`, `c_prepare_diagnostic`) `&ConnectionInner` ister ve yürütme sırasında bağlantı `&mut` verilemez; bu şema paylaşımıyla ilgisiz bir ödünç (borrow) sorunudur. Şema paylaşımı yalnız dış `Parse` tutuyorken gerekliydi (`Source::Lent` tarafı); `Refs` kullanıcılarının dış `Parse`ı yoktu.
+
+### sqlite_stat1 ayrı işlemde (R85'in kalan 3. maddesi)
+prepare.c:392 şema tablosunu `sqlite3_exec` ile okur, deyim halt'ında işlem biter (vdbeaux.c `sqlite3VdbeHalt`, başka etkin deyim yoksa); prepare.c:411 `sqlite3AnalysisLoad` -> analyze.c:1979 sqlite_stat1'i ayrı `sqlite3_exec` ile, yeni bir okuma işleminde okur. Port tek işlemde okuyordu: ANALYZE verisi olan bir veritabanında taze bağlantıda `SELECT` hazırlığı C'den 4 G/Ç eksikti. Düzeltme `c_read_schema_rows`ta (iş yoksa ve kullanıcı işlemi açık değilse bölünür).
+
+### G/Ç kanıtı
+`sqlite_io_error_pending` sayısı, taze bağlantıda ilk deyim (ANALYZE'lı veritabanı, echo sanal tablosu, görünüm, eponim `pragma_table_info`):
+| deyim | C | k10 (taban) | R87 |
+|---|---|---|---|
+| prepare+step+finalize `SELECT * FROM e1` (echo, ANALYZE'sız) | 21 | 21 | 21 |
+| `db eval {SELECT * FROM e1}` | 27 | 23 | 27 |
+| `db eval {SELECT * FROM v1}` (görünüm -> echo) | 27 | 23 | 27 |
+| `db eval {SELECT * FROM pragma_table_info('t1')}` | 13 | 9 | 13 |
+| `db eval {SELECT * FROM t1}` | 14 | 10 | 14 |
+| `ALTER TABLE .. RENAME TO` / `ADD COLUMN` / `RENAME COLUMN` | 25 | 21 | 25 |
+| `VACUUM` | 45 | 45 | 45 |
+| `INSERT INTO t3` (tetikleyicili) | 35 | 31 | 35 |
+| `ANALYZE` / `DROP TABLE e1` / `CREATE VIRTUAL TABLE e2` | 32 / 33 / 25 | 28 / 29 / 21 | 32 / 33 / 25 |
+| `PRAGMA integrity_check` | 25 | 21 | 21 (kalan: pragma yolu işlemi önceden açıyor, `opened=false`) |
+Önceki 4 eksik, tamamen sqlite_stat1'in tek işlemde okunmasındandı (echo senaryosunda iç içe yeniden yükleme G/Ç doğurmuyordu; çünkü iç yükleme tutulan satırlardan okurdu). Paylaşımın kendisinin kanıtı: iç içe `Parse` artık yeniden yükleme yapmıyor (`adopt` ödünç nesneleri `loaded=[true,true]` ile alıyor) ve xBestIndex içinde yükleme yoktu; paylaşım eksik kalan bir ilk denemede (xBestIndex ödünç vermeden) echo `SELECT` +4 G/Ç yaptı.
