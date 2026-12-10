@@ -725,3 +725,23 @@ Bulgular, düzeltilmedi (kök biliniyor):
 Doğrulama: bkz. aşağıdaki "R92 sonu".
 
 R92 sonu: koşu r92-c (168 dosya: R91 listesi + malloc*/crash*/journal*/*ioerr*, ikili target/koord/r92/bin/c). C'ye, d31'e, k9'a ve r91-b'ye göre başarısız alt testi artan dosya yok (kalanlar önceden bilinen: dbstatus 6, shared8 5, sharedA 1, shared_err 4; r91-b ile aynı). Bellek dışı ad farkları r91-b -> r92-c: ioerr 33 -> 27, pagerfault 64 -> 55 (pagerfault-11 kapandı), ioerr2 51, walfault 13, dbpagefault/sysfault/ioerr3-6 0. nl3 0, nl5 0, nl7 14 satır. cargo test (pager/btree/vfs/tcltest ve trunk_denetim) geçti. Kalan işler: yukarıdaki 1-5 bulgular; sharedA-2.4 yapılmadı.
+
+## Tur 15 (R94, WAL -> delete geçişi, Y-63 sayfa önbelleği sırası, VACUUM G/Ç)
+
+Commits (dal trunk-denetim):
+- f3df2f3b pager: Wal nesnesi yokken WAL -> rollback geçişi `sqlite3PagerCloseWal` gibi (pager.c:7780-7810): yalnız SHARED + xAccess(-wal); EXCLUSIVE yok, sayfa 1 önbellekte kalır, `sqlite3BtreeSetVersion` normal yazma işlemi açar. pagerfault-17a gövdesi C 37 / Rust 38 -> 37.
+- 0e21b3ef btree/pager (Y-63): `incrVacuumStep` pLastPg'yi allocate'ten önce alır ve tutar (btree.c:4113-4147); `relocatePage`'in `sqlite3PagerMovepage` kısmı temiz sayfayı günlüğe yazmaz (pager.c:7283-7313, `Pager::movepage_prepare`); `ptrmapPut` PagerGet/Unref yapar (btree.c:1106,1136; Unref kirli sayfayı kirli listenin başına taşır, cache_size=10'da taşan sayfayı belirler). ioerr-16 gövdesi C 39 / Rust 49 -> 39.
+- e64475d9 `OP_RowCell` kaynak taşma sayfalarını önbellekten okur (btree.c:9893; `bc_transfer_payload`), doğrudan okuma yok. ioerr-2 (VACUUM) gövdesi C 178 / Rust 180 -> 178.
+- e00d1f3f pager: `sqlite3BtreeSetVersion` başarısız olursa eski günlük kipi geri konur (vdbe.c:8466-8476). Wal nesnesi yokken BUSY artık page-one yazımından geliyor; walmode-4.10/4.17/4.18 bunsuz düşüyordu.
+- (son) btree: pLastPg'yi erken tutma yalnız `PRAGMA incremental_vacuum` adımında; `autoVacuumCommit`'te (bCommit) ioerr2-7 gövdesi C 405 / Rust 407 oluyordu.
+
+Ölçüm düzeneği: scratch target/koord/r94/ (cnt*.test, tr.sh + ev2.py: strace'ten sayfa düzeyinde olay listesi; ZZMARK ile gövde ayrımı; cmp.py ad karşılaştırması; nl/ ve bin/{a..e}).
+
+Bulgular:
+- walfault-15 (C 16, Rust 14): bağlam etkisi bellek sınıfından. Aynı dosya yalnız `-faults {ioerr-persistent}` ile (tüm bloklar) C = Rust = 14; C'de önceki herhangi bir bloğu çıkarmak 16 -> 14 yapıyor. Neden: testfixture'da sqlite3_randomness sıfırdan tohumlu, oom sınıfı yinelemeleri (C 64, Rust 7: bellek-sayi) PRNG'yi farklı ilerletiyor; `randomblob(1500)` indeks anahtarı sırası ve G/Ç sayısı değişiyor. G/Ç kararı farkı değil.
+- ioerr-2: kök OP_RowCell'in doğrudan taşma okuması idi (C'nin TransferRow'u PagerGet kullanır). Kalan: hedef taşma sayfası tahsisi kaynak okumalarıyla iç içe değil (fillInCell sırası), `sqlite3BtreeTransferRow` birebir değil.
+- bCommit'te sqlite3PagerMovepage önbellek girdisini yeniden numaralandırır, port bayt kopyalar; autoVacuumCommit için pLastPg erken tutma bu yüzden kapalı. Kalıcı çözüm: Movepage'i pager'da gerçekten yazmak.
+
+Doğrulama (181 dosya hedefli liste, bin d; autovacuum alt kümesi bin e): C'ye, r92-c'ye göre başarısız alt testi artan dosya yok (kalanlar önceden bilinen: dbstatus 6, shared8 5, sharedA 1, shared_err 4). Bellek dışı ad farkı r92-c -> yeni: ioerr 101 -> 24, incrvacuum_ioerr 596 -> 168, btreefault 32 -> 4, pagerfault 234 -> 230, ioerr2 51 = 51, walfault 25 = 25. nl3 0, nl5 0, nl7 14. cargo test (pager/btree/vfs/tcltest + trunk_denetim) hepsi geçti.
+
+Kalan: sharedA-2.4 yapılmadı; ioerr2-4.3 (211-214 iterasyonları C'de var) kapanmadı; vacuum3-ioerr-1.221 bir ad farkı; pagerfault-10a/b, 12a, incrvacuum_ioerr 168 farkı incelenmedi; Movepage portu.
