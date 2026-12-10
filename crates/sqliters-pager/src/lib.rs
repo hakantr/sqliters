@@ -410,10 +410,6 @@ pub struct Pager {
 
     header: DatabaseHeader,
     header_loaded: bool,
-    /// A read transaction has read the header since the pager was opened or
-    /// `invalidate_header_loaded`: C's `lockBtree()` has run, so the journal mode (WAL or not)
-    /// is known and `OP_JournalMode` does not read the file (vdbe.c OP_JournalMode).
-    header_probed_once: bool,
     page_size_fixed: bool,
     /// `Pager.iDataVersion` (`pager.c:669`), the value behind `PRAGMA data_version`: starts at 1
     /// (C resets the cache once while opening) and is incremented wherever C calls
@@ -796,7 +792,7 @@ impl Pager {
             is_memstore: false,
             memstore_vfs: None,
             mem_vfs,
-            mx_pgno: Pgno::MAX,
+            mx_pgno: sqliters_types::limits::SQLITE_MAX_PAGE_COUNT, // pager.c:5140
             db_path,
             journal_path,
             wal_path,
@@ -836,7 +832,6 @@ impl Pager {
             journal_size_limit: -1,
             header: candidate_header,
             header_loaded: false,
-            header_probed_once: false,
             page_size_fixed: false,
             data_version: 1,
             pending_encoding: None,
@@ -3022,14 +3017,6 @@ impl Pager {
     /// idle on a `NamedDisk` database, then applies [`Self::set_journal_mode`] (`OP_JournalMode` semantics).
     pub fn transition_journal_mode(&mut self, mode: JournalMode) -> Result<JournalMode> {
         self.ensure_not_closed()?;
-        if self.state == TransactionState::Open
-            && !self.header_loaded
-            && !self.header_probed_once
-            && !self.has_sql_journal_mode_after_busy()
-            && self.db_kind == DatabaseKind::NamedDisk
-        {
-            let _ = self.ensure_header_loaded()?;
-        }
         self.set_journal_mode(mode)
     }
 
@@ -3696,19 +3683,11 @@ impl Pager {
         self.header_loaded
     }
 
-    /// Whether a read transaction has read the header since the pager was opened (see
-    /// `header_probed_once`).
-    #[inline]
-    pub const fn is_header_probed_once(&self) -> bool {
-        self.header_probed_once
-    }
-
     /// Marks the cached database header as unloaded so the next read/write or pragma
     /// re-reads Page 1 from disk (and attaches WAL if Page 1 now has `write_version = 2`).
     #[inline]
     pub fn invalidate_header_loaded(&mut self) {
         self.header_loaded = false;
-        self.header_probed_once = false;
     }
 
     #[inline]
@@ -3883,14 +3862,7 @@ impl Pager {
     /// Starts a read transaction (`SHARED` lock + two-phase WAL discovery + hot-journal recovery
     /// + authoritative 100-byte header validation).
     pub fn begin_read(&mut self) -> Result<()> {
-        let r = self.begin_read_inner();
-        if r.is_ok() && self.header_loaded {
-            self.header_probed_once = true;
-        }
-        r
-    }
 
-    fn begin_read_inner(&mut self) -> Result<()> {
         self.ensure_open_for_lock_recovery()?;
         if self.state != TransactionState::Open {
             return Ok(());
@@ -4132,6 +4104,7 @@ impl Pager {
                 u64::from(self.db_size) * u64::from(self.header.page_size)
             } else { self.db_file()?.file_size()? };
             self.db_size = file_len.div_ceil(u64::from(self.header.page_size)) as Pgno;
+            self.raise_mx_pgno(self.db_size); // pagerPagecount, pager.c:3391
             self.has_held_shared_lock = true;
             self.reader_snapshot_held = true;
             *snapshot_established = true;
@@ -4309,7 +4282,10 @@ impl Pager {
 
         let previous_extent = self.db_size;
         let wal_pages = self.wal.as_ref().unwrap().db_size();
-        if wal_pages > 0 { self.db_size = wal_pages; }
+        if wal_pages > 0 {
+            self.db_size = wal_pages;
+            self.raise_mx_pgno(wal_pages); // pagerPagecount, pager.c:3391
+        }
         if !changed
             && !self.reset_database
             && self.header_loaded
@@ -4325,6 +4301,7 @@ impl Pager {
         let file_len = if wal_pages == 0 { self.db_file()?.file_size()? } else { 0 };
         if wal_pages == 0 {
             self.db_size = file_len.div_ceil(u64::from(self.header.page_size)) as Pgno;
+            self.raise_mx_pgno(self.db_size); // pagerPagecount, pager.c:3391
         }
         self.reader_snapshot_held = true;
         *snapshot_established = true;
@@ -5449,15 +5426,26 @@ impl Pager {
         set
     }
 
-    /// `sqlite3PagerMaxPageCount`-like setter of `mxPgno` for the duration of a statement of
-    /// the port of C's VDBE (`Pgno::MAX`: no limit).
     /// `pPager->mxPgno`
     pub const fn mx_pgno(&self) -> Pgno {
         self.mx_pgno
     }
 
-    pub fn set_mx_pgno(&mut self, mx: Pgno) {
-        self.mx_pgno = mx;
+    /// `sqlite3PagerMaxPageCount()` (pager.c:3929-3939): "if( mxPage>0 ){ pPager->mxPgno =
+    /// mxPage; } return pPager->mxPgno;". The limit lives and stays in the pager.
+    pub fn max_page_count(&mut self, mx_page: Pgno) -> Pgno {
+        if mx_page > 0 {
+            self.mx_pgno = mx_page;
+        }
+        self.mx_pgno
+    }
+
+    /// pager.c:2990 (`pager_playback`: "if( pPager->mxPgno<mxPg ) pPager->mxPgno = mxPg") and
+    /// pager.c:3391 (`pagerPagecount`: "if( nPage>pPager->mxPgno ) pPager->mxPgno = nPage").
+    fn raise_mx_pgno(&mut self, n_page: Pgno) {
+        if self.mx_pgno < n_page {
+            self.mx_pgno = n_page;
+        }
     }
 
     /// Appends a brand-new zeroed page at the end of the database file, skipping the runtime
@@ -7067,6 +7055,7 @@ impl Pager {
                     self.page_count = orig_count;
                     // pager_playback(): "pPager->dbSize = mxPg" (the size in the journal header)
                     self.db_size = orig_count;
+                    self.raise_mx_pgno(orig_count); // pager.c:2990
                     self.header = self.tx_orig_header.clone();
                 } else {
                 }
