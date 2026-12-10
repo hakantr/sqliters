@@ -8541,6 +8541,9 @@ pub struct Statement {
     /// `EXPLAIN <stmt>` only: the program C's code generator builds for the statement, when
     /// the port of the generator supports it (its listing is what `EXPLAIN` returns).
     c_explain: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
+    /// `Vdbe.haveEqpOps` (vdbeapi.c sqlite3_stmt_explain): the program was generated for EXPLAIN
+    /// QUERY PLAN, so it holds the OP_Explain opcodes that mode 1 then lists as well.
+    c_have_eqp_ops: bool,
     /// Diagnostic switch `SQLITERS_VDBE_EXEC` only (see `vdbe_host.rs`): the program the port
     /// of C's virtual machine runs for this statement instead of the core's executor.
     c_machine: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
@@ -10834,6 +10837,17 @@ impl Statement {
                 new.param_ptr[i] = self.param_ptr[i].clone();
             }
         }
+        // vdbeapi.c:2159-2172: "v->nMem>=10 && (eMode!=2 || v->haveEqpOps)": no reprepare, the
+        // program that holds the OP_Explain opcodes is listed in the other mode as it is;
+        // otherwise "v->haveEqpOps = eMode==2"
+        let reuse = e_mode != 0 && self.c_have_eqp_ops;
+        if reuse && let (Some(old), Some(slot)) = (self.c_explain.as_ref(), new.c_explain.as_mut()) {
+            let mut program = (**old).clone();
+            program.explain = e_mode as u8;
+            program.n_res_column = (12 - 4 * e_mode) as u16;
+            *slot = Arc::new(program);
+        }
+        new.c_have_eqp_ops = if reuse { true } else { e_mode == 2 };
         drop(std::mem::replace(self, new));
         0
     }
@@ -12016,6 +12030,7 @@ impl Statement {
             compiled_defer_fks: inner.db_set.c_defer_foreign_keys(),
             category: artifacts.category,
             c_explain,
+            c_have_eqp_ops: false,
             c_machine,
             c_machine_vm: None,
             write_vm_counters: [0; 9],
