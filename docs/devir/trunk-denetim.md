@@ -756,3 +756,24 @@ Kalan:
 - pagerfault-10a/b: tek başına koşunca bütün G/Ç sınıfları C ile aynı (78/314/314); fark pagerfault.test'in önceki bağlamından geliyor, kök bulunmadı.
 - incrvacuum-ioerr-2 gövdesi C 973 / Rust 1008 (cnt18.test): ilk fark artık ilk sayfa taşması (spill) sırası: C 10. sayfayı, Rust 48'i yazıyor; ayrıca Rust journal açılışında fazladan fstat.
 - vacuum3-ioerr-1.221 bakılmadı. TransferRow'un sapma sayımı ayrıca ölçülmedi (vacuum/ioerr-2 = C).
+
+## Tur 17 (R97, önbellek taşması sırası, ioerr2-3, incrvacuum_ioerr)
+
+Commits (dal trunk-denetim, taban 285de3ba):
+- a3d73ed8 btree: `relocatePage` iPtrPage'i önce alır, `modifyPagePointer` sonrası bırakır (btree.c:4040-4054); bırakma kirli sayfayı kirli listenin başına taşır, küçük önbellekte taşan sayfayı belirler.
+- 77d5e00d vdbe: anahtarsız `OP_OpenEphemeral` kök sayfa 1'i kullanır (vdbe.c, `pgnoRoot = SCHEMA_ROOT`); Rust `create_table()` ile kök 2 yaratıyordu.
+- 6d7a2358 core: geçici (ephemeral) veritabanı bağlantının varsayılan sayfa boyutunu alır (Rust 4096 alıyordu, C testfixture 1024); bu yüzden Rust'ta taşma sayfası ayrılmıyordu.
+- 74b82c9a pager: `allocate_raw_page` yeni sayfayı `dbSize<pgno` koluyla (sıfırla-doldur, okuma yok) alır (pager.c getPageNormal); `bDoTruncate` sonrası fazladan dosya okuması kalktı.
+- a393d2f2 tcltest: simüle okuma hatası gerçek `pread`'den sonra uygulanır (os_unix.c seekAndRead).
+- 6f23ae5b pager: WRITER_LOCKED (başarısız `writeJournalHdr`) geri alma yalnız `pager_end_transaction`, günlük okunmaz (pager.c:2519-2543).
+- 436600d8 vfs/tcltest: `unixSync` önce fsync sonucunu (ve simüle hatayı) denetler, dizini sonra açar (`sync_file_only` / `sync_dir_if_pending`); unixWrite'ın SQLITE_DEBUG değişim sayacı okuması gerçek pread.
+
+Sonuçlar: incrvacuum-ioerr-2 gövdesi C 973 / önce 1008 / sonra 973 (cnt18). incrvacuum_ioerr ad farkı 148 -> 0, windowfault 24 -> 0. ioerr2-3: bPersist=0 döngüsünün tamamı (5.x) C ile aynı G/Ç sırası (zzio3.test + seg2.py). Hedefli liste (181 dosya, bin/d): toplam bellek dışı ad farkı 4959 -> 4787; başarısız alt test artışı yok (önceden bilinen: dbstatus 6, shared8 5, sharedA 1, shared_err 4, mallocAll rc=1). cargo test (pager/btree/vfs/tcltest ve trunk_denetim) geçti. nl3 18/18 satır fark 0, nl5 36/36 fark 0, nl7 59/59 fark 14.
+
+Bulgular, düzeltilmedi:
+- tempfault (172) ve büyük olasılıkla pagerfault-10a/b bağlam etkisi: aynı C testfixture'ı, yalnız `randomblob` ile PRNG durumunu değiştirince tempfault 2.1 gövdesinin sayılan G/Ç sayısı 507 ile 546 arasında değişiyor (tf22/tf23.test). Veri bağımlı (indeks bölünmeleri); Rust ile C'nin PRNG tüketimi (geçici dosya adı, oom yinelemeleri) farklı olduğu sürece ad sayıları farklı kalır. G/Ç kararı farkı değil; sapma sınıfı kararı kullanıcıya ait.
+- ioerr2-3 6.208 (bPersist=1): strace sırası ayrılıyor (C `R journal 4@8` okuyor, Rust yok); aynı gövdenin z5.test yeniden üretiminde sayılan işlem türü dizisi C ile aynı (208/208), yani durum bağımlı; bulunamadı.
+- Gerçek ama sayılmayan sistem çağrıları: Rust journal açılışında 2. fstat (OsVfs::open `file.metadata()` ve bir tane daha) ve açılıştan önce 2 `stat(journal)`, `stat(/tmp)` ve `stat(dizin)` (database_is_unmoved yolu); C'de yok. Hata enjeksiyonu sayılarını etkilemiyor.
+- pagerfault 233, vacuum3-ioerr-1.221 bakılmadı.
+
+Ölçüm düzeneği: scratch target/koord/r97/ (cnt18.test, z18.test + cmpev2.py + g*.cmd: gdb ile C pcache olay izi; gate97.py; cmpg.py: fcntl/stat dahil strace karşılaştırması; trs.sh/trg.sh/seg2.py; z4/z5.test: sayılan işlem dökümü).
