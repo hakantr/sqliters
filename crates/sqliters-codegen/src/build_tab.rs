@@ -2310,7 +2310,6 @@ fn sqlite3_init_one(p: &mut Parse, i_db: usize) {
 }
 
 fn init_one(p: &mut Parse, i_db: usize) {
-    p.schema_loaded_here = true;
     // (which schema of the database this load makes, SchemaCache)
     if p.a_schema.len() <= i_db {
         p.a_schema.resize_with(i_db + 1, SchemaState::default);
@@ -2375,6 +2374,11 @@ fn init_one(p: &mut Parse, i_db: usize) {
     // rows were read from is the loaded schema's
     if let Some(cookie) = host.load_schema_cookie(i_db) {
         p.db.a_db[i_db].schema_cookie = cookie;
+    }
+    // prepare.c:339-342 "pDb->pSchema->file_format = (u8)meta[BTREE_FILE_FORMAT-1]; if( file_format==0 )
+    // file_format = 1": the index sort orders of the rows below depend on it (build.c, sortOrderMask)
+    if let Some(format) = host.load_file_format(i_db) {
+        p.db.a_db[i_db].file_format = format.max(1);
     }
     if i_db == 0 && !p.db.encoding_fixed
         && let Some(enc) = host.load_text_encoding(0)
