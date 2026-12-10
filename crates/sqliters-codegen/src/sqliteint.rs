@@ -1314,6 +1314,9 @@ pub trait Host {
     /// (`sqlite3InitOne()` reads it into `Schema.schema_cookie`); `None`: the connection's own
     /// value stands.
     fn load_schema_cookie(&self, _i_db: usize) -> Option<i32> { None }
+    /// prepare.c:331-340: the file format of the database the schema rows were read from
+    /// (`meta[BTREE_FILE_FORMAT-1]`, 0 reads as 1), when the host read them itself.
+    fn load_file_format(&self, _i_db: usize) -> Option<u8> { None }
     /// `sqlite3InitOne()` (prepare.c:331-345): the main database's recorded text encoding becomes
     /// `ENC(db)` while the encoding is not fixed yet; `None`: it stays.
     fn load_text_encoding(&self, _i_db: usize) -> Option<u8> { None }

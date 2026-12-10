@@ -799,6 +799,13 @@ impl Host for CgenHost<'_> {
         Some(bt.pager().header().schema_cookie as i32)
     }
 
+    fn load_file_format(&self, i_db: usize) -> Option<u8> {
+        let Source::Lent { inner, .. } = &self.src else { return None };
+        let inner = inner.borrow();
+        let bt = inner.db_set.slots().get(i_db)?.btree.as_ref()?;
+        Some(bt.pager().header().schema_format as u8)
+    }
+
     fn note_init_callback(&self) {
         self.callback_ran.set(true);
     }
