@@ -107,3 +107,7 @@ Doğrulanan C satırları: `sqlite3InitOne` prepare.c:220; `SELECT*FROM"%w".%s %
 - Gerçek yüklemede (init_check yok) bir satırın C parse hatası artık `corruptSchema` gibi yüklemeyi başarısız yapar (prepare.c:151-158, 410, 432-445; `SQLITE_NoSchemaError` varsa eskisi gibi hoşgörülü). misc005 testcase 3550 C ile aynı. Bu, adım 6'nın (`init_row_check_name_message`) bir parçasını tamamlar: iletiyi C'nin kendi `sqlite3_prepare` benzeri çalışması üretir; eski yükleyicideki kopya henüz silinmedi.
 - Kalan: SELECT probe (`select_schema_use_of`, lib.rs prepare sürücüsü: 15+ kullanım), eski yükleyici, B listesi (adım 3), core schema.rs (adım 5).
 - walfault-4-ioerr-persistent.29+: şema işlerinden değil, pager rollback'in `readDbPage` hatasını yutmasından (pager.c:2532-2556); dae10dc4 ile kapandı (bkz. `docs/devir/btree-esit.md` 28. tur).
+
+## 8. Uygulama durumu (30. tur)
+- Bir yükleme şema tablosunu ve `sqlite_stat1`i bir okuma işleminde bir kez okur; `LoadRows` ham kayıtları da taşır, eski katalog (`Schema::load_rows(.., pre)`) bu kayıtlardan kurulur (ensure ve ATTACH yolları). Probe satırları tüketmeden okur (`c_peek_schema_rows`); bir prepare'ın yüklemeleri için okunan satırlar prepare bitene kadar tutulur (`c_schema_rows_used`).
+- Kilit çiftleri C ile aynı (testvfs günlüğü, 50 deyim türü). Kalan: probe (`select_schema_use_of`), kalan `load_for_schema` çağrıları, B/C listeleri, `schema.rs`nin silinmesi. Ayrıntı: `docs/devir/btree-esit.md` 30. tur.
