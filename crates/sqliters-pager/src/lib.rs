@@ -4741,14 +4741,11 @@ impl Pager {
 
                 self.journal_off = 0;
                 if let Err(e) = self.write_journal_hdr() {
-                    if self.journal_mode == JournalMode::Delete
-                        && let Some(mut jf) = self.journal_file.take()
-                    {
-                        let _ = jf.close();
-                        if let Some(ref jpath) = self.journal_path {
-                            let _ = self.vfs.delete(jpath, false);
-                        }
-                    }
+                    // pager_open_journal (pager.c:5922-5992): a failed `writeJournalHdr` only
+                    // resets `journalOff`; `jfd` stays open and the file stays on disk. The
+                    // rollback that follows (`sqlite3PagerRollback`, state WRITER_LOCKED ->
+                    // `pager_end_transaction`) closes and deletes it, and its failure is
+                    // `pager_error`.
                     self.journal_off = 0;
                     return Err(e);
                 }
@@ -7043,6 +7040,7 @@ impl Pager {
                             orig_count,
                             true,
                             disk_rollback && !self.pager_no_sync(),
+                            disk_rollback && self.set_super,
                             failed_restore_io.as_deref_mut(),
                         )?;
                         replayed = true;
@@ -7064,7 +7062,7 @@ impl Pager {
                     if !replayed {
                         // (database file untouched, or a memory database: the cached pages
                         // get their original content back from `jfd` all the same)
-                        self.playback_live_main_journal(orig_count, false, false, None)?;
+                        self.playback_live_main_journal(orig_count, false, false, disk_rollback && self.set_super, None)?;
                     }
                     self.page_count = orig_count;
                     // pager_playback(): "pPager->dbSize = mxPg" (the size in the journal header)
@@ -8287,6 +8285,7 @@ impl Pager {
         orig_count: Pgno,
         write_file: bool,
         check_sync: bool,
+        super_read: bool,
         failed_restore_io: Option<&mut bool>,
     ) -> Result<()> {
         // (nothing was journalled: `journal_off == 0`, or the journal was never opened)
@@ -8298,6 +8297,7 @@ impl Pager {
             orig_count,
             write_file,
             check_sync,
+            super_read,
             failed_restore_io,
         );
         self.journal_file = Some(jfile);
@@ -8310,10 +8310,17 @@ impl Pager {
         orig_count: Pgno,
         write_file: bool,
         check_sync: bool,
+        super_read: bool,
         mut failed_restore_io: Option<&mut bool>,
     ) -> Result<()> {
         // pager_playback: "rc = sqlite3OsFileSize(pPager->jfd, &szJ)"
         let jsize = jfd.file_size()?;
+        // pager_playback (pager.c:2920): "rc = readSuperJournal(pPager->jfd, ...)" always runs
+        // (its own file size and the read of the length field at szJ-16; the caller already
+        // did it when it needed the name).
+        if !super_read {
+            super_journal::read_super_journal(jfd, super_journal::SUPER_JOURNAL_MAX_PATH_BYTES)?;
+        }
         let ps = self.tx_orig_header.page_size as usize;
         let rec_size = (4 + ps + 4) as u64;
         let sj_pgno = self.lock_geometry.sj_pgno(self.tx_orig_header.page_size);
@@ -8338,10 +8345,19 @@ impl Pager {
             }
             let n_rec_raw = Self::read_hot_header_word(jfd, off + 8)?;
             let cksum_init = Self::read_hot_header_word(jfd, off + 12)?;
+            // readJournalHdr (pager.c:1677-1679): the third field read is the database size
+            // at the start of the transaction (`pDbSize`).
+            let _db_size = Self::read_hot_header_word(jfd, off + 16)?;
             if off == 0 {
-                // "if( pPager->journalOff==0 )": the sector size of the first header
+                // "if( pPager->journalOff==0 )": the sector size and the page size of the
+                // first header (pager.c:1689-1690, read in this order)
                 let sector = Self::read_hot_header_word(jfd, 20)?;
+                let page_size = Self::read_hot_header_word(jfd, 24)?;
                 if !(32..=MAX_JOURNAL_SECTOR_BYTES).contains(&sector) || !sector.is_power_of_two() {
+                    return Ok(());
+                }
+                // (a page size of zero, written before 3.5.8, means the pager's own)
+                if page_size != 0 && !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() && page_size != 0 {
                     return Ok(());
                 }
                 hdr_sz = u64::from(sector);
