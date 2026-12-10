@@ -362,12 +362,15 @@ impl BtShared {
     /// (`relocatePage`, `btree.c:3974-4046`).
     pub fn relocate_page(
         &mut self,
-        from_pgno: Pgno,
+        held: &mut Pgno,
         e_type: PtrmapType,
         ptr_page: Pgno,
         to_pgno: Pgno,
         is_commit: bool,
     ) -> Result<()> {
+        // `pDbPage->pgno`: the caller's reference is on page `*held`; once the page has moved
+        // it is on `to_pgno` (`pDbPage->pgno = iFreePage`).
+        let from_pgno = *held;
         if from_pgno < 2 || to_pgno < 2 || e_type == PtrmapType::FreePage {
             return Err(crate::corrupt_bkpt(format!(
                 "invalid relocate_page arguments: from={from_pgno}, to={to_pgno}, type={e_type:?}"
@@ -377,16 +380,14 @@ impl BtShared {
             return Ok(());
         }
 
-        if !is_commit {
-            // sqlite3PagerMovepage (pager.c:7283-7313)
-            self.pager.movepage_prepare(from_pgno)?;
+        // `sqlite3PagerMovepage(pPager, pDbPage->pDbPage, iFreePage, isCommit)` (btree.c:4003)
+        let moved = self.pager.movepage(from_pgno, to_pgno, is_commit);
+        // (a failure after the page object was renumbered leaves the reference on `iFreePage`)
+        if moved.is_ok() || self.pager.page_refcount(from_pgno) == 0 {
+            *held = to_pgno;
         }
-
-        let page_bytes = self.pager.read_page_unchecked(from_pgno)?.to_vec();
-        {
-            let dst = self.pager.write_page(to_pgno)?;
-            dst.copy_from_slice(&page_bytes);
-        }
+        moved?;
+        let page_bytes = self.pager.read_page_unchecked(to_pgno)?.to_vec();
 
         match e_type {
             PtrmapType::BtreeNode | PtrmapType::RootPage => {
@@ -485,19 +486,11 @@ impl BtShared {
                 };
                 // `btreeGetPage(pBt, iLastPg, &pLastPg, 0)` (btree.c:4113) comes before the
                 // free page is looked for, and the reference is held until `relocatePage`
-                // is done (btree.c:4147).
-                // TODO(Y-63): with bCommit the same early get/hold costs two I/O more than C in
-                // ioerr2-7 (autoVacuumCommit); the cache residency of the moved page differs
-                // (sqlite3PagerMovepage renumbers the cache entry, the port copies the bytes), so
-                // the early get is limited to the incremental_vacuum case that was verified.
-                let hold_last = !is_commit;
-                if hold_last {
-                    self.pin(i_last_pg)?;
-                }
+                // is done (btree.c:4147). With `sqlite3PagerMovepage` renumbering the cache
+                // entry the reference is on the page's new number by then.
+                self.pin(i_last_pg)?;
+                let mut held = i_last_pg;
                 let res = (|| -> Result<()> {
-                    if hold_last {
-                        self.pager.read_page_unchecked(i_last_pg)?;
-                    }
                     let i_free = loop {
                         let candidate = self.allocate_btree_page(mode)?;
                         // releasePage(pFreePg) (btree.c:4143)
@@ -511,11 +504,9 @@ impl BtShared {
                             "allocated target page {i_free} >= tail page {i_last_pg}"
                         )));
                     }
-                    self.relocate_page(i_last_pg, e_type, ptr_page, i_free, is_commit)
+                    self.relocate_page(&mut held, e_type, ptr_page, i_free, is_commit)
                 })();
-                if hold_last {
-                    self.unpin(i_last_pg);
-                }
+                self.unpin(held);
                 res?;
             }
         }
