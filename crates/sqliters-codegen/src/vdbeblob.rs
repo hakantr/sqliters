@@ -21,6 +21,8 @@ pub struct BlobTarget {
     pub z_name: String,
     /// `pTab->tnum`
     pub tnum: u32,
+    /// `pTab->nCol`
+    pub n_col: usize,
     /// `iCol`
     pub i_col: usize,
     /// `pTab->aCol[iCol].zCnName`
@@ -126,6 +128,7 @@ pub fn sqlite3_blob_open_locate(
         i_db,
         z_name: t.z_name.clone(),
         tnum: t.tnum,
+        n_col: t.a_col.len(),
         i_col: i_col as usize,
         z_col_name: t.a_col[i_col as usize].z_cn_name.clone(),
         pre,
