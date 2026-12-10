@@ -396,6 +396,9 @@ pub struct Pager {
     synchronous_user_set: bool,
     default_wal_synchronous: u8,
     locking_mode: LockingMode,
+    /// The mode last asked for with `set_locking_mode`, even where the pager ignores it
+    /// (memdb pagers are always exclusive here, while C's start in NORMAL mode and take PRAGMA).
+    locking_mode_requested: LockingMode,
     journal_mode: JournalMode,
     // The target is visible while the page-one write belongs to the
     // statement paused at its result row.
@@ -800,6 +803,7 @@ impl Pager {
             default_wal_synchronous: options.default_wal_synchronous.min(3),
             // pager.c:5067,5118: memory, private TEMP and immutable files
             // use tempFile semantics, including exclusiveMode=1.
+            locking_mode_requested: LockingMode::Normal,
             locking_mode: if is_memdb_backing || db_kind == DatabaseKind::PrivateTemporary || options.immutable {
                 LockingMode::Exclusive
             } else { LockingMode::Normal },
@@ -1509,6 +1513,7 @@ impl Pager {
     /// Updates the pager locking mode (`sqlite3PagerLockingMode`, `pager.c:7404-7415`), returning
     /// the resulting active [`LockingMode`].
     pub fn set_locking_mode(&mut self, mode: LockingMode) -> LockingMode {
+        self.locking_mode_requested = mode;
         if self.can_set_locking_mode() {
             self.locking_mode = mode;
         }
@@ -4153,6 +4158,17 @@ impl Pager {
                     && self.db_kind == DatabaseKind::NamedDisk
                     && (disk_hdr.is_wal() || self.journal_mode == JournalMode::Wal)
                 {
+                    self.open_wal_under_shared_lock()?;
+                } else if discover_wal
+                    && disk_hdr.is_wal()
+                    && !self.immutable
+                    && self.locking_mode_requested != LockingMode::Exclusive
+                    && (self.is_memdb_backing || self.mem_vfs)
+                {
+                    // lockBtree (btree.c:3371-3375): a header whose read version is 2 calls
+                    // sqlite3PagerOpenWal(), which fails with SQLITE_CANTOPEN (pager.c:7754,
+                    // sqlite3PagerWalSupported) on a pager whose VFS has no shared memory
+                    // (memdb) unless the locking mode is exclusive (memdb1-810/820).
                     self.open_wal_under_shared_lock()?;
                 } else {
                     let ps = u64::from(disk_hdr.page_size);

@@ -251,3 +251,17 @@ fn constant_or_group_by_after_error() {
     let err = conn.query("SELECT a, nosuchcol FROM t GROUP BY a", &[]).unwrap_err();
     assert_eq!(err.message, "no such column: nosuchcol");
 }
+
+/// recovercorrupt2-4.1, btree.c:3371-3375: a deserialized (memdb) database whose header has read
+/// version 2 reaches sqlite3PagerOpenWal(), which fails with SQLITE_CANTOPEN (pager.c:7754)
+/// because the memdb VFS has no shared memory. The port reported SQLITE_CORRUPT.
+#[test]
+fn memdb_with_wal_header_cannot_open() {
+    let mut page = vec![0u8; 4096];
+    page[..16].copy_from_slice(b"SQLite format 3\0");
+    page[16..32].copy_from_slice(&[0x00, 0x01, 0x01, 0x02, 0x00, 0x40, 0x20, 0x20, 0x01, 0x00, 0xff, 0x00, 0x42, 0x01, 0x10, 0x01]);
+    let conn = Connection::open_in_memory().unwrap();
+    conn.deserialize(&page, false).unwrap();
+    let err = conn.query("SELECT count(*) FROM sqlite_master", &[]).unwrap_err();
+    assert_eq!(err.to_string(), "unable to open database file");
+}
