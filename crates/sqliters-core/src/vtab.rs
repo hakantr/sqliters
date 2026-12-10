@@ -1548,6 +1548,13 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         self.execute_sql_counted(sql, params)
     }
 
+    fn query_sql_staged(&mut self, sql: &str, params: &[Value]) -> Result<Result<Vec<Vec<Value>>>> {
+        // sqlite3_prepare_v2() first: its error carries the nested statement's message
+        let prepared = crate::vdbe_host::module_statement_prepare_check(self.ctx, sql);
+        self.nested(prepared)?;
+        Ok(self.query_sql(sql, params))
+    }
+
     fn query_sql_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<Vec<Vec<Value>>> {
         let _flags = crate::cgen::ModulePrepFlagsScope::enter(prepare_flags);
         self.query_sql(sql, params)

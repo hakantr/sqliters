@@ -1176,8 +1176,8 @@ impl HarnessVfsFile {
                         Ok(r)
                     })
                 }
-                WalShmEvent::Map { region, extend } if simulated => {
-                    let pos = format!("{region} {SHM_CHUNK_SIZE} {}", u8::from(extend));
+                WalShmEvent::Map { region, write_lock } if simulated => {
+                    let pos = format!("{region} {SHM_CHUNK_SIZE} {write_lock}");
                     TestVfsEvent::ShmMap.call(&script, &[&name, &id, &pos]).and_then(|r| {
                         test_vfs_ioerr_fault(&script, TestVfsEvent::ShmMap, ErrorCode::IoErr as i32)?;
                         Ok(r)
@@ -1233,6 +1233,8 @@ impl HarnessVfsFile {
         // operation whose failure is ignored and not a hard hit
         if self.in_normal_write.load(Ordering::Acquire) && offset <= 24 && offset + buf.len() as u64 >= 27 {
             let _ = self.counters.check_io_fault(extended::SQLITE_IOERR_READ, false);
+            #[cfg(unix)]
+            sqliters_vfs::debug_counter_read_syscall();
         }
         // unixWrite (os_unix.c:3703-3711): the write is done first; then
         // "SimulateIOError(( wrote=(-1), amt=1 )); SimulateDiskfullError(( wrote=0, amt=1 ))"
@@ -2083,6 +2085,9 @@ impl SqliteTestHost {
         // unixRandomness), so testfixture's sqlite3_randomness() sequence starts the same in
         // every run; each test file starts from a fresh generator.
         sqliters_vfs::prng::set_zero_entropy(true);
+        // main.mk:1865: the reference testfixture is linked with -DSQLITE_NO_SYNC=1
+        #[cfg(unix)]
+        sqliters_vfs::set_no_sync(true);
         // testfixture is compiled with SQLITE_ENABLE_DBPAGE_VTAB (the reference CLI is not).
         sqliters_core::set_dbpage_vtab_enabled(true);
         // ... and with SQLITE_ENABLE_FTS3 and SQLITE_ENABLE_FTS4 (no PARENTHESIS, no TOKENIZER).
@@ -5686,6 +5691,12 @@ fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tc
     } else if opts.uri && raw_path.starts_with("file:") {
         Some(PathBuf::from(resolve_file_uri_in_cwd(raw_path, &interp.cwd)))
     } else {
+        // unixFullPathname(): "osGetcwd(zPwd, ...)" for a relative name; failure is
+        // SQLITE_CANTOPEN (os_unix.c:7060-7064)
+        #[cfg(unix)]
+        if !raw_path.starts_with('/') && sqliters_vfs::getcwd_fails() {
+            return Err(TclControl::Error(ErrorCode::CantOpen.as_str().to_owned()));
+        }
         Some(interp.resolve_path(raw_path))
     };
     let conn = {
@@ -13912,6 +13923,15 @@ fn cmd_db_status(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclR
         // (sqlite3_db_status reports an int)
         return Ok(format!("0 {} 0", current as i32));
     }
+    if op == "CACHE_USED_SHARED" || number == Some(11) {
+        // test1.c test_db_status: `[list SQLITE_OK cur hi]`
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+        let reset = parse_tcl_bool(reset).map_err(TclControl::Error)?;
+        let (cur, hi) = conn
+            .db_status64(11, reset)
+            .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+        return Ok(format!("0 {} {}", cur as i32, hi as i32));
+    }
     if op != "CACHE_USED" && number != Some(1) && cache_stat.is_none() {
         // test1.c test_db_status: `[list SQLITE_OK cur hi]` for the remaining counters
         // (LOOKASIDE_*, SCHEMA_USED, STMT_USED, ...)
@@ -16118,7 +16138,7 @@ fn api_open_impl(
     let v2_flags = v2.as_ref().map(|(f, _)| *f);
     let uri_enabled = host.borrow().default_uri
         || v2_flags.is_some_and(|f| f.contains(OpenFlags::URI));
-    let (mut opts, vfs, vfs_error) = {
+    let (mut opts, vfs, mut vfs_error) = {
         let mut h = host.borrow_mut();
         h.sqlite_initialized = true;
         // (sqlite3_open with SQLITE_CONFIG_URI: a file: name is a URI, and its vfs= parameter
@@ -16168,6 +16188,16 @@ fn api_open_impl(
     } else {
         Some(interp.resolve_path(&name))
     };
+    // unixFullPathname(): "osGetcwd(zPwd, ...)" for a relative name; failure is SQLITE_CANTOPEN
+    #[cfg(unix)]
+    if vfs_error.is_none()
+        && path.is_some()
+        && !name.starts_with('/')
+        && !name.starts_with("file:")
+        && sqliters_vfs::getcwd_fails()
+    {
+        vfs_error = Some(sqliters_types::SqliteError::new(ErrorCode::CantOpen, ErrorCode::CantOpen.as_str()));
+    }
     let opened = match vfs_error {
         Some(e) => Err(e),
         None => {

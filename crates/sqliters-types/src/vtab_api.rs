@@ -316,6 +316,13 @@ pub trait VTabHostContext {
     fn execute_sql_counted_flags(&mut self, sql: &str, params: &[Value], _prepare_flags: u32) -> Result<usize> {
         self.execute_sql_counted(sql, params)
     }
+    /// A module that prepares a statement and steps it as two separate C calls (`rc =
+    /// sqlite3_prepare_v2(...)` with `sqlite3_errmsg()` on failure, then `sqlite3_step()` /
+    /// `sqlite3_finalize()` whose code alone it keeps): the outer `Err` is the prepare error
+    /// (message of the nested statement), the inner one the step error.
+    fn query_sql_staged(&mut self, sql: &str, params: &[Value]) -> Result<Result<Vec<Vec<Value>>>> {
+        Ok(self.query_sql(sql, params))
+    }
     /// [`VTabHostContext::query_sql`] with `sqlite3_prepare_v3()` flags, see [`Self::execute_sql_flags`].
     fn query_sql_flags(&mut self, sql: &str, params: &[Value], _prepare_flags: u32) -> Result<Vec<Vec<Value>>> {
         self.query_sql(sql, params)

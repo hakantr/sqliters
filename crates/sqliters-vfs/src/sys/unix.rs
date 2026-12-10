@@ -334,7 +334,7 @@ unsafe extern "C" {
 
 /// `robust_open()` (`os_unix.c:830-880`): "Invoke open(). Do so multiple times, until it either
 /// succeeds or fails for some reason other than EINTR."
-pub(crate) fn robust_open(opts: &std::fs::OpenOptions, path: &Path) -> std::io::Result<File> {
+pub(crate) fn robust_open(opts: &std::fs::OpenOptions, path: &Path, has_mode: bool) -> std::io::Result<File> {
     loop {
         // fd = osOpen(z, f|O_CLOEXEC, m2)
         let res = match syscall::fails(Sys::Open) {
@@ -344,9 +344,13 @@ pub(crate) fn robust_open(opts: &std::fs::OpenOptions, path: &Path) -> std::io::
         match res {
             Err(ref e) if e.raw_os_error() == Some(EINTR) => continue,
             Ok(f) => {
-                // robust_open() (os_unix.c:861-868): "if( osFstat(fd, &statbuf)==0 && ..." is
-                // one more fstat() per open (m!=0 for every unixOpen); its failure is ignored.
-                let _ = syscall::fails(Sys::Fstat);
+                // robust_open() (os_unix.c:861-868): "if( m!=0 ){ if( osFstat(fd, &statbuf)==0 &&
+                // ..." is one more fstat() for an open with a creation mode (a journal, WAL,
+                // temp file, `modeof` database or -shm; a plain main database has m==0, as has
+                // a directory); its failure is ignored.
+                if has_mode {
+                    let _ = syscall::fails(Sys::Fstat);
+                }
                 return Ok(f);
             }
             other => return other,
@@ -387,6 +391,18 @@ pub(crate) fn fstat(file: &File) -> std::io::Result<fs::Metadata> {
         Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
         None => file.metadata(),
     }
+}
+
+/// `verifyDbFile()` (os_unix.c:1646): "rc = osFstat(pFile->h, &buf)"; a failure only logs a
+/// warning, but it counts as a system call a test can make fail.
+pub(crate) fn verify_db_file_fstat() {
+    let _ = syscall::fails(Sys::Fstat);
+}
+
+/// An `osFstat()` of an open descriptor whose failure the caller reports: whether a test made
+/// it fail.
+pub(crate) fn verify_db_file_fstat_fails() -> bool {
+    syscall::fails(Sys::Fstat).is_some()
 }
 
 /// Applies a non-blocking POSIX advisory byte-range lock (`F_SETLK`) on `fd`.
@@ -558,8 +574,28 @@ pub(crate) fn ftruncate_fd(fd: RawFd, size: u64, ioerr_code: i32) -> Result<()> 
     }
 }
 
+/// `-DSQLITE_NO_SYNC=1` (main.mk:1865: the reference testfixture is built with it): `full_fsync()`
+/// "is a no-op. But go ahead and call fstat() to validate the file descriptor as we need a
+/// method to provoke a failure during coverage testing" (os_unix.c:3826-3832).
+static NO_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Selects the `SQLITE_NO_SYNC` behaviour of `full_fsync()` for the process (a compile option in C).
+pub fn set_no_sync(on: bool) {
+    NO_SYNC.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `rc = osFstat(fd, &buf)` of `full_fsync()` under `SQLITE_NO_SYNC`.
+fn no_sync_fstat(file: &File) -> std::io::Result<()> {
+    fstat(file).map(|_| ())
+}
+
 /// Flushes `file` to persistent storage (`unixSync` / `full_fsync` in `sqlite/src/os_unix.c`).
 pub(crate) fn sync_fd(file: &File, full: bool, data_only: bool) -> Result<()> {
+    if NO_SYNC.load(std::sync::atomic::Ordering::Relaxed) {
+        return no_sync_fstat(file).map_err(|_| {
+            SqliteError::with_extended(extended::SQLITE_IOERR_FSYNC, ErrorCode::IoErr.as_str())
+        });
+    }
     let fd = file.as_raw_fd();
     #[cfg(target_os = "macos")]
     {
@@ -591,7 +627,12 @@ pub(crate) fn sync_fd(file: &File, full: bool, data_only: bool) -> Result<()> {
 /// Flushes a parent directory entry after file creation or deletion (`unixSync` / `unixDelete`
 /// in `sqlite/src/os_unix.c`).
 pub(crate) fn sync_directory(dir_path: &Path) -> Result<()> {
-    let dir = match File::open(dir_path) {
+    // openDirectory() opens through robust_open() -> osOpen(): a call a test can make fail
+    let opened = match syscall::fails(Sys::Open) {
+        Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+        None => File::open(dir_path),
+    };
+    let dir = match opened {
         Ok(d) => d,
         // `osOpenDirectory` fails with SQLITE_CANTOPEN whatever the errno (ENOENT, EACCES,
         // EMFILE ...), which unixSync and unixDelete both treat as benign (`os_unix.c`
@@ -599,6 +640,11 @@ pub(crate) fn sync_directory(dir_path: &Path) -> Result<()> {
         Err(_) => return Ok(()),
     };
     let fd = dir.as_raw_fd();
+    if NO_SYNC.load(std::sync::atomic::Ordering::Relaxed) {
+        // unixSync: "full_fsync(dirfd, 0, 0);" (its result is ignored), robust_close()
+        let _ = no_sync_fstat(&dir);
+        return close_file_fd(dir).map_err(|e| SqliteError::with_extended(extended::SQLITE_IOERR_DIR_CLOSE, e.message));
+    }
     let sync_res = loop {
         // SAFETY: `fd` is a valid open directory descriptor owned by `dir`; `fsync` touches no
         // user memory, is thread-safe, and safely retries `EINTR`.

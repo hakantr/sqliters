@@ -133,9 +133,12 @@ fn load_rules(ctx: &mut dyn VTabHostContext, class: &str, table: &str) -> Result
     let db = ctx.db_name().to_owned();
     let sql = format!("SELECT * FROM {}.{}", quote_q(&db), quote_q(table));
     let fail = |msg: String| SqliteError::new(ErrorCode::Error, msg);
+    // fuzzer.c:381-383: a prepare error is "%s: %s" with sqlite3_errmsg(); a step error only
+    // reaches rc through sqlite3_finalize() (fuzzer.c:407), with no message of the module's
     let rows = ctx
-        .query_sql(&sql, &[])
-        .map_err(|e| SqliteError::with_extended(e.extended_code, format!("{class}: {}", e.message)))?;
+        .query_sql_staged(&sql, &[])
+        .map_err(|e| SqliteError::with_extended(e.extended_code, format!("{class}: {}", e.message)))?
+        .map_err(|e| SqliteError::with_extended(e.extended_code, ""))?;
     // sqlite3_column_count(): the rows carry it; an empty table's is asked from the schema
     let ncol = match rows.first() {
         Some(r) => r.len() as i64,

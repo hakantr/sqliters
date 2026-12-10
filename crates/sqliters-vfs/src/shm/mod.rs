@@ -12,7 +12,7 @@ pub mod locks;
 pub mod mapping;
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sqliters_types::{
@@ -429,7 +429,7 @@ pub(crate) trait ShmBackend: Send + Sync {
 #[doc(hidden)]
 pub enum WalShmEvent {
     Lock { slot: u8, count: u8, kind: ShmLockKind, acquire: bool },
-    Map { region: u32, extend: bool },
+    Map { region: u32, write_lock: u8 },
     Barrier,
     Unmap,
 }
@@ -445,6 +445,9 @@ struct ObservedShmBackend {
     /// An xShmMap answered SQLITE_READONLY (or an extended READONLY code): walIndexPageRealloc
     /// sets `WAL_SHM_RDONLY` at that moment (wal.c:822-829).
     shm_rdonly: AtomicBool,
+    /// `pWal->writeLock` (0, 1, or 2 inside walIndexReadHdr), the `bExtend` argument C hands
+    /// to xShmMap (wal.c:816-817).
+    write_lock: Arc<AtomicU8>,
 }
 
 impl ShmBackend for ObservedShmBackend {
@@ -502,7 +505,7 @@ impl ShmBackend for ObservedShmBackend {
 
     fn map_region(&self, region: u32, extend: bool) -> Result<Option<ShmChunk>> {
         let known = self.mapped.lock().is_ok_and(|m| m.contains(&region));
-        if !known && let Err(e) = (self.call)(WalShmEvent::Map { region, extend }) {
+        if !known && let Err(e) = (self.call)(WalShmEvent::Map { region, write_lock: self.write_lock.load(Ordering::Acquire) }) {
             // wal.c:822-829 (walIndexPageRealloc): `(rc&0xff)==SQLITE_READONLY` sets
             // WAL_SHM_RDONLY; a plain SQLITE_READONLY becomes SQLITE_OK and the page the VFS
             // handed back is used (test_vfs.c:931-933 maps it for READONLY too).
@@ -542,9 +545,76 @@ impl ShmBackend for ObservedShmBackend {
     }
 }
 
+/// Outermost layer of a [`WalShm`]'s backend: wal.c's `walLockShared`, `walUnlockShared`,
+/// `walLockExclusive` and `walUnlockExclusive` return at once while `pWal->exclusiveMode` is
+/// non-zero (wal.c:1119, 1131, 1141, 1155), so no xShmLock reaches the VFS then. The lock
+/// state machine above keeps recording its locks; only the backend call is dropped.
+struct ExclusiveGate {
+    inner: Arc<dyn ShmBackend>,
+    skip: Arc<AtomicBool>,
+}
+
+impl ShmBackend for ExclusiveGate {
+    #[cfg(unix)]
+    fn unix_backing(&self, db_fd: std::os::fd::RawFd) -> Option<&crate::sys::unix::SysShmBacking> {
+        self.inner.unix_backing(db_fd)
+    }
+    fn external_reader(&self) -> Result<bool> {
+        self.inner.external_reader()
+    }
+    fn is_readonly(&self) -> bool {
+        self.inner.is_readonly()
+    }
+    fn dms_state(&self) -> ShmDmsState {
+        self.inner.dms_state()
+    }
+    fn ensure_dms_ready(&self) -> Result<()> {
+        self.inner.ensure_dms_ready()
+    }
+    fn lock_slot(&self, connection_id: u64, lock_idx: u8, kind: ShmLockKind) -> Result<()> {
+        if self.skip.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.inner.lock_slot(connection_id, lock_idx, kind)
+    }
+    fn unlock_slot(&self, connection_id: u64, lock_idx: u8, kind: ShmLockKind) -> Result<()> {
+        if self.skip.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.inner.unlock_slot(connection_id, lock_idx, kind)
+    }
+    fn supports_atomic_range_locks(&self) -> bool {
+        self.inner.supports_atomic_range_locks()
+    }
+    fn update_exclusive_range(&self, connection_id: u64, range: Range<u8>, acquire: bool) -> Result<()> {
+        if self.skip.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.inner.update_exclusive_range(connection_id, range, acquire)
+    }
+    fn map_region(&self, region: u32, extend: bool) -> Result<Option<ShmChunk>> {
+        self.inner.map_region(region, extend)
+    }
+    fn barrier(&self) {
+        self.inner.barrier();
+    }
+    fn mapped_region_count(&self) -> Result<u32> {
+        self.inner.mapped_region_count()
+    }
+    fn close_session(&self, connection_id: u64, delete_on_last: bool) -> Result<()> {
+        self.inner.close_session(connection_id, delete_on_last)
+    }
+}
+
 /// Safe per-connection WAL-index handle bound to an open `.db` file's verified identity.
 pub struct WalShm {
     backend: Arc<dyn ShmBackend>,
+    /// The backend without the [`ExclusiveGate`] (test_vfs.c's direct xShmLock calls).
+    raw_backend: Arc<dyn ShmBackend>,
+    /// `pWal->exclusiveMode != 0`: backend lock calls are dropped (see [`ExclusiveGate`]).
+    exclusive_skip: Arc<AtomicBool>,
+    /// `pWal->writeLock` as C passes it to xShmMap (see [`ObservedShmBackend`]).
+    write_lock: Arc<AtomicU8>,
     state: Mutex<WalLockState>,
     closed: Mutex<bool>,
     /// Immutable copy of `state.connection_id()` (fixed at construction) so hot paths that only
@@ -574,8 +644,15 @@ impl std::fmt::Debug for WalShm {
 
 impl WalShm {
     pub(crate) fn new(connection_id: u64, backend: Arc<dyn ShmBackend>) -> Self {
+        let exclusive_skip = Arc::new(AtomicBool::new(false));
         Self {
-            backend,
+            backend: Arc::new(ExclusiveGate {
+                inner: Arc::clone(&backend),
+                skip: Arc::clone(&exclusive_skip),
+            }),
+            raw_backend: backend,
+            exclusive_skip,
+            write_lock: Arc::new(AtomicU8::new(0)),
             state: Mutex::new(WalLockState::new(connection_id)),
             closed: Mutex::new(false),
             conn_id: connection_id,
@@ -590,13 +667,32 @@ impl WalShm {
         mut self,
         call: impl Fn(WalShmEvent) -> Result<()> + Send + Sync + 'static,
     ) -> Self {
-        self.backend = Arc::new(ObservedShmBackend {
-            inner: Arc::clone(&self.backend),
+        self.raw_backend = Arc::new(ObservedShmBackend {
+            inner: Arc::clone(&self.raw_backend),
             call: Box::new(call),
             mapped: Mutex::new(std::collections::HashSet::new()),
             shm_rdonly: AtomicBool::new(false),
+            write_lock: Arc::clone(&self.write_lock),
+        });
+        self.backend = Arc::new(ExclusiveGate {
+            inner: Arc::clone(&self.raw_backend),
+            skip: Arc::clone(&self.exclusive_skip),
         });
         self
+    }
+
+    /// Mirrors `pWal->writeLock` for the observer's xShmMap call (0, 1; 2 in walIndexReadHdr).
+    pub fn set_write_lock_value(&self, value: u8) {
+        self.write_lock.store(value, Ordering::Release);
+    }
+
+    pub(crate) fn write_lock_value(&self) -> u8 {
+        self.write_lock.load(Ordering::Acquire)
+    }
+
+    /// Sets `pWal->exclusiveMode != 0`: while set, no xShmLock reaches the VFS (wal.c:1119-1155).
+    pub fn set_exclusive_locking(&self, on: bool) {
+        self.exclusive_skip.store(on, Ordering::Release);
     }
 
     /// Keep this session open while comparing and probing its Unix backing.
@@ -652,9 +748,9 @@ impl WalShm {
         if lock {
             let mut taken = Vec::new();
             for slot in ofst..end {
-                if let Err(e) = self.backend.lock_slot(conn_id, slot, kind) {
+                if let Err(e) = self.raw_backend.lock_slot(conn_id, slot, kind) {
                     for &t in taken.iter().rev() {
-                        let _ = self.backend.unlock_slot(conn_id, t, kind);
+                        let _ = self.raw_backend.unlock_slot(conn_id, t, kind);
                     }
                     return Err(e);
                 }
@@ -666,7 +762,7 @@ impl WalShm {
             }
         } else {
             for slot in ofst..end {
-                let _ = self.backend.unlock_slot(conn_id, slot, kind);
+                let _ = self.raw_backend.unlock_slot(conn_id, slot, kind);
             }
             let mut st = self.lock_state_guard()?;
             for slot in ofst..end {

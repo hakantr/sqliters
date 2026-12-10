@@ -423,13 +423,27 @@ impl UnionTab {
         if bad {
             return Err(no_such_rowid_table(src));
         }
-        let rows = ctx
-            .query_sql(
-                "SELECT group_concat(quote(name) || '.' || quote(type)) FROM pragma_table_info(?, ?)",
-                &[Value::Text(src.tab.clone()), src.db.clone().map_or(Value::Null, Value::Text)],
-            )
-            .map_err(sql_error)?;
-        Ok(rows.first().and_then(|r| r.first()).and_then(text_of))
+        // unionvtab.c:565-583: unionPrepare() (message "sql error: %s"), sqlite3_step() whose
+        // error only surfaces through unionFinalize() (unionvtab.c:414-422: the plain
+        // sqlite3_errmsg())
+        let mut stmt = prepare_main(
+            ctx,
+            "SELECT group_concat(quote(name) || '.' || quote(type)) FROM pragma_table_info(?, ?)",
+        )?;
+        let (tab, db) = (src.tab.clone(), src.db.clone().map_or(Value::Null, Value::Text));
+        let stepped = lent(ctx, |l| {
+            {
+                let _bind = crate::LentBindGuard::enter();
+                let st = as_statement(&mut *stmt);
+                st.bind(1, Value::Text(tab))?;
+                st.bind(2, db)?;
+            }
+            l.step_stmt(&mut *stmt)
+        })?;
+        let fin = lent(ctx, |l| l.finalize_stmt(stmt))?;
+        let row = stepped?;
+        fin?;
+        Ok(row.and_then(|r| r.into_iter().next()).as_ref().and_then(text_of))
     }
 
     /// `unionSourceCheck()`: all source tables exist and have the same column names and
