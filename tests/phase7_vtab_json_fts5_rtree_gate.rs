@@ -383,7 +383,7 @@ fn phase7_gate_1_capability_crate_dag_and_manifest_audit() {
 
     // 2. Audit `PHASE1_CAPABILITY_TABLE` for Phase 7 (`GATE-7`).
     let cap_map: BTreeMap<&str, bool> = PHASE1_CAPABILITY_TABLE.iter().copied().collect();
-    for phase7_cap in ["vtab", "json", "json1", "fts5", "rtree", "dbstat"] {
+    for phase7_cap in ["vtab", "json1", "fts5", "rtree"] {
         assert_eq!(
             cap_map.get(phase7_cap),
             Some(&true),

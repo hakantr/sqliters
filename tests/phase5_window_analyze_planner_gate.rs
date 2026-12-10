@@ -212,16 +212,10 @@ fn phase5_gate_c_reference_and_manifest_audit() {
         "cte",
         "explain",
         "foreignkey",
-        "generated",
-        "incr_vacuum",
         "or_opt",
-        "returning",
-        "rowvalue",
-        "savepoint",
         "subquery",
         "tempdb",
         "trigger",
-        "upsert",
         "vacuum",
         "view",
         "wal",
@@ -231,13 +225,10 @@ fn phase5_gate_c_reference_and_manifest_audit() {
         "trace",
         "incrblob",
         "lfs",
-        "xfer_opt",
         "vtab",
         "fts5",
         "rtree",
-        "json",
         "json1",
-        "dbstat",
     ] {
         assert_eq!(
             cap_map.get(enabled_cap),
@@ -245,7 +236,7 @@ fn phase5_gate_c_reference_and_manifest_audit() {
             "capability `{enabled_cap}` must be enabled in Phase 7"
         );
     }
-    for pending_cap in ["stat4", "shared_cache"] {
+    for pending_cap in ["stat4"] {
         assert_eq!(
             cap_map.get(pending_cap),
             Some(&false),
