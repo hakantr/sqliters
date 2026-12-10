@@ -2869,19 +2869,6 @@ impl ConnectionInner {
         res
     }
 
-    fn snapshot_slot_cookies(&self) -> Vec<(SchemaInstanceId, u32)> {
-        self.db_set
-            .slots()
-            .iter()
-            .filter(|s| s.btree.is_some())
-            .map(|s| {
-                (
-                    s.schema_instance_id,
-                    s.schema.schema_cookie,
-                )
-            })
-            .collect()
-    }
 
     fn restore_schemas_snapshot(&mut self, prev: &[(SchemaInstanceId, Schema)]) {
         for slot in self.db_set.slots_mut() {
@@ -8562,9 +8549,7 @@ pub struct Statement {
     compiled_c_expire_seq: u64,
     /// `sqlite3ExpireStmtsUsingSchema` count of the databases of the program's `btreeMask`
     compiled_c_expire_using: u64,
-    compiled_slot_cookies: Vec<(SchemaInstanceId, u32)>,
     op_transaction_db_mask: Option<u32>,
-    compiled_read_schemas: Option<PreparedReadSchemas>,
     /// `Mem.uTemp` of each `Vdbe.aVar[]` entry: `VAR_REPREP_*` (vdbeInt.h)
     c_var_rep: Vec<u8>,
     expired: bool,
@@ -8927,249 +8912,6 @@ fn check_c_prepare_error(
 fn apply_select_schema_use(artifacts: &mut CompiledArtifacts, usage: Option<&cgen::SelectSchemaUse>) {
     if usage.is_some_and(|usage| usage.btree_mask == Some(0)) {
         artifacts.requires_schema = false;
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PreparedReadSchema {
-    db_id: DatabaseId,
-    instance: SchemaInstanceId,
-    cookie: u32,
-    generation: i32,
-}
-
-#[derive(Clone, Copy)]
-enum PreparedReadSchemas {
-    One(PreparedReadSchema),
-    Two(PreparedReadSchema, PreparedReadSchema),
-    Three([PreparedReadSchema; 3]),
-    Four([PreparedReadSchema; 4]),
-    Five([PreparedReadSchema; 5]),
-    Six([PreparedReadSchema; 6]),
-    Seven([PreparedReadSchema; 7]),
-}
-
-impl PreparedReadSchemas {
-    fn changed(self, db_set: &DatabaseSet) -> bool {
-        match self {
-            Self::One(schema) => schema.changed(db_set),
-            Self::Two(left, right) => left.changed(db_set) || right.changed(db_set),
-            Self::Three(schemas) => schemas.into_iter().any(|schema| schema.changed(db_set)),
-            Self::Four(schemas) => schemas.into_iter().any(|schema| schema.changed(db_set)),
-            Self::Five(schemas) => schemas.into_iter().any(|schema| schema.changed(db_set)),
-            Self::Six(schemas) => schemas.into_iter().any(|schema| schema.changed(db_set)),
-            Self::Seven(schemas) => schemas.into_iter().any(|schema| schema.changed(db_set)),
-        }
-    }
-
-    fn prepare_join(
-        artifacts: &mut CompiledArtifacts,
-        usage: Option<&cgen::SelectSchemaUse>,
-        machine: Option<&sqliters_vdbe::vdbeaux::Program>,
-        db_set: &DatabaseSet,
-    ) -> Option<Self> {
-        use sqliters_syntax::{JoinConstraint, JoinType};
-
-        let Stmt::Select(select) = artifacts.stmt.as_ref()? else {
-            return None;
-        };
-        let SelectCore::Select { from: Some(from), .. } = &select.body.head else {
-            return None;
-        };
-        let needs_unqualified_sources = from.joins.len() >= 6;
-        let supported_types = match from.joins.as_slice() {
-            [join] => matches!(join.join_type, JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full),
-            [first, second] => matches!((first.join_type, second.join_type),
-                (JoinType::Inner, JoinType::Inner | JoinType::Left) | (JoinType::Left, JoinType::Inner)),
-            [_, _, _] => from.joins.iter().all(|join| matches!(join.join_type, JoinType::Inner | JoinType::Left))
-                && from.joins.iter().any(|join| join.join_type == JoinType::Inner),
-            [_, _, _, _] => from.joins.iter().all(|join| matches!(join.join_type, JoinType::Inner | JoinType::Left))
-                && from.joins.iter().filter(|join| join.join_type == JoinType::Left).count() <= 2,
-            [_, _, _, _, _] => from.joins.iter().all(|join| matches!(join.join_type, JoinType::Inner | JoinType::Left)),
-            [_, _, _, _, _, _] => from.joins.iter().all(|join| matches!(join.join_type, JoinType::Inner | JoinType::Left)),
-            [_, _, _, _, _, _, _] => from.joins.iter().all(|join| join.join_type == JoinType::Inner),
-            _ => false,
-        };
-        if !supported_types
-            || from.joins.iter().any(|join| join.natural || !matches!(join.constraint, Some(JoinConstraint::On(_))))
-            || !select.ctes.is_empty() || !select.body.compounds.is_empty()
-            || !PreparedReadSchema::can_pin_source(select)
-        {
-            return None;
-        }
-        let read_schema = |source: &TableOrSubquery| {
-            let TableOrSubquery::Table { name, table_args: None, .. } = source else {
-                return None;
-            };
-            if needs_unqualified_sources && name.schema.is_some() {
-                return None;
-            }
-            let (db, db_set::RelationRef::Table(table)) = db_set.find_relation_ref_in_set(name).ok()?? else {
-                return None;
-            };
-            if (db.is_temp() && from.joins.len() < 3) || table.without_rowid {
-                return None;
-            }
-            PreparedReadSchema::snapshot(db_set, db)
-        };
-        let left = read_schema(&from.head)?;
-        let mut sources = [left; 8];
-        for (source, join) in sources[1..].iter_mut().zip(&from.joins) {
-            *source = read_schema(&join.right)?;
-        }
-        let sources = &sources[..=from.joins.len()];
-        let mut distinct = [left; 7];
-        let mut distinct_count = 0;
-        let mut mask = 0u32;
-        for schema in sources.iter().copied() {
-            let bit = 1 << schema.db_id.index();
-            if mask & bit == 0 {
-                if from.joins.len() == 7 && distinct_count == 4 {
-                    return None;
-                }
-                distinct[distinct_count] = schema;
-                distinct_count += 1;
-                mask |= bit;
-            }
-        }
-        if usage?.btree_mask != Some(mask) {
-            return None;
-        }
-        // An interpreter join uses these same cursor roots when it starts the reads.
-        let execution_mask = artifacts.read_db_mask(machine)?;
-        if execution_mask != mask {
-            return None;
-        }
-        let schemas = match distinct[..distinct_count] {
-            [a] => Self::One(a),
-            [a, b] => Self::Two(a, b),
-            [a, b, c] => Self::Three([a, b, c]),
-            [a, b, c, d] => Self::Four([a, b, c, d]),
-            [a, b, c, d, e] => Self::Five([a, b, c, d, e]),
-            [a, b, c, d, e, f] => Self::Six([a, b, c, d, e, f]),
-            [a, b, c, d, e, f, g] => Self::Seven([a, b, c, d, e, f, g]),
-            _ => return None,
-        };
-        // Keep each independently resolved source when the interpreter resolves the AST again.
-        if let Some(Stmt::Select(select)) = &mut artifacts.stmt
-            && let SelectCore::Select { from: Some(from), .. } = &mut select.body.head
-        {
-            left.pin_table(&mut from.head, db_set);
-            for (join, schema) in from.joins.iter_mut().zip(&sources[1..]) {
-                schema.pin_table(&mut join.right, db_set);
-            }
-        }
-        Some(schemas)
-    }
-}
-
-impl CompiledArtifacts {
-    fn read_db_mask(&self, machine: Option<&sqliters_vdbe::vdbeaux::Program>) -> Option<u32> {
-        machine.map(|program| program.btree_mask)
-            .or_else(|| self.ast_read_db_mask.map(u32::from))
-    }
-}
-
-impl PreparedReadSchema {
-    fn snapshot(db_set: &DatabaseSet, db_id: DatabaseId) -> Option<Self> {
-        let slot = db_set.slot(db_id).filter(|slot| slot.btree.is_some())?;
-        Some(Self {
-            db_id,
-            instance: slot.schema_instance_id,
-            cookie: slot.schema.schema_cookie,
-            generation: slot.c_generation,
-        })
-    }
-
-    fn changed(self, db_set: &DatabaseSet) -> bool {
-        Some(self) != Self::snapshot(db_set, self.db_id)
-    }
-
-    fn pin_table(self, source: &mut TableOrSubquery, db_set: &DatabaseSet) {
-        // C's open opcodes keep the resolved source until a reprepare.
-        if let TableOrSubquery::Table { name, .. } = source
-            && name.schema.is_none()
-            && let Some(slot) = db_set.slot(self.db_id)
-        {
-            name.schema = Some(slot.name.clone());
-        }
-    }
-
-    fn prepare_read(
-        artifacts: &mut CompiledArtifacts,
-        usage: Option<&cgen::SelectSchemaUse>,
-        machine: Option<&sqliters_vdbe::vdbeaux::Program>,
-        db_set: &DatabaseSet,
-    ) -> Option<PreparedReadSchemas> {
-        let execution_mask = artifacts.read_db_mask(machine);
-        let Some(Stmt::Select(select)) = &mut artifacts.stmt else {
-            return None;
-        };
-        let SelectCore::Select { from: Some(from), .. } = &select.body.head else {
-            return None;
-        };
-        if !from.joins.is_empty() {
-            return PreparedReadSchemas::prepare_join(artifacts, usage, machine, db_set);
-        }
-        let TableOrSubquery::Table { name, table_args: None, .. } = &from.head else {
-            return None;
-        };
-        let unqualified = name.schema.is_none();
-        let db_id = if let Some(schema) = &name.schema {
-            db_set.find_db_id(schema)?
-        } else {
-            // A CTE can take precedence over a table of the same unqualified name.
-            if !select.ctes.is_empty() || !select.body.compounds.is_empty() {
-                return None;
-            }
-            let Some((db_id, db_set::RelationRef::Table(_))) =
-                db_set.find_relation_ref_in_set(name).ok()?
-            else {
-                return None;
-            };
-            db_id
-        };
-        let pin_source = unqualified && !db_id.is_temp();
-        let db_mask = 1 << db_id.index();
-        if usage?.btree_mask != Some(db_mask) {
-            return None;
-        }
-        if !unqualified && !db_id.is_temp()
-            && !matches!(db_set.find_relation_in_set(name), Ok(Some((_, ResolvedRelation::Table(_)))))
-        {
-            return None;
-        }
-        // Scope OP_Transaction checks only if the C probe and Rust plan agree.
-        if execution_mask != Some(db_mask) {
-            return None;
-        }
-        let schema = Self::snapshot(db_set, db_id)?;
-        if pin_source {
-            if !Self::can_pin_source(select) {
-                return None;
-            }
-            if let SelectCore::Select { from: Some(from), .. } = &mut select.body.head {
-                schema.pin_table(&mut from.head, db_set);
-            }
-        }
-        Some(PreparedReadSchemas::One(schema))
-    }
-
-    fn can_pin_source(select: &SelectStmt) -> bool {
-        let SelectCore::Select { distinct: false, group_by, having: None, windows, .. } = &select.body.head else {
-            return false;
-        };
-        if !group_by.is_empty() || !windows.is_empty() || !select.order_by.is_empty() || select.limit.is_some() {
-            return false;
-        }
-        let mut single_source = true;
-        ast_walk::walk_select_level(select, &mut |expr| {
-            single_source &= !matches!(expr, Expr::Subquery(_) | Expr::Exists { .. }
-                | Expr::InSubquery { .. } | Expr::InTable { .. }
-                | Expr::FunctionCall { over: Some(_), .. });
-            ast_walk::Walk::Shallow
-        });
-        single_source
     }
 }
 
@@ -10418,7 +10160,7 @@ impl ConnectionInner {
         res
     }
 
-    fn end_autocommit_started_reads(&mut self, started_mask: u16, summary: ActivitySummary) {
+    pub(crate) fn end_autocommit_started_reads(&mut self, started_mask: u16, summary: ActivitySummary) {
         if self.in_user_btree_tx || !self.is_autocommit() || started_mask == 0 {
             return;
         }
@@ -10750,21 +10492,34 @@ impl Statement {
                 // prepares the statement on the new schema (`reprepare_in_open_tx`), and runs it
                 // again, at most SQLITE_MAX_SCHEMA_RETRY times (vdbeapi.c sqlite3_step)
                 if schema_retries < SQLITE_MAX_SCHEMA_RETRY {
-                    if let Err(e) = self.reprepare_in_open_tx(inner) {
+                    // sqlite3Step: the failed run halted first (sqlite3VdbeHalt ends the read
+                    // transaction of an autocommit statement), sqlite3Reprepare then prepares
+                    // outside of it and the retry begins a transaction of its own (vdbeapi.c
+                    // sqlite3Step, sqlite3_step)
+                    let retry_cursors = lease_cursors.clone();
+                    let retry_instances = read_instances.clone();
+                    // OP_Transaction: "sqlite3ResetOneSchema(db, pOp->p1)": a schema whose cookie
+                    // another connection changed is read again; the catalog is brought up to the
+                    // file while the transaction that found it is open
+                    let refreshed = self.refresh_open_tx_schemas_as_current(inner);
+                    let _ = inner.finish_activity(
+                        hid,
+                        ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
+                        shared,
+                    );
+                    let (lease_cursors, read_instances) = (retry_cursors, retry_instances);
+                    if let Err(e) = refreshed.map(|_| ()).and_then(|()| self.reprepare_in_open_tx(inner)) {
                         // "rc = sqlite3Reprepare(v); if( rc!=SQLITE_OK ){": the error of the
                         // compiler is the result of the step
-                        let _ = inner.finish_activity(
-                            hid,
-                            ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
-                            shared,
-                        );
                         self.read_io_during_prepare = true;
                         return MachineStart::Stepped(Err(self.finish_read_machine_error(inner, e, None)));
                     }
                     if self.c_machine.is_some() {
                         self.reprepare_machine_vm(counters);
+                        inner.activity.start_with_instances(hid, self.c_is_reader, false, read_instances.clone(), Vec::new());
                         return self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, None, schema_retries + 1);
                     }
+                    return MachineStart::Fallback(lease_cursors, read_instances);
                 }
                 MachineStart::Fallback(lease_cursors, read_instances)
             }
@@ -11715,9 +11470,6 @@ impl Statement {
         apply_select_schema_use(&mut artifacts, select_schema_use.as_ref());
         let preserve_prepared_column_names =
             apply_select_column_names(inner, &mut artifacts, &raw_sql, c_machine.as_deref());
-        let compiled_read_schemas = PreparedReadSchema::prepare_read(
-            &mut artifacts, select_schema_use.as_ref(), c_machine.as_deref(), &inner.db_set,
-        );
         let c_is_reader = c_explain.as_ref().or(c_machine.as_ref()).or(c_write.as_ref())
             .map(|p| p.b_is_reader).or_else(|| select_schema_use.as_ref().and_then(|u| u.is_reader))
             .unwrap_or(artifacts.category.is_some_and(|c| c != StmtCategory::NoLockPragma));
@@ -11757,9 +11509,7 @@ impl Statement {
             compiled_advisory_expire_generation: inner.advisory_expire_generation,
             compiled_c_expire_seq: inner.db_set.c_expire_seq(),
             compiled_c_expire_using: inner.db_set.c_expire_using_stamp(c_btree_mask),
-            compiled_slot_cookies: inner.snapshot_slot_cookies(),
             op_transaction_db_mask,
-            compiled_read_schemas,
             c_var_rep,
             expired: false,
             c_v1_expired_before_run: false,
@@ -12586,33 +12336,6 @@ impl Statement {
         res
     }
 
-    fn has_detached_slot(&self, inner: &ConnectionInner) -> bool {
-        self.compiled_slot_cookies.iter().any(|&(inst, _)| {
-            !inner
-                .db_set
-                .slots()
-                .iter()
-                .any(|s| s.schema_instance_id == inst && s.btree.is_some())
-        })
-    }
-
-    #[inline]
-    fn slot_cookies_changed(&self, inner: &ConnectionInner) -> bool {
-        if let Some(schemas) = self.compiled_read_schemas {
-            return schemas.changed(&inner.db_set);
-        }
-        if let Some(mask) = self.op_transaction_db_mask {
-            return slot_cookies_changed_masked(&self.compiled_slot_cookies, &inner.db_set, mask);
-        }
-        if let [(inst, cookie)] = *self.compiled_slot_cookies.as_slice() {
-            let main_slot = inner.db_set.main_slot();
-            if main_slot.schema_instance_id == inst && main_slot.btree.is_some() {
-                return main_slot.schema.schema_cookie != cookie;
-            }
-        }
-        slot_cookies_changed_slice(&self.compiled_slot_cookies, &inner.db_set)
-    }
-
     fn needs_reprepare(&self, inner: &ConnectionInner) -> bool {
         if self.expired
             || self.compiled_advisory_expire_generation != inner.advisory_expire_generation
@@ -12621,29 +12344,10 @@ impl Statement {
         {
             return true;
         }
-        // C detects schema changes through OP_Transaction. A constant PRAGMA
-        // has no such check and keeps its prepared result when TEMP closes.
-        if !self.requires_schema {
-            return false;
-        }
-        // OP_Transaction tests the cookie and generation for its own database.
-        if self.compiled_read_schemas.is_some() {
-            return self.slot_cookies_changed(inner);
-        }
-        if self.category != Some(StmtCategory::Control) && self.has_detached_slot(inner) {
-            return true;
-        }
-        match self.mode {
-            PrepareMode::V1 => {
-                self.compiled_v1_expire_generation != inner.v1_expire_generation
-                    || self.slot_cookies_changed(inner)
-            }
-            PrepareMode::V2 => {
-                self.compiled_schema_generation != inner.schema_generation
-                    || self.compiled_v1_expire_generation != inner.v1_expire_generation
-                    || self.slot_cookies_changed(inner)
-            }
-        }
+        // C detects schema changes only in OP_Transaction (vdbe.c:4366-4398): the cookie and the
+        // generation are compared when the program runs, never before. Only the statement's own
+        // expiry (above) is known before the first step (vdbeapi.c:795-810).
+        false
     }
 
     fn reprepare_in_open_tx(&mut self, inner: &mut ConnectionInner) -> Result<()> {
@@ -12892,9 +12596,6 @@ impl Statement {
             apply_select_schema_use(&mut artifacts, select_schema_use.as_ref());
             self.preserve_prepared_column_names =
                 apply_select_column_names(inner, &mut artifacts, &self.raw_sql, c_machine.as_deref());
-            self.compiled_read_schemas = PreparedReadSchema::prepare_read(
-                &mut artifacts, select_schema_use.as_ref(), c_machine.as_deref(), &inner.db_set,
-            );
             let copy_len = self.params.len().min(artifacts.max_param);
             transferred[..copy_len].clone_from_slice(&self.params[..copy_len]);
 
@@ -12937,7 +12638,6 @@ impl Statement {
             self.compiled_advisory_expire_generation = inner.advisory_expire_generation;
             self.compiled_c_expire_seq = inner.db_set.c_expire_seq();
             self.compiled_c_expire_using = inner.db_set.c_expire_using_stamp(self.program_btree_mask());
-            self.compiled_slot_cookies = inner.snapshot_slot_cookies();
             self.expired = false;
             self.c_write_expired_by_binding = false;
             if !self.needs_reprepare(inner) {
@@ -13347,26 +13047,12 @@ impl Statement {
         let mapped_program: Option<Arc<sqliters_vdbe::vdbeaux::Program>> = None;
         let is_advisory_expired = self.expired
             || self.compiled_advisory_expire_generation != inner.advisory_expire_generation;
-        let prepare_pending = is_advisory_expired
-            || (self.category != Some(StmtCategory::Control) && self.needs_reprepare(inner));
-        if self.category != Some(StmtCategory::Control)
-            && (self.requires_schema || !matches!(self.stmt, Some(Stmt::Select(_))))
-            && let Err(e) = self.refresh_open_tx_schemas_as_current(inner)
-        {
-            self.read_io_during_prepare = prepare_pending;
-            self.lifecycle = StatementLifecycle::Halted {
-                last_error: Some(e.clone()),
-            };
-            return Err(e);
-        }
-
         if is_advisory_expired
             || (self.category != Some(StmtCategory::Control) && self.needs_reprepare(inner))
         {
-            let expired_before_run = is_advisory_expired
-                || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
-                || self.compiled_c_expire_using != inner.db_set.c_expire_using_stamp(self.program_btree_mask())
-                || !self.slot_cookies_changed(inner);
+            // (what is known before the first step is the statement's own expiry, vdbeapi.c:795-810;
+            // a schema cookie is compared by OP_Transaction when the program runs)
+            let expired_before_run = true;
             if self.mode == PrepareMode::V1 && expired_before_run {
                 // (sqlite3_step of a legacy statement: OP_Transaction's schema check returns
                 // SQLITE_SCHEMA, no statement runs)
@@ -13739,7 +13425,6 @@ impl Statement {
                         {
                             self.compiled_schema_generation = inner.schema_generation;
                             self.compiled_v1_expire_generation = inner.v1_expire_generation;
-                            self.compiled_slot_cookies = inner.snapshot_slot_cookies();
                         }
                         self.lifecycle = StatementLifecycle::Halted { last_error: None };
                         Ok(StepResult::Done)
@@ -14221,7 +13906,6 @@ impl Statement {
                         {
                             self.compiled_schema_generation = inner.schema_generation;
                             self.compiled_v1_expire_generation = inner.v1_expire_generation;
-                            self.compiled_slot_cookies = inner.snapshot_slot_cookies();
                         }
 
                         if let Some(mut vm) = parked_vm {
@@ -14727,6 +14411,13 @@ impl Statement {
     }
 }
 
+impl CompiledArtifacts {
+    fn read_db_mask(&self, machine: Option<&sqliters_vdbe::vdbeaux::Program>) -> Option<u32> {
+        machine.map(|program| program.btree_mask)
+            .or_else(|| self.ast_read_db_mask.map(u32::from))
+    }
+}
+
 fn compute_op_transaction_db_mask(
     artifacts: &CompiledArtifacts,
     usage: Option<&cgen::SelectSchemaUse>,
@@ -14751,60 +14442,6 @@ fn compute_op_transaction_db_mask(
         return Some(mask);
     }
     None
-}
-
-#[inline]
-fn slot_cookies_changed_masked(
-    compiled_slot_cookies: &[(SchemaInstanceId, u32)],
-    db_set: &DatabaseSet,
-    mask: u32,
-) -> bool {
-    if mask == 0 {
-        return false;
-    }
-    for &(inst, cookie) in compiled_slot_cookies {
-        let Some((idx, slot)) = db_set
-            .slots()
-            .iter()
-            .enumerate()
-            .find(|(_, s)| s.schema_instance_id == inst && s.btree.is_some())
-        else {
-            continue;
-        };
-        if (mask & (1u32.checked_shl(idx as u32).unwrap_or(0))) == 0 {
-            continue;
-        }
-        if slot.schema.schema_cookie != cookie {
-            return true;
-        }
-    }
-    false
-}
-
-#[inline]
-fn slot_cookies_changed_slice(
-    compiled_slot_cookies: &[(SchemaInstanceId, u32)],
-    db_set: &DatabaseSet,
-) -> bool {
-    if let [(inst, cookie)] = *compiled_slot_cookies {
-        let main_slot = db_set.main_slot();
-        if main_slot.schema_instance_id == inst && main_slot.btree.is_some() {
-            return main_slot.schema.schema_cookie != cookie;
-        }
-    }
-    for &(inst, cookie) in compiled_slot_cookies {
-        let Some(slot) = db_set
-            .slots()
-            .iter()
-            .find(|s| s.schema_instance_id == inst && s.btree.is_some())
-        else {
-            return true;
-        };
-        if slot.schema.schema_cookie != cookie {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
