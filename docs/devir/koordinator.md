@@ -20,6 +20,23 @@ Bu not koordinatör oturumunun (ana worktree, dal `tek-c-yolu`) devridir. Kurall
   - `cmp-r84.py`, `cmpall-r82.py`: alt test adı karşılaştırması (Rust tarafı `RS_ENV="SQLITERS_TEST_NAMES=1"` ile koşulur; betiklerdeki yollar düzenlenmeli).
   - `c-opts.txt`/`rs-opts.txt`/`zz_opts.test`: `sqlite_options` dökümü.
 
+## 0a. Yeni oturum (2026-12-10 akşam, tmux içinde)
+
+- **Oturum tmux'a taşındı.** Önceki oturumun k10 Tcl koşusu sahipsiz kalmıştı; süreç grubu ve `timeout` çocukları PID ile durduruldu. k10 yerine k11 (`yetenek` `0c896954` = k10 + R87 + R86) ölçülüyor.
+- **k11:** cargo 72, yani k10'a göre +9. Hepsi codegen birim testlerinde `vtab_tests::*` paniği: `sqliteint.rs:2309` `lend_schema_back` expect (R87). Düzeltme R90'da. Tam Tcl koşusu sürüyor (taban koord-k9).
+- **Ajan turları:** R88 (trunk-denetim `d22edc6f`) ve R89 (paylasim `eb197727`) bitti, birleşmediler. R90 (paylasim: eski katalog ve yükleyicinin kaldırılması, ardından shared8) ile R91 (trunk-denetim: WAL exclusive shm kilitleri, dbstatus pager baytları) çalışıyor.
+- **Sıradaki birleşik hal:** k12 = k11 + R88 + R89, sonra R90/R91.
+- **Disk temizliği (kullanıcı isteği):** `/home/hakan/github` ayrı bir 838G btrfs disk; %97 doluydu, %40'a indi.
+  - Silinenler:
+    - 124 eski dondurulmuş ikili. `bin/`'de yalnız `k11-0c89695`, `d31-df2a503` ve `r90a/b/c` kaldı; eski koşuların `.tsv` ve ham çıktıları duruyor.
+    - `sqliters-y13` worktree'si. `btree-esit` birleşmişti, dal duruyor.
+    - `sqliters-wt`'de `cargo clean` ve ana ağacın `target/debug`'ı.
+    - `target/perf-work/f2a7b86…` altındaki `target/` ve `bin/`. KAYIT.md ve `res/` duruyor.
+    - Eski `c-ref-runs/tmp/run-*`.
+  - Ajanlar bitince `sqliters-sc` ve `sqliters-ref`'te de `cargo clean` yapılacak.
+  - `sqltest/artifacts` (7G, harici Python paketi, inceleme bekliyor) bırakıldı.
+  - **Kapsam yalnız sqliters.** Öbür projelere dokunulmaz (kullanıcı).
+
 ## 1. Anlık durum (2026-12-09 kapanış)
 
 - **Dal:** `tek-c-yolu`. Son kod birleştirmesi `9b8682e` (trunk-denetim R61); ondan önce `dee94f9` (yetenek R59).
