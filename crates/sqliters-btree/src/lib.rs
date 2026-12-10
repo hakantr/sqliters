@@ -256,6 +256,10 @@ pub struct BtShared {
     /// The insert being run stores a cell prepared by `sqlite3BtreeTransferRow`
     /// (`BTREE_PREFORMAT`): its overflow pages are allocated with `nearby = 0`.
     preformat: bool,
+    /// `sqlite3BtreeTransferRow` is reading the source row: its overflow pages come from the
+    /// page cache (`sqlite3PagerGet(.., PAGER_GET_READONLY)`, btree.c:9893), never the direct
+    /// read of `accessPayload` (btree.c:5296).
+    transfer_read: bool,
     /// `BtreePayload.nZero` of the insert being run (`sqlite3BtreeInsert`): the payload is
     /// the data followed by this many zero bytes, which no caller buffer holds.
     pay_zero: usize,
@@ -1113,6 +1117,7 @@ impl BtShared {
             in_place_rows: Vec::new(),
             in_place_serial: 0,
             preformat: false,
+            transfer_read: false,
             pay_zero: 0,
             has_content: None,
         }

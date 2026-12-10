@@ -3671,17 +3671,9 @@ impl ConnectionInner {
 
                 self.activity.remove(hid);
                 if let Err((cm_err, rb_res)) = commit_res {
-                    if let Err(rb_err) = rb_res {
-                        let root_err = if cm_err.code == ErrorCode::Busy {
-                            rb_err
-                        } else {
-                            cm_err
-                        };
-                        self.deferred_fk_suspects.clear();
-                        self.schema_changed_in_tx = false;
-                        self.publish(shared);
-                        return Err(root_err);
-                    }
+                    // sqlite3VdbeHalt: `p->rc = rc` is the commit's error; the result of
+                    // sqlite3RollbackAll() is not looked at (vdbeaux.c:3508-3513).
+                    let _ = rb_res;
                     // `sqlite3VdbeHalt`, commit failed: `p->nChange = 0` (the statement's own
                     // changes are never added to `nTotalChange`); `lastRowid` and the changes of
                     // completed trigger steps stay.

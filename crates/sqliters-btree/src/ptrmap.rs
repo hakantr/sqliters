@@ -105,7 +105,10 @@ impl BtShared {
             )));
         }
         let offset = ptrmap_offset(i_ptrmap, key, usable)?;
-        {
+        // ptrmapPut: sqlite3PagerGet(pBt->pPager, iPtrmap, &pDbPage, 0) ... sqlite3PagerUnref()
+        // (btree.c:1106, 1136); the release moves a dirty page to the front of the dirty list.
+        self.pin(i_ptrmap)?;
+        let res = (|| -> Result<()> {
             let ro = self.pager.read_page_unchecked(i_ptrmap)?;
             let cur_type = ro[offset];
             let cur_parent = u32::from_be_bytes([
@@ -117,11 +120,13 @@ impl BtShared {
             if cur_type == e_type as u8 && cur_parent == parent {
                 return Ok(());
             }
-        }
-        let w = self.pager.write_page(i_ptrmap)?;
-        w[offset] = e_type as u8;
-        w[offset + 1..offset + 5].copy_from_slice(&parent.to_be_bytes());
-        Ok(())
+            let w = self.pager.write_page(i_ptrmap)?;
+            w[offset] = e_type as u8;
+            w[offset + 1..offset + 5].copy_from_slice(&parent.to_be_bytes());
+            Ok(())
+        })();
+        self.unpin(i_ptrmap);
+        res
     }
 
     /// Reads `(PtrmapType, parent_pgno)` for `key` from its pointer-map page (`ptrmapGet`,
@@ -373,7 +378,8 @@ impl BtShared {
         }
 
         if !is_commit {
-            let _ = self.pager.write_page(from_pgno)?;
+            // sqlite3PagerMovepage (pager.c:7283-7313)
+            self.pager.movepage_prepare(from_pgno)?;
         }
 
         let page_bytes = self.pager.read_page_unchecked(from_pgno)?.to_vec();
@@ -477,21 +483,40 @@ impl BtShared {
                 } else {
                     AllocMode::Le(n_fin)
                 };
-                let i_free = loop {
-                    let candidate = self.allocate_btree_page(mode)?;
-                    // (auto-vacuum: the reference is given back at once; C holds it until
-                    // `relocatePage` is done)
-                    self.unpin(candidate);
-                    if !is_commit || candidate <= n_fin {
-                        break candidate;
-                    }
-                };
-                if i_free >= i_last_pg {
-                    return Err(crate::corrupt_bkpt(format!(
-                        "allocated target page {i_free} >= tail page {i_last_pg}"
-                    )));
+                // `btreeGetPage(pBt, iLastPg, &pLastPg, 0)` (btree.c:4113) comes before the
+                // free page is looked for, and the reference is held until `relocatePage`
+                // is done (btree.c:4147).
+                // TODO(Y-63): with bCommit the same early get/hold costs two I/O more than C in
+                // ioerr2-7 (autoVacuumCommit); the cache residency of the moved page differs
+                // (sqlite3PagerMovepage renumbers the cache entry, the port copies the bytes), so
+                // the early get is limited to the incremental_vacuum case that was verified.
+                let hold_last = !is_commit;
+                if hold_last {
+                    self.pin(i_last_pg)?;
                 }
-                self.relocate_page(i_last_pg, e_type, ptr_page, i_free, is_commit)?;
+                let res = (|| -> Result<()> {
+                    if hold_last {
+                        self.pager.read_page_unchecked(i_last_pg)?;
+                    }
+                    let i_free = loop {
+                        let candidate = self.allocate_btree_page(mode)?;
+                        // releasePage(pFreePg) (btree.c:4143)
+                        self.unpin(candidate);
+                        if !is_commit || candidate <= n_fin {
+                            break candidate;
+                        }
+                    };
+                    if i_free >= i_last_pg {
+                        return Err(crate::corrupt_bkpt(format!(
+                            "allocated target page {i_free} >= tail page {i_last_pg}"
+                        )));
+                    }
+                    self.relocate_page(i_last_pg, e_type, ptr_page, i_free, is_commit)
+                })();
+                if hold_last {
+                    self.unpin(i_last_pg);
+                }
+                res?;
             }
         }
 

@@ -877,7 +877,7 @@ impl BtShared {
                     }
                     // SQLITE_DIRECT_OVERFLOW_READ: (1) read (2) offset==0 (3,4,5) the pager
                     // allows it (6) at least 4 bytes have already been written to the buffer.
-                    let direct = !write && offset == 0 && out >= 4 && self.pager.direct_overflow_read_ok(next_page);
+                    let direct = !write && !self.transfer_read && offset == 0 && out >= 4 && self.pager.direct_overflow_read_ok(next_page);
                     if write {
                         // copyPayload eOp==1: sqlite3PagerGet without PAGER_GET_READONLY, then
                         // sqlite3PagerWrite; the link is read before the data is stored
@@ -937,6 +937,15 @@ impl BtShared {
     #[inline]
     pub fn bc_payload(&mut self, cur: &mut BtCursor, offset: u32, buf: &mut [u8]) -> Result<()> {
         self.bc_access_payload(cur, offset, buf)
+    }
+
+    /// The source half of `sqlite3BtreeTransferRow` (btree.c:9814-9899): the whole payload of
+    /// the row `cur` is on, its overflow pages fetched through the page cache one at a time.
+    pub fn bc_transfer_payload(&mut self, cur: &mut BtCursor, buf: &mut [u8]) -> Result<()> {
+        self.transfer_read = true;
+        let res = self.bc_access_payload(cur, 0, buf);
+        self.transfer_read = false;
+        res
     }
 
     /// `sqlite3BtreePutData(pCsr, offset, amt, z)` (btree.c:11579): overwrites `data.len()`
