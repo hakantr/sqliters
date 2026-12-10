@@ -603,3 +603,17 @@ Not closed:
 - pendingrace-1.3: integrity_check after a hot journal with a failed PENDING upgrade should give "database is locked", Rust gives "malformed" (pager hot-journal path with tvfs2 ioerr).
 - memdb1-830: C opens a WAL on a deserialized memdb in exclusive locking mode (page1[19]==2, btree.c:3374, pager.c:7753) and wal_checkpoint then reports malformed; Rust never opens the WAL (journal_mode memory; pager lib.rs ~4190 and wal_supported() reject memdb). Needs WAL over memdb VFS with heap shm.
 - tkt-fc62af4523: 6/6 in three solo runs (flaky under load only).
+
+## Tur 8 (R80, pager/btree kalan farklar, Y-67 ikinci deneme)
+
+Commits (dal trunk-denetim, taban 875f2505):
+- cca92e75 pager: WAL over a deserialized memdb in exclusive mode (btree.c:3374, pager.c:7659/7691, memdb.c:176/331) -> memdb1 56/56
+- 4953fa29 vfs: unixLock takes PENDING only for a SHARED request or RESERVED->EXCLUSIVE (os_unix.c:1972-1991); SHARED->EXCLUSIVE with nShared>1 leaves the level unchanged -> pendingrace 5/5
+- a8bda383 btree: BtShared.pTmpSpace (bal_tmp) charged on the budget by the first write cursor (btree.c:2906, 4783) -> pcache2 7/7
+- f021f4ed vtab: constructor NOMEM ends in "out of memory" (vtab.c:620) -> fuzzerfault 79/79 (C iterates far more alloc points: bellek-sayi)
+- 0b5ffa43 stmt_status MEMUSED counts capacity() of the real containers (Vdbe::memory_used); dbstatus 145/145, dbstatus2 32/32; byte value differs from C: `bellek-bayt` candidate
+- (btree) removal of 62 dead public fns + cascade (Y-67 old eager paths)
+
+fts3fault 1199 -> 1192 (R79): bisected (base e8494ba1 1199, 662cd966 1199, 7adc9f68 1199, fb84ebcf 1199) to f2d67516 (nested PRAGMA opens TEMP earlier; allocation points shift). bellek-sayi, all pass.
+
+Y-67 remaining (not closed, second attempt): the production write path is BtCursor (btcursor.rs, bc_*), but BtShared still carries a parallel old implementation used only by tests/ and unit tests: insert_table/delete_table/insert_index(_c)/delete_index(_raw/_impl), scan_table (ParsedPage), `vc_*` VCursor layer (pins.rs), insert.rs BalCursor-based index insert, ParsedPage::parse (ptrmap::relocate, lib.rs read_parsed_page). core still calls scan_index/create_index/create_table. Next step: re-express those test wrappers as thin wrappers over bc_cursor/bc_insert/bc_delete/bc_index_moveto (needs an IdxKeyCompare impl in btree), then run the dead-code loop (tools in R80 scratch: rmfn.py/deadloop.py idea: cargo warnings "never used" -> delete). The shared per-page MemPage (intKey/leaf/nCell in the pcache extra area) and the raw_cell_offset mask change were not started: raw_cell_offset's readers slice raw[off..usable], so the C mask needs an off<usable guard.
