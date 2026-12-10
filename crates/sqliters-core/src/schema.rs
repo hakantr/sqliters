@@ -1536,6 +1536,15 @@ impl Schema {
                                 tbl.schema_rowid = rowid;
                                 tbl.name = name.clone();
                                 tbl.raw_sql = sql_text;
+                                // convertToWithoutRowidTable keeps the PRIMARY KEY index in the
+                                // schema under its automatic name (build.c): an sqlite_schema
+                                // row with that name and an empty sql finds it (prepare.c:185
+                                // sqlite3FindIndex), it is not an orphan.
+                                if tbl.without_rowid && !tbl.without_rowid_pk_autoindex_name.is_empty() {
+                                    linked_index_roots.push(&name, &tbl.without_rowid_pk_autoindex_name, rootpage);
+                                    auto_index_names
+                                        .insert(tbl.without_rowid_pk_autoindex_name.to_ascii_lowercase());
+                                }
                                 for auto in &autos {
                                     let tnum = if tbl.without_rowid && auto.origin == "pk" { rootpage } else { 0 };
                                     linked_index_roots.push(&name, &auto.name, tnum);

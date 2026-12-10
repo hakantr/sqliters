@@ -2372,7 +2372,11 @@ fn init_one(p: &mut Parse, i_db: usize) {
     // prepare.c:322-330 "sqlite3BtreeGetMeta(pDb->pBt, BTREE_SCHEMA_VERSION, ...)", 428
     // "pDb->pSchema->schema_cookie = meta[BTREE_SCHEMA_VERSION-1]": the cookie of the file the
     // rows were read from is the loaded schema's
-    if let Some(cookie) = host.load_schema_cookie(i_db) {
+    // (only a load C makes: a prepare against a schema that is already loaded reads no meta
+    // and keeps the in-memory cookie, which may be ahead of the file after a failed statement)
+    if p.db.schema_not_loaded
+        && let Some(cookie) = host.load_schema_cookie(i_db)
+    {
         p.db.a_db[i_db].schema_cookie = cookie;
     }
     // prepare.c:339-342 "pDb->pSchema->file_format = (u8)meta[BTREE_FILE_FORMAT-1]; if( file_format==0 )

@@ -1395,3 +1395,19 @@ Ana ölçüt: probe silindi. Sonuç sayısı git diff `--shortstat` (komit sonra
 ## Son durum (33. tur)
 - Ek düzeltmeler: ilk hazırlıkta FULL JOIN'in ikinci hazırlığı `nested_from_read_program` artık ilk sonucu kullanır (auth-9.3); `recompile_in_open_tx` `refresh_open_tx_schemas`ı ilk hazırlıktan ÖNCE yapar (auth2-2.4: generation); `c_generated_program` TEMP açmaz (`PreviewScope`, v6b_pragma_connection_prepare).
 - Doğrulama: hedefli 279 dosya (`r71/t1.lst`, `r71-a4`): koord-r61'den kötüleşen yok, nolock 25/25 (r61 17). Kilit/yetki günlükleri zz_nl3/nl5 C ile aynı; zz_nl7 yukarıdaki bilinen farklar dışında C ile aynı. cargo: 3 koordinatör hatası + 27 `v6b_*`/phase testi geçti; group64 k3 listesinden yalnız düzelen bir test fark.
+
+# 34. tur (R72: R69'un üç farkı, k4 düzeltmeleri)
+
+Dal `paylasim`, başlangıç `732873f7`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r72/`, etiketler `r72-*`, dondurulmuş ikili `target/c-ref-runs/bin/r72/`.
+
+## Yapılanlar
+- fkey1-8.3 (`schema.rs` yükleyici): WITHOUT ROWID tablonun PRIMARY KEY dizini şemada otomatik adıyla durur (build.c convertToWithoutRowidTable); `sqlite_schema`da o adı taşıyan boş-sql satırı prepare.c:185 `sqlite3FindIndex` ile bulunur, "orphan index" değildir. C satırı kökünü o dizine yazar ve REINDEX çalışma anında "database disk image is malformed" verir. Artık Rust da aynı.
+- Hata yolunda `pzTail`: `SqliteError.tail` (yeni alan, `with_tail`). `compile_in_session`'ın C-tarafı hata dönüşleri (çekirdek ayrıştırıcının reddettiği deyim ve reddedilen EXPLAIN) `c_prepare`'ın döndürdüğü `z_tail`'i taşır (tokenize.c sqlite3RunParser sonu `pParse->zTail = zSql`: tokenizer hata verdiğinde jeton başında, ayrıştırıcı hata verdiğinde hatalı jetonun sonunda kalır). Tcl `sqlite3_prepare` tail değişkeni ve `sha3_query`/`.sha3sum` iletisi (`error SQL statement [..]`) bunu kullanır; `run_statement_limit` hazırlık hatasını çekirdek ayrıştırıcı hatasından önce verir. 21 deyimlik karşılaştırma (`r72/z5.test`) C ile aynı.
+- `.eqp full`: CLI tek deyimi `c_stmt_explain(2)`, `(1)`, `(0)` ile değiştirir (shell.c.in:4252-4290), iki ayrı deyim hazırlamaz. vdbeapi.c:2159-2172 `haveEqpOps`: mod 2'de hazırlanan program OP_Explain'leri içerir, mod 1 onu olduğu gibi listeler (`Statement.c_have_eqp_ops`). Parametre, trigger ve DML deyimleriyle 314 satırlık çıktı sqlite3_ext ile aynı. Test: `crates/sqliters-cli/tests/r72_eqp_full.rs`.
+- k4 düzeltmesi (group65_bea52d9_v1_catalog_reader_lifecycle): `init_one` (build_tab.rs) her hazırlıkta çalışır; dosya çerezini yalnız C'nin gerçekten şema yüklediği hazırlıkta (`schema_not_loaded`) alır. Yüklü şema üstündeki hazırlık bellekteki çerezi (başarısız deyimin ileri aldığı) korur (prepare.c:322-330, 428).
+- phase1_tcl_handle_lifecycle `p1e_profile-1.2`: paylasim dalında tek başına, dosya olarak 3 kez ve `-p sqliters` ile geçiyor; yetenek birleşiminde (k4) yeniden üretilemedi. Koordinatörün k4 ağacında yeniden denenmeli.
+- `recompile_in_open_tx`: çekirdek ayrıştırıcının reddettiği EXPLAIN artık `select_prepare` ile bir kez, ilk iş hazırlanır (ikinci hazırlık `c_explain_bound` fallback'e indi).
+
+## Yapılmayanlar
+- vtab2-5.3: C, UTF-16 veritabanında SQL'deki tek başına bayt `\xC8`/`\xC9`'u ham bayt olarak ad tutar, şemaya yazarken U+FFFD olur, yeniden yüklemede "table X already exists" ile "malformed database schema" doğar. Port SQL'i `&str` olarak aldığı için geçersiz UTF-8 hazırlıkta U+FFFD'ye döner. Kök neden Y-65 (metin değerleri bayt tabanlı olmalı); bu turda kapanmadı.
+- Y-62 artıkları: `cgen::catalog_rows`/`Source::Refs` (c_prepare_diagnostic 12 çağrı, c_prepare_while_interrupted), `C_READ_REQUESTED` thread-local'i, `Schema::load_for_schema` tek okuma: başlanmadı.

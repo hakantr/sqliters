@@ -757,10 +757,21 @@ impl ScopedScalarSession<'_> {
     /// Prepare the first statement of `sql`, step it (to its end, or once with `first_only`) and
     /// finalize it. `readonly_only`: a statement that is not read-only is prepared, not run.
     fn run_statement_limit(&mut self, sql: &str, readonly_only: bool, first_only: bool) -> Result<ScopedQuery> {
-        let (parsed, _) = parse_one_for_prepare(sql)?;
+        let parsed = parse_one_for_prepare(sql).map(|(parsed, _)| parsed);
         let inner = &mut *self.inner;
         inner.ensure_usable()?;
-        let mut stmt = Statement::prepare_in_session(self.shared, inner, sql, PrepareMode::V2)?;
+        let mut stmt = match Statement::prepare_in_session(self.shared, inner, sql, PrepareMode::V2) {
+            Ok(stmt) => stmt,
+            // (the error of the prepare carries its `pzTail`: where C's parser stopped)
+            Err(e) => return Err(e),
+        };
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let _ = stmt.finalize_in_session(self.shared, inner);
+                return Err(e);
+            }
+        };
         let consumed = sql.len() - stmt.tail().len();
         let mut q = ScopedQuery {
             consumed,
@@ -8534,6 +8545,9 @@ pub struct Statement {
     /// `EXPLAIN <stmt>` only: the program C's code generator builds for the statement, when
     /// the port of the generator supports it (its listing is what `EXPLAIN` returns).
     c_explain: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
+    /// `Vdbe.haveEqpOps` (vdbeapi.c sqlite3_stmt_explain): the program was generated for EXPLAIN
+    /// QUERY PLAN, so it holds the OP_Explain opcodes that mode 1 then lists as well.
+    c_have_eqp_ops: bool,
     /// Diagnostic switch `SQLITERS_VDBE_EXEC` only (see `vdbe_host.rs`): the program the port
     /// of C's virtual machine runs for this statement instead of the core's executor.
     c_machine: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
@@ -10827,6 +10841,17 @@ impl Statement {
                 new.param_ptr[i] = self.param_ptr[i].clone();
             }
         }
+        // vdbeapi.c:2159-2172: "v->nMem>=10 && (eMode!=2 || v->haveEqpOps)": no reprepare, the
+        // program that holds the OP_Explain opcodes is listed in the other mode as it is;
+        // otherwise "v->haveEqpOps = eMode==2"
+        let reuse = e_mode != 0 && self.c_have_eqp_ops;
+        if reuse && let (Some(old), Some(slot)) = (self.c_explain.as_ref(), new.c_explain.as_mut()) {
+            let mut program = (**old).clone();
+            program.explain = e_mode as u8;
+            program.n_res_column = (12 - 4 * e_mode) as u16;
+            *slot = Arc::new(program);
+        }
+        new.c_have_eqp_ops = if reuse { true } else { e_mode == 2 };
         drop(std::mem::replace(self, new));
         0
     }
@@ -11554,12 +11579,13 @@ impl Statement {
                         result = cgen::c_explain_tail(inner, sql);
                         apply_codegen_pragma_effects(inner)?;
                     }
-                    if let (cgen::CExplain::Error { code, message, offset }, _, loaded) = result {
+                    if let (cgen::CExplain::Error { code, message, offset }, tail_ofs, loaded) = result {
                         if loaded {
                             // C's sqlite3ReadSchema() loaded the schemas before the error
                             inner.db_set.c_mark_schemas_loaded();
                         }
-                        let ce = SqliteError::with_extended(code, message);
+                        // (tokenize.c sqlite3RunParser: `pParse->zTail = zSql` where the parser stopped)
+                        let ce = SqliteError::with_extended(code, message).with_tail(tail_ofs.min(sql.len()));
                         return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
                     }
                     return Err(e);
@@ -11580,7 +11606,7 @@ impl Statement {
                                 // C's sqlite3ReadSchema() loaded the schemas before the error
                                 inner.db_set.c_mark_schemas_loaded();
                             }
-                            let ce = SqliteError::with_extended(code, message);
+                            let ce = SqliteError::with_extended(code, message).with_tail(tail_ofs.min(sql.len()));
                             return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
                         }
                         cgen::CExplain::Unsupported(why) => return Err(explain_not_ported(why)),
@@ -12008,6 +12034,7 @@ impl Statement {
             compiled_defer_fks: inner.db_set.c_defer_foreign_keys(),
             category: artifacts.category,
             c_explain,
+            c_have_eqp_ops: false,
             c_machine,
             c_machine_vm: None,
             write_vm_counters: [0; 9],
@@ -12931,11 +12958,16 @@ impl Statement {
             // (OP_Transaction already reset the schema whose cookie changed, sqlite3ResetOneSchema:
             // the catalog is brought up to the file before the generator reads the schema again, so
             // the generation the program is made for is the one it runs against)
-            if parsed_stmt.is_some() {
+            // (an EXPLAIN the core's parser rejects is C's to prepare, once, first, like any statement)
+            let rejected_explain = parsed_stmt.is_none() && cgen::is_explain(&self.raw_sql);
+            if parsed_stmt.is_some() || rejected_explain {
                 inner.refresh_open_tx_schemas()?;
             }
-            let select_schema_use = parsed_stmt.as_ref()
-                .map(|st| select_schema_use_of(inner, st, &self.raw_sql, bound_pattern_values));
+            let select_schema_use = match parsed_stmt.as_ref() {
+                Some(st) => Some(select_schema_use_of(inner, st, &self.raw_sql, bound_pattern_values)),
+                None if rejected_explain => Some(cgen::select_prepare(inner, &self.raw_sql, Some(&self.params), false)),
+                None => None,
+            };
             if let Some(e) = inner.c_schema_read_err.take() {
                 return Err(e);
             }
@@ -12964,7 +12996,10 @@ impl Statement {
                 bound_pattern_values,
             )?;
             let (parsed_stmt, c_explain) = match parsed_stmt {
-                None if cgen::is_explain(&self.raw_sql) => match cgen::c_explain_bound(inner, &self.raw_sql, &self.params) {
+                None if rejected_explain => match select_schema_use.as_ref().and_then(|u| u.prepared.take())
+                    .map(|prepared| cgen::explain_of_result(prepared, &self.raw_sql))
+                    .unwrap_or_else(|| cgen::c_explain_bound(inner, &self.raw_sql, &self.params))
+                {
                     cgen::CExplain::Program(prog) => {
                         (parse_one("EXPLAIN SELECT 1").ok().and_then(|(st, _)| st), Some(prog))
                     }
