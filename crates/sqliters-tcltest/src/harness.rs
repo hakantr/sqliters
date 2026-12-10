@@ -3077,6 +3077,7 @@ pub fn bootstrap_tester(
     let _ = interp.set_var("sqlite_found_count", "0".to_string());
     let _ = interp.set_var("sqlite_like_count", "0".to_string());
     let _ = interp.set_var("sqlite_sort_count", "0".to_string());
+    let _ = interp.set_var("sqlite3_max_blobsize", "0".to_string());
     let _ = interp.set_var("sqlite_xferopt_count", "0".to_string());
     let _ = interp.set_var("sqlite3_xferopt_count", "0".to_string());
     let _ = interp.set_var("sqlite_opentemp_count", "0".to_string());
@@ -16851,6 +16852,15 @@ pub(crate) fn flush_like_count(interp: &mut TclInterp) {
         let var = "::sqlite_sort_count";
         let prev = interp.get_var(var).ok().and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
         let _ = interp.set_var(var, (prev + t).to_string());
+    }
+    // vdbe.c sqlite3_max_blobsize (Tcl_LinkVar sqlite3_max_blobsize)
+    let b = sqliters_vdbe::functions::take_max_blobsize();
+    if b != 0 {
+        let var = "::sqlite3_max_blobsize";
+        let prev = interp.get_var(var).ok().and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
+        if i64::from(b) > prev {
+            let _ = interp.set_var(var, b.to_string());
+        }
     }
     // vdbe.c sqlite3_found_count (Tcl_LinkVar sqlite_found_count)
     let f = sqliters_vdbe::functions::take_found_count();
