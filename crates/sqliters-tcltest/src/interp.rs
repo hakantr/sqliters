@@ -3197,17 +3197,30 @@ impl<'scope> TclInterp<'scope> {
         let mut command_opt: Option<String> = None;
         let mut i = 0;
         while i + 1 < args.len() && args[i].starts_with('-') {
-            match args[i].as_str() {
+            // Tcl accepts any unambiguous prefix of the lsort options
+            // (tclCmdIL.c Tcl_LsortObjCmd uses Tcl_GetIndexFromObj).
+            const OPTS: [&str; 12] = [
+                "-ascii", "-command", "-decreasing", "-dictionary", "-increasing", "-index",
+                "-indices", "-integer", "-nocase", "-real", "-stride", "-unique",
+            ];
+            let arg = args[i].as_str();
+            let full = if OPTS.contains(&arg) {
+                arg
+            } else {
+                let m: Vec<&str> = OPTS
+                    .iter()
+                    .copied()
+                    .filter(|o| arg.len() >= 2 && o.starts_with(arg))
+                    .collect();
+                if m.len() == 1 { m[0] } else { arg }
+            };
+            match full {
                 "-integer" => kind = SortKind::Integer,
                 "-real" => kind = SortKind::Real,
                 "-ascii" | "-dictionary" => kind = SortKind::Ascii,
-                option if option.starts_with("-de") && "-decreasing".starts_with(option) => {
-                    decreasing = true
-                }
-                option if option.starts_with("-inc") && "-increasing".starts_with(option) => {
-                    decreasing = false
-                }
-                option if "-unique".starts_with(option) && option.len() >= 2 => unique = true,
+                "-decreasing" => decreasing = true,
+                "-increasing" => decreasing = false,
+                "-unique" => unique = true,
                 "-nocase" => nocase = true,
                 "-index" if i + 2 < args.len() => {
                     index_opt = Some(args[i + 1].clone());

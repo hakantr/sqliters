@@ -5443,9 +5443,14 @@ fn dispatch_host_builtin(
             let [arg] = args else {
                 return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} INTEGER\"")));
             };
-            let w: i64 = arg.trim().parse().map_err(|_| {
-                TclControl::Error(format!("expected integer but got \"{arg}\""))
-            })?;
+            // Tcl_GetWideIntFromObj accepts a bignum of up to 64 bits and keeps its low 64 bits
+            let t = arg.trim();
+            let w: i64 = t
+                .parse::<i64>()
+                .ok()
+                .or_else(|| t.parse::<u64>().ok().map(|u| u as i64))
+                .or_else(|| t.strip_prefix('-').and_then(|m| m.parse::<u64>().ok()).map(|u| u.wrapping_neg() as i64))
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{arg}\"")))?;
             sqliters_core::fts3_test_varint(w).map_err(TclControl::Error)?;
             Ok(String::new())
         }

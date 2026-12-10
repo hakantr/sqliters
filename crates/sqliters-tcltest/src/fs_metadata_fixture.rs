@@ -16,7 +16,139 @@ const TREE_ROOT: &str = "/";
 
 pub(crate) fn register(conn: &Connection, cwd: &Path) -> Result<()> {
     conn.register_module(Arc::new(FsMetadataModule::Directory(cwd.to_path_buf())))?;
-    conn.register_module(Arc::new(FsMetadataModule::Tree))
+    conn.register_module(Arc::new(FsMetadataModule::Tree))?;
+    conn.register_module(Arc::new(FsModule { cwd: cwd.to_path_buf() }))
+}
+
+/// The `fs` module of `test_fs.c` (fsConnect .. fsBestIndex): `CREATE VIRTUAL TABLE t USING
+/// fs(idx)` where `idx` is a table whose first column is an INTEGER PRIMARY KEY and whose second
+/// column holds file paths. Columns: the first column of `idx` and the contents of the file.
+struct FsModule {
+    cwd: PathBuf,
+}
+
+/// sqlite3_mprintf("%Q")
+fn quote_q(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+impl VirtualTableModule for FsModule {
+    fn name(&self) -> &str {
+        "fs"
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn create(&self, ctx: &mut dyn VTabHostContext, args: &[String]) -> Result<Box<dyn VirtualTable>> {
+        self.connect(ctx, args)
+    }
+
+    /// `fsConnect` (test_fs.c:606); xCreate and xConnect are the same
+    fn connect(&self, ctx: &mut dyn VTabHostContext, args: &[String]) -> Result<Box<dyn VirtualTable>> {
+        if args.len() != 1 {
+            return Err(SqliteError::new(ErrorCode::Error, "wrong number of arguments"));
+        }
+        let table = FsTable { cwd: self.cwd.clone(), db: ctx.db_name().to_owned(), tbl: args[0].clone() };
+        ctx.declare_vtab("CREATE TABLE x(path TEXT, data TEXT)")?;
+        Ok(Box::new(table))
+    }
+}
+
+struct FsTable {
+    cwd: PathBuf,
+    db: String,
+    tbl: String,
+}
+
+impl VirtualTable for FsTable {
+    /// `fsBestIndex` (test_fs.c:762)
+    fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
+        for (i, constraint) in info.constraints.iter().enumerate() {
+            if constraint.i_column < 0 && constraint.usable && constraint.op == VTabConstraintOp::Eq {
+                info.constraint_usage[i] = VTabConstraintUsage { argv_index: 1, omit: false };
+                info.idx_num = 1;
+                info.estimated_cost = 1.0;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn open(&self) -> Result<Box<dyn VirtualCursor>> {
+        Ok(Box::new(FsCursor {
+            cwd: self.cwd.clone(),
+            db: self.db.clone(),
+            tbl: self.tbl.clone(),
+            rows: VecDeque::new(),
+        }))
+    }
+}
+
+struct FsCursor {
+    cwd: PathBuf,
+    db: String,
+    tbl: String,
+    rows: VecDeque<Vec<Value>>,
+}
+
+impl VirtualCursor for FsCursor {
+    /// `fsFilter` (test_fs.c:678)
+    fn filter(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        idx_num: i32,
+        _idx_str: Option<&str>,
+        args: &[Value],
+    ) -> Result<()> {
+        let (db, tbl) = (quote_q(&self.db), quote_q(&self.tbl));
+        let rows = if idx_num == 1 {
+            ctx.query_sql(&format!("SELECT * FROM {db}.{tbl} WHERE rowid=?"), args)?
+        } else {
+            ctx.query_sql(&format!("SELECT * FROM {db}.{tbl}"), &[])?
+        };
+        self.rows = rows.into();
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<()> {
+        self.rows.pop_front();
+        Ok(())
+    }
+
+    fn eof(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// `fsColumn` (test_fs.c:710)
+    fn column(&self, col_idx: usize) -> Result<Value> {
+        let Some(row) = self.rows.front() else { return Ok(Value::Null) };
+        if col_idx == 0 {
+            return Ok(row.first().cloned().unwrap_or(Value::Null));
+        }
+        let name = match row.get(1) {
+            Some(Value::Text(t)) => t.clone(),
+            Some(Value::Integer(i)) => i.to_string(),
+            Some(Value::Real(f)) => f.to_string(),
+            _ => String::new(),
+        };
+        // open(zFile, O_RDONLY): a NULL path makes open() fail as well
+        let bytes = fs::read(self.cwd.join(&name))
+            .map_err(|_| SqliteError::new(ErrorCode::IoErr, "disk I/O error"))?;
+        let end = bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len());
+        Ok(Value::Text(String::from_utf8_lossy(&bytes[..end]).into_owned()))
+    }
+
+    /// `fsRowid` (test_fs.c:751)
+    fn rowid(&self) -> Result<i64> {
+        Ok(match self.rows.front().and_then(|r| r.first()) {
+            Some(Value::Integer(i)) => *i,
+            Some(Value::Real(f)) => *f as i64,
+            Some(Value::Text(t)) => t.trim().parse::<i64>().unwrap_or(0),
+            _ => 0,
+        })
+    }
 }
 
 #[derive(Clone)]
