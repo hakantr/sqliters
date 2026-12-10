@@ -381,3 +381,13 @@ Calisma agaci temiz (yalniz yerel tools/c-ref run-one/run-all/report.py degisikl
 3. dbpagefault-2-*: `apply_journal_mode_on_slot` sayfa 1'i okuyor (C OP_JournalMode okumaz); denendi, kapanmadi.
 4. mutex1, mutex2 (install_mutex_counters, read_mutex_counters), tkt2565 (sqlite3_config_alt_pcache): harness komutlari ve mutex/pcache katmani yok.
 5. types3-1.6 (Tcl bytearray tip izleme), walshared ve wal4 (koord ile ayni, onceden var).
+
+# Tur 9 (R73, swarmvtab ailesi ve yetenek kuyrugu)
+
+Baslangic 6c17c314 (trunk-denetim), referans C 01d2ef3c. (Bu bolum calisirken guncellenir.)
+
+## 1. Yapilanlar (C -> once -> sonra)
+- 89032b3f swarmvtab (ext/misc/unionvtab.c:210-1383 tam port): `crates/sqliters-core/src/misc_ext/unionvtab.rs` bastan yazildi. Her kaynak kendi `Connection`i (sqlite3_open_v2 READONLY|URI, varsayilan VFS = `vfs_find(None)`), `maxopen` kapanabilir listesi (unionCloseSources/unionOpenDatabase/unionIncrRefcount/unionFinalizeCsrStmt), missing/openclose UDF'leri ana baglantinin hazir deyimleri (`LentSql::prepare_stmt`, unionConfigureVtab/unionInvokeOpenClose), imlec adim adim okur (doUnionNext; unionvtab icin de: deyim ana baglantidan odunc, `next_ctx`). swarmvtab 4/39 -> 39/39, swarmvtab2 0/7 -> 7/7, swarmvtab3 4/24 -> 24/24, swarmvtabfault script-error -> 59/59 (C 1507), unionvtabfault 24/133 -> 138/138 (C 2187), unionvtab 117/117.
+  - Bilinen fark: xClose'ta (ana bilgisayar yok) kapanan kaynagin `openclose(1)` cagrisi bir sonraki ana bilgisayarli cagriya (filter/next/destroy) ertelenir (`pending_close`); C hemen cagirir. Yalniz birden cok imlecin maxopen'i astigi durumda gorulur.
+  - Bellek-sayi: swarmvtabfault 59 vs 1507, unionvtabfault 138 vs 2187 yalniz do_faultsim_test dongu sayisi (kapsam eksik; ilgili C ayirma noktalari butceye bagli degil).
+- fts3rnd alt test sayisi (C 168896, Rust 139716): NEDEN BULUNDU, dongu kisalmiyor. 100 deneme x 5 tur x 260 = 129480 sabit alt test iki tarafta da var; fark yalniz `iTest==100 && nodesize==50` iterasyonunda (DO_MALLOC_TEST=1, `do_select_test` -> malloc_common.tcl doPassiveTest): C 50/ASC 18367 + 50/DESC 21049 = 39416 alt test, Rust 10236. doPassiveTest sayisi deyimdeki ayirma sayisinin karesi (iLimit dongusu) -> bellek-sayi sinifi (C'nin her malloc noktasi butceye bagli degil), Tcl rand/srand/expr degil. Kaydi `tools/c-ref/sapmalar.tsv`'ye koordinator yazar (ben yazmam): dosya fts3rnd, tur bellek-sayi, durum gecici (kapsam eksik).
