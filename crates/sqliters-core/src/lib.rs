@@ -108,7 +108,7 @@ use crate::busy::{BusyPolicy};
 use crate::txn::{CommitFailureDisposition, commit_all_databases, commit_transaction, release_savepoint_op, rollback_all_databases};
 
 
-use crate::stmt_class::{StmtCategory, classify_stmt_category, parse_incremental_vacuum_limit, stmt_requires_schema};
+use crate::stmt_class::{StmtCategory, classify_stmt_category, stmt_requires_schema};
 
 use crate::uri::{parse_sqlite_uri};
 pub use db_set::{
@@ -1594,11 +1594,6 @@ pub(crate) enum RunningExec {
         pending_changes: Option<i64>,
     },
     ParkedReturningWrite(Box<ParkedReturningWrite>),
-    IncrementalVacuum {
-        db_instance: SchemaInstanceId,
-        remaining: u32,
-        abort_snapshot: WriteAbortSnapshot,
-    },
     PendingCommit {
         release_savepoint: Option<String>,
         last_busy: SqliteError,
@@ -4309,14 +4304,6 @@ impl ConnectionInner {
                     shared,
                 )
             }
-            RunningExec::IncrementalVacuum { abort_snapshot, .. } => self.finish_activity(
-                hid,
-                ActivityFinish::WriteCompleted {
-                    abort_snapshot,
-                    pending_changes: None,
-                },
-                shared,
-            ),
             RunningExec::PendingCommit { last_busy, .. } => {
                 let _ = self.finish_activity(hid, ActivityFinish::PendingCommitAborted, shared);
                 Err(last_busy)
@@ -13982,234 +13969,6 @@ impl Statement {
                 }
             }
 
-            StmtCategory::IncrementalVacuum => {
-                let Some(Stmt::Pragma {
-                    ref schema,
-                    ref value,
-                    ..
-                }) = self.stmt
-                else {
-                    unreachable!("StmtCategory::IncrementalVacuum requires Stmt::Pragma");
-                };
-                let db_id = match inner.db_set.resolve_schema_or_err(schema.as_deref()) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(e.clone()),
-                        };
-                        return Err(e);
-                    }
-                };
-                if db_id == DatabaseId::TEMP {
-                    self.lifecycle = StatementLifecycle::Halted { last_error: None };
-                    return Ok(StepResult::Done);
-                }
-                let mut remaining = parse_incremental_vacuum_limit(value.as_ref());
-                let Some(db_inst) = inner
-                    .db_set
-                    .slot(db_id)
-                    .filter(|s| s.btree.is_some())
-                    .map(|s| s.schema_instance_id)
-                else {
-                    self.lifecycle = StatementLifecycle::Halted { last_error: None };
-                    return Ok(StepResult::Done);
-                };
-
-                let prev_tx_state = inner
-                    .db_set
-                    .slot(db_id)
-                    .unwrap()
-                    .btree
-                    .as_ref()
-                    .unwrap()
-                    .transaction_state();
-                let opened_write_here = prev_tx_state != TransactionState::Write;
-                let base_sp_depth = inner.savepoints.len();
-                if opened_write_here {
-                    let res = {
-                        let bt = inner
-                            .db_set
-                            .slot_mut(db_id)
-                            .unwrap()
-                            .btree
-                            .as_mut()
-                            .unwrap();
-                        inner.busy_policy.retry_btree(bt, |b| {
-                            b
-                                .begin_write_with_savepoint_depth(base_sp_depth)
-                        })
-                    };
-                    if let Err(e) = res {
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(e.clone()),
-                        };
-                        return Err(e);
-                    }
-                } else if base_sp_depth > 0 {
-                    let bt = inner
-                        .db_set
-                        .slot_mut(db_id)
-                        .unwrap()
-                        .btree
-                        .as_mut()
-                        .unwrap();
-                    if let Err(e) = bt.pager_mut().ensure_subsavepoints(base_sp_depth) {
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(e.clone()),
-                        };
-                        return Err(e);
-                    }
-                }
-
-                let pre_summary = inner.activity.summary_excluding(hid, &inner.db_set);
-                let db_bit = 1u16.checked_shl(db_id.index() as u32).unwrap_or(0);
-                let cleanup_unstarted_write = |inner: &mut ConnectionInner| {
-                    if opened_write_here
-                        && (pre_summary.other_write_db_mask & db_bit) == 0
-                        && pre_summary.other_writers == 0
-                    {
-                        let retain_read = prev_tx_state == TransactionState::Read
-                            || (pre_summary.other_read_db_mask & db_bit) != 0;
-                        if let Some(slot) = inner.db_set.slot_mut(db_id)
-                            && let Some(ref mut bt) = slot.btree
-                            && let Err(rb_err) = bt.rollback_with_trip(
-                                extended::SQLITE_ABORT_ROLLBACK,
-                                true,
-                                retain_read,
-                            )
-                        {
-                            let _ = rb_err;
-                        }
-                    }
-                };
-
-                let stmt_sp_slot = if !inner.is_autocommit() || pre_summary.other_writers > 0 {
-                    let sp_idx = inner.stmt_journal_slot();
-                    let ensure_res = inner
-                        .db_set
-                        .slot_mut(db_id)
-                        .unwrap()
-                        .btree
-                        .as_mut()
-                        .unwrap()
-                        .pager_mut()
-                        .ensure_subsavepoints(sp_idx + 1);
-                    if let Err(e) = ensure_res {
-                        cleanup_unstarted_write(inner);
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(e.clone()),
-                        };
-                        return Err(e);
-                    }
-                    Some(sp_idx)
-                } else {
-                    None
-                };
-
-                if !inner.is_autocommit() {
-                    inner.in_user_btree_tx = true;
-                }
-
-                let abort_snapshot = WriteAbortSnapshot {
-                    stmt_sp_slot,
-                    touched_write_instances: SmallInstVec::single(db_inst),
-                    started_read_instances: SmallInstVec::new(),
-                    fk_before: inner.deferred_fk_suspects.clone(),
-                    rt_before: inner.runtime,
-                    is_dml: false,
-                    mutation_len_before: inner.mutation_pipeline.len(),
-                    schemas_before: inner.snapshot_open_schemas(),
-                    schema_gen_before: inner.schema_generation,
-                    v1_expire_gen_before: inner.v1_expire_generation,
-                    schema_changed_before: inner.schema_changed_in_tx,
-                };
-
-                inner.activity.start_with_instances(
-                    hid,
-                    true,
-                    true,
-                    SmallInstVec::single(db_inst),
-                    SmallInstVec::single(db_inst),
-                );
-                if let Err(e) = inner.check_any_interrupted() {
-                    let final_err = inner.abort_write_statement(hid, &e, abort_snapshot, shared);
-                    self.lifecycle = StatementLifecycle::Halted {
-                        last_error: Some(final_err.clone()),
-                    };
-                    return Err(final_err);
-                }
-
-                if remaining == 0 {
-                    return match inner.finish_activity(
-                        hid,
-                        ActivityFinish::WriteCompleted {
-                            abort_snapshot,
-                            pending_changes: None,
-                        },
-                        shared,
-                    ) {
-                        Ok(()) => {
-                            self.lifecycle = StatementLifecycle::Halted { last_error: None };
-                            Ok(StepResult::Done)
-                        }
-                        Err(e) => {
-                            self.lifecycle = StatementLifecycle::Halted {
-                                last_error: Some(e.clone()),
-                            };
-                            Err(e)
-                        }
-                    };
-                }
-
-                remaining -= 1;
-                let step_res = inner
-                    .db_set
-                    .slot_mut(db_id)
-                    .unwrap()
-                    .btree
-                    .as_mut()
-                    .unwrap()
-                    .incremental_vacuum_step();
-                match step_res {
-                    Ok(true) => {
-                        self.lifecycle =
-                            StatementLifecycle::Running(RunningExec::IncrementalVacuum {
-                                db_instance: db_inst,
-                                remaining,
-                                abort_snapshot,
-                            });
-                        Ok(StepResult::Row(Row::new(Vec::new())))
-                    }
-                    Ok(false) => match inner.finish_activity(
-                        hid,
-                        ActivityFinish::WriteCompleted {
-                            abort_snapshot,
-                            pending_changes: None,
-                        },
-                        shared,
-                    ) {
-                        Ok(()) => {
-                            self.lifecycle = StatementLifecycle::Halted { last_error: None };
-                            Ok(StepResult::Done)
-                        }
-                        Err(e) => {
-                            self.lifecycle = StatementLifecycle::Halted {
-                                last_error: Some(e.clone()),
-                            };
-                            Err(e)
-                        }
-                    },
-                    Err(err) => {
-                        let final_err =
-                            inner.abort_write_statement(hid, &err, abort_snapshot, shared);
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(final_err.clone()),
-                        };
-                        Err(final_err)
-                    }
-                }
-            }
-
             StmtCategory::Write => {
                 // (the transaction and lock work before the program runs is not the core's
                 // execution: an error there is not counted as a statement that ran on it)
@@ -14899,87 +14658,6 @@ impl Statement {
                     unreachable!("matched above");
                 };
                 self.advance_parked_returning(hid, shared, inner, state)
-            }
-
-            RunningExec::IncrementalVacuum {
-                db_instance,
-                remaining,
-                abort_snapshot,
-            } => {
-                if let Err(e) = inner.check_any_interrupted() {
-                    let snap = abort_snapshot.clone();
-                    let final_err = inner.abort_write_statement(hid, &e, snap, shared);
-                    self.lifecycle = StatementLifecycle::Halted {
-                        last_error: Some(final_err.clone()),
-                    };
-                    return Err(final_err);
-                }
-
-                if *remaining == 0 {
-                    let snap = abort_snapshot.clone();
-                    return match inner.finish_activity(
-                        hid,
-                        ActivityFinish::WriteCompleted {
-                            abort_snapshot: snap,
-                            pending_changes: None,
-                        },
-                        shared,
-                    ) {
-                        Ok(()) => {
-                            self.lifecycle = StatementLifecycle::Halted { last_error: None };
-                            Ok(StepResult::Done)
-                        }
-                        Err(e) => {
-                            self.lifecycle = StatementLifecycle::Halted {
-                                last_error: Some(e.clone()),
-                            };
-                            Err(e)
-                        }
-                    };
-                }
-
-                *remaining -= 1;
-                let step_res = match inner
-                    .db_set
-                    .slot_by_instance_mut(*db_instance)
-                    .and_then(|s| s.btree.as_mut())
-                {
-                    Some(bt) => bt.incremental_vacuum_step(),
-                    None => Ok(false),
-                };
-                match step_res {
-                    Ok(true) => Ok(StepResult::Row(Row::new(Vec::new()))),
-                    Ok(false) => {
-                        let snap = abort_snapshot.clone();
-                        match inner.finish_activity(
-                            hid,
-                            ActivityFinish::WriteCompleted {
-                                abort_snapshot: snap,
-                                pending_changes: None,
-                            },
-                            shared,
-                        ) {
-                            Ok(()) => {
-                                self.lifecycle = StatementLifecycle::Halted { last_error: None };
-                                Ok(StepResult::Done)
-                            }
-                            Err(e) => {
-                                self.lifecycle = StatementLifecycle::Halted {
-                                    last_error: Some(e.clone()),
-                                };
-                                Err(e)
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let snap = abort_snapshot.clone();
-                        let final_err = inner.abort_write_statement(hid, &err, snap, shared);
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(final_err.clone()),
-                        };
-                        Err(final_err)
-                    }
-                }
             }
 
             RunningExec::MachineControl { .. } => {
