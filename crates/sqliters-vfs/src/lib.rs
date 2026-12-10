@@ -2742,6 +2742,14 @@ impl OsFile {
         l_len: i64,
         fallback_ioerr: i32,
     ) -> Result<()> {
+        // posixUnlock reports a failed F_UNLCK request as the fixed SQLITE_IOERR_UNLOCK and a
+        // failed downgrade to a shared lock as the fixed SQLITE_IOERR_RDLOCK (os_unix.c:2037-2042,
+        // 2209-2218, 2227-2229, 2252-2258): sqliteErrorFromPosixError() is not applied, so
+        // EAGAIN and friends do not become SQLITE_BUSY there.
+        let fixed_error = l_type == sys::unix::F_UNLCK || fallback_ioerr == extended::SQLITE_IOERR_RDLOCK;
+        let on_unlock_failure = |e: SqliteError| {
+            if fixed_error { SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()) } else { e }
+        };
         if self.style == UnixLockStyle::Excl && !self.readonly {
             if !inode.b_process_lock {
                 sys::unix::set_posix_lock(
@@ -2750,13 +2758,14 @@ impl OsFile {
                     self.lock_geometry.shared_first_offset() as i64,
                     self.lock_geometry.shared_size() as i64,
                     fallback_ioerr,
-                )?;
+                )
+                .map_err(on_unlock_failure)?;
                 inode.b_process_lock = true;
                 inode.n_lock += 1;
             }
             return Ok(());
         }
-        sys::unix::set_posix_lock(fd, l_type, l_start, l_len, fallback_ioerr)
+        sys::unix::set_posix_lock(fd, l_type, l_start, l_len, fallback_ioerr).map_err(on_unlock_failure)
     }
 }
 
