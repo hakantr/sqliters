@@ -2,17 +2,19 @@
 
 Bu not koordinatör oturumunun (ana worktree, dal `tek-c-yolu`) devridir. Kurallar `AGENTS.md`'dedir ("Çalışma düzeni ve kararlar"); burada yalnız anlık durum, yöntem ve sıradaki adımlar var. Yeni koordinatör oturumu önce `AGENTS.md`, `docs/DURUM.md` ve bu notu okur.
 
-## 0. Güncel (2026-12-10 03:20, oturum sürüyor)
+## 0. Güncel (2026-12-10 04:10, oturum sürüyor)
 
-- **Referans `01d2ef3c`** (15 commit; §4 yöntemiyle). Betikler: `target/koord/ref31.sh` (sqliters-ref'te derleme + C tabanı), `ref31-main.sh` (ana ağaç geçişi). Eskiler `*-e524460b`.
-- **d31:** Tcl bitti, backup_ioerr tek başına ve CLI sürüyor (`target/koord/d31-tcl.log`). `cargo test` 64; yeni 5'i kaynak kimliği (R64 kapattı).
-- **Doğrulamada (taban d31):**
-  - koord-r64: `trunk-denetim` `bebea24d` (R64 + iki reprepare beklentisi yeni C'ye, koordinatör). cargo 59 = koord-r61. Tcl: `target/koord/koord-r64-tcl.log`.
-  - koord-r63: `paylasim` `cab9d55e` = R63 `86635a1d` + `bebea24d` (çakışmasız birleşim). cargo 59 = koord-r61. Tcl: `target/koord/koord-r63-tcl.log`.
-  - Birleştirme sırası: önce `bebea24d`, sonra `cab9d55e` (`tek-c-yolu`'na `--no-ff`).
-  - e_fts3 5904 → 5903: kalıcı OOM döngüsü (`DO_MALLOC_TEST=2`, 9.1.6), iki tarafta pass, yalnız toplam; `bellek-sayi` tanımına uyuyor, birleştirmeyi engellemez. Koşular bitince `sapmalar.tsv`'ye "geçici (kapsam eksik)" kaydı eklenecek (DO_MALLOC_TEST=0 sayılarının C ile aynı olduğu ayrıca gösterilmeli).
-- **Ajanlar:** R65 `yetenek` tur 8 (Y-66; sqliters-wt), R66 `trunk-denetim` tur 3 (y64-ext…; sqliters-ref, başlangıç `d8f89600`). `paylasim` boş: sonraki tur 31 = probe kaldırma (btree-esit.md 30. tur sırası), nolock `nolock=1`/IMMUTABLE, D4–D6, 8500373/10c4e66, misc005 3550.
-- Scratch: `/tmp/claude-1000/s/090254133245/scratchpad/` (r63, r64, r65, r66, k63, k64). Y-64 listeleri kalıcı: `target/koord/y64/`.
+- **Referans `01d2ef3c`.** **d31 bitti** (`benchmarks/tek-c-yolu/denetim.md`): 1134 tam eşit; kötü 3'ü yeni C testleri (R64 kapatır).
+- **Doğrulamalar (taban d31, `target/koord/<etiket>-tcl.log`):**
+  - koord-r64: `trunk-denetim` `bebea24d` (R64 + iki reprepare beklentisi). cargo 59 = koord-r61. Tcl sürüyor.
+  - koord-r63: `paylasim` `cab9d55e` (R63 + R64). cargo 59. Tcl sürüyor.
+  - koord-r65: `yetenek` `fb4ad891` (R65 + R63 + R64). cargo 59. Tcl sürüyor.
+  - k1: `yetenek` `adebe723` (+ R66 `7df14ee6` + R67 `e42da621`; vfs/lib.rs IOCAP sabiti çakışması elle). cargo 62: R66 `c44215aa` DROP TABLE'da sahte CORRUPT (yeniden üretme `scratchpad/k64/dc.sql`); R69'a mesajla verildi. k1 Tcl koşulmayacak; R69 düzeltmesinden sonra k2 (R66 + düzeltme + R67 + R68) kurulup doğrulanacak.
+  - Birleştirme sırası: `bebea24d` → `cab9d55e` → `fb4ad891` (her biri temizse), sonra k2.
+  - e_fts3 5904 → 5903: R67 analizi tamam (OOM dışı 194 alt test C ile aynı, fark 72 OOM döngüsünün sayısı); koşular bitince `sapmalar.tsv`/`SAPMALAR.md`'ye `bellek-sayi` "geçici" kaydı.
+- **Ajanlar:** R68 `paylasim` 32. tur (sqliters-sc, `79d56f4c`'den; Y-62 adım 2 kademeli, düz SELECT önce), R69 `trunk-denetim` tur 4 (sqliters-ref, `82fd2ed2`'den; önce c44215aa düzeltmesi, sonra y64 birim tabloları). Boş: `yetenek` (k1 orada; sonraki tur swarmvtab, dbpagefault-2, mutex, types3-1.6).
+- **Kullanıcıya raporlanan:** Y-62 adım 2 R63 ve R67'de başlanmadı (iki tur); R68'de kademeli plan.
+- Scratch: `/tmp/claude-1000/s/090254133245/scratchpad/`. Y-64 listeleri: `target/koord/y64/`.
 
 ## 1. Anlık durum (2026-12-09 kapanış)
 

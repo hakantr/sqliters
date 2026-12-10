@@ -621,3 +621,15 @@ Referans `b5cfd9aa` → `65ceee7c` (3.55.0 sürüm check-in'i; 3 commit, `docs/Y
 - koord-r59'a göre iyileşen: backup 869 → 873/873, func7 73 → 74/74, indexA 157 → 158/158, indexexpr1 141 → 144/144, substr 103 → 106/106, window1 352 → 355/355. Kötüleşen yok.
 - CLI: misc001.sql 1 → 0 hata, misc004.sql 9 → 7 hata, diğerleri aynı.
 - `cargo test`: 59 hata; d30'a göre yeni ad yok; `upstream_window_tcl_suites_audit` ve `window1::test_window1` düzeldi.
+
+## d31 (kod `df2a503b` = `9b8682e`, referans `01d2ef3c` 3.56.0 trunk, 2026-12-10)
+
+- **Referans yenileme:** `e524460b` → `01d2ef3c`, 15 commit (F2.17; port R64'te). C ikilileri `sqliters-ref`'te derlendi (`target/koord/ref31.sh`), ana ağaç aynı gün geçti (`ref31-main.sh`). testfixture'ın `compile_options` listesi değişmedi.
+- **C tabanı** (`taban-c`, JOBS=6, TIMEOUT=3000): 28 dosyanın sayısı değişti: index 120 → 302, reprepare 42 → 56, regexp2 81 → 92, func 15030 → 15033, tkt-9f2eb3abac 220 → 222 ve faultsim toplamları (fts5fault*, fts5securefault, fts3fault/2/3, fts4merge2, rtree3, crash). R64'e göre faultsim değişimi ca41026/e82aba8'in `aVarRep` ayırmasından (kaynak okuması). CLI tabanı aynı.
+- **Rust** (ikililer `d31-df2a503`, JOBS=5, TIMEOUT=3000; backup_ioerr tek başına TIMEOUT=10800; aynı sırada iki ajan çalışıyordu):
+  - eşit 1300, bilinçli sapma 2, kapsam eksik 82, fark 160; 1134 dosya C ile tam eşit;
+  - koord-r61'e göre kötü 3, üçü de yeni C testleri: func-4.41, regexp2-10.*, reprepare-1.5.x/1.7 (R64 portları kapatır); iyi 1: index 302/302;
+  - backup_ioerr 81376 = C; fts3rnd 97466/139716 (Y-48, koord-r61 ile aynı); fuzz4 9/9.
+- **`cargo test --workspace`:** 64; koord-r61'e göre yeni 5'in hepsi kaynak kimliği uyuşmazlığı (Rust `e524460b`'nin kimliğini veriyordu; R64 `bf93918b` kapatır).
+- **CLI:** koord-r61 ile aynı.
+- Ham sonuçlar: `target/c-ref-runs/d31/`, `d31.tsv`, `d31-classes.txt`, `d31-sql.tsv`, `d31-cargo-test.log`, `d31-cargo-fails.txt`; günlük `target/koord/d31-tcl.log`.
