@@ -11,9 +11,10 @@ Bu not koordinatör oturumunun (ana worktree, dal `tek-c-yolu`) devridir. Kurall
   - koord-r65 (`fb4ad891`): cargo 59; Tcl 382 dosyada durduruldu, k2 kapsıyor.
   - k1 (`adebe723`): cargo 62, R66 `c44215aa` sahte CORRUPT; R69 `3fb1cfbe` düzeltti. Tcl koşulmadı.
   - **k2** (`yetenek` `2de82e60` = k1 + trunk-denetim `c2e3e3ca` R69; ikililer `bin/k2-2de82e6`): cargo 59 = koord-r61. Tcl sürüyor (`koord-k2-tcl.log`). Fark çıkarsa dosyayı `bin/r65-fb4ad89` ile tek başına koşup kaynağı ayır.
+  - **k3** (`yetenek` `4965f30c` = k2 + paylasim `28cfb5b6` R68; ikililer `bin/k3-4965f30`): cargo 62. R68'in yeni 3 hatası (alter_table_add_column_matches_c: iç içe `pragma_quick_check` "not ported"; group64_strict_without_rowid_pk_scan… 9≠8; invalid_timeout_setter… busy 2≠1) R71'e mesajla verildi. Tcl, r63/r64 bitince koşulacak.
   - Birleştirme sırası: `bebea24d` (koord-r64) → `cab9d55e` (koord-r63) → `2de82e60` (k2; yetenek dalı, R65/R66/R67/R69 içerir). trunk-denetim'in `aa2ea129`'u yalnız belge birleştirmesi; R70 orada sürüyor.
   - e_fts3 5904 → 5903: R67 analizi tamam (OOM dışı 194 alt test C ile aynı, fark 72 OOM döngüsünün sayısı); koşular bitince `sapmalar.tsv`/`SAPMALAR.md`'ye `bellek-sayi` "geçici" kaydı.
-- **Ajanlar:** R68 `paylasim` 32. tur (sqliters-sc, `79d56f4c`'den; Y-62 adım 2 kademeli, düz SELECT önce), R70 FTS3 kuyruğu (sqliters-ref, dal `trunk-denetim`, `aa2ea129`'dan; Y-48 fts3rnd önce). R69 bitti (`c2e3e3ca`). Boş: `yetenek` (k2 orada; sonraki tur swarmvtab, dbpagefault-2, mutex, types3-1.6). R69'un paylasim'e bulduğu üç fark: prepare kuyruğu (eb14d27), `.eqp full` (b895bb3), şema yükleme sarmalı (vtab2-5.3, fkey1-8.3).
+- **Ajanlar:** R71 `paylasim` 33. tur (sqliters-sc, `f717c8f3`'ten; önce k3'ün 3 cargo hatası, sonra PRAGMA/VACUUM/ATTACH/vtab/yetkilendirici ve probe'un silinmesi; R68 bitti `28cfb5b6`), R70 FTS3 kuyruğu (sqliters-ref, dal `trunk-denetim`, `aa2ea129`'dan; Y-48 fts3rnd önce). R69 bitti (`c2e3e3ca`). Boş: `yetenek` (k2 orada; sonraki tur swarmvtab, dbpagefault-2, mutex, types3-1.6). R69'un paylasim'e bulduğu üç fark: prepare kuyruğu (eb14d27), `.eqp full` (b895bb3), şema yükleme sarmalı (vtab2-5.3, fkey1-8.3).
 - **Kullanıcıya raporlanan:** Y-62 adım 2 R63 ve R67'de başlanmadı (iki tur); R68'de kademeli plan.
 - Scratch: `/tmp/claude-1000/s/090254133245/scratchpad/`. Y-64 listeleri: `target/koord/y64/`.
 
