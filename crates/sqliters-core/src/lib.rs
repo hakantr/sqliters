@@ -6374,6 +6374,7 @@ impl Connection {
                 let cur = inner.db_set.set_enable_view(flag);
                 if prev != cur {
                     inner.schema_generation += 1;
+                    inner.db_set.c_expire_all();
                 }
                 cur
             } else {
@@ -6397,6 +6398,7 @@ impl Connection {
                 let cur = inner.db_set.set_enable_trigger(flag);
                 if prev != cur {
                     inner.schema_generation += 1;
+                    inner.db_set.c_expire_all();
                 }
                 cur
             } else {
@@ -6422,6 +6424,7 @@ impl Connection {
         {
             inner.db_set.set_dqs_ddl(flag);
             inner.schema_generation += 1;
+            inner.db_set.c_expire_all();
         }
         inner.db_set.dqs_ddl()
     }
@@ -6439,6 +6442,7 @@ impl Connection {
                 let cur = inner.db_set.set_dqs_dml(flag);
                 if prev != cur {
                     inner.schema_generation += 1;
+                    inner.db_set.c_expire_all();
                 }
                 cur
             } else {
@@ -7502,6 +7506,7 @@ impl Connection {
         inner.sync_writable_schema();
         if prev != enabled {
             inner.schema_generation += 1;
+            inner.db_set.c_expire_all();
             inner.v1_expire_generation += 1;
         }
         Ok(())
@@ -7529,6 +7534,7 @@ impl Connection {
                 inner.sync_writable_schema();
                 if prev != cur {
                     inner.schema_generation += 1;
+                    inner.db_set.c_expire_all();
                     inner.v1_expire_generation += 1;
                 }
                 cur
@@ -7725,6 +7731,7 @@ impl Connection {
                 inner.sync_writable_schema();
                 if prev != flag {
                     inner.schema_generation += 1;
+                    inner.db_set.c_expire_all();
                     inner.v1_expire_generation += 1;
                 }
             }
@@ -7743,6 +7750,7 @@ impl Connection {
         inner.db_set.set_trusted_schema(enabled);
         if prev != enabled {
             inner.schema_generation += 1;
+            inner.db_set.c_expire_all();
             inner.v1_expire_generation += 1;
         }
         Ok(())
@@ -10485,8 +10493,9 @@ impl Statement {
             {
                 // SQLITE_SCHEMA from OP_Transaction (the schema cookie or generation is not the
                 // one the program was generated for): sqlite3Reprepare, then run again — once.
-                let counters = vm.a_counter;
-                drop(vm);
+                // (sqlite3VdbeSwap keeps aCounter and counts the reprepare once, vdbeaux.c:152-153:
+                // the compile takes the counters from this machine)
+                self.c_machine_vm = Some(vm);
                 // vdbe.c OP_Transaction: "sqlite3ResetOneSchema(db, pOp->p1)": the schema whose
                 // cookie changed is read again; sqlite3_step then calls sqlite3Reprepare(), which
                 // prepares the statement on the new schema (`reprepare_in_open_tx`), and runs it
@@ -10515,7 +10524,6 @@ impl Statement {
                         return MachineStart::Stepped(Err(self.finish_read_machine_error(inner, e, None)));
                     }
                     if self.c_machine.is_some() {
-                        self.reprepare_machine_vm(counters);
                         inner.activity.start_with_instances(hid, self.c_is_reader, false, read_instances.clone(), Vec::new());
                         return self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, None, schema_retries + 1);
                     }
