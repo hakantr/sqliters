@@ -383,6 +383,13 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
   - **`sqlite_stmt` (stmt.c):** deyim listesi tasarımı gerekiyor; `docs/devir/yetenek.md` Tur 6 §4.
   - **SQLITE_DEBUG SQL işlevleri** (`parseuri`, `oom`, `sqlite_filestat`, `sqlite_walstat`, `datedebug`, `json_parse`): işlev tablosu DEBUG referansından üretilmeli.
   - **VFS kilitleri:** Unix aralık kilidi (tek fcntl) yok; exclusive kipte WAL kapanışında C `xShmLock` çağırmıyor (C 31, Rust 37 çağrı). `xShmMap`'in 3. argümanı C'de 0/1/2, port'ta bool.
+  - **R94 (`trunk-denetim` `d5eb8ac3`, 2026-12-10; birleşmedi):**
+    - **Gövde G/Ç'leri C ile eşit:** ioerr-16 (49 → 39), ioerr-2 VACUUM (180 → 178), pagerfault-17a (38 → 37).
+    - **Değişiklikler:** `incrVacuumStep` pLastPg'yi allocate'ten önce tutuyor; Movepage temiz sayfayı günlüğe yazmıyor; `ptrmapPut` Get/Unref yapıyor; OP_RowCell taşması önbellekten okunuyor; WAL nesnesi yokken WAL→rollback geçişi `sqlite3PagerCloseWal` gibi.
+    - **Bellek dışı ad farkları:** ioerr 101 → 24, incrvacuum_ioerr 596 → 168, btreefault 32 → 4.
+    - **Geçici C dışı ayrım (`4e740d55`):** `hold_last = !is_commit`; port'un Movepage'i önbellek girdisini yeniden numaralandırmak yerine baytları kopyalıyor. Gerçek port ve ayrımın kaldırılması R95'te.
+    - **Kalan:** ioerr2-4.3, pagerfault-10a/b/12a, TransferRow sırası.
+    - **walfault-15:** bağlam etkisi; bellek enjeksiyonu yineleme sayısı farkı testfixture'ın rastgele akışını kaydırıyor (bellek-sayi sonucu).
 - [ ] **Y-64 İlk trunk geçişi (3.54.1 → `5af112c8`) commit commit denetlenmedi (R59 bulgusu, 2026-12-09).**
   - **Bulgu:** O geçiş C dosyası bazında izlendi (F2.1 satır sayıları), commit bazında tablo çıkmadı. R59 üç trunk commit'inin port'ta hiç olmadığını buldu ve port etti:
     - bd27afc (2026-10-20) ve fa4cadf (2026-10-29): bileşik SELECT'te birleştirme sırasının harmanlaması; select.c:2975-2993, 3166-3168, 3549-3556, 3613-3618;
