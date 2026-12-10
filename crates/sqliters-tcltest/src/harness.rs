@@ -10054,8 +10054,10 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
         )));
     }
     let id = args[0].as_str();
-    if id.is_empty() {
-        return Ok("SQLITE_MISUSE".to_string());
+    if id.is_empty() || id == "0" {
+        // (a NULL sqlite3_stmt*: sqlite3_bind_*() returns SQLITE_MISUSE, a Tcl error; only the
+        // text binders name the code in the message, test1.c:4244-4247)
+        return Err(TclControl::Error(if kind == "text" { "SQLITE_MISUSE" } else { "" }.to_string()));
     }
     let idx_raw = parse_tcl_int(args[1].trim())
         .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[1])))?;
