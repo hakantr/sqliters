@@ -724,6 +724,28 @@ impl Btree {
         self.in_trans = 0;
     }
 
+    /// `btreeEndTransaction` (btree.c:4381-4386) for a sharable handle: "If there are other
+    /// active statements that belong to this database handle, downgrade to a read-only
+    /// transaction" (`downgradeAllSharedCacheTableLocks`, btree.c:523-537); otherwise the
+    /// transaction ends (`sc_end_trans`). `others_reading` is `db->nVdbeRead>1`.
+    fn sc_end_or_downgrade(&mut self, others_reading: bool) {
+        if others_reading && self.in_trans > 0 {
+            let me = self.id;
+            let sh = self.shared_mut();
+            if sh.sc_writer == Some(me) {
+                sh.sc_writer = None;
+                sh.sc_exclusive = false;
+                sh.sc_pending = false;
+                for lock in &mut sh.sc_locks {
+                    lock.write = false;
+                }
+            }
+            self.in_trans = 1;
+        } else {
+            self.sc_end_trans();
+        }
+    }
+
     /// `sqlite3BtreeBeginTrans(p, 0)`.
     pub fn begin_read(&mut self) -> Result<()> {
         if !self.sharable {
@@ -811,7 +833,7 @@ impl Btree {
             result = self.shared_mut().commit_phase_two(retain_read || others, cleanup_benign);
             self.shared_mut().sc_in_transaction = 1;
         }
-        self.sc_end_trans();
+        self.sc_end_or_downgrade(retain_read);
         if self.shared_mut().sc_n_transaction == 0 && !retain_read {
             let _ = self.shared_mut().end_read_if_unused();
         }

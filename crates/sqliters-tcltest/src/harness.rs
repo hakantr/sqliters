@@ -16136,7 +16136,7 @@ fn api_open_impl(
             if (1u32 << mode) & 0x46 == 0 {
                 return Ok("0".to_owned());
             }
-            OpenFlags(f.0 & (0x1 | 0x2 | 0x4 | 0x80 | 0x40))
+            OpenFlags(f.0 & (0x1 | 0x2 | 0x4 | 0x80 | 0x40 | 0x2_0000 | 0x4_0000))
         }
         None => OpenFlags::READWRITE | OpenFlags::CREATE,
     };
