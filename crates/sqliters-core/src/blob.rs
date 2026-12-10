@@ -201,6 +201,27 @@ impl Blob {
             }
         }
 
+        // OP_TableLock (vdbe.c:8602-8619; sqlite3TableLock in sqlite3_blob_open, vdbeblob.c:307):
+        // "if( isWriteLock || 0==(db->flags&SQLITE_ReadUncommit) ) rc = sqlite3BtreeLockTable()"
+        if root_pgno != 0
+            && (read_write
+                || inner.db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReadUncommit == 0)
+        {
+            let locked = inner
+                .db_set
+                .slot_mut(db_id)
+                .and_then(|s| s.btree.as_mut())
+                .map_or(Ok(()), |bt| bt.lock_table(root_pgno, read_write));
+            if let Err(err) = locked {
+                cleanup_failed_open_tx(inner, db_id, inst_id, read_write, started_slot_tx, prev_tx_state);
+                return Err(if err.code == ErrorCode::Locked {
+                    SqliteError::with_extended(err.extended_code, format!("database table is locked: {tbl_name}"))
+                } else {
+                    err
+                });
+            }
+        }
+
         // Seek to `rowid` and verify the cell value is `TEXT` or `BLOB` (`blobSeekToRow` in `vdbeblob.c:54-116`).
         let seek_res = if root_pgno == 0 {
             Ok(None)
