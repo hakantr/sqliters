@@ -1083,6 +1083,9 @@ impl VdbeHost for MachineHost<'_> {
 
     /// alter.c's SQL functions on the connection's schema
     fn alter_function(&mut self, name: &str, args: &[sqliters_vdbe::vdbemem::Mem]) -> Result<sqliters_vdbe::vdbemem::Mem> {
+        // (sqlite3_prepare() inside the function runs sqlite3ReadSchema(): a schema the running
+        // statement cleared is read here, prepare.c:392-404)
+        self.inner.c_read_pending_schema_rows()?;
         let inner = &*self.inner;
         let fk = &inner.deferred_fk_suspects;
         let misses = std::cell::RefCell::new(Vec::new());
@@ -1752,6 +1755,8 @@ impl VdbeHost for WriteHost<'_, '_> {
         // runs again)
         let mut connected: Vec<(usize, String)> = Vec::new();
         loop {
+            // (sqlite3ReadSchema() of the function's prepare: prepare.c:392-404, see above)
+            self.ctx.inner.c_read_pending_schema_rows()?;
             let ctx = &*self.ctx;
             let fk = &ctx.inner.deferred_fk_suspects;
             let pending = fk.n_deferred_cons > 0 || fk.n_deferred_imm_cons > 0;

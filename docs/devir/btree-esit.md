@@ -1411,3 +1411,57 @@ Dal `paylasim`, başlangıç `732873f7`. Scratch `/tmp/claude-1000/s/09025413324
 ## Yapılmayanlar
 - vtab2-5.3: C, UTF-16 veritabanında SQL'deki tek başına bayt `\xC8`/`\xC9`'u ham bayt olarak ad tutar, şemaya yazarken U+FFFD olur, yeniden yüklemede "table X already exists" ile "malformed database schema" doğar. Port SQL'i `&str` olarak aldığı için geçersiz UTF-8 hazırlıkta U+FFFD'ye döner. Kök neden Y-65 (metin değerleri bayt tabanlı olmalı); bu turda kapanmadı.
 - Y-62 artıkları: `cgen::catalog_rows`/`Source::Refs` (c_prepare_diagnostic 12 çağrı, c_prepare_while_interrupted), `C_READ_REQUESTED` thread-local'i, `Schema::load_for_schema` tek okuma: başlanmadı.
+
+# 35. tur (R74: altermalloc regression, v6b k6 failure, Y-62 residues)
+
+Dal `paylasim`, başlangıç `50d99790`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r74/`, dondurulmuş ikililer `target/c-ref-runs/bin/r74*/` (son: `r74g`), koşular `r74-g1`.
+
+## Yapılanlar
+- altermalloc 290/292 -> 292/292 (`d44ceee7`). Kaynak `732873f7` (bisect: `d0089fa6` 292/292). Probe kalkınca ilk hazırlık gerçek `sqlite3OpenTempDatabase`yi koşuyor; `Host::note_temp_opened` açılış hatasını `let _` ile yutuyordu. build.c:5494-5500: `sqlite3BtreeOpen` hatası `sqlite3OomFault(db); return 1`: hazırlık SQLITE_NOMEM ile biter. `note_temp_opened` artık `bool` dönüyor, `sqlite3_open_temp_database` hatada "out of memory"/NOMEM verir (nested ALTER RENAME UPDATE'inde enjekte edilen n. ayırma yutuluyordu).
+- k6 hatası `cleared_schema_is_loaded_before_snapshot` (`6c7b92f0`): `c_generated_program` `c_prepare_unloaded`ı ilk hazırlıktan SONRA ayarlıyordu; `9733b46c`'den beri `init_one` çerezi yalnız `schema_not_loaded` iken aldığı için ilk üretim dosya çerezini almıyordu. Gerçek hazırlıktaki gibi önce ayarlanıyor (prepare.c:322-330, 428).
+- Y-62 artıkları (`52ce5c69`): `cgen::catalog_rows` (+ `Host::schema_rows`ın eski katalog yedeği) SİLİNDİ; `C_READ_REQUESTED` thread-local'i SİLİNDİ (`c_prepare_impl` 4. değer döner, `c_prepare_read`).
+  - Yedeğin gizlediği gerçek hata: şema nesne önbelleği (`SchemaCache`) anahtarı hazırlığın BAŞINDAKİ `db.enc` idi; yükleme dosyanın UTF-16 kodlamasını benimseyince (prepare.c:331-345) sonraki hazırlık (alter işlevinin Parse'ı) önbelleği anahtar uyuşmazlığıyla atıyor ve şemayı yeniden yüklüyordu (C'de şema yüklü kalır). Anahtar artık yüklemenin SONUNDAki kodlamayla saklanır (`release_schema_cache`). altermalloc2 870/870.
+  - Alter SQL işlevleri (`alter_function`, iki Host) çalışmadan önce `c_read_pending_schema_rows` çağırır (işlevin hazırlığındaki sqlite3ReadSchema, prepare.c:392-404); `Host::schema_rows`: Btree'si olmayan veritabanı (açılmamış TEMP) için satır yoktur; Btree'si olup kept satırı bulunmayan Refs hazırlığı yükleme hatasıdır (NOMEM). Prefetch'te `scan_error=true` denendi: kesme (interrupt) bekleyen hazırlıkta okuma Interrupt verip phase1 `interrupted_prepare_invokes_virtual_table_constructor_once`ı düşürdü (C'de şema yüklü olduğundan okuma yok; önbellek neden geçersiz sayılıyor bilinmiyor); `false` kaldı.
+- Silinen: ~70 satır net (`git show --shortstat 52ce5c69`: 41+/71- ve bu turun ek düzeltmesi).
+
+## Yapılmayanlar
+- `c_prepare_diagnostic` (12 çağrı) ve `c_prepare_while_interrupted`: ölçüldü (hedefli listede 11548 `nesting_near_c_limits` dalı 736 çağrı, çoğu Program; 8856 9 çağrı; hata verenler "variable number", "too many terms" vb.). Bu dallar çekirdek ayrıştırıcının sonucundan SONRA, `select_schema_use_of`tan ÖNCE koşar; silmek için sınır kontrolünü ilk hazırlığın sonucundan beslemek gerekir (`prepare_program_in_session` sırası değişmeli). `Source::Refs` hâlâ yuvalanmış hazırlıklar, alter işlevleri ve vtab için gerekli.
+- `Schema::load_for_schema` çağrıları (backup, vacuum, reload_schema, restore_schemas_snapshot, vdbe_host:2304): eski katalog yükleyicisinin parçası; schema-tek.md adım 3/5 ile birlikte gider.
+- schema-tek.md planının adım 3 (B listesi) başlanmadı.
+
+## Doğrulama (35. tur sonu)
+- Son ikili `target/c-ref-runs/bin/r74j/`, koşu `target/c-ref-runs/r74-j1` (376 dosya: hedefli liste + with*, limit*, pragma*, select1, selectA, func*; TSV `r74-j1.tsv`). d31'e ve koord-r61'e göre kötüleşen yok; e_fts3 5903 (r63'ten beri bilinen). İyileşenler: fkey1 26/26, func 15033/15033, nolock 25/25 (d31: 25, 15032, 17). mallocAll.test (meta dosya, d31'de yok) script-error 1308/1328.
+- İlk koşuda with2-14.x (kapsam dışı dosya) "out of memory" verdi: yuvalanmış sınırlara yakın tanı hazırlığı (`nesting_near_c_limits`) yüklenmemiş şemada kept satırı bulamıyordu; eski katalog yedeği gizliyordu. `ca7a5d9f` ile düzeldi, with2 74/74.
+- Kilit çiftleri `r63/zz_nl3`, `zz_nl5` C ile aynı; `r71/zz_nl7` 14 farklı satır (bilinen 22'yi aşmaz).
+- cargo (`-p sqliters`, `PATH=target/sqlite-ref/cbin`): k6 başarısız listesinden yeni başarısız yok; `cleared_schema_is_loaded_before_snapshot` geçiyor. `cargo test -p sqliters-core --lib` özellik gerektiren c_align testleri düşer (-p sqliters ile koşulmalı).
+- Commit'ler: d44ceee7, 6c7b92f0, 52ce5c69, 868eb15a, ca7a5d9f.
+
+# 36. tur (R76: Y-62 step 3 (B list) and the limit errors from the first prepare)
+
+Dal `paylasim`, başlangıç `1b3d3456`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r76/`, dondurulmuş ikililer `r76/b1`, `b2`, `b3`, koşular `r76-a`, `r76-b`, `r76-c`.
+
+## Yapılanlar
+- `d516e125`: sınır hataları (ifade yüksekliği, "Recursion limit", bileşik SELECT terimleri, değişken sayısı, "too many schema objects", NOMEM, TOOBIG) deyimin İLK hazırlığının sonucundan gelir (`select_schema_use_of` sonrası `usage.prepared`; tokenize.c sqlite3RunParser). `nesting_near_c_limits` ve oradaki ikinci (tanı) hazırlık silindi. limit, sqllimits1, with2, select1, e_expr, bind, values, view vb. (17 dosya) kötüleşmedi.
+- `07bf33b8`: yazma ön kilidini atlama kararı eski katalogla (`is_noop_if_exists_ddl`: IF [NOT] EXISTS DDL'inin hedefi var mı) değil C programından: `OP_Transaction` P2!=0 yoksa kilit yok (`program_opens_write_transaction`; build.c sqlite3StartTable/sqlite3DropTable yalnız sqlite3CodeVerifySchema kodlar). Ayrıca view'a yazmada eksik collation hatası ilk hazırlıktan (`check_c_prepare_error`, bir `c_prepare_diagnostic` çağrısı daha az).
+- `16ba3bc0`, `3bfbf7c8`: eski kataloğun hiçbir çağrıcısı kalmayan kodu silindi (CREATE TRIGGER planı, trigger gövde doğrulayıcıları, şema/db_set/vtab yardımcıları; yaklaşık 2070 satır). Bulma yöntemi: tüm çalışma ağacında yalnız tanımı geçen `fn` adları (`r76/dead.py`), derleme ile doğrulandı; ardıl (çağrıcısı silinenlerin çağırdıkları) 3 turda tükendi.
+- Ölçüt: eski kataloğu okuyan `.schema` kullanımı (qname/AST alanı olanlar hariç, `git grep` süzgeci) 199 -> 175; `schema.rs` 4469 -> 3992 satır; `c_prepare_diagnostic`/sınır çağrısı 16 -> 12 satır eşleşmesi.
+
+## Doğrulama
+- Kilit çiftleri `zz_nl3`, `zz_nl5` C ile aynı; `zz_nl7` 14 farklı satır (baseline ile özdeş).
+- `r76-b` (255 dosya: alter*, attach*, capi3*, fkey*, lock*, pragma*, trigger*, view*, vtab*, tkt*, ...): C, d31 ve r74-j1'den kötüleşen yok; fkey1 d31'e göre düzeldi (26/26).
+- `r76-c` ve cargo sonuçları: bkz. bu notun sonundaki "Son durum".
+
+## B listesinin gerçek engeli (bu turun bulgusu)
+Adım 3'ün (B listesi) kalanı "çağrıcıyı `find_user_table`'dan `SchemaState` aramasına çevir" olarak yapılamıyor, çünkü codegen şema nesneleri (`SchemaCache`: `a_tab`, `a_idx`, `a_schema`) bir hazırlığın `Parse`'ına ALINIR (`take_schema_cache`) ve hazırlık bitince geri konur (`release_schema_cache`, yalnız her şema yüklüyse). Yani:
+1. İç içe hazırlıkta (sanal tablo oluşturucusu, `OP_SqlExec`, alter işlevi) dış hazırlığın nesneleri `Parse`tadır; çekirdek `db_set.c_schema_cache`ten okursa `None` görür.
+2. Hazırlıktan önce/sonra (`target_write_db_for_stmt`, `find_connected_vtab_entry_in_set`, blob, `table_column_metadata`) önbellek yüklü olmayabilir; yüklemek bir `Parse` (Lent) gerektirir.
+Gerekli tasarım: şema nesnelerini `Parse`ın dışında, `Db.pSchema` gibi bağlantıya ait ve paylaşılan (okuma için `&`, değişiklik için C'nin OP_ParseSchema/OP_Drop* noktalarında) tutmak; `Parse` onları ödünç alsın. Bundan sonra B listesi dosya dosya çevrilebilir. Bu tasarımın üç parçası:
+- (a) `SchemaCache` sahipliği `DatabaseSet`e geçer, `Parse` `&`/`&mut` ödünç alır (iç içe hazırlıkta `RefCell` ödüncü; C'de aynı `Schema` nesneleri paylaşılır).
+- (b) Çekirdek için okuma API'si: `DatabaseSet::c_table(i_db, name) -> Option<&Table>` (+ indeks, trigger), `Table.vtab_args` (modül ve argümanlar) ve `Table.p_fkey` zaten var.
+- (c) Sonra sırayla: vtab katalog okumaları (`VirtualTableDef` tümüyle `Table.vtab_args`a), blob.rs (`sqlite3_blob_open`'ın `sqlite3LocateTable` karşılığı codegen'e `blob_locate` olarak; preupdate tablo açıklaması C Table'dan), `table_column_metadata_in`, db_set `find_*`, trigger.
+- Ayrı bulgu: yazma ön kilidi (`StmtCategory::Write` dalı, lib.rs ~14343-14700) C'nin OP_Transaction'ını önceden taklit eder (`target_write_db_for_stmt` + `begin_write_with_savepoint_depth` + statement journal slotu). C'de bu program içinde `OP_Transaction`dadır; ön kilit silinmeli ve hedef veritabanı programdan okunmalı (adım 3'ün en büyük tek kullanıcısı: `find_relation_in_set` zinciri).
+
+## Yapılmayanlar
+- `c_prepare_diagnostic` kalan 9 çağrısı (`c_rejects_aggregate_order_by`, `column_names` yedeği, 6 "legacy hazırlık reddetti" tanısı, `Statement` 12137): hepsi çekirdek ayrıştırıcının/doğrulayıcının reddinden SONRA C'ye sorar; ilk hazırlık sonucu (`usage.prepared`) bu noktalarda henüz yok (`compile_in_session` sırası). Silmek, eski doğrulayıcının (`parse_one_for_prepare_limited` sonrası kontroller) önce C'yi sormasını gerektirir; bir sonraki adım olarak `select_schema_use_of`'u `parse_one`ın hemen ardına almak ve her `c_rejects_*`i `usage.prepared`dan beslemek.
+- `c_prepare_while_interrupted` (lib.rs ~11369), `Source::Refs`: iç içe hazırlık, alter işlevleri ve vtab için gerekli (yukarıdaki sahiplik tasarımı olmadan kalkmaz).
+- `Schema::load_for_schema` çağrıları (backup.rs 604, vacuum.rs 430, vdbe_host.rs 2311, db_set.rs 443/453, lib.rs 2899/3785/3879/6076): eski yükleyicinin doğrudan okumaları; C'nin satır okumasına (`c_read_schema_rows`) bağlamak için de aynı sahiplik değişikliği gerekir (çoğu `&mut Btree` ile çalışır, bağlantıyı ödünç almaz).

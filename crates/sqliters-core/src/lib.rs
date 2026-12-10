@@ -5152,12 +5152,15 @@ impl Connection {
         let _preview = cgen::PreviewScope::enter();
         let mut first_prepare = None;
         if let Ok((Some(st), _)) = parse_one_for_prepare(sql) {
+            // (as a real prepare: whether C's schema is loaded when the statement starts is
+            // known before the generator runs, prepare.c:322-330, 428 take the file's cookie
+            // only in a load it makes)
+            let unloaded = session.inner_mut().db_set.c_any_schema_unloaded();
+            session.inner_mut().db_set.set_c_prepare_unloaded(unloaded);
             let schema_use = select_schema_use_of(session.inner_mut(), &st, sql, None);
             first_prepare = schema_use.prepared.take();
             if schema_use.reads_schema {
                 let inner = session.inner_mut();
-                let unloaded = inner.db_set.c_any_schema_unloaded();
-                inner.db_set.set_c_prepare_unloaded(unloaded);
                 inner.refresh_open_tx_schemas().map_err(|e| format!("error: {}", e.message))?;
                 inner.ensure_schemas_loaded_for_prepare(false).map_err(|e| format!("error: {}", e.message))?;
                 inner.db_set.c_mark_schemas_loaded();
@@ -8856,12 +8859,13 @@ fn check_c_prepare_error(
             matches!(inner.db_set.find_relation_ref_in_set(name),
                 Ok(Some((_, db_set::RelationRef::View(_)))))
         })
-        && let sqliters_codegen::PrepareResult::Error { code, message, offset } =
-            cgen::c_prepare_diagnostic(inner, sql)
-        && code == sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ
+        // (the statement was prepared once, first: a missing collating sequence is its error)
+        && let Some(usage) = usage
+        && let Some(sqliters_codegen::PrepareResult::Error { code, message, offset }) = &*usage.prepared.borrow()
+        && *code == sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ
     {
-        return Err(SqliteError::with_extended(code, message)
-            .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
+        return Err(SqliteError::with_extended(*code, message.clone())
+            .with_offset(if *offset >= 0 { *offset as usize } else { SqliteError::NO_OFFSET }));
     }
     // (this prepare is a run of the generator that is not the statement's: with an authorizer
     // it would be asked a second time, which C does not do - the program run that follows
@@ -10512,97 +10516,12 @@ fn creates_temp_table(stmt: &Stmt) -> bool {
         if table.temp || table.name.schema.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("temp")))
 }
 
-fn is_noop_if_exists_ddl(stmt: &Stmt, db_set: &DatabaseSet) -> bool {
-    match stmt {
-        Stmt::CreateTable(ct) if ct.if_not_exists => target_write_db_for_stmt(stmt, db_set)
-            .and_then(|id| db_set.slot(id))
-            .is_some_and(|sl| {
-                sl.btree.is_some()
-                    && (sl.schema.find_user_table(&ct.name.name).is_some()
-                        || sl.schema.find_view(&ct.name.name).is_some()
-                        || sl.schema.find_virtual_table(&ct.name.name).is_some())
-            }),
-        Stmt::CreateVirtualTable {
-            if_not_exists: true,
-            name,
-            ..
-        } => target_write_db_for_stmt(stmt, db_set)
-            .and_then(|id| db_set.slot(id))
-            .is_some_and(|sl| {
-                sl.btree.is_some()
-                    && (sl.schema.find_user_table(&name.name).is_some()
-                        || sl.schema.find_view(&name.name).is_some()
-                        || sl.schema.find_virtual_table(&name.name).is_some())
-            }),
-        Stmt::CreateTableAs {
-            if_not_exists: true,
-            name,
-            ..
-        } => target_write_db_for_stmt(stmt, db_set)
-            .and_then(|id| db_set.slot(id))
-            .is_some_and(|sl| {
-                sl.btree.is_some()
-                    && (sl.schema.find_user_table(&name.name).is_some()
-                        || sl.schema.find_view(&name.name).is_some()
-                        || sl.schema.find_virtual_table(&name.name).is_some())
-            }),
-        Stmt::CreateView(cv) if cv.if_not_exists => target_write_db_for_stmt(stmt, db_set)
-            .and_then(|id| db_set.slot(id))
-            .is_some_and(|sl| {
-                sl.btree.is_some()
-                    && (sl.schema.find_user_table(&cv.name.name).is_some()
-                        || sl.schema.find_view(&cv.name.name).is_some()
-                        || sl.schema.find_virtual_table(&cv.name.name).is_some())
-            }),
-        Stmt::CreateTrigger(ct) if ct.if_not_exists => target_write_db_for_stmt(stmt, db_set)
-            .and_then(|id| db_set.slot(id))
-            .is_some_and(|sl| {
-                sl.btree.is_some() && sl.schema.find_trigger(&ct.name.name).is_some()
-            }),
-        Stmt::CreateIndex(ci) if ci.if_not_exists => target_write_db_for_stmt(stmt, db_set)
-            .and_then(|id| db_set.slot(id))
-            .is_some_and(|sl| sl.btree.is_some() && sl.schema.find_index(&ci.name.name).is_some()),
-        Stmt::DropTable {
-            if_exists: true,
-            name,
-        } => {
-            if let Some(ref s) = name.schema
-                && db_set.find_db_id(s).is_none()
-            {
-                return true;
-            }
-            matches!(db_set.find_relation_in_set(name), Ok(None))
-        }
-        Stmt::DropView {
-            if_exists: true,
-            name,
-        } => {
-            if let Some(ref s) = name.schema
-                && db_set.find_db_id(s).is_none()
-            {
-                return true;
-            }
-            matches!(db_set.find_relation_in_set(name), Ok(None))
-        }
-        Stmt::DropTrigger {
-            if_exists: true,
-            name,
-        } => db_set.find_trigger_in_set(name).is_none(),
-        Stmt::DropIndex {
-            if_exists: true,
-            name,
-        } => {
-            if let Some(ref s) = name.schema
-                && db_set.find_db_id(s).is_none()
-            {
-                return true;
-            }
-            db_set
-                .find_index_including_without_rowid_pk_in_set(name)
-                .is_none()
-        }
-        _ => false,
-    }
+/// Whether C's program of a write statement opens a write transaction (`OP_Transaction` with
+/// P2 != 0, vdbe.c OP_Transaction). `CREATE ... IF NOT EXISTS` of an existing object and
+/// `DROP ... IF EXISTS` of a missing one code only a schema check (build.c sqlite3StartTable,
+/// sqlite3CodeVerifySchema, sqlite3DropTable): they take no write lock.
+fn program_opens_write_transaction(program: &sqliters_vdbe::vdbeaux::Program) -> bool {
+    program.a_op.iter().any(|op| op.opcode == sqliters_vdbe::opcodes::OP_Transaction && op.p2 != 0)
 }
 
 impl ConnectionInner {
@@ -11481,35 +11400,6 @@ impl Statement {
         None
     }
 
-    /// The statement just parsed nests deeply enough for C's expression-height or parser-depth
-    /// limit to apply (see `sqliters_syntax::parser::last_parse_nesting`).
-    fn nesting_near_c_limits(inner: &ConnectionInner) -> bool {
-        let nesting = sqliters_syntax::parser::last_parse_nesting();
-        let parser_depth = usize::try_from(inner.db_set.c_limits[12]).unwrap_or(0);
-        let limit = inner.db_set.expr_depth_limit().min(parser_depth);
-        if nesting.saturating_mul(3) >= limit {
-            return true;
-        }
-        // the other limits C's parser and code generator apply (SQLITE_LIMIT_SQL_LENGTH,
-        // _COMPOUND_SELECT, _VDBE_OP, _VARIABLE_NUMBER, _PARSER_DEPTH), when the statement
-        // may reach them
-        let limits = &inner.db_set.c_limits;
-        let defaults = &db_set::SQLITE_LIMIT_DEFAULTS;
-        if [1, 5, 12, 13].iter().any(|&i| limits[i] != defaults[i])
-            || inner.runtime.effective_length_limit() != defaults[0]
-        {
-            return true;
-        }
-        let counts = sqliters_syntax::parser::last_parse_counts();
-        let compound = usize::try_from(limits[4]).unwrap_or(0);
-        let variables = usize::try_from(limits[9]).unwrap_or(0);
-        // (a `?` takes the number after the largest one assigned so far: the largest number
-        // C assigns is at most the largest `?NNN` plus the number of parameters)
-        counts.compound_ops >= compound
-            || counts.variables > variables
-            || counts.max_variable_number.saturating_add(counts.variables as u64) > variables as u64
-    }
-
     fn compile_in_session(
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
@@ -11539,32 +11429,6 @@ impl Statement {
             {
                 return Err(e);
             }
-            Ok(x) if Self::nesting_near_c_limits(inner) => {
-                // C limits the height of expression trees (sqlite3ExprCheckHeight), the depth
-                // of its parser stack ("Recursion limit"), the terms of a compound SELECT, the
-                // host parameters, the size of the program and the length of the SQL: near
-                // those limits the port of C's parser and code generator decides.
-                if inner.db_set.c_limits[13] != db_set::SQLITE_LIMIT_DEFAULTS[13] {
-                    // (C's sqlite3InitCallback() counts the rows the core reads here)
-                    inner.ensure_schemas_loaded_for_prepare(false)?;
-                }
-                if let sqliters_codegen::PrepareResult::Error { code, message, offset } =
-                    cgen::c_prepare_diagnostic(inner, sql)
-                    && (message == "Recursion limit"
-                        || message.starts_with("Expression tree is too large")
-                        || message == "too many terms in compound SELECT"
-                        || message.starts_with("variable number must be between")
-                        || message == "too many SQL variables"
-                        || message == "too many schema objects"
-                        || code == sqliters_codegen::sqliteint::SQLITE_NOMEM
-                        || code & 0xff == sqliters_codegen::sqliteint::SQLITE_TOOBIG
-                        || message.contains("string or blob too big"))
-                {
-                    let ce = SqliteError::with_extended(code, message);
-                    return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
-                }
-                x
-            }
             Ok(x) => x,
             Err(e) => {
                 if !cgen::is_explain(sql) {
@@ -11590,9 +11454,7 @@ impl Statement {
                     }
                     return Err(e);
                 }
-                let _ = cgen::take_c_read_requested();
-                let (prepared, tail_ofs, loaded) = cgen::c_prepare(inner, sql);
-                let reads_schema = cgen::take_c_read_requested();
+                let (prepared, tail_ofs, loaded, reads_schema) = cgen::c_prepare_read(inner, sql, None);
                 apply_codegen_pragma_effects(inner)?;
                 if matches!(prepared, sqliters_codegen::PrepareResult::Program(_)) {
                     // (the prepare is the statement's: its program is the listing, see `c_explain_of`)
@@ -11652,6 +11514,25 @@ impl Statement {
         };
         if let Some(e) = inner.c_schema_read_err.take() {
             return Err(e);
+        }
+        // C limits the height of expression trees (sqlite3ExprCheckHeight), the depth of its
+        // parser stack ("Recursion limit"), the terms of a compound SELECT, the host parameters,
+        // the size of the program and the length of the SQL: these errors are the result of the
+        // one prepare of the statement (sqlite3RunParser, tokenize.c), made first above.
+        if let Some(usage) = select_schema_use.as_ref()
+            && let Some(sqliters_codegen::PrepareResult::Error { code, message, offset }) = &*usage.prepared.borrow()
+            && (message == "Recursion limit"
+                || message.starts_with("Expression tree is too large")
+                || message == "too many terms in compound SELECT"
+                || message.starts_with("variable number must be between")
+                || message == "too many SQL variables"
+                || message == "too many schema objects"
+                || *code == sqliters_codegen::sqliteint::SQLITE_NOMEM
+                || *code & 0xff == sqliters_codegen::sqliteint::SQLITE_TOOBIG
+                || message.contains("string or blob too big"))
+        {
+            let ce = SqliteError::with_extended(*code, message.clone());
+            return Err(ce.with_offset(if *offset >= 0 { *offset as usize } else { SqliteError::NO_OFFSET }));
         }
         // (whether the statement reads the schema is where the generator calls sqlite3ReadSchema():
         // an EXPLAIN of a PRAGMA on a TEMP database that is not open fails before that call)
@@ -12175,17 +12056,6 @@ impl Statement {
         let inner = session.inner();
         self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
             || self.compiled_advisory_expire_generation != inner.advisory_expire_generation
-    }
-
-    /// Whether the next step prepares the statement again (expired, or the schema it was
-    /// prepared against has changed since).
-    #[doc(hidden)]
-    pub fn c_reprepare_pending(&self) -> bool {
-        if self.expired {
-            return true;
-        }
-        let Ok(session) = self.shared.enter() else { return false };
-        self.needs_reprepare(session.inner())
     }
 
     /// Whether the legacy step failed before executing an instruction.
@@ -14469,7 +14339,8 @@ impl Statement {
                         && self.c_machine_write.as_ref().is_some_and(|p| p.read_only);
                     (
                         target_write_db_for_stmt(stmt_ref, &inner.db_set),
-                        is_noop_if_exists_ddl(stmt_ref, &inner.db_set) || c_reader,
+                        self.c_machine_write.as_ref().is_some_and(|p| !program_opens_write_transaction(p))
+                            || c_reader,
                     )
                 };
 
