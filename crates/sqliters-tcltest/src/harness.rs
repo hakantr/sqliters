@@ -530,6 +530,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_soft_heap_limit64", "sqlite3_soft_heap_limit64"),
     ("sqlite3_hard_heap_limit64", "sqlite3_hard_heap_limit64"),
     ("sqlite3_release_memory", "sqlite3_release_memory"),
+    ("sqlite3_thread_cleanup", "sqlite3_thread_cleanup"),
     ("sqlite3_db_release_memory", "sqlite3_db_release_memory"),
     ("sqlite3_enable_shared_cache", "sqlite3_enable_shared_cache"),
     ("sqlite3_shared_cache_report", "sqlite3_shared_cache_report"),
@@ -5135,6 +5136,8 @@ fn dispatch_host_builtin(
         // SQLITE_ENABLE_MEMORY_MANAGEMENT (not set in this build), so the command checks no
         // arguments and returns the empty result
         "sqlite3_release_memory" => Ok(String::new()),
+        // test1.c test_thread_cleanup: sqlite3_thread_cleanup() is a no-op (main.c:4078)
+        "sqlite3_thread_cleanup" => Ok(String::new()),
         // test_malloc.c test_malloc / test_realloc / test_free: raw sqlite3_malloc() & co on the
         // memory budget; the "pointer" is a text key of the held buffer ("0" is NULL)
         "sqlite3_malloc" | "sqlite3_realloc" | "sqlite3_free" => {
