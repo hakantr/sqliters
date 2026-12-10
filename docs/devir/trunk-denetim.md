@@ -534,3 +534,33 @@ Not: kademe 3 ("testler C ile aynı") dosya düzeyinde; fts5/fts3 bozuk-kayıt s
 2. memdb1-830.
 3. `clearDatabasePage` referans denetimi: Y-67 ile.
 4. `.archive/-A`, `.load`, zipfile, percentile, bytecode, fossildelta, vtablog/vfslog/vfsstat, btreeinfo, RBU, expert, vec1: özellik gelince.
+
+# Tur 5 (R75, btree/pager: sayfa modeli, tembel hücre, OP_JournalMode)
+
+Dal `trunk-denetim`, başlangıç 74a96045, referans C 01d2ef3c. Commitler: bb93739e, bff01275, 200894ff, 71b3cf87 (+ bu not).
+
+## Yapılanlar
+
+| # | konu | C karar noktası | sonuç | commit |
+|---|---|---|---|---|
+| 3 | OP_JournalMode yoklaması kaldırıldı (`transition_journal_mode`, `apply_journal_mode_on_slot`, `Pager.header_probed_once`) | vdbe.c:8392 OP_JournalMode dosyayı okumaz; WAL kipi yalnız `lockBtree` (btree.c:3371-3386) öğrenir; `journal_mode` pragma bayrağı `NeedSchema` (tool/mkpragmatab.tcl:186), yani hazırlık şemayı okur | dbpagefault 148/148 kaldı; journal*/pager*/pragma*/wal* d31'le aynı; CLI WAL açılış denemeleri C ile aynı | bb93739e |
+| 1 | `clearDatabasePage` referans denetimi geri kondu | btree.c:10320 `(openFlags&BTREE_SINGLE)==0 && PagerPageRefcount != 1+(pgno==1)`; `sqlite3BtreeDropTable` (10447) önce `sqlite3BtreeClearTable` (10385) çağırır, o da `saveAllCursors` ile açık imleçlerin sayfalarını bırakır | Sahte CORRUPT'un kökü denetim değil, port'un OP_Destroy'unda `saveAllCursors`'un olmamasıydı (FK düşürme programının imleci sayfa 3'te ikinci başvuruyu tutuyordu). `OP_Destroy` artık `save_db_cursors` çağırıyor. dc.sql `ok`, corruptH 9/9 | bff01275 |
+| 2 | corruptC-2.2: `replace_cell` hücre göstergesini `findCell` gibi maskeler, aralık denetimi yok | btree.c:9693 yalnız `idx>=nCell`; `findCell` = `aData + (maskPage & get2byteAligned(..))`; aralık denetimi yalnız `PRAGMA cell_size_check` altında `btreeCellSizeCheck`'te (btree.c:2208) | UPDATE geçer, integrity_check çıktısı ve veritabanı baytları C ile aynı; corruptC 99676/99676 | 200894ff |
+
+Testler: `tests/trunk_denetim.rs` `drop_table_with_open_cursor_passes_clear_database_page_check`, `replace_through_wrapped_cell_pointer_like_c` (71b3cf87).
+
+## Y-67 değerlendirmesi (paylaşılan MemPage)
+
+- Port'ta `isInit` paylaşımı kısmen var: `bc_page_is_init`/`bc_mark_page_init` (btcursor.rs, `init_pages` + `pcache_epoch`) C'nin `MemPage.isInit` baytını sayfa önbelleği dönemine bağlı küme olarak tutar. Eksik olan sayfa başına paylaşılan `intKey/leaf/nCell` kopyası: her `PageMeta` imleç başınadır, yazma yolları (`PgKind::decode`) ham bayttan yeniden çözer.
+- `clearDatabasePage` denetimini gerektiren asıl neden (açık imleç sayfası) C'nin `saveAllCursors` akışıyla çözüldü; başka pin (`read_scans`, `wr_roots`) bu denetime girmiyor (dc.sql, delete*/drop*/fkey* sonuçları aşağıda).
+- `moveToRoot`'taki canlı bayrak okuması (c44215aa) kalır: imlecin kendi `PageMeta`'sını sayfanın o anki bayt değeriyle tazeler. C ile ayrım yalnız sayfa baytlarının `btreeInitPage`/`pageReinit` olmadan değişmesinde (sqlite_dbpage UPDATE gibi) görünür; C orada eski `intKey`'i kullanır, port yeni baytı. Tam model (pcache ek alanında paylaşılan MemPage) kalan iş.
+- `ParsedPage::parse` (page.rs) yalnız `scan_table` (testlerde), `ptrmap::relocate` ve eski indeks silme yolunda (lib.rs `Step::Parsed`) kalıyor; hepsi hücreleri hevesle çözer ve `raw_cell_offset` ile `off < ptr_end || off >= usable` reddeder. C'de bu denetim yok (findCell maskeler). corrupt*.test dosyalarında bunlar görünür fark üretmiyor; ayrıca `insert.rs` eski yollarında (satır ~104-119, ~1158-1183, ~1367, ~1651) benzer aralık denetimleri var. Kapsamlı lazy-cell portu için sonraki adım: bu fonksiyonları `bc_find_cell` (maskeli) üzerine kurmak.
+
+## Bulgu (kapsam dışı): pager1-44.3
+
+d31'de de düşüyor (`[31 16]`, C `[31 31]`). Neden: `PRAGMA max_page_count` sınırı core'da `slot.max_page_count` olarak tutuluyor ve her yazma deyiminde pager'a itilip sonra sıfırlanıyor (`with_write_host`, vdbe_host.rs:3018-3039); C'de `Pager.mxPgno` pager'da kalıcıdır ve `pager_playback` (pager.c:2990) ile `pagerPagecount` (pager.c:3391) onu yukarı çeker. ROLLBACK sonrası bu yükseltme slot'a yansımıyor. Düzeltme: `mxPgno`'yu pager'a taşımak (slot alanını kaldırmak; VACUUM'da pager değişimi dikkate alınmalı).
+
+## Kalan
+
+1. Tam paylaşılan MemPage modeli (yukarıda), `ParsedPage` ve eski `raw_cell_offset` yollarının `bc_find_cell` maskesine geçirilmesi.
+2. pager1-44.3 (mxPgno taşıma).
