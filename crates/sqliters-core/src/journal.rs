@@ -80,13 +80,14 @@ pub(crate) fn apply_journal_mode_on_slot(
         return Ok(cur);
     };
 
-    if db_id == DatabaseId::TEMP && target == JournalMode::Wal {
-        let cur = ctx
-            .inner.db_set
-            .slot(db_id)
-            .and_then(|s| s.btree.as_ref())
-            .map_or(JournalMode::Delete, |bt| bt.pager().journal_mode());
-        return Ok(cur);
+    // vdbe.c:8428-8431 OP_JournalMode: "eNew==PAGER_JOURNALMODE_WAL && (sqlite3Strlen30(zFilename)==0
+    // /* Temp file */ || !sqlite3PagerWalSupported(pPager))" keeps the old mode: the main
+    // temp database and an ATTACH '' database have no file name
+    if target == JournalMode::Wal
+        && let Some(bt) = ctx.inner.db_set.slot(db_id).and_then(|s| s.btree.as_ref())
+        && (db_id == DatabaseId::TEMP || bt.pager().c_filename_is_empty())
+    {
+        return Ok(bt.pager().journal_mode());
     }
 
     let disallow_wal_transition = !is_in_autocommit(ctx) || ctx.activity.other_readers > 0;

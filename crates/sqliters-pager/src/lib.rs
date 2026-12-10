@@ -3024,6 +3024,12 @@ impl Pager {
         }
     }
 
+    /// `sqlite3Strlen30(sqlite3PagerFilename(pPager, 1))==0` (pager.c:7289): a temporary file or a
+    /// `memDb` pager has no file name (a deserialized database, a memdb VFS file, has one).
+    pub fn c_filename_is_empty(&self) -> bool {
+        !self.is_memstore && self.db_path().is_none_or(|p| p.as_os_str().is_empty())
+    }
+
     /// Loads the authoritative on-disk header (discovering any existing `(2, 2)` WAL state) when
     /// idle on a `NamedDisk` database, then applies [`Self::set_journal_mode`] (`OP_JournalMode` semantics).
     pub fn transition_journal_mode(&mut self, mode: JournalMode) -> Result<JournalMode> {
