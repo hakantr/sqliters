@@ -1819,7 +1819,23 @@ impl Pager {
     /// Approximate pager and page-cache usage, as in `sqlite3PagerMemUsed`.
     pub fn cache_memory_used(&self) -> u64 {
         let page_size = u64::from(self.page_size());
-        std::mem::size_of::<Self>() as u64 + page_size + self.cache.memory_used()
+        // `sqlite3MallocSize(pPager)` (pager.c:4953-4966) is the one allocation that holds the
+        // Pager, the PCache object, the main-file and two journal-file objects and the
+        // database, journal and WAL names. The port's counterparts are the `Pager` value
+        // itself (which has the cache object inline), the boxed file objects it owns right now
+        // and the capacity of the names it keeps. Nothing is counted for an object the pager
+        // does not hold (a closed journal, a temp database's names).
+        let file_bytes = [&self.file, &self.journal_file]
+            .into_iter()
+            .flatten()
+            .map(|f| std::mem::size_of_val::<dyn VfsFile>(&**f) as u64)
+            .sum::<u64>();
+        let name_bytes = [&self.db_path, &self.journal_path, &self.wal_path]
+            .into_iter()
+            .flatten()
+            .map(|p| p.capacity() as u64)
+            .sum::<u64>();
+        std::mem::size_of::<Self>() as u64 + file_bytes + name_bytes + page_size + self.cache.memory_used()
     }
 
     /// The cache serves the page size of the header (`sqlite3PagerSetPagesize` →
@@ -5958,7 +5974,9 @@ impl Pager {
                 if self.uses_persistent_rollback_journal() {
                     let _ = self.close_journal_before_unlock();
                 }
-                self.unlock_db_file(LockLevel::NoLock)?;
+                // pager_unlock() has no result (pager.c:1952-1955): a failed xUnlock only makes
+                // the lock UNKNOWN_LOCK in the ERROR state; the pager is OPEN again either way.
+                let _ = self.unlock_db_file(LockLevel::NoLock);
                 self.set_state(TransactionState::Open);
             }
         } else if retain_read {
@@ -6695,6 +6713,12 @@ impl Pager {
                     self.set_state(TransactionState::Read);
                     return Err(error);
                 }
+                if downgraded.is_err() {
+                    // pager_end_transaction() ends with `pPager->eState = PAGER_READER` whatever
+                    // pagerUnlockDb() returned (pager.c:1844); the rollback that follows a failed
+                    // commit (sqlite3VdbeHalt -> sqlite3RollbackAll) unlocks the file for good.
+                    self.set_state(TransactionState::Read);
+                }
                 downgraded?;
                 if normal_rollback && retain_read {
                     self.set_state(TransactionState::Read);
@@ -7113,6 +7137,12 @@ impl Pager {
                 } else {
                     Ok(())
                 };
+                if downgraded.is_err() {
+                    // pager_end_transaction() ends with `pPager->eState = PAGER_READER`
+                    // whatever pagerUnlockDb() returned (pager.c:1844); the btree then still
+                    // ends its transaction and unlocks the file (btreeEndTransaction).
+                    self.state = TransactionState::Read;
+                }
                 finalized?;
                 downgraded?;
                 self.set_super = false;

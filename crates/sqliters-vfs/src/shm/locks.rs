@@ -1023,11 +1023,22 @@ pub enum ReadonlyHeaderProbe {
 pub struct OwnedInitWriteGuard {
     shm: Arc<WalShm>,
     active: bool,
+    /// `pWal->writeLock` before this guard (wal.c:2813: a write lock obtained by
+    /// walIndexReadHdr itself is `writeLock = 2`).
+    prior_write_lock: u8,
 }
 
 impl OwnedInitWriteGuard {
     pub(crate) fn new(shm: Arc<WalShm>) -> Self {
-        Self { shm, active: true }
+        let prior_write_lock = shm.write_lock_value();
+        if prior_write_lock == 0 {
+            shm.set_write_lock_value(2);
+        }
+        Self { shm, active: true, prior_write_lock }
+    }
+
+    fn restore_write_lock(&self) {
+        self.shm.set_write_lock_value(self.prior_write_lock);
     }
 
     /// Maps region 0 (`extend = true`) and attempts to read `(WalIndexHdr, WalCkptInfo)`.
@@ -1053,6 +1064,7 @@ impl OwnedInitWriteGuard {
             return Ok(());
         }
         self.active = false;
+        self.restore_write_lock();
         self.shm.release_writer_internal(None, false)
     }
 }
@@ -1126,6 +1138,7 @@ impl Drop for OwnedInitWriteGuard {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
+            self.restore_write_lock();
             let _ = self.shm.release_writer_internal(None, true);
         }
     }

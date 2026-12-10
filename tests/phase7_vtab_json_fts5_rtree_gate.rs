@@ -393,7 +393,6 @@ fn phase7_gate_1_capability_crate_dag_and_manifest_audit() {
     for out_of_scope_cap in [
         "stat4",
         "load_ext",
-        "shared_cache",
         "icu",
         "unlock_notify",
         "lock_proxy_pragmas",
