@@ -901,11 +901,19 @@ impl Host for CgenHost<'_> {
         };
         // (a prepare that only sees the connection finds the rows its caller read at the point where
         // C loads the schema, `c_read_pending_schema_rows`: no rows is a load that failed)
-        let Some(load) = read else {
-            return Err(sqliters_codegen::build_tab::SchemaReadError {
-                code: sqliters_codegen::sqliteint::SQLITE_NOMEM,
-                message: "out of memory".to_owned(),
-            });
+        let load = match read {
+            Some(load) => load,
+            // (prepare.c:331-345, 392: a database without a Btree - TEMP before sqlite3OpenTempDatabase()
+            // - has no schema table to read)
+            None if self.db_set().slots().get(i_db).is_none_or(|s| s.btree.is_none()) => {
+                crate::db_set::LoadRows::default()
+            }
+            None => {
+                return Err(sqliters_codegen::build_tab::SchemaReadError {
+                    code: sqliters_codegen::sqliteint::SQLITE_NOMEM,
+                    message: "out of memory".to_owned(),
+                });
+            }
         };
         // (sqlite3AnalysisLoad() follows the schema rows of the same load: Host::stat1_rows)
         if let Some(slot) = self.db_set().slots().get(i_db) {

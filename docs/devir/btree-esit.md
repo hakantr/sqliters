@@ -1411,3 +1411,20 @@ Dal `paylasim`, başlangıç `732873f7`. Scratch `/tmp/claude-1000/s/09025413324
 ## Yapılmayanlar
 - vtab2-5.3: C, UTF-16 veritabanında SQL'deki tek başına bayt `\xC8`/`\xC9`'u ham bayt olarak ad tutar, şemaya yazarken U+FFFD olur, yeniden yüklemede "table X already exists" ile "malformed database schema" doğar. Port SQL'i `&str` olarak aldığı için geçersiz UTF-8 hazırlıkta U+FFFD'ye döner. Kök neden Y-65 (metin değerleri bayt tabanlı olmalı); bu turda kapanmadı.
 - Y-62 artıkları: `cgen::catalog_rows`/`Source::Refs` (c_prepare_diagnostic 12 çağrı, c_prepare_while_interrupted), `C_READ_REQUESTED` thread-local'i, `Schema::load_for_schema` tek okuma: başlanmadı.
+
+# 35. tur (R74: altermalloc regression, v6b k6 failure, Y-62 residues)
+
+Dal `paylasim`, başlangıç `50d99790`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r74/`, dondurulmuş ikililer `target/c-ref-runs/bin/r74*/` (son: `r74g`), koşular `r74-g1`.
+
+## Yapılanlar
+- altermalloc 290/292 -> 292/292 (`d44ceee7`). Kaynak `732873f7` (bisect: `d0089fa6` 292/292). Probe kalkınca ilk hazırlık gerçek `sqlite3OpenTempDatabase`yi koşuyor; `Host::note_temp_opened` açılış hatasını `let _` ile yutuyordu. build.c:5494-5500: `sqlite3BtreeOpen` hatası `sqlite3OomFault(db); return 1`: hazırlık SQLITE_NOMEM ile biter. `note_temp_opened` artık `bool` dönüyor, `sqlite3_open_temp_database` hatada "out of memory"/NOMEM verir (nested ALTER RENAME UPDATE'inde enjekte edilen n. ayırma yutuluyordu).
+- k6 hatası `cleared_schema_is_loaded_before_snapshot` (`6c7b92f0`): `c_generated_program` `c_prepare_unloaded`ı ilk hazırlıktan SONRA ayarlıyordu; `9733b46c`'den beri `init_one` çerezi yalnız `schema_not_loaded` iken aldığı için ilk üretim dosya çerezini almıyordu. Gerçek hazırlıktaki gibi önce ayarlanıyor (prepare.c:322-330, 428).
+- Y-62 artıkları (`52ce5c69`): `cgen::catalog_rows` (+ `Host::schema_rows`ın eski katalog yedeği) SİLİNDİ; `C_READ_REQUESTED` thread-local'i SİLİNDİ (`c_prepare_impl` 4. değer döner, `c_prepare_read`).
+  - Yedeğin gizlediği gerçek hata: şema nesne önbelleği (`SchemaCache`) anahtarı hazırlığın BAŞINDAKİ `db.enc` idi; yükleme dosyanın UTF-16 kodlamasını benimseyince (prepare.c:331-345) sonraki hazırlık (alter işlevinin Parse'ı) önbelleği anahtar uyuşmazlığıyla atıyor ve şemayı yeniden yüklüyordu (C'de şema yüklü kalır). Anahtar artık yüklemenin SONUNDAki kodlamayla saklanır (`release_schema_cache`). altermalloc2 870/870.
+  - Alter SQL işlevleri (`alter_function`, iki Host) çalışmadan önce `c_read_pending_schema_rows` çağırır (işlevin hazırlığındaki sqlite3ReadSchema, prepare.c:392-404); `Host::schema_rows`: Btree'si olmayan veritabanı (açılmamış TEMP) için satır yoktur; Btree'si olup kept satırı bulunmayan Refs hazırlığı yükleme hatasıdır (NOMEM). Prefetch'te `scan_error=true` denendi: kesme (interrupt) bekleyen hazırlıkta okuma Interrupt verip phase1 `interrupted_prepare_invokes_virtual_table_constructor_once`ı düşürdü (C'de şema yüklü olduğundan okuma yok; önbellek neden geçersiz sayılıyor bilinmiyor); `false` kaldı.
+- Silinen: ~70 satır net (`git show --shortstat 52ce5c69`: 41+/71- ve bu turun ek düzeltmesi).
+
+## Yapılmayanlar
+- `c_prepare_diagnostic` (12 çağrı) ve `c_prepare_while_interrupted`: ölçüldü (hedefli listede 11548 `nesting_near_c_limits` dalı 736 çağrı, çoğu Program; 8856 9 çağrı; hata verenler "variable number", "too many terms" vb.). Bu dallar çekirdek ayrıştırıcının sonucundan SONRA, `select_schema_use_of`tan ÖNCE koşar; silmek için sınır kontrolünü ilk hazırlığın sonucundan beslemek gerekir (`prepare_program_in_session` sırası değişmeli). `Source::Refs` hâlâ yuvalanmış hazırlıklar, alter işlevleri ve vtab için gerekli.
+- `Schema::load_for_schema` çağrıları (backup, vacuum, reload_schema, restore_schemas_snapshot, vdbe_host:2304): eski katalog yükleyicisinin parçası; schema-tek.md adım 3/5 ile birlikte gider.
+- schema-tek.md planının adım 3 (B listesi) başlanmadı.

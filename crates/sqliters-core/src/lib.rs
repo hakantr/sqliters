@@ -3226,7 +3226,7 @@ impl ConnectionInner {
             if self.db_set.slots()[idx].c_has_schema_rows() {
                 continue;
             }
-            match self.c_read_schema_rows(idx, true) {
+            match self.c_read_schema_rows(idx, false) {
                 Ok(Some(rows)) => {
                     if let Some(slot) = self.db_set.slots_mut().get_mut(idx) {
                         slot.c_store_schema_rows(rows);
