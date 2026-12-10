@@ -745,3 +745,14 @@ Bulgular:
 Doğrulama (181 dosya hedefli liste, bin d; autovacuum alt kümesi bin e): C'ye, r92-c'ye göre başarısız alt testi artan dosya yok (kalanlar önceden bilinen: dbstatus 6, shared8 5, sharedA 1, shared_err 4). Bellek dışı ad farkı r92-c -> yeni: ioerr 101 -> 24, incrvacuum_ioerr 596 -> 168, btreefault 32 -> 4, pagerfault 234 -> 230, ioerr2 51 = 51, walfault 25 = 25. nl3 0, nl5 0, nl7 14. cargo test (pager/btree/vfs/tcltest + trunk_denetim) hepsi geçti.
 
 Kalan: sharedA-2.4 yapılmadı; ioerr2-4.3 (211-214 iterasyonları C'de var) kapanmadı; vacuum3-ioerr-1.221 bir ad farkı; pagerfault-10a/b, 12a, incrvacuum_ioerr 168 farkı incelenmedi; Movepage portu.
+
+## Tur 16 (R95, gerçek sqlite3PagerMovepage, TransferRow, integrity pin)
+
+Commits: fa8a601f (Movepage + hold_last ayrımı kaldırıldı), cd627ed9 (checkTreePage sayfayı end_of_check'e kadar tutar), 7196fcb8 (TransferRow, delete'te PagerWrite -> clearCell sırası).
+- Movepage: `PageCache::move_page` (sqlite3PcacheMove), `Pager::movepage`; `relocate_page(&mut held, ..)` tutulan başvuruyu yeni numaraya taşır; `restore_stored_image` silindi (sayfa gerçekten yeniden okunur). Hata yolunda başvuru yeni numarada kalır (btreefault-1 ioerr-persistent.35/.57 bunsuz düşüyordu).
+- Ölçüm (scratch target/koord/r95): ioerr2-7 405=C, ioerr-16 39=C, ioerr-2 178=C, cnt10a/11/12/15/17a = C. cargo test (pager/btree/vfs/tcltest) temiz. 181 dosyalık liste: başarısız alt test artışı yok (dbstatus 6, shared8 5, sharedA 1, shared_err 4 önceden var). Bellek dışı ad farkı: toplam r94 5615 -> 4959; ioerr2 51 -> 0, savepoint4 502 -> 0, btreefault 4 -> 0, incrvacuum_ioerr 168 -> 148, tempfault 254 -> 172, pagerfault 230 -> 233. nl3/nl5/nl7 farkı 0.
+Kalan:
+- ioerr2-4.3: integrity_check pin düzeltmesiyle ilk ayrılma kalktı; sonraki fark ioerr2-3 5.4. yinelemesi (C ilk işlemde sayfa 1'i okuyup sonra 16@24; Rust tersi). zzio3.test + seg2.py ile bakılır.
+- pagerfault-10a/b: tek başına koşunca bütün G/Ç sınıfları C ile aynı (78/314/314); fark pagerfault.test'in önceki bağlamından geliyor, kök bulunmadı.
+- incrvacuum-ioerr-2 gövdesi C 973 / Rust 1008 (cnt18.test): ilk fark artık ilk sayfa taşması (spill) sırası: C 10. sayfayı, Rust 48'i yazıyor; ayrıca Rust journal açılışında fazladan fstat.
+- vacuum3-ioerr-1.221 bakılmadı. TransferRow'un sapma sayımı ayrıca ölçülmedi (vacuum/ioerr-2 = C).
