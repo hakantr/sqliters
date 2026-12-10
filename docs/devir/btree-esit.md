@@ -1335,3 +1335,32 @@ C (`target/c-ref-runs/taban-c/sqlite__test__e_fts3.test.txt`, 91734 alt test) il
 
 ## Probe (Y-62 adım 2): BAŞLANMADI, değerlendirme
 Denenmedi; engel 30. turdaki gibi ve ölçüldü (kod okuma): `select_schema_use_of` (lib.rs ~5161, ~11555, ~12867) hazırlık sürücüsünün ortasında; ondan sonra `needs_schema`/`c_reads_schema`/`c_first_load`/`refresh_open_tx_schemas`/`ensure_schemas_loaded_for_prepare`, `check_c_prepare_error`, `c_explain_of`, `prepare_row_pragma`, `prepare_constant_pragma`, `prepare_integer_collation_select`, `prepare_vacuum_program`, `prepare_nolock_pragma_program`, `prepare_header_write_pragma` gibi 10+ ayrı "program kurucusu" gelir; her biri kendi AST sezgisiyle (`stmt_loads_schema_on_prepare`, `c_pragma_reads_schema`, `journal_mode_needs_schema`) yükleme kararını verir. Probe `cgen::c_prepare_probe` (Source::Refs, `&ConnectionInner`) ile derler; Lent `c_prepare` ancak bu sürücü tek bir "C hazırlığı"na indirilirse ilk iş olabilir. Bu, sürücünün (lib.rs ~11400-12000 ve ~12800-13000 yeniden hazırlama kopyası) yeniden yazımıdır; tek commit'te güvenle yapılamaz, kısmi geçiş iki yürütücü bırakır. Önerilen ilk adım: yalnız düz SELECT (EXPLAIN'siz, vtab'sız, yetkilendirici'siz) için sürücünün başında `c_prepare(Lent)` koşmak ve `reads_schema`i oradan almak; diğer dallar mevcut yolda kalır; sonra deyim türü deyim türü genişletmek.
+
+# 32. tur (R68: Y-62 step 2, the probe removed type by type: SELECT, EXPLAIN, DML, DDL/txn control)
+
+Dal `paylasim`, başlangıç `79d56f4c` (referans C `01d2ef3c`). Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r68/`, etiketler `r68-*`.
+
+## Yöntem (31. turdaki öneri uygulandı)
+Bir deyim türü için `select_schema_use_of` (lib.rs) artık probe yerine C'nin gerçek hazırlığını (`cgen::select_prepare` = `c_prepare`, Lent) EN BAŞTA koşar:
+- `reads_schema` = kodgen'in `sqlite3ReadSchema` çağrısı (yeni `Host::note_schema_read`, schema.rs `sqlite3_read_schema` girişi; `cgen::take_c_read_requested`), yüklenmiş şemada da doğru (probe'un karşı-olgusal yükleme anlamı).
+- Program/`btree_mask`/`b_is_reader`/`var_rep` dönen sonuçtan; sonuç `SelectSchemaUse.prepared`te tutulur ve tek hazırlık olarak devredilir: SELECT `check_c_prepare_error` -> `c_machine_of`, EXPLAIN `c_explain_of`, yazma `c_write_of` -> `machine_write_program(prepared)`. İkinci `c_prepare` yok.
+- Yan etkiler (temp açıldı, rowest, pragma etkileri) devir bekleyen sonuç varken atılmaz.
+- Eski katalog satırları aynı okumadan: Lent `Host::schema_rows` okuduğu satırları `c_store_schema_rows` ile saklar (hazırlık sonunda düşer), `ensure_schemas_loaded_for_prepare` yeniden okumaz.
+
+## Düzeltilen ardıl sorunlar (probe kalkınca ortaya çıktı)
+- `DbInfo.schema_cookie` eski katalogdan geliyordu; yükleme eskisinden önce koşunca 0 oluyor, OP_Transaction SQLITE_SCHEMA verip yeniden hazırlıyordu (kilit çiftleri bozuldu). Şimdi `init_one` dosya başlığındaki çerezi alır (`Host::load_schema_cookie`, prepare.c:322-330, 428).
+- `c_read_schema_rows`: açılış (`begin_read`) hatası artık yükleme hatasıdır (prepare.c:362); eskiden kapı yükleme raporlardı (wherefault-3.1 OOM "no such table" veriyordu).
+- `connect_vtab_misses`: oluşturucu çalışırken C'nin `sqlite3Init()` işi bitmiştir; `c_mark_schemas_loaded` + eski katalog `ensure` (vtab6-11.3.1, vtab1, fts3corrupt7). `c_first_load` artık hazırlık başındaki `c_unloaded`.
+
+- Ana ağaçtaki `Host::load_text_encoding`: ENC(db) yükleme sırasında dosyadan alınır (prepare.c:331-345); eski katalog yüklemesi artık uyuşmazlık görmez (altermalloc2, enc2-7). `check_c_prepare_error` SELECT dışı deyimler için ikinci sessiz hazırlık koşmaz (vtab4).
+
+## Doğrulama
+- Kilit çiftleri (`r63/zz_nl3.test`, `zz_nl5.test`, 50 deyim türü) C ile aynı; dbstatus2 32/32; nolock 25/25.
+- 383 dosya (hedefli liste `r68/t.lst`), koşu `r68-a4`, son ikili: koord-r61'den kötüleşen yok (e_fts3 5903, r63 ile aynı bilinen). capi3 242, capi3c 289, fts3corrupt4 152, walfault 2063, pagerfault 10485 (r61/r63 ile eşit).
+- ÖLÇÜM NOTU: dondurulmuş ikili `tclsuite` adıyla ve yanında `testfixture` ile aynı dizinde olmalı (tester.tcl `TESTFIXTURE_HOME`; lock2/lock4/schema3/tkt* alt süreç başlatır). Bekleme dışında `tail --pid` ile tek seferlik bekleme kullanıldı.
+- Commit'ler: 3941c277 (SELECT), aab72bbf (EXPLAIN), 7cc8da9b (INSERT/UPDATE/DELETE), 976dbb0f (DDL/ANALYZE/REINDEX/txn), 9bda1677 (kodlama ve tek hazırlık düzeltmeleri).
+
+## Yapılmayanlar (sıradaki işler)
+1. PRAGMA (`c_pragma_reads_schema`, `journal_mode_needs_schema`, 6 program kurucusu: row/constant/integer_collation/vacuum/nolock/header_write), VACUUM, ATTACH/DETACH.
+2. Sanal tablo deyimleri (CREATE VIRTUAL TABLE), yetkilendirici (hazırlık iki kez yetki sorar) ve çekirdek ayrıştırıcının reddettiği EXPLAIN (`c_explain_of_rejected`): bunlar hâlâ probe (`prepare_first=false`/authorizer) ile.
+3. Hepsi geçince: `select_schema_use`/`select_schema_probe*`/`c_prepare_probe`, `Db.schema_probe`, `Parse.schema_loaded_here`, `release_schema_cache` erken dönüşleri, `catalog_rows`, çoklu hazırlık sürücüsünün kopyaları ve `stmt_loads_schema_on_prepare` silinir. Bu turda silinen satır: yok (probe hâlâ 3 grup deyim için gerekli).
