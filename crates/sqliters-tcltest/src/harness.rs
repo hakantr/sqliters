@@ -496,6 +496,15 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_db_readonly", "sqlite3_db_readonly"),
     ("sqlite3_autovacuum_pages", "sqlite3_autovacuum_pages"),
     ("btree_from_db", "btree_from_db"),
+    ("btree_open", "btree_open"),
+    ("btree_close", "btree_close"),
+    ("btree_begin_transaction", "btree_begin_transaction"),
+    ("btree_cursor", "btree_cursor"),
+    ("btree_close_cursor", "btree_close_cursor"),
+    ("btree_first", "btree_first"),
+    ("btree_next", "btree_next"),
+    ("btree_payload_size", "btree_payload_size"),
+    ("btree_insert", "btree_insert"),
     ("btree_set_cache_size", "btree_set_cache_size"),
     ("btree_pager_stats", "btree_pager_stats"),
     ("btree_ismemdb", "btree_ismemdb"),
@@ -1724,6 +1733,10 @@ pub struct SqliteTestHost {
     intcks: HashMap<u64, (sqliters_core::misc_ext::intck::Intck, Rc<Connection>)>,
     /// `TestRecover`: `None` while the handle runs (its SQL callback is being called).
     recovers: HashMap<u64, Option<TestRecover>>,
+    /// test3.c `btree_open` handles and `btree_cursor` cursors (`_btreeN`, `_btcursorN`).
+    test_btrees: HashMap<u64, sqliters_btree::Btree>,
+    test_btree_cursors: HashMap<u64, TestBtCursor>,
+    next_test_btree_id: u64,
     next_backup_id: u64,
     active_evals: usize,
     default_page_size: u32,
@@ -2137,6 +2150,9 @@ impl SqliteTestHost {
             superlocks: HashMap::new(),
             intcks: HashMap::new(),
             recovers: HashMap::new(),
+            test_btrees: HashMap::new(),
+            test_btree_cursors: HashMap::new(),
+            next_test_btree_id: 1,
             next_backup_id: 1,
             active_evals: 0,
             default_page_size: TESTFIXTURE_DEFAULT_PAGE_SIZE,
@@ -4591,6 +4607,8 @@ fn dispatch_host_builtin(
         "sqlite3_db_readonly" => cmd_db_readonly(host, args),
         "sqlite3_autovacuum_pages" => cmd_autovacuum_pages(host, args),
         "btree_from_db" => cmd_btree_from_db(host, args),
+        "btree_open" | "btree_close" | "btree_begin_transaction" | "btree_cursor" | "btree_close_cursor"
+        | "btree_first" | "btree_next" | "btree_payload_size" | "btree_insert" => cmd_test3_btree(host, builtin, args),
         "btree_set_cache_size" => cmd_btree_set_cache_size(host, args),
         "btree_pager_stats" => cmd_btree_pager_stats(host, args),
         "btree_ismemdb" => cmd_btree_ismemdb(host, args),
@@ -8939,6 +8957,187 @@ fn cmd_btree_from_db(host: &SharedHost, args: &[String]) -> TclResult<String> {
     let instance = conn.test_btree_instance(DatabaseId(index as usize))
         .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     Ok(instance.map_or_else(|| "0".to_owned(), |id| format!("btree:{}:{}", db_id.0, id.0)))
+}
+
+/// Where the b-tree of a test3.c handle lives: a `btree_open` one the fixture owns, or the one
+/// of a connection (`btree_from_db`).
+#[derive(Clone, Copy)]
+enum TestBtOwner {
+    Own(u64),
+    Db(DbId, SchemaInstanceId),
+}
+
+/// A `btree_cursor` cursor with the b-tree it was opened on.
+struct TestBtCursor {
+    owner: TestBtOwner,
+    cursor: sqliters_btree::btcursor::BtCursor,
+}
+
+fn test3_wrong_args(cmd: &str, usage: &str) -> TclControl {
+    TclControl::Error(format!("wrong # args: should be \"{cmd} {usage}\""))
+}
+
+fn test3_err(e: &SqliteError) -> TclControl {
+    TclControl::Error(sqlite_err_name(e.extended_code).to_string())
+}
+
+/// `sqlite3TestTextToPtr` of a b-tree handle: `_btreeN` (btree_open) or `btree:DB:INSTANCE`
+/// (btree_from_db).
+fn test3_parse_btree(handle: &str) -> TclResult<TestBtOwner> {
+    let invalid = || TclControl::Error("invalid B-tree handle".to_owned());
+    if let Some(n) = handle.strip_prefix("_btree") {
+        return Ok(TestBtOwner::Own(n.parse().map_err(|_| invalid())?));
+    }
+    let (db_id, instance) = handle.strip_prefix("btree:").and_then(|pair| pair.split_once(':')).ok_or_else(invalid)?;
+    Ok(TestBtOwner::Db(
+        DbId(db_id.parse().map_err(|_| invalid())?),
+        SchemaInstanceId(instance.parse().map_err(|_| invalid())?),
+    ))
+}
+
+/// Runs `f` on the b-tree of `owner`.
+fn test3_with_btree<R>(
+    host: &SharedHost,
+    owner: TestBtOwner,
+    f: impl FnOnce(&mut sqliters_btree::Btree) -> R,
+) -> TclResult<R> {
+    let invalid = || TclControl::Error("invalid B-tree handle".to_owned());
+    match owner {
+        TestBtOwner::Own(id) => {
+            let mut bt = host.borrow_mut().test_btrees.remove(&id).ok_or_else(invalid)?;
+            let r = f(&mut bt);
+            host.borrow_mut().test_btrees.insert(id, bt);
+            Ok(r)
+        }
+        TestBtOwner::Db(db_id, instance) => {
+            let (conn, _) = checkout_db_conn(host, db_id).map_err(|_| invalid())?;
+            conn.test_with_btree(instance, f)
+                .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?
+                .ok_or_else(invalid)
+        }
+    }
+}
+
+/// Runs `f` on a cursor and its b-tree.
+fn test3_with_cursor<R>(
+    host: &SharedHost,
+    handle: &str,
+    f: impl FnOnce(&mut sqliters_btree::Btree, &mut sqliters_btree::btcursor::BtCursor) -> R,
+) -> TclResult<R> {
+    let invalid = || TclControl::Error("invalid cursor handle".to_owned());
+    let id: u64 = handle.strip_prefix("_btcursor").and_then(|n| n.parse().ok()).ok_or_else(invalid)?;
+    let mut csr = host.borrow_mut().test_btree_cursors.remove(&id).ok_or_else(invalid)?;
+    let r = test3_with_btree(host, csr.owner, |bt| f(bt, &mut csr.cursor));
+    host.borrow_mut().test_btree_cursors.insert(id, csr);
+    r
+}
+
+/// test3.c `btree_open`, `btree_close`, `btree_begin_transaction`, `btree_cursor`,
+/// `btree_close_cursor`, `btree_first`, `btree_next`, `btree_payload_size` and `btree_insert`.
+fn cmd_test3_btree(host: &SharedHost, cmd: &str, args: &[String]) -> TclResult<String> {
+    match cmd {
+        // btree_open FILENAME NCACHE FLAGS (test3.c:36; the usage text says FLAGS, argc is 3)
+        "btree_open" => {
+            let [name, n_cache] = args else {
+                return Err(test3_wrong_args(cmd, "FILENAME NCACHE FLAGS\""));
+            };
+            let n_cache = parse_tcl_int(n_cache.trim())
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{n_cache}\"")))?;
+            let (vfs, geometry, page_size) = {
+                let h = host.borrow();
+                (Arc::clone(&h.disk_vfs), h.lock_geometry, h.default_page_size)
+            };
+            let options = sqliters_pager::PagerOpenOptions {
+                default_page_size: page_size,
+                lock_geometry: Some(geometry),
+                ..sqliters_pager::PagerOpenOptions::default()
+            };
+            let mut bt = sqliters_btree::Btree::open_with_options(
+                vfs,
+                Some(std::path::Path::new(name)),
+                OpenFlags::READWRITE | OpenFlags::CREATE,
+                options,
+            )
+            .map_err(|e| test3_err(&e))?;
+            bt.pager_mut().set_cache_size(n_cache);
+            let mut h = host.borrow_mut();
+            let id = h.next_test_btree_id;
+            h.next_test_btree_id += 1;
+            h.test_btrees.insert(id, bt);
+            Ok(format!("_btree{id}"))
+        }
+        "btree_close" | "btree_begin_transaction" => {
+            let [handle] = args else {
+                return Err(test3_wrong_args(cmd, "ID\""));
+            };
+            let owner = test3_parse_btree(handle)?;
+            if cmd == "btree_begin_transaction" {
+                return test3_with_btree(host, owner, |bt| bt.begin_write())?
+                    .map(|()| String::new())
+                    .map_err(|e| test3_err(&e));
+            }
+            let TestBtOwner::Own(id) = owner else {
+                return Err(TclControl::Error("invalid B-tree handle".to_owned()));
+            };
+            let mut bt = host.borrow_mut().test_btrees.remove(&id)
+                .ok_or_else(|| TclControl::Error("invalid B-tree handle".to_owned()))?;
+            bt.close().map(|()| String::new()).map_err(|e| test3_err(&e))
+        }
+        // btree_cursor ID TABLENUM WRITEABLE
+        "btree_cursor" => {
+            let [handle, table, writable] = args else {
+                return Err(test3_wrong_args(cmd, "ID TABLENUM WRITEABLE\""));
+            };
+            let owner = test3_parse_btree(handle)?;
+            let table = parse_tcl_int(table.trim())
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{table}\"")))?;
+            let writable = parse_tcl_bool(writable).map_err(TclControl::Error)?;
+            let cursor = test3_with_btree(host, owner, |bt| bt.bc_cursor(table, writable, false))?
+                .map_err(|e| test3_err(&e))?;
+            let mut h = host.borrow_mut();
+            let id = h.next_test_btree_id;
+            h.next_test_btree_id += 1;
+            h.test_btree_cursors.insert(id, TestBtCursor { owner, cursor });
+            Ok(format!("_btcursor{id}"))
+        }
+        "btree_close_cursor" | "btree_first" | "btree_next" | "btree_payload_size" => {
+            let [handle] = args else {
+                return Err(test3_wrong_args(cmd, "ID\""));
+            };
+            if cmd == "btree_close_cursor" {
+                let id: u64 = handle.strip_prefix("_btcursor").and_then(|n| n.parse().ok())
+                    .ok_or_else(|| TclControl::Error("invalid cursor handle".to_owned()))?;
+                let csr = host.borrow_mut().test_btree_cursors.remove(&id)
+                    .ok_or_else(|| TclControl::Error("invalid cursor handle".to_owned()))?;
+                let mut cursor = csr.cursor;
+                test3_with_btree(host, csr.owner, |bt| bt.bc_close_cursor(&mut cursor))?;
+                return Ok(String::new());
+            }
+            let r = test3_with_cursor(host, handle, |bt, cur| match cmd {
+                // sqlite3BtreeFirst: *pRes is 1 when the table is empty
+                "btree_first" => bt.bc_first(cur).map(|empty| u32::from(empty).to_string()),
+                // sqlite3BtreeNext: SQLITE_DONE is 1
+                "btree_next" => bt.bc_next(cur).map(|more| u32::from(!more).to_string()),
+                _ => bt.bc_payload_size(cur).map(|n| n.to_string()),
+            })?;
+            r.map_err(|e| test3_err(&e))
+        }
+        // btree_insert ?-intkey? CSR KEY VALUE (test3.c:608)
+        "btree_insert" => {
+            let [handle, key, value] = args else {
+                return Err(TclControl::Error("wrong # args: should be \"btree_insert ?-intkey? CSR KEY VALUE\"".to_owned()));
+            };
+            let key = parse_tcl_int(key.trim())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{key}\"")))?;
+            let data: Vec<u8> = value.chars().map(|c| (c as u32 & 0xff) as u8).collect();
+            test3_with_cursor(host, handle, |bt, cur| bt.bc_insert(cur, key, &data, 0, 0, None))?
+                .map(|()| String::new())
+                .map_err(|e| test3_err(&e))
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// test3.c btree_set_cache_size ID NCACHE

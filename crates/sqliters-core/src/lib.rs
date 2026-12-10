@@ -6027,6 +6027,24 @@ impl Connection {
             .map(|btree| btree.pager_mut().set_cache_size(n_cache)))
     }
 
+    /// test3.c btree_cursor / btree_first / btree_insert ... on a b-tree obtained with
+    /// `btree_from_db`: runs `f` on the b-tree of a schema instance (`None` when it has none).
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn test_with_btree<R>(
+        &self,
+        instance: SchemaInstanceId,
+        f: impl FnOnce(&mut Btree) -> R,
+    ) -> Result<Option<R>> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        Ok(inner.db_set.slots_mut().iter_mut()
+            .find(|slot| slot.schema_instance_id == instance)
+            .and_then(|slot| slot.btree.as_mut())
+            .map(f))
+    }
+
     /// `sqlite3_test_control(SQLITE_TESTCTRL_GETOPT)`: the mask of the optimizations that
     /// `SQLITE_TESTCTRL_OPTIMIZATIONS` disabled (`db->dbOptFlags`).
     pub fn test_optimization_mask(&self) -> Result<u64> {
