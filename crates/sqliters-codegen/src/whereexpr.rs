@@ -247,7 +247,7 @@ fn is_like_or_glob(p: &mut Parse, e: ExprId, pp_prefix: &mut ExprId, pis_complet
         if let Some(sqliters_types::Value::Text(text)) = p.db.host.bound_value(i_col as usize) {
             z = Some(text.into_bytes());
         }
-        p.v.reprepare_on_bind(i_col);
+        p.reprepare_on_bind(i_col, 0);
     } else if op == TK_STRING {
         z = Some(p.e(p_right).tok().as_bytes().to_vec());
     }
@@ -353,7 +353,7 @@ fn is_like_or_glob(p: &mut Parse, e: ExprId, pp_prefix: &mut ExprId, pis_complet
         // the complete prefix removes the residual LIKE function.
         if op == TK_VARIABLE {
             let i_col = p.e(p_right).i_column as i32;
-            p.v.reprepare_on_bind(i_col);
+            p.reprepare_on_bind(i_col, 0);
             if *pis_complete && p.e(p_right).tok().len() > 1 {
                 let reg = sqlite3_get_temp_reg(p);
                 sqlite3_expr_code_target(p, p_right, reg);

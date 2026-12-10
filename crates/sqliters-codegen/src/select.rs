@@ -546,7 +546,8 @@ fn clear_outer_on_expr(p: &mut Parse, e: ExprId, i_table: i32) {
     let mut w = Walker {
         n: i_table, // (w.u.iCur)
         x_expr_callback: Some(clear_outer_on_expr_cb),
-        x_select_callback: Some(crate::walker::sqlite3_select_walk_noop),
+        // (trunk 016f94d, select.c:522) no select callback: sub-selects are not scanned
+        x_select_callback: None,
         ..Walker::default()
     };
     crate::walker::sqlite3_walk_expr(p, &mut w, e);

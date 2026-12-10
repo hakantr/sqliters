@@ -417,7 +417,7 @@ impl ExecContext<'_> {
                 && bt.pager().page_count() > 0
                 && bt.encoding() != conn_enc
             {
-                slot.schema = crate::schema::Schema::default();
+                slot.replace_schema(crate::schema::Schema::default());
                 return Err(SqliteError::new(
                     ErrorCode::Error,
                     "attached databases must use the same text encoding as main database",

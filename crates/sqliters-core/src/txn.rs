@@ -83,7 +83,7 @@ pub(crate) fn rollback_all_databases_trip(
         // such as NOMEM is that statement's error: nothing is read here)
         for slot in ctx.inner.db_set.slots_mut() {
             if slot.btree.is_some() {
-                slot.schema = Schema::default();
+                slot.replace_schema(Schema::default());
             }
         }
         let _ = ctx.inner.db_set.reconcile_temp_triggers();

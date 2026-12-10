@@ -4023,7 +4023,7 @@
       "source_root": "sqlite/test",
       "relative_path": "analyze3.test",
       "source_path": "sqlite/test/analyze3.test",
-      "sha256": "d63370fdacbe88bf3c8ae3d604e2083de4b4aef25770c9d862990d5edb4c67f9",
+      "sha256": "2c722b45eff15daffba3ab772c73e449a05054a34ace63214a34ffeb50ab2583",
       "wrapper_path": "tests/sqlite_test/analyze3.rs",
       "module_name": "analyze3",
       "test_fn": "test_analyze3",

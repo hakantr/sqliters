@@ -397,6 +397,16 @@ impl Compiler<'_> {
         None
     }
 
+    /// `re_end_quantifier(p, iPrev)` (regexp.c, trunk cde531c): a quantifier has just been
+    /// applied to the term that begins at opcode `iPrev`. Skip a "?" that makes it non-greedy;
+    /// return `iPrev`, so that a further quantifier applies to the whole quantified term.
+    fn end_quantifier(&mut self, i_prev: i64) -> i64 {
+        if self.peek() == b'?' {
+            self.s_in.i += 1;
+        }
+        i_prev
+    }
+
     /// `re_subcompile_string()`
     fn subcompile_string(&mut self) -> Option<&'static str> {
         let mut i_prev: i64 = -1;
@@ -405,7 +415,7 @@ impl Compiler<'_> {
             if c == 0 {
                 break;
             }
-            let i_start = self.re.n_state() as i64;
+            let mut i_start = self.re.n_state() as i64;
             match c {
                 0x7c | 0x29 => {
                     // '|' and ')'
@@ -447,6 +457,7 @@ impl Compiler<'_> {
                     self.re.insert(ip, RE_OP_GOTO, (n - ip + 1) as i32);
                     let n = self.re.n_state() as i64;
                     self.re.append(RE_OP_FORK, (i_prev - n + 1) as i32);
+                    i_start = self.end_quantifier(i_prev);
                 }
                 0x2b => {
                     // '+'
@@ -455,6 +466,7 @@ impl Compiler<'_> {
                     }
                     let n = self.re.n_state() as i64;
                     self.re.append(RE_OP_FORK, (i_prev - n) as i32);
+                    i_start = self.end_quantifier(i_prev);
                 }
                 0x3f => {
                     // '?'
@@ -464,6 +476,7 @@ impl Compiler<'_> {
                     let ip = i_prev as usize;
                     let n = self.re.n_state();
                     self.re.insert(ip, RE_OP_FORK, (n - ip + 1) as i32);
+                    i_start = self.end_quantifier(i_prev);
                 }
                 0x24 => {
                     // '$' (trunk 3e5b45b)
@@ -512,6 +525,7 @@ impl Compiler<'_> {
                         return Some("n less than m in '{m,n}'");
                     }
                     self.s_in.i += 1;
+                    i_start = self.end_quantifier(i_prev);
                     let mut ip = i_prev as usize;
                     let sz = self.re.n_state() - ip;
                     if m == 0 && b_open {

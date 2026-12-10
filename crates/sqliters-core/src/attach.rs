@@ -179,9 +179,31 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
     }
 
     // Eagerly read and validate schema (`sqlite3InitOne` in `attach.c:226-240`).
+    let mut kept_rows: Option<crate::db_set::LoadRows> = None;
+    // (one read transaction reads the schema table once for the catalog and for the load of C's
+    // schema that follows, prepare.c:360-417, 392)
     let mut loaded_schema = match ctx
         .inner.busy_policy
-        .retry_btree(&mut new_bt, |b| Schema::load_for_schema(b, Some(&z_name)))
+        .retry_btree(&mut new_bt, |b| {
+            let opened = b.transaction_state() == TransactionState::Open;
+            if opened {
+                b.begin_read()?;
+            }
+            let res = (|| {
+                let (rows, raw) = crate::db_set::DbSlot::read_schema_rows(b)?;
+                let (stat, stat_raw) = crate::db_set::DbSlot::read_stat1_rows(b, &rows);
+                let load = crate::db_set::LoadRows { rows, stat, raw, stat_raw };
+                Schema::load_with_rows(b, Some(&z_name), &load).map(|s| (s, load))
+            })();
+            if opened {
+                let _ = b.end_read_if_unused();
+            }
+            res
+        })
+        .map(|(s, load)| {
+            kept_rows = Some(load);
+            s
+        })
     {
         Ok(s) => s,
         Err(e) => {
@@ -207,8 +229,11 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
         return Err(e);
     }
 
-    ctx.inner.db_set
+    let attached = ctx.inner.db_set
         .attach_slot(z_name, new_bt, loaded_schema, parsed.enable_8_3_names)?;
+    if let (Some(rows), Some(slot)) = (kept_rows, ctx.inner.db_set.slot_mut(attached)) {
+        slot.c_store_schema_rows(rows);
+    }
     // C's attachFunc() ends with sqlite3Init(): every schema of the connection, the new one
     // included, is loaded (state of C's connection mirrored for the code generator port)
     ctx.inner.db_set.c_mark_schemas_loaded();

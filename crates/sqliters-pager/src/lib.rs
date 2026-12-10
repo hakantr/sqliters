@@ -971,7 +971,11 @@ impl Pager {
                     return res;
                 }
             }
-            f.lock(level)?;
+            // pagerLockDb (pager.c:1151-1161): xLock only when the requested level is
+            // stronger than the held one (UNKNOWN_LOCK has no counterpart here).
+            if f.lock_level() < level {
+                f.lock(level)?;
+            }
         }
         Ok(())
     }

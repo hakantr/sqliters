@@ -356,10 +356,6 @@ pub struct Vdbe {
     pub p_program: Vec<Arc<SubProgram>>,
     /// `minWriteFileFormat`
     pub min_write_file_format: u8,
-    /// `expmask`: binding to these variables might invalidate the VM
-    pub expmask: u32,
-    /// `smimask`: only transitions into or out of integer 0 or 1 invalidate the VM.
-    pub smimask: u32,
     /// `aColName` (`COLNAME_N` slots per result column) / `nResColumn` / `nResAlloc`
     pub a_col_name: Vec<Option<String>>,
     pub n_res_column: u16,
@@ -804,21 +800,27 @@ impl Vdbe {
         }
     }
 
-    /// `sqlite3VdbeReprepareOnBind(v, iVar, 0)`: keep an unconditional bind dependency.
-    pub fn reprepare_on_bind(&mut self, i_var: i32) {
-        self.reprepare_on_bind_with_selectivity(i_var, false);
-    }
-
-    /// `sqlite3VdbeReprepareOnBind(v, iVar, bSmallint)`.
-    pub fn reprepare_on_bind_with_selectivity(&mut self, i_var: i32, small_int: bool) {
+    /// `sqlite3VdbeReprepareOnBind(v, iVar, bSmallint)` (vdbeaux.c): record in `var_rep` (C's
+    /// `Parse.aVarRep[]`) the `VAR_REPREP_*` flags of parameter `iVar`.
+    ///
+    /// `bSmallint == 0`: reprepare on any change of the binding; `1`: reprepare when the
+    /// binding changes between small integer (0 or 1) and anything else; `2`: as `1`, relative
+    /// to the value at the time of this prepare (`VAR_REPREP_WAS01`).
+    pub fn reprepare_on_bind(var_rep: &mut Vec<u8>, i_var: i32, b_smallint: i32) {
         debug_assert!(i_var > 0);
-        let m: u32 = if i_var >= 32 { 0x8000_0000 } else { 1u32 << (i_var - 1) };
-        if small_int {
-            self.smimask |= m & !self.expmask;
-        } else {
-            self.smimask &= !m;
+        debug_assert!((0..=2).contains(&b_smallint));
+        let i = (i_var - 1) as usize;
+        if var_rep.len() <= i {
+            var_rep.resize(i + 1, 0);
         }
-        self.expmask |= m;
+        let m = var_rep[i];
+        var_rep[i] = if b_smallint == 0 {
+            VAR_REPREP_ANY
+        } else if m == 0 {
+            VAR_REPREP_SMALL | if b_smallint == 2 { VAR_REPREP_WAS01 } else { 0 }
+        } else {
+            m
+        };
     }
 
     /// `sqlite3VdbeMakeReady(p, pParse)`: finish the program. `sizing` carries the `Parse`
@@ -866,8 +868,12 @@ impl Vdbe {
             lock_mask: self.lock_mask,
             p_program: self.p_program,
             min_write_file_format: self.min_write_file_format,
-            expmask: self.expmask,
-            smimask: self.smimask,
+            // sqlite3VdbeMakeReady(): the flags are kept only for SAVESQL statements
+            var_rep: if self.prep_flags & SQLITE_PREPARE_SAVESQL != 0 {
+                sizing.var_rep.into_iter().take(n_var.max(0) as usize).collect()
+            } else {
+                Vec::new()
+            },
             prep_flags: self.prep_flags,
             change_cnt_on: self.change_cnt_on,
             #[cfg(feature = "test-diagnostics")]
@@ -897,7 +903,20 @@ pub struct MakeReady {
     pub explain: u8,
     /// `pParse->pVList`: names of the parameters
     pub p_vlist: VList,
+    /// `pParse->aVarRep[]`: the `VAR_REPREP_*` flags of the parameters
+    pub var_rep: Vec<u8>,
 }
+
+/// `SQLITE_PREPARE_SAVESQL` (sqlite3.h) as a bit of `Vdbe.prepFlags`.
+const SQLITE_PREPARE_SAVESQL: u8 = 0x80;
+
+/// Bits of `Mem.uTemp` for the parameters in `Vdbe.aVar[]` (vdbeInt.h `VAR_REPREP_*`): whether
+/// a new binding of the parameter makes the statement be reprepared. Zero: never.
+pub const VAR_REPREP_ANY: u8 = 0x01;
+/// Reprepare on change to/from integer 0 or 1.
+pub const VAR_REPREP_SMALL: u8 = 0x02;
+/// Was integer 0 or 1 when last prepared.
+pub const VAR_REPREP_WAS01: u8 = 0x04;
 
 // ---------------------------------------------------------------------------------------------
 // Program: a finished program
@@ -948,10 +967,8 @@ pub struct Program {
     pub p_program: Vec<Arc<SubProgram>>,
     /// `minWriteFileFormat`
     pub min_write_file_format: u8,
-    /// `expmask`
-    pub expmask: u32,
-    /// `smimask`
-    pub smimask: u32,
+    /// `Mem.uTemp` of each `aVar[]` entry (`VAR_REPREP_*`); empty unless SAVESQL
+    pub var_rep: Vec<u8>,
     /// `prepFlags`
     pub prep_flags: u8,
 }

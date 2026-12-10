@@ -1104,3 +1104,221 @@ Bkz. aşağıdaki "Sonuç" bölümü (koşular bittikten sonra yazılır).
 - cargo test --workspace --no-fail-fast: 61 düşen ad = d29-cargo-fails.txt (yeni düşen yok). CLI `ref-b-sql3` = d29-sql.tsv (fark yok).
 - backup_ioerr tek başına `ref-b-bio3`: 81376/81376 (C 81376).
 - Koşulmayan: shared*.test'in `shared_cache` KAPALI olduğu için d29'da boş; ölçüm yerel anahtarla yapıldı (anahtar commit'te yok).
+
+# 24. tur (şema deposu envanteri)
+
+Dal `paylasim`. Bu turda yalnız adım 1a yapıldı: `docs/tasarim/schema-tek.md` (commit 28be93c1). Kod değişmedi; çalışan koşu yok.
+
+## Bulgu
+- codegen `schema.rs` C portudur (build.c), ikinci kopya değil; başlık yorumu eski (TableDef artık yok), düzeltilecek.
+- Asıl ikilik: C portu `sqlite3_init_callback`ı çalıştırır ama satırları `Host::schema_rows` (cgen.rs:797) ile ESKİ kataloğun alanlarından uydurur; eski katalogdaki değişiklikler `c_schema_log` olaylarıyla C portuna yeniden oynatılır. Eski katalog ~270 `.schema` kullanımına sahip (db_set 90, lib 86, vdbe_host 29, ...).
+- Belgedeki C satır numaralarının bir kısmı "~" ile yaklaşıktır; taşıma sırasında kaynakta doğrulanacak.
+
+## Sonraki adım (sıra)
+1. `schema_rows`'u `sqlite_schema` b-tree taramasına çevir (belge §3.1); eski katalogtan bağımsız yükleme.
+2. B listesi kullanıcılarını `SchemaState`/`Table`'a çevir, C listesini (DDL) tek yola indir, `schema.rs`'i sil.
+3. D4 (BtShared.pSchema, btree.c:11488), D5 (read_uncommitted, ortak imleç listesi), EnterAll noktaları, `shared_cache` yeteneği: adım 1 bitmeden başlanmadı.
+
+## Koşulmayan
+Tam Tcl, CLI, cargo: kod değişmediği için koşulmadı.
+
+# 25. tur (şema deposu: adım 1, 4 ve 2/6 kısmen)
+
+Dal `paylasim`. Worktree `/home/hakan/github/sqliters-sc`. Scratch `ref-b/`, etiketler `ref-b-*`.
+
+## Yapılanlar
+(commit 87606aac)
+- Adım 1 (kısmen): C'nin `SELECT*FROM"%w".sqlite_master ORDER BY rowid` (prepare.c:392-395, salt okunurda `WHERE type<>'trigger'`) sorgusunun satırları `sqlite_schema` b-tree'sinden okunur: `DbSlot::read_schema_rows` (db_set.rs), `ConnectionInner::c_read_schema_rows` (lib.rs; prepare.c:360-368 `openedTransaction`). `Host::schema_rows` (cgen.rs): bağlantıyı ödünç alan (`Source::Lent`) derlemede doğrudan b-tree; yalnız `&ConnectionInner` gören (`Source::Refs`) yollarda `ConnectionInner::c_prefetch_schema_rows` ile önceden okunmuş tampon (`DbSlot.c_schema_rows`, damga = c_clear_seq + örnek kimliği + şema çerezi); tampon yoksa eski kataloğun uydurduğu satırlar (`cgen::catalog_rows`) GEÇİCİ YEDEK.
+- Adım 4 (kısmen): `SchemaEvent` günlüğü (`DbSlot.c_schema_log`, `schema_events_since`) silindi. OP_ParseSchema/OP_Drop*/OP_LoadAnalysis/OP_Destroy (`vdbe_host.rs`) değişikliği C'deki gibi o anda uygular: `cgen::c_apply_schema_event` -> `build_tab::apply_schema_event` (kalıcı nesneleri alır, uygular, geri bırakır). `Drop for Parse` kalıcı nesneleri geri bırakır; alter.c işlevleri (`rename.rs`: sqlite_rename_*/drop_column/quotefix) artık her çağrıda şemayı baştan yüklemez, kalıcı nesneleri alır (`adopt_schema_cache`).
+- Adım 2/6 (kısmen): `DB_SchemaLoaded` kurulu değilken (`!slot.c_loaded`, prepare.c:504-520) düzenli yükleme önce C portunun denetleyen yüklemesinden geçer (`ConnectionInner::c_check_schema_load` -> `run_init_check` -> `sqlite3_init_check`); hata iletisi `corruptSchema()` yolundan gelir. `SchemaRow.name_null/root_null` (prepare.c:114, 170: `argv[3]==0`, `argv[1]==0`; `zObj = azObj[1] ? azObj[1] : "?"`).
+- codegen `schema.rs` başlık yorumu düzeltildi.
+
+## Bulgular (kanıtlı)
+- Eski katalog ve C portu arasındaki gerçek yapıştırıcı `catalog_fingerprint` + `c_clear_seq`: `slot.schema = ...` ile katalog yer değiştirince (deserialize, backup, attach, rollback ...) C portunun kalıcı nesnelerini geçersiz kılan tek şey parmak izi. Bunu silmenin (adım 5) önkoşulu: `slot.schema = ` atayan her yerde (`lib.rs` ~25 yer, `db_set.rs`, `backup.rs`, `exec_ctx.rs`, `txn.rs`, `journal.rs`) C'nin karşılığı (`sqlite3ResetOneSchema`/`SchemaClear`, `DbSlot::note_c_schema_reset`) açıkça çağrılmalı. Kanıt: parmak izi geçici olarak kaldırıldığında corruptL-18.1 düştü (deserialize C portunun nesnelerini yenilemedi).
+- Bir yükleme C'nin kalıcı şemasına dokunmayan yerde yapılırsa (OP_ParseSchema P4==0 sırasında kalıcı nesneleri atmak, `c_check_schema_load`ı `c_loaded` koşuluna bağlamamak) corruptN-7.3 ve corrupt5-1.1 düşer: C yeniden yüklemez (vdbe.c:7457-7459 yalnız iDb'yi temizler; DB_SchemaLoaded kurulu iken sqlite3Init yük yapmaz, prepare.c:504-520).
+- Derleme sırasında yalnız `&ConnectionInner` gören (`Source::Refs`) yollar b-tree okuyamaz (`Btree` imleçleri `&mut`): `select_schema_probe`, `c_prepare_diagnostic`, `prepare_nested*`, `run_alter_function`, `run_init_check`. Bunlar için ya çağıran yerde `c_prefetch_schema_rows` çağrılmalı ya da imza `&mut ConnectionInner` almalı; o zaman `cgen::catalog_rows` (yedek) silinir. `SQLITERS_SCHEMA_ROWS_CHECK=1` ile koşunca `SCHEMA_ROWS_FALLBACK` bu yolların sayısını gösterir (alter.test: 118; trigger1/view: 0).
+
+## Şu anki durum
+- Yarım iş yok, her şey commit'te (87606aac). Adım 3 (katalog sorguları SchemaState/Table'a) ve adım 5 (core schema.rs'nin silinmesi, Table üzerinde küçük API) BAŞLANMADI. Adım 4'ün parmak izi/`SchemaCache.sync` kısmı ve adım 6 (`init_row_check_name_message` çift kullanımı) açık.
+- `.schema` kullanım sayıları: db_set 90, lib 87, vdbe_host 29, exec_ctx 11, trigger 10, blob 9, cgen 6, vtab 5, vtab_calls 5. Dış crate (cli, tcltest, ext, tests) `ColumnSchema/TableSchema` yeniden dışa aktarımını kullanmıyor: adım 5 yalnız lib.rs:139-141.
+
+## Doğrulama (87606aac)
+- Hedefli Tcl (635 dosya, `ref-b/tgt.lst`) d29'a karşı: 2 fark. vtab_err iyileşti (147 -> 171). fts3corrupt4-29.1 düştü.
+- cargo test --workspace: d29-cargo-fails.txt'e göre yeni düşen yok (son küçük düzeltmeden sonra yalnız `cold_scalar_reads_schema...` tek başına koşuldu, geçti).
+- CLI betikleri (run-sql.sh) d29-sql.tsv ile aynı (düzeltmelerin bir kısmından önceki ikiliyle).
+- KOŞULMADI: tam 1544 dosyalık Tcl takımı; son düzeltmeler (okuma işleminin her durumda bitirilmesi, hata yayılımı, select_schema_use hatası) sonrası CLI betikleri ve tam cargo yeniden koşulmadı.
+
+## Kapsam bulguları
+- fts3corrupt4-29.1: C'de ilk `INSERT INTO t1(a) ...` başarılı olur, son `INSERT INTO t1(t1) SELECT x FROM t2` "database disk image is malformed" verir (testfixture ile doğrulandı). Port artık ilk üçünde C gibi başarılı (eskiden ilk INSERT yanlışlıkla malformed verip testi tesadüfen geçiriyordu); son deyim "SQL logic error" veriyor. Bu 24.7, 25.6a/b, 28.8 ile aynı eski fts3 bozuk-veri boşluğu (SQL logic error yerine malformed); şema işinden bağımsız. Sonraki adım: fts3 xUpdate özel komut yolunda bozuk segdir okunurken SQLITE_CORRUPT_VTAB yerine SQLITE_ERROR dönen yeri bul.
+- `SQLITERS_SCHEMA_ROWS_CHECK=1` ile `SCHEMA_ROWS_FALLBACK` yedek kullanımını sayar (alter.test: 118).
+
+## Kalan işler (öncelik sırası)
+1. Yedek `cgen::catalog_rows`'u sil: Refs yollarında (`select_schema_probe`, `c_prepare_diagnostic`, `prepare_nested*`, `run_alter_function`, `run_init_check`) çağıran yerde `c_prefetch_schema_rows` ya da `&mut ConnectionInner` ver.
+2. Adım 5'in önkoşulu: `slot.schema = ` atayan her yerde `note_c_schema_reset` açıkça çağrılsın; sonra `catalog_fingerprint`, `SchemaPos.fingerprint`, `SchemaCache.sync` silinir (kanıt: parmak izi kalkınca corruptL-18.1 düştü).
+3. Adım 3: db_set.rs, blob.rs, vtab*.rs, trigger.rs, cgen.rs katalog aramaları `SchemaState`/`Table`'a.
+4. Adım 5: core schema.rs silinir; Table üzerinde bildirilen tür, notnull, pk, autoinc API'si.
+5. Adım 6: `init_row_check_name_message` (prepare.c:167) çift kullanımı; eski yükleyici (schema.rs:1386, 1628) kalkınca kendiliğinden kapanır.
+6. Bitişte tam 1544 dosyalık takım, CLI betikleri ve tam cargo.
+
+# 26. tur (şema deposu: yedek satırlar ve parmak izi kalktı)
+
+Dal `paylasim`. Worktree `/home/hakan/github/sqliters-sc`. Scratch `ref-b/`, etiketler `ref-b-*`. Ayrıntı: `docs/tasarim/schema-tek.md` §5.
+
+## Yapılanlar
+- Madde 1 (KISMEN): `cgen::catalog_rows` yedeği hâlâ var ama yalnız bir durumda çalışır: sanal tablo xConnect'i (fts5) içinde `Connection::prepare` ile hazırlanan iç deyim (`PRAGMA integrity_check` fts5 tablolu veritabanında ilk deyimken; tests/phase7_json_fts5_rtree.rs). Yedeği silince iç `SELECT k, v FROM ft_c_config` 'no such table' verdi; neden: iç prepare'ın `c_take_schema_rows`u boş dönüyor (tampon `ensure_schemas_loaded_for_prepare`in `c_prefetch_schema_rows` `!wanted` dalında siliniyor olabilir; ZZ izleriyle: PEND çağrısı iki kez STORE yapıyor, sonraki iç prepare'da tampon yok). Sonraki adım: o iç prepare'ın hangi `DatabaseSet`/kalıcı önbellekle çalıştığını bul (ya `Connection::prepare` yolunun `take_schema_cache` ile dıştan alınmış önbelleği, ya tampon silinmesi) ve yedeği sil. Diğer yollar için: `Host::schema_rows`: bağlantıyı ödünç alan derleme b-tree'yi doğrudan okur (prepare.c:392-404); yalnız `&ConnectionInner` gören yollar için satırlar C'nin yükleme noktasında okunur: `ConnectionInner::c_read_pending_schema_rows` her iç `prepare`dan önce (nested_select, sql_exec_statements, check_type, query_pragma, module deyimleri, VACUUM deyimleri) ve `c_check_schema_load`da diğer veritabanları için. alter.test'te yedek kullanımı 118 -> 0 (`SQLITERS_SCHEMA_ROWS_CHECK` tanı anahtarı silindi).
+- `OP_ParseSchema` P4==0 (vdbe.c:7457-7459): önce eski katalog tazelenir (denetleyen yükleme istatistik/`c_tbl_hash` için ona bakar; sırası ters olunca ALTER RENAME sonrası `PRAGMA integrity_check` 'never used' verdi), sonra `sqlite3SchemaClear` (`note_c_schema_reset`) ve denetleyen yükleme; `sqlite3_init_check` başarılı olunca nesneleri KALICI şema olarak bırakır (eskiden atıp bir sonraki prepare'da yeniden yüklüyordu; alter işlevleri bu yüzden yedeğe düşüyordu).
+- Madde 2: `slot.schema = ...` atamaları `DbSlot::replace_schema` (atama + `note_c_schema_reset`; C: `sqlite3ResetOneSchema`/`SchemaClear`, build.c:652-690) oldu (23 yer). `reload_schema`/`reload_schema_for_parse` eski kataloğu C olayından sonra tazeler, sıfırlama çağırmaz. `catalog_fingerprint`, `SchemaPos.fingerprint`, `check_catalog`, `adopt_event_db`, `SchemaCache.sync`, `Parse.schema_sync` silindi; "hangi şema" bilgisi `SchemaState.at` (veritabanı kimliği + `c_clear_seq`).
+- corruptL-18.1'in bağlı olduğu karar: sqlite_stat1 satırları YÜKLEME ANINDA okunmalı (analyze.c:1850). Karşı-olgusal probe (`select_schema_use_of`) eski katalog yüklenmeden koşar, `stat1_rows` boş döner ve yanlış istatistikli şema kalıcı kalırdı. Probe'un kendi yüklediği şema artık kalıcı bırakılmaz (`Db.schema_probe`, `Parse.schema_loaded_here`, `release_schema_cache`).
+- imposter (SQLITE_TESTCTRL_IMPOSTER): `sqlite3EndTable` init_busy kolunda tabloyu şema tblHash'ine ekledikten sonra `note_schema_arena_end` (build.c EndTable "Add the table to the in-memory representation"); yoksa nesneler deyim sonunda kırpılır, imposter1.sql CLI betiği panikliyordu (fingerprint bunu örtüyordu).
+
+- memdb1-1430/1450: `detach_temp_triggers` TEMP şemasının tetikleyicilerini değiştirir, fingerprint bunu yakalıyordu; artık `note_c_schema_reset` (sqlite3DetachTempTriggers eşdeğeri) açıkça çağrılıyor.
+
+## Doğrulama (bin26g, son ikili)
+- Tam 1544 dosyalık Tcl takımı (TIMEOUT=3000, JOBS=3) d29'a karşı: yeni düşen dosya yok. Fark kalanlar yalnız dbstatus2, ioerr3, nolock (bin18'le, yani 25. turun ikilisiyle AYNI, bu işten değil), fts3corrupt4 (bilinen), alt test sayısı oynayan hata-enjeksiyon dosyaları (artış) ve e_fts3 5816/5817. vtab_err 147->171 iyileşme.
+- cargo test --workspace: 61 düşen ad = d29-cargo-fails.txt, yeni yok. CLI betikleri d29-sql.tsv ile aynı.
+
+## Şu anki durum
+Yarım iş yok (yedek `catalog_rows` tek durumda duruyor, yukarıda). Kalan: madde 3 (B listesi), 4 (core schema.rs ~4400 satır + lib.rs:139-141), 5 (adım 6, `init_row_check_name_message`) BAŞLANMADI.
+
+## Kalan işler (öncelik sırası)
+0. Madde 1'in kalanı: fts5 xConnect içi iç prepare'da satır tamponu (yukarıya bak), sonra `catalog_rows` silinir.
+1. `Host::stat1_rows` (cgen.rs) ve `c_stat_rows`: hâlâ eski kataloğun `schema.stat1_rows`ından okuyor. C gibi yükleme anında `sqlite_stat1`i b-tree'den okumalı: `c_read_schema_rows_res` aynı okuma işleminde stat1 satırlarını da okuyup yuvaya koyabilir (Lent: doğrudan; Refs: önceden okunmuş tampon). Bu, probe geçici çözümünü ve eski katalog bağımlılığını kaldırır.
+2. Adım 3: db_set.rs (66 `.schema.`), lib.rs (56), vdbe_host.rs (24), exec_ctx.rs (10), trigger.rs (7), blob.rs (6), cgen.rs (5: `table_imposter`, `temp_trigger_detached`), vtab.rs/vtab_calls.rs (4+4) katalog aramaları `SchemaState`/`Table`'a.
+3. Adım 5: core schema.rs silinir; `Table` üzerinde küçük API.
+4. Adım 6: `init_row_check_name_message` eski yükleyiciyle birlikte; misc001 testcase 420 yeniden denetlenir.
+
+## Kapsam bulguları
+- fts3corrupt4-29.1 önceki turdaki gibi düşüyor (fts3 bozuk-veri boşluğu; bu işin dışı).
+
+# 27. tur (şema deposu: satırlar bir kez okunur, yedek ve probe geçici çözümü kalktı)
+
+Dal `paylasim`, worktree `/home/hakan/github/sqliters-sc`. Scratch `ref-b/`, etiketler `ref-b-*`. Ayrıntı: `docs/tasarim/schema-tek.md` §6.
+
+## Yapılanlar
+- Madde 0: birleşmiş ağaç derlendi. R51'in şema değişiklikleriyle (ROLLBACK sonrası sıfırlama, `sqlite3ReadSchema` çağıranlar) çakışma bulunmadı: dbstatus2/ioerr3/nolock/e_fts3 dışında yeni fark yok (bkz. Doğrulama).
+- Madde 1 (gerileme nedeni): 25-26. turlarda C'nin yükleme okuması (prepare.c:392) eski yükleyicinin ve probe'un okumalarının ÜSTÜNE eklenmişti: bir SELECT'in ilk prepare'ı şema tablosunu 5 ayrı okuma işleminde okuyordu (C: 1). Sonuçlar: nolock-1.3/2.2/2.12 (xLock 2 -> 5), dbstatus2-1.2.. (ilk sorguda fazladan CACHE_HIT), ioerr3-2.8..11.3 (fazladan okumalardaki enjekte IO hataları yutuluyordu). Düzeltme: satırlar bir yüklemede BİR kez okunur ve üreticiye devredilir (`LoadRows`, `c_checked_rows`, `c_take_schema_rows` önce, `c_has_schema_rows` ile prefetch atlanır); probe'un yüklediği şema artık atılmıyor. Okuma sayısı 5 -> 3 (probe/C yüklemesi, eski yükleyici, yürütme); C 2. ioerr3 geçiyor ama 177 alt test (C 165): kalan fazla okuma eski yükleyici ve probe'dan. dbstatus2/nolock hâlâ düşüyor (nolock zaten d29/r51'de düşüyordu: nolock-1.0 xLock 7 yerine 12, uri nolock=1 yok sayılıyor).
+- e_fts3 5903 (r51: 5904, d29: 5817): sayı sürümler arasında oynuyor; hangi alt testin eksik olduğu bulunamadı (tclsuite geçen alt test adlarını yazmıyor). KAPANMADI.
+- Madde 2 (KISMEN): fts5vocab içi iç prepare için `catalog_rows` ihtiyacı kalktı, ama SELECT probe'u (`select_schema_use_of`, C'ye göre yüklü şemayla 'yüklü değilmiş gibi' derler, satır okumaz) hâlâ yedeğe ihtiyaç duyuyor: `catalog_rows` GERİ KONDU (yalnız probe; stat satırı da eski kataloğtan). Probe'un yüklediği şema yine kalıcı bırakılmıyor (`Db.schema_probe`, `Parse.schema_loaded_here` geri kondu: yedek satırlar eski kataloğun olabilir; bırakınca walnoshm-2.1.5, fts5faultA/I düştü). Probe kalkınca ikisi de silinir. Eski gerekçe: Neden: fts5vocab xConnect'i `connect_vtab_misses` içinde iç deyim hazırlıyordu; dıştaki prepare kalıcı nesneleri tuttuğundan iç prepare yeni yükleme istiyor, satır yoktu. `connect_vtab_misses` artık xConnect'ten önce `c_read_pending_schema_rows` çağırıyor (prepare.c:392-404'ün okuma noktası).
+- Madde 3: `Host::stat1_rows` b-tree'den okur: `DbSlot::read_stat1_rows` (analyze.c:1850), şema satırlarıyla AYNI okuma işleminde; `c_stat_load` yuvası `schema_rows` ile `stat1_rows` arasında. `DbSlot.c_stat_rows` ve `c_mark_stat_dirty`in anlık görüntüsü silindi; OP_LoadAnalysis olayı satırları iç SELECT'ten alır. corruptL-18.1 geçiyor (probe çözümü korunuyor, yukarıya bak).
+- `vdbe_host/vacuum.rs`: `slot.schema = schema` -> `replace_schema`.
+
+## Yapılmayanlar
+- Adım 3 (katalog aramaları), adım 4/5 (core schema.rs, lib.rs:139-141) ve adım 6 BAŞLANMADI: hepsi eski yükleyicinin silinmesine bağlı; kalan fazla okumalar (eski yükleyici, probe) da öyle.
+
+## Kapsam bulguları
+- `c_read_schema_rows` (Lent yolu) IO hatasını yutar (`.ok().flatten()`): C'de `sqlite3_exec` hatası yükleme hatasıdır. `Host::schema_rows` Result dönemez; Host imzası değişmeli.
+- Probe (`select_schema_use_of`) bir SELECT'i "şema yüklü değilmiş gibi" baştan derleyen, C'de karşılığı olmayan karardır; ilk prepare'da şemayı ayrıca yükler.
+
+## Doğrulama (27. tur, son ikili bin31)
+- Tam Tcl (1543 dosya, backup_ioerr hariç) koord-r51'e karşı: kötüleşen yalnız dbstatus2 (ilk sorguda fazla okuma), nolock (r51'den 3 alt test fazla; ana neden eski yükleyici + probe okuması), fts3corrupt4 (147/148, bilinen) ve walfault. walfault-4-ioerr-persistent.29+ ("malformed") 42ca1306'da (birleşme, benim değişikliklerimden ÖNCE) da düşüyor: kaynak yetenek R44-R51 ya da D2/D3 birleşimi, bu işten değil; ayrıca koşturulup doğrulandı. like, fuzz4, walnoshm tek başına geçiyor. İyileşen: like. Alt test sayısı artan hata-enjeksiyon dosyaları (ioerr, sysfault, ...) fazladan IO noktaları nedeniyle.
+- cargo test --workspace: 61 düşen = d29-cargo-fails.txt. CLI betikleri d29-sql.tsv ile aynı.
+- backup_ioerr tek başına: 81376/81376 geçti (1550 sn; özet aracı "timeout" gösterdi, ham dosya geçti).
+- dbstatus2/nolock/e_fts3(5903 vs 5904) KAPANMADI.
+
+# 28. tur (walfault-4 kök neden, yükleme okuma hatası, misc005 3550)
+
+Dal `paylasim`, worktree `/home/hakan/github/sqliters-sc`, başlangıç 6292b34b (tek-c-yolu 4855fb93 birleşmesi). Scratch `ref-b/`, etiketler `ref-b-*`.
+
+## Madde 1: walfault-4-ioerr-persistent.29+ ("malformed")
+- 6292b34b'de walfault 2110/2110 geçiyor; 27. tur ikilisi (bin31, 42ca1306 + 27. tur) aynı dosyada 9 alt test düşürüyor (.29-.37). Tek alt testle tekrarlandı (`ref-b/zz_wf4.test`, `zz_wf5.test`).
+- Belirti: enjekte kalıcı IO hatasından sonra AYNI bağlantıda `select * from t1` / `integrity_check` "malformed"; yeni bağlantıda `integrity_check` ok ve dosya sağlam. Yani bozuk olan dosya değil, bağlantının sayfa önbelleği.
+- Kök neden: `pagerRollbackWal` (pager.c:2532-2556) readDbPage hatasını yutup başvurulan sayfayı sıfırlarla önbellekte bırakıyordu (`pager_rollback_wal`: `entry_data_mut(slot).fill(0)`); C'de ilk başarısız `readDbPage` döngüyü bitirir, sonuç olur ve `pager_error` ile pager hatalı duruma girer (sonraki kilit önbelleği boşaltır). Düzeltme dae10dc4 (yetenek R56: "pagerRollbackWal's readDbPage failure is no longer swallowed", pager.c:2532-2556) ile birleşmeyle geldi; 6292b34b onu içeriyor. Bu dalın şema deposu işleri nedeni değil, yalnız hangi IO noktasında düştüğünü kaydırdı (d30 78bc7039'da aynı hatayı farklı IO sayısında gizliyordu). 1..70 arası her kalıcı IO enjeksiyon noktası 6292b34b'de temiz (`zz_wf5`).
+- Bu turda kod değişikliği gerekmedi.
+
+## Madde 2 (KISMEN): yükleme okuma hatası
+- `Host::schema_rows` artık `Result<Vec<SchemaRow>, SchemaReadError>` döner (build_tab.rs). `init_one`: hata C'nin `rc = sqlite3_exec(...)` sonucudur (prepare.c:392-410): şema yüklenmemiş kalır (`sqlite3ResetOneSchema`), prepare `rc` ve `zErrMsg`'siz hatayla (sqlite3ErrStr) döner; `sqlite3Init` ilk hatada durur (`Parse.init_read_err`).
+- Core: `c_read_schema_rows` `.ok().flatten()` ile yutmuyor; `c_read_schema_rows_res` ile birleşti, tarama hatası da dönüyor (lib.rs c_read_schema_rows).
+- SELECT probe'u (`select_schema_use_of`), `catalog_rows`, `Db.schema_probe`, `Parse.schema_loaded_here`, `release_schema_cache` erken dönüşü SİLİNMEDİ. Neden: lib.rs'teki prepare sürücüsü (11490-11900, 12815-13000) probe sonucunu 15'ten fazla yerde kullanıyor (`reads_schema`, `btree_mask`, `is_reader`, `smimask`; `needs_schema` ile eski yükleyiciyi tetikliyor). Probe kalkması bu sürücünün C'nin tek `sqlite3Prepare`'ına indirilmesi demek (eski yükleyici + `check_c_prepare_error` + `apply_select_schema_use` + `prepare_integer_collation_select` birlikte). Bu turda başlanmadı.
+
+## Madde 3: misc005 testcase 3550 (e628951)
+- Sebep: gerçek yüklemede (init_check yok) satırın C parse hatası yutuluyordu ("nesne şemada kalır"). C: `sqlite3InitCallback` -> `corruptSchema` (prepare.c:151-158), yükleme `rc` ile başarısız olur, `SQLITE_NoSchemaError` yoksa şema sıfırlanır (prepare.c:410, 432-445). `init_callback` artık ilk satır hatasını `Parse.init_load_err`'e koyar (`corrupt_schema` ile aynı ileti), `init_one` döngü sonunda yükleme hatasına çevirir.
+- Yan etki ve ikinci parça: yükleme artık hata verebildiği için C'nin `DBFLAG_EncodingFixed` kuralı gerekti (prepare.c:104 ilk satır callback'i bayrağı koyar, şema tablosunun kendi satırı geri alır: 268). `Host::note_init_callback` her satırda çağrılır, `c_prepare_impl` ödünç alınan bağlantıda `c_set_encoding_fixed` yapar. Olmadan misc001.sql (testcase 420 sonrası bozuk şema, `.if NOT capable(...)`) 41 yerine 32 alt test koşuyordu.
+- BİLİNEN KÖŞE: bozuk şemalı veritabanında İLK ifade `select 1` C'de ve eski ikilide hata verir (ilk SELECT, EncodingFixed yok, `cmd ::= select` şemayı yükler); bu dalda 1 yazar: aynı ifadeyi hazırlayan birden çok `c_prepare` çağrısından ilki (hata atılan) bayrağı koyuyor, gerçek prepare yüklemeden geçiyor. Kök: bir ifade için C'nin tek `sqlite3Prepare`'ı yerine eski sürücünün çoklu hazırlığı (madde 2'deki probe/sürücü işi). Hiçbir test dosyası bu diziye bağlı değil (misc001/misc005/corrupt* ölçüldü).
+- trigger.c:325-338 `trigger_orphan_error`: C'de beş `goto` bu etikete gider (tablo yok, sanal tablo, gölge tablo, görünümde BEFORE/AFTER tetikleyici, tabloda INSTEAD OF); port yalnız ilkinde `init.orphanTrigger` koyuyordu. Yükleme artık satır hatasında başarısız olduğundan tkt3810-100 (main'de görünüm, TEMP tetikleyici) düştü; beş yer de `Parse::note_trigger_orphan_error` çağırıyor. tkt-fc62af4523 de geçer oldu.
+- `c_read_schema_rows(i_db, scan_error)`: yükleme öncesi okuma (`c_prefetch_schema_rows`, `c_read_pending_schema_rows`) tarama hatasını eskisi gibi yutar (C orada okumaz; yükleme kendi okumasında hatayı verir). Yalnız `Host::schema_rows` (cgen.rs, Lent) hatayı döner. Olmadan `interrupted_prepare_invokes_virtual_table_constructor_once` düşüyordu.
+- Doğrulama: `ref-b/m5/t.sql` -> "malformed database schema (comtax) - index sqlite_autoindex_comtax_10 already exists (11)", C ile aynı. misc005.sql'in diğer fark (testcase 2800 out of memory, defensive/trusted_schema çıktısı) bu işten değil ve d30'da da vardı.
+
+## Madde 4: e_fts3 5903 vs 5904
+- Eksik alt test: `e_fts3-9.1.6.persistent.273` (tek fark). Yöntem: `ref-b/fx/zz_e.test` do_test'i sarıp adları yazar; taban ikilisi `target/c-ref-runs/bin/t1-4855fb9` (5904) ile bu dal (5903) karşılaştırıldı. Yani o sorguda taban 273, bu dal 272 IO noktası görüyor: bir IO işlemi eksik. 27. tur ikilisi (bin31) ve bu turun başlangıcı (bin32, 6292b34b) da 5903 veriyor: yani düşüş paylasim tarafında bu turdan ÖNCE oluşmuş (tek-c-yolu 4855fb93 tabanı 5904); olası neden 4846da0a (şema satırları bir yüklemede bir kez okunur, prepare.c:392) ya da 25-26. tur, ara ikili olmadığından ayrılamadı. C'nin sayısı karşılaştırılamıyor (C `persistent` için 3229 ad üretiyor, tclsuite aynı döngüyü başka sınırla koşturuyor). KAPANMADI: hangi okumanın eksildiği ve C'de olup olmadığı açık.
+
+## Yapılmayanlar
+- Adım 3-6 (katalog aramaları, core schema.rs, lib.rs yeniden dışa aktarımları, `init_row_check_name_message`), SELECT probe'un silinmesi (yukarıya bak).
+
+## Kapsam bulguları
+- Probe'u kaldırmak sürücü işidir: `select_schema_use_of` yalnız `Stmt::Select` için, ama sonuçları `c_integer_collation`, `apply_select_schema_use`, `prepare_vtab_read`... aracılığıyla bütün SELECT hazırlığına dağılmış. İşin doğru sırası: önce `check_c_prepare_error`/`c_explain_of` gibi çoklu c_prepare'ları tek c_prepare'a indirmek, sonra eski yükleyicinin `ensure_schemas_loaded_for_prepare` çağrısını silmek, en son probe.
+- Probe sürücüsünün yapısı (silme için harita): `select_schema_use_of` (lib.rs ~8710) yalnız `Stmt::Select` için c_prepare'ı "şema yüklü değil" varsayımıyla koşar ve `SelectSchemaUse{reads_schema, btree_mask, is_reader, smimask}` döner. Kullanıcıları: (a) `needs_schema` (lib.rs ~11514, ~12819) eski yükleyiciyi/`c_mark_schemas_loaded`'ı tetikler; (b) `check_c_prepare_error` (~8782) `btree_mask.is_none()` ile kendi c_prepare'ını koşar ve içinde mesaja bakan bir liste var ("no such function: regexp", "likelihood()", "ON clause references tables to its right", ...): C'nin tek prepare'ında bu hatalar zaten prepare'ın sonucudur; (c) `apply_select_schema_use` (`btree_mask==Some(0)` -> `requires_schema=false`), (d) `prepare_integer_collation_select`, (e) `small_int_extremum_bind_mask`, (f) `is_reader`/`smimask` program alanları. Hepsi `Program.btree_mask`/`b_is_reader`/`smimask` ile gerçek c_prepare'ın programından okunabilir; yani probe'un tek özgün katkısı "şema yüklenmeden derleme" kararıdır, ki C'de yok (`cmd ::= select` + `DBFLAG_EncodingFixed`, parse.y:523, zaten kodgen'de: `p.db.encoding_fixed`).
+- nolock-1.0 (xLock 7, bizde 12) probe'tan bağımsız iki nedenle: (1) `Pager::lock_db_file` (pager lib.rs:945) `f.lock(level)`'i koşulsuz çağırır; C `pagerLockDb` (pager.c:1151-1161) `eLock<eLock` ya da UNKNOWN_LOCK değilse OsLock çağırmaz. Test VFS'inde (zz_nl.test, ref-b/) CREATE TABLE ve INSERT'in her biri C'de `xLock 1,2,4`, bizde `1,2,4,4,4`: iki fazla EXCLUSIVE (7 -> 12'nin 4'ü). (2) CREATE TABLE'da C'nin tek `xLock 1/xUnlock 0` yükleme döngüsü yerine iki döngü (probe/eski yükleyici + C yüklemesi): 1 fazla xLock. Düzeltme önerisi: `lock_db_file` başına `f.lock_level() >= level` ise dön (C'nin eLock ayna alanı olmadan yalnız dosya düzeyine bakar; UNKNOWN_LOCK durumu Rust'ta yok); pager/WAL/kilit dosyalarının tamamı yeniden koşulmalı. Bu turda kodlanmadı (tam doğrulama turu gerektirir).
+- `cargo test -p sqliters-codegen` tek başına `explain_equals_c` düşer ("no such function: sqrt": math özelliği tek crate derlemesinde kapalı); `--workspace` ile geçer, bu işten değil.
+
+## Doğrulama (28. tur, son ikili `ref-b/bin37`, son kod commit'i: "invalid rootpage in a real load")
+- cargo test --workspace: 61 düşen = `d30-cargo-fails.txt` (isim kümesi birebir aynı).
+- CLI betikleri (`ref-b-sql37`): d30-sql ile aynı, tek fark misc005.sql 2 -> 1 hata (3550 kapandı).
+- Tam Tcl (1543 dosya, backup_ioerr hariç), etiket `ref-b-full37`: BU RAPOR YAZILIRKEN ~1218/1543 dosya bitmişti, tamamlanma bildirimi ajana gelmediği için son özet `target/c-ref-runs/ref-b-full37.tsv` koşu bitince KOORDİNATÖR tarafından okunmalı (koşu `tools/c-ref/run-all.sh` + `report.py summary` zinciridir; `target/c-ref-runs/ref-b-full37/DONE` dosyası bitişi gösterir). Bir önceki tam koşu (`ref-b-full36`, bin36; özet `ref-b/full36.tsv`) koord-t1'e göre şunları gösterdi ve bu turda düzeltildi: backup5 (BeginTrans hatası yutuldu), misc7-24.4.2 (invalid rootpage). Kalan bilinen farklar koord-t1'e göre: dbstatus2 (28/32), nolock (14/25; koord 17/25), fts3corrupt4 (147/148), e_fts3 (5903/5904, açıklama yukarıda), fts3rnd (full36'da 1500 sn zaman aşımı, yük altında; tek başına yeniden koşulmalı). Alt test sayısı artan hata-enjeksiyon dosyaları (ioerr, pagerfault, sysfault, savepoint4, fts5fault* ...) R56'dan (koord-t1'in aldığı) ve fazladan okumalardan; hiçbiri düşmedi. İyileşen: tkt-fc62af4523 (4/6 -> 6/6).
+- backup_ioerr.test KOŞULMADI (tam koşu ve makine yükü nedeniyle); `TIMEOUT=10800` ile tek başına koşulmalı.
+- fts3rnd ve ağır dosyalar yük altında zaman aşımına gidebilir; tek başına yeniden koşulmadı.
+
+## Kapsam bulguları (ek)
+- backup5-2.1: bir `ATTACH` için C'nin yükleme okuması (generator'ün kendi `c_read_schema_rows`) yeni eklenen aux veritabanında `database is locked` (BeginTrans) veriyor; eski yükleyici gate'liyordu. C'de bu kilit yok. Kök neden bulunmadı; geçici olarak o hata yutuluyor (lib.rs c_read_schema_rows `scan_error` dalı).
+
+## Doğrulama sonu (28. tur, bin37)
+- Tam Tcl `ref-b-full37` bitti (1543 dosya, backup_ioerr hariç), `report.py compare koord-t1 ref-b-full37`: koord-t1'den kötü dosyalar: dbstatus2 (28/32), nolock (14/25; koord 17/25), fts3corrupt4 (147/158; koord 148), e_fts3 (5903; koord 5904), fts3rnd (full koşuda zaman aşımı, aşağıya bak). Düzelen: tkt-fc62af4523 (6/6), misc7 (1128/1128). Diğer tüm fark alt test sayısı artan hata-enjeksiyon dosyaları (hepsi pass).
+- fts3rnd tek başına (TIMEOUT=3000): 97466/139716, 2078 sn = koord-t1 ile aynı (bilinen fail); zaman aşımı yük kaynaklıydı.
+- backup_ioerr tek başına (TIMEOUT=10800): 81376/81376 pass, 1476 sn.
+
+# 29. tur (pagerLockDb; SELECT probe NOT removed)
+
+Dal `paylasim`, başlangıç c307cf97. Scratch `ref-b/`, etiketler `ref-b-*`.
+
+## Commit'ler
+- 1e47e4bc `Pager::lock_db_file` yalnız istenen kilit tutulandan güçlüyse `xLock` çağırır (`pagerLockDb`, pager.c:1151-1161). `pagerUnlockDb` (pager.c:1123-1140) C'de de koşulsuz `xUnlock` çağırır; Rust zaten öyle, değişmedi. UNKNOWN_LOCK Rust'ta yok (eLock aynası da yok; dosyanın kendi `lock_level()`'ine bakılır). Etki (nolock-1.0, testvfs): xLock 12 -> 8 (C 7), xUnlock 6 (C 5).
+- Silinen satır: 0 (probe, `catalog_rows`, `Db.schema_probe`, `Parse.schema_loaded_here`, `release_schema_cache` erken dönüşü HÂLÂ DURUYOR).
+
+## UYARI: yanıltıcı ölçüm tuzağı
+`sqlite/` worktree'de ana ağaca SEMBOLİK BAĞ. `cd sqlite/test; ../../target/debug/tclsuite ...` ANA AĞACIN ikilisini koşar (bu yüzden bu turda ilk bakışta "düzeldi" görünen dbstatus2/nolock/e_fts3/fts3corrupt4 sonuçları yanlıştı). Her zaman mutlak yol kullanın: `/home/hakan/github/sqliters-sc/target/debug/tclsuite`. Doğrulama `strace -e readlink` ile `/proc/self/exe` bakılarak bulundu.
+
+## Kalan dört dosyanın kök nedeni (ölçüldü, kod değişmedi)
+Dördü de AYNI nedenden: bir SELECT hazırlığında şema satırları C'nin bir okumasına karşılık 3 kez okunuyor. `zz_nl2.test` (ref-b/; salt okunur bağlantıda `SELECT * FROM t1`, testvfs xLock/xUnlock günlüğü): C 2 çift (yükleme + işlem), Rust 4 çift. Rust'ta hazırlığın kilit çiftleri (geri izleme ile, ZZ_LOCKBT hata ayıklama satırları commit edilmedi):
+1. `compile_in_session` closure#1 -> `select_schema_use_of` -> `c_prefetch_schema_rows` -> `c_read_schema_rows` (probe'un satır okuması). Satırlar saklanır.
+2. `ensure_schemas_loaded_for_prepare` closure#1 `begin_read`: eski yükleyici (`ensure_fresh_in_tx_for_schema`, core schema.rs) sqlite_master'ı ayrıca okur; `c_check_schema_load` da `c_read_schema_rows` ile okur; sonunda `end_read_if_unused`.
+3. `ensure_schemas_loaded_for_prepare` sonundaki `c_prefetch_schema_rows`: `c_has_schema_rows()` false (damga eski yükleyiciden sonra değişmiş; `c_rows_stamp` = c_clear_seq + schema_instance_id + schema_cookie hash'i), satırlar üçüncü kez okunur.
+4. Yürütme başlangıcı (`machine_start_inner`): C'nin tek işlem kilidi (doğru).
+Aynı fazla okumalar sayfa önbelleği isabet sayısını da şişirir: dbstatus2-1.2..1.5 `{0 6 0}` (beklenen `{0 2 0}`), ve e_fts3-9.1.6.persistent.273'te bir I/O noktası, fts3corrupt4'te bir enjeksiyon noktası farkı. Yani dört dosyanın hepsinin kapanması "şema satırı bir hazırlıkta bir kez, tek okuma işleminde okunur" koşuluna bağlı.
+
+## Probe'un kaldırılması için sonraki adımlar (başlanmadı, sıra önemli)
+1. Eski yükleyiciyi (core `schema.rs` `ensure_fresh_in_tx_for_schema`) satırları `c_checked_rows`'tan alan, btree'ye ikinci kez dokunmayan hâle getirmek ya da silmek (schema-tek.md adım 3-6). Bu, kilit çifti 2 ve 3'ü birleştirir (tek `begin_read` ... `end_read` içinde bir kez okuma).
+2. `select_schema_use_of`'u silmek: gerçek `c_prepare`'ın programı `btree_mask`/`b_is_reader`/`smimask`'ı verir (`Program` alanları); `check_c_prepare_error` içindeki ileti listesi gerçek prepare'ın hatası olur; `needs_schema` kararı (lib.rs ~11514, ~12819) `stmt_loads_schema_on_prepare`/`c_pragma_reads_schema` yerine kodgen'in `sqlite3ReadSchema` çağrısından (`host.schema_loaded`) gelir. Çoklu hazırlık sürücüsü (`c_write_of`, `c_explain_of`, `prepare_*`, ~11490-11900 ve ~12815-13000) tek `c_prepare`'a inmeli.
+3. Sonra `Db.schema_probe`, `Parse.schema_loaded_here`, `release_schema_cache` erken dönüşü, `catalog_rows`.
+Tahmin: çok turluk iş; her adımın doğrulaması tam Tcl koşusu (~75 dk).
+
+## Doğrulama (bin38 = 1e47e4bc'nin kodu; koşu `ref-b-full38`, 1543 dosya, backup_ioerr HARİÇ)
+- `report.py compare koord-r59 ref-b-full38`: koord-r59'dan kötü dosyalar: dbstatus2 (28/32; koord 32/32), nolock (14/25; koord 17/25: 1.3, 2.2, 2.12 ek düştü, xLock 4 vs 2), fts3corrupt4 (147/158; koord 148), e_fts3 (5903; koord 5904). Diğer fark: alt test sayısı artan hata-enjeksiyon dosyaları (hepsi pass) ve fuzz3 (45002/45002 pass, koord fail).
+- backup_ioerr KOŞULMADI (bu tur).
+
+# 30. tur (R63: lock pairs of a prepare equal C's; probe NOT removed)
+
+Dal `paylasim`, başlangıç `92df3a43` (referans C `01d2ef3c`). Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r63/`, etiketler `r63-*`.
+
+## Commit'ler
+- `15e6ef7b` Bir yükleme şema tablosunu bir kez okur: `LoadRows` artık ham kayıtları (`raw`) ve `sqlite_stat1` ham kayıtlarını (`stat_raw`) taşır; eski yükleyici (`Schema::load_rows(.., pre)`, `ensure_fresh_with_rows`) kataloğu bu satırlardan kurar, btree'yi taramaz (schema-tek.md adım 3-6 kısmen). Probe (Refs) kalan satırları tüketmeden okur (`c_peek_schema_rows`); `ensure_schemas_loaded_for_prepare` satırlar tutuluyorsa kendi `begin_read`ini açmaz (prepare.c:360-417 yükleme işlemi satırları okuduğu işlemde biter). fts3: `merge=`/`automerge=` argümanı ilk NUL'da biter (C dizgesi; fts3_write.c:5499-5502, `fts3SpecialInsert` `&zVal[6]` verir; fts3corrupt4-29.1 gerilemesi bundandı, sorgunun yükleme okumasıyla ilgisi yoktu).
+- `a71a8fb4` Yazma/DDL prepare'ında satırlar `ensure`in okuma işleminde okunur (`c_rows_wanted` ise `c_read_schema_rows`), sondaki ikinci okuma işlemi kalkar.
+- `bd61f90c` (a) ATTACH yeni veritabanının şema tablosunu bir okuma işleminde bir kez okur, katalog ve sonraki prepare'ın C yüklemesi aynı satırları kullanır (attach.c:276-290); (b) `schemaIsValid` karşılığı (`c_schema_valid_check`, prepare.c:818-820) bir prepare'da bir kez koşar (write yolu ve prepare'ın kendi denetimi aynı adım: `c_schema_valid_checked`); `force_recheck_open` her zaman kilit çifti açar; (c) bir prepare'ın yüklemelerinin okuduğu satırlar prepare bitene kadar tutulur (`c_schema_rows_used`, `c_drop_all_kept_schema_rows` `prepare_program_in_session` sonunda): modülün connect'i (pragma_table_info) şemayı aynı okumadan yükler; (d) probe, satırları uydurulmadıkça (`Host::schema_rows_made_up`) yüklediği şemayı atmaz (release_schema_cache).
+
+## Sonuç
+- testvfs xLock/xUnlock günlüğü (`zz_nl3/zz_nl5` tarzı, 50 deyim türü: SELECT, görünüm, INSERT/UPDATE/DELETE, CREATE/DROP/ALTER/ANALYZE/VACUUM, PRAGMA'lar, ATTACH, TEMP, WAL, vtab, hatalı tablo adı, ro) C ile satır satır AYNI. Test betikleri scratch'te; yeniden kurmak için `testvfs` + `tvfs filter {xLock xUnlock}` ile her deyim için yeni bağlantı, günlük `---` den sonra.
+- Dört dosya (C / koord-r61 / r63-a4): dbstatus2 32/32 / 32 / 32; nolock 25/25 / 17 / 19; fts3corrupt4 158/158 / 148 / 152; e_fts3 91734 / 5904 / 5903.
+- Karşılaştırma: ilgili 157 dosya (shared*, schema*, dbstatus*, nolock, e_fts3, fts3corrupt*, walfault, pagerfault, capi3*, attach*, trigger*, alter*, corrupt*, ioerr*, analyze*, vtab*, lock*, reprepare) koord-r61'den kötü değil: tek fark e_fts3 (-1) ve reprepare (yeni C testi, 5 yeni alt test). Ek 882 dosya (<=25 sn, r61 tabanı): kötüleşen yok (func/regexp2 yeni C testleri; index/dbpagefault/exprfault2/statfault daha çok alt test). ioerr3 165 = C; fazladan okumalar kalktığı için hata-enjeksiyon dosyalarının alt test sayıları C'ye yaklaştı/yer yer düştü (walfault 2063, altermalloc2 870, pagerfault 10485; bunlar bellek bütçesi nokta sayısı, C 6369/10134/31079 ile zaten karşılaştırılamaz).
+
+## KAPANMAYANLAR ve nedenleri
+- **e_fts3 5903 (r61: 5904).** Sayı bu turun değişikliğinden bağımsız (HEAD ve yeni ikili aynı 5903 ad listesini koşar). Bisect: 87606aac^ 5817, 87606aac 5817, 243f3821 5816, 4846da0a (27. tur, satırlar bir kez) 5903. 5904 yalnız tek-c-yolu hattında vardı. Fark 9.1.6.persistent döngüsünde (ALTER TABLE RENAME; 272 yineleme, r61'de 273): `membudget::charge` noktalarından biri (sayfa önbelleği ayırması) eksik. Alt test hata değil, bütçeli ayırma noktası sayısı (C 3229, sapma sınıfı bellek-sayi, e_fts3 `sapmalar.tsv`'de DEĞİL). Kök neden bulunmadı; tek-c-yolu 02940732 ile paylasim arasındaki bütçe noktası farkına bakmak gerekir (log yaması: `harness.rs cmd_do_test` içinde `SQLITERS_TESTLOG` ile ad listesi; yama scratch'te `log.patch.py`, commit edilmedi).
+- **nolock 19/25** (r61: 17). Kalan altısı başka özellik: URI `nolock=1` (pager.c:5078 `Pager.noLock`: pagerLockDb/pagerUnlockDb atlar, pager.c:1141/1166; `sqlite3PagerWalSupported` noLock iken 0, pager.c:7661 -> nolock-4.1/4.3), `SQLITE_IOCAP_IMMUTABLE` aygıt özelliği (pager.c:5079-5083, act_like_temp_file: readonly, noLock=1, xAccess yok -> nolock-3.2/3.12). Pager'da `immutable` yalnız URI seçeneği (`PagerOpenOptions.immutable`); iDc (testvfs `devchar immutable`) okunmuyor. Bu turda yapılmadı; yapılacak: `Pager.no_lock`, `lock_db_file`/`unlock_db_file` ve `wal_supported`te noLock, açılışta `device_characteristics() & IOCAP_IMMUTABLE` -> immutable gibi davran.
+- **fts3corrupt4 152/158** (r61: 148; C 158): kalan 9.1, 11.1, 43.2, 47.3, 50.1, 51.1 bu turun konusu değil (hepsi r61'de de düşüyordu).
+
+## Probe'un kaldırılması: durum (adım 2-3, YAPILMADI)
+Denenip kapanmayan: yok; başlanmadı. Bu turda gösterilen: kilit çiftleri düzeldiği için `select_schema_use_of` ve eski yükleyici artık ölçüt dosyalarını bozmuyor; kaldırılmaları doğruluk/tek yol işi (davranış kazancı yok). Hâlâ duran: `select_schema_use_of` (lib.rs 3 çağrı: ~5116 görünüm, ~11533, ~12844), `select_schema_probe*`/`c_prepare_probe` (cgen.rs), `Db.schema_probe` + `release_schema_cache` içi probe dalı, `cgen::catalog_rows` yedek satırları (probe'un Refs yolunda satırlar yoksa; `rows_made_up`), `needs_schema` kararı (`stmt_loads_schema_on_prepare`, `c_pragma_reads_schema`, AST sezgisi), çoklu hazırlık sürücüsü (`c_write_of`, `c_explain_of`, `prepare_*`, `machine_program`, ...). Engel (bu turda ölçüldü): probe SELECT'i `&ConnectionInner` ile derler (Shared) ve satırları okuyamaz, bu yüzden satırlar `c_prefetch_schema_rows` ile ÖNCEDEN okunur; gerçek derleme (`machine_program`) çok sonra, 15+ yedek/yeniden yönlendirme dalının arkasında (`c_read_decides`, `refused_read_fallback`, `schema_free_read_fallback`, `nested_from_read_program`...). Doğru sıra: (1) SELECT için `c_prepare` (Lent) ilk iş olarak koşar; `reads_schema` = dönen 3. değer (`host.schema_loaded`), maske/okuyucu/smimask programdan; (2) eski katalog yüklemesi (`ensure_schemas_loaded_for_prepare`) `schema_rows` Lent yolundan, aynı okumadan beslenir (`Host::schema_rows` içinden `inner.c_load_old_catalog(i_db, rows)`; encoding/DeferFKs/sıralama kararları orada); (3) sonra yazma/EXPLAIN/PRAGMA yolları aynı kalıba.
+- Çoğu `Schema::load_for_schema` çağrısı (exec_ctx.rs:402/491, vdbe_host.rs:2296/3174, lib.rs 2883/3264/3754/3848/6034, backup.rs, vacuum.rs, db_set `reload_schema`) hâlâ btree'yi tarar; yalnız ensure ve ATTACH yolları satırlardan kurulur.
+
+## Sonraki işler (öncelik)
+1. e_fts3 -1: bütçe noktası farkı (yukarıdaki bisect/ad listesi yöntemiyle 9.1.6 döngüsünde hangi `charge` noktası eksik).
+2. nolock URI + IOCAP_IMMUTABLE (yukarıda), nolock 25/25 için.
+3. Probe kaldırma (yukarıdaki sıra), `schema.rs` (core) silinmesi: önce kalan `load_for_schema` çağrıları satırlardan.
+4. Paylaşımlı önbellek D4-D6; trunk 8500373/10c4e66 (misc004.sql 2100/2110); misc005.sql 3550 (e628951 şema yükleyici kısmı): BAŞLANMADI.

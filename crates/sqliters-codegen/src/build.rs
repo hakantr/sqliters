@@ -139,9 +139,6 @@ pub fn sqlite3_finish_coding(p: &mut Parse) {
 /// finished program out of the Parse.
 pub fn sqlite3_vdbe_make_ready(p: &mut Parse) -> Program {
     crate::trigger::finish_sub_programs(p);
-    let unconditional = p.pending_expmask.take();
-    p.v.expmask |= unconditional;
-    p.v.smimask &= !unconditional;
     let mut v = std::mem::take(&mut p.v);
     // sqlite3VdbeSetSql(): p->prepFlags
     v.prep_flags = p.prep_flags;
@@ -155,6 +152,7 @@ pub fn sqlite3_vdbe_make_ready(p: &mut Parse) -> Program {
         omit_stmt_jrnl_disabled: p.db.optimization_disabled(SQLITE_OmitStmtJrnl),
         explain: p.explain,
         p_vlist: std::mem::take(&mut p.p_v_list),
+        var_rep: std::mem::take(&mut *p.var_rep.borrow_mut()),
     })
 }
 

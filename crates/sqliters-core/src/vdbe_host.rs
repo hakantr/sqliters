@@ -1230,6 +1230,7 @@ impl WriteHost<'_, '_> {
     /// `sqlite3_exec()` of a SELECT on the connection by the running statement: its rows, traced
     /// as a nested statement. `None` when the machine cannot run C's program of it.
     fn nested_select(&mut self, sql: &str) -> Result<Option<Vec<Vec<Value>>>> {
+        self.ctx.inner.c_read_pending_schema_rows()?;
         let (res, _) = {
             let ctx = &*self.ctx;
             crate::cgen::prepare_nested(
@@ -1349,6 +1350,23 @@ impl WriteHost<'_, '_> {
             self.ctx.inner.db_set.c_set_encoding_fixed();
         }
         self.ctx.stmt_tx.c_reloaded_rows.extend(rows.iter().map(|r| (i_db, r.name.clone(), r.sql.clone())));
+        // (the catalog of the old loader is brought up to date first: the load below reads the
+        // statistics from it)
+        let reload_res = if i_db == 1 {
+            self.ctx.inner.db_set.reload_temp_schema_preserving_bindings()
+        } else if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
+            slot.reload_schema()
+        } else {
+            Ok(())
+        };
+        if reload_res.is_ok() {
+            self.ctx.inner.db_set.c_reparse_one_schema(i_db);
+        }
+        // vdbe.c:7457-7459: "sqlite3SchemaClear(db->aDb[iDb].pSchema)", then sqlite3InitOne(): the
+        // objects of the load that follows are C's schema of the database
+        if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
+            slot.note_c_schema_reset();
+        }
         let check = {
             let ctx = &*self.ctx;
             crate::cgen::run_init_check(
@@ -1368,19 +1386,11 @@ impl WriteHost<'_, '_> {
             let msg = msg.unwrap_or_else(|| ErrorCode::from_raw_primary(rc).as_str().to_owned());
             return Err(SqliteError::with_extended(rc, msg));
         }
-        let reload_res = if i_db == 1 {
-            self.ctx.inner.db_set.reload_temp_schema_preserving_bindings()
-        } else if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
-            slot.reload_schema()
-        } else {
-            Ok(())
-        };
         if let Err(e) = reload_res {
             eprintln!("ZZRELOAD {e:?}");
             self.ctx.inner.db_set.c_reset_all_schemas();
             return Err(e);
         }
-        self.ctx.inner.db_set.c_reparse_one_schema(i_db);
         self.ctx.inner.db_set.rebind_all_collations(&self.ctx.inner.collations);
         self.ctx.inner.schema_generation += 1;
         self.ctx.inner.v1_expire_generation += 1;
@@ -1432,6 +1442,9 @@ impl WriteHost<'_, '_> {
                     tbl_name: text(2).unwrap_or_default(),
                     rootpage: row.get(3).map(Mem::int_value).unwrap_or(0).clamp(0, i64::from(u32::MAX)) as u32,
                     sql: text(4),
+                    name_null: row.get(1).is_none_or(|m| m.to_value() == Value::Null),
+                    root_null: row.get(3).is_none_or(|m| m.to_value() == Value::Null),
+                    root_invalid: false,
                 });
             }
             Ok(())
@@ -1571,6 +1584,7 @@ impl WriteHost<'_, '_> {
             if rest.trim().is_empty() {
                 return Ok(());
             }
+            self.ctx.inner.c_read_pending_schema_rows()?;
             let (res, tail) = {
                 let ctx = &*self.ctx;
                 crate::cgen::prepare_nested(
@@ -1637,6 +1651,7 @@ impl WriteHost<'_, '_> {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(_) => return Err(SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str())),
         };
+        self.ctx.inner.c_read_pending_schema_rows()?;
         let (res, _) = {
             let ctx = &*self.ctx;
             crate::cgen::prepare_nested(
@@ -2275,10 +2290,11 @@ impl VdbeHost for WriteHost<'_, '_> {
             let saved = self.ctx.inner.savepoints[pos].schemas_at_open.clone();
             for db_slot in self.ctx.inner.db_set.slots_mut() {
                 if let Some((_, saved_schema)) = saved.iter().find(|(inst, _)| *inst == db_slot.schema_instance_id) {
-                    db_slot.schema = saved_schema.clone();
+                    db_slot.replace_schema(saved_schema.clone());
                     db_slot.schema.rebind_collations(&self.ctx.inner.collations);
                 } else if let Some(ref mut bt) = db_slot.btree {
-                    db_slot.schema = crate::schema::Schema::load_for_schema(bt, Some(&db_slot.name))?;
+                    let schema = crate::schema::Schema::load_for_schema(bt, Some(&db_slot.name))?;
+                    db_slot.replace_schema(schema);
                     db_slot.schema.rebind_collations(&self.ctx.inner.collations);
                 }
             }
@@ -2477,8 +2493,8 @@ impl VdbeHost for WriteHost<'_, '_> {
         for idx in slot.schema.indexes.iter_mut().filter(|i| i.root_pgno == mv.from) {
             idx.root_pgno = mv.to;
         }
-        slot.note_c_schema_event(sqliters_codegen::sqliteint::SchemaEvent::RootMoved { from: mv.from, to: mv.to });
         let inst = slot.schema_instance_id;
+        crate::cgen::c_apply_schema_event(self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::RootMoved { from: mv.from, to: mv.to });
         self.ctx.inner.db_set.update_blob_root_page(inst, mv.from, mv.to);
         Ok(mv.from)
     }
@@ -2523,9 +2539,7 @@ impl VdbeHost for WriteHost<'_, '_> {
             return Err(e);
         }
         self.note_c_schema_change(i_db, &tbl_before, false);
-        if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
-            slot.note_c_schema_event(sqliters_codegen::sqliteint::SchemaEvent::Unlink { opcode, name: name.to_owned() });
-        }
+        crate::cgen::c_apply_schema_event(self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::Unlink { opcode, name: name.to_owned() });
         self.ctx.inner.db_set.rebind_all_collations(&self.ctx.inner.collations);
         self.ctx.inner.schema_generation += 1;
         self.ctx.inner.v1_expire_generation += 1;
@@ -2555,6 +2569,8 @@ impl VdbeHost for WriteHost<'_, '_> {
         // "sqlite_stat1", sInfo.zDatabase)) && IsOrdinaryTable(pStat1) ){ zSql =
         // sqlite3MPrintf(db, "SELECT tbl,idx,stat FROM %Q.sqlite_stat1", sInfo.zDatabase); rc =
         // sqlite3_exec(db, zSql, analysisLoader, &sInfo, 0); }"
+        // (the rows sqlite3AnalysisLoad() read, in the order its scan returned them)
+        let mut loaded_rows: Option<crate::db_set::StatRows> = None;
         let read = match self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
             Some(slot) if slot.btree.is_some() => {
                 slot.schema.clear_stat1_for_load().then(|| slot.name.replace('\'', "''"))
@@ -2565,9 +2581,17 @@ impl VdbeHost for WriteHost<'_, '_> {
             let sql = format!("SELECT tbl,idx,stat FROM '{z_db}'.sqlite_stat1");
             match self.nested_select(&sql)? {
                 Some(mut rows) => {
+                    loaded_rows = Some(rows.iter().filter_map(|r| {
+                        let text = |v: Option<&Value>| match v {
+                            None | Some(Value::Null) => None,
+                            Some(Value::Blob(b)) | Some(Value::RawText(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+                            Some(Value::Text(t)) => Some(t.clone()),
+                            Some(other) => Some(other.to_text_lossy()),
+                        };
+                        Some((text(r.first())?, text(r.get(1)), text(r.get(2))?))
+                    }).collect());
                     // (under PRAGMA reverse_unordered_selects the scan returned the rows last
-                    // first; the schema keeps them in table order and gives them to the
-                    // generator reversed, DbSlot::c_stat_reverse)
+                    // first; the old catalog keeps them in table order)
                     if self.ctx.inner.db_set.c_flags_toggled() & 0x1000 != 0 {
                         rows.reverse();
                     }
@@ -2588,19 +2612,20 @@ impl VdbeHost for WriteHost<'_, '_> {
                         && let Some(ref mut bt) = slot.btree
                     {
                         slot.schema.reload_stat1(bt)?;
+                        let mut rows = slot.schema.stat1_rows.clone();
+                        if slot.c_stat_reverse {
+                            rows.reverse();
+                        }
+                        loaded_rows = Some(rows);
                     }
                 }
             }
         }
         self.ctx.inner.db_set.c_note_stats(true);
         // (the rows sqlite3AnalysisLoad() read, in the order it read them)
-        if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
-            let mut rows = slot.c_stat_rows.clone().unwrap_or_else(|| slot.schema.stat1_rows.clone());
-            if slot.c_stat_reverse {
-                rows.reverse();
-            }
-            slot.note_c_schema_event(sqliters_codegen::sqliteint::SchemaEvent::LoadAnalysis(rows));
-        }
+        crate::cgen::c_apply_schema_event(
+            self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::LoadAnalysis(loaded_rows.unwrap_or_default()),
+        );
         self.ctx.inner.schema_generation = self.ctx.inner.schema_generation.wrapping_add(1);
         self.ctx.inner.v1_expire_generation = self.ctx.inner.v1_expire_generation.wrapping_add(1);
         Ok(())
@@ -2684,6 +2709,9 @@ impl VdbeHost for WriteHost<'_, '_> {
                     tbl_name: text(2).unwrap_or_default(),
                     rootpage: row.get(3).map_or(0, |m| m.int_value() as u32),
                     sql: text(4),
+                    name_null: row.get(1).is_none_or(|m| m.to_value() == Value::Null),
+                    root_null: row.get(3).is_none_or(|m| m.to_value() == Value::Null),
+                    root_invalid: false,
                 });
                 let root = row.get(3).map(Mem::int_value).unwrap_or(0);
                 // sqlite3InitCallback(): "if( sqlite3GetUInt32(argv[3], &db->init.newTnum)==0
@@ -2750,9 +2778,7 @@ impl VdbeHost for WriteHost<'_, '_> {
             return Err(e);
         }
         self.note_c_schema_change(i_db, &tbl_before, true);
-        if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
-            slot.note_c_schema_event(sqliters_codegen::sqliteint::SchemaEvent::Parse(init_rows));
-        }
+        crate::cgen::c_apply_schema_event(self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::Parse(init_rows));
         self.ctx.inner.db_set.rebind_all_collations(&self.ctx.inner.collations);
         self.ctx.inner.schema_generation += 1;
         self.ctx.inner.v1_expire_generation += 1;
@@ -3180,6 +3206,7 @@ pub(crate) fn module_statement_column_count(ctx: &ExecContext<'_>, sql: &str) ->
 /// A module's `sqlite3_prepare_v3()` without running the statement (flags of
 /// `ModulePrepFlagsScope`): C's error when the generator refuses it.
 pub(crate) fn module_statement_prepare_check(ctx: &mut ExecContext<'_>, sql: &str) -> Result<()> {
+    ctx.inner.c_read_pending_schema_rows()?;
     let flags = crate::cgen::module_prep_flags();
     let _prep_flags = (flags != 0).then(|| crate::cgen::PrepFlagsScope::enter(flags));
     let (res, _) = crate::cgen::prepare_nested(
@@ -3218,6 +3245,9 @@ fn run_module_statement_once(
     let prog = match ctx.inner.db_set.vtab_registry().module_program(sql, key) {
         Some(prog) => prog,
         None => {
+            if let Err(e) = ctx.inner.c_read_pending_schema_rows() {
+                return Some(Err(e));
+            }
             // (C connects a virtual table the generator meets as it codes the statement,
             // vtabCallConstructor(): one not connected yet is connected and the statement
             // prepared again - PRAGMA table_list of a renamed fts5 table)

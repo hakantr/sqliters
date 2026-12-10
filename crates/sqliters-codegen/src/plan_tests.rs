@@ -26,7 +26,8 @@ impl Host for TestHost {
     fn find_collation(&self, _name: &str) -> Option<String> {
         None
     }
-    fn schema_rows(&self, i_db: usize) -> Vec<SchemaRow> {
+    fn schema_rows(&self, i_db: usize) -> Result<Vec<SchemaRow>, crate::build_tab::SchemaReadError> {
+        Ok((|| -> Vec<SchemaRow> {
         if i_db != 0 {
             return Vec::new();
         }
@@ -35,8 +36,7 @@ impl Host for TestHost {
             name: name.to_owned(),
             tbl_name: tbl.to_owned(),
             rootpage,
-            sql: sql.map(|s| s.to_owned()),
-        };
+            sql: sql.map(|s| s.to_owned()), ..Default::default() };
         vec![
             row("table", "t", "t", 2, Some("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT DEFAULT 'x', c REAL, d)")),
             row("index", "t_b", "t", 3, Some("CREATE INDEX t_b ON t(b)")),
@@ -45,6 +45,7 @@ impl Host for TestHost {
             row("index", "t_cd", "t", 6, Some("CREATE INDEX t_cd ON t(c COLLATE nocase DESC, d) WHERE d IS NOT NULL")),
             row("view", "v1", "v1", 0, Some("CREATE VIEW v1 AS SELECT a, b AS bb, c+d AS s FROM t WHERE d>0")),
         ]
+    })())
     }
 }
 
