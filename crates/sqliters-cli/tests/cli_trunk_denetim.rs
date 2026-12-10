@@ -53,3 +53,11 @@ fn open_hexdb_on_empty_stdin_reports_the_error() {
     std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
     assert_eq!(err, "Error on line 1 of --hexdb input\n");
 }
+
+/// shell.c.in:10238 (257c73b): with -v every passing .check reports "FILE:LINE: testcase NAME ok"
+/// on the real stdout (it is not part of the captured output of the test case).
+#[test]
+fn verbose_option_reports_passing_checks() {
+    let (out, err, rc) = run(&["-v", ":memory:", ".testcase t1", "select 1", ".check 1"]);
+    assert_eq!((out.as_str(), err.as_str(), rc), ("<cmdline>:0: testcase t1 ok\n1 test run with 0 errors\n", "", 0));
+}

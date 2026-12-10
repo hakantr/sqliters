@@ -1643,12 +1643,14 @@ fn dot_cmd_check(p: &mut ShellState) -> i32 {
         }
     } else if p.has_flag(crate::SHFLG_VERBOSE) {
         // Report each passing .check when the -v option is used.
-        p.stdouts(&format!(
+        // (sqlite3_fprintf(stdout): written to the real stdout, not into the capture)
+        let msg = format!(
             "{}:{}: testcase {} ok\n",
             p.z_in_file.as_deref().unwrap_or("(null)"),
             i_start,
             p.z_testcase
-        ));
+        );
+        let _ = p.stdout.write_all(msg.as_bytes());
     }
     if !b_keep {
         p.output_reset();
