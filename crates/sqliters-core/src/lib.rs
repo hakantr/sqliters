@@ -3460,6 +3460,11 @@ impl ConnectionInner {
                     bt.statement_end();
                 }
             }
+            // sqlite3VdbeHalt (vdbeaux.c:3604): "if( db->bPendingSchemaReset && db->nVdbeActive==0 )
+            // sqlite3ResetOneSchema(db, -1, 0)": a reset an earlier statement left wanted because
+            // a running statement used the database (build.c:651-668) is retried when the last
+            // running statement halts; no statement is excepted (pSafe==0)
+            self.db_set.c_expire_reset_wanted(0);
         }
 
         if let Some(sim_err) = self.take_simulated_cleanup_error() {
@@ -3916,6 +3921,11 @@ impl ConnectionInner {
                     bt.statement_end();
                 }
             }
+            // sqlite3VdbeHalt (vdbeaux.c:3604): "if( db->bPendingSchemaReset && db->nVdbeActive==0 )
+            // sqlite3ResetOneSchema(db, -1, 0)": a reset an earlier statement left wanted because
+            // a running statement used the database (build.c:651-668) is retried when the last
+            // running statement halts; no statement is excepted (pSafe==0)
+            self.db_set.c_expire_reset_wanted(0);
         }
 
         if let Some(sim_err) = self.take_simulated_cleanup_error() {
