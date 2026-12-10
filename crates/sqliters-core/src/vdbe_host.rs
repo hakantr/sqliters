@@ -2357,7 +2357,14 @@ impl VdbeHost for WriteHost<'_, '_> {
             return Ok(());
         }
         let z_sql = self.schema_select_sql(z_name, None)?;
-        if let Err(e) = self.read_schema_table(&z_sql) {
+        let res = self.read_schema_table(&z_sql);
+        // prepare.c:360-368, 410-417: "if( openedTransaction ) sqlite3BtreeCommit(pDb->pBt)"
+        if let Some(id) = self.ctx.inner.db_set.find_db_id(z_name)
+            && let Some(bt) = self.ctx.inner.db_set.slot_mut(id).and_then(|s| s.btree.as_mut())
+        {
+            let _ = bt.end_read_if_unused();
+        }
+        if let Err(e) = res {
             let _ = crate::attach::detach_func(self.ctx, z_name);
             return Err(e);
         }
