@@ -234,7 +234,14 @@ pub fn sqlite3_code_verify_schema(p: &mut Parse, i_db: i32) {
 pub fn sqlite3_open_temp_database(p: &mut Parse) {
     if p.db.a_db.len() > 1 && !p.db.a_db[1].has_bt && p.explain == 0 && !p.is_nested_trigger {
         p.db.a_db[1].has_bt = true;
-        p.db.host.note_temp_opened();
+        if !p.db.host.note_temp_opened() {
+            // build.c:5494-5500: "rc = sqlite3BtreeOpen(..); if( rc!=SQLITE_OK ){
+            // sqlite3OomFault(db); return 1; }": the prepare ends with SQLITE_NOMEM
+            // (db->mallocFailed)
+            p.db.a_db[1].has_bt = false;
+            p.error_msg("out of memory");
+            p.rc = SQLITE_NOMEM;
+        }
     }
 }
 
