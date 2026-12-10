@@ -856,7 +856,10 @@ impl Host for CgenHost<'_> {
                 Some(k) => Some(k),
                 // (prepare.c:392-410: the failing read is the load's result)
                 None => {
-                    let read = inner.borrow_mut().c_read_schema_rows(i_db, true).map_err(|e| {
+                    let res = inner.borrow_mut().c_read_schema_rows(i_db, true);
+                    let read = res.map_err(|e| {
+                        // (the statement fails with it: the load is not tried again by the caller)
+                        inner.borrow_mut().c_schema_read_err.get_or_insert(e.clone());
                         sqliters_codegen::build_tab::SchemaReadError { code: e.extended_code, message: e.message }
                     })?;
                     // (the one read of this load: the core's catalog is built from the same rows,
