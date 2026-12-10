@@ -11720,7 +11720,6 @@ impl Statement {
             select_schema_use.as_ref(),
             c_machine.as_deref(),
             c_write.as_deref(),
-            &inner.db_set,
         );
         let c_btree_mask = [c_explain.as_deref(), c_machine.as_deref(), c_write.as_deref()]
             .into_iter().flatten().fold(0, |m, p| m | p.btree_mask);
@@ -12902,7 +12901,6 @@ impl Statement {
                 select_schema_use.as_ref(),
                 c_machine.as_deref(),
                 c_write.as_deref(),
-                &inner.db_set,
             );
             self.stmt = artifacts.stmt;
             self.requires_schema = artifacts.requires_schema;
@@ -14724,7 +14722,6 @@ fn compute_op_transaction_db_mask(
     usage: Option<&cgen::SelectSchemaUse>,
     c_machine: Option<&sqliters_vdbe::vdbeaux::Program>,
     c_write: Option<&sqliters_vdbe::vdbeaux::Program>,
-    db_set: &DatabaseSet,
 ) -> Option<u32> {
     if !artifacts.requires_schema
         || matches!(
@@ -14742,19 +14739,6 @@ fn compute_op_transaction_db_mask(
     }
     if let Some(mask) = artifacts.read_db_mask(None) {
         return Some(mask);
-    }
-    if artifacts.category == Some(StmtCategory::Write)
-        && let Some(Stmt::Insert(ins)) = artifacts.stmt.as_ref()
-        && ins.ctes.is_empty()
-        && ins.returning.is_empty()
-        && ins.upsert_clauses.is_empty()
-        && matches!(ins.source, sqliters_syntax::InsertSource::Values(_))
-        && let Ok(Some((db_id, db_set::ResolvedRelation::Table(tbl)))) =
-            db_set.find_relation_in_set(&ins.table)
-        && tbl.foreign_keys.is_empty()
-        && db_set.triggers_for_relation(db_id, &tbl.name).is_empty()
-    {
-        return Some(1u32.checked_shl(db_id.index() as u32).unwrap_or(0));
     }
     None
 }
