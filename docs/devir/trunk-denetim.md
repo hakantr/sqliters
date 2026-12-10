@@ -723,3 +723,5 @@ Bulgular, düzeltilmedi (kök biliniyor):
 5. **walfault-15 (ioerr-persistent C 16, Rust 14 yineleme)**: tek başına C ve Rust 14; walfault-13 testlerinden sonra C 16 (wf15_457.test). C'de 13.x sonrası kalan `test.db-shm`/`sv_test.db-shm` kopyası yeniden açılışı etkiliyor gibi; kök bulunmadı.
 
 Doğrulama: bkz. aşağıdaki "R92 sonu".
+
+R92 sonu: koşu r92-c (168 dosya: R91 listesi + malloc*/crash*/journal*/*ioerr*, ikili target/koord/r92/bin/c). C'ye, d31'e, k9'a ve r91-b'ye göre başarısız alt testi artan dosya yok (kalanlar önceden bilinen: dbstatus 6, shared8 5, sharedA 1, shared_err 4; r91-b ile aynı). Bellek dışı ad farkları r91-b -> r92-c: ioerr 33 -> 27, pagerfault 64 -> 55 (pagerfault-11 kapandı), ioerr2 51, walfault 13, dbpagefault/sysfault/ioerr3-6 0. nl3 0, nl5 0, nl7 14 satır. cargo test (pager/btree/vfs/tcltest ve trunk_denetim) geçti. Kalan işler: yukarıdaki 1-5 bulgular; sharedA-2.4 yapılmadı.
