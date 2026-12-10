@@ -2,6 +2,18 @@
 
 Bu not koordinatör oturumunun (ana worktree, dal `tek-c-yolu`) devridir. Kurallar `AGENTS.md`'dedir ("Çalışma düzeni ve kararlar"); burada yalnız anlık durum, yöntem ve sıradaki adımlar var. Yeni koordinatör oturumu önce `AGENTS.md`, `docs/DURUM.md` ve bu notu okur.
 
+## 0. Güncel (2026-12-10 03:20, oturum sürüyor)
+
+- **Referans `01d2ef3c`** (15 commit; §4 yöntemiyle). Betikler: `target/koord/ref31.sh` (sqliters-ref'te derleme + C tabanı), `ref31-main.sh` (ana ağaç geçişi). Eskiler `*-e524460b`.
+- **d31:** Tcl bitti, backup_ioerr tek başına ve CLI sürüyor (`target/koord/d31-tcl.log`). `cargo test` 64; yeni 5'i kaynak kimliği (R64 kapattı).
+- **Doğrulamada (taban d31):**
+  - koord-r64: `trunk-denetim` `bebea24d` (R64 + iki reprepare beklentisi yeni C'ye, koordinatör). cargo 59 = koord-r61. Tcl: `target/koord/koord-r64-tcl.log`.
+  - koord-r63: `paylasim` `cab9d55e` = R63 `86635a1d` + `bebea24d` (çakışmasız birleşim). cargo 59 = koord-r61. Tcl: `target/koord/koord-r63-tcl.log`.
+  - Birleştirme sırası: önce `bebea24d`, sonra `cab9d55e` (`tek-c-yolu`'na `--no-ff`).
+  - e_fts3 5904 → 5903: kalıcı OOM döngüsü (`DO_MALLOC_TEST=2`, 9.1.6), iki tarafta pass, yalnız toplam; `bellek-sayi` tanımına uyuyor, birleştirmeyi engellemez. Koşular bitince `sapmalar.tsv`'ye "geçici (kapsam eksik)" kaydı eklenecek (DO_MALLOC_TEST=0 sayılarının C ile aynı olduğu ayrıca gösterilmeli).
+- **Ajanlar:** R65 `yetenek` tur 8 (Y-66; sqliters-wt), R66 `trunk-denetim` tur 3 (y64-ext…; sqliters-ref, başlangıç `d8f89600`). `paylasim` boş: sonraki tur 31 = probe kaldırma (btree-esit.md 30. tur sırası), nolock `nolock=1`/IMMUTABLE, D4–D6, 8500373/10c4e66, misc005 3550.
+- Scratch: `/tmp/claude-1000/s/090254133245/scratchpad/` (r63, r64, r65, r66, k63, k64). Y-64 listeleri kalıcı: `target/koord/y64/`.
+
 ## 1. Anlık durum (2026-12-09 kapanış)
 
 - **Dal:** `tek-c-yolu`. Son kod birleştirmesi `9b8682e` (trunk-denetim R61); ondan önce `dee94f9` (yetenek R59).
