@@ -10767,7 +10767,7 @@ impl Statement {
         let c_prepare_failed = select_schema_use
             .as_ref()
             .is_some_and(|u| matches!(&*u.prepared.borrow(), Some(sqliters_codegen::PrepareResult::Error { .. })));
-        if needs_schema && !c_prepare_failed && inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded)
+        if needs_schema && !c_prepare_failed && inner.db_set.c_any_open_schema_unloaded()
         {
             let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
         }
@@ -11883,7 +11883,7 @@ impl Statement {
             if needs_schema || select_schema_use.is_none() {
                 inner.refresh_open_tx_schemas()?;
             }
-            if needs_schema && inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded) {
+            if needs_schema && inner.db_set.c_any_open_schema_unloaded() {
                 let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
             }
             if parsed_stmt.as_ref().is_some_and(creates_temp_table) {

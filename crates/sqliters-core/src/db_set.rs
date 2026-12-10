@@ -1706,6 +1706,12 @@ impl DatabaseSet {
     }
 
     /// True if `sqlite3Init()` has work to do (some schema is not loaded).
+    /// A database that is open and whose schema is not loaded (`DB_SchemaLoaded` clear):
+    /// `sqlite3ReadSchema()` has work to do (prepare.c:459-478).
+    pub fn c_any_open_schema_unloaded(&self) -> bool {
+        self.slots.iter().any(|s| s.btree.is_some() && !s.c_loaded)
+    }
+
     pub fn c_any_schema_unloaded(&self) -> bool {
         self.slots.iter().any(|s| !s.c_loaded)
     }

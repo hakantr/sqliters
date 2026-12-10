@@ -311,3 +311,20 @@ Hedefli koşular: vacuum/vacuum2/backup/backup2/savepoint/savepoint2/rollback/sc
 ### Yapılmayanlar
 - Tek C şemasının `BtShared` düzeyine taşınması (shared8) ve açık deyim listesi: yapılmadı. Ön koşul: yukarıdaki tablodaki "açık" gruplar, özellikle ad aramaları ve çerez okuyucuları.
 - Bu turun başında k11 gerilemesi: codegen birim testi host'ları `lend_schema_cache`ı düşürüyordu; sözleşme (iki yöntem zorunlu, `LentSchemaSlot`) `b44fab4b`.
+
+## 16. 44. tur (R93)
+
+### checkSchema (Y-71)
+| C karar noktası | Port |
+|---|---|
+| `Parse.checkSchema` koyan yerler (build.c:1334-1335, 1484-1485 begin_table_error; sqlite3LocateTable "no such table"; ...) | codegen zaten koyuyor (`Parse.check_schema`); `sqliters_codegen::take_check_schema()` hazırlığın sonunda `check_schema && !init_busy` bayrağını verir (prepare.c:818) |
+| `sqlite3Prepare`: `if( pParse->checkSchema && db->init.busy==0 ) schemaIsValid(pParse)` (prepare.c:818-820) | `prepare_program_in_session`: bayrak varsa `c_schema_valid_check` |
+| `sqlite3LockAndPrepare`: yalnız `rc==SQLITE_SCHEMA` ise yeniden hazırlık (prepare.c:860-875) | `c_schema_valid_check()` true (şema sıfırlandı) ise ikinci `compile_in_session` |
+Silinenler: `c_sets_check_schema` (ileti metnine bakan), `c_schema_is_valid_probe` (deyim türüne bakan), "açık işlem var" koşulu (lib.rs ~10999). İç içe hazırlıklar (`prepare_nested`) kendi bayrağını tutar, dışarıdakini bozmaz.
+
+### VACUUM kesme sayısı
+Kök: (1) ATTACH'in `sqlite3Init` -> `sqlite3InitOne` şema SELECT'i (prepare.c:392) C'de ayrı bir VDBE programı; adımları `sqlite_interrupt_count`u azaltır (vdbe.c:1025). Port'ta eski yükleyici okuyordu, adım yoktu (8 adım). VACUUM'un ATTACH'i için (boş dosya) artık `read_schema_table` ile çalışıyor. (2) C testfixture hata ayıklama derlemesi: `OP_Goto` P5 != 0 iken önceki `OP_ReleaseReg`e döner (vdbe.c:1125-1135); INSERT...SELECT'in her satırında fazladan bir adım. gdb ile (`sqlite3.c:99103` kesme noktası) C'nin VACUUM'u 350 adım, port şimdi 350. interrupt.test 3099 = C. Eski yükleyicinin eager okuması silindi.
+Kalan engel: boş olmayan bir dosyanın ATTACH'inde C'nin şema SELECT adımları hâlâ yok (attach_func eski yükleyiciyle okuyor; ikinci okuma sysfault-2.x'e bir yineleme ekliyor). Çözüm: attach_func'ın okumasını VM okumasıyla değiştirmek (yuva önce bağlanır, satırlar `read_schema_table`dan gelir).
+
+### Eski katalog
+`c_any_open_schema_unloaded` (C `DB_SchemaLoaded`, `c_loaded`) dört yerde `slot.schema.loaded` okuyucusunun yerine geçti. Kalan `schema.loaded`/`schema_cookie` okuyucuları: lib.rs ensure_*/refresh_open_tx_schemas, exec_ctx.rs ensure_read_db/ensure_write_db, vdbe_host.rs meta_and_generation/cookie yazma, cgen.rs 1440/2136 (veritabanı bilgisi), db_set.rs TEMP/çerez. Engel: C şemasının `schema_cookie`si `SchemaCache`te ama codegen `DatabaseInfo` ve `OP_Transaction` karşılaştırması hâlâ eski çerezi kullanıyor; ad aramaları (`find_relation_*`) için deyim sınıflaması C şemasından tür/sütun/modül dışında bilgi gerektiriyor.
