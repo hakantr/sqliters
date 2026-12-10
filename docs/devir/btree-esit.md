@@ -1364,3 +1364,34 @@ Bir deyim türü için `select_schema_use_of` (lib.rs) artık probe yerine C'nin
 1. PRAGMA (`c_pragma_reads_schema`, `journal_mode_needs_schema`, 6 program kurucusu: row/constant/integer_collation/vacuum/nolock/header_write), VACUUM, ATTACH/DETACH.
 2. Sanal tablo deyimleri (CREATE VIRTUAL TABLE), yetkilendirici (hazırlık iki kez yetki sorar) ve çekirdek ayrıştırıcının reddettiği EXPLAIN (`c_explain_of_rejected`): bunlar hâlâ probe (`prepare_first=false`/authorizer) ile.
 3. Hepsi geçince: `select_schema_use`/`select_schema_probe*`/`c_prepare_probe`, `Db.schema_probe`, `Parse.schema_loaded_here`, `release_schema_cache` erken dönüşleri, `catalog_rows`, çoklu hazırlık sürücüsünün kopyaları ve `stmt_loads_schema_on_prepare` silinir. Bu turda silinen satır: yok (probe hâlâ 3 grup deyim için gerekli).
+
+# 33. tur (R71: Y-62 step 2 continued: PRAGMA/VACUUM/ATTACH/DETACH/CREATE VIRTUAL TABLE/authorizer/rejected EXPLAIN prepared first; probe removed)
+
+Dal `paylasim`, başlangıç `f717c8f3` (referans C `01d2ef3c`). Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r71/`, etiketler `r71-*`.
+
+## Koordinatör önceliği: k3'teki 3 yeni cargo hatası (R68'den), düzeltildi
+- `fcca51e7` alter_table_add_column_matches_c: ilk hazırlıkta şema yeniden okunurken dosya çerezi alınıyor ama bekleyen `c_cookie_ahead` (başarısız deyimin OP_SetCookie önü) kalıyordu; iç içe `PRAGMA quick_check` hazırlığı dosyadan 1 ileri çerezle SQLITE_SCHEMA veriyordu. prepare.c:322-330, 428: yüklenen şemanın çerezi dosyanındır; yükleme `c_drop_cookie_ahead` yapar.
+- `9dc74f9d` v6b invalid_timeout_setter...: ilk hazırlıktaki yükleme hatası (BUSY) `c_schema_read_err`e yazılmıyordu, `ensure_schemas_loaded_for_prepare` ikinci kez okuyup busy işleyicisini ikinci kez çağırıyordu (prepare.c:360-368, 392-410: bir okuma, bir hata).
+- `d0089fa6` group64_strict_without_rowid_pk_scan_counts_next_without_sorting: ilk hazırlıkta başlık henüz okunmamış, `Db.a_db[].file_format` 0 -> 1 oluyor, build.c `sortOrderMask` WITHOUT ROWID PK(a DESC) sıralamasını siliyordu. prepare.c:331-342: yükleme `file_format`ı meta'dan alır (`Host::load_file_format`).
+- Doğrulama: üç test geçti; group64 kümesi k3 listesinden yalnız bu bir testi düşürmüştü, kalan 47 k3 ile aynı ad listesi (`comm`).
+
+## Yapılanlar (probe kaldırma)
+Ana ölçüt: probe silindi. Sonuç sayısı git diff `--shortstat` (komit sonrası rapora yazıldı).
+- `select_schema_use_of` artık HER deyim için C'nin hazırlığını (Lent `select_prepare`) ilk iş koşar; deyim türü listesi, `prepare_first` parametresi, yetkilendirici istisnası, probe dalı yok. PRAGMA için dosya kontrolü (SQLITE_FCNTL_PRAGMA) ilk hazırlıkta yapılır (`C_FILE_CONTROL`; yanıt `SelectSchemaUse.file_control`); `prepare_constant_pragma` dosya kontrolünü yeniden çağırmaz.
+- Çoklu hazırlık sürücüsündeki PRAGMA/VACUUM/ATTACH program kurucuları (`prepare_row_pragma`, `prepare_nolock_pragma_program`, `prepare_header_write_pragma`, `prepare_vacuum_program`, `prepare_pragma_program`) ilk hazırlığın sonucunu `usage.prepared`dan alır (reddedenler `give_back_prepared` ile geri verir); okuma-PRAGMA'sının makine programı da aynı sonuçtan (`prepared_vtab.or_else(usage.prepared.take())`).
+- Çekirdek ayrıştırıcının reddettiği EXPLAIN: `c_explain_of_rejected` gitti; aynı hazırlık `rejected_explain_use` olarak devredilir.
+- Silinenler: `cgen::select_schema_use`, `select_schema_probe*`, `c_prepare_probe` (yerine `c_prepare_shared`: yalnız `&ConnectionInner` gören yazımsız hazırlık), `Db.schema_probe`, `Parse.schema_loaded_here`, `Host::schema_rows_made_up` + `CgenHost.rows_made_up`, `release_schema_cache`'in probe dalı, `stmt_loads_schema_on_prepare`, `c_pragma_reads_schema`, `ConnectionInner::journal_mode_needs_schema`, `unopened_temp_pragma_explain` sezgisi (generator `sqlite3Pragma` aynı kararı verir: pragma.rs has_bt).
+- TEMP açma: `Host::note_temp_opened` Lent kaynakta TEMP Btree'yi hemen açar (sqlite3OpenTempDatabase); ilk hazırlıkta `PRAGMA temp.secure_delete` host durumunu okuyor.
+- Kilit/yetki günlüğü (`zz_nl7.test`, 59 deyim: PRAGMA'lar, VACUUM, ATTACH/DETACH, CREATE VIRTUAL TABLE, EXPLAIN, ro, yetkilendirici açık/kapalı; xLock/xUnlock/xFileControl + yetki çağrıları): baseline'a göre iyileşenler: PRAGMA optimize (xLock çifti 3 -> 2), `PRAGMA nosuchdb.cache_size` (fazla xLock gitti), C ile aynı. Hâlâ C'den farklı olanlar (bu işten bağımsız, önceden de vardı): fts5 CREATE VIRTUAL TABLE'da iç içe deyimlerin yetki çağrıları (C: 2. seviye deyimler de SQLITE_INSERT/UPDATE... soruyor, bizde yalnız ilk 8), `ro VACUUM` iletisi ("attempt to write a readonly database" / bizde "unable to open database"), EXPLAIN yorum sütunu, database_list/function_list/compile_options metin farkları (ortam).
+
+## Kalan (bu turda bırakılan)
+1. `cgen::catalog_rows` ve `Source::Refs` yedek satırları duruyor: `c_prepare_diagnostic` (lib.rs 12 çağrı: hata ofseti zenginleştirmeleri, `column_decltype`, `nesting_near_c_limits`) ve `c_prepare_while_interrupted` Shared hazırlıkla çalışıyor ve satırları eski katalogdan uyduruyor. Bunlar çekirdek derlemesinin reddettiği deyimlerin hata-ofset sezgileri; silmek için her birinin ilk hazırlığın hata sonucundan beslenmesi gerekir (`usage.prepared` Error).
+2. `C_READ_REQUESTED` thread-local'i duruyor: `c_prepare_impl`/`c_prepare` dönüşüne (şu an `(PrepareResult, usize, bool)`) alan eklemek ~30 çağrıyı değiştirir.
+3. `stmt_requires_schema` duruyor (`CompiledArtifacts.requires_schema`; OP_Transaction cookie denetimi bayrağı, programdan okunmalı).
+4. `recompile_in_open_tx`: `parsed_stmt==None` EXPLAIN dalı hâlâ `c_explain_bound` (ikinci hazırlık) ve `needs_schema=false`; ilk hazırlıkla (`select_prepare(.., true)`) birleştirilmeli.
+5. R69'un üç farkı (şema yükleme hata sarmalı vtab2-5.3/fkey1-8.3, hata yolunda `pzTail`, `.eqp full`): BAŞLANMADI. pzTail için `compile_in_session`'ın her `return Err`ine kuyruğu taşımak gerekir.
+6. `Schema::load_for_schema` çağrılarının tek okumaya indirilmesi yapılmadı.
+
+## Son durum (33. tur)
+- Ek düzeltmeler: ilk hazırlıkta FULL JOIN'in ikinci hazırlığı `nested_from_read_program` artık ilk sonucu kullanır (auth-9.3); `recompile_in_open_tx` `refresh_open_tx_schemas`ı ilk hazırlıktan ÖNCE yapar (auth2-2.4: generation); `c_generated_program` TEMP açmaz (`PreviewScope`, v6b_pragma_connection_prepare).
+- Doğrulama: hedefli 279 dosya (`r71/t1.lst`, `r71-a4`): koord-r61'den kötüleşen yok, nolock 25/25 (r61 17). Kilit/yetki günlükleri zz_nl3/nl5 C ile aynı; zz_nl7 yukarıdaki bilinen farklar dışında C ile aynı. cargo: 3 koordinatör hatası + 27 `v6b_*`/phase testi geçti; group64 k3 listesinden yalnız düzelen bir test fark.

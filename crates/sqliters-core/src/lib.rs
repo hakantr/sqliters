@@ -108,7 +108,7 @@ use crate::busy::{BusyPolicy};
 use crate::txn::{CommitFailureDisposition, commit_all_databases, commit_transaction, release_savepoint_op, rollback_all_databases};
 
 
-use crate::stmt_class::{StmtCategory, classify_stmt_category, parse_incremental_vacuum_limit, stmt_loads_schema_on_prepare, stmt_requires_schema};
+use crate::stmt_class::{StmtCategory, classify_stmt_category, parse_incremental_vacuum_limit, stmt_requires_schema};
 
 use crate::uri::{parse_sqlite_uri};
 pub use db_set::{
@@ -2894,27 +2894,6 @@ impl ConnectionInner {
         self.db_set.rebind_all_collations(&self.collations);
     }
 
-    // sqlite3Pragma() loads the schema for journal_mode while preparing
-    // the statement, before OP_JournalMode can query or change the mode.
-    fn journal_mode_needs_schema(&self, stmt: &Stmt) -> bool {
-        let stmt = match stmt {
-            Stmt::Explain { stmt, .. } => stmt.as_ref(),
-            stmt => stmt,
-        };
-        let Stmt::Pragma { schema, name, .. } = stmt else {
-            return false;
-        };
-        if !name.eq_ignore_ascii_case("journal_mode")
-            || schema.as_deref().is_some_and(|name| !name.eq_ignore_ascii_case("main"))
-        {
-            return false;
-        }
-
-        let main = self.db_set.main_slot();
-        !main.schema.loaded
-            && main.btree.as_ref().is_some_and(|bt| bt.pager().db_kind() == DatabaseKind::NamedDisk)
-    }
-
     /// Ensures `sqlite_schema` catalogs across open database slots are loaded for `prepare`,
     /// releasing any temporary `Read` transaction immediately if no user/statement B-tree
     /// transaction was active (`sqlite3InitOne.openedTransaction`).
@@ -5155,14 +5134,12 @@ impl Connection {
         // Seed the same already-known encoding flag as real prepare, including
         // after a literal INSERT that bypassed prepare (prepare.c:104).
         session.inner_mut().db_set.c_note_encoding_fixed();
+        let _preview = cgen::PreviewScope::enter();
         let mut first_prepare = None;
         if let Ok((Some(st), _)) = parse_one_for_prepare(sql) {
-            let schema_use = select_schema_use_of(session.inner_mut(), &st, sql, None, true);
-            first_prepare = schema_use.as_ref().and_then(|u| u.prepared.take());
-            let needs_schema = schema_use.as_ref().map_or_else(
-                || stmt_loads_schema_on_prepare(&st), |usage| usage.reads_schema,
-            );
-            if needs_schema || crate::stmt_class::c_pragma_reads_schema(&st) {
+            let schema_use = select_schema_use_of(session.inner_mut(), &st, sql, None);
+            first_prepare = schema_use.prepared.take();
+            if schema_use.reads_schema {
                 let inner = session.inner_mut();
                 let unloaded = inner.db_set.c_any_schema_unloaded();
                 inner.db_set.set_c_prepare_unloaded(unloaded);
@@ -8764,45 +8741,23 @@ struct CompiledArtifacts {
     ignored_fk_parent_tables: Vec<(DatabaseId, String)>,
 }
 
+/// C's prepare of the statement, the first thing a prepare does (sqlite3Prepare -> sqlite3RunParser,
+/// prepare.c:741-840): whether the statement reads the schema is where the generator calls
+/// sqlite3ReadSchema() (`reads_schema`), the program is the statement's and is handed on to the
+/// builders that finish the statement (no second prepare is made).
 fn select_schema_use_of(
-    inner: &mut ConnectionInner, stmt: &Stmt, sql: &str, bound: Option<&[Value]>, prepare_first: bool,
-) -> Option<cgen::SelectSchemaUse> {
-    // A plain SELECT is prepared by C's generator, first (prepare.c:741-840): whether it reads
-    // the schema is where the generator calls sqlite3ReadSchema(), the program is the
-    // statement's. (An EXPLAIN, a statement under an authorizer and the other statement types
-    // still decide by the probe below until they are prepared the same way.)
-    if matches!(
-        stmt,
-        Stmt::Select(_) | Stmt::Explain { .. } | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
-            | Stmt::CreateIndex(_) | Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::DropIndex { .. }
-            | Stmt::DropView { .. } | Stmt::DropTrigger { .. } | Stmt::CreateView(_) | Stmt::CreateTrigger(_)
-            | Stmt::CreateTableAs { .. } | Stmt::Analyze(_) | Stmt::Reindex(_) | Stmt::AlterTable { .. }
-            | Stmt::Begin { .. } | Stmt::Commit | Stmt::Rollback { .. } | Stmt::Savepoint(_) | Stmt::Release(_)
-    ) && !inner.authorizer.is_some() && prepare_first
-    {
-        inner.c_schema_read_err = None;
-        let mut body = stmt;
-        while let Stmt::Explain { stmt: nested, .. } = body { body = nested; }
-        // (the Btree use and the parameter flags of a SELECT's program decide how the statement
-        // runs; those of another statement are not read from here)
-        let usage = cgen::select_prepare(inner, sql, bound);
-        if !matches!(body, Stmt::Select(_)) {
-            return Some(cgen::SelectSchemaUse { btree_mask: None, is_reader: None, var_rep: Vec::new(), ..usage });
-        }
-        return Some(usage);
-    }
+    inner: &mut ConnectionInner, stmt: &Stmt, sql: &str, bound: Option<&[Value]>,
+) -> cgen::SelectSchemaUse {
+    inner.c_schema_read_err = None;
     let mut body = stmt;
     while let Stmt::Explain { stmt: nested, .. } = body { body = nested; }
-    matches!(body, Stmt::Select(_)).then(|| {
-        // (the schema rows a load of C's schema reads, for the probe that only sees the connection)
-        inner.c_prefetch_schema_rows();
-        let usage = cgen::select_schema_use(inner, sql);
-        // (a statement that does not read the schema does not load it: sqlite3Init() is not run)
-        if usage.as_ref().is_some_and(|u| !u.reads_schema) {
-            inner.c_schema_read_err = None;
-        }
-        usage
-    }).flatten()
+    // (the Btree use and the parameter flags of a SELECT's program decide how the statement
+    // runs; those of another statement are not read from here)
+    let usage = cgen::select_prepare(inner, sql, bound, matches!(body, Stmt::Pragma { .. }));
+    if !matches!(body, Stmt::Select(_)) {
+        return cgen::SelectSchemaUse { btree_mask: None, is_reader: None, var_rep: Vec::new(), ..usage };
+    }
+    usage
 }
 
 /// `Mem.uTemp` of `Vdbe.aVar[]` (vdbeInt.h `VAR_REPREP_*`, set by `sqlite3VdbeMakeReady()` from
@@ -10126,15 +10081,26 @@ fn check_create_generated_column_errors(
         .with_offset(usize::try_from(offset).unwrap_or(SqliteError::NO_OFFSET)))
 }
 
-fn prepare_pragma_program(inner: &mut ConnectionInner, sql: &str) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
-    let (result, _, _) = cgen::c_prepare_quiet(inner, sql);
+fn prepare_pragma_program(
+    inner: &mut ConnectionInner, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
+) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
+    // (the statement was prepared once, first: that result is the program)
+    let result = match usage.and_then(|u| u.prepared.take()) {
+        Some(result) => result,
+        None => cgen::c_prepare_quiet(inner, sql).0,
+    };
     finish_pragma_prepare(inner, result)
 }
 
 /// [`prepare_pragma_program`] for a program the machine runs: the generator also makes
 /// sqlite3Pragma's file control call (the core's prepare makes its own otherwise).
-fn prepare_machine_pragma_program(inner: &mut ConnectionInner, sql: &str) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
-    let (result, _, _) = cgen::c_prepare_with_file_control(inner, sql);
+fn prepare_machine_pragma_program(
+    inner: &mut ConnectionInner, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
+) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {
+    let result = match usage.and_then(|u| u.prepared.take()) {
+        Some(result) => result,
+        None => cgen::c_prepare_with_file_control(inner, sql).0,
+    };
     finish_pragma_prepare(inner, result)
 }
 
@@ -10144,7 +10110,9 @@ fn prepare_machine_pragma_program(inner: &mut ConnectionInner, sql: &str) -> Res
 /// prepare-time effects
 /// (`sqlite3BtreeSetCacheSize`, `sqlite3BtreeSetAutoVacuum`, ...) and the machine runs it:
 /// a write program when it opens a write transaction, a data-free one otherwise.
-fn prepare_header_write_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str)
+fn prepare_header_write_pragma(
+    inner: &mut ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
+)
     -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
 {
     let Some(Stmt::Pragma { name, value, .. }) = stmt else { return Ok(None); };
@@ -10157,37 +10125,50 @@ fn prepare_header_write_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>,
     {
         return Ok(None);
     }
-    Ok(prepare_machine_pragma_program(inner, sql)?.map(|program| Arc::new(*program)))
+    Ok(prepare_machine_pragma_program(inner, usage, sql)?.map(|program| Arc::new(*program)))
 }
 
 /// pragma.c's journal_mode program: OP_JournalMode of each database the pragma names, then
 /// OP_ResultRow. It runs on the no-lock lease.
-fn prepare_nolock_pragma_program(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str)
+fn prepare_nolock_pragma_program(
+    inner: &mut ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
+)
     -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
 {
     if !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("journal_mode"))
     {
         return Ok(None);
     }
-    let Some(program) = prepare_machine_pragma_program(inner, sql)? else { return Ok(None); };
+    let Some(program) = prepare_machine_pragma_program(inner, usage, sql)? else { return Ok(None); };
     if sqliters_vdbe::vdbe::unsupported_reason_write(&program).is_some() {
+        give_back_prepared(usage, program);
         return Ok(None);
     }
     Ok(Some(Arc::new(*program)))
 }
 
 /// `sqlite3Vacuum`: C's VACUUM program (the INTO expression, then OP_Vacuum).
-fn prepare_vacuum_program(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str)
+fn prepare_vacuum_program(
+    inner: &mut ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
+)
     -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
 {
     if !matches!(stmt, Some(Stmt::Vacuum { .. })) {
         return Ok(None);
     }
-    let Some(program) = prepare_pragma_program(inner, sql)? else { return Ok(None); };
+    let Some(program) = prepare_pragma_program(inner, usage, sql)? else { return Ok(None); };
     if sqliters_vdbe::vdbe::unsupported_reason_write(&program).is_some() {
+        give_back_prepared(usage, program);
         return Ok(None);
     }
     Ok(Some(Arc::new(*program)))
+}
+
+/// A builder that does not take the statement's program leaves it for the one that runs it.
+fn give_back_prepared(usage: Option<&cgen::SelectSchemaUse>, program: Box<sqliters_vdbe::vdbeaux::Program>) {
+    if let Some(u) = usage {
+        *u.prepared.borrow_mut() = Some(sqliters_codegen::PrepareResult::Program(program));
+    }
 }
 
 fn finish_pragma_prepare(
@@ -10211,7 +10192,9 @@ fn is_function_list_pragma(stmt: Option<&Stmt>) -> bool {
 
 /// A data-free PRAGMA with multiple frozen rows runs on the C machine in both
 /// diagnostic switch states; execution owns progress and runOnlyOnce expiry.
-fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str)
+fn prepare_row_pragma(
+    inner: &mut ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
+)
     -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
 {
     let defer_query = matches!(stmt, Some(Stmt::Pragma { name, value: None, .. })
@@ -10242,8 +10225,9 @@ fn prepare_row_pragma(inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &st
         && !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("database_list") || name.eq_ignore_ascii_case("lock_status") || name.eq_ignore_ascii_case("collation_list") || name.eq_ignore_ascii_case("module_list") || name.eq_ignore_ascii_case("compile_options") || name.eq_ignore_ascii_case("case_sensitive_like") || name.eq_ignore_ascii_case("mmap_size")) {
         return Ok(None);
     }
-    let Some(program) = prepare_machine_pragma_program(inner, sql)? else { return Ok(None); };
+    let Some(program) = prepare_machine_pragma_program(inner, usage, sql)? else { return Ok(None); };
     if program.btree_mask != 0 || sqliters_vdbe::vdbe::unsupported_reason(&program).is_some() {
+        give_back_prepared(usage, program);
         return Ok(None);
     }
     Ok(Some(Arc::new(*program)))
@@ -10283,7 +10267,8 @@ fn prepare_integer_collation_select(
 
 #[allow(non_upper_case_globals)]
 fn prepare_constant_pragma(
-    inner: &mut ConnectionInner, stmt: Option<&Stmt>, sql: &str, row_program: bool,
+    inner: &mut ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
+    row_program: bool,
 ) -> Result<Option<Box<QueryOutput>>> {
     let Some(Stmt::Pragma { schema, name, value }) = stmt else { return Ok(None); };
     if row_program {
@@ -10296,8 +10281,9 @@ fn prepare_constant_pragma(
             Err(error) => {
                 // sqlite3Pragma -> sqlite3TwoPartName: "unknown database %T", the qualifier
                 // as written (quotes included), at its offset
+                let first = usage.and_then(|u| u.prepared.take());
                 if let sqliters_codegen::PrepareResult::Error { code, message, offset } =
-                    cgen::c_prepare_diagnostic(inner, sql)
+                    first.unwrap_or_else(|| cgen::c_prepare_diagnostic(inner, sql))
                     && code == error.extended_code
                     && message.starts_with("unknown database ")
                     && let Ok(offset) = usize::try_from(offset)
@@ -10308,7 +10294,12 @@ fn prepare_constant_pragma(
             }
         };
         let value = value.as_ref().map(crate::stmt_class::pragma_to_string);
-        if let Some(result) = inner.db_set.pragma_file_control(db, name, value.as_deref())? {
+        // (the generator asked the VFS in the statement's own prepare, once: pragma.c:484-504)
+        let answer = match usage {
+            Some(u) if u.prepared_first => u.file_control.clone(),
+            _ => inner.db_set.pragma_file_control(db, name, value.as_deref())?,
+        };
+        if let Some(result) = answer {
             return Ok(Some(Box::new(QueryOutput {
                 column_names: vec![result.clone()],
                 rows: vec![vec![Value::Text(result)]],
@@ -10318,7 +10309,7 @@ fn prepare_constant_pragma(
     if name.eq_ignore_ascii_case("function_list") {
         if schema.is_some() {
             // Resolve the qualifier before authorization and preserve its SQL error offset.
-            let _ = prepare_pragma_program(inner, sql)?;
+            let _ = prepare_pragma_program(inner, usage, sql)?;
         }
         // pragmaFunclistLine emits literal rows as the direct statement is prepared.
         return Ok(Some(Box::new(crate::stmt_class::pragma_function_list(&inner.functions))));
@@ -11499,7 +11490,7 @@ impl Statement {
         // `EXPLAIN <stmt>` that the core's parser rejects, while C's parser and code
         // generator (the port) handle it: the listing (or the error) is C's. The statement
         // object is then built around a stand-in parse tree; only C's program is listed.
-        let mut c_explain_of_rejected: Option<Arc<sqliters_vdbe::vdbeaux::Program>> = None;
+        let mut rejected_explain_use: Option<cgen::SelectSchemaUse> = None;
         // C's schema-load state (DB_SchemaLoaded) when this prepare starts
         let c_unloaded = inner.db_set.c_any_schema_unloaded();
         inner.db_set.c_note_encoding_fixed();
@@ -11569,23 +11560,28 @@ impl Statement {
                     }
                     return Err(e);
                 }
-                let result = cgen::c_explain_tail(inner, sql);
+                let _ = cgen::take_c_read_requested();
+                let (prepared, tail_ofs, loaded) = cgen::c_prepare(inner, sql);
+                let reads_schema = cgen::take_c_read_requested();
                 apply_codegen_pragma_effects(inner)?;
-                match result {
-                    (cgen::CExplain::Error { code, message, offset }, _, loaded) => {
-                        if loaded {
-                            // C's sqlite3ReadSchema() loaded the schemas before the error
-                            inner.db_set.c_mark_schemas_loaded();
+                if matches!(prepared, sqliters_codegen::PrepareResult::Program(_)) {
+                    // (the prepare is the statement's: its program is the listing, see `c_explain_of`)
+                    rejected_explain_use = Some(cgen::prepared_use(prepared, reads_schema, loaded));
+                    let (stand_in, _) = parse_one("EXPLAIN SELECT 1")?;
+                    (stand_in, &sql[tail_ofs.min(sql.len())..])
+                } else {
+                    match cgen::explain_of_result(prepared, sql) {
+                        cgen::CExplain::Error { code, message, offset } => {
+                            if loaded {
+                                // C's sqlite3ReadSchema() loaded the schemas before the error
+                                inner.db_set.c_mark_schemas_loaded();
+                            }
+                            let ce = SqliteError::with_extended(code, message);
+                            return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
                         }
-                        let ce = SqliteError::with_extended(code, message);
-                        return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
+                        cgen::CExplain::Unsupported(why) => return Err(explain_not_ported(why)),
+                        cgen::CExplain::Program(_) => unreachable!("a program stays prepared"),
                     }
-                    (cgen::CExplain::Program(prog), tail_ofs, _) => {
-                        c_explain_of_rejected = Some(prog);
-                        let (stand_in, _) = parse_one("EXPLAIN SELECT 1")?;
-                        (stand_in, &sql[tail_ofs.min(sql.len())..])
-                    }
-                    (cgen::CExplain::Unsupported(why), _, _) => return Err(explain_not_ported(why)),
                 }
             }
         };
@@ -11619,19 +11615,17 @@ impl Statement {
         };
 
         inner.c_schema_read_err = None;
-        let select_schema_use = stmt_opt.as_ref().and_then(|st| select_schema_use_of(inner, st, &raw_sql, None, c_explain_of_rejected.is_none()));
+        let select_schema_use = match (&stmt_opt, rejected_explain_use) {
+            (_, Some(usage)) => Some(usage),
+            (Some(st), None) => Some(select_schema_use_of(inner, st, &raw_sql, None)),
+            (None, None) => None,
+        };
         if let Some(e) = inner.c_schema_read_err.take() {
             return Err(e);
         }
-        // EXPLAIN does not open TEMP. Without its Btree the PRAGMA
-        // file-control fails before SQLite loads any schemas.
-        let unopened_temp_pragma_explain = !inner.db_set.is_temp_open()
-            && matches!(stmt_opt.as_ref(), Some(Stmt::Explain { stmt, .. })
-                if matches!(stmt.as_ref(), Stmt::Pragma { schema: Some(schema), .. }
-                    if schema.eq_ignore_ascii_case("temp")));
-        let needs_schema = !unopened_temp_pragma_explain && select_schema_use.as_ref().map_or_else(
-            || stmt_opt.as_ref().is_some_and(stmt_loads_schema_on_prepare), |usage| usage.reads_schema,
-        );
+        // (whether the statement reads the schema is where the generator calls sqlite3ReadSchema():
+        // an EXPLAIN of a PRAGMA on a TEMP database that is not open fails before that call)
+        let needs_schema = select_schema_use.as_ref().is_some_and(|usage| usage.reads_schema);
         // A statement that writes sqlite_stat1: C's in-memory statistics and the core's may
         // differ until the next ANALYZE.
         {
@@ -11650,12 +11644,7 @@ impl Statement {
                 inner.db_set.c_mark_stat_dirty(i_db);
             }
         }
-        // C reads the schema at prepare for more statements than the core loads it for
-        // (pragmas with PragFlg_NeedSchema, the query form of PRAGMA encoding).
-        let journal_mode_schema = stmt_opt.as_ref()
-            .is_some_and(|stmt| inner.journal_mode_needs_schema(stmt));
-        let c_reads_schema = needs_schema || journal_mode_schema
-            || stmt_opt.as_ref().is_some_and(crate::stmt_class::c_pragma_reads_schema);
+        let c_reads_schema = needs_schema;
         let c_first_load = c_reads_schema && c_unloaded;
         if c_reads_schema {
             // sqlite3Pragma opens an explicitly named TEMP Btree before
@@ -11679,13 +11668,12 @@ impl Statement {
         if needs_schema {
             inner.refresh_open_tx_schemas()?;
         }
-        if journal_mode_schema
-            || (needs_schema && inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded))
+        if needs_schema && inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded)
         {
             let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
         }
 
-        let VtabReadPrepare { machine: prepared_vtab } =
+        let VtabReadPrepare { machine: mut prepared_vtab } =
             check_c_prepare_error(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql, None)?;
 
         if c_first_load {
@@ -11701,22 +11689,19 @@ impl Statement {
             let _ = cgen::take_c_rowest_clamped();
             let _ = cgen::take_c_pragma_effects();
         }
-        let c_explain = match c_explain_of_rejected {
-            Some(prog) => Some(prog),
-            None => {
-                let result = Self::c_explain_of(inner, stmt_opt.as_ref(), &raw_sql, None, select_schema_use.as_ref());
-                apply_codegen_pragma_effects(inner)?;
-                result?
-            }
+        let c_explain = {
+            let result = Self::c_explain_of(inner, stmt_opt.as_ref(), &raw_sql, None, select_schema_use.as_ref());
+            apply_codegen_pragma_effects(inner)?;
+            result?
         };
-        let c_row_pragma = prepare_row_pragma(inner, stmt_opt.as_ref(), &raw_sql)?;
+        let c_row_pragma = prepare_row_pragma(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
         let mut c_prepared_pragma = prepare_constant_pragma(
-            inner, stmt_opt.as_ref(), &raw_sql, c_row_pragma.is_some(),
+            inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql, c_row_pragma.is_some(),
         )?;
         let c_integer_collation = prepare_integer_collation_select(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
-        let c_vacuum = prepare_vacuum_program(inner, stmt_opt.as_ref(), &raw_sql)?;
-        let c_nolock_program = prepare_nolock_pragma_program(inner, stmt_opt.as_ref(), &raw_sql)?;
-        let c_header_write = prepare_header_write_pragma(inner, stmt_opt.as_ref(), &raw_sql)?;
+        let c_vacuum = prepare_vacuum_program(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
+        let c_nolock_program = prepare_nolock_pragma_program(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
+        let c_header_write = prepare_header_write_pragma(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
         let (c_header_write, c_header_data_free) = match c_header_write {
             Some(program) if program.read_only => (None, Some(program)),
             program => (program, None),
@@ -11836,7 +11821,7 @@ impl Statement {
                     || (raw_sql.contains('(') && sqliters_syntax::sql_has_nested_from(&raw_sql)) =>
             {
                 let probe = read_artifacts(stmt_opt.clone(), Vec::new());
-                match vdbe_host::nested_from_read_program(inner, st, &raw_sql, probe.max_param) {
+                match vdbe_host::nested_from_read_program(inner, st, &raw_sql, probe.max_param, prepared_vtab.take()) {
                     Ok(Some(prog)) => {
                         let names = vdbe_host::column_names(&prog).unwrap_or_default();
                         row_case_fallback.replace(Some(prog));
@@ -11974,6 +11959,8 @@ impl Statement {
         } else if let Some(program) = row_case_fallback.into_inner() {
             Some(program)
         } else {
+            // (a read PRAGMA's program is the statement's first prepare)
+            let prepared_vtab = prepared_vtab.or_else(|| select_schema_use.as_ref().and_then(|u| u.prepared.take()));
             Self::c_machine_of(inner, &mut artifacts, &raw_sql, c_explain.is_some(), None, prepared_vtab)?
                 .or_else(|| schema_free_fallback.into_inner())
         };
@@ -12937,14 +12924,18 @@ impl Statement {
             let bound_pattern_values = (self.mode == PrepareMode::V2
                 && !cgen::prepare_dump_requested(&self.raw_sql))
                 .then_some(self.params.as_slice());
+            // (OP_Transaction already reset the schema whose cookie changed, sqlite3ResetOneSchema:
+            // the catalog is brought up to the file before the generator reads the schema again, so
+            // the generation the program is made for is the one it runs against)
+            if parsed_stmt.is_some() {
+                inner.refresh_open_tx_schemas()?;
+            }
             let select_schema_use = parsed_stmt.as_ref()
-                .and_then(|st| select_schema_use_of(inner, st, &self.raw_sql, bound_pattern_values, true));
+                .map(|st| select_schema_use_of(inner, st, &self.raw_sql, bound_pattern_values));
             if let Some(e) = inner.c_schema_read_err.take() {
                 return Err(e);
             }
-            let needs_schema = select_schema_use.as_ref().map_or_else(
-                || parsed_stmt.as_ref().is_some_and(stmt_loads_schema_on_prepare), |usage| usage.reads_schema,
-            );
+            let needs_schema = select_schema_use.as_ref().is_some_and(|usage| usage.reads_schema);
             if !inner.db_set.is_temp_open()
                 && let Some(ref st) = parsed_stmt
                 && stmt_references_temp_catalog(st, &inner.db_set)
@@ -12955,11 +12946,7 @@ impl Statement {
             if needs_schema || select_schema_use.is_none() {
                 inner.refresh_open_tx_schemas()?;
             }
-            let journal_mode_schema = parsed_stmt.as_ref()
-                .is_some_and(|stmt| inner.journal_mode_needs_schema(stmt));
-            if journal_mode_schema
-                || (needs_schema && inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded))
-            {
+            if needs_schema && inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded) {
                 let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
             }
             if parsed_stmt.as_ref().is_some_and(creates_temp_table) {
@@ -12990,14 +12977,14 @@ impl Statement {
                 }
             };
             apply_codegen_pragma_effects(inner)?;
-            let c_row_pragma = prepare_row_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
+            let c_row_pragma = prepare_row_pragma(inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql)?;
             let mut c_prepared_pragma = prepare_constant_pragma(
-                inner, parsed_stmt.as_ref(), &self.raw_sql, c_row_pragma.is_some(),
+                inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql, c_row_pragma.is_some(),
             )?;
             let c_integer_collation = prepare_integer_collation_select(inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql)?;
-            self.c_vacuum = prepare_vacuum_program(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
-            self.c_nolock_program = prepare_nolock_pragma_program(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
-            let c_header_write = prepare_header_write_pragma(inner, parsed_stmt.as_ref(), &self.raw_sql)?;
+            self.c_vacuum = prepare_vacuum_program(inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql)?;
+            self.c_nolock_program = prepare_nolock_pragma_program(inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql)?;
+            let c_header_write = prepare_header_write_pragma(inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql)?;
             let (c_header_write, c_header_data_free) = match c_header_write {
                 Some(program) if program.read_only => (None, Some(program)),
                 program => (program, None),
@@ -13103,6 +13090,7 @@ impl Statement {
             } else if let Some(program) = row_case_fallback {
                 Some(program)
             } else {
+                let prepared_vtab = prepared_vtab.or_else(|| select_schema_use.as_ref().and_then(|u| u.prepared.take()));
                 Self::c_machine_of(inner, &mut artifacts, &self.raw_sql, c_explain.is_some(), Some(&self.params), prepared_vtab)?
                     .or(schema_free_fallback)
             };

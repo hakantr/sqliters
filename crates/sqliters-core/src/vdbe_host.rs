@@ -250,11 +250,12 @@ pub(crate) fn nested_from_read_program(
     stmt: &Stmt,
     sql: &str,
     n_param: usize,
+    prepared: Option<PrepareResult>,
 ) -> Result<Option<Arc<Program>>> {
     if !matches!(stmt, Stmt::Select(_)) {
         return Ok(None);
     }
-    read_machine_program(inner, Some(stmt), sql, n_param, None, None)
+    read_machine_program(inner, Some(stmt), sql, n_param, None, prepared)
 }
 
 /// SQLITE_TESTCTRL_INTERNAL_FUNCTIONS: expr_compare(), expr_implies_expr() and
