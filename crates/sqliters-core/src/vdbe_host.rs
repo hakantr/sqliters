@@ -2339,7 +2339,29 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn attach(&mut self, z_file: &str, z_name: &str) -> Result<()> {
-        crate::attach::attach_func(self.ctx, z_file, z_name)
+        crate::attach::attach_func(self.ctx, z_file, z_name)?;
+        // attach.c:226-240: "rc = sqlite3Init(db, &zErrDyn)" runs sqlite3InitOne()'s sqlite3_exec()
+        // of the schema table of the new database (prepare.c:392) as a program of its own: its
+        // steps count for sqlite_interrupt_count (vdbe.c:1025) and an interrupt fails the load
+        // (only for a file without pages: the legacy loader of attach_func() read the pages of any
+        // other file already, and a second read would add file system calls C does not make;
+        // docs/tasarim/schema-tek.md 16)
+        let empty = {
+            let ds = &self.ctx.inner.db_set;
+            ds.find_db_id(z_name)
+                .and_then(|id| ds.slot(id))
+                .and_then(|s| s.btree.as_ref())
+                .is_some_and(|b| b.pager().page_count() == 0)
+        };
+        if !empty {
+            return Ok(());
+        }
+        let z_sql = self.schema_select_sql(z_name, None)?;
+        if let Err(e) = self.read_schema_table(&z_sql) {
+            let _ = crate::attach::detach_func(self.ctx, z_name);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn detach(&mut self, z_name: &str) -> Result<()> {
