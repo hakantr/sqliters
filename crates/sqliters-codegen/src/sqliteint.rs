@@ -2167,7 +2167,12 @@ impl<'a> Parse<'a> {
     /// Leaves the schema objects for the next run (see [`Self::adopt_schema_cache`]), when
     /// every schema is loaded.
     pub fn release_schema_cache(&mut self) {
-        let Some(key) = self.schema_cache_key.take() else { return };
+        if self.schema_cache_key.take().is_none() {
+            return;
+        }
+        // (prepare.c:331-345: a load that adopted the file's text encoding made its objects under
+        // it: the objects are C's schema of that encoding, not of the one the prepare began with)
+        let key = self.schema_cache_key();
         if self.a_schema.len() != self.db.a_db.len() || self.a_schema.iter().any(|s| !s.loaded) {
             return;
         }

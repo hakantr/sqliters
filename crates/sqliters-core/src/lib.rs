@@ -3226,7 +3226,7 @@ impl ConnectionInner {
             if self.db_set.slots()[idx].c_has_schema_rows() {
                 continue;
             }
-            match self.c_read_schema_rows(idx, false) {
+            match self.c_read_schema_rows(idx, true) {
                 Ok(Some(rows)) => {
                     if let Some(slot) = self.db_set.slots_mut().get_mut(idx) {
                         slot.c_store_schema_rows(rows);
@@ -11589,9 +11589,7 @@ impl Statement {
                     }
                     return Err(e);
                 }
-                let _ = cgen::take_c_read_requested();
-                let (prepared, tail_ofs, loaded) = cgen::c_prepare(inner, sql);
-                let reads_schema = cgen::take_c_read_requested();
+                let (prepared, tail_ofs, loaded, reads_schema) = cgen::c_prepare_read(inner, sql, None);
                 apply_codegen_pragma_effects(inner)?;
                 if matches!(prepared, sqliters_codegen::PrepareResult::Program(_)) {
                     // (the prepare is the statement's: its program is the listing, see `c_explain_of`)
