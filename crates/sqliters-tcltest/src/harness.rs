@@ -16276,6 +16276,33 @@ fn cmd_test_create_function(host: &SharedHost, args: &[String]) -> TclResult<Str
     for name in ["add_text_type", "add_int_type", "add_real_type"] {
         reg(conn.create_scalar_function(name, 1, FunctionFlags::NONE, move |args| Ok(args[0].clone())));
     }
+    // sqlite3ExecFunc (test1.c:910): sqlite3_exec() of the argument on the same connection,
+    // every column of every row joined with single spaces (execFuncCallback: NULL as "NULL").
+    // The error of the exec is dropped (`(void)sqlite3_exec(...)`); what was collected is returned.
+    reg(conn.register_scoped_scalar_function("x_sqlite_exec", 1, FunctionFlags::NONE, move |args, sql| {
+        let Some(sql) = sql else { return Ok(Value::Text(String::new()).into()) };
+        let mut rest = text_of(&args[0].value).unwrap_or_default();
+        let mut out = String::new();
+        while !rest.is_empty() {
+            let Ok(q) = sql.run_one(&rest) else { break };
+            for row in &q.rows {
+                for i in 0..q.column_count {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    match row.get(i) {
+                        Some(Value::Null) | None => out.push_str("NULL"),
+                        Some(v) => out.push_str(&v.to_text_lossy()),
+                    }
+                }
+            }
+            if q.step_error.is_some() || q.consumed == 0 {
+                break;
+            }
+            rest = rest.get(q.consumed..).unwrap_or("").to_owned();
+        }
+        Ok(Value::Text(out).into())
+    }));
     // shellStrtod: C strtod() of the text
     reg(conn.create_scalar_function("strtod", 1, FunctionFlags::NONE, move |args| {
         let Some(t) = text_of(&args[0].value) else { return Ok(RuntimeValue::null()) };
