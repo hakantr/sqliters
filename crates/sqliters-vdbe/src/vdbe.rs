@@ -6554,7 +6554,7 @@ impl Vdbe {
                     let n = bt.bc_payload_size(&mut src.cur)? as usize;
                     self.preformat_cell.clear();
                     self.preformat_cell.resize(n, 0);
-                    bt.bc_payload(&mut src.cur, 0, &mut self.preformat_cell)?;
+                    bt.bc_transfer_payload(&mut src.cur, &mut self.preformat_cell)?;
                 }
 
                 OP_VOpen => {
