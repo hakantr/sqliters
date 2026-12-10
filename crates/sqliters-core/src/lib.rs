@@ -3059,22 +3059,9 @@ impl ConnectionInner {
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let c_loaded_before = slot.c_loaded;
                 let bt = slot.btree.as_mut().unwrap();
-                let mut enc_mismatch = false;
-                // (C's own sqlite3InitOne already loaded this schema and made this check, in the
-                // statement's one prepare: it does not run twice)
-                if bt.pager().page_count() > 0 && !c_loaded_before {
-                    if !enc_fixed {
-                        self.connection_encoding = bt.encoding();
-                    } else if idx != 1 {
-                        // prepare.c:337: "if( (meta[BTREE_TEXT_ENCODING-1] & 3)!=ENC(db) )", read
-                        // before the first row of the schema: it wins over a failing row, and
-                        // it compares the raw two bits (an encoding field of 4 is 0, not UTF-8)
-                        let hdr = bt.pager().header();
-                        let raw = if hdr.text_encoding_stored != 0 { hdr.text_encoding_stored & 3 } else { hdr.text_encoding };
-                        if !hdr.text_encoding_unset && raw != self.connection_encoding as u32 {
-                            enc_mismatch = true;
-                        }
-                    }
+                // (prepare.c:327-345: the check of the encoding is C's, in c_check_schema_load)
+                if bt.pager().page_count() > 0 && !c_loaded_before && idx != 1 && !enc_fixed {
+                    self.connection_encoding = bt.encoding();
                 }
                 let callback_ran = load_res.is_err() && crate::schema::init_callback_ran();
                 let end_res = if can_end {
@@ -3099,14 +3086,6 @@ impl ConnectionInner {
                 }
                 if callback_ran {
                     self.db_set.c_set_encoding_fixed();
-                }
-                if enc_mismatch {
-                    // (initone_error_out: the schema is left unloaded)
-                    self.db_set.slots_mut()[idx].replace_schema(Schema::default());
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
-                        "attached databases must use the same text encoding as main database",
-                    ));
                 }
                 load_res?;
                 end_res?;

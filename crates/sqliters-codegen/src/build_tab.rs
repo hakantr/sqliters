@@ -2390,6 +2390,21 @@ fn init_one(p: &mut Parse, i_db: usize) {
     {
         p.db.enc = enc;
     }
+    // prepare.c:336-344: "If opening an attached database, the encoding much match ENC(db)"; the
+    // main database once DBFLAG_EncodingFixed is set is one too
+    if (i_db != 0 || p.db.encoding_fixed)
+        && let Some(enc) = host.file_text_encoding(i_db)
+        && enc != p.db.enc
+    {
+        // initone_error_out: the schema of the database is reset, the prepare fails
+        p.db.flags = saved_flags;
+        p.a_schema[i_db] = SchemaState::default();
+        p.z_err_msg = Some("attached databases must use the same text encoding as main database".to_owned());
+        p.rc = SQLITE_ERROR;
+        p.n_err += 1;
+        p.init_read_err = true;
+        return;
+    }
     p.init_load_err = None;
     for row in rows {
         // "db->mDbFlags |= DBFLAG_EncodingFixed;" (prepare.c:104): the schema table's own row

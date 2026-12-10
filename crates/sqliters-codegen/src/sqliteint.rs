@@ -1337,6 +1337,10 @@ pub trait Host {
     /// `sqlite3InitOne()` (prepare.c:331-345): the main database's recorded text encoding becomes
     /// `ENC(db)` while the encoding is not fixed yet; `None`: it stays.
     fn load_text_encoding(&self, _i_db: usize) -> Option<u8> { None }
+    /// `meta[BTREE_TEXT_ENCODING-1] & 3` of a non-empty database whose encoding is recorded
+    /// (prepare.c:331-345), what an attached database (or main once DBFLAG_EncodingFixed) is
+    /// compared with `ENC(db)`; `None` for an empty file or a host that does not know it.
+    fn file_text_encoding(&self, _i_db: usize) -> Option<u8> { None }
     /// `sqlite3OpenTempDatabase()` opened the temp database (`db->aDb[1].pBt`) while the
     /// statement was prepared: C's connection has it open from now on. Returns the result code
     /// of `sqlite3BtreeOpen()` (btree.c), `SQLITE_OK` when it opened.

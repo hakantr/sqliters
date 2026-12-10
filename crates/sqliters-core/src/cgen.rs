@@ -815,6 +815,18 @@ impl Host for CgenHost<'_> {
         Some(bt.pager().header().schema_cookie as i32)
     }
 
+    fn file_text_encoding(&self, i_db: usize) -> Option<u8> {
+        let ds = self.db_set();
+        let bt = ds.slots().get(i_db)?.btree.as_ref()?;
+        let hdr = bt.pager().header();
+        if bt.pager().page_count() == 0 || hdr.text_encoding_unset {
+            return None;
+        }
+        // (the raw two bits: an encoding field of 4 is 0, not UTF-8)
+        let raw = if hdr.text_encoding_stored != 0 { hdr.text_encoding_stored & 3 } else { hdr.text_encoding };
+        Some(raw as u8)
+    }
+
     fn load_file_format(&self, i_db: usize) -> Option<u8> {
         let Source::Lent { inner, .. } = &self.src else { return None };
         let inner = inner.borrow();
