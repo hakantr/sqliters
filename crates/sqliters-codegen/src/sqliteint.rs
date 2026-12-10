@@ -1865,10 +1865,10 @@ pub struct Parse<'a> {
     /// The swapped-out state of the enclosing Parses while trigger sub-programs are coded
     /// (index 0: the top-level Parse)
     pub sub_parse_stack: Vec<crate::trigger::SubParseState>,
-    /// `sqlite3VdbeReprepareOnBind()` calls made where the Parse is not mutable
-    /// (`exprCompareVariable()`): `expmask` bits for the current program, merged into `v`
-    /// before the program changes hands
-    pub pending_expmask: std::cell::Cell<u32>,
+    /// `Parse.aVarRep` / `nVarRep`: `VAR_REPREP_*` flags per parameter, written by
+    /// `sqlite3VdbeReprepareOnBind()`. A `RefCell` because `exprCompareVariable()` has only a
+    /// shared Parse.
+    pub var_rep: std::cell::RefCell<Vec<u8>>,
 }
 
 impl Drop for Parse<'_> {
@@ -2016,8 +2016,13 @@ impl<'a> Parse<'a> {
             trigger_depth: 0,
             fk_action_triggers: Vec::new(),
             sub_parse_stack: Vec::new(),
-            pending_expmask: std::cell::Cell::new(0),
+            var_rep: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    /// `sqlite3VdbeReprepareOnBind(pParse->pVdbe, iVar, bSmallint)` (vdbeaux.c).
+    pub fn reprepare_on_bind(&self, i_var: i32, b_smallint: i32) {
+        sqliters_vdbe::vdbeaux::Vdbe::reprepare_on_bind(&mut self.var_rep.borrow_mut(), i_var, b_smallint);
     }
 
     // ---- arena access ----

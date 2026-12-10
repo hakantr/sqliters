@@ -1151,6 +1151,7 @@ fn sub_ref(slot: usize, token: u64) -> P4 {
 /// they are swapped with fresh values while a trigger program is coded.
 #[derive(Default)]
 pub struct SubParseState {
+    var_rep: std::cell::RefCell<Vec<u8>>,
     v: sqliters_vdbe::vdbeaux::Vdbe,
     has_vdbe: bool,
     n_mem: i32,
@@ -1191,10 +1192,8 @@ pub struct SubParseState {
 }
 
 fn swap_sub_parse(p: &mut Parse, s: &mut SubParseState) {
-    // expmask bits recorded for the program being coded belong to it
-    let unconditional = p.pending_expmask.take();
-    p.v.expmask |= unconditional;
-    p.v.smimask &= !unconditional;
+    // aVarRep is a field of the Parse: sSubParse has its own and drops it with the sub-parse
+    std::mem::swap(&mut p.var_rep, &mut s.var_rep);
     std::mem::swap(&mut p.v, &mut s.v);
     std::mem::swap(&mut p.has_vdbe, &mut s.has_vdbe);
     std::mem::swap(&mut p.n_mem, &mut s.n_mem);

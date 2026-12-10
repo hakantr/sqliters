@@ -98,6 +98,7 @@ use sqliters_types::{
 };
 pub use sqliters_vdbe::BtreeAccess;
 use sqliters_vdbe::VmRuntimeContext;
+use sqliters_vdbe::vdbeaux::{VAR_REPREP_ANY, VAR_REPREP_WAS01};
 use sqliters_vfs::{MemoryVfs, OpenFlags, OsVfs, Vfs};
 
 use crate::exec_ctx::{ActivitySummary, ExecContext, SqlSavepoint, StmtTxTracker};
@@ -8571,7 +8572,8 @@ pub struct Statement {
     compiled_slot_cookies: Vec<(SchemaInstanceId, u32)>,
     op_transaction_db_mask: Option<u32>,
     compiled_read_schemas: Option<PreparedReadSchemas>,
-    c_small_int_bind_mask: u32,
+    /// `Mem.uTemp` of each `Vdbe.aVar[]` entry: `VAR_REPREP_*` (vdbeInt.h)
+    c_var_rep: Vec<u8>,
     expired: bool,
     c_v1_expired_before_run: bool,
     /// `Vdbe.prepFlags`: the `SQLITE_PREPARE_*` flags the statement was prepared with (also used
@@ -8774,15 +8776,14 @@ fn select_schema_use_of(inner: &mut ConnectionInner, stmt: &Stmt, sql: &str) -> 
     }).flatten()
 }
 
-/// `Vdbe.smimask` (vdbeInt.h:523): the bind slots whose change only matters when it moves a value
-/// into or out of integer 0/1 (sqlite3VdbeReprepareOnBind with bSmallint, vdbeapi.c:185,1767).
-/// It is the compiled program's own mask; no decision is made here.
-fn small_int_extremum_bind_mask(
+/// `Mem.uTemp` of `Vdbe.aVar[]` (vdbeInt.h `VAR_REPREP_*`, set by `sqlite3VdbeMakeReady()` from
+/// `Parse.aVarRep[]`): the compiled program's own flags; no decision is made here.
+fn bind_var_rep(
     programs: [Option<&sqliters_vdbe::vdbeaux::Program>; 3], usage: Option<&cgen::SelectSchemaUse>,
-) -> u32 {
-    programs.into_iter().flatten().next().map(|p| p.smimask)
-        .or_else(|| usage.filter(|u| u.btree_mask.is_some()).map(|u| u.smimask))
-        .unwrap_or(0)
+) -> Vec<u8> {
+    programs.into_iter().flatten().next().map(|p| p.var_rep.clone())
+        .or_else(|| usage.filter(|u| u.btree_mask.is_some()).map(|u| u.var_rep.clone()))
+        .unwrap_or_default()
 }
 
 
@@ -10630,45 +10631,39 @@ enum MachineStart {
 }
 
 impl Statement {
-    /// vdbeaux.c:73–75 clears the mask for the V1 prepare API.
-    fn c_bind_expmask(&self) -> u32 {
+    /// `Mem.uTemp` of `aVar[i]` (0-based): the `VAR_REPREP_*` flags. `sqlite3VdbeMakeReady()`
+    /// keeps them only for SQLITE_PREPARE_SAVESQL statements (the V1 prepare API has none).
+    fn c_var_rep_of(&self, i: usize) -> u8 {
         if self.mode == PrepareMode::V1 { return 0; }
-        self.c_machine.as_ref().or(self.c_explain.as_ref()).or(self.c_machine_write.as_ref())
-            .map_or(0, |p| p.expmask) | self.c_small_int_bind_mask
+        self.c_var_rep.get(i).copied().unwrap_or(0)
     }
 
-    /// sqlite3_clear_bindings (vdbeapi.c, trunk 78793be): "if( (p->expmask&~p->smimask)!=0
-    /// || (p->smimask&maskSmallInt)!=0 ) p->expired = 1", `maskSmallInt` being the bindings
-    /// that hold the integer 0 or 1 before they are cleared.
+    /// Any `aVar[]` entry with a nonzero `uTemp` (`sqlite3_transfer_bindings`).
+    fn c_any_var_rep(&self) -> bool {
+        (0..self.c_var_rep.len()).any(|i| self.c_var_rep_of(i) != 0)
+    }
+
+    /// `sqlite3_clear_bindings` (vdbeapi.c:155-185): "if( pVar->uTemp & VAR_REPREP_ANY )
+    /// p->expired = 1" for each parameter.
     fn clear_bindings_expires(&self) -> bool {
-        let expmask = self.c_bind_expmask();
-        // vdbeaux.c:73-75: the V1 prepare API clears both masks.
-        let smimask = if self.mode == PrepareMode::V1 { 0 } else { self.c_small_int_bind_mask };
-        let mut mask_small_int = 0u32;
-        for (i, v) in self.params.iter().enumerate() {
-            if matches!(v, Value::Integer(0 | 1)) {
-                mask_small_int |= Self::c_bind_mask_bit(i + 1);
-            }
-        }
-        (expmask & !smimask) != 0 || (smimask & mask_small_int) != 0
+        (0..self.c_var_rep.len()).any(|i| self.c_var_rep_of(i) & VAR_REPREP_ANY != 0)
     }
 
-    fn c_bind_mask_bit(index_1_based: usize) -> u32 {
-        if index_1_based >= 32 { 0x8000_0000 } else { 1 << (index_1_based - 1) }
-    }
-
-    /// A masked bind expires the plan. The integer binder in vdbeapi.c keeps it
-    /// valid when the slot already holds the same typed integer.
+    /// The expire check of `vdbeUnbind()` (vdbeapi.c:1757-1763) for a value that is not an
+    /// integer (`value` is `None` or a non-integer) and of `sqlite3_bind_int64()`
+    /// (vdbeapi.c:1886-1901) for an integer.
     fn expire_for_binding(&mut self, index_1_based: usize, value: Option<&Value>) {
-        let bit = Self::c_bind_mask_bit(index_1_based);
-        if self.c_bind_expmask() & bit == 0 {
+        let flags = self.c_var_rep_of(index_1_based - 1);
+        if flags == 0 {
             return;
         }
-        let old = &self.params[index_1_based - 1];
-        let changed = if self.c_small_int_bind_mask & bit != 0 {
-            matches!(old, Value::Integer(0 | 1)) != matches!(value, Some(Value::Integer(0 | 1)))
-        } else {
-            !matches!((old, value), (Value::Integer(old), Some(Value::Integer(new))) if old == new)
+        let changed = match value {
+            Some(Value::Integer(new)) => if flags & VAR_REPREP_ANY != 0 {
+                !matches!(&self.params[index_1_based - 1], Value::Integer(old) if old == new)
+            } else {
+                (0..=1).contains(new) != (flags & VAR_REPREP_WAS01 != 0)
+            },
+            _ => flags & (VAR_REPREP_ANY | VAR_REPREP_WAS01) != 0,
         };
         if changed {
             self.c_write_expired_by_binding |= !self.expired && self.c_machine_write.is_some();
@@ -11929,7 +11924,7 @@ impl Statement {
         let c_is_reader = c_explain.as_ref().or(c_machine.as_ref()).or(c_write.as_ref())
             .map(|p| p.b_is_reader).or_else(|| select_schema_use.as_ref().and_then(|u| u.is_reader))
             .unwrap_or(artifacts.category.is_some_and(|c| c != StmtCategory::NoLockPragma));
-        let c_small_int_bind_mask = small_int_extremum_bind_mask(
+        let c_var_rep = bind_var_rep(
             [c_explain.as_ref(), c_machine.as_ref(), c_write.as_ref()].map(|p| p.map(|b| &**b)),
             select_schema_use.as_ref(),
         );
@@ -11965,7 +11960,7 @@ impl Statement {
             compiled_slot_cookies: inner.snapshot_slot_cookies(),
             op_transaction_db_mask,
             compiled_read_schemas,
-            c_small_int_bind_mask,
+            c_var_rep,
             expired: false,
             c_v1_expired_before_run: false,
             prep_flags: 0,
@@ -12583,15 +12578,16 @@ impl Statement {
     /// `sqlite3TransferBindings()` (vdbeapi.c:2086-2098): moves every binding of `from` into
     /// `to` (`sqlite3VdbeMemMove`: the source is left NULL). `SQLITE_ERROR` (1) when the
     /// statements have a different number of parameters, else `SQLITE_OK` (0). A statement
-    /// whose plan depends on bound values (`expmask`) is expired.
+    /// whose plan depends on bound values (`uTemp != 0`) is expired.
     pub fn transfer_bindings(from: &mut Statement, to: &mut Statement) -> i32 {
         if from.params.len() != to.params.len() {
             return 1;
         }
-        if to.c_bind_expmask() != 0 {
+        // sqlite3_transfer_bindings (vdbeapi.c:2107-2116)
+        if to.c_any_var_rep() {
             to.expired = true;
         }
-        if from.c_bind_expmask() != 0 {
+        if from.c_any_var_rep() {
             from.expired = true;
         }
         for i in 0..from.params.len() {
@@ -13058,7 +13054,7 @@ impl Statement {
             self.c_is_reader = c_explain.as_ref().or(c_machine.as_ref()).or(c_write.as_ref())
                 .map(|p| p.b_is_reader).or_else(|| select_schema_use.as_ref().and_then(|u| u.is_reader))
                 .unwrap_or(artifacts.category.is_some_and(|c| c != StmtCategory::NoLockPragma));
-            self.c_small_int_bind_mask = small_int_extremum_bind_mask(
+            self.c_var_rep = bind_var_rep(
                 [c_explain.as_ref(), c_machine.as_ref(), c_write.as_ref()].map(|p| p.map(|b| &**b)),
                 select_schema_use.as_ref(),
             );

@@ -260,7 +260,6 @@ pub fn load(dump: &str, id: i64) -> Result<Option<Program>, String> {
         btree_mask: num(head.get(9))?,
         lock_mask: num(head.get(10))?,
         min_write_file_format: num(head.get(11))?,
-        expmask: num(head.get(12))?,
         p_program: subs,
         ..Program::default()
     }))
@@ -398,7 +397,7 @@ pub fn dump(prog: &Program, ln: i64) -> String {
         prog.btree_mask,
         prog.lock_mask,
         prog.min_write_file_format,
-        prog.expmask,
+        0, // expmask: no longer a field of the C Vdbe (var_rep)
         subs.len()
     );
     let numbering = subs.clone();

@@ -10304,10 +10304,11 @@ fn group65_stock_minmax_reprepares_on_small_integer_class_changes() {
                 (Some(Value::Integer(2)), false, 2, Some(7.0)),
                 (Some(Value::Null), false, 2, None),
                 (Some(Value::Integer(0)), false, 3, Some(3.0)),
-                (None, true, 4, None),
-                // C trunk (9118365b, sqlite3_stmt_status REPREPARE): a second clear on all-NULL
-                // bindings does not expire again (vdbeapi.c:185).
-                (None, true, 4, None),
+                // C trunk 01d2ef3c (e82aba8/ca41026, vdbeapi.c:177-180): sqlite3_clear_bindings()
+                // expires the statement only if a parameter has VAR_REPREP_ANY; ?1 here has
+                // VAR_REPREP_SMALL only, so neither clear reprepares (C e524460b: 4, 4).
+                (None, true, 3, None),
+                (None, true, 3, None),
             ];
             for (binding, clear, count, expected) in phases {
                 if let Some(binding) = binding {
@@ -10392,7 +10393,9 @@ fn group65_stock_minmax_uses_bound_type_for_text_prefix_reprepare() {
                     (Some(Value::Integer(0)), false, 3, Some(2.0)),
                     (Some(Value::Integer(1)), false, 3, Some(3.0)),
                     (None, false, 3, Some(3.0)),
-                    (None, true, 4, None),
+                    // C trunk 01d2ef3c (vdbeapi.c:177-180): clear_bindings does not expire a
+                    // statement whose parameters carry only VAR_REPREP_SMALL (C e524460b: 4).
+                    (None, true, 3, None),
                 ];
                 for (binding, clear, count, expected) in phases {
                     match binding {

@@ -116,3 +116,138 @@ fn substr_zero_length_blob() {
         vec!["x''|x''|x''|x''"]
     );
 }
+
+/// 60a897a, func.c:512-520: one-argument round() truncates and steps away from zero when the
+/// fraction is at least one half, so values just below one half round down and a negative
+/// value that rounds to zero is +0.0 (func.test 4.41-4.43).
+#[test]
+fn round_one_argument_fast_path() {
+    let conn = Connection::open_in_memory().unwrap();
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT round(0.49999999999999994), round(-0.49999999999999994), round(2.5), round(-2.5), \
+             CAST(round(4503599627370495.5) AS INTEGER), CAST(round(-4503599627370495.5) AS INTEGER)"
+        ),
+        vec!["0.0|0.0|3.0|-3.0|4503599627370496|-4503599627370496"]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT printf('%.1f', round(-0.25)), printf('%.1f', round(-0.0)), printf('%.1f', round(-0.5))"),
+        vec!["'0.0'|'0.0'|'-1.0'"]
+    );
+}
+
+/// cde531c, ext/misc/regexp.c re_end_quantifier(): "?" after a quantifier is non-greedy and
+/// another quantifier applies to the whole quantified term (regexp2.test).
+#[test]
+fn regexp_quantifier_after_quantifier() {
+    let conn = Connection::open_in_memory().unwrap();
+    sqliters::core::misc_ext::regexp::register_regexp(&conn).unwrap();
+    let cases = [
+        ("a*?b", "aab", 1), ("a+?b", "aab", 1), ("a??b", "b", 1), ("a{2,3}?b", "aaab", 1),
+        ("a{2,}?b", "ab", 0), ("(ab)+*c", "ababc", 1), ("^(ab)+*c$", "c", 1), ("^a+?*$", "aaa", 1),
+        ("^a{1,2}+$", "aaaa", 1),
+    ];
+    for (re, text, want) in cases {
+        let got = rows(&conn, &format!("SELECT '{text}' REGEXP '{re}'"));
+        assert_eq!(got, vec![want.to_string()], "{re} on {text}");
+    }
+}
+
+/// ca41026, e82aba8, 4739a1f (vdbeapi.c:1745-1765, 1883-1902, vdbeaux.c sqlite3VdbeReprepareOnBind):
+/// the reprepare-on-bind flags live per parameter (Mem.uTemp), so parameters above 31 behave like
+/// the others, a binding is compared with the value the statement was prepared with and a
+/// small-integer parameter expires the statement only on a change to or from 0/1 (reprepare.test 1.5-1.7).
+#[test]
+fn reprepare_on_bind_per_parameter_flags() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t1(id INTEGER PRIMARY KEY, nm); INSERT INTO t1 VALUES(1,'a'),(2,'b'),(5,'c');")
+        .unwrap();
+    // Run one step sequence, returning the reprepare counter after each binding sequence.
+    fn run(conn: &Connection, sql: &str, seq: &[&[(usize, Option<i64>)]]) -> Vec<u32> {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let mut out = Vec::new();
+        for binds in seq {
+            let before = stmt.c_reprepare_status().0;
+            for (i, v) in *binds {
+                match v {
+                    Some(v) => stmt.bind(*i, *v).unwrap(),
+                    None => stmt.bind(*i, Value::Null).unwrap(),
+                };
+            }
+            while let sqliters::StepResult::Row(_) = stmt.step().unwrap() {}
+            stmt.reset().unwrap();
+            out.push(stmt.c_reprepare_status().0 - before);
+        }
+        out
+    }
+    // Equality on a rowid-like column: small-integer (0/1) transitions only.
+    let sql = "SELECT a.nm, b.nm FROM t1 a, t1 b WHERE a.id=?40 AND b.id=a.id";
+    assert_eq!(
+        run(&conn, sql, &[&[(40, Some(5))], &[(40, Some(5))], &[(40, Some(6))], &[(40, Some(1))], &[(40, Some(0))]]),
+        vec![0, 0, 0, 1, 0]
+    );
+    // LIMIT ?33 reprepares on any change, and does not disturb parameter 34.
+    let sql = "SELECT a.nm FROM t1 a, t1 b WHERE a.id=?34 AND b.id=a.id LIMIT ?33";
+    assert_eq!(
+        run(&conn, sql, &[&[(33, Some(10))], &[(34, Some(5))], &[(34, Some(6))], &[(33, Some(10))], &[(33, Some(11))], &[(34, Some(7))]]),
+        vec![1, 0, 0, 0, 1, 0]
+    );
+    // sqlite3_clear_bindings() followed by the same value does not reprepare more than once.
+    let sql = "SELECT a.nm, b.nm FROM t1 a, t1 b WHERE a.id=?1 AND b.id=a.id";
+    let mut stmt = conn.prepare(sql).unwrap();
+    stmt.bind(1, 1i64).unwrap();
+    while let sqliters::StepResult::Row(_) = stmt.step().unwrap() {}
+    stmt.reset().unwrap();
+    let after_first = stmt.c_reprepare_status().0;
+    stmt.clear_bindings().unwrap();
+    stmt.bind(1, 1i64).unwrap();
+    while let sqliters::StepResult::Row(_) = stmt.step().unwrap() {}
+    stmt.reset().unwrap();
+    assert_eq!(stmt.c_reprepare_status().0, after_first);
+}
+
+/// 8f524bd, dbpage.c:262-267: the dbpage virtual table names a page only by an INTEGER (or text
+/// that converts to one without loss); `'2abc'`, `2.0`, `2.5`, `'3e0'` select page 0 (no rows).
+#[test]
+fn dbpage_pgno_must_be_an_integer() {
+    sqliters::core::set_dbpage_vtab_enabled(true);
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES(1),(2); CREATE TABLE t2(b); INSERT INTO t2 VALUES(randomblob(5000));")
+        .unwrap();
+    let cases = [
+        ("2", "1|2|2"), ("'2'", "1|2|2"), ("'2abc'", "0||NULL"), ("2.0", "0||NULL"), ("2.5", "0||NULL"),
+        ("' 3 '", "1|3|3"), ("x'33'", "0||NULL"), ("NULL", "0||NULL"), ("'0x3'", "0||NULL"), ("'3e0'", "0||NULL"),
+    ];
+    for (arg, want) in cases {
+        let got = rows(&conn, &format!("SELECT count(*), min(pgno), max(pgno) FROM sqlite_dbpage WHERE pgno={arg}"));
+        let want = want.replace("||NULL", "|NULL|NULL");
+        assert_eq!(got, vec![want], "pgno={arg}");
+    }
+}
+
+/// 774768a, window.c:2482 windowExprGtZero(): sqlite3_value_int64(), so a frame start of
+/// 4294967296 FOLLOWING counts as greater than zero (rows are deleted as they are returned), so
+/// its program is the one of `1 FOLLOWING` (the int32 truncation gave one with two instructions fewer).
+#[test]
+fn window_frame_offset_beyond_32_bits() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(x);").unwrap();
+    let n = |off: &str| {
+        conn.query(&format!("EXPLAIN SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN {off} FOLLOWING AND UNBOUNDED FOLLOWING) FROM t"), &[])
+            .unwrap()
+            .rows
+            .len()
+    };
+    assert_eq!(n("4294967296"), n("1"));
+}
+
+/// 775f787, expr.c:3027: sqlite3ExprIsConstantOrGroupBy() gives up when the Parse already has an
+/// error; the statement fails with the first error, as in C.
+#[test]
+fn constant_or_group_by_after_error() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a,b);").unwrap();
+    let err = conn.query("SELECT a, nosuchcol FROM t GROUP BY a", &[]).unwrap_err();
+    assert_eq!(err.message, "no such column: nosuchcol");
+}

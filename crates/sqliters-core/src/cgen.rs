@@ -1210,7 +1210,7 @@ pub(crate) struct SelectSchemaUse {
     pub reads_schema: bool,
     pub btree_mask: Option<u32>,
     pub is_reader: Option<bool>,
-    pub smimask: u32,
+    pub var_rep: Vec<u8>,
 }
 
 pub(crate) fn select_schema_use(inner: &ConnectionInner, sql: &str) -> Option<SelectSchemaUse> {
@@ -1220,13 +1220,13 @@ pub(crate) fn select_schema_use(inner: &ConnectionInner, sql: &str) -> Option<Se
             reads_schema,
             btree_mask: Some(p.btree_mask),
             is_reader: Some(p.b_is_reader),
-            smimask: p.smimask,
+            var_rep: p.var_rep.clone(),
         }),
         PrepareResult::Error { .. } => Some(SelectSchemaUse {
             reads_schema,
             btree_mask: None,
             is_reader: None,
-            smimask: 0,
+            var_rep: Vec::new(),
         }),
         PrepareResult::Unsupported(_) => None,
     }
