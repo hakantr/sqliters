@@ -2339,28 +2339,18 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn attach(&mut self, z_file: &str, z_name: &str) -> Result<()> {
+        // attach.c:213-220: the slot is bound, then "rc = sqlite3Init(db, &zErrDyn)" (attach.c:271)
         crate::attach::attach_func(self.ctx, z_file, z_name)?;
-        // attach.c:226-240: "rc = sqlite3Init(db, &zErrDyn)" runs sqlite3InitOne()'s sqlite3_exec()
-        // of the schema table of the new database (prepare.c:392) as a program of its own: its
-        // steps count for sqlite_interrupt_count (vdbe.c:1025) and an interrupt fails the load
-        // (only for a private temporary file, which takes no file locks: attach_func() read any
-        // other file with the legacy loader already, and a second read adds the lock and read
-        // calls C does not make: sysfault-2.x, nl5; docs/tasarim/schema-tek.md 16)
-        if !z_file.is_empty() {
-            return Ok(());
-        }
-        let z_sql = self.schema_select_sql(z_name, None)?;
-        let res = self.read_schema_table(&z_sql);
-        // prepare.c:360-368, 410-417: "if( openedTransaction ) sqlite3BtreeCommit(pDb->pBt)"
-        if let Some(id) = self.ctx.inner.db_set.find_db_id(z_name)
-            && let Some(bt) = self.ctx.inner.db_set.slot_mut(id).and_then(|s| s.btree.as_mut())
-        {
-            let _ = bt.end_read_if_unused();
-        }
-        if let Err(e) = res {
-            let _ = crate::attach::detach_func(self.ctx, z_name);
+        if let Err(e) = self.init_attached_schema(z_name) {
+            // attach.c:276-290: "sqlite3BtreeClose(db->aDb[iDb].pBt); ... sqlite3ResetAllSchemasOfConnection(db);
+            // db->nDb = iDb;" the entry is removed again
+            if let Some(id) = self.ctx.inner.db_set.find_db_id(z_name) {
+                let _ = self.ctx.inner.db_set.detach_slot(id);
+            }
+            self.ctx.inner.db_set.c_reset_all_schemas();
             return Err(e);
         }
+        crate::attach::attach_loaded(self.ctx);
         Ok(())
     }
 
@@ -3854,4 +3844,63 @@ pub(crate) fn nested_trace_end(ctx: &mut ExecContext<'_>, t: NestedTrace, sql: &
 /// A column of a module's own statement as the module reads it (`sqlite3_column_value`).
 fn module_row_value(m: &Mem) -> Value {
     m.to_module_value()
+}
+
+impl WriteHost<'_, '_> {
+    /// `sqlite3InitOne()` of the database ATTACH bound (prepare.c:300-420): a read transaction
+    /// (prepare.c:360-368), the check of the text encoding (prepare.c:327-345), the schema table
+    /// read by a program of its own (prepare.c:392, its steps count for `sqlite_interrupt_count`,
+    /// vdbe.c:1025) and the commit of the read transaction (prepare.c:410-417).
+    fn init_attached_schema(&mut self, z_name: &str) -> Result<()> {
+        let Some(id) = self.ctx.inner.db_set.find_db_id(z_name) else { return Ok(()) };
+        let opened = self.ctx.inner.db_set.slot(id).and_then(|s| s.btree.as_ref())
+            .is_some_and(|b| b.transaction_state() == TransactionState::Open);
+        let res = self.init_attached_schema_in_tx(id, z_name);
+        if opened
+            && let Some(bt) = self.ctx.inner.db_set.slot_mut(id).and_then(|s| s.btree.as_mut())
+        {
+            let _ = bt.end_read_if_unused();
+        }
+        res
+    }
+
+    fn init_attached_schema_in_tx(&mut self, id: DatabaseId, z_name: &str) -> Result<()> {
+        let expected_enc = self.ctx.inner.connection_encoding;
+        {
+            let inner = &mut *self.ctx.inner;
+            let self_policy = &mut inner.busy_policy;
+            let bt = inner.db_set.slot_mut(id).and_then(|s| s.btree.as_mut())
+                .ok_or_else(|| SqliteError::new(ErrorCode::Internal, "attached database has no b-tree"))?;
+            if bt.transaction_state() == TransactionState::Open {
+                self_policy.retry_btree(bt, |b| b.begin_read())?;
+            }
+            if bt.pager().page_count() > 0 {
+                if bt.encoding() != expected_enc {
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        "attached databases must use the same text encoding as main database",
+                    ));
+                }
+            } else {
+                bt.pager_mut().set_encoding(expected_enc)?;
+            }
+        }
+        // (prepare.c:392: the program of the schema table; its rows are the callback's, here
+        // the catalogue the core keeps is built from the b-tree's rows of the same transaction)
+        let z_sql = self.schema_select_sql(z_name, None)?;
+        self.read_schema_table(&z_sql)?;
+        let bt = self.ctx.inner.db_set.slot_mut(id).and_then(|s| s.btree.as_mut())
+            .ok_or_else(|| SqliteError::new(ErrorCode::Internal, "attached database has no b-tree"))?;
+        let (rows, raw) = crate::db_set::DbSlot::read_schema_rows(bt)?;
+        let (stat, stat_raw) = crate::db_set::DbSlot::read_stat1_rows(bt, &rows);
+        let load = crate::db_set::LoadRows { rows, stat, raw, stat_raw };
+        let mut schema = crate::schema::Schema::load_with_rows(bt, Some(z_name), &load)?;
+        schema.rebind_collations(&self.ctx.inner.collations);
+        if let Some(slot) = self.ctx.inner.db_set.slot_mut(id) {
+            slot.schema = schema;
+            slot.c_store_schema_rows(load);
+        }
+        Ok(())
+    }
+
 }
