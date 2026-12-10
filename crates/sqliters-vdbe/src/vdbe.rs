@@ -4039,7 +4039,14 @@ impl Vdbe {
                 host.interrupt_connection();
             }
             match op.opcode {
-                OP_Goto => jump_check!(op.p2),
+                OP_Goto => {
+                    // vdbe.c:1125-1135 (SQLITE_DEBUG): "when the p5 flags is set on an OP_Goto, that
+                    // means we should really jump back to the preceding OP_ReleaseReg instruction"
+                    if op.p5 != 0 && sqliters_types::debug_enabled() {
+                        jump_check!(op.p2 - 1)
+                    }
+                    jump_check!(op.p2)
+                }
 
                 // vdbe.c:8386–8393: OP_Expire.
                 OP_Expire => {
