@@ -50,6 +50,8 @@ pub(crate) struct ModuleBlob {
     rowid: i64,
     /// `sqlite3BtreeTripAllCursors()` count of the database when the cursor was last placed.
     trips: u64,
+    /// `iOffset`
+    col_offset: usize,
 }
 
 impl Drop for ModuleBlob {
@@ -192,6 +194,7 @@ impl ModuleBlob {
                 n_byte: 0,
                 rowid,
                 trips: 0,
+                col_offset: 0,
             };
             match blob.seek(ctx, vm, rowid) {
                 // "if( (++nAttempt)>=SQLITE_MAX_SCHEMA_RETRY || rc!=SQLITE_SCHEMA ) break;"
@@ -220,22 +223,17 @@ impl ModuleBlob {
         self.rowid = rowid;
         match rc {
             Ok(true) => {
-                // "type = pC->aType[p->iCol]": "cannot open value of type %s"
-                let span = {
-                    let (db_id, root, col) = (self.db_id, self.root_pgno, self.col_idx);
-                    match ctx.inner.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) {
-                        Some(bt) => bt.with_table_row_payload(root, rowid, |payload| record_column_span(payload, col)),
-                        None => Ok(None),
-                    }
-                };
-                match span {
-                    Ok(Some(Some((st, _, len)))) if st >= 12 => {
-                        self.n_byte = len;
+                // "type = pC->nHdrParsed>p->iCol ? pC->aType[p->iCol] : 0": "cannot open value of
+                // type %s"; "p->iOffset = pC->aType[p->iCol + pC->nField]"
+                match vm.blob_column(self.col_idx) {
+                    Some((st, off)) if st >= 12 => {
+                        self.n_byte = sqliters_types::serial_type_len(u64::from(st)).unwrap_or(0);
+                        self.col_offset = off as usize;
                         self.trips = trip_count(ctx, self.db_id);
                         self.vm = Some(vm);
                         Ok(())
                     }
-                    Ok(Some(found)) => {
+                    found => {
                         let st = found.map_or(0, |f| f.0);
                         let kind = match st {
                             0 => "null",
@@ -244,14 +242,6 @@ impl ModuleBlob {
                         };
                         self.finalize_vm(ctx, vm);
                         Err(SqliteError::new(ErrorCode::Error, format!("cannot open value of type {kind}")))
-                    }
-                    Ok(None) => {
-                        self.finalize_vm(ctx, vm);
-                        Err(SqliteError::new(ErrorCode::Error, format!("no such rowid: {rowid}")))
-                    }
-                    Err(e) => {
-                        self.finalize_vm(ctx, vm);
-                        Err(e)
                     }
                 }
             }
@@ -300,21 +290,65 @@ impl ModuleBlob {
         if offset + buf.len() > self.n_byte {
             return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
         }
-        let (db_id, root, col, rowid) = (self.db_id, self.root_pgno, self.col_idx, self.rowid);
-        let Some(bt) = ctx.inner.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else {
-            return Err(SqliteError::new(ErrorCode::Error, "database is not open"));
-        };
-        let got = bt.with_table_row_payload(root, rowid, |payload| {
-            let Some((_, off, len)) = record_column_span(payload, col)? else {
-                return Ok(false);
+        // sqlite3BtreePayloadChecked(p->pCsr, iOffset+p->iOffset, n, z): the cursor of the
+        // handle's statement, which stays open while it is paused at its OP_ResultRow
+        let mut retried = false;
+        loop {
+            let db_id = self.db_id;
+            let at = u32::try_from(self.col_offset + offset)
+                .map_err(|_| SqliteError::new(ErrorCode::Error, "SQL logic error"))?;
+            let outcome = {
+                let (Some(bt), Some(vm)) = (
+                    ctx.inner.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()),
+                    self.vm.as_mut(),
+                ) else {
+                    return Err(SqliteError::new(ErrorCode::Error, "database is not open"));
+                };
+                let Some(id) = vm.blob_cursor() else {
+                    return Err(SqliteError::new(ErrorCode::Abort, "abort due to ROLLBACK"));
+                };
+                bt.bc_with_parked(id, |bt, cur| -> Result<bool> {
+                    use sqliters_btree::btcursor::{CURSOR_INVALID, CURSOR_VALID};
+                    if cur.e_state == CURSOR_VALID {
+                        bt.bc_payload(cur, at, buf)?;
+                        return Ok(true);
+                    }
+                    // accessPayloadChecked(): SQLITE_MOVED when the cursor had to be restored
+                    if cur.e_state == CURSOR_INVALID {
+                        return Err(SqliteError::new(ErrorCode::Abort, "abort due to ROLLBACK"));
+                    }
+                    bt.bc_cursor_restore(cur)?;
+                    if cur.e_state != CURSOR_VALID {
+                        return Err(SqliteError::new(ErrorCode::Abort, "abort due to ROLLBACK"));
+                    }
+                    Ok(false)
+                })
             };
-            if offset + buf.len() > len {
-                return Ok(false);
+            match outcome {
+                Some(Ok(true)) => return Ok(()),
+                Some(Ok(false)) if !retried => {
+                    // blobReadWriteRetry(): the row is looked up again, and the size and offset
+                    // of the value are recomputed
+                    retried = true;
+                    let Some(vm) = self.vm.take() else {
+                        return Err(SqliteError::new(ErrorCode::Abort, "abort due to ROLLBACK"));
+                    };
+                    let rowid = self.rowid;
+                    self.seek(ctx, vm, rowid)?;
+                    if offset + buf.len() > self.n_byte {
+                        return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+                    }
+                }
+                Some(Err(e)) if e.code != ErrorCode::Abort => return Err(e),
+                _ => {
+                    // blobReadWrite(): "if( rc==SQLITE_ABORT ){ sqlite3VdbeFinalize(v); p->pStmt = 0; }"
+                    if let Some(vm) = self.vm.take() {
+                        self.finalize_vm(ctx, vm);
+                    }
+                    return Err(SqliteError::new(ErrorCode::Abort, "abort due to ROLLBACK"));
+                }
             }
-            buf.copy_from_slice(&payload[off + offset..off + offset + buf.len()]);
-            Ok(true)
-        })?;
-        if got == Some(true) { Ok(()) } else { Err(SqliteError::new(ErrorCode::Abort, "abort due to ROLLBACK")) }
+        }
     }
 
     /// `sqlite3_blob_write(pBlob, z, n, iOffset)`: the bytes are overwritten where they are
@@ -331,17 +365,32 @@ impl ModuleBlob {
         if offset + data.len() > self.n_byte {
             return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
         }
-        let (db_id, root, col, rowid) = (self.db_id, self.root_pgno, self.col_idx, self.rowid);
-        let Some(bt) = ctx.inner.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else {
-            return Err(SqliteError::new(ErrorCode::Error, "database is not open"));
+        let (db_id, root, rowid) = (self.db_id, self.root_pgno, self.rowid);
+        let at = u32::try_from(self.col_offset + offset)
+            .map_err(|_| SqliteError::new(ErrorCode::Error, "SQL logic error"))?;
+        let res = {
+            let (Some(bt), Some(vm)) = (
+                ctx.inner.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()),
+                self.vm.as_mut(),
+            ) else {
+                return Err(SqliteError::new(ErrorCode::Error, "database is not open"));
+            };
+            let Some(id) = vm.blob_cursor() else {
+                return Err(SqliteError::new(ErrorCode::Abort, "abort due to ROLLBACK"));
+            };
+            // sqlite3BtreePutData(p->pCsr, iOffset+p->iOffset, n, z)
+            bt.bc_with_parked(id, |bt, cur| bt.bc_put_data(cur, at, data))
         };
-        let Some((col_off, live_len)) = bt.inspect_table_row_column(root, rowid, col)? else {
-            return Err(SqliteError::new(ErrorCode::Abort, "abort due to ROLLBACK"));
-        };
-        if offset + data.len() > live_len {
-            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        match res {
+            Some(Ok(())) => {}
+            Some(Err(e)) if e.code != ErrorCode::Abort => return Err(e),
+            _ => {
+                if let Some(vm) = self.vm.take() {
+                    self.finalize_vm(ctx, vm);
+                }
+                return Err(SqliteError::new(ErrorCode::Abort, "abort due to ROLLBACK"));
+            }
         }
-        bt.write_table_payload_slice(root, rowid, col_off + offset, data)?;
         // (an open user handle on the row: its statement is expired by the write)
         if !ctx.inner.db_set.open_blobs().is_empty() {
             let inst = ctx.inner.db_set.slot(db_id).map(|s| s.schema_instance_id);
@@ -366,33 +415,3 @@ impl ModuleBlob {
     }
 }
 
-/// `(serial type, offset, length)` of column `col_idx` in `record`; `None` when the record
-/// has fewer columns.
-fn record_column_span(record: &[u8], col_idx: usize) -> Result<Option<(u64, usize, usize)>> {
-    if record.is_empty() {
-        return Ok(None);
-    }
-    let (hdr_u64, mut hdr_pos) = sqliters_types::get_varint(record)?;
-    let hdr_len =
-        usize::try_from(hdr_u64).map_err(|_| SqliteError::corrupt("record header length overflow"))?;
-    if hdr_len > record.len() || hdr_len < hdr_pos {
-        return Err(SqliteError::corrupt("record header length out of bounds"));
-    }
-    let mut body = hdr_len;
-    let mut cur = 0usize;
-    while hdr_pos < hdr_len {
-        let (st, n) = sqliters_types::get_varint(&record[hdr_pos..hdr_len])?;
-        hdr_pos += n;
-        let len = sqliters_types::serial_type_len(st)?;
-        let end = body
-            .checked_add(len)
-            .filter(|e| *e <= record.len())
-            .ok_or_else(|| SqliteError::corrupt("record column extends past payload"))?;
-        if cur == col_idx {
-            return Ok(Some((st, body, len)));
-        }
-        body = end;
-        cur += 1;
-    }
-    Ok(None)
-}

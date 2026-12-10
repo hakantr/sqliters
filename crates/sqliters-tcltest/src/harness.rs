@@ -7337,7 +7337,19 @@ fn cmd_source(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> Tcl
         .unwrap_or_default();
 
     match file_tail.as_str() {
-        "tester.tcl" | "thread_common.tcl" => Ok(String::new()),
+        "thread_common.tcl" => Ok(String::new()),
+        "tester.tcl" => {
+            // The prelude of this harness stands for tester.tcl, which ends with
+            // "source $testdir/malloc_common.tcl" (tester.tcl:2624): the fault types of the
+            // real do_faultsim_test (ioerr, shmerr, full, cantopen, ...) belong to every test
+            // that sources tester.tcl, not only to those that source malloc_common.tcl too.
+            if interp.var_exists("::sqliters_malloc_common_sourced") {
+                return Ok(String::new());
+            }
+            interp.eval("set ::sqliters_malloc_common_sourced 1")?;
+            let common = Path::new(target).with_file_name("malloc_common.tcl");
+            cmd_source(host, interp, &[common.to_string_lossy().into_owned()])
+        }
         _ => {
             let source_roots = host.borrow().source_roots.clone();
             let candidate = {

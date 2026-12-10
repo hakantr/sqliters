@@ -758,7 +758,13 @@ impl BtShared {
 
     /// `accessPayload(pCur, offset, amt, pBuf, 0)`: reads `buf.len()` bytes of the payload of
     /// the entry the cursor is on, starting `offset` bytes in.
-    fn bc_access_payload(&mut self, cur: &mut BtCursor, mut offset: u32, buf: &mut [u8]) -> Result<()> {
+    fn bc_access_payload(&mut self, cur: &mut BtCursor, offset: u32, buf: &mut [u8]) -> Result<()> {
+        self.bc_access_payload_op(cur, offset, buf, false)
+    }
+
+    /// `accessPayload(pCur, offset, amt, pBuf, eOp)`: `write` is `eOp==1` (`buf` is then the
+    /// data to store; it is not changed).
+    fn bc_access_payload_op(&mut self, cur: &mut BtCursor, mut offset: u32, buf: &mut [u8], write: bool) -> Result<()> {
         let m = *cur.pg();
         if cur.ix >= m.n_cell {
             return Err(corrupt());
@@ -774,29 +780,62 @@ impl BtShared {
         let mut out = 0usize;
         let mut next_page: Pgno = 0;
         {
-            let d = self.pager.pinned_page(m.pgno, m.source)?;
             let pl = info.payload as usize;
-            if offset < n_local {
-                let mut a = amt;
-                if a + offset > n_local {
-                    a = n_local - offset;
+            if write {
+                if offset < n_local {
+                    // copyPayload eOp==1: "rc = sqlite3PagerWrite(pDbPage)" before the copy
+                    let d = self.pager.write_page(m.pgno)?;
+                    let mut a = amt;
+                    if a + offset > n_local {
+                        a = n_local - offset;
+                    }
+                    let s = pl + offset as usize;
+                    if s + a as usize > d.len() {
+                        return Err(corrupt());
+                    }
+                    d[s..s + a as usize].copy_from_slice(&buf[..a as usize]);
+                    offset = 0;
+                    out += a as usize;
+                    amt -= a;
+                    if amt > 0 {
+                        if pl + n_local as usize + 4 > d.len() {
+                            return Err(corrupt());
+                        }
+                        next_page = get4(d, pl + n_local as usize);
+                    }
+                } else {
+                    // the leaf page is only read (its overflow pointer)
+                    offset -= n_local;
+                    let d = self.pager.pinned_page(m.pgno, m.source)?;
+                    if pl + n_local as usize + 4 > d.len() {
+                        return Err(corrupt());
+                    }
+                    next_page = get4(d, pl + n_local as usize);
                 }
-                let s = pl + offset as usize;
-                if s + a as usize > d.len() {
-                    return Err(corrupt());
-                }
-                buf[..a as usize].copy_from_slice(&d[s..s + a as usize]);
-                offset = 0;
-                out += a as usize;
-                amt -= a;
             } else {
-                offset -= n_local;
-            }
-            if amt > 0 {
-                if pl + n_local as usize + 4 > d.len() {
-                    return Err(corrupt());
+                let d = self.pager.pinned_page(m.pgno, m.source)?;
+                if offset < n_local {
+                    let mut a = amt;
+                    if a + offset > n_local {
+                        a = n_local - offset;
+                    }
+                    let s = pl + offset as usize;
+                    if s + a as usize > d.len() {
+                        return Err(corrupt());
+                    }
+                    buf[..a as usize].copy_from_slice(&d[s..s + a as usize]);
+                    offset = 0;
+                    out += a as usize;
+                    amt -= a;
+                } else {
+                    offset -= n_local;
                 }
-                next_page = get4(d, pl + n_local as usize);
+                if amt > 0 {
+                    if pl + n_local as usize + 4 > d.len() {
+                        return Err(corrupt());
+                    }
+                    next_page = get4(d, pl + n_local as usize);
+                }
             }
         }
         if amt > 0 {
@@ -838,8 +877,19 @@ impl BtShared {
                     }
                     // SQLITE_DIRECT_OVERFLOW_READ: (1) read (2) offset==0 (3,4,5) the pager
                     // allows it (6) at least 4 bytes have already been written to the buffer.
-                    let direct = offset == 0 && out >= 4 && self.pager.direct_overflow_read_ok(next_page);
-                    if direct {
+                    let direct = !write && offset == 0 && out >= 4 && self.pager.direct_overflow_read_ok(next_page);
+                    if write {
+                        // copyPayload eOp==1: sqlite3PagerGet without PAGER_GET_READONLY, then
+                        // sqlite3PagerWrite; the link is read before the data is stored
+                        let d = self.pager.write_page(next_page)?;
+                        let s = offset as usize + 4;
+                        if s + a as usize > d.len() {
+                            return Err(corrupt());
+                        }
+                        let link = get4(d, 0);
+                        d[s..s + a as usize].copy_from_slice(&buf[out..out + a as usize]);
+                        next_page = link;
+                    } else if direct {
                         // accessPayload reads a+4 bytes at the page start. Preserve
                         // the preceding four payload bytes used for the link.
                         let start = out - 4;
@@ -887,6 +937,105 @@ impl BtShared {
     #[inline]
     pub fn bc_payload(&mut self, cur: &mut BtCursor, offset: u32, buf: &mut [u8]) -> Result<()> {
         self.bc_access_payload(cur, offset, buf)
+    }
+
+    /// `sqlite3BtreePutData(pCsr, offset, amt, z)` (btree.c:11579): overwrites `data.len()`
+    /// bytes of the payload of the row the (incrblob) cursor is on.
+    pub fn bc_put_data(&mut self, cur: &mut BtCursor, offset: u32, data: &[u8]) -> Result<()> {
+        self.bc_restore_cursor_position(cur)?;
+        if cur.e_state != CURSOR_VALID {
+            return Err(SqliteError::new(sqliters_types::ErrorCode::Abort, "query aborted"));
+        }
+        // saveAllCursors(pCsr->pBt, pCsr->pgnoRoot, pCsr): the other cursors on the table
+        self.save_cursors_for_mutation(Some(cur.pgno_root), None)?;
+        if cur.cur_flags & BTCF_WRITE_FLAG == 0 {
+            return Err(SqliteError::new(sqliters_types::ErrorCode::ReadOnly, "attempt to write a readonly database"));
+        }
+        self.invalidate_all_cursor_caches();
+        let mut copy = data.to_vec();
+        self.bc_access_payload_op(cur, offset, &mut copy, true)
+    }
+
+    /// The work `blobSeekToRow` (vdbeblob.c:54-116) has the VDBE do once the cursor is on the
+    /// row: OP_Column's header scan for column `col_idx`. Returns `(offset of the value in the
+    /// payload, its length)`, or the error of "cannot open value of type %s".
+    pub fn bc_blob_column(&mut self, cur: &mut BtCursor, col_idx: usize) -> Result<(usize, usize)> {
+        use sqliters_types::{get_varint, serial_type_len};
+        let size = self.bc_payload_size(cur)? as usize;
+        if size == 0 {
+            return Err(crate::corrupt_bkpt("empty record payload"));
+        }
+        // the header varint, then the rest of the header
+        let mut first = [0u8; 9];
+        let n_first = size.min(9);
+        self.bc_payload(cur, 0, &mut first[..n_first])?;
+        let (hdr_u64, mut hdr_pos) = get_varint(&first[..n_first])?;
+        let hdr_len = usize::try_from(hdr_u64)
+            .map_err(|_| crate::corrupt_bkpt("record header length overflow"))?;
+        if hdr_len > size || hdr_len < hdr_pos {
+            return Err(crate::corrupt_bkpt(format!(
+                "record header length ({hdr_len}) out of bounds (payload len {size})"
+            )));
+        }
+        let mut header = vec![0u8; hdr_len];
+        if hdr_len <= n_first {
+            header.copy_from_slice(&first[..hdr_len]);
+        } else {
+            self.bc_payload(cur, 0, &mut header)?;
+        }
+        let mut body_offset = hdr_len;
+        let mut cur_col = 0usize;
+        while hdr_pos < hdr_len {
+            let (st, n) = get_varint(&header[hdr_pos..hdr_len])?;
+            hdr_pos += n;
+            let byte_len = serial_type_len(st)?;
+            if body_offset.checked_add(byte_len).is_none_or(|end| end > size) {
+                return Err(crate::corrupt_bkpt("record column extends past payload"));
+            }
+            if cur_col == col_idx {
+                if st < 12 {
+                    let ty_name = match st {
+                        0 => "null",
+                        7 => "real",
+                        _ => "integer",
+                    };
+                    return Err(SqliteError::new(
+                        sqliters_types::ErrorCode::Error,
+                        format!("cannot open value of type {ty_name}"),
+                    ));
+                }
+                return Ok((body_offset, byte_len));
+            }
+            body_offset += byte_len;
+            cur_col += 1;
+        }
+        // Trailing omitted column (e.g. `ALTER TABLE ADD COLUMN` on an older row): serial type 0 (`NULL`).
+        Err(SqliteError::new(sqliters_types::ErrorCode::Error, "cannot open value of type null"))
+    }
+
+    /// Runs `f` with the cursor parked as `id` (see [`Self::bc_park`]) taken out of the cursor
+    /// list, and parks it again: the blob handle's cursor (vdbeblob.c keeps it open in the
+    /// handle's statement). `None`: the cursor is gone (the b-tree was replaced).
+    pub fn bc_with_parked<R>(
+        &mut self,
+        id: &mut BcParked,
+        f: impl FnOnce(&mut BtShared, &mut BtCursor) -> R,
+    ) -> Option<R> {
+        let mut cur = Box::new(BtCursor::detached());
+        if !self.bc_unpark(*id, &mut cur) {
+            return None;
+        }
+        let r = f(self, &mut cur);
+        *id = self.bc_park(&mut cur);
+        Some(r)
+    }
+
+    /// Closes a cursor parked as `id`.
+    pub fn bc_close_parked(&mut self, id: BcParked) {
+        let mut cur = Box::new(BtCursor::detached());
+        if self.bc_unpark(id, &mut cur) {
+            self.bc_close_cursor(&mut cur);
+        }
     }
 
     /// `moveToChild`

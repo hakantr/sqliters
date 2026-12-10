@@ -2440,7 +2440,7 @@ impl Drop for ConnectionShared {
                     inner.db_set.vtab_registry_mut().release_stmt(handle_id.0);
                 }
                 PendingDrop::Blob { handle_id, .. } => {
-                    inner.db_set.open_blobs_mut().remove(&handle_id.0);
+                    inner.remove_open_blob(handle_id.0);
                     inner.activity.remove(handle_id);
                     inner.open_handles.remove(&handle_id);
                 }
@@ -2807,6 +2807,19 @@ impl ConnectionInner {
         self.ensure_schemas_loaded_for_prepare(force_recheck_open)
     }
 
+    /// The handle's statement is finalized (`sqlite3_blob_close`, or the blob was aborted): its
+    /// b-tree cursor leaves the cursor list of the b-tree (`sqlite3VdbeFinalize` closes it).
+    pub(crate) fn remove_open_blob(&mut self, handle: u64) -> Option<crate::db_set::OpenBlobState> {
+        let state = self.db_set.open_blobs_mut().remove(&handle)?;
+        if let Some(id) = state.cursor
+            && let Some(slot) = self.db_set.slot_by_instance_mut(state.schema_instance_id)
+            && let Some(ref mut bt) = slot.btree
+        {
+            bt.bc_close_parked(id);
+        }
+        Some(state)
+    }
+
     pub(crate) fn finish_blob_activity(
         &mut self,
         hid: HandleId,
@@ -2814,7 +2827,7 @@ impl ConnectionInner {
         writable: bool,
         shared: &ConnectionShared,
     ) -> Result<()> {
-        let write_error = self.db_set.open_blobs_mut().remove(&hid.0).and_then(|st| st.write_error);
+        let write_error = self.remove_open_blob(hid.0).and_then(|st| st.write_error);
         if !self.activity.contains(hid) {
             return Ok(());
         }

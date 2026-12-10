@@ -4087,7 +4087,10 @@ impl Pager {
         let discover_wal = !self.suppress_auto_wal && !self.immutable_uri;
         // Pass 1 (`pagerOpenWalIfPresent`, `pager.c:3393-3421`):
         // Check `<db>-wal` under the database's `SHARED` lock before Page 1.
-        if self.wal.is_none() && self.db_kind == DatabaseKind::NamedDisk && discover_wal {
+        // pager.c:5357 and 5504-5508: pagerOpenWalIfPresent runs only inside the
+        // "!pagerUseWal && eState==PAGER_OPEN" block, so a retained (exclusive-mode)
+        // PAGER_READER never looks for the -wal file again.
+        if self.wal.is_none() && self.db_kind == DatabaseKind::NamedDisk && discover_wal && !retained_reader {
             let wpath = self.wal_path.clone().expect("NamedDisk has wal_path");
             if self.vfs.exists(&wpath)? {
                 let db_bytes = self.db_file()?.file_size()?;
@@ -6763,10 +6766,13 @@ impl Pager {
                 u64::from(effective_disk_pages) * u64::from(self.header.page_size);
             // "else if( rc==SQLITE_OK && bCommit && pPager->dbFileSize>pPager->dbSize )"
             // (pager.c:2212)
+            // pager_truncate (pager.c:2761-2765) returns the xFileSize error too, so the
+            // size probe is not optional here.
             if self.db_file_size > self.page_count
                 && let Some(f) = self.file.as_deref()
-                && f.best_effort_file_size().is_ok_and(|sz| sz > target_size)
-                && let Err(error) = f.truncate(target_size)
+                && let Err(error) = f.file_size().and_then(|size| {
+                    if size > target_size { f.truncate(target_size) } else { Ok(()) }
+                })
             {
                 if let Some(failure) = vacuum_cleanup_failure
                     && observe_delete_cleanup
