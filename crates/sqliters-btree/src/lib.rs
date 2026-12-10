@@ -359,6 +359,10 @@ pub struct BtShared {
     /// `sqlite3PagerTempSpace`, `aSpace1`, `CellArray.apCell[]` / `szCell[]`.
     bal_pool: Vec<Vec<u8>>,
     bal_tmp: Vec<u8>,
+    /// `BtShared.pTmpSpace` on the budget (`allocateTempSpace`, btree.c:2906): the page-size
+    /// scratch buffer `bal_tmp` that the first write cursor allocates, and the page size it was
+    /// allocated for.
+    tmp_space_guard: Option<(u32, sqliters_types::membudget::MemGuard)>,
     /// Pages whose `MemPage.isInit` is 1 (btreeInitPage succeeded while the page stayed in the
     /// cache): an insert may take `nCell` past `MX_CELL` and C does not look again until the
     /// page is initialised afresh. Valid for the pager cache epoch `init_epoch`; emptied by a
@@ -1164,6 +1168,7 @@ impl BtShared {
             cookie_stmt: CookieStmt::Off,
             bal_pool: Vec::new(),
             bal_tmp: Vec::new(),
+            tmp_space_guard: None,
             init_pages: std::collections::HashSet::new(),
             init_epoch: 0,
             bal_space1: Vec::new(),

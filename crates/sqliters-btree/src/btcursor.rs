@@ -405,9 +405,25 @@ impl BtShared {
             return Err(crate::corrupt_bkpt("database disk image is malformed"));
         }
         let i_table = if i_table <= 1 && self.pager.page_count() == 0 { 0 } else { i_table };
-        // (C: "if( wrFlag && pBt->pTmpSpace==0 ) rc = allocateTempSpace(pBt)": the port builds
-        // cells in place without a page-size scratch buffer, so there is nothing to allocate or
-        // to put on the budget.)
+        // "if( wrFlag && pBt->pTmpSpace==0 ) rc = allocateTempSpace(pBt)" (btree.c:4783): the
+        // page-size scratch buffer (`bal_tmp`, the defragmentPage / allocateSpace scratch) is
+        // allocated for the first write cursor, on the budget as a page cache buffer
+        // (`sqlite3PageMalloc`, pcache1Alloc). A page size change frees it (`freeTempSpace`,
+        // btree.c:2941) and the next write cursor allocates it again.
+        if wr_flag {
+            let page_size = self.pager.page_size();
+            if self.tmp_space_guard.as_ref().is_none_or(|(sz, _)| *sz != page_size) {
+                self.tmp_space_guard = None;
+                let g = sqliters_types::membudget::charge(
+                    page_size as usize,
+                    sqliters_types::membudget::Kind::Page,
+                )
+                .map_err(|_| SqliteError::new(sqliters_types::ErrorCode::NoMem, "out of memory"))?;
+                self.bal_tmp.clear();
+                self.bal_tmp.resize(page_size as usize, 0);
+                self.tmp_space_guard = Some((page_size, g));
+            }
+        }
         Ok(BtCursor {
             e_state: CURSOR_INVALID,
             cur_flags: if wr_flag { BTCF_WRITE_FLAG } else { 0 },
