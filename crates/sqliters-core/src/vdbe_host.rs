@@ -3163,7 +3163,7 @@ fn run_module_statement_once(
     // sqlite3LockAndPrepare -> sqlite3Prepare -> sqlite3RunParser -> sqlite3ReadSchema
     // (build.c:430-434, prepare.c:459-478): the module's statement reads a schema the statement running it left
     // unloaded (sqlite3RollbackAll -> sqlite3ResetAllSchemasOfConnection)
-    if ctx.inner.db_set.c_any_open_schema_unloaded()
+    if ctx.inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded)
         && let Err(e) = ctx.inner.ensure_schemas_loaded_for_prepare(false)
     {
         return Some(Err(e));
