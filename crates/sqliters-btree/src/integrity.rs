@@ -354,7 +354,7 @@ impl IntegrityCk<'_> {
             let next = if is_free_list {
                 let mut buf = std::mem::take(&mut self.list_buf);
                 buf.clear();
-                match self.counted_page_into(i_page, &mut buf) {
+                match self.counted_page_released(i_page, &mut buf) {
                     Ok(()) => {}
                     Err(e) => {
                         self.list_buf = buf;
@@ -386,7 +386,7 @@ impl IntegrityCk<'_> {
                 next
             } else {
                 let mut one = Vec::new();
-                let next = match self.counted_page_into(i_page, &mut one) {
+                let next = match self.counted_page_released(i_page, &mut one) {
                     Ok(()) => get4(&one, 0),
                     Err(e) => {
                         self.check_oom(&e);
@@ -428,11 +428,29 @@ impl IntegrityCk<'_> {
     ///  5. all children have the same depth.
     /// sqlite3PagerGet (btreeGetPage / getAndInitPage): the page goes through the pager cache
     /// and its read counters; its content is copied to `out`.
-    fn counted_page_into(&mut self, pgno: Pgno, out: &mut Vec<u8>) -> Result<()> {
-        let src = self.bt.pager.pin_readonly_page(pgno)?;
-        let r = self.bt.pager.pinned_page(pgno, src).map(|raw| out.extend_from_slice(raw));
-        self.bt.pager.unpin_page(pgno, src);
+    ///
+    /// The reference stays with the caller until `end_of_check` (`checkTreePage` releases the
+    /// page after its children are checked): `held` is set once the page is fetched.
+    /// [`Self::counted_page_into`] for a page that is read and released at once
+    /// (`sqlite3PagerGet` .. `sqlite3PagerUnref`, as `checkList` does).
+    fn counted_page_released(&mut self, pgno: Pgno, out: &mut Vec<u8>) -> Result<()> {
+        let mut held = None;
+        let r = self.counted_page_into(pgno, out, &mut held);
+        if let Some((p, src)) = held {
+            self.bt.pager.unpin_page(p, src);
+        }
         r
+    }
+
+    fn counted_page_into(
+        &mut self,
+        pgno: Pgno,
+        out: &mut Vec<u8>,
+        held: &mut Option<(Pgno, sqliters_pager::PageSource)>,
+    ) -> Result<()> {
+        let src = self.bt.pager.pin_readonly_page(pgno)?;
+        *held = Some((pgno, src));
+        self.bt.pager.pinned_page(pgno, src).map(|raw| out.extend_from_slice(raw))
     }
 
     fn check_tree_page(&mut self, i_page: Pgno, max_key: i64) -> Result<(i32, Option<i64>)> {
@@ -458,7 +476,12 @@ impl IntegrityCk<'_> {
             self.page_bufs.resize_with(level + 1, Vec::new);
         }
         let mut data = std::mem::take(&mut self.page_bufs[level]);
-        let outcome = self.check_tree_page_body(i_page, max_key, &mut data);
+        let mut held = None;
+        let outcome = self.check_tree_page_body(i_page, max_key, &mut data, &mut held);
+        // end_of_check: releasePage(pPage)
+        if let Some((pgno, src)) = held {
+            self.bt.pager.unpin_page(pgno, src);
+        }
         self.page_bufs[level] = data;
 
         self.pfx = saved.0;
@@ -476,12 +499,13 @@ impl IntegrityCk<'_> {
         i_page: Pgno,
         mut max_key: i64,
         data: &mut Vec<u8>,
+        held: &mut Option<(Pgno, sqliters_pager::PageSource)>,
     ) -> Result<(i32, Option<i64>)> {
         let usable = self.usable;
         let mut depth: i32 = -1;
 
         data.clear();
-        match self.counted_page_into(i_page, data) {
+        match self.counted_page_into(i_page, data, held) {
             Ok(()) => {
                 let len = data.len();
                 data.resize(len.max(usable as usize) + PAGE_PAD, 0);
