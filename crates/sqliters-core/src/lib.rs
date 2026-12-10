@@ -12058,17 +12058,6 @@ impl Statement {
             || self.compiled_advisory_expire_generation != inner.advisory_expire_generation
     }
 
-    /// Whether the next step prepares the statement again (expired, or the schema it was
-    /// prepared against has changed since).
-    #[doc(hidden)]
-    pub fn c_reprepare_pending(&self) -> bool {
-        if self.expired {
-            return true;
-        }
-        let Ok(session) = self.shared.enter() else { return false };
-        self.needs_reprepare(session.inner())
-    }
-
     /// Whether the legacy step failed before executing an instruction.
     #[doc(hidden)]
     pub fn c_v1_expired_before_run(&self) -> bool {

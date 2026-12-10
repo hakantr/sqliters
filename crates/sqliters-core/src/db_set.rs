@@ -1583,24 +1583,6 @@ impl DatabaseSet {
         }
     }
 
-    /// The running ALTER TABLE has reached its `OP_ParseSchema` (P4==0, `renameReloadSchema`):
-    /// the checks that follow (`renameTestSchema`) read the new schema, whose virtual tables
-    /// they connect anew.
-    pub fn c_alter_note_reparsed(&mut self) {
-        if !self.c_alter_reparsed {
-            self.c_alter_reparsed = true;
-            if let Some(i) = self.c_alter_db {
-                self.c_vtab_schema_clear(i);
-            }
-        }
-    }
-
-    /// `OP_ParseSchema` with P4==0 (ALTER TABLE, `renameReloadSchema()`): the schema of
-    /// database `i_db` is cleared and read again, then the same for the temp database.
-    pub fn c_reparse_schema(&mut self, i_db: usize) {
-        self.c_reparse_schema_with(i_db, true);
-    }
-
     /// [`Self::c_reparse_schema`]; `clear_vtabs` is false when the ALTER TABLE that ends has
     /// cleared the virtual tables at its `OP_ParseSchema` already.
     /// `OP_ParseSchema` with P4 NULL reloaded database `i_db` (ALTER TABLE): C cleared its

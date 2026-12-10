@@ -217,13 +217,6 @@ impl FunctionRegistry {
         self.user_modified = false;
     }
 
-    /// Returns `true` if any user-defined scalar, aggregate, or window function has been
-    /// registered or unregistered after built-in extension initialization.
-    #[inline]
-    pub fn has_user_functions(&self) -> bool {
-        self.user_modified
-    }
-
     /// [`Self::register_scalar`] for a callback that is already shared. Not generic: a
     /// registration through it adds no instantiation of `register_scalar` to the binary
     /// (three more of those moved hot code of unrelated workloads — W01 / W08 +3 % cycles
