@@ -3111,7 +3111,6 @@ pub fn bootstrap_tester(
     // sourced, i.e. tester.tcl itself
     let tester_script = host.borrow().sqlite_test_dir.join("tester.tcl");
     interp.set_array_entry("cmdlinearg", "INFO_SCRIPT", tester_script.to_string_lossy().into_owned());
-    interp.set_array_entry("G", "savepoint6_iterations", "100".to_string());
 
     for &(cap, enabled) in PHASE1_CAPABILITY_TABLE {
         interp.set_array_entry(
@@ -14438,6 +14437,12 @@ pub fn sqlite_err_name(code: i32) -> &'static str {
         extended::SQLITE_CONSTRAINT_TRIGGER => "SQLITE_CONSTRAINT_TRIGGER",
         extended::SQLITE_NOTICE_RECOVER_WAL => "SQLITE_NOTICE_RECOVER_WAL",
         extended::SQLITE_NOTICE_RECOVER_ROLLBACK => "SQLITE_NOTICE_RECOVER_ROLLBACK",
+        // main.c sqlite3ErrName(): SQLITE_LOCKED_SHAREDCACHE, SQLITE_CONSTRAINT_FUNCTION,
+        // SQLITE_CONSTRAINT_VTAB, SQLITE_NOTICE_RBU
+        262 => "SQLITE_LOCKED_SHAREDCACHE",
+        1043 => "SQLITE_CONSTRAINT_FUNCTION",
+        2323 => "SQLITE_CONSTRAINT_VTAB",
+        795 => "SQLITE_NOTICE_RBU",
         // (SQLITE_WARNING | (1<<8))
         284 => "SQLITE_WARNING_AUTOINDEX",
         other => match other & 0xff {
