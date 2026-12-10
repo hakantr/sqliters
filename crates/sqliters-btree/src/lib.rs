@@ -2686,6 +2686,10 @@ impl BtShared {
             self.save_cursors_for_mutation(Some(max_root), None)?;
             self.relocate_page(max_root, PtrmapType::RootPage, 0, root_pgno, false)?;
             self.remap_open_cursor_roots(max_root, root_pgno);
+            // `btreeDropTable`: the page object went to `iTable` (`sqlite3PagerMovepage`) and
+            // `btreeGetPage(pBt, maxRootPgno)` reads the old number again, from the file,
+            // before `freePage2` (btree.c btreeDropTable).
+            self.pager.restore_stored_image(max_root)?;
             self.free_page(max_root)?;
             self.pager.header_mut()?.largest_root_btree_page = new_max;
             Ok(Some(RootPageMove {
