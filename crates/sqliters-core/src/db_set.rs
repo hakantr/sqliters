@@ -1493,6 +1493,13 @@ impl DatabaseSet {
         }
     }
 
+    /// The schema of `i_db` was read again (sqlite3Init): its in-memory cookie is the file's.
+    pub fn c_drop_cookie_ahead(&mut self, i_db: usize) {
+        if self.c_cookie_ahead == Some(i_db) {
+            self.c_cookie_ahead = None;
+        }
+    }
+
     /// The database whose in-memory schema cookie C has one ahead of the file, if any.
     pub const fn c_cookie_ahead(&self) -> Option<usize> {
         self.c_cookie_ahead

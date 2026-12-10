@@ -792,7 +792,9 @@ impl Host for CgenHost<'_> {
         // (a prepare that is lent the connection reads the rows itself, from the file; one that
         // only sees it takes the cookie of the catalog)
         let Source::Lent { inner, .. } = &self.src else { return None };
-        let inner = inner.borrow();
+        let mut inner = inner.borrow_mut();
+        // (the schema is read again: the in-memory cookie is the file's, C has no cookie ahead of it)
+        inner.db_set.c_drop_cookie_ahead(i_db);
         let bt = inner.db_set.slots().get(i_db)?.btree.as_ref()?;
         Some(bt.pager().header().schema_cookie as i32)
     }
