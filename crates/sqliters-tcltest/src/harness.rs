@@ -27,7 +27,7 @@ use sqliters_vfs::{
 use sqliters_vfs::shm::WalShmEvent;
 
 use crate::expr::{eval_expr, parse_tcl_bool, parse_tcl_float, parse_tcl_int, parse_tcl_int128};
-use crate::interp::{ScopedTclCommand, TclControl, TclInterp, TclResult, TclScalar};
+use crate::interp::{Rep, ScopedTclCommand, TclControl, TclInterp, TclResult, TclScalar};
 use crate::list::{format_list, fpnum_compare, md5_hex, parse_list};
 use crate::regex::{Regex, glob_match};
 
@@ -11476,15 +11476,17 @@ fn eval_tcl_scalar_typed(
     sql: Option<&mut dyn ScopedScalarSql>,
     reps: std::collections::HashMap<String, bool>,
     words: Option<(&[String], &[bool])>,
-) -> Option<(TclResult<String>, bool, std::collections::HashMap<String, bool>)> {
+) -> Option<(TclResult<String>, bool, std::collections::HashMap<String, bool>, Rep)> {
     let saved = with_active_interp(|interp| Some(interp.numeric_reps.replace(reps))).flatten();
     let res = eval_tcl_scalar(script, db_id, sql, words);
+    // (the object the script returned: tclSqlFunc looks at its typePtr)
+    let result_rep = with_active_interp(|interp| interp.last_result_rep).unwrap_or_default();
     let reps = with_active_interp(|interp| {
         let mine = interp.numeric_reps.take();
         interp.numeric_reps = saved.clone().flatten();
         mine
     }).flatten().unwrap_or_default();
-    res.map(|(r, b)| (r, b, reps))
+    res.map(|(r, b)| (r, b, reps, result_rep))
 }
 
 fn db_function_cmd(
@@ -11585,7 +11587,7 @@ fn db_function_cmd(
             format_list(&call_words)
         };
         let words = word_types.contains(&true).then_some((call_words.as_slice(), word_types.as_slice()));
-        let Some((eval_res, is_bytearray, reps)) = eval_tcl_scalar_typed(&call_line, db_id, sql, reps, words) else {
+        let Some((eval_res, is_bytearray, reps, result_rep)) = eval_tcl_scalar_typed(&call_line, db_id, sql, reps, words) else {
             return Err(SqliteError::new(
                 ErrorCode::Error,
                 "no active Tcl interpreter for SQL function",
@@ -11618,6 +11620,11 @@ fn db_function_cmd(
                     Some(false) => tcl_return_to_sqlite_value(s, "integer", false),
                     Some(true) => tcl_return_to_sqlite_value(s, "real", false),
                     None if shimmered.contains(s) => tcl_return_to_sqlite_value(s, "integer", false),
+                    // (tclsqlite.c:1108-1127: the result object's typePtr is int/wideInt/double)
+                    None if matches!(result_rep, Rep::Int | Rep::Infer) && parse_tcl_int(s.trim()).is_some() => {
+                        tcl_return_to_sqlite_value(s, "integer", false)
+                    }
+                    None if result_rep == Rep::Double => tcl_return_to_sqlite_value(s, "real", false),
                     None => Value::Text(s.to_owned()),
                 };
             }
