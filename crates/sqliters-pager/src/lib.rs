@@ -1819,7 +1819,23 @@ impl Pager {
     /// Approximate pager and page-cache usage, as in `sqlite3PagerMemUsed`.
     pub fn cache_memory_used(&self) -> u64 {
         let page_size = u64::from(self.page_size());
-        std::mem::size_of::<Self>() as u64 + page_size + self.cache.memory_used()
+        // `sqlite3MallocSize(pPager)` (pager.c:4953-4966) is the one allocation that holds the
+        // Pager, the PCache object, the main-file and two journal-file objects and the
+        // database, journal and WAL names. The port's counterparts are the `Pager` value
+        // itself (which has the cache object inline), the boxed file objects it owns right now
+        // and the capacity of the names it keeps. Nothing is counted for an object the pager
+        // does not hold (a closed journal, a temp database's names).
+        let file_bytes = [&self.file, &self.journal_file]
+            .into_iter()
+            .flatten()
+            .map(|f| std::mem::size_of_val::<dyn VfsFile>(&**f) as u64)
+            .sum::<u64>();
+        let name_bytes = [&self.db_path, &self.journal_path, &self.wal_path]
+            .into_iter()
+            .flatten()
+            .map(|p| p.capacity() as u64)
+            .sum::<u64>();
+        std::mem::size_of::<Self>() as u64 + file_bytes + name_bytes + page_size + self.cache.memory_used()
     }
 
     /// The cache serves the page size of the header (`sqlite3PagerSetPagesize` →
