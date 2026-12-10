@@ -467,6 +467,9 @@ pub struct Btree {
     id: u64,
     /// `Btree.inTrans` (0 none, 1 read, 2 write), kept for sharable handles.
     in_trans: u8,
+    /// `-Btree.iBDataVersion` (btree.c:4454): the commits of this handle, which
+    /// `sqlite3BtreeGetMeta(BTREE_DATA_VERSION)` leaves out of `pPager->iDataVersion`.
+    b_commits: u32,
 }
 
 static NEXT_HANDLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -474,13 +477,13 @@ static NEXT_HANDLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 impl Btree {
     /// A handle that owns its `BtShared` (`sqlite3BtreeOpen` without `p->sharable`).
     pub fn from_shared(shared: BtShared) -> Self {
-        Self { shared: Some(shared), slot: None, sharable: false, locked: false, want_to_lock: 0, closed: false, id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), in_trans: 0 }
+        Self { shared: Some(shared), slot: None, sharable: false, locked: false, want_to_lock: 0, closed: false, id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), in_trans: 0, b_commits: 0 }
     }
 
     /// A sharable handle on a registry entry (`p->sharable=1`, `p->pBt=pBt`, btree.c:2685-2824);
     /// it holds nothing until [`Self::enter`].
     pub fn attach(slot: Arc<SharedSlot>) -> Self {
-        Self { shared: None, slot: Some(slot), sharable: true, locked: false, want_to_lock: 0, closed: false, id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), in_trans: 0 }
+        Self { shared: None, slot: Some(slot), sharable: true, locked: false, want_to_lock: 0, closed: false, id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), in_trans: 0, b_commits: 0 }
     }
 
     /// The sharing part of `sqlite3BtreeOpen` (btree.c:2622-2824): looks for a `BtShared` on
@@ -746,6 +749,16 @@ impl Btree {
         }
     }
 
+    /// `sqlite3BtreeGetMeta(BTREE_DATA_VERSION)` (btree.c:10562): `pPager->iDataVersion +
+    /// p->iBDataVersion`. The pager of a shared cache counts the commits of every handle on it;
+    /// each handle leaves out its own.
+    pub fn data_version(&self) -> u32 {
+        if self.sharable {
+            return self.shared.as_ref().expect("Btree used without sqlite3BtreeEnter").pager().raw_data_version().wrapping_sub(self.b_commits);
+        }
+        self.shared.as_ref().expect("Btree used without sqlite3BtreeEnter").data_version()
+    }
+
     /// `sqlite3BtreeBeginTrans(p, 0)`.
     pub fn begin_read(&mut self) -> Result<()> {
         if !self.sharable {
@@ -831,6 +844,10 @@ impl Btree {
         if self.in_trans == 2 && self.shared_mut().sc_in_transaction == 2 {
             let others = self.shared_mut().sc_n_transaction > 1;
             result = self.shared_mut().commit_phase_two(retain_read || others, cleanup_benign);
+            if result.is_ok() {
+                // btree.c:4454 `p->iBDataVersion--`
+                self.b_commits = self.b_commits.wrapping_add(1);
+            }
             self.shared_mut().sc_in_transaction = 1;
         }
         self.sc_end_or_downgrade(retain_read);
