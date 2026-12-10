@@ -1615,3 +1615,17 @@ Dal `paylasim`, başlangıç `e19afd30`. Tasarım: `docs/tasarim/schema-tek.md` 
 1. Adlı dosya ATTACH'inde C'nin şema SELECT'i (adımlar/kilit): attach_func'ın okumasını VM okumasıyla değiştir (yuvayı önce bağla).
 2. Eski katalog (§15 tablosu): ad aramaları, çerez/`loaded` okuyucuları (önce `c_loaded` ile `schema.loaded` kurulma anlarını eşitle).
 3. enc-11.2 k11'de de düşüyor (C'de geçiyor): ayrı inceleme.
+
+# 45. tur (R96: ATTACH şema yüklemesi, enc-11.2, c_loaded)
+
+Dal `paylasim`, başlangıç `30ea9fbb`. Tasarım: `docs/tasarim/schema-tek.md` §17. Scratch `/home/hakan/github/sqliters/target/koord/r96/` (`run.sh tag liste`, `sum.sh`, `cmp.py`, `nl.sh`, ikililer `bin/{k13,a,e}`).
+
+## Yapılanlar
+- enc-11.2: `c_utf8_text` (harmanlama geri çağrılarında bozuk UTF-8, READ_UTF8). enc.test 116/116.
+- Y-72: ATTACH şemayı VM ile yükler (`init_attached_schema`), `z_file.is_empty()` ayrımı silindi.
+- `c_loaded`/`schema.loaded` eşitleme (lib.rs): R93'ün 8 dosyası (alter2, corrupt2, dbstatus2, e_uri, lock, schema3, shared, temptable) düzgün.
+
+## Kalan
+1. ioerr-5: ATTACH sonrası ilk deyimde ana şema yeniden okunuyor (§17 "Açık"): üreteç şema önbelleği kayboluyor.
+2. Eski katalog: bayrak okuyucuları hâlâ ikili (`c_loaded && schema.loaded`); `run_module_statement_once` `schema.loaded`. Ad aramaları vb. §15 tablosu.
+3. sharedA-2.4 (sqlthread spawn çocuk yorumlayıcısı): yapılmadı.
