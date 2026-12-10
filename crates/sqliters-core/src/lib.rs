@@ -8773,7 +8773,7 @@ fn select_schema_use_of(
     // still decide by the probe below until they are prepared the same way.)
     if matches!(
         stmt,
-        Stmt::Select(_) | Stmt::Explain { .. }
+        Stmt::Select(_) | Stmt::Explain { .. } | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
     ) && !inner.authorizer.is_some() && prepare_first
     {
         inner.c_schema_read_err = None;
