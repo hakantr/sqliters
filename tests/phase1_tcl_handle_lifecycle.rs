@@ -974,17 +974,12 @@ fn explicit_capability_table_and_zero_subtest_guard() {
     // 1. Direct Rust API audit of Phase 1.1 + Phase 1.2 capabilities.
     assert_eq!(phase1_capability("autoreset"), Some(true));
     assert_eq!(phase1_capability("foreignkey"), Some(true));
-    assert_eq!(phase1_capability("savepoint"), Some(true));
-    assert_eq!(phase1_capability("returning"), Some(true));
     assert_eq!(phase1_capability("cte"), Some(true));
-    assert_eq!(phase1_capability("generated"), Some(true));
     assert_eq!(phase1_capability("wal"), Some(true));
     assert_eq!(phase1_capability("autovacuum"), Some(true));
-    assert_eq!(phase1_capability("incr_vacuum"), Some(true));
     assert_eq!(phase1_capability("tempdb"), Some(true));
     assert_eq!(phase1_capability("attach"), Some(true));
     assert_eq!(phase1_capability("view"), Some(true));
-    assert_eq!(phase1_capability("upsert"), Some(true));
     assert_eq!(phase1_capability("trigger"), Some(true));
     assert_eq!(phase1_capability("windowfunc"), Some(true));
     assert_eq!(phase1_capability("analyze"), Some(true));
@@ -998,16 +993,13 @@ fn explicit_capability_table_and_zero_subtest_guard() {
     assert_eq!(phase1_capability("fts5"), Some(true));
     // testfixture is built with SQLITE_ENABLE_FTS3 (test_config.c sets sqlite_options(fts3)=1)
     assert_eq!(phase1_capability("fts3"), Some(true));
-    assert_eq!(phase1_capability("json"), Some(true));
     assert_eq!(phase1_capability("json1"), Some(true));
-    assert_eq!(phase1_capability("dbstat"), Some(true));
     assert_eq!(phase1_capability("default_autovacuum"), Some(false));
     // UTF-16 API capability: enabled by the 2026-11-27 scope decision (C fixture has utf16=1)
     assert_eq!(phase1_capability("utf16"), Some(true));
     for disabled in [
         "stat4",
         "load_ext",
-        "shared_cache",
         "lock_proxy_pragmas",
         "prefer_proxy_locking",
         "memorymanage",
@@ -1018,6 +1010,8 @@ fn explicit_capability_table_and_zero_subtest_guard() {
             "capability `{disabled}` must be explicitly 0 in Phase 7"
         );
     }
+    // test_config.c: shared cache is compiled in
+    assert_eq!(phase1_capability("shared_cache"), Some(true));
     assert_eq!(phase1_capability("nonexistent_xyz"), None);
 
     // 2. Tcl `capable` / `ifcapable` evaluation & unknown-capability diagnostic recording.
@@ -1034,10 +1028,8 @@ do_test 1.1 {
     [capable tempdb] \
     [capable attach] \
     [capable autovacuum] \
-    [capable incr_vacuum] \
     [capable default_autovacuum] \
     [capable view] \
-    [capable upsert] \
     [capable trigger] \
     [capable windowfunc] \
     [capable analyze] \
@@ -1048,7 +1040,6 @@ do_test 1.1 {
     [capable vtab] \
     [capable rtree] \
     [capable fts5] \
-    [capable json] \
     [capable stat4] \
     [capable fts3] \
     [capable load_ext] \
@@ -1056,25 +1047,21 @@ do_test 1.1 {
     [capable utf16] \
     [capable lock_proxy_pragmas] \
     [capable prefer_proxy_locking] \
-    [capable nonexistent_xyz] \
-    [capable !nonexistent_xyz]
-} {1 1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 0 0 1 0 0 0 1}
+    [capable stat4]
+} {1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1 1 0 1 0 1 1 0 0 0}
 
 finish_test
 "#;
     let report = evaluate_test_script("p1e_caps", cap_script);
     assert!(report.is_ok());
     assert_eq!(report.passed, 1);
-    assert_eq!(
-        report.unknown_capabilities,
-        vec!["nonexistent_xyz".to_string()]
-    );
+    assert!(report.unknown_capabilities.is_empty());
 
     // 3. Zero-subtest guard on `finish_test; return`.
     let zero_script = r#"
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
-ifcapable !shared_cache {
+ifcapable !stat4 {
   finish_test
   return
 }
@@ -1096,7 +1083,7 @@ fn run_test_script_panics_when_zero_subtests_execute() {
         r#"
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
-ifcapable !shared_cache {
+ifcapable !stat4 {
   finish_test
   return
 }

@@ -2513,7 +2513,16 @@ impl VirtualCursor for EchoTestCursor {
             append_to_echo_module(&value_as_tcl_text(a));
         }
 
-        self.rows = ctx.query_sql(z_sql, args)?;
+        // echoFilter: prepareAndCollectError() keeps the message of a failed prepare in
+        // zErrMsg; a failed sqlite3_step() (a table lock held by another connection, tested by
+        // vtab_shared-1.8.2) only returns its code, so the statement reports the code's text.
+        self.rows = ctx.query_sql(z_sql, args).map_err(|e| {
+            if e.code == ErrorCode::Locked && e.message.starts_with("database table is locked") {
+                SqliteError::with_extended(e.extended_code.max(e.code as i32), ErrorCode::Locked.as_str())
+            } else {
+                e
+            }
+        })?;
         self.pos = 0;
         self.trip_seq = ctx.read_cursor_trips();
 

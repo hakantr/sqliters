@@ -315,8 +315,10 @@ pub(crate) fn parse_sqlite_uri(
     let uri_params = query_opt.map(c_uri_param_list).unwrap_or_default();
 
     if mode_memory {
+        // (the name is the key of a shared in-memory database, btree.c:2640-2650)
+        let name = decode_uri_component(raw_file_path);
         return Ok(ParsedOpenTarget {
-            path: String::new(),
+            path: name,
             is_memory: true,
             is_private_temp: false,
             readonly: false,

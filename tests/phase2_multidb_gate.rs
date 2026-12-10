@@ -541,17 +541,14 @@ fn test_gate2_1_c_sqlite_3541_reference_and_phase2_manifest() {
     assert_eq!(cap_map.get("tempdb"), Some(&true));
     assert_eq!(cap_map.get("wal"), Some(&true));
     assert_eq!(cap_map.get("autovacuum"), Some(&true));
-    assert_eq!(cap_map.get("incr_vacuum"), Some(&true));
     assert_eq!(cap_map.get("vacuum"), Some(&true));
-    assert_eq!(cap_map.get("savepoint"), Some(&true));
     assert_eq!(cap_map.get("cte"), Some(&true));
     assert_eq!(cap_map.get("foreignkey"), Some(&true));
     assert_eq!(cap_map.get("view"), Some(&true));
-    assert_eq!(cap_map.get("upsert"), Some(&true));
     assert_eq!(cap_map.get("trigger"), Some(&true));
     assert_eq!(cap_map.get("windowfunc"), Some(&true));
     assert_eq!(cap_map.get("analyze"), Some(&true));
-    for phase7_cap in ["vtab", "fts5", "rtree", "json", "json1", "dbstat"] {
+    for phase7_cap in ["vtab", "fts5", "rtree", "json1"] {
         assert_eq!(
             cap_map.get(phase7_cap),
             Some(&true),

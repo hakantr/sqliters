@@ -3698,6 +3698,15 @@ pub(crate) fn halt_control(ctx: &mut ExecContext<'_>, vm: &mut Vdbe) {
         let mut host = WriteHost { ctx, encoding, control: true, sp_pos: 0 };
         vm.halt(&mut host);
     }
+    rollback_failed_control(ctx, read_only);
+}
+
+/// `sqlite3VdbeHalt` (vdbeaux.c:3409-3436) of a failed transaction-control statement that is the
+/// writer of an autocommit connection (`BEGIN IMMEDIATE`/`EXCLUSIVE`, `p->readOnly==0`): "else{
+/// sqlite3RollbackAll(db, SQLITE_OK); }". It also ends the transactions an earlier
+/// `OP_Transaction` of the same program began (tkt2854-1.20: the EXCLUSIVE flag of the
+/// shared-cache main database must not stay set when the attached database is locked).
+pub(crate) fn rollback_failed_control(ctx: &mut ExecContext<'_>, read_only: bool) {
     let auto_commit = !ctx.inner.explicit_tx && !ctx.inner.implicit_savepoint_tx;
     if !read_only && auto_commit && ctx.activity.other_writers == 0 && ctx.inner.db_set.any_in_write_transaction() {
         let had_write_tx = ctx.inner.db_set.any_in_write_transaction();
