@@ -128,6 +128,8 @@ struct CgenHost<'a> {
     explain_file_control: bool,
     /// set by [`Host::note_schema_loaded`]
     schema_loaded: std::cell::Cell<bool>,
+    /// set by [`Host::note_schema_read`]: `sqlite3ReadSchema()` was called by this prepare
+    schema_read: std::cell::Cell<bool>,
     /// set when [`Host::schema_rows`] had no rows read from the schema table to give
     rows_made_up: std::cell::Cell<bool>,
     /// `sqlite3InitCallback()` ran in this prepare (`db->mDbFlags |= DBFLAG_EncodingFixed`, prepare.c:104).
@@ -761,6 +763,19 @@ impl Host for CgenHost<'_> {
         self.schema_loaded.set(true);
     }
 
+    fn note_schema_read(&self) {
+        self.schema_read.set(true);
+    }
+
+    fn load_schema_cookie(&self, i_db: usize) -> Option<i32> {
+        // (a prepare that is lent the connection reads the rows itself, from the file; one that
+        // only sees it takes the cookie of the catalog)
+        let Source::Lent { inner, .. } = &self.src else { return None };
+        let inner = inner.borrow();
+        let bt = inner.db_set.slots().get(i_db)?.btree.as_ref()?;
+        Some(bt.pager().header().schema_cookie as i32)
+    }
+
     fn note_init_callback(&self) {
         self.callback_ran.set(true);
     }
@@ -817,9 +832,20 @@ impl Host for CgenHost<'_> {
             Source::Lent { inner, .. } => match kept {
                 Some(k) => Some(k),
                 // (prepare.c:392-410: the failing read is the load's result)
-                None => inner.borrow_mut().c_read_schema_rows(i_db, true).map_err(|e| {
-                    sqliters_codegen::build_tab::SchemaReadError { code: e.extended_code, message: e.message }
-                })?,
+                None => {
+                    let read = inner.borrow_mut().c_read_schema_rows(i_db, true).map_err(|e| {
+                        sqliters_codegen::build_tab::SchemaReadError { code: e.extended_code, message: e.message }
+                    })?;
+                    // (the one read of this load: the core's catalog is built from the same rows,
+                    // and they are not kept past the prepare)
+                    if let Some(rows) = &read
+                        && let Some(slot) = inner.borrow_mut().db_set.slots_mut().get_mut(i_db)
+                    {
+                        slot.c_store_schema_rows(rows.clone());
+                        slot.c_schema_rows_used.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    read
+                }
             },
             Source::Refs { .. } => kept,
         };
@@ -1104,6 +1130,8 @@ pub(crate) fn take_c_rowest_clamped() -> Vec<(usize, String)> {
 thread_local! {
     /// [`c_prepare_quiet`] is running: no verification dumps.
     static C_QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the last finished prepare called `sqlite3ReadSchema()` (see [`take_c_read_requested`]).
+    static C_READ_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The prepare is the one whose program runs: sqlite3Pragma's file control
     /// (SQLITE_FCNTL_PRAGMA) belongs to it.
     static C_FILE_CONTROL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1211,6 +1239,30 @@ pub(crate) struct SelectSchemaUse {
     pub btree_mask: Option<u32>,
     pub is_reader: Option<bool>,
     pub var_rep: Vec<u8>,
+    /// The result of C's prepare of the statement, when the decisions above come from it (the
+    /// statement is prepared once: the program is the statement's).
+    pub prepared: std::cell::RefCell<Option<PrepareResult>>,
+    /// C's `sqlite3Init()` ran in that prepare.
+    pub schema_loaded: bool,
+}
+
+/// C's prepare of a plain SELECT, the first thing a prepare does (sqlite3Prepare ->
+/// sqlite3RunParser, prepare.c:741-840): the schema is read where `sqlite3ReadSchema()` is
+/// called (`reads_schema`), the program and its Btree use are the statement's.
+pub(crate) fn select_prepare(inner: &mut ConnectionInner, sql: &str, bound: Option<&[Value]>) -> SelectSchemaUse {
+    let _ = take_c_read_requested();
+    let (result, _, schema_loaded) = match bound {
+        Some(values) => c_prepare_bound(inner, sql, values),
+        None => c_prepare(inner, sql),
+    };
+    let reads_schema = take_c_read_requested();
+    let (btree_mask, is_reader, var_rep) = match &result {
+        PrepareResult::Program(p) => (Some(p.btree_mask), Some(p.b_is_reader), p.var_rep.clone()),
+        _ => (None, None, Vec::new()),
+    };
+    SelectSchemaUse {
+        reads_schema, btree_mask, is_reader, var_rep, prepared: std::cell::RefCell::new(Some(result)), schema_loaded,
+    }
 }
 
 pub(crate) fn select_schema_use(inner: &ConnectionInner, sql: &str) -> Option<SelectSchemaUse> {
@@ -1221,12 +1273,16 @@ pub(crate) fn select_schema_use(inner: &ConnectionInner, sql: &str) -> Option<Se
             btree_mask: Some(p.btree_mask),
             is_reader: Some(p.b_is_reader),
             var_rep: p.var_rep.clone(),
+            prepared: Default::default(),
+            schema_loaded: false,
         }),
         PrepareResult::Error { .. } => Some(SelectSchemaUse {
             reads_schema,
             btree_mask: None,
             is_reader: None,
             var_rep: Vec::new(),
+            prepared: Default::default(),
+            schema_loaded: false,
         }),
         PrepareResult::Unsupported(_) => None,
     }
@@ -1371,6 +1427,7 @@ pub(crate) fn prepare_nested(
         default_locking_mode: 0,
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
+        schema_read: std::cell::Cell::new(false),
         rows_made_up: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: false,
@@ -1419,6 +1476,7 @@ pub(crate) fn run_alter_function(
         default_locking_mode: 0,
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
+        schema_read: std::cell::Cell::new(false),
         rows_made_up: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: false,
@@ -1526,6 +1584,7 @@ pub(crate) fn run_init_check(
         default_locking_mode: 0,
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
+        schema_read: std::cell::Cell::new(false),
         rows_made_up: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: true,
@@ -1568,6 +1627,7 @@ pub(crate) fn c_apply_schema_event(
             default_locking_mode: 0,
             explain_file_control: false,
             schema_loaded: std::cell::Cell::new(false),
+            schema_read: std::cell::Cell::new(false),
             rows_made_up: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
             suppress_vtab_callbacks: false,
@@ -1661,6 +1721,7 @@ fn c_prepare_impl(
         explain_file_control: (is_explain(sql) && !C_QUIET.with(std::cell::Cell::get))
             || C_FILE_CONTROL.with(std::cell::Cell::get),
         schema_loaded: std::cell::Cell::new(false),
+        schema_read: std::cell::Cell::new(false),
         rows_made_up: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks,
@@ -1731,7 +1792,14 @@ fn c_prepare_impl(
     if let Some(e) = host.authorizer_panic() {
         r = PrepareResult::Error { code: e.extended_code, message: e.message, offset: -1 };
     }
+    C_READ_REQUESTED.with(|c| c.set(host.schema_read.get()));
     (r, tail, host.schema_loaded.get())
+}
+
+/// Whether the prepare that finished last on this thread called `sqlite3ReadSchema()`
+/// (prepare.c:504-520): the statement reads the schema, loaded already or not.
+pub(crate) fn take_c_read_requested() -> bool {
+    C_READ_REQUESTED.with(|c| c.replace(false))
 }
 
 
@@ -1763,6 +1831,7 @@ pub(crate) fn prepare_nested_pragma_program_with(
         default_locking_mode: i64::from(ctx.inner.default_locking_mode == sqliters_pager::LockingMode::Exclusive),
         explain_file_control: false,
         schema_loaded: std::cell::Cell::new(false),
+        schema_read: std::cell::Cell::new(false),
         rows_made_up: std::cell::Cell::new(false),
         callback_ran: std::cell::Cell::new(false),
         suppress_vtab_callbacks: !connect_vtabs,
@@ -2077,6 +2146,11 @@ pub(crate) fn c_explain(inner: &mut ConnectionInner, sql: &str) -> CExplain {
 /// The third value: C's `sqlite3Init()` loaded the schemas during this prepare.
 pub(crate) fn c_explain_tail(inner: &mut ConnectionInner, sql: &str) -> (CExplain, usize, bool) {
     let (r, tail, loaded) = c_prepare(inner, sql);
+    (explain_of_result(r, sql), tail, loaded)
+}
+
+/// The outcome of C's prepare of an `EXPLAIN` statement as [`CExplain`].
+pub(crate) fn explain_of_result(r: PrepareResult, sql: &str) -> CExplain {
     if trace_on() {
         let first: String = sql.chars().take(200).map(|c| if c == '\n' { ' ' } else { c }).collect();
         match &r {
@@ -2090,7 +2164,7 @@ pub(crate) fn c_explain_tail(inner: &mut ConnectionInner, sql: &str) -> (CExplai
         PrepareResult::Error { code, message, offset } => CExplain::Error { code, message, offset },
         PrepareResult::Unsupported(why) => CExplain::Unsupported(why),
     };
-    (r, tail, loaded)
+    r
 }
 
 /// CREATE [TEMP] TABLE can load the schema in the name reduction, before the

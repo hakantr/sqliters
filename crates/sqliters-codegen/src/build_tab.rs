@@ -2370,6 +2370,12 @@ fn init_one(p: &mut Parse, i_db: usize) {
             }
         }
     };
+    // prepare.c:322-330 "sqlite3BtreeGetMeta(pDb->pBt, BTREE_SCHEMA_VERSION, ...)", 428
+    // "pDb->pSchema->schema_cookie = meta[BTREE_SCHEMA_VERSION-1]": the cookie of the file the
+    // rows were read from is the loaded schema's
+    if let Some(cookie) = host.load_schema_cookie(i_db) {
+        p.db.a_db[i_db].schema_cookie = cookie;
+    }
     p.init_load_err = None;
     for row in rows {
         // "db->mDbFlags |= DBFLAG_EncodingFixed;" (prepare.c:104): the schema table's own row
