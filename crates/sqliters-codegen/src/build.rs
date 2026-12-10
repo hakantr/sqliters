@@ -231,11 +231,23 @@ pub fn sqlite3_code_verify_schema(p: &mut Parse, i_db: i32) {
 /// `sqlite3OpenTempDatabase(pParse)`: make sure the TEMP database is open and available for
 /// use. C opens the btree while the statement is prepared (not under EXPLAIN; a nested parse
 /// clears `explain`); the core is told so that it opens its temp database as well.
-pub fn sqlite3_open_temp_database(p: &mut Parse) {
+///
+/// build.c:5482-5504: when `sqlite3BtreeOpen()` fails (always an allocation: the assert says
+/// `rc==SQLITE_NOMEM`) C calls `sqlite3OomFault(db)` and returns 1; `aDb[1].pBt` stays unset
+/// and the prepare ends with `SQLITE_NOMEM` (prepare.c: `if( db->mallocFailed ) rc = NOMEM`).
+pub fn sqlite3_open_temp_database(p: &mut Parse) -> i32 {
     if p.db.a_db.len() > 1 && !p.db.a_db[1].has_bt && p.explain == 0 && !p.is_nested_trigger {
+        let rc = p.db.host.note_temp_opened();
+        if rc != SQLITE_OK {
+            // sqlite3OomFault(db)
+            p.n_err += 1;
+            p.z_err_msg = Some("out of memory".to_owned());
+            p.rc = rc;
+            return 1;
+        }
         p.db.a_db[1].has_bt = true;
-        p.db.host.note_temp_opened();
     }
+    0
 }
 
 /// `sqlite3BeginWriteOperation(pParse, setStatement, iDb)`: generate VDBE code that prepares

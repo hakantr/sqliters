@@ -813,7 +813,7 @@ impl Host for CgenHost<'_> {
         self.callback_ran.set(true);
     }
 
-    fn note_temp_opened(&self) {
+    fn note_temp_opened(&self) -> i32 {
         C_TEMP_OPENED.with(|c| c.set(true));
         // (sqlite3OpenTempDatabase() opens the Btree at once: what the generator reads of TEMP
         // after it sees it. A prepare that only sees the connection leaves it to the caller.)
@@ -823,9 +823,13 @@ impl Host for CgenHost<'_> {
             let mut inner = inner.borrow_mut();
             if !inner.db_set.is_temp_open() {
                 let (encoding, writable_schema) = (inner.effective_encoding(), inner.writable_schema);
-                let _ = inner.db_set.ensure_temp_open(encoding, writable_schema);
+                if let Err(e) = inner.db_set.ensure_temp_open(encoding, writable_schema) {
+                    C_TEMP_OPENED.with(|c| c.set(false));
+                    return e.extended_code;
+                }
             }
         }
+        0
     }
 
     fn deleted_user_arities(&self, name: &str) -> Vec<i16> {

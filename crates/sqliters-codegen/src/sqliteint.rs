@@ -1321,8 +1321,9 @@ pub trait Host {
     /// `ENC(db)` while the encoding is not fixed yet; `None`: it stays.
     fn load_text_encoding(&self, _i_db: usize) -> Option<u8> { None }
     /// `sqlite3OpenTempDatabase()` opened the temp database (`db->aDb[1].pBt`) while the
-    /// statement was prepared: C's connection has it open from now on.
-    fn note_temp_opened(&self) {}
+    /// statement was prepared: C's connection has it open from now on. Returns the result code
+    /// of `sqlite3BtreeOpen()` (btree.c), `SQLITE_OK` when it opened.
+    fn note_temp_opened(&self) -> i32 { 0 }
     /// The history of C's `Schema.tblHash` of database `i_db` since its last load when it is
     /// not a fresh load of the current objects (see `DbSlot::c_tbl_hash` of the core): the
     /// names of that load in rowid order, then the names inserted (`true`) and removed.
