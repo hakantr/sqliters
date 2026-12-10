@@ -2909,6 +2909,29 @@ pub fn take_sort_count() -> i64 {
 }
 
 thread_local! {
+    /// testfixture's `sqlite3_max_blobsize` (vdbe.c:90, SQLITE_TEST) since the harness last took it.
+    static MAX_BLOBSIZE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// `UPDATE_MAX_BLOBSIZE(p)` (vdbe.c:91-95): the size of the largest MEM_Str or MEM_Blob
+/// a VDBE opcode has produced.
+#[inline]
+pub(crate) fn note_max_blobsize(m: &crate::vdbemem::Mem) {
+    if m.flags & (crate::vdbemem::MEM_STR | crate::vdbemem::MEM_BLOB) != 0 {
+        MAX_BLOBSIZE.with(|c| {
+            if m.z.len() as i64 > i64::from(c.get()) {
+                c.set(m.z.len().min(i32::MAX as usize) as i32);
+            }
+        });
+    }
+}
+
+/// The largest size noted since the last call (0 when none).
+pub fn take_max_blobsize() -> i32 {
+    MAX_BLOBSIZE.with(|c| c.replace(0))
+}
+
+thread_local! {
     /// testfixture's `sqlite3_interrupt_count` (vdbe.c, SQLITE_TEST): when it is above 0 every
     /// opcode the machine runs takes one off, and the one that takes it to 0 interrupts the
     /// connection.

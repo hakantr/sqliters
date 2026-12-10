@@ -15,7 +15,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use sqliters_syntax::QualifiedName;
 use sqliters_types::{DatabaseId, ErrorCode, Pgno, Result, SqliteError};
 use sqliters_vdbe::opcodes::{
     OP_Column, OP_Halt, OP_Init, OP_NotExists, OP_OpenRead, OP_OpenWrite, OP_ResultRow, OP_TableLock,
@@ -24,7 +23,6 @@ use sqliters_vdbe::opcodes::{
 use sqliters_vdbe::vdbe::Vdbe;
 use sqliters_vdbe::vdbeaux::{P4, Program, VdbeOp};
 
-use crate::db_set::ResolvedRelation;
 use crate::exec_ctx::ExecContext;
 
 /// `SQLITE_MAX_SCHEMA_RETRY`
@@ -87,38 +85,16 @@ fn locate(
     if ctx.inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded) {
         ctx.inner.ensure_schemas_loaded_for_blob(false)?;
     }
-    // sqlite3LocateTable(): "no such table: db.tbl", a view, a virtual table
-    let qname = QualifiedName::qualified(db_name.to_owned(), table.to_owned());
-    let (db_id, tbl) = match ctx.inner.db_set.find_relation_in_set(&qname)? {
-        Some((_, ResolvedRelation::View(_))) => {
-            return Err(SqliteError::new(ErrorCode::Error, format!("cannot open view: {table}")));
-        }
-        Some((id, ResolvedRelation::Table(t))) => (id, *t),
-        None => {
-            return Err(SqliteError::new(ErrorCode::Error, format!("no such table: {db_name}.{table}")));
-        }
-    };
-    if tbl.raw_sql.trim_start().to_ascii_uppercase().starts_with("CREATE VIRTUAL TABLE") {
-        return Err(SqliteError::new(ErrorCode::Error, format!("cannot open virtual table: {table}")));
-    }
-    // (vdbeblob.c:167) !HasRowid(pTab)
-    if tbl.without_rowid {
-        return Err(SqliteError::new(ErrorCode::Error, format!("cannot open table without rowid: {table}")));
-    }
-    // (vdbeblob.c:171) TF_HasGenerated
-    if tbl.columns.iter().any(|c| c.generated.is_some()) {
-        return Err(SqliteError::new(
-            ErrorCode::Error,
-            format!("cannot open table with generated columns: {table}"),
-        ));
-    }
-    let Some((col_idx, col)) = tbl.find_column(column) else {
-        return Err(SqliteError::new(ErrorCode::Error, format!("no such column: \"{column}\"")));
-    };
+    // sqlite3LocateTable() and the checks on the table and column (vdbeblob.c:162-273), through
+    // the generator's own schema objects; sqlite3OpenTempDatabase() for a TEMP table
+    let located = crate::cgen::c_generator_scope(ctx.inner, |db| {
+        sqliters_codegen::vdbeblob::sqlite3_blob_open_locate(db, Some(db_name), table, column, write)
+    });
+    let target = located.map_err(|msg| SqliteError::new(ErrorCode::Error, msg))?;
+    let db_id = DatabaseId(target.i_db);
     if write {
         // vdbeblob.c:211-248: OP_Transaction fails a write on a read-only database, the
-        // catalog needs writable_schema, a column of a foreign key or an index cannot be
-        // written (the key would not follow)
+        // catalog needs writable_schema
         let is_slot_readonly = ctx
             .inner.db_set
             .slot(db_id)
@@ -127,47 +103,20 @@ fn locate(
         if (ctx.is_connection_readonly && db_id != DatabaseId::TEMP) || is_slot_readonly {
             return Err(SqliteError::new(ErrorCode::ReadOnly, "attempt to write a readonly database"));
         }
-        if crate::DatabaseSet::is_catalog_table_in_db(db_id, &tbl.name) && !ctx.inner.writable_schema {
-            return Err(SqliteError::new(ErrorCode::Error, format!("table {} may not be modified", tbl.name)));
+        if crate::DatabaseSet::is_catalog_table_in_db(db_id, &target.z_name) && !ctx.inner.writable_schema {
+            return Err(SqliteError::new(ErrorCode::Error, format!("table {} may not be modified", target.z_name)));
         }
-        let mut z_fault: Option<&'static str> = None;
-        if ctx.inner.foreign_keys
-            && tbl.foreign_keys.iter().any(|fk| {
-                fk.from_cols.contains(&col_idx)
-                    || fk.from_col_names.iter().any(|fc| fc.eq_ignore_ascii_case(&col.name))
-            })
-        {
-            z_fault = Some("foreign key");
-        }
-        let indexed = ctx.inner.db_set.slot(db_id).is_some_and(|slot| {
-            slot.schema
-                .indexes_for_table(&tbl.name)
-                .iter()
-                .any(|idx| idx.columns.iter().any(|ic| ic.col_idx == Some(col_idx) || ic.expr.is_some()))
-        });
-        if indexed {
-            z_fault = Some("indexed");
-        }
-        if let Some(fault) = z_fault {
-            return Err(SqliteError::new(ErrorCode::Error, format!("cannot open {fault} column for writing")));
-        }
-    }
-    // sqlite3OpenTempDatabase() for a TEMP table
-    if db_id == DatabaseId::TEMP && !ctx.inner.db_set.is_temp_open() {
-        let enc = ctx.encoding();
-        let ws = ctx.inner.writable_schema;
-        ctx.inner.db_set.ensure_temp_open(enc, ws)?;
     }
     let slot = ctx.inner.db_set.slot(db_id).ok_or_else(|| SqliteError::misuse("database slot closed"))?;
-    let root_pgno = if crate::DatabaseSet::is_catalog_table_in_db(db_id, &tbl.name) { 1 } else { tbl.root_pgno };
+    let root_pgno = if crate::DatabaseSet::is_catalog_table_in_db(db_id, &target.z_name) { 1 } else { target.tnum };
     Ok(BlobTarget {
         db_id,
         root_pgno,
-        col_idx,
-        n_col: tbl.columns.len(),
+        col_idx: target.i_col,
+        n_col: target.n_col,
         cookie: slot.schema.schema_cookie,
         generation: slot.c_generation,
-        table: tbl.name.clone(),
+        table: target.z_name.clone(),
     })
 }
 

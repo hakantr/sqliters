@@ -320,61 +320,6 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
-    /// The fields of C's `Table` the pre-update functions read (`sqlite3_preupdate_old/new`),
-    /// for the statements that do not come from the code generator (incrblob writes).
-    pub fn preupdate_table(&self) -> sqliters_types::PreUpdateTable {
-        let virt = |c: &ColumnSchema| matches!(c.generated, Some((_, false)));
-        let n_nv = self.columns.iter().filter(|c| !virt(c)).count() as i32;
-        let (mut n, mut storage) = (0, Vec::with_capacity(self.columns.len()));
-        for (i, c) in self.columns.iter().enumerate() {
-            // sqlite3TableColumnToStorage(): virtual columns are stored after the others
-            if virt(c) {
-                storage.push(n_nv + i as i32 - n);
-            } else {
-                storage.push(n);
-                n += 1;
-            }
-        }
-        let pk_cols = self.without_rowid.then(|| {
-            self.without_rowid_pk_cols
-                .iter()
-                .filter_map(|c| c.col_idx.map(|i| i as i32))
-                .chain(self.without_rowid_extra_cols.iter().map(|&i| i as i32))
-                .collect()
-        });
-        sqliters_types::PreUpdateTable {
-            n_col: self.columns.len() as i32,
-            i_pkey: self.rowid_alias_col.map_or(-1, |i| i as i32),
-            affinity: self
-                .columns
-                .iter()
-                .map(|c| match c.affinity {
-                    TypeAffinity::Blob => b'A',
-                    TypeAffinity::Text => b'B',
-                    TypeAffinity::Numeric => b'C',
-                    TypeAffinity::Integer => b'D',
-                    TypeAffinity::Real => b'E',
-                })
-                .collect(),
-            storage,
-            pk_cols,
-            defaults: self
-                .columns
-                .iter()
-                .map(|c| {
-                    c.default_expr.as_ref().map(|e| match e {
-                        Expr::Null => Some(Value::Null),
-                        Expr::Integer(i) => Some(Value::Integer(*i)),
-                        Expr::Float(f) => Some(Value::real(*f)),
-                        Expr::String(s) => Some(Value::Text(s.clone())),
-                        Expr::Blob(b) => Some(Value::Blob(b.clone())),
-                        _ => None,
-                    })
-                })
-                .collect(),
-        }
-    }
-
     /// Built-in descriptor for `sqlite_schema` / `sqlite_master` stored on root page 1.
     pub fn sqlite_schema_table() -> Self {
         let mk_col = |name: &str, ty: &str, aff: TypeAffinity| ColumnSchema {

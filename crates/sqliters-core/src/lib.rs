@@ -878,7 +878,7 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
     fn table_column_metadata(&mut self, db: Option<&str>, table: &str, column: Option<&str>) -> Result<ColumnMetadata> {
         self.inner.ensure_usable()?;
         self.inner.ensure_schemas_loaded_for_prepare(false)?;
-        table_column_metadata_in(&self.inner.db_set, self.inner.runtime.effective_length_limit(), db, table, column)
+        table_column_metadata_in(self.inner, db, table, column)
     }
 
     fn blob_open(&mut self, db: &str, table: &str, column: &str, rowid: i64, rw: bool) -> Result<Blob> {
@@ -3873,6 +3873,10 @@ impl ConnectionInner {
         }
         if schema_changed {
             self.schema_changed_in_tx = false;
+            // main.c:1548-1550 sqlite3RollbackAll: "if( schemaChange ){
+            // sqlite3ExpirePreparedStatements(db, 0); sqlite3ResetAllSchemasOfConnection(db); }";
+            // the statements that run on (vdbe.c:4584 OP_OpenRead) then abort with ABORT_ROLLBACK
+            self.db_set.c_expire_all();
             self.restore_schemas_snapshot(&snap.schemas_before);
             for slot in self.db_set.slots_mut() {
                 if let Some(ref mut bt) = slot.btree
@@ -4435,20 +4439,29 @@ pub struct ColumnMetadata {
     pub autoincrement: bool,
 }
 
-/// The lookup of `sqlite3_table_column_metadata()` (`Connection::table_column_metadata`) in
-/// the schemas of `db_set`, which must be loaded.
+/// `sqlite3_table_column_metadata()` (main.c:4086): the schema lookup is the generator's
+/// ([`sqliters_codegen::mainapi`]); `inner`'s schemas are read first if need be.
 pub(crate) fn table_column_metadata_in(
-    db_set: &crate::db_set::DatabaseSet,
-    length_limit: i32,
+    inner: &mut ConnectionInner,
     db_name: Option<&str>,
     table: &str,
     column: Option<&str>,
 ) -> Result<ColumnMetadata> {
-    // main.c:4187: sqlite3MPrintf(db, "no such table column: %s.%s", ...) is bounded by
-    // aLimit[SQLITE_LIMIT_LENGTH]; TOOBIG leaves zErrMsg NULL and sqlite3ErrorWithMsg(db, rc, 0)
-    // then reports sqlite3ErrStr(rc).
-    let missing = || {
-        SqliteError::new(
+    use sqliters_codegen::mainapi::{TableColumnMetadataError, sqlite3_table_column_metadata};
+    let length_limit = inner.runtime.effective_length_limit();
+    match crate::cgen::c_generator_scope(inner, |db| sqlite3_table_column_metadata(db, db_name, table, column)) {
+        Ok(m) => Ok(ColumnMetadata {
+            data_type: m.data_type,
+            collation: m.coll_seq,
+            not_null: m.not_null,
+            primary_key: m.primary_key,
+            autoincrement: m.autoinc,
+        }),
+        Err(TableColumnMetadataError::Init(msg)) => Err(SqliteError::new(ErrorCode::Error, msg)),
+        // main.c:4187: sqlite3MPrintf(db, "no such table column: %s.%s", ...) is bounded by
+        // aLimit[SQLITE_LIMIT_LENGTH]; TOOBIG leaves zErrMsg NULL and sqlite3ErrorWithMsg(db, rc, 0)
+        // then reports sqlite3ErrStr(rc).
+        Err(TableColumnMetadataError::NoSuchTableColumn) => Err(SqliteError::new(
             ErrorCode::Error,
             sqliters_vdbe::printf::db_message(
                 b"no such table column: %s.%s",
@@ -4456,49 +4469,8 @@ pub(crate) fn table_column_metadata_in(
                 length_limit,
                 ErrorCode::Error,
             ),
-        )
-    };
-    let qn = QualifiedName { schema: db_name.map(str::to_owned), name: table.to_owned() };
-    let Some((_, crate::db_set::ResolvedRelation::Table(tbl))) =
-        db_set.find_relation_in_set(&qn).ok().flatten()
-    else {
-        return Err(missing());
-    };
-    let mut meta = ColumnMetadata {
-        data_type: None,
-        collation: "BINARY".to_owned(),
-        not_null: false,
-        primary_key: false,
-        autoincrement: false,
-    };
-    let Some(column) = column else {
-        return Ok(meta);
-    };
-    let idx = match tbl.find_column(column) {
-        Some((i, _)) => Some(i),
-        None if !tbl.without_rowid
-            && ["rowid", "_rowid_", "oid"].iter().any(|r| r.eq_ignore_ascii_case(column)) =>
-        {
-            tbl.rowid_alias_col
-        }
-        None => return Err(missing()),
-    };
-    match idx.and_then(|i| tbl.columns.get(i).map(|c| (i, c))) {
-        Some((i, col)) => {
-            meta.data_type = (!col.type_name.is_empty()).then(|| col.type_name.clone());
-            if let Some(ref c) = col.collation_spelling {
-                meta.collation.clone_from(c);
-            }
-            meta.not_null = col.not_null.is_some() || (tbl.without_rowid && col.is_primary_key);
-            meta.primary_key = col.is_primary_key || col.pk_order > 0;
-            meta.autoincrement = tbl.rowid_alias_col == Some(i) && tbl.autoincrement;
-        }
-        None => {
-            meta.data_type = Some("INTEGER".to_owned());
-            meta.primary_key = true;
-        }
+        )),
     }
-    Ok(meta)
 }
 
 /// SQLite database connection facade (`sqlite3*` in `sqlite.h.in`).
@@ -6023,6 +5995,24 @@ impl Connection {
             .map(|btree| btree.pager_mut().set_cache_size(n_cache)))
     }
 
+    /// test3.c btree_cursor / btree_first / btree_insert ... on a b-tree obtained with
+    /// `btree_from_db`: runs `f` on the b-tree of a schema instance (`None` when it has none).
+    #[doc(hidden)]
+    #[cfg(feature = "test-diagnostics")]
+    pub fn test_with_btree<R>(
+        &self,
+        instance: SchemaInstanceId,
+        f: impl FnOnce(&mut Btree) -> R,
+    ) -> Result<Option<R>> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        Ok(inner.db_set.slots_mut().iter_mut()
+            .find(|slot| slot.schema_instance_id == instance)
+            .and_then(|slot| slot.btree.as_mut())
+            .map(f))
+    }
+
     /// `sqlite3_test_control(SQLITE_TESTCTRL_GETOPT)`: the mask of the optimizations that
     /// `SQLITE_TESTCTRL_OPTIMIZATIONS` disabled (`db->dbOptFlags`).
     pub fn test_optimization_mask(&self) -> Result<u64> {
@@ -6244,7 +6234,7 @@ impl Connection {
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.ensure_schemas_loaded_for_prepare(false)?;
-        table_column_metadata_in(&inner.db_set, inner.runtime.effective_length_limit(), db_name, table, column)
+        table_column_metadata_in(inner, db_name, table, column)
     }
 
     /// `sqlite3_txn_state(db, zSchema)`: 0 (SQLITE_TXN_NONE), 1 (READ) or 2 (WRITE) for the
@@ -12017,8 +12007,16 @@ impl Statement {
 
     /// `sqlite3_stmt_status(pStmt, op, resetFlg)`: the statement's `Vdbe.aCounter[op]`
     /// (FULLSCAN_STEP 1 ... FILTER_HIT 8), cleared after it is read when `reset` is set.
-    /// SQLITE_STMTSTATUS_MEMUSED (99) and unknown ops report 0.
+    /// SQLITE_STMTSTATUS_MEMUSED (99) is the bytes the statement's program and registers occupy
+    /// (vdbeapi.c:2233-2243 counts what `sqlite3VdbeDelete()` frees); unknown ops report 0.
     pub fn stmt_status(&mut self, op: i32, reset: bool) -> i32 {
+        if op == 99 {
+            let used = match self.c_machine_vm.as_ref() {
+                Some(vm) => vm.memory_used(),
+                None => self.c_machine.as_ref().or(self.c_machine_write.as_ref()).map_or(0, |p| p.memory_used()),
+            };
+            return i32::try_from(used).unwrap_or(i32::MAX);
+        }
         let Some(idx) = usize::try_from(op).ok().filter(|i| (1..=8).contains(i)) else {
             return 0;
         };
@@ -12780,6 +12778,19 @@ impl Statement {
     }
 
     fn reprepare_in_open_tx(&mut self, inner: &mut ConnectionInner) -> Result<()> {
+        // sqlite3Reprepare() is a sqlite3Prepare(): the generator's sqlite3_log calls of its one
+        // pass are written (where.c constructAutomaticIndex, SQLITE_WARNING_AUTOINDEX)
+        #[cfg(feature = "test-diagnostics")]
+        let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
+        let res = self.reprepare_in_open_tx_logged(inner);
+        #[cfg(feature = "test-diagnostics")]
+        if capture {
+            sqliters_types::test_diagnostics::end_codegen_log_capture();
+        }
+        res
+    }
+
+    fn reprepare_in_open_tx_logged(&mut self, inner: &mut ConnectionInner) -> Result<()> {
         inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();

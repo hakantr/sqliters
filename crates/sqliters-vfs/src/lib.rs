@@ -3253,13 +3253,13 @@ impl VfsFile for OsFile {
                 return Ok(());
             }
 
-            // Acquire PENDING_BYTE when entering SHARED or upgrading SHARED/RESERVED -> EXCLUSIVE
-            // (`unixLock` in `sqlite/src/os_unix.c:1975-1991` acquires `PENDING_BYTE` and sets
-            // `PENDING_LOCK` BEFORE checking `nShared > 1` at `os_unix.c:2030` so new readers are
-            // blocked while existing in-process readers drain).
+            // PENDING_BYTE is taken when entering SHARED and when upgrading RESERVED -> EXCLUSIVE
+            // (`unixLock`, os_unix.c:1972-1991: `eFileLock==SHARED_LOCK || (eFileLock==
+            // EXCLUSIVE_LOCK && pFile->eFileLock==RESERVED_LOCK)`). A direct SHARED -> EXCLUSIVE
+            // request takes no PENDING, so `nShared>1` (os_unix.c:2030) leaves the file lock level
+            // unchanged (pendingrace-1.3).
             if level == LockLevel::Shared
-                || (level == LockLevel::Exclusive
-                    && (*file_lock == LockLevel::Shared || *file_lock == LockLevel::Reserved))
+                || (level == LockLevel::Exclusive && *file_lock == LockLevel::Reserved)
             {
                 let l_type = if level == LockLevel::Shared {
                     sys::unix::F_RDLCK

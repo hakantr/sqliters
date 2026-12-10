@@ -2936,7 +2936,17 @@ impl Wal {
         sync_flags: Option<SyncFlags>,
         persist_wal: bool,
     ) -> Result<()> {
-        self.close_inner(db_file, sync_flags, persist_wal, WalClosePurpose::Internal)
+        self.close_inner(db_file, sync_flags, persist_wal, WalClosePurpose::Internal, None)
+    }
+
+    pub(super) fn close_interruptible(
+        self,
+        db_file: &dyn VfsFile,
+        sync_flags: Option<SyncFlags>,
+        persist_wal: bool,
+        interrupt_flag: Option<&AtomicBool>,
+    ) -> Result<()> {
+        self.close_inner(db_file, sync_flags, persist_wal, WalClosePurpose::Internal, interrupt_flag)
     }
 
     pub(super) fn close_for_mode_switch(
@@ -2944,7 +2954,7 @@ impl Wal {
         db_file: &dyn VfsFile,
         sync_flags: Option<SyncFlags>,
     ) -> Result<()> {
-        self.close_inner(db_file, sync_flags, false, WalClosePurpose::SqlModeSwitch)
+        self.close_inner(db_file, sync_flags, false, WalClosePurpose::SqlModeSwitch, None)
     }
 
     pub(super) fn close_for_database(
@@ -2953,8 +2963,9 @@ impl Wal {
         sync_flags: Option<SyncFlags>,
         persist_wal: bool,
         checkpoint_on_close: bool,
+        interrupt_flag: Option<&AtomicBool>,
     ) -> Result<()> {
-        self.close_inner(db_file, sync_flags, persist_wal, WalClosePurpose::Database { checkpoint: checkpoint_on_close })
+        self.close_inner(db_file, sync_flags, persist_wal, WalClosePurpose::Database { checkpoint: checkpoint_on_close }, interrupt_flag)
     }
 
     fn close_inner(
@@ -2963,6 +2974,7 @@ impl Wal {
         sync_flags: Option<SyncFlags>,
         persist_wal: bool,
         purpose: WalClosePurpose,
+        interrupt_flag: Option<&AtomicBool>,
     ) -> Result<()> {
         let _ = self.end_read_transaction();
 
@@ -2998,7 +3010,7 @@ impl Wal {
                 if self.exclusive_mode == WalExclusiveMode::Normal {
                     self.exclusive_mode = WalExclusiveMode::Exclusive;
                 }
-                match self.checkpoint(db_file, WalCheckpointMode::Passive, None, sync_flags, None) {
+                match self.checkpoint(db_file, WalCheckpointMode::Passive, None, sync_flags, interrupt_flag) {
                     Ok((res, _)) if !res.busy => {
                         let mut mode = -1;
                         let persist_wal = if !matches!(purpose, WalClosePurpose::Internal)

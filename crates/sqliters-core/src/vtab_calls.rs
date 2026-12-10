@@ -100,16 +100,17 @@ pub(crate) fn eval_rtreecheck(
     ctx.ensure_read_db(db_id, true)?;
     crate::vtab::vtab_flush_shadow_all(ctx)?;
     let column_count = |ctx: &mut ExecContext<'_>, name: &str| -> Option<i64> {
-        let slot = ctx.inner.db_set.slot(db_id)?;
-        if let Some(t) = slot.schema.find_user_table(name) {
-            return Some(t.columns.len() as i64);
+        use sqliters_codegen::mainapi::SchemaTableKind;
+        let info = crate::cgen::c_find_table(ctx.inner, db_id, name)?;
+        if info.kind == SchemaTableKind::Ordinary {
+            return Some(info.n_col as i64);
         }
-        if slot.schema.find_virtual_table(name).is_some() {
+        if info.kind == SchemaTableKind::Virtual {
             let (_, _, declared, _) =
                 crate::vtab::ensure_vtab_connected_unheld(ctx, db_id, name, false).ok()??;
             return Some(declared.visible_columns().len() as i64);
         }
-        if slot.schema.find_view(name).is_some() {
+        if info.kind == SchemaTableKind::View {
             let q = format!(
                 "SELECT * FROM {}.{} LIMIT 1",
                 quote_shadow_ident(&db_name),
@@ -207,17 +208,18 @@ pub(crate) fn vtab_call_destroy(ctx: &mut ExecContext<'_>, db_id: DatabaseId, ta
 /// (`vtabCallConstructor` with xCreate) and joins the transaction (`addToVTrans`).
 pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, table: &str) -> Result<()> {
     let (db_name, module_name, args) = {
-        let slot = ctx
+        let db_name = ctx
             .inner.db_set
             .slot(db_id)
-            .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
-        let def = slot
-            .schema
-            .virtual_tables
-            .iter()
-            .find(|v| v.name.eq_ignore_ascii_case(table))
+            .ok_or_else(|| SqliteError::misuse("database slot closed"))?
+            .name
+            .clone();
+        // (OP_VCreate finds the table OP_ParseSchema linked into the schema: vtab.c:1060
+        // sqlite3FindTable)
+        let def = crate::cgen::c_find_table(ctx.inner, db_id, table)
+            .filter(|t| t.kind == sqliters_codegen::mainapi::SchemaTableKind::Virtual)
             .ok_or_else(|| SqliteError::new(ErrorCode::Internal, format!("OP_VCreate: no virtual table {table}")))?;
-        (slot.name.clone(), def.module_name.clone(), def.args.clone())
+        (db_name, def.module_name, def.args)
     };
     // "if( pMod==0 || pMod->pModule->xCreate==0 || pMod->pModule->xDestroy==0 )"
     let module = match ctx.inner.db_set.vtab_registry().get_module(&module_name) {
@@ -256,11 +258,9 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-    let table_name = ctx
-        .inner.db_set
-        .slot(db_id)
-        .and_then(|s| s.schema.virtual_tables.iter().find(|v| v.name.eq_ignore_ascii_case(table)).map(|v| v.name.clone()))
-        .unwrap_or_else(|| table.to_owned());
+    let table_name = crate::cgen::c_find_table(ctx.inner, db_id, table)
+        .filter(|t| t.kind == sqliters_codegen::mainapi::SchemaTableKind::Virtual)
+        .map_or_else(|| table.to_owned(), |t| t.z_name);
     ctx.inner.db_set
         .vtab_registry_mut()
         .insert_connected(crate::vtab::ConnectedVTabEntry {
