@@ -8859,12 +8859,13 @@ fn check_c_prepare_error(
             matches!(inner.db_set.find_relation_ref_in_set(name),
                 Ok(Some((_, db_set::RelationRef::View(_)))))
         })
-        && let sqliters_codegen::PrepareResult::Error { code, message, offset } =
-            cgen::c_prepare_diagnostic(inner, sql)
-        && code == sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ
+        // (the statement was prepared once, first: a missing collating sequence is its error)
+        && let Some(usage) = usage
+        && let Some(sqliters_codegen::PrepareResult::Error { code, message, offset }) = &*usage.prepared.borrow()
+        && *code == sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ
     {
-        return Err(SqliteError::with_extended(code, message)
-            .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
+        return Err(SqliteError::with_extended(*code, message.clone())
+            .with_offset(if *offset >= 0 { *offset as usize } else { SqliteError::NO_OFFSET }));
     }
     // (this prepare is a run of the generator that is not the statement's: with an authorizer
     // it would be asked a second time, which C does not do - the program run that follows
@@ -10515,97 +10516,12 @@ fn creates_temp_table(stmt: &Stmt) -> bool {
         if table.temp || table.name.schema.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("temp")))
 }
 
-fn is_noop_if_exists_ddl(stmt: &Stmt, db_set: &DatabaseSet) -> bool {
-    match stmt {
-        Stmt::CreateTable(ct) if ct.if_not_exists => target_write_db_for_stmt(stmt, db_set)
-            .and_then(|id| db_set.slot(id))
-            .is_some_and(|sl| {
-                sl.btree.is_some()
-                    && (sl.schema.find_user_table(&ct.name.name).is_some()
-                        || sl.schema.find_view(&ct.name.name).is_some()
-                        || sl.schema.find_virtual_table(&ct.name.name).is_some())
-            }),
-        Stmt::CreateVirtualTable {
-            if_not_exists: true,
-            name,
-            ..
-        } => target_write_db_for_stmt(stmt, db_set)
-            .and_then(|id| db_set.slot(id))
-            .is_some_and(|sl| {
-                sl.btree.is_some()
-                    && (sl.schema.find_user_table(&name.name).is_some()
-                        || sl.schema.find_view(&name.name).is_some()
-                        || sl.schema.find_virtual_table(&name.name).is_some())
-            }),
-        Stmt::CreateTableAs {
-            if_not_exists: true,
-            name,
-            ..
-        } => target_write_db_for_stmt(stmt, db_set)
-            .and_then(|id| db_set.slot(id))
-            .is_some_and(|sl| {
-                sl.btree.is_some()
-                    && (sl.schema.find_user_table(&name.name).is_some()
-                        || sl.schema.find_view(&name.name).is_some()
-                        || sl.schema.find_virtual_table(&name.name).is_some())
-            }),
-        Stmt::CreateView(cv) if cv.if_not_exists => target_write_db_for_stmt(stmt, db_set)
-            .and_then(|id| db_set.slot(id))
-            .is_some_and(|sl| {
-                sl.btree.is_some()
-                    && (sl.schema.find_user_table(&cv.name.name).is_some()
-                        || sl.schema.find_view(&cv.name.name).is_some()
-                        || sl.schema.find_virtual_table(&cv.name.name).is_some())
-            }),
-        Stmt::CreateTrigger(ct) if ct.if_not_exists => target_write_db_for_stmt(stmt, db_set)
-            .and_then(|id| db_set.slot(id))
-            .is_some_and(|sl| {
-                sl.btree.is_some() && sl.schema.find_trigger(&ct.name.name).is_some()
-            }),
-        Stmt::CreateIndex(ci) if ci.if_not_exists => target_write_db_for_stmt(stmt, db_set)
-            .and_then(|id| db_set.slot(id))
-            .is_some_and(|sl| sl.btree.is_some() && sl.schema.find_index(&ci.name.name).is_some()),
-        Stmt::DropTable {
-            if_exists: true,
-            name,
-        } => {
-            if let Some(ref s) = name.schema
-                && db_set.find_db_id(s).is_none()
-            {
-                return true;
-            }
-            matches!(db_set.find_relation_in_set(name), Ok(None))
-        }
-        Stmt::DropView {
-            if_exists: true,
-            name,
-        } => {
-            if let Some(ref s) = name.schema
-                && db_set.find_db_id(s).is_none()
-            {
-                return true;
-            }
-            matches!(db_set.find_relation_in_set(name), Ok(None))
-        }
-        Stmt::DropTrigger {
-            if_exists: true,
-            name,
-        } => db_set.find_trigger_in_set(name).is_none(),
-        Stmt::DropIndex {
-            if_exists: true,
-            name,
-        } => {
-            if let Some(ref s) = name.schema
-                && db_set.find_db_id(s).is_none()
-            {
-                return true;
-            }
-            db_set
-                .find_index_including_without_rowid_pk_in_set(name)
-                .is_none()
-        }
-        _ => false,
-    }
+/// Whether C's program of a write statement opens a write transaction (`OP_Transaction` with
+/// P2 != 0, vdbe.c OP_Transaction). `CREATE ... IF NOT EXISTS` of an existing object and
+/// `DROP ... IF EXISTS` of a missing one code only a schema check (build.c sqlite3StartTable,
+/// sqlite3CodeVerifySchema, sqlite3DropTable): they take no write lock.
+fn program_opens_write_transaction(program: &sqliters_vdbe::vdbeaux::Program) -> bool {
+    program.a_op.iter().any(|op| op.opcode == sqliters_vdbe::opcodes::OP_Transaction && op.p2 != 0)
 }
 
 impl ConnectionInner {
@@ -14434,7 +14350,8 @@ impl Statement {
                         && self.c_machine_write.as_ref().is_some_and(|p| p.read_only);
                     (
                         target_write_db_for_stmt(stmt_ref, &inner.db_set),
-                        is_noop_if_exists_ddl(stmt_ref, &inner.db_set) || c_reader,
+                        self.c_machine_write.as_ref().is_some_and(|p| !program_opens_write_transaction(p))
+                            || c_reader,
                     )
                 };
 
