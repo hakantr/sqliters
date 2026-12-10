@@ -1591,9 +1591,10 @@ Dal `paylasim`, başlangıç `eb197727`. Tasarım: `docs/tasarim/schema-tek.md` 
 ## Yapılanlar
 - `b44fab4b`: k11 gerilemesi: `Host::lend_schema_cache`/`take_lent_schema_cache` zorunlu çift, test host'ları `LentSchemaSlot` tutuyor (vtab_tests 9 test geçiyor; `-p sqliters -p sqliters-codegen -p sqliters-core --lib`: codegen 48/48, core'da yalnız taban 3 `one_shot_prepare_lifecycle`).
 - `6beb4ae8`: `c_reindex_collation_error` silindi; REINDEX G/Ç C ile aynı; `Host::note_collation_entry/has_collation_entry`.
-- `2409a878`: eager eski yükleyici çağrıları (6) ve ikinci hazırlık yedekleri silindi.
+- `2409a878`: eager eski yükleyici çağrıları (6) ve ikinci hazırlık yedekleri silindi. Sonradan VACUUM'daki eager okuma geri kondu (interrupt.test 3090 -> 3083 oluyordu, C 3099; bkz. §15), yani net 5 çağrı kalktı.
 - Metrik `.schema` okuyan: 170 -> 165.
 
 ## Kalan
 1. Eski katalog: §15 tablosundaki "açık" gruplar. Sıra önerisi: (a) şema çerezi/`loaded` okuyucuları C `SchemaCache`ine, (b) ad aramaları (deyim sınıflaması) C şemasına, (c) çalışma anı `table_info` P4'e, (d) sıralayıcı kararı vdbesort'a, (e) `ensure_fresh_*`/`load_for_schema` ve snapshot geri yükleme.
-2. shared8, açık deyim listesi: yapılmadı.
+2. VACUUM'da C interrupt.test'te 9 interrupt kontrolü fazla yapıyor (3099 vs 3090): kök bulunmalı, sonra vacuum.rs'deki eager okuma silinir.
+3. shared8, açık deyim listesi: yapılmadı.

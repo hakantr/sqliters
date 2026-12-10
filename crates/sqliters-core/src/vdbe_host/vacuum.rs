@@ -183,8 +183,10 @@ impl WriteHost<'_, '_> {
 
         // The pieces of C's `end_of_vacuum` that depend on how far the run got.
         let mut main_tx_open = false;
+        let mut new_schema: Option<Schema> = None;
         let res = self.vacuum_steps(
             main_id, &z_db_main, is_mem_db, &z_db_vacuum, n_db, p_out, z_out, state, &mut main_tx_open,
+            &mut new_schema,
         );
 
         // "sqlite3BtreeClose(pDb->pBt)": the vacuum database goes away, its transaction with it.
@@ -206,10 +208,14 @@ impl WriteHost<'_, '_> {
 
         match res {
             Ok(()) => {
-                // (the catalogue of the new file is read by the next prepare)
+                // the schema of the core's own catalogue is read again from the new file
                 let ctx = &mut *self.ctx;
-                if let Some(slot) = ctx.inner.db_set.slot_mut(main_id) {
-                    slot.replace_schema(Schema::default());
+                if let Some(schema) = new_schema
+                    && let Some(slot) = ctx.inner.db_set.slot_mut(main_id)
+                {
+                    // (the C schema was reset above, sqlite3ResetAllSchemasOfConnection)
+                    slot.replace_schema(schema);
+                    slot.schema.rebind_collations(&ctx.inner.collations);
                 }
                 if let Some(inst) = ctx.inner.db_set.slot(main_id).map(|s| s.schema_instance_id) {
                     ctx.inner.db_set.invalidate_blobs_for_instance(inst);
@@ -245,6 +251,7 @@ impl WriteHost<'_, '_> {
         z_out: &str,
         state: &mut VacuumState,
         main_tx_open: &mut bool,
+        new_schema: &mut Option<Schema>,
     ) -> std::result::Result<(), VacuumFail> {
         use VacuumFail::{Clean, LockRecoveryPending};
         let wrap = |e: SqliteError| Clean(e);
@@ -419,6 +426,8 @@ impl WriteHost<'_, '_> {
             // "rc = sqlite3BtreeCopyFile(pMain, pTemp);" (backup.c: the pages, then the commit
             // of the destination, whose failures keep their kind)
             let (head, tail) = self.ctx.inner.db_set.slots_mut().split_at_mut(n_db);
+            // (the core's own catalogue of the new file, read where the file is at hand)
+            *new_schema = Some(Schema::load_for_schema(tail[0].btree.as_mut().ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?, Some(z_db_main)).map_err(wrap)?);
             let main_bt = head[main_id.index()].btree.as_mut().ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
             let temp_bt = tail[0].btree.as_mut().ok_or_else(|| Clean(SqliteError::misuse("vacuum btree closed")))?;
             main_bt.copy_file(temp_bt).map_err(wrap)?;
