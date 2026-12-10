@@ -609,7 +609,7 @@ Not closed:
 Commits (dal trunk-denetim, taban 875f2505):
 - cca92e75 pager: WAL over a deserialized memdb in exclusive mode (btree.c:3374, pager.c:7659/7691, memdb.c:176/331) -> memdb1 56/56
 - 4953fa29 vfs: unixLock takes PENDING only for a SHARED request or RESERVED->EXCLUSIVE (os_unix.c:1972-1991); SHARED->EXCLUSIVE with nShared>1 leaves the level unchanged -> pendingrace 5/5
-- a8bda383 btree: BtShared.pTmpSpace (bal_tmp) charged on the budget by the first write cursor (btree.c:2906, 4783) -> pcache2 7/7
+- a8bda383 (REVERTED by e143f55c on coordinator order): pcache2-1.4 is a permanent bellek-bayt deviation; the charged buffer was bal_tmp (defragment scratch), a phantom byte
 - f021f4ed vtab: constructor NOMEM ends in "out of memory" (vtab.c:620) -> fuzzerfault 79/79 (C iterates far more alloc points: bellek-sayi)
 - 0b5ffa43 stmt_status MEMUSED counts capacity() of the real containers (Vdbe::memory_used); dbstatus 145/145, dbstatus2 32/32; byte value differs from C: `bellek-bayt` candidate
 - (btree) removal of 62 dead public fns + cascade (Y-67 old eager paths)
