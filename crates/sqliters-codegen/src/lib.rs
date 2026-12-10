@@ -44,6 +44,7 @@ pub mod tokenize;
 pub mod update;
 pub mod upsert;
 pub mod util;
+pub mod vdbeblob;
 pub mod vtab;
 pub mod walker;
 pub mod where_;

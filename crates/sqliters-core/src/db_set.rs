@@ -492,6 +492,8 @@ pub struct OpenBlobState {
     pub db_name: String,
     pub table_name: String,
     pub column_name: String,
+    /// `pBlob->pTab` as the pre-update functions read it (`None` without the pre-update hook)
+    pub preupdate_table: Option<std::sync::Arc<sqliters_types::PreUpdateTable>>,
     pub col_idx: usize,
     pub root_pgno: sqliters_types::Pgno,
     pub rowid: i64,
