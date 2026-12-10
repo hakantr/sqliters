@@ -1365,7 +1365,7 @@ impl Pager {
             let _ = df.close();
         }
 
-        let store = Arc::new(MemoryVfs::with_lock_geometry(self.lock_geometry));
+        let store = MemoryVfs::for_sqlite_uri("", self.lock_geometry);
         let mem_vfs: Arc<dyn Vfs> = store.clone();
         let mem_file = mem_vfs.open(
             Some(Path::new("deserialized.db")),
@@ -2868,13 +2868,18 @@ impl Pager {
         if self.no_lock {
             return false;
         }
-        if self.is_pager_memdb() {
-            return false;
-        }
-        if self.locking_mode == LockingMode::Exclusive {
+        // pPager->exclusiveMode (a memdb pager here is always exclusive; C's starts NORMAL and
+        // takes PRAGMA locking_mode, hence the requested mode).
+        let exclusive = if self.is_pager_memdb() {
+            self.locking_mode_requested == LockingMode::Exclusive
+        } else {
+            self.locking_mode == LockingMode::Exclusive
+        };
+        if exclusive {
             return true;
         }
-        self.file.as_ref().is_some_and(|f| f.supports_wal_shm())
+        // memdb's io methods have no xShmMap (memdb.c:176)
+        !self.is_pager_memdb() && self.file.as_ref().is_some_and(|f| f.supports_wal_shm())
     }
 
     fn open_wal_under_shared_lock(&mut self) -> Result<()> {
@@ -2896,10 +2901,12 @@ impl Pager {
             self.acquire_exclusive_lock_or_restore()?;
         }
 
-        let wpath = self
-            .wal_path
-            .as_deref()
-            .ok_or_else(|| SqliteError::misuse("NamedDisk database missing wal_path"))?;
+        let memdb_wal = PathBuf::from("deserialized.db-wal");
+        let wpath = match self.wal_path.as_deref() {
+            Some(p) => p,
+            None if self.is_memstore => memdb_wal.as_path(),
+            None => return Err(SqliteError::misuse("NamedDisk database missing wal_path")),
+        };
         let db_file = self
             .file
             .as_deref()
@@ -3900,6 +3907,7 @@ impl Pager {
         // (a memory database whose page 1 is not read yet but has content, the image
         // `sqlite3_deserialize` installed, reads its header like a file does below)
         if self.is_memdb_backing
+            && self.wal.is_none()
             && (self.header_loaded
                 || self.file.as_ref().is_none_or(|f| f.file_size().unwrap_or(0) == 0))
         {
@@ -4042,7 +4050,7 @@ impl Pager {
     }
 
     fn begin_read_under_shared_lock(&mut self, retained_reader: bool, snapshot_established: &mut bool) -> Result<()> {
-        if (self.is_memdb_backing && self.header_loaded)
+        if (self.is_memdb_backing && self.header_loaded && self.wal.is_none())
             || (self.db_kind == DatabaseKind::PrivateTemporary && self.file.is_none())
         {
             self.header_loaded = true;
@@ -4194,7 +4202,6 @@ impl Pager {
                 } else if discover_wal
                     && disk_hdr.is_wal()
                     && !self.immutable
-                    && self.locking_mode_requested != LockingMode::Exclusive
                     && (self.is_memdb_backing || self.mem_vfs)
                 {
                     // lockBtree (btree.c:3371-3375): a header whose read version is 2 calls
