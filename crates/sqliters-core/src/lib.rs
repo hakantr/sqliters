@@ -757,10 +757,21 @@ impl ScopedScalarSession<'_> {
     /// Prepare the first statement of `sql`, step it (to its end, or once with `first_only`) and
     /// finalize it. `readonly_only`: a statement that is not read-only is prepared, not run.
     fn run_statement_limit(&mut self, sql: &str, readonly_only: bool, first_only: bool) -> Result<ScopedQuery> {
-        let (parsed, _) = parse_one_for_prepare(sql)?;
+        let parsed = parse_one_for_prepare(sql).map(|(parsed, _)| parsed);
         let inner = &mut *self.inner;
         inner.ensure_usable()?;
-        let mut stmt = Statement::prepare_in_session(self.shared, inner, sql, PrepareMode::V2)?;
+        let mut stmt = match Statement::prepare_in_session(self.shared, inner, sql, PrepareMode::V2) {
+            Ok(stmt) => stmt,
+            // (the error of the prepare carries its `pzTail`: where C's parser stopped)
+            Err(e) => return Err(e),
+        };
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let _ = stmt.finalize_in_session(self.shared, inner);
+                return Err(e);
+            }
+        };
         let consumed = sql.len() - stmt.tail().len();
         let mut q = ScopedQuery {
             consumed,
@@ -11550,12 +11561,13 @@ impl Statement {
                         result = cgen::c_explain_tail(inner, sql);
                         apply_codegen_pragma_effects(inner)?;
                     }
-                    if let (cgen::CExplain::Error { code, message, offset }, _, loaded) = result {
+                    if let (cgen::CExplain::Error { code, message, offset }, tail_ofs, loaded) = result {
                         if loaded {
                             // C's sqlite3ReadSchema() loaded the schemas before the error
                             inner.db_set.c_mark_schemas_loaded();
                         }
-                        let ce = SqliteError::with_extended(code, message);
+                        // (tokenize.c sqlite3RunParser: `pParse->zTail = zSql` where the parser stopped)
+                        let ce = SqliteError::with_extended(code, message).with_tail(tail_ofs.min(sql.len()));
                         return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
                     }
                     return Err(e);
@@ -11576,7 +11588,7 @@ impl Statement {
                                 // C's sqlite3ReadSchema() loaded the schemas before the error
                                 inner.db_set.c_mark_schemas_loaded();
                             }
-                            let ce = SqliteError::with_extended(code, message);
+                            let ce = SqliteError::with_extended(code, message).with_tail(tail_ofs.min(sql.len()));
                             return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
                         }
                         cgen::CExplain::Unsupported(why) => return Err(explain_not_ported(why)),

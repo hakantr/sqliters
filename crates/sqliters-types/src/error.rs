@@ -244,6 +244,10 @@ pub struct SqliteError {
     pub extended_code: i32,
     pub message: String,
     pub offset: Option<usize>,
+    /// `*pzTail` of a failed `sqlite3_prepare()`: the byte offset in the SQL text where C's
+    /// parser stopped (tokenize.c sqlite3RunParser `pParse->zTail = zSql`, prepare.c
+    /// sqlite3Prepare `*pzTail`), set only by the prepare path.
+    pub tail: Option<usize>,
     pub conflict_effect: ConflictResolutionEffect,
 }
 
@@ -260,6 +264,7 @@ impl SqliteError {
             extended_code: code as i32,
             message,
             offset: None,
+            tail: None,
             conflict_effect: ConflictResolutionEffect::Abort,
         }
     }
@@ -272,6 +277,7 @@ impl SqliteError {
             extended_code,
             message,
             offset: None,
+            tail: None,
             conflict_effect: ConflictResolutionEffect::Abort,
         }
     }
@@ -304,6 +310,14 @@ impl SqliteError {
     #[inline(never)]
     pub fn with_offset(mut self, offset: usize) -> Self {
         self.offset = Some(offset);
+        self
+    }
+
+    /// The `pzTail` of the failed prepare (see [`SqliteError::tail`]).
+    #[cold]
+    #[inline(never)]
+    pub fn with_tail(mut self, tail: usize) -> Self {
+        self.tail = Some(tail);
         self
     }
 

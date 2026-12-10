@@ -9574,6 +9574,11 @@ fn cmd_prepare_flags(
                 && let Some(tv) = tail_var
             {
                 let v1_tail = match parsed_preview {
+                    // the failed prepare's own `*pzTail` (sqlite3RunParser: where the parser stopped)
+                    _ if let Some(stopped) = e.tail => {
+                        let consumed = stopped.min(slice_sql.len());
+                        String::from_utf8_lossy(&full_sql.as_bytes()[consumed..raw_limit]).into_owned()
+                    }
                     Ok((_, rem_tail)) => {
                         let consumed = slice_sql.len().saturating_sub(rem_tail.len());
                         String::from_utf8_lossy(&full_sql.as_bytes()[consumed..raw_limit])
