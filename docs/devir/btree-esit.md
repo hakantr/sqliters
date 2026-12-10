@@ -1508,3 +1508,26 @@ Dal `paylasim`, başlangıç `dc842d9d`. Scratch `/tmp/claude-1000/s/09025413324
 - Ertelenen şema sıfırlamasının deyim bitince yeniden denenmesi (vdbeaux.c:3605).
 - B listesi: `find_relation_in_set` kullanıcıları (lib.rs ~9113, 11522, 12131, 15371; stmt_class.rs:232) ve `find_*` zinciri artık ön kilide bağlı değil, ama çağrıcıları `SchemaState` aramasına çevrilmeli.
 - Aynı desendeki `IncrementalVacuum` ön kilidi (lib.rs ~14122) dokunulmadı.
+
+# 39. tur (R83: R77/R81 remainders)
+
+Dal `paylasim`, başlangıç `91064d1f`. Scratch `/tmp/claude-1000/s/090254133245/scratchpad/r83/`, ikililer `b` (75cc73c5 sonrası + ertelenmiş sıfırlama), `c` (HEAD), koşular `r83-a`, `r83-b` (hedefli liste `hed2.lst`, 370 dosya). Tasarım: `docs/tasarim/schema-tek.md` bölüm 11.
+
+## Yapılanlar
+- `5510116d`: `interrupted_prepare_invokes_virtual_table_constructor_once` gerilemesi. Kaynak `41a57e47` (R77, bisect: dfa554f9 geçer). `ensure_vtab_connected` iç içe şema yüklemesiyle tablo arıyordu; kesilmiş hazırlıkta dış `Parse` şemayı tuttuğu için iç kapsam yeniden okuyup kesintiye çarpıyordu. Düzeltme: `ensure_vtab_connected_found`, generator'ın `Table`ı (vtab.c:698 sqlite3VtabCallConnect, :1302 sqlite3VtabEponymousTableInit) taşınır. Test değişmedi.
+- `3b6c5337`: `PRAGMA incremental_vacuum` ikinci yürütücüsü silindi (~340 satır); program Write kategorisinde (pragma.c:873, vdbe.c:8512).
+- `2dd6d0a8`: `compute_op_transaction_db_mask` INSERT tahmini silindi (btreeMask, vdbeaux.c:2074).
+- `c56f0851`: ertelenmiş şema sıfırlaması deyim bitince yeniden denenir (vdbeaux.c:3604).
+- B listesi kararları: schema-tek.md §11 (çoğu "kaldı": tanı sırası taklitleri ve `PreparedReadSchema` ön denetimi; atıflar ön değerlendirme).
+- `.schema` ölçütü 182 (değişmedi; silinenler `find_relation_in_set` yanındaydı).
+
+## Doğrulama
+- `r83-a` (b ikilisi, 370 dosya): C, k8 ve d31'e göre kötüleşen yok (C'den farklı olanların hepsi k8 ile aynı sonuçta; e_fts3 5903 bilinen). İyileşenler (r81-d'ye göre): capi3c, e_expr, tkt-f777251dc7a; interrupt/interrupt2/reprepare geçiyor.
+- Kilit günlükleri: zz_nl3 ve zz_nl5 C ile aynı; zz_nl7 14 satır.
+- cargo (`-p sqliters -p sqliters-core`, `--tests`): k8 listesine göre yeni ad: `private_temporary_attachment_does_not_advance_named_wal_entry` (v6b_locking_mode_prepare). Bu tur değil: `91064d1f` temelinde de düşüyor (R79/R80/R81 kaynaklı; ayrı iş). `interrupted_prepare...` geçiyor.
+
+## Kalan
+1. `private_temporary_attachment_does_not_advance_named_wal_entry` (temelden gelen; `PRAGMA journal_mode=wal` iken geçici ek veritabanının kipi "wal" oluyor, C "off" tutar).
+2. İç içe hazırlıkta şema paylaşımı (§9 üç engel): bu turda dokunulmadı; gerilemenin kök nedeni de bu.
+3. B listesi: PreparedReadSchema ön denetimleri, `column_decltype`, `check_pragma_runs_once` (`&ConnectionInner` ile uyuşmaz), `vdbe_host.rs:187`.
+4. Ertelenmiş sıfırlama için doğrudan bir test yok (üretmesi zor).
