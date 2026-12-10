@@ -72,8 +72,8 @@ impl CollRt {
             name: cc.name.to_string(),
             is_binary: false,
             cmp: Arc::new(move |a: &[u8], b: &[u8]| {
-                let sa = String::from_utf8_lossy(a);
-                let sb = String::from_utf8_lossy(b);
+                let sa = sqliters_types::value::c_utf8_text(a);
+                let sb = sqliters_types::value::c_utf8_text(b);
                 match f(&sa, &sb) {
                     Ok(std::cmp::Ordering::Less) => -1,
                     Ok(std::cmp::Ordering::Greater) => 1,

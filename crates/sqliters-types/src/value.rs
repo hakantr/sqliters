@@ -197,7 +197,7 @@ impl TextEncoding {
         match self {
             Self::Utf8 => match std::str::from_utf8(buf) {
                 Ok(s) => s.to_owned(),
-                Err(_) => String::from_utf8_lossy(buf).into_owned(),
+                Err(_) => read_utf8_c(buf),
             },
             Self::Utf16Le => {
                 let iter = buf
@@ -221,6 +221,45 @@ impl TextEncoding {
             }
         }
     }
+}
+
+/// `buf` as text for a collation callback: well-formed UTF-8 as it is, malformed UTF-8 read as
+/// [`read_utf8_c`] does.
+pub fn c_utf8_text(buf: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(buf) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => std::borrow::Cow::Owned(read_utf8_c(buf)),
+    }
+}
+
+/// Malformed UTF-8 read the way utf.c's `READ_UTF8` does when the text is translated to UTF-16
+/// (`sqlite3VdbeMemTranslate`, which is how a collation registered for UTF-16 only sees a UTF-8
+/// value): an overlong sequence is the character its bits give, a lone continuation byte is the
+/// code point of the byte, a surrogate or a value below 0x80 coming from a lead byte is U+FFFD.
+pub fn read_utf8_c(buf: &[u8]) -> String {
+    const TRANS1: [u8; 64] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2,
+        3, 4, 5, 6, 7, 0, 1, 2, 3, 0, 1, 0, 0,
+    ];
+    let mut out = String::with_capacity(buf.len());
+    let mut i = 0;
+    while i < buf.len() {
+        let mut c = u32::from(buf[i]);
+        i += 1;
+        if c >= 0xc0 {
+            c = u32::from(TRANS1[(c - 0xc0) as usize]);
+            while i < buf.len() && buf[i] & 0xc0 == 0x80 {
+                c = (c << 6).wrapping_add(u32::from(buf[i] & 63));
+                i += 1;
+            }
+            if c < 0x80 || c & 0xffff_f800 == 0xd800 {
+                c = 0xfffd;
+            }
+        }
+        out.push(char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    out
 }
 
 /// Built-in SQLite collating sequences (`BINARY`, `NOCASE`, `RTRIM`).

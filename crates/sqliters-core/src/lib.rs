@@ -973,7 +973,7 @@ pub(crate) fn call_scoped_collation_in_session(
     b: &[u8],
 ) -> Result<i32> {
     inner.publish(shared);
-    let (sa, sb) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+    let (sa, sb) = (sqliters_types::value::c_utf8_text(a), sqliters_types::value::c_utf8_text(b));
     callback(Some(&mut ScopedScalarSession { shared, inner }), &sa, &sb).map(|order| order as i32)
 }
 
@@ -3009,7 +3009,7 @@ impl ConnectionInner {
         // then TEMP. This also determines which schema error is reported first.
         for idx in std::iter::once(0).chain((1..slot_cnt).rev()) {
             let inst_id = self.db_set.slots()[idx].schema_instance_id;
-            let already_loaded = self.db_set.slots()[idx].schema.loaded;
+            let already_loaded = self.db_set.slots()[idx].c_loaded && self.db_set.slots()[idx].schema.loaded;
             // prepare.c:325–330 -> callback.c:181–188: initializing main's
             // recorded encoding expires pending statements even if the encoding
             // stays UTF-8. Statements already running keep their current program.
@@ -3056,7 +3056,7 @@ impl ConnectionInner {
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
                 let prev_cookie = slot.schema.schema_cookie;
-                let prev_loaded = slot.schema.loaded;
+                let prev_loaded = slot.c_loaded && slot.schema.loaded;
                 let load_res = match check {
                     Err(e) => Err(e),
                     Ok(()) => slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref()),
@@ -3096,6 +3096,10 @@ impl ConnectionInner {
                 if callback_ran {
                     self.db_set.c_set_encoding_fixed();
                 }
+                if load_res.is_err() {
+                    // (prepare.c initone_error_out: a schema whose load failed stays unloaded)
+                    self.db_set.slots_mut()[idx].c_clear_schema();
+                }
                 load_res?;
                 end_res?;
                 if cookie_changed {
@@ -3112,7 +3116,7 @@ impl ConnectionInner {
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
                 let prev_cookie = slot.schema.schema_cookie;
-                let prev_loaded = slot.schema.loaded;
+                let prev_loaded = slot.c_loaded && slot.schema.loaded;
                 let load_res = match check {
                     Err(e) => Err(e),
                     Ok(()) => slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref()),
@@ -3136,6 +3140,9 @@ impl ConnectionInner {
                         ErrorCode::Error,
                         "attached databases must use the same text encoding as main database",
                     ));
+                }
+                if load_res.is_err() {
+                    self.db_set.slots_mut()[idx].c_clear_schema();
                 }
                 load_res?;
                 let slot = &mut self.db_set.slots_mut()[idx];
@@ -10582,6 +10589,8 @@ impl Statement {
         let mut rejected_explain_use: Option<cgen::SelectSchemaUse> = None;
         // C's schema-load state (DB_SchemaLoaded) when this prepare starts
         let c_unloaded = inner.db_set.c_any_schema_unloaded();
+        // (a database with a b-tree whose schema is not loaded: the load of the catalogue is due)
+        let c_unloaded_bt = inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.c_loaded);
         inner.db_set.c_note_encoding_fixed();
         inner.db_set.set_c_prepare_unloaded(c_unloaded);
         let _ = cgen::take_c_temp_opened();
@@ -10755,7 +10764,7 @@ impl Statement {
         let c_prepare_failed = select_schema_use
             .as_ref()
             .is_some_and(|u| matches!(&*u.prepared.borrow(), Some(sqliters_codegen::PrepareResult::Error { .. })));
-        if needs_schema && !c_prepare_failed && inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded)
+        if needs_schema && !c_prepare_failed && c_unloaded_bt
         {
             let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
         }
@@ -11871,7 +11880,7 @@ impl Statement {
             if needs_schema || select_schema_use.is_none() {
                 inner.refresh_open_tx_schemas()?;
             }
-            if needs_schema && inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded) {
+            if needs_schema && inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.c_loaded) {
                 let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
             }
             if parsed_stmt.as_ref().is_some_and(creates_temp_table) {

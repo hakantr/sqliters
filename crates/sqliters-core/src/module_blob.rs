@@ -84,7 +84,7 @@ fn locate(
 ) -> Result<BlobTarget> {
     // sqlite3LocateTable() starts with sqlite3ReadSchema() (build.c:430-434): a schema a
     // rollback left unloaded is read now
-    if ctx.inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded) {
+    if ctx.inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.c_loaded) {
         ctx.inner.ensure_schemas_loaded_for_blob(false)?;
     }
     // sqlite3LocateTable() and the checks on the table and column (vdbeblob.c:162-273), through
