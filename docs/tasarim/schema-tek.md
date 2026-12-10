@@ -154,3 +154,33 @@ Zaten yapıyordu: QueryOnly/CorruptRdOnly, `begin_write_trans` -> `ExecContext::
 1. `BEGIN DEFERRED` içinde bir deyim `OP_Transaction`da yazma kilidini alır ve çerez uyuşmazlığıyla başarısız olursa, işlem kilidi (RESERVED) tutar (C testfixture ile doğrulandı). Ön kilit `cleanup_unstarted_write` ile kilidi bırakıyordu; `test_audit2_begin_deferred_cleanup...` bu sapmayı kodluyordu, C'ye göre düzeltildi.
 2. Bir deyimin çerez uyuşmazlığı `sqlite3ResetOneSchema` ile şemayı kullanan öbür deyimleri süresi dolmuş yapar (build.c:650-668 `DB_ResetWanted` + `sqlite3ExpireStmtsUsingSchema`); veritabanını çalışan bir deyim kullanıyorsa sıfırlama ertelenir (`sqlite3VdbeSchemaInUse`, `bPendingSchemaReset`). Port'ta bu yoktu; `DatabaseSet::c_note_reset_wanted`/`c_expire_reset_wanted` ve `Statement.compiled_c_expire_using` (program `btreeMask`ı) eklendi. Çalışan yazma deyiminin kirası artık programın `btreeMask`ı ve `OP_Transaction P2!=0` veritabanlarıdır (eskiden ön kilidin hedefi).
 Kalan fark: ertelenen sıfırlama, çalışan deyim bitince (`sqlite3VdbeHalt` -> `sqlite3ResetOneSchema(db,-1)`, vdbeaux.c:3605) yeniden denenmez; bir sonraki `OP_Transaction` uyuşmazlığı bulana kadar bekler.
+
+## 11. Uygulama durumu (39. tur, R83)
+
+### Gerileme: `interrupted_prepare_invokes_virtual_table_constructor_once`
+Kaynak `41a57e47` (R77): `ensure_vtab_connected` bağlı bir tablo için ve bağlanmamış tablo için `c_find_table` ile (iç içe `c_generator_scope`) şemada tabloyu arıyordu. Kesilmiş bir hazırlıkta dış `Parse` şema nesnelerini tutar (bölüm 9, "iç içe hazırlık"); iç kapsam `None` görür ve `sqlite_schema`yı yeniden okur, okuma bekleyen kesintiye çarpar. Bisect: `dfa554f9` geçer, `41a57e47` düşer. C'de `vtabCallConstructor`a (vtab.c:559) `sqlite3VtabCallConnect` (vtab.c:698) ve `sqlite3VtabEponymousTableInit` (vtab.c:1302) elindeki `pTab`'ı verir; yeniden aramaz. Düzeltme: `connect_vtab_misses` generator'ın `Table`ını (`azArg[0]`, `azArg[3..]`; eponymous ise şemada yok) taşır, `ensure_vtab_connected_found` aramayı atlar. Diğer çağıranlar (`OP_VCreate`, rtreecheck, `OP_VBegin`...) aramayı eskisi gibi yapar: hazırlığın dışındadırlar.
+Not: bu, iç içe şema paylaşımının (bölüm 9) eksikliğinin bir belirtisidir; başka bir `c_find_table` çağrısı hazırlık içinden gelirse aynı şekilde düşer. Kalıcı çözüm `Source::Refs` ve `c_prepare_while_interrupted`'in kalkması ile gelir.
+
+### Ertelenen şema sıfırlaması
+| C | Port |
+|---|---|
+| `sqlite3ResetOneSchema(db,iDb>=0)`: `DB_ResetWanted`, `bPendingSchemaReset=1` (build.c:641-649) | `c_note_reset_wanted` (OP_Transaction çerez uyuşmazlığı) |
+| döngü: istenmeyen -> yok; `DbMaskTest(m,i)` (sqlite3VdbeSchemaInUse) -> `bPendingSchemaReset=1`; yoksa `sqlite3ExpireStmtsUsingSchema` + `sqlite3SchemaClear` (build.c:651-668) | `c_expire_reset_wanted(in_use)` |
+| `sqlite3VdbeHalt`: `bPendingSchemaReset && nVdbeActive==0` -> `sqlite3ResetOneSchema(db,-1,0)` (vdbeaux.c:3604) | `finish_activity` ve `abort_write_statement_inner` içinde son etkin deyim bitince `c_expire_reset_wanted(0)` |
+Port şemayı hemen yeniden yüklediği için `sqlite3SchemaClear` karşılığı yok; yalnız süresi doldurma ertelenir/yeniden denenir.
+
+### `PRAGMA incremental_vacuum`
+`StmtCategory::IncrementalVacuum` (ikinci bir yürütücü: kendi yazma ön kilidi, `RunningExec::IncrementalVacuum`, `parse_incremental_vacuum_limit`) silindi; deyim programdır (pragma.c:873 `sqlite3BeginWriteOperation`, `OP_IncrVacuum` vdbe.c:8512 + `OP_ResultRow`), Write kategorisinde çalışır. Yaklaşık 340 satır.
+
+### B listesi: `find_relation_in_set` kullanıcıları, taklit ettikleri C kararı
+| Yer | Ne yapıyor | C karşılığı | Durum |
+|---|---|---|---|
+| `compute_op_transaction_db_mask` (lib.rs) sonu | program yokken INSERT'in veritabanını tahmin | `p->btreeMask` (`sqlite3VdbeUsesBtree`, vdbeaux.c:2074) | silindi |
+| `check_c_prepare_error` (~8851) | görünüm yazma hedefinde eksik collation hatasını öne al | insert.c/`sqlite3Insert` görünümde `sqlite3ViewGetColumnNames`, hata hazırlık sırası | kaldı: tanı sırası taklidi; `c_prepare_diagnostic` sonuçlarıyla birleşince gider |
+| `PreparedReadSchema::prepare_join/prepare_read` (~9006, 9125, 9137) | okuma deyimi için şema çerezinin kapsamlı `OP_Transaction` ön denetimi | `OP_Transaction P3/P4` (vdbe.c:4366-4398) | kaldı: programın kendi denetiminin tekrarı; programdan okunur (`btree_mask`) ama `snapshot` kaynakları eski katalogda |
+| `refine_prepare_error` (~9973) | `cannot UPSERT a view` ileti sırası | insert.c: görünüm denetimi UPSERT'ten önce | kaldı: tanı sırası |
+| `compile_in_session` (~11382) | `sqlite_stat1` yazılırken kirlenen veritabanını bul | analyze.c `sqlite3AnalysisLoad`/`DBFLAG` yok; C stat'ı `OP_ParseSchema`/`sqlite3ResetAllSchemasOfConnection` ile yeniden yükler | kaldı: `c_mark_stat_dirty` C'de karşılığı olmayan bir önbellek bayrağı; C tabanlı yeniden yükleme gelince gider |
+| `column_decltype` (~12029) | `SELECT *` sütun tür adları | select.c `generateColumnTypes` (programın `OP_ColumnType` yok; `sqlite3_column_decltype` Vdbe `aColName` COLNAME_DECLTYPE) | kaldı: programın `aColName`ından okunmalı |
+| `check_pragma_runs_once` (~13171) | integrity_check hedef tablosu var mı | pragma.c integrity_check: `sqlite3LocateTable`/`sqlite3FindTable(zRight)` | kaldı: `&ConnectionInner` ile `c_generator_scope` (`&mut`) uyuşmaz |
+| `vdbe_host.rs:187`, `stmt_class.rs:216` | WITHOUT ROWID seek eşleştirmesi, dtrace | yok (hızlı yol artığı) / yalnız dtrace | kaldı |
+| `vtab.rs:1667` | modül deyimi sanal tabloya yazıyorsa `SQLITE_LOCKED` | vtab.c `sqlite3VtabLock`/`sqlite3_declare_vtab` kilidi (`VTable` kullanımda) | kaldı |
