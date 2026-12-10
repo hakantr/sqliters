@@ -30,67 +30,6 @@ pub(crate) enum StmtCategory {
     Vacuum,
 }
 
-/// Returns `true` when `stmt` must load `sqlite_schema` at `prepare` time (`PragFlg_NeedSchema` / `prepare.c`).
-pub(crate) fn stmt_loads_schema_on_prepare(stmt: &Stmt) -> bool {
-    if let Stmt::Explain { stmt: inner, .. } = stmt {
-        return stmt_loads_schema_on_prepare(inner);
-    }
-    // attach.c:382 reads the schema before compiling ATTACH. On a fresh
-    // connection this also loads the main database's text encoding.
-    if matches!(stmt, Stmt::AttachDatabase { .. }) || stmt_requires_schema(stmt) {
-        return true;
-    }
-    if matches!(stmt, Stmt::Pragma { name, value: None, .. } if name.eq_ignore_ascii_case("encoding")) {
-        return true;
-    }
-    matches!(
-        stmt,
-        Stmt::Pragma { name, .. }
-            if matches!(
-                name.to_ascii_uppercase().as_str(),
-                "AUTO_VACUUM" | "INCREMENTAL_VACUUM" | "DEFAULT_CACHE_SIZE" | "CACHE_SIZE" | "SYNCHRONOUS"
-                    // (PragFlg_NeedSchema: pragma.c reads the schema before coding it)
-                    | "TABLE_LIST"
-            )
-    )
-}
-
-/// Returns `true` when C's `sqlite3Pragma()` calls `sqlite3ReadSchema()` for `stmt` at prepare:
-/// the pragmas whose `aPragmaName[]` entry has `PragFlg_NeedSchema` (`pragma.c` "Make sure the
-/// database schema is loaded if the pragma requires that") and the query form of
-/// `PRAGMA encoding` (`PragTyp_ENCODING`, `!zRight`). Used only for the state of C's connection
-/// that the code generator port mirrors (`DB_SchemaLoaded`, `DBFLAG_EncodingFixed`).
-pub(crate) fn c_pragma_reads_schema(stmt: &Stmt) -> bool {
-    let Stmt::Pragma { name, value, .. } = stmt else {
-        return false;
-    };
-    let n = name.to_ascii_lowercase();
-    matches!(
-        n.as_str(),
-        "auto_vacuum"
-            | "cache_size"
-            | "default_cache_size"
-            | "foreign_key_check"
-            | "foreign_key_list"
-            | "incremental_vacuum"
-            | "index_info"
-            | "index_list"
-            | "index_xinfo"
-            | "integrity_check"
-            | "journal_mode"
-            | "max_page_count"
-            | "optimize"
-            | "page_count"
-            | "quick_check"
-            | "stats"
-            | "synchronous"
-            | "table_info"
-            | "table_list"
-            | "table_xinfo"
-            | "wal_checkpoint"
-    ) || (n == "encoding" && value.is_none())
-}
-
 /// Returns `true` when `stmt` verifies `sqlite_schema` cookie on `step()` (`OP_Transaction` `P3 != 0`).
 pub(crate) fn stmt_requires_schema(stmt: &Stmt) -> bool {
     match stmt {

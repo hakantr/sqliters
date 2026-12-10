@@ -62,7 +62,7 @@ pub(crate) fn machine_program_with_prepare(
     raw_sql: &str,
     n_param: usize,
     bound_values: Option<&[Value]>,
-    prepared: Option<Box<Program>>,
+    prepared: Option<PrepareResult>,
 ) -> Result<Option<Arc<Program>>> {
     if matches!(stmt, Some(Stmt::Pragma { schema: Some(schema), name, value: Some(_) })
         if schema.eq_ignore_ascii_case("main") && name.eq_ignore_ascii_case("quick_check"))
@@ -250,11 +250,12 @@ pub(crate) fn nested_from_read_program(
     stmt: &Stmt,
     sql: &str,
     n_param: usize,
+    prepared: Option<PrepareResult>,
 ) -> Result<Option<Arc<Program>>> {
     if !matches!(stmt, Stmt::Select(_)) {
         return Ok(None);
     }
-    read_machine_program(inner, Some(stmt), sql, n_param, None, None)
+    read_machine_program(inner, Some(stmt), sql, n_param, None, prepared)
 }
 
 /// SQLITE_TESTCTRL_INTERNAL_FUNCTIONS: expr_compare(), expr_implies_expr() and
@@ -335,7 +336,7 @@ fn read_codegen_blocker(_inner: &ConnectionInner) -> Option<&'static str> {
 
 fn read_machine_program(
     inner: &mut ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, _n_param: usize, bound_values: Option<&[Value]>,
-    precompiled: Option<Box<Program>>,
+    precompiled: Option<PrepareResult>,
 ) -> Result<Option<Arc<Program>>> {
     // (a SELECT, or a pragma whose program only reads: integrity_check, page_count,
     // freelist_count, the header values, table_info, ...)
@@ -348,7 +349,7 @@ fn read_machine_program(
     // (sqlite3_prepare: the program of C's code generator is the statement's, or its error is
     // the prepare's - sqlite3Reprepare() of a statement with bound values gives the planner
     // those values, sqlite3VdbeGetBoundValue())
-    let prepared = precompiled.map(PrepareResult::Program).unwrap_or_else(|| match bound_values {
+    let prepared = precompiled.unwrap_or_else(|| match bound_values {
         Some(values) => crate::cgen::c_prepare_bound(inner, raw_sql, values).0,
         None => crate::cgen::c_prepare(inner, raw_sql).0,
     });
@@ -464,6 +465,7 @@ pub(crate) fn machine_write_program(
     stmt: Option<&Stmt>,
     raw_sql: &str,
     bound_values: Option<&[Value]>,
+    prepared: Option<(PrepareResult, bool)>,
 ) -> (WriteRoute, bool) {
     if !matches!(
         stmt,
@@ -496,9 +498,15 @@ pub(crate) fn machine_write_program(
     }
     // (sqlite3Reprepare() sets pParse->pReprepare: the values bound so far are what
     // sqlite3VdbeGetBoundValue() returns while the statement is coded again)
-    let (r, _, loaded) = match bound_values {
-        Some(values) => crate::cgen::c_prepare_bound(inner, raw_sql, values),
-        None => crate::cgen::c_prepare(inner, raw_sql),
+    let (r, loaded) = match prepared {
+        Some(done) => done,
+        None => {
+            let (r, _, loaded) = match bound_values {
+                Some(values) => crate::cgen::c_prepare_bound(inner, raw_sql, values),
+                None => crate::cgen::c_prepare(inner, raw_sql),
+            };
+            (r, loaded)
+        }
     };
     let route = match r {
         PrepareResult::Program(p) => {
