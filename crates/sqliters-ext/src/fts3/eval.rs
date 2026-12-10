@@ -170,6 +170,10 @@ fn eval_phrase_load(
     Ok(())
 }
 
+/// How many bytes after a position list stay visible in `Phrase::poslist` (C's pointer
+/// into the doclist buffer lets a reader run on past the 0x00 terminator).
+pub(crate) const POSLIST_TAIL: usize = 64;
+
 /// `FTS3_BUFFER_PADDING` (fts3Int.h)
 const FTS3_BUFFER_PADDING: usize = 8;
 
@@ -538,7 +542,9 @@ impl Eval {
         let mut it = list_start;
         poslist_copy(None, all, &mut it);
         poslist.clear();
-        poslist.extend_from_slice(&all[list_start..it.min(all.len())]);
+        // the list as the doclist buffer holds it: a corrupt column header can make a reader
+        // run on into the bytes that follow (C reads the buffer itself)
+        poslist.extend_from_slice(&all[list_start..(it + POSLIST_TAIL).min(all.len())]);
         dl.n_list = it - list_start;
         let mut pe = it;
         while pe < all.len() && all[pe] == 0 {
@@ -676,7 +682,7 @@ impl Eval {
             p.doclist.next_docid = it;
             if !eof {
                 let s = it.unwrap_or(0);
-                let e = (s + n_list as usize).min(all.len());
+                let e = (s + n_list as usize + POSLIST_TAIL).min(all.len());
                 p.poslist = all[s.min(all.len())..e].to_vec();
                 p.doclist.n_list = n_list as usize;
             }
