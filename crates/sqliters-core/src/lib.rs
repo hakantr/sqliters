@@ -12748,6 +12748,19 @@ impl Statement {
     }
 
     fn reprepare_in_open_tx(&mut self, inner: &mut ConnectionInner) -> Result<()> {
+        // sqlite3Reprepare() is a sqlite3Prepare(): the generator's sqlite3_log calls of its one
+        // pass are written (where.c constructAutomaticIndex, SQLITE_WARNING_AUTOINDEX)
+        #[cfg(feature = "test-diagnostics")]
+        let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
+        let res = self.reprepare_in_open_tx_logged(inner);
+        #[cfg(feature = "test-diagnostics")]
+        if capture {
+            sqliters_types::test_diagnostics::end_codegen_log_capture();
+        }
+        res
+    }
+
+    fn reprepare_in_open_tx_logged(&mut self, inner: &mut ConnectionInner) -> Result<()> {
         inner.db_set.vtab_registry_mut().unlock_pending();
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
