@@ -544,7 +544,10 @@ fn c_reference_3_54_1_and_phase1_3_manifest() {
     fs::write(&manifest_out, &manifest_json).expect("write phase1_3_manifest.json");
     let read_back = fs::read_to_string(&manifest_out).expect("read phase1_3_manifest.json");
     assert!(read_back.contains("\"autovacuum\": true"));
-    assert!(read_back.contains("\"incr_vacuum\": true"));
+    // (the C testfixture's ::sqlite_options (test_config.c) has no incr_vacuum key; it has
+    // shared_cache=1, c-opts dump of the 3.56 testfixture)
+    assert!(!read_back.contains("\"incr_vacuum\""));
+    assert!(read_back.contains("\"shared_cache\": true"));
     assert!(read_back.contains("\"production_1024_shifted_ptrmap_page\": 1048578"));
 }
 
