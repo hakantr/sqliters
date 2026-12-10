@@ -2380,7 +2380,11 @@ impl<'a> Parse<'a> {
         // (prepare.c:331-345: a load that adopted the file's text encoding made its objects under
         // it: the objects are C's schema of that encoding, not of the one the prepare began with)
         let key = self.schema_cache_key();
-        if self.a_schema.len() != self.db.a_db.len() || self.a_schema.iter().any(|s| !s.loaded) {
+        // (a database this run never loaded is one C loaded elsewhere or has not loaded yet,
+        // e.g. the one ATTACH loaded in sqlite3Init, attach.c:271: the loaded ones keep their
+        // objects, sqlite3ResetAllSchemasOfConnection() is the only thing that drops them,
+        // attach.c:276-290. A load that failed leaves a partial state: not kept.)
+        if self.a_schema.len() != self.db.a_db.len() || self.init_read_err || self.a_schema.iter().any(|s| !s.loaded && s.at.is_some()) {
             return;
         }
         // (sqlite3DeleteReturning, a cleanup of the parse: the RETURNING trigger leaves the
