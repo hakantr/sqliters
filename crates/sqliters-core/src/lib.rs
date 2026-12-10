@@ -13481,6 +13481,10 @@ impl Statement {
                     let e = inner.abort_read_io_error(hid, &e, shared);
                     self.lifecycle = StatementLifecycle::Halted { last_error: Some(e.clone()) };
                     return Err(e);
+                } else if !vm.prog.read_only {
+                    // vdbeaux.c:3409-3436: the writer of an autocommit connection rolls back
+                    let read_only = vm.prog.read_only;
+                    inner.with_default_exec_ctx(shared, summary, |ctx| vdbe_host::rollback_failed_control(ctx, read_only));
                 }
                 inner.activity.remove(hid);
                 inner.finish_deferred_fk_reader(vm.prog.b_is_reader, summary);
