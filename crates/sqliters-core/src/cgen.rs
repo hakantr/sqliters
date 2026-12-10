@@ -144,6 +144,8 @@ struct CgenHost<'a> {
     /// The imposter tables of every database (lower case) and their `imposterTable`, computed
     /// on first use: the generator asks for each table of a schema it loads.
     imposters: std::cell::OnceCell<Vec<(usize, String, u8)>>,
+    /// The collating sequence entries the schema loads of this prepare made (callback.c:262).
+    coll_entries: std::cell::RefCell<Vec<String>>,
 }
 
 /// `SQLITE_INDEX_CONSTRAINT_*` -> the core's operator.
@@ -335,8 +337,6 @@ pub(crate) fn registration_replaces_definition(
 pub(crate) struct FunctionHost<'a>(pub &'a FunctionRegistry, pub sqliters_codegen::sqliteint::LentSchemaSlot);
 
 impl Host for FunctionHost<'_> {
-    fn find_collation(&self, _name: &str) -> Option<String> {
-        None
     fn lend_schema_cache(&self, cache: Box<sqliters_codegen::sqliteint::SchemaCache>) {
         self.1.lend(cache);
     }
@@ -345,6 +345,8 @@ impl Host for FunctionHost<'_> {
         self.1.take()
     }
 
+    fn find_collation(&self, _name: &str) -> Option<String> {
+        None
     }
 
     fn deleted_user_arities(&self, name: &str) -> Vec<i16> {
@@ -853,6 +855,25 @@ impl Host for CgenHost<'_> {
 
     fn find_collation(&self, name: &str) -> Option<String> {
         self.collations().registered_name(name)
+    }
+
+    fn has_collation_entry(&self, name: &str) -> bool {
+        self.collations().has_entry(name)
+            || self.coll_entries.borrow().iter().any(|n| n.eq_ignore_ascii_case(name))
+    }
+
+    fn note_collation_entry(&self, name: &str) {
+        if self.has_collation_entry(name) {
+            return;
+        }
+        // (the entry stays in db->aCollSeq: the connection's registry keeps it)
+        if let Source::Lent { inner, .. } = &self.src
+            && let Ok(mut inner) = inner.try_borrow_mut()
+        {
+            inner.collations.note_entry(name);
+            return;
+        }
+        self.coll_entries.borrow_mut().push(name.to_owned());
     }
 
     fn table_imposter(&self, i_db: usize, name: &str) -> u8 {
@@ -1470,6 +1491,7 @@ pub(crate) fn prepare_nested(
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),
+        coll_entries: std::cell::RefCell::new(Vec::new()),
     };
     let mut db = make_db_from(st, &host);
     // (a statement prepared while the calling statement is inside sqlite3_step())
@@ -1517,6 +1539,7 @@ pub(crate) fn run_alter_function(
         vtab_misses: Some(vtab_misses),
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),
+        coll_entries: std::cell::RefCell::new(Vec::new()),
     };
     let mut db = make_db_from(st, &host);
     // (the function runs inside the statement's sqlite3_step())
@@ -1623,6 +1646,7 @@ pub(crate) fn run_init_check(
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),
+        coll_entries: std::cell::RefCell::new(Vec::new()),
     };
     let mut db = make_db_from(st, &host);
     db.x_auth = false;
@@ -1664,6 +1688,7 @@ pub(crate) fn c_apply_schema_event(
             vtab_misses: None,
             vtabs: std::cell::RefCell::new(Vec::new()),
             imposters: std::cell::OnceCell::new(),
+        coll_entries: std::cell::RefCell::new(Vec::new()),
         };
         let mut db = make_db_from(&DbState::of_ctx(ctx), &host);
         db.x_auth = false;
@@ -1721,6 +1746,7 @@ fn c_prepare_impl(
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),
+        coll_entries: std::cell::RefCell::new(Vec::new()),
     };
     // (the generator's `sqlite3 *db`: read once; the lent connection is not borrowed after)
     let build = || match (&host.src, read_only) {
@@ -1802,6 +1828,7 @@ pub(crate) fn c_generator_scope<R>(inner: &mut ConnectionInner, f: impl for<'a> 
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),
+        coll_entries: std::cell::RefCell::new(Vec::new()),
     };
     let db = match &host.src {
         Source::Lent { inner, .. } => make_db(&inner.borrow(), &host),
@@ -1861,6 +1888,7 @@ pub(crate) fn prepare_nested_pragma_program_with(
         vtab_misses: None,
         vtabs: std::cell::RefCell::new(Vec::new()),
         imposters: std::cell::OnceCell::new(),
+        coll_entries: std::cell::RefCell::new(Vec::new()),
     };
     let mut db = Db::new(&host);
     db.enc = ctx.encoding() as u8;

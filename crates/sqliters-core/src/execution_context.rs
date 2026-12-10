@@ -917,6 +917,10 @@ impl std::fmt::Debug for CollationRegistry {
 }
 
 impl CollationRegistry {
+    /// `sqlite3FindCollSeq(db, enc, name, 0)!=0`: `aCollSeq` has an entry of that name.
+    pub(crate) fn has_entry(&self, name: &str) -> bool {
+        self.c_entries.iter().any(|n| n.eq_ignore_ascii_case(name))
+    }
     pub(crate) fn note_entry(&mut self, name: &str) -> String {
         if let Some(first) = self.c_entries.iter().find(|n| n.eq_ignore_ascii_case(name)) {
             return first.clone();

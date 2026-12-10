@@ -1377,6 +1377,12 @@ pub trait Host {
     /// (`sqlite3FindCollSeq`; the lookup ignores ASCII case). BINARY, NOCASE and RTRIM are
     /// known to the code generator itself.
     fn find_collation(&self, name: &str) -> Option<String>;
+    /// `sqlite3FindCollSeq(db, enc, name, 0)!=0` for an entry without a comparison function:
+    /// callback.c:262 `findCollSeqEntry(create=1)` makes one of the name a schema being loaded
+    /// uses (`sqlite3LocateCollSeq` while `db->init.busy`), and it stays in `db->aCollSeq`.
+    fn has_collation_entry(&self, _name: &str) -> bool { false }
+    /// The entry `sqlite3LocateCollSeq()` makes while `db->init.busy` (see [`Self::has_collation_entry`]).
+    fn note_collation_entry(&self, _name: &str) {}
     /// The rows of `sqlite_schema` of database `i_db` in rowid order ("SELECT*FROM
     /// sqlite_schema ORDER BY rowid" of `sqlite3InitOne()`): the generator builds its schema
     /// objects from the SQL text of these rows exactly as `sqlite3InitCallback()` does.
@@ -1474,13 +1480,6 @@ pub trait Host {
     }
 }
 
-/// A [`Host`] with no application-defined functions or collations.
-#[derive(Default)]
-pub struct NoHost(LentSchemaSlot);
-impl Host for NoHost {
-    fn user_functions(&self, _name: &str) -> Vec<Arc<FuncDef>> {
-        Vec::new()
-    }
 /// The place a [`Host`] keeps the schema objects a prepare lends to its nested prepares.
 #[derive(Default)]
 pub struct LentSchemaSlot(std::cell::RefCell<Option<Box<SchemaCache>>>);
@@ -1493,14 +1492,21 @@ impl LentSchemaSlot {
     }
 }
 
-    fn find_collation(&self, _name: &str) -> Option<String> {
-        None
-    }
+/// A [`Host`] with no application-defined functions or collations.
+#[derive(Default)]
+pub struct NoHost(LentSchemaSlot);
+impl Host for NoHost {
     fn lend_schema_cache(&self, cache: Box<SchemaCache>) {
         self.0.lend(cache);
     }
     fn take_lent_schema_cache(&self) -> Option<Box<SchemaCache>> {
         self.0.take()
+    }
+    fn user_functions(&self, _name: &str) -> Vec<Arc<FuncDef>> {
+        Vec::new()
+    }
+    fn find_collation(&self, _name: &str) -> Option<String> {
+        None
     }
 }
 

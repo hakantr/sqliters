@@ -10624,59 +10624,6 @@ impl Statement {
         result
     }
 
-    /// build.c sqlite3Reindex(): the indexes the statement rebuilds get their KeyInfo while
-    /// it is coded (sqlite3RefillIndex -> sqlite3LocateCollSeq): one whose collation the
-    /// connection does not define fails the prepare. The name is a collation when an index
-    /// uses it (its CollSeq entry exists from the schema) or the connection defines it.
-    fn c_reindex_collation_error(
-        inner: &mut ConnectionInner,
-        target: Option<&sqliters_syntax::QualifiedName>,
-    ) -> Option<SqliteError> {
-        // (sqlite3ReadSchema failing, e.g. NOMEM, fails the prepare)
-        if let Err(e) = inner.ensure_schemas_loaded_for_prepare(false) {
-            return Some(e);
-        }
-        let uses = |ix: &crate::schema::IndexSchema, c: &str| {
-            ix.columns.iter().any(|col| col.sort_order.collation_name().eq_ignore_ascii_case(c))
-        };
-        let name_is_collation = target.is_some_and(|qn| {
-            qn.schema.is_none()
-                && (inner.collations.has_collation(&qn.name)
-                    || inner.db_set.slots().iter().any(|s| s.schema.indexes.iter().any(|ix| uses(ix, &qn.name))))
-        });
-        for slot in inner.db_set.slots() {
-            if let Some(qn) = target
-                && let Some(sch) = &qn.schema
-                && !slot.name.eq_ignore_ascii_case(sch)
-            {
-                continue;
-            }
-            for ix in &slot.schema.indexes {
-                let selected = match target {
-                    None => true,
-                    Some(qn) if name_is_collation => uses(ix, &qn.name),
-                    Some(qn) => {
-                        ix.table_name.eq_ignore_ascii_case(&qn.name) || ix.name.eq_ignore_ascii_case(&qn.name)
-                    }
-                };
-                if !selected {
-                    continue;
-                }
-                for col in &ix.columns {
-                    if let Some(cc) = &col.sort_order.custom_collation
-                        && !inner.collations.has_collation(&cc.name)
-                    {
-                        return Some(SqliteError::with_extended(
-                            sqliters_types::extended::SQLITE_ERROR_MISSING_COLLSEQ,
-                            format!("no such collation sequence: {}", cc.name),
-                        ));
-                    }
-                }
-            }
-        }
-        None
-    }
-
     fn compile_in_session(
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
@@ -10695,11 +10642,6 @@ impl Statement {
         let _ = cgen::take_c_rowest_clamped();
         let _ = cgen::take_c_pragma_effects();
         let (stmt_opt, tail) = match parse_one_for_prepare_limited(sql, inner.db_set.function_arg_limit()) {
-            Ok((Some(Stmt::Reindex(target)), _))
-                if let Some(e) = Self::c_reindex_collation_error(inner, target.as_ref()) =>
-            {
-                return Err(e);
-            }
             Ok(x) => x,
             Err(e) => {
                 if !cgen::is_explain(sql) {
