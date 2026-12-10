@@ -8774,6 +8774,10 @@ fn select_schema_use_of(
     if matches!(
         stmt,
         Stmt::Select(_) | Stmt::Explain { .. } | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
+            | Stmt::CreateIndex(_) | Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::DropIndex { .. }
+            | Stmt::DropView { .. } | Stmt::DropTrigger { .. } | Stmt::CreateView(_) | Stmt::CreateTrigger(_)
+            | Stmt::CreateTableAs { .. } | Stmt::Analyze(_) | Stmt::Reindex(_) | Stmt::AlterTable { .. }
+            | Stmt::Begin { .. } | Stmt::Commit | Stmt::Rollback { .. } | Stmt::Savepoint(_) | Stmt::Release(_)
     ) && !inner.authorizer.is_some() && prepare_first
     {
         inner.c_schema_read_err = None;
