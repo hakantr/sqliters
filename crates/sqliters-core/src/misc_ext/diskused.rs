@@ -173,7 +173,12 @@ impl DiskUsed<'_> {
         } else {
             num as f64 * 100.0 / denom as f64
         };
-        let mut z_num = pf(if r >= 10.0 { "%.3g" } else { "%.2g" }, &[Value::Real(r)]);
+        // diskused.c:272 (f565c8e): avoid exponential notation for very small percentages.
+        let mut z_num = if r > 0.0 && r < 0.0001 {
+            "<0.0001".to_string()
+        } else {
+            pf(if r >= 10.0 { "%.3g" } else { "%.2g" }, &[Value::Real(r)])
+        };
         z_num.truncate(94);
         let n_leading = match z_num.find('.') {
             None => {
