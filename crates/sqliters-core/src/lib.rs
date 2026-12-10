@@ -973,7 +973,7 @@ pub(crate) fn call_scoped_collation_in_session(
     b: &[u8],
 ) -> Result<i32> {
     inner.publish(shared);
-    let (sa, sb) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+    let (sa, sb) = (sqliters_types::value::c_utf8_text(a), sqliters_types::value::c_utf8_text(b));
     callback(Some(&mut ScopedScalarSession { shared, inner }), &sa, &sb).map(|order| order as i32)
 }
 
