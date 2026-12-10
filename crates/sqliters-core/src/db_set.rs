@@ -22,7 +22,7 @@ use sqliters_types::{
 use sqliters_vdbe::BtreeAccess;
 use sqliters_vfs::Vfs;
 
-use crate::schema::{IndexSchema, Schema, TableSchema, ViewSchema};
+use crate::schema::{Schema, TableSchema, ViewSchema};
 use crate::trigger::{
     SQLITE_MAX_TRIGGER_DEPTH, SQLITE_MAX_TRIGGER_STEPS, TriggerSchema,
     is_reserved_trigger_or_system_name,
@@ -2466,51 +2466,6 @@ impl DatabaseSet {
             .find(|slot| slot.schema_instance_id == instance_id)
     }
 
-    /// Locates a secondary index across [`DatabaseSet`] (`temp -> main -> attached` when unqualified).
-    pub fn find_index_in_set(&self, qname: &QualifiedName) -> Option<(DatabaseId, &IndexSchema)> {
-        if let Some(ref s) = qname.schema {
-            let db_id = self.find_db_id(s)?;
-            let slot = self.slot(db_id)?;
-            slot.btree.as_ref()?;
-            slot.schema.find_index(&qname.name).map(|idx| (db_id, idx))
-        } else {
-            for db_id in self.unqualified_search_order() {
-                if let Some(slot) = self.slot(db_id)
-                    && let Some(idx) = slot.schema.find_index(&qname.name)
-                {
-                    return Some((db_id, idx));
-                }
-            }
-            None
-        }
-    }
-
-    /// Locates a secondary index or synthesized `WITHOUT ROWID` PK autoindex across [`DatabaseSet`].
-    pub fn find_index_including_without_rowid_pk_in_set(
-        &self,
-        qname: &QualifiedName,
-    ) -> Option<(DatabaseId, IndexSchema)> {
-        if let Some(ref s) = qname.schema {
-            let db_id = self.find_db_id(s)?;
-            let slot = self.slot(db_id)?;
-            slot.btree.as_ref()?;
-            slot.schema
-                .find_index_including_without_rowid_pk(&qname.name)
-                .map(|idx| (db_id, idx))
-        } else {
-            for db_id in self.unqualified_search_order() {
-                if let Some(slot) = self.slot(db_id)
-                    && let Some(idx) = slot
-                        .schema
-                        .find_index_including_without_rowid_pk(&qname.name)
-                {
-                    return Some((db_id, idx));
-                }
-            }
-            None
-        }
-    }
-
     /// Appends a newly attached database slot (`slots[2..]`), assigning a fresh monotonic
     /// [`SchemaInstanceId`].
     pub fn attach_slot(
@@ -2630,29 +2585,6 @@ impl DatabaseSet {
             }
         }
         redirected
-    }
-
-    /// Locates an active trigger across [`DatabaseSet`] (`temp -> main -> attached` when unqualified;
-    /// exact slot when qualified, matching `sqlite3DropTrigger` in `sqlite/src/trigger.c:681-687`).
-    pub fn find_trigger_in_set(
-        &self,
-        qname: &QualifiedName,
-    ) -> Option<(DatabaseId, &TriggerSchema)> {
-        if let Some(ref s) = qname.schema {
-            let db_id = self.find_db_id(s)?;
-            let slot = self.slot(db_id)?;
-            slot.btree.as_ref()?;
-            slot.schema.find_trigger(&qname.name).map(|tr| (db_id, tr))
-        } else {
-            for db_id in self.unqualified_search_order() {
-                if let Some(slot) = self.slot(db_id)
-                    && let Some(tr) = slot.schema.find_trigger(&qname.name)
-                {
-                    return Some((db_id, tr));
-                }
-            }
-            None
-        }
     }
 
     /// Returns all active triggers attached to `(target_db_id, relation_name)` in exact execution
