@@ -32,9 +32,9 @@ fn without_rowid_pk_index_row_is_not_an_orphan() {
         let conn = Connection::open(&path).unwrap();
         conn.set_defensive(false).unwrap();
         conn.execute_batch(
-            "CREATE TABLE sqlite_stat1x(tbl INTEGER PRIMARY KEY DESC, idx UNIQUE DEFAULT NULL) WITHOUT ROWID;
+            "CREATE TABLE zz1(tbl INTEGER PRIMARY KEY DESC, idx UNIQUE DEFAULT NULL) WITHOUT ROWID;
              PRAGMA writable_schema=ON;
-             UPDATE sqlite_schema SET name='sqlite_autoindex_sqlite_stat1x_1' WHERE name='sqlite_autoindex_sqlite_stat1x_2';",
+             UPDATE sqlite_schema SET name='sqlite_autoindex_zz1_1' WHERE name='sqlite_autoindex_zz1_2';",
         )
         .unwrap();
     }
