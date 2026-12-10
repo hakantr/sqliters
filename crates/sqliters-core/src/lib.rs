@@ -8806,6 +8806,7 @@ pub(crate) fn connect_vtab_misses(
     inner: &mut ConnectionInner,
     misses: Vec<(usize, String)>,
     tried: &mut Vec<(usize, String)>,
+    found: &dyn Fn() -> Option<crate::vtab::VirtualTableRef>,
 ) -> bool {
     let mut any = false;
     for (i_db, table) in misses {
@@ -8825,7 +8826,7 @@ pub(crate) fn connect_vtab_misses(
             inner.ensure_schemas_loaded_for_prepare(false).map(|_| ())
         }).and_then(|()| inner.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
             ctx.stmt_tx.interrupt_vtab_declaration = interrupted;
-            crate::vtab::ensure_vtab_connected(ctx, DatabaseId(i_db), &table, true).map(|_| ())
+            crate::vtab::ensure_vtab_connected_found(ctx, DatabaseId(i_db), &table, true, Some(found())).map(|_| ())
         }));
         if let Err(e) = res {
             cgen::note_vtab_connect_error(i_db, &table, e.extended_code, e.message);
