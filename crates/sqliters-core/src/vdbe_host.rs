@@ -919,6 +919,9 @@ macro_rules! host_common {
             if self.dbs().temp_store().is_memory() {
                 let opts = PagerOpenOptions {
                     lock_geometry: Some(self.dbs().lock_geometry()),
+                    // sqlite3BtreeOpen: a new transient database takes SQLITE_DEFAULT_PAGE_SIZE
+                    // (btree.c:2640-2660), the same default an attached database gets.
+                    default_page_size: self.dbs().attach_page_size(),
                     db_kind: Some(DatabaseKind::PrivateTemporary),
                     temp_in_memory: true,
                     ..PagerOpenOptions::default()
@@ -931,6 +934,9 @@ macro_rules! host_common {
             }
             let opts = PagerOpenOptions {
                 lock_geometry: Some(self.dbs().lock_geometry()),
+                // sqlite3BtreeOpen: a new transient database takes SQLITE_DEFAULT_PAGE_SIZE
+                // (btree.c:2640-2660), the same default an attached database gets.
+                default_page_size: self.dbs().attach_page_size(),
                 ..PagerOpenOptions::default()
             };
             let mut index = Btree::open_transient_index(Arc::clone(self.dbs().disk_vfs()), opts)?;
