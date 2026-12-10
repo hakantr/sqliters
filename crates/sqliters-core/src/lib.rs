@@ -4631,12 +4631,22 @@ impl Connection {
                 let pager_opts = effective_options.to_pager_options(DatabaseKind::Memory);
                 let mem_vfs: Arc<dyn Vfs> =
                     Arc::new(MemoryVfs::with_lock_geometry(options.lock_geometry));
-                let btree = Btree::open_with_options(
-                    mem_vfs,
-                    Some(Path::new(":memory:")),
-                    OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MEMORY,
-                    pager_opts,
-                )?;
+                // btree.c:2640-2650: a URI memory database is sharable by name
+                let mem_flags = OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MEMORY;
+                let btree = if !parsed.path.is_empty()
+                    && share_requested(apply_shared_cache_default(flags).0, parsed.cache_shared)
+                {
+                    Btree::open_memory_sharing(
+                        mem_vfs,
+                        &parsed.path,
+                        Path::new(":memory:"),
+                        mem_flags,
+                        pager_opts,
+                        |_| false,
+                    )?
+                } else {
+                    Btree::open_with_options(mem_vfs, Some(Path::new(":memory:")), mem_flags, pager_opts)?
+                };
                 return Self::from_btree_with_disk_vfs(
                     btree,
                     disk_vfs,
@@ -4688,12 +4698,15 @@ impl Connection {
             let mem_vfs: Arc<dyn Vfs> =
                 Arc::new(MemoryVfs::with_lock_geometry(options.lock_geometry));
             let pager_opts = effective_options.to_pager_options(DatabaseKind::Memory);
-            let btree = Btree::open_with_options(
-                mem_vfs,
-                Some(p),
-                OpenFlags(flags.0 & !OpenFlags::URI.0) | OpenFlags::MEMORY,
-                pager_opts,
-            )?;
+            let mem_flags = OpenFlags(flags.0 & !OpenFlags::URI.0) | OpenFlags::MEMORY;
+            // btree.c:2640-2650: `isMemdb` stays sharable under SQLITE_OPEN_URI
+            let btree = if flags.contains(OpenFlags::URI)
+                && share_requested(apply_shared_cache_default(flags).0, None)
+            {
+                Btree::open_memory_sharing(mem_vfs, ":memory:", p, mem_flags, pager_opts, |_| false)?
+            } else {
+                Btree::open_with_options(mem_vfs, Some(p), mem_flags, pager_opts)?
+            };
             return Self::from_btree_with_disk_vfs(btree, disk_vfs, effective_options, false);
         }
 
@@ -4766,12 +4779,22 @@ impl Connection {
                 let mem_vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::with_lock_geometry(
                     effective_options.lock_geometry,
                 ));
-                let btree = Btree::open_with_options(
-                    mem_vfs,
-                    Some(Path::new(":memory:")),
-                    OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MEMORY,
-                    pager_opts,
-                )?;
+                // btree.c:2640-2650: a URI memory database is sharable by name
+                let mem_flags = OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MEMORY;
+                let btree = if !parsed.path.is_empty()
+                    && share_requested(apply_shared_cache_default(flags).0, parsed.cache_shared)
+                {
+                    Btree::open_memory_sharing(
+                        mem_vfs,
+                        &parsed.path,
+                        Path::new(":memory:"),
+                        mem_flags,
+                        pager_opts,
+                        |_| false,
+                    )?
+                } else {
+                    Btree::open_with_options(mem_vfs, Some(Path::new(":memory:")), mem_flags, pager_opts)?
+                };
                 return Self::from_btree_with_disk_vfs(
                     btree,
                     vfs,

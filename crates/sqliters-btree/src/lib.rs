@@ -528,6 +528,24 @@ impl Btree {
         })
     }
 
+    /// `sqlite3BtreeOpen` of an in-memory database that is shared by name: a `file::memory:` or
+    /// `file:NAME?mode=memory` URI under `SQLITE_OPEN_SHAREDCACHE` (btree.c:2640-2650:
+    /// `isMemdb` with `SQLITE_OPEN_URI` keeps `sharable`, and `zFullPathname` is the file name
+    /// as given, not a full path name).
+    pub fn open_memory_sharing(
+        vfs: Arc<dyn Vfs>,
+        key: &str,
+        pager_path: &Path,
+        flags: OpenFlags,
+        options: PagerOpenOptions,
+        already_connected: impl Fn(&Arc<SharedSlot>) -> bool,
+    ) -> Result<Self> {
+        let vfs_name = vfs.name().to_owned();
+        Self::open_sharable(key.to_owned(), &vfs_name, already_connected, move || {
+            BtShared::open_with_options(vfs, Some(pager_path), flags, options)
+        })
+    }
+
     /// The registry entry of a sharable handle.
     pub fn shared_slot(&self) -> Option<&Arc<SharedSlot>> {
         self.slot.as_ref()
