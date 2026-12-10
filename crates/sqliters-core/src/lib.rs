@@ -1758,6 +1758,9 @@ pub(crate) struct ConnectionInner {
     /// once, when `Parse.checkSchema` is set): the compile that found the error checked the
     /// schema already, and the prepare's own check is that one.
     pub(crate) c_schema_valid_checked: bool,
+    /// A schema that was loaded was found changed (its cookie differs from the file's) by the last
+    /// [`Self::ensure_schemas_loaded_for_prepare`]: `schemaIsValid()`'s SQLITE_SCHEMA.
+    c_schema_cookie_changed: bool,
     pub(crate) advisory_expire_generation: u64,
     pub(crate) simulated_cleanup_io_error: Option<SqliteError>,
     pub(crate) panic_on_next_pending_drop: bool,
@@ -2991,7 +2994,12 @@ impl ConnectionInner {
     /// prepared again).
     fn c_schema_valid_check(&mut self) -> Result<bool> {
         self.c_schema_valid_checked = true;
-        self.ensure_schemas_loaded_for_prepare(true)
+        self.c_schema_cookie_changed = false;
+        self.ensure_schemas_loaded_for_prepare(true)?;
+        // prepare.c:556-558: "if( DbHasProperty(db, iDb, DB_SchemaLoaded) ) pParse->rc = SQLITE_SCHEMA":
+        // only a loaded schema whose cookie differs is SQLITE_SCHEMA (the prepare is then made
+        // again, prepare.c:860-875); an unloaded one is read by the next prepare, no retry
+        Ok(self.c_schema_cookie_changed)
     }
 
     fn ensure_schemas_loaded_for_prepare(&mut self, force_recheck_open: bool) -> Result<bool> {
@@ -3074,6 +3082,7 @@ impl ConnectionInner {
                 // Another connection changed the schema: OP_Transaction / schemaIsValid find
                 // the cookie changed and call sqlite3ResetOneSchema.
                 let cookie_changed = prev_loaded && prev_cookie != slot.schema.schema_cookie;
+                if cookie_changed { self.c_schema_cookie_changed = true; }
                 // prepare.c sqlite3InitOne executes a schema SELECT. Its successful
                 // autocommit reader halt clears DeferFKs even during outer prepare.
                 let schema_select_finished = load_res.is_ok() || load_res.as_ref().is_err_and(|e|
@@ -3131,6 +3140,7 @@ impl ConnectionInner {
                 load_res?;
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let cookie_changed = prev_loaded && prev_cookie != slot.schema.schema_cookie;
+                if cookie_changed { self.c_schema_cookie_changed = true; }
                 if !prev_loaded
                     || prev_cookie != slot.schema.schema_cookie
                 {
@@ -4977,6 +4987,7 @@ impl Connection {
             c_schema_read_err: None,
             c_checked_rows: None,
             c_schema_valid_checked: false,
+            c_schema_cookie_changed: false,
             advisory_expire_generation: 0,
             simulated_cleanup_io_error: None,
             panic_on_next_pending_drop: false,
