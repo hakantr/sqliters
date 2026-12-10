@@ -390,6 +390,12 @@ Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl
     - **Geçici C dışı ayrım (`4e740d55`):** `hold_last = !is_commit`; port'un Movepage'i önbellek girdisini yeniden numaralandırmak yerine baytları kopyalıyor. Gerçek port ve ayrımın kaldırılması R95'te.
     - **Kalan:** ioerr2-4.3, pagerfault-10a/b/12a, TransferRow sırası.
     - **walfault-15:** bağlam etkisi; bellek enjeksiyonu yineleme sayısı farkı testfixture'ın rastgele akışını kaydırıyor (bellek-sayi sonucu).
+  - **R95 (`trunk-denetim` `285de3ba`, birleşmedi):**
+    - **Gerçek portlar:** `sqlite3PagerMovepage` (pager.c:7230-7330) ve `sqlite3PcacheMove` yazıldı. `hold_last` ayrımı silindi; `incrVacuumStep` iki durumda da C gibi.
+    - **C sırasına çekilenler:** `checkTreePage` sayfayı `end_of_check`'e kadar tutuyor (btree.c:11236). `sqlite3BtreeTransferRow` okuma ve tahsisi iç içe yapıyor (btree.c:9814-9899). Silmede `PagerWrite` `clearCell`'den önce (btree.c:10037).
+    - **Bellek dışı ad farkları:** ioerr2 51 → 0, savepoint4 502 → 0, btreefault 4 → 0, tempfault 254 → 172, incrvacuum_ioerr 168 → 148; pagerfault 230 → 233.
+    - **Kilit günlükleri** (koordinatör, R95 ikilisi): nl3 18/18 satır fark 0, nl5 36/36 fark 0, nl7 59/59 fark 14.
+    - **Kalan:** önbellek taşması sırası (incrvacuum-ioerr-2: C 973 / Rust 1008), ioerr2-3 5.4 okuma sırası, pagerfault-10 bağlam etkisi; R97'de.
 - [ ] **Y-64 İlk trunk geçişi (3.54.1 → `5af112c8`) commit commit denetlenmedi (R59 bulgusu, 2026-12-09).**
   - **Bulgu:** O geçiş C dosyası bazında izlendi (F2.1 satır sayıları), commit bazında tablo çıkmadı. R59 üç trunk commit'inin port'ta hiç olmadığını buldu ve port etti:
     - bd27afc (2026-10-20) ve fa4cadf (2026-10-29): bileşik SELECT'te birleştirme sırasının harmanlaması; select.c:2975-2993, 3166-3168, 3549-3556, 3613-3618;
