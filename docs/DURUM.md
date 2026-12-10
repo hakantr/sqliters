@@ -188,6 +188,7 @@ Worktree temizliği (kullanıcı isteği, 2026-12-07): dalı `tek-c-yolu`'na tam
 
 Kullanıcı konuları teker teker konuşmak istiyor. Açık kararlar:
 
+- **Mutex katmanı ve alternatif pcache (R73, 2026-12-10).** mutex1/mutex2 C'nin `sqlite3_mutex_methods` katmanını (SQLITE_CONFIG_MUTEX) ve test_mutex.c'nin mutex türü başına giriş sayaçlarını, tkt2565 test_pcache.c'nin alternatif sayfa önbelleğini (SQLITE_CONFIG_PCACHE2, `sqlite3_pcache_methods2`) ister; port'ta ikisi de yok. Öneri (koordinatör): ikisi de C'nin genel API'si olduğu için port edilir; mutex yöntemleri, bellek bütçesindeki R+ kararı gibi C'nin `sqlite3_mutex_enter` noktalarında çağrılır (Rust'ın kendi eşzamanlılığı ayrıca durur), sayaç uydurulmaz, noktası tutmayan fark `bellek-sayi` benzeri bilinçli sapma olur; bu yeni bir sapma türü (`mutex-sayi`) demektir ve kullanıcı kararı gerektirir. Karar gelene kadar pcache2 portu (karar gerektirmeyen kısım) sıraya alınabilir.
 - `ICU`, `MEMSYS3/5`, `LOAD_EXTENSION` için yaklaşım (`docs/OZELLIKLER.md`, "karar" satırları).
 - `simd`/`asm` performans izleri (`docs/ILERI_SURUM.md` §D): yalnız yaprak crate'te `core::arch` izni.
 - PGO için `llvm-tools` kurulumu.
