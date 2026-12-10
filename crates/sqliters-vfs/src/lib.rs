@@ -423,6 +423,20 @@ pub trait VfsFile: Send + Sync {
     /// Flushes OS buffers to persistent storage (`xSync`).
     fn sync(&self, flags: SyncFlags) -> Result<()>;
 
+    /// The file part of [`Self::sync`] (`full_fsync`): unixSync checks its result (and the test
+    /// fixture's `SimulateIOError( rc=1 )`) before it syncs the directory (os_unix.c:3929-3975).
+    #[doc(hidden)]
+    fn sync_file_only(&self, flags: SyncFlags) -> Result<()> {
+        self.sync(flags)
+    }
+
+    /// The directory part of [`Self::sync`]: the one-shot `UNIXFILE_DIRSYNC` sync of the parent
+    /// directory (os_unix.c:3961-3978). A no-op where [`Self::sync_file_only`] did everything.
+    #[doc(hidden)]
+    fn sync_dir_if_pending(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns the current file size in bytes (`xFileSize`).
     fn file_size(&self) -> Result<u64>;
 
@@ -3148,6 +3162,11 @@ impl VfsFile for OsFile {
     }
 
     fn sync(&self, flags: SyncFlags) -> Result<()> {
+        self.sync_file_only(flags)?;
+        self.sync_dir_if_pending()
+    }
+
+    fn sync_file_only(&self, flags: SyncFlags) -> Result<()> {
         let file = self.file_ref()?;
         #[cfg(unix)]
         {
@@ -3167,6 +3186,10 @@ impl VfsFile for OsFile {
                 SqliteError::with_extended(extended::SQLITE_IOERR_FSYNC, ErrorCode::IoErr.as_str())
             })?;
         }
+        Ok(())
+    }
+
+    fn sync_dir_if_pending(&self) -> Result<()> {
         if self.pending_dir_sync.swap(false, AtomicOrdering::SeqCst)
             && let Some(ref p) = self.path
             && let Some(parent) = p.parent()
