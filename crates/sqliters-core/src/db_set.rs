@@ -254,20 +254,12 @@ impl DbSlot {
         use sqliters_types::Value;
         let enc = bt.encoding();
         let writable_schema = bt.writable_schema();
-        let skip_triggers = bt.pager().is_readonly();
+        // prepare.c:404 (trunk 5291906): read all rows on read-only DBs too; sqlite3InitCallback
+        // skips only trigger rows whose SQL starts with "CREATE TRIGGER ".
         let raw = crate::schema::scan_table_incremental(bt, 1)?;
         let mut rows = Vec::with_capacity(raw.len());
         for (_, payload) in &raw {
             let cols = sqliters_types::record::decode_record_with_encoding(payload, enc)?;
-            if skip_triggers
-                && match cols.first() {
-                    None | Some(Value::Null) => true,
-                    Some(Value::Text(t)) => t == "trigger",
-                    _ => false,
-                }
-            {
-                continue;
-            }
             // (prepare.c:114 argv[3]==0: corruptSchema(), reported by the load that gates the
             // schema; with PRAGMA writable_schema the row is left out)
             let root_null = cols.get(3).is_none_or(|v| matches!(v, Value::Null));

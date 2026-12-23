@@ -90,10 +90,20 @@ impl WriteHost<'_, '_> {
         let r = (|| -> Result<()> {
             while vm.exec(self)? {
                 let sub = vm.result_row().first().and_then(sqliters_vdbe::attach_c::value_text);
-                // "The secondary SQL must be one of CREATE TABLE, CREATE INDEX, or INSERT."
+                // vacuum.c:54-58 (trunk 077dcbf): only allow the exact SQL prefixes that SQLite
+                // writes for tables, indexes, and data copy so corrupt schemas cannot execute
+                // CREATE TRIGGER / CREATE VIRTUAL TABLE / arbitrary SQL during VACUUM.
+                #[cfg(feature = "test-diagnostics")]
+                let fault601 = || sqliters_types::test_diagnostics::fault_sim(601) != 0;
+                #[cfg(not(feature = "test-diagnostics"))]
+                let fault601 = || false;
                 if b_select
                     && let Some(sub) = sub
-                    && (sub.starts_with("CRE") || sub.starts_with("INS"))
+                    && (sub.starts_with("CREATE TABLE ")
+                        || sub.starts_with("CREATE INDEX ")
+                        || sub.starts_with("CREATE UNIQUE INDEX ")
+                        || sub.starts_with("INSERT INTO ")
+                        || fault601())
                 {
                     self.vacuum_exec_sql(&sub)?;
                 }
@@ -190,6 +200,8 @@ impl WriteHost<'_, '_> {
         // "sqlite3BtreeClose(pDb->pBt)": the vacuum database goes away, its transaction with it.
         let had_vacuum_db = self.ctx.inner.db_set.slot_count() > n_db;
         if had_vacuum_db {
+            // vacuum.c:422 (trunk 07d717b): end virtual table transactions before closing vacuum db
+            crate::vtab::vtab_rollback_all(self.ctx);
             if let Some(bt) = self.ctx.inner.db_set.slots_mut()[n_db].btree.as_mut()
                 && bt.transaction_state() != TransactionState::Open
             {

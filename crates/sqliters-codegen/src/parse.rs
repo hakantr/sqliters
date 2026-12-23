@@ -1331,7 +1331,7 @@ impl YyParser {
                 // create_table ::= createkw temp TABLE ifnotexists nm dbnm
                 let (n1, n2, temp, noerr) = (m!(-1).tok, m!(0).tok, m!(-4).i, m!(-2).i);
                 {
-                    crate::build_tab::sqlite3_start_table(p, &n1, &n2, temp != 0, false, false, noerr != 0);
+                    crate::build_tab::sqlite3_start_table(p, &n1, &n2, temp != 0, false, None, noerr != 0);
                 }
             }
             14 => {} // createkw ::= CREATE   (disableLookaside)

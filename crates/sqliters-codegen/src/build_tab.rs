@@ -215,9 +215,10 @@ pub fn sqlite3_start_table(
     name2: &Token,
     is_temp: bool,
     is_view: bool,
-    is_virtual: bool,
+    module: Option<&Token>,
     no_err: bool,
 ) {
+    let is_virtual = module.is_some();
     let i_db: i32;
     let z_name: String;
     let mut name = Token::EMPTY;
@@ -270,7 +271,15 @@ pub fn sqlite3_start_table(
             return;
         }
         let code = A_CODE[usize::from(is_temp) + 2 * usize::from(is_view)];
-        if !is_virtual && sqlite3_auth_check(p, code, Some(&z_name), None, Some(&z_db)) != SQLITE_OK {
+        // build.c:1379 (trunk 66d1cb3): check SQLITE_CREATE_VTABLE here so SQLITE_IGNORE makes
+        // CREATE VIRTUAL TABLE a silent no-op (leaving p.p_new_table == NULL).
+        if let Some(mod_tok) = module {
+            let z_mod = crate::build::sqlite3_name_from_token(p, Some(mod_tok));
+            if sqlite3_auth_check(p, SQLITE_CREATE_VTABLE, Some(&z_name), z_mod.as_deref(), Some(&z_db)) != SQLITE_OK {
+                p.check_schema = true;
+                return;
+            }
+        } else if !is_virtual && sqlite3_auth_check(p, code, Some(&z_name), None, Some(&z_db)) != SQLITE_OK {
             p.check_schema = true;
             return;
         }
@@ -1329,7 +1338,7 @@ fn create_view_body(
         p.error_msg("parameters are not allowed in views");
         return;
     }
-    sqlite3_start_table(p, name1, name2, is_temp, true, false, no_err);
+    sqlite3_start_table(p, name1, name2, is_temp, true, None, no_err);
     let tab = p.p_new_table;
     if tab.is_null() || p.n_err != 0 {
         return;
@@ -1474,6 +1483,13 @@ pub fn sqlite3_create_index(
             return;
         }
         i_db = p.tab(tab).i_db as usize;
+    }
+
+    // build.c:4196 (trunk cff504a): a database that has an index on sqlite_schema is malformed.
+    if tbl_name.nn() && p.tab(tab).z_name.eq_ignore_ascii_case(crate::auth::schema_table(i_db as i32)) {
+        let n = p.tab(tab).z_name.clone();
+        p.error_msgf("table %s may not be indexed", &pf![n]);
+        return;
     }
 
     // (trunk dcb8522) a shadow table may not be indexed either when shadow tables are
@@ -2180,6 +2196,16 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
     });
     if is_create {
         let sql = row.sql.clone().unwrap_or_default();
+        // prepare.c:135-145 (trunk 5291906, 8a88ac7): on a read-only database, skip only
+        // triggers whose SQL begins with "CREATE TRIGGER "; anything else falls through so
+        // corrupt sqlite_schema entries are detected.
+        if row.ty.eq_ignore_ascii_case("trigger")
+            && sql.len() >= 15
+            && sql.as_bytes()[..15].eq_ignore_ascii_case(b"CREATE TRIGGER ")
+            && p.db.a_db.get(i_db).is_some_and(|d| d.has_bt && d.read_only)
+        {
+            return;
+        }
         // The parts of C's parser that are not ported yet: a trigger is only noted on its
         // table.
         if row.ty.eq_ignore_ascii_case("trigger") {

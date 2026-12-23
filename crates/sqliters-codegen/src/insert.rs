@@ -1978,7 +1978,9 @@ fn xfer_optimization(p: &mut Parse, dest: TableId, select: SelectId, mut on_erro
     if (p.db.flags & SQLITE_CountRows) != 0 {
         return false; // xfer opt does not play well with PRAGMA count_changes
     }
-    if p.db.x_auth {
+    // insert.c:3366 (trunk 31a283a): skip source-table authorizer check during VACUUM so
+    // VACUUM copies all columns intact rather than falling back to NULLing IGNOREd columns.
+    if p.db.x_auth && (p.db.m_db_flags & DBFLAG_Vacuum as u32) == 0 {
         let i_db = p.tab(src).i_db;
         if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_SELECT, None, None, None) != SQLITE_OK {
             return false;

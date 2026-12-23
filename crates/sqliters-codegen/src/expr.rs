@@ -2579,6 +2579,13 @@ fn analyze_aggregate(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
             let tmp = p.new_expr(Expr { op: TK_AGG_COLUMN, i_table: ie.i_idx_cur, i_column: ie.i_idx_col as i16, ..Expr::default() });
             find_or_create_agg_info_column(p, agg, tmp);
             if p.n_err != 0 {
+                // expr.c:8008 (trunk 002622a): clear dangling temporary p_c_expr on error.
+                if p.e(tmp).p_agg_info.nn() {
+                    let i_agg = p.e(tmp).i_agg as usize;
+                    if let Some(col) = p.aggm(agg).a_col.get_mut(i_agg) {
+                        col.p_c_expr = ExprId::NULL;
+                    }
+                }
                 return WRC_Abort;
             }
             let i_agg = p.e(tmp).i_agg;

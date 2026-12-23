@@ -663,12 +663,14 @@ fn alter_find_col(p: &mut Parse, tab: TableId, col: &Token) -> Option<i32> {
         p.error_msgf("no such column: %s", &pf![z_name]);
         return None;
     }
-    // "if( sqlite3AuthCheck(pParse, SQLITE_ALTER_TABLE, zDb, pTab->zName, zCol) ){ pTab = 0; }"
-    // - pTab is a local: a denial leaves its error and the caller goes on
+    // alter.c:3009 (trunk 50453c0): if the authorizer returns SQLITE_DENY or SQLITE_IGNORE
+    // for SQLITE_ALTER_TABLE, stop so SQLITE_IGNORE turns the statement into a silent no-op.
     {
         let z_db = p.db.a_db[p.tab(tab).i_db as usize].z_db_s_name.clone();
         let (z_tab, z_col) = (p.tab(tab).z_name.clone(), p.tab(tab).a_col[i_col as usize].z_cn_name.clone());
-        crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_ALTER_TABLE, Some(&z_db), Some(&z_tab), Some(&z_col));
+        if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_ALTER_TABLE, Some(&z_db), Some(&z_tab), Some(&z_col)) != SQLITE_OK {
+            return None;
+        }
     }
     Some(i_col)
 }
