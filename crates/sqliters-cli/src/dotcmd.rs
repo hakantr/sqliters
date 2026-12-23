@@ -2216,6 +2216,10 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
         p.outs(&format!("Usage: .testctrl {name} {usage}\n"));
         return 1;
     }
+    if name == "fault_install" {
+        // shell.c.in:8663-8699, 13950-14027: SQLITE_TESTCTRL_FAULT_INSTALL
+        return dot_cmd_testctrl_fault_install(p, &az[..n_arg]);
+    }
     if name == "extra_schema_checks" {
         // shell.c.in:13365 lists it, but the switch has no case for
         // SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS: isOk stays 0, so every call (any argument, or
@@ -2305,6 +2309,181 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
     }
     let _ = usage;
     0
+}
+
+/// Fault-Simulator state and callback (`shell.c.in:8663-8699, 13950-14027`).
+#[derive(Clone, Copy)]
+struct ShellFaultSimState {
+    i_id: i32,
+    i_err: i32,
+    i_cnt: i32,
+    i_interval: i32,
+    e_verbose: i32,
+    n_hit: i32,
+    n_repeat: i32,
+    n_skip: i32,
+}
+
+impl Default for ShellFaultSimState {
+    fn default() -> Self {
+        Self {
+            i_id: -1,
+            i_err: 0,
+            i_cnt: 0,
+            i_interval: 0,
+            e_verbose: 0,
+            n_hit: 0,
+            n_repeat: 0,
+            n_skip: 0,
+        }
+    }
+}
+
+thread_local! {
+    static SHELL_FAULTSIM_STATE: std::cell::RefCell<ShellFaultSimState> =
+        std::cell::RefCell::new(ShellFaultSimState::default());
+}
+
+fn shell_faultsim_callback(i_arg: i32) -> i32 {
+    SHELL_FAULTSIM_STATE.with(|cell| {
+        let mut s = cell.borrow_mut();
+        if s.i_id > 0 && s.i_id != i_arg {
+            return 0;
+        }
+        if s.i_cnt != 0 {
+            if s.i_cnt > 0 {
+                s.i_cnt -= 1;
+            }
+            if s.e_verbose >= 2 {
+                println!("FAULT-SIM id={i_arg} no-fault (cnt={})", s.i_cnt);
+            }
+            return 0;
+        }
+        if s.e_verbose >= 1 {
+            println!("FAULT-SIM id={i_arg} returns {}", s.i_err);
+        }
+        s.i_cnt = s.i_interval;
+        s.n_hit += 1;
+        if s.n_repeat > 0 && s.n_repeat <= s.n_hit {
+            s.i_cnt = -1;
+        }
+        s.i_err
+    })
+}
+
+fn dot_cmd_testctrl_fault_install(p: &mut ShellState, az: &[String]) -> i32 {
+    use sqliters::types::test_diagnostics::set_fault_sim_callback;
+    let n_arg = az.len();
+    let mut b_show_help = n_arg <= 2;
+    let mut rc = 0;
+    let mut kk = 2;
+    while kk < n_arg {
+        let raw = az[kk].as_str();
+        let z = if raw.starts_with("--") { &raw[1..] } else { raw };
+        if z == "off" {
+            set_fault_sim_callback(None);
+        } else if z == "on" {
+            SHELL_FAULTSIM_STATE.with(|cell| {
+                let mut s = cell.borrow_mut();
+                s.i_cnt = s.n_skip;
+                if s.i_err == 0 {
+                    s.i_err = 1;
+                }
+                s.n_hit = 0;
+            });
+            set_fault_sim_callback(Some(std::rc::Rc::new(shell_faultsim_callback)));
+        } else if z == "reset" {
+            SHELL_FAULTSIM_STATE.with(|cell| {
+                let mut s = cell.borrow_mut();
+                s.i_cnt = s.n_skip;
+                s.n_hit = 0;
+            });
+            set_fault_sim_callback(Some(std::rc::Rc::new(shell_faultsim_callback)));
+        } else if z == "status" {
+            let s = SHELL_FAULTSIM_STATE.with(|cell| *cell.borrow());
+            p.outs(&format!(
+                "faultsim.iId:       {}\nfaultsim.iErr:      {}\nfaultsim.iCnt:      {}\nfaultsim.nHit:      {}\nfaultsim.iInterval: {}\nfaultsim.eVerbose:  {}\nfaultsim.nRepeat:   {}\nfaultsim.nSkip:     {}\n",
+                s.i_id, s.i_err, s.i_cnt, s.n_hit, s.i_interval, s.e_verbose, s.n_repeat, s.n_skip
+            ));
+        } else if z == "-v" {
+            SHELL_FAULTSIM_STATE.with(|cell| {
+                let mut s = cell.borrow_mut();
+                if s.e_verbose < 2 {
+                    s.e_verbose += 1;
+                }
+            });
+        } else if z == "-q" {
+            SHELL_FAULTSIM_STATE.with(|cell| {
+                let mut s = cell.borrow_mut();
+                if s.e_verbose > 0 {
+                    s.e_verbose -= 1;
+                }
+            });
+        } else if z == "-id" && kk + 1 < n_arg {
+            kk += 1;
+            let v = atoi_i32(&az[kk]);
+            SHELL_FAULTSIM_STATE.with(|cell| cell.borrow_mut().i_id = v);
+        } else if z == "-errcode" && kk + 1 < n_arg {
+            kk += 1;
+            let v = atoi_i32(&az[kk]);
+            SHELL_FAULTSIM_STATE.with(|cell| cell.borrow_mut().i_err = v);
+        } else if z == "-interval" && kk + 1 < n_arg {
+            kk += 1;
+            let v = atoi_i32(&az[kk]);
+            SHELL_FAULTSIM_STATE.with(|cell| cell.borrow_mut().i_interval = v);
+        } else if z == "-repeat" && kk + 1 < n_arg {
+            kk += 1;
+            let v = atoi_i32(&az[kk]);
+            SHELL_FAULTSIM_STATE.with(|cell| cell.borrow_mut().n_repeat = v);
+        } else if z == "-skip" && kk + 1 < n_arg {
+            kk += 1;
+            let v = atoi_i32(&az[kk]);
+            SHELL_FAULTSIM_STATE.with(|cell| cell.borrow_mut().n_skip = v);
+        } else if z == "-?" || z.contains("help") {
+            b_show_help = true;
+        } else {
+            ceprintln!("Unrecognized fault_install argument: \"{raw}\"");
+            rc = 1;
+            b_show_help = true;
+            break;
+        }
+        kk += 1;
+    }
+    if b_show_help {
+        p.outs(
+            "Usage: .testctrl fault_install ARGS\n\
+             Possible arguments:\n\
+             \x20  off               Disable faultsim\n\
+             \x20  on                Activate faultsim\n\
+             \x20  reset             Reset the trigger counter\n\
+             \x20  status            Show current status\n\
+             \x20  -v                Increase verbosity\n\
+             \x20  -q                Decrease verbosity\n\
+             \x20  --errcode N       When triggered, return N as error code\n\
+             \x20  --id ID           Trigger only for the ID specified\n\
+             \x20  --interval N      Trigger only after every N-th call\n\
+             \x20  --repeat N        Turn off after N hits.  0 means never\n\
+             \x20  --skip N          Skip the first N encounters\n",
+        );
+    }
+    rc
+}
+
+fn atoi_i32(s: &str) -> i32 {
+    let bytes = s.trim_start().as_bytes();
+    let (neg, rest) = match bytes.first() {
+        Some(b'-') => (true, &bytes[1..]),
+        Some(b'+') => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    let mut n: i64 = 0;
+    for &b in rest {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        n = n.saturating_mul(10).saturating_add(i64::from(b - b'0'));
+    }
+    if neg { (-n) as i32 } else { n as i32 }
 }
 
 /// `shellFilenameFromUri()` (shell.c.in:6717): the file name part of a `file:` URI (`z` is

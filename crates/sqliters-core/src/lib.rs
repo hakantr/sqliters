@@ -3131,6 +3131,7 @@ impl ConnectionInner {
                 // (the rows of the one read of the load: the catalog is built from them, and the
                 // generator takes them again, prepare.c:392)
                 let pre = self.c_load_rows_of(idx);
+                let in_vacuum = self.db_set.vacuum.is_some();
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
@@ -3138,7 +3139,20 @@ impl ConnectionInner {
                 let prev_loaded = slot.c_loaded && slot.schema.loaded;
                 let load_res = match check {
                     Err(e) => Err(e),
-                    Ok(()) => slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref()),
+                    Ok(()) => {
+                        // vacuum.c:218 sets SQLITE_WriteSchema (not SQLITE_NoSchemaError) for
+                        // nested VACUUM statements; c_check_schema_load above already validated
+                        // the schema under C's exact flags.
+                        let prev_ws = bt.writable_schema();
+                        if in_vacuum {
+                            bt.set_writable_schema(true);
+                        }
+                        let r = slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref());
+                        if in_vacuum {
+                            bt.set_writable_schema(prev_ws);
+                        }
+                        r
+                    }
                 };
                 if let Some(rows) = pre {
                     if load_res.is_ok() { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
@@ -3191,6 +3205,7 @@ impl ConnectionInner {
                 // (the rows of the one read of the load: the catalog is built from them, and the
                 // generator takes them again, prepare.c:392)
                 let pre = self.c_load_rows_of(idx);
+                let in_vacuum = self.db_set.vacuum.is_some();
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
@@ -3198,7 +3213,20 @@ impl ConnectionInner {
                 let prev_loaded = slot.c_loaded && slot.schema.loaded;
                 let load_res = match check {
                     Err(e) => Err(e),
-                    Ok(()) => slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref()),
+                    Ok(()) => {
+                        // vacuum.c:218 sets SQLITE_WriteSchema (not SQLITE_NoSchemaError) for
+                        // nested VACUUM statements; c_check_schema_load above already validated
+                        // the schema under C's exact flags.
+                        let prev_ws = bt.writable_schema();
+                        if in_vacuum {
+                            bt.set_writable_schema(true);
+                        }
+                        let r = slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref());
+                        if in_vacuum {
+                            bt.set_writable_schema(prev_ws);
+                        }
+                        r
+                    }
                 };
                 if let Some(rows) = pre {
                     if load_res.is_ok() { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
