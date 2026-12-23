@@ -1005,7 +1005,15 @@ macro_rules! host_common {
 
         fn sorter_config(&mut self) -> (i64, i64, bool) {
             let bt = self.dbs().main_btree();
-            (i64::from(bt.pager().page_size()), i64::from(bt.cache_size()), self.dbs().temp_store().is_memory())
+            if bt.holds_mutex() {
+                (i64::from(bt.pager().page_size()), i64::from(bt.cache_size()), self.dbs().temp_store().is_memory())
+            } else {
+                let first_held = self.dbs().slots().iter().find_map(|s| s.btree.as_ref().filter(|b| b.holds_mutex()));
+                match first_held {
+                    Some(b) => (i64::from(b.pager().page_size()), i64::from(b.cache_size()), self.dbs().temp_store().is_memory()),
+                    None => (i64::from(self.dbs().attach_page_size()), -2000, self.dbs().temp_store().is_memory()),
+                }
+            }
         }
 
         fn journal_mode_name(&mut self, i_db: usize) -> &'static str {
@@ -3819,7 +3827,7 @@ pub(crate) fn step(
     // 'now' is the same within one step (`p->iCurrentTime = 0` at every sqlite3VdbeExec)
     let prev_ts = inner.runtime.stmt_timestamp_ms;
     if prev_ts.is_none() {
-        inner.runtime.stmt_timestamp_ms = Some(inner.db_set.main_btree().pager().vfs().current_unix_millis());
+        inner.runtime.stmt_timestamp_ms = Some(inner.db_set.current_unix_millis());
     }
     let prev_running_hid = inner.running_stmt_hid.replace(hid);
     let mut pragma_schema_error_offset = None;

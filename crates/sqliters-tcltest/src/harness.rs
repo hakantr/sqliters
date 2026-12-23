@@ -2458,7 +2458,10 @@ impl SqliteTestHost {
     fn import_shared_db_ptrs(&mut self, args: &[String]) {
         for arg in args {
             let clean = arg.strip_prefix("::").unwrap_or(arg);
-            if !clean.starts_with("ptr:0x") || self.ptr_to_db.contains_key(clean) {
+            if !clean.starts_with("ptr:0x")
+                || stmt_serial(clean).is_some()
+                || self.ptr_to_db.contains_key(clean)
+            {
                 continue;
             }
             let found = {
@@ -3445,7 +3448,25 @@ fn dispatch_host_builtin(
     builtin: &'static str,
     args: &[String],
 ) -> TclResult<String> {
-    host.borrow_mut().import_shared_db_ptrs(args);
+    if !matches!(
+        builtin,
+        "sqlite3_step"
+            | "sqlite3_column_count"
+            | "sqlite3_data_count"
+            | "sqlite3_column_text"
+            | "sqlite3_column_int"
+            | "sqlite3_column_int64"
+            | "sqlite3_column_double"
+            | "sqlite3_column_type"
+            | "sqlite3_column_bytes"
+            | "sqlite3_column_blob"
+            | "sqlite3_column_name"
+            | "sqlite3_column_decltype"
+            | "sqlite3_reset"
+            | "sqlite3_finalize"
+    ) {
+        host.borrow_mut().import_shared_db_ptrs(args);
+    }
     if let Some(r) = crate::printf_cmds::dispatch(builtin, args) {
         return r;
     }
@@ -10184,13 +10205,14 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String], scope: O
         let Some(slot) = h.stmts.get_mut(id) else {
             return Ok("SQLITE_MISUSE".to_string());
         };
-        let StmtSlot::Present(ref cur) = *slot else {
+        let StmtSlot::Present(ref mut cur) = *slot else {
             return Ok("SQLITE_MISUSE".to_string());
         };
+        let checked_out_names = std::mem::take(&mut cur.column_names);
         let prev = std::mem::replace(
             slot,
             StmtSlot::CheckedOut {
-                column_names: cur.column_names.clone(),
+                column_names: checked_out_names,
             },
         );
         let StmtSlot::Present(owned) = prev else {
@@ -10211,7 +10233,6 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String], scope: O
         cleanup_statement_result(host, owner_db_id, true, reset);
     }
     let step_res = step_in_interp(host, interp, owner_db_id, &mut rec.stmt, scope);
-    rec.column_names = rec.stmt.column_names().to_vec();
 
     let (new_reprepare_count, after_schema_check) = rec.stmt.c_reprepare_status();
     if mode == PrepareMode::V2 && step_res.is_ok() && new_reprepare_count != reprepare_count {
@@ -10264,8 +10285,17 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String], scope: O
     };
 
     let mut h = host.borrow_mut();
-    if h.stmts.contains_key(id) {
-        h.stmts.insert(id.to_string(), StmtSlot::Present(rec));
+    if let Some(slot) = h.stmts.get_mut(id) {
+        if let StmtSlot::CheckedOut { column_names } = slot {
+            if column_names.as_slice() == rec.stmt.column_names() {
+                rec.column_names = std::mem::take(column_names);
+            } else {
+                rec.column_names = rec.stmt.column_names().to_vec();
+            }
+        } else {
+            rec.column_names = rec.stmt.column_names().to_vec();
+        }
+        *slot = StmtSlot::Present(rec);
     }
     drop(h);
     Ok(ret_code_name)

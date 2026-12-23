@@ -683,7 +683,7 @@ impl std::fmt::Debug for DatabaseSet {
 
 impl DatabaseSet {
     /// `sqlite3BtreeEnterAll(db)` (btmutex.c:200-222): locks the `BtShared` of every sharable
-    /// handle of the connection (in `db->aDb` order, ascending slot order for the lock itself).
+    /// handle of the connection (in ascending slot order via `btreeLockCarefully`).
     pub(crate) fn enter_btrees(&mut self) {
         let mut handles: Vec<&mut Btree> = self
             .slots_mut()
@@ -706,6 +706,98 @@ impl DatabaseSet {
             .collect();
         if !handles.is_empty() {
             Btree::leave_all(&mut handles);
+        }
+    }
+
+    /// `sqlite3VdbeEnter(p)` (vdbeaux.c:2125-2142): locks only the sharable handles selected by
+    /// `mask` (skipping `temp`, index 1), while remaining deadlock-safe via `btreeLockCarefully`.
+    pub(crate) fn enter_btrees_mask(&mut self, mask: u32) {
+        let effective = mask & !(1u32 << 1);
+        if effective == 0 {
+            return;
+        }
+        // Fast path: single selected database with no other sharable handle locked yet (the
+        // common case for `sqlite3_step` on a single-table query) avoids heap allocation and sorting.
+        if effective.is_power_of_two() {
+            let target = effective.trailing_zeros() as usize;
+            let any_other_locked = self.slots.iter().enumerate().any(|(i, s)| {
+                i != target && s.btree.as_ref().is_some_and(|bt| bt.sharable() && bt.holds_mutex())
+            });
+            if !any_other_locked {
+                if let Some(bt) = self.slots.get_mut(target).and_then(|s| s.btree.as_mut())
+                    && bt.sharable()
+                {
+                    bt.enter();
+                }
+                return;
+            }
+        }
+        let mut handles: Vec<(&mut Btree, bool)> = self
+            .slots_mut()
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let bt = slot.btree.as_mut()?;
+                if !bt.sharable() {
+                    return None;
+                }
+                let want = i < 32 && (effective & (1u32 << i)) != 0;
+                Some((bt, want))
+            })
+            .collect();
+        if handles.iter().any(|(_, want)| *want) {
+            Btree::enter_selected(&mut handles);
+        }
+    }
+
+    /// `sqlite3VdbeLeave(p)` (vdbeaux.c:2144-2160): leaves the sharable handles selected by `mask`.
+    pub(crate) fn leave_btrees_mask(&mut self, mask: u32) {
+        if mask == 0 {
+            return;
+        }
+        for (i, slot) in self.slots_mut().iter_mut().enumerate() {
+            if i != 1
+                && i < 32
+                && (mask & (1u32 << i)) != 0
+                && let Some(bt) = slot.btree.as_mut()
+                && bt.sharable()
+            {
+                bt.leave();
+            }
+        }
+    }
+
+    /// Enters a newly opened sharable handle (`ATTACH`, attach.c:260-273) carefully against all
+    /// sharable handles already held by this connection (`btreeLockCarefully`, btmutex.c:90-136).
+    pub(crate) fn enter_new_btree(&mut self, new_bt: &mut Btree) {
+        if !new_bt.sharable() {
+            return;
+        }
+        let mut existing: Vec<&mut Btree> = self
+            .slots_mut()
+            .iter_mut()
+            .filter_map(|slot| slot.btree.as_mut())
+            .filter(|bt| bt.sharable())
+            .collect();
+        new_bt.enter_carefully(&mut existing);
+    }
+
+    /// `sqlite3BtreeHoldsAllMutexes(db)` (btmutex.c:228-245).
+    #[inline]
+    pub(crate) fn all_btrees_held(&self) -> bool {
+        self.slots.iter().all(|slot| {
+            slot.btree.as_ref().is_none_or(|bt| bt.holds_mutex())
+        })
+    }
+
+    /// Current wall-clock timestamp in Unix milliseconds without requiring `main_btree`'s
+    /// shared-cache mutex when running under a partial `lockMask`.
+    #[inline]
+    pub(crate) fn current_unix_millis(&self) -> i64 {
+        if self.main_btree().holds_mutex() {
+            self.main_btree().pager().vfs().current_unix_millis()
+        } else {
+            self.disk_vfs.current_unix_millis()
         }
     }
 
@@ -854,6 +946,9 @@ impl DatabaseSet {
         let mut out = Vec::new();
         for slot in &mut self.slots {
             let Some(bt) = &mut slot.btree else { continue };
+            if !bt.holds_mutex() {
+                continue;
+            }
             let frames = bt.pager_mut().take_wal_callback_frame_count();
             if frames > 0 {
                 out.push((slot.name.clone(), frames));
@@ -1957,7 +2052,7 @@ impl DatabaseSet {
     pub(crate) fn max_subsavepoint_depth(&self) -> usize {
         self.slots()
             .iter()
-            .filter_map(|slot| slot.btree.as_ref())
+            .filter_map(|slot| slot.btree.as_ref().filter(|bt| bt.holds_mutex()))
             .map(|bt| bt.pager().subsavepoint_depth())
             .max()
             .unwrap_or(0)
@@ -2047,6 +2142,7 @@ impl DatabaseSet {
     pub(crate) fn legacy_file_format(&self) -> bool {
         self.slots.first()
             .and_then(|s| s.btree.as_ref())
+            .filter(|bt| bt.holds_mutex())
             .map_or(self.legacy_file_format, |bt| bt.pager().legacy_file_format())
     }
 

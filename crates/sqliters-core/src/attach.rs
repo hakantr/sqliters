@@ -179,8 +179,9 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
     };
 
     // the new handle joins the connection's entered handles (`sqlite3BtreeEnterAll` of the
-    // ATTACH statement, attach.c:260-273); the session leaves it with the others
-    new_bt.enter();
+    // ATTACH statement, attach.c:260-273) via `btreeLockCarefully` (btmutex.c:90-136) so
+    // attaching a lower-`id` shared database while holding higher-`id` databases cannot deadlock
+    ctx.inner.db_set.enter_new_btree(&mut new_bt);
     new_bt.set_interrupt_flag(Some(Arc::clone(ctx.inner.db_set.interrupt_flag())));
     new_bt.set_writable_schema(ctx.inner.writable_schema);
     // `attach.c:240`: a newly attached database inherits the secure-delete mode of `main`.

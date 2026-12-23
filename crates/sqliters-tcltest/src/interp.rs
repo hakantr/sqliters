@@ -2375,7 +2375,7 @@ impl<'scope> TclInterp<'scope> {
         }
         let frame = self.current_frame;
         if self.frames[frame].write_traces.contains_key(raw_name)
-            || self.literal_vars.contains_key(&(frame, raw_name.to_owned()))
+            || (!self.literal_vars.is_empty() && self.literal_vars.contains_key(&(frame, raw_name.to_owned())))
         {
             return false;
         }
@@ -2393,11 +2393,44 @@ impl<'scope> TclInterp<'scope> {
         }
     }
 
+    /// `lappend` on an existing plain scalar of the current frame that nothing watches or traces;
+    /// false when the variable is anything else (the general path then runs).
+    fn lappend_in_place(&mut self, raw_name: &str, parts: &[String]) -> bool {
+        if raw_name.contains(['(', ':']) || self.current_frame == 0 && !self.variable_watches.is_empty() {
+            return false;
+        }
+        if self.current_frame == 0
+            && (raw_name.starts_with("sqlite") || raw_name == "tcl_precision" || raw_name == FUNCTION_ARGUMENT_LIMIT_VAR)
+        {
+            return false;
+        }
+        let frame = self.current_frame;
+        if self.frames[frame].write_traces.contains_key(raw_name)
+            || (!self.literal_vars.is_empty() && self.literal_vars.contains_key(&(frame, raw_name.to_owned())))
+        {
+            return false;
+        }
+        match self.frames[frame].vars.get_mut(raw_name) {
+            Some(VarSlot::Scalar(scalar)) if !scalar.bytearray && (scalar.canonical_list || scalar.text.is_empty()) => {
+                crate::list::append_list_elems(&mut scalar.text, parts);
+                scalar.canonical_list = true;
+                scalar.rep = Rep::Infer;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn cmd_lappend(&mut self, args: &[String]) -> TclResult<String> {
         if args.is_empty() {
             return Err(TclControl::Error(
                 "wrong # args: should be \"lappend varName ?value ...?\"".to_string(),
             ));
+        }
+        // (Tcl_ListObjAppendElement mutates the list object in place; with the result dropped,
+        // a plain canonical-list variable is extended without cloning its entire text)
+        if std::mem::take(&mut self.discard_result) && self.lappend_in_place(&args[0], &args[1..]) {
+            return Ok(String::new());
         }
         // (Tcl_ListObjAppendElement keeps the list representation; a value lappend built is a
         // canonical list, so the new elements are formatted onto its text)
