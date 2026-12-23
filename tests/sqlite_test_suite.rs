@@ -376,6 +376,9 @@ mod fts5_ext_fts5corruptB;
 #[path = "sqlite_test/fts5_ext_fts5corruptC.rs"]
 mod fts5_ext_fts5corruptC;
 #[allow(non_snake_case)]
+#[path = "sqlite_test/fts5_ext_fts5corruptD.rs"]
+mod fts5_ext_fts5corruptD;
+#[allow(non_snake_case)]
 #[path = "sqlite_test/fts5_ext_fts5corruptbig.rs"]
 mod fts5_ext_fts5corruptbig;
 #[allow(non_snake_case)]
@@ -1410,6 +1413,9 @@ mod vtabdistinct;
 #[allow(non_snake_case)]
 #[path = "sqlite_test/vtabdrop.rs"]
 mod vtabdrop;
+#[allow(non_snake_case)]
+#[path = "sqlite_test/vtabrecurse.rs"]
+mod vtabrecurse;
 #[allow(non_snake_case)]
 #[path = "sqlite_test/vtabrhs1.rs"]
 mod vtabrhs1;
