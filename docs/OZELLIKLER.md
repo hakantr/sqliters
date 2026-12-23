@@ -71,7 +71,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 |---|---|---|---|---|
 | `STAT4` | `stat4` | 68 | yok | Kullanıcının yayın sonrası ilk önceliği (`ileriPlanlama/oncelikler.md`). `sqlite_stat4`, `analyze3/5/6/8/9/B/C/D/E/F/G` testleri, dengesiz veri planları. |
 | `UPDATE_DELETE_LIMIT` | `update-delete-limit` | 14 | doğrulanacak | `DELETE … ORDER BY … LIMIT`; parse.y kuralları |
-| `ORDERED_SET_AGGREGATES` | `ordered-set-aggregates` | 2 | yok | `WITHIN GROUP` söz dizimi |
+| `ORDERED_SET_AGGREGATES` | `ordered-set-aggregates` | 2 | var (Cargo feature; varsayılan kapalı) | `WITHIN GROUP (ORDER BY ...)` (`parse.y`, `percentile`/`median`/`percentile_cont`/`percentile_disc`; `percentile.test` 215/215 PASS, `0feb7121`) |
 | `NULL_TRIM` | `null-trim` | 9 | doğrulanacak | Kayıt sonundaki NULL'ların kırpılması (dosya baytları değişir) |
 | `SORTER_REFERENCES` | `sorter-references` | 16 | doğrulanacak | |
 | `CURSOR_HINTS` | `cursor-hints` | 16 | yok | |
@@ -80,7 +80,8 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `COLUMN_USED_MASK` | `column-used-mask` | 6 | yok | |
 | `HIDDEN_COLUMNS` | `hidden-columns` | 5 | doğrulanacak | |
 | `OFFSET_SQL_FUNC` | `offset-sql-func` | 6 | doğrulanacak | `sqlite_offset()` |
-| `UNKNOWN_SQL_FUNCTION` | `unknown-sql-function` | 8 | yok | |
+| `UNKNOWN_SQL_FUNCTION` | `unknown-sql-function` | 8 | var (Cargo feature; varsayılan kapalı) | `EXPLAIN` sırasında tanımsız fonksiyonlara `unknown(-1)` bağlama (`cf028b1e`) |
+| `SANDBOX_FUNCTION` | `sandbox-function` | 1 | var (Cargo feature; varsayılan kapalı) | `exprSandbox` (`expr.c:1259`, `d277650`, `sandbox1.sql` 12/0, `b51af0ba`) |
 | `NORMALIZE` | `normalize` | 14 | yok | `sqlite3_normalized_sql` |
 | `MATH_FUNCTIONS` | `math-functions` | 5 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | `ceil`…`pi` (func.c:3587): kapalıyken `BUILTIN_FUNCS` girdileri `sqliters-codegen/src/builtin_gate.rs` ile elenir (bağlama, `pragma_function_list`, `no such function`). `PRAGMA compile_options`'ta `ENABLE_MATH_FUNCTIONS` yalnız açıkken |
 | `PERCENTILE` | `percentile` | 4 | var | |
@@ -103,8 +104,8 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `ICU`, `ICU_COLLATIONS` (`ext/icu`) | `icu` | 12 | karar | ICU bir C kütüphanesidir; harici bağımlılık politikası gereği saf Rust karşılığı ya da kapsam dışı kararı gerekir |
 | `DBSTAT_VTAB` | `dbstat-vtab` | 3 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | statNext/statDecodePage portu. Test ikilileri `SQLITE_TEST` gereği açık başlar (dbstat.c:25) |
 | `DBPAGE_VTAB` | `dbpage-vtab` | 3 | var (Cargo feature; CLI açık) | `sqlite_dbpage`; `.recover` (ext/recover, `misc_ext/recover.rs`) bunu ister |
-| `STMTVTAB` (`sqlite_stmt`) | `stmtvtab` | 4 | doğrulanacak | |
-| `BYTECODE_VTAB` (`bytecode`, `tables_used`) | `bytecode-vtab` | 7 | yok | |
+| `STMTVTAB` (`sqlite_stmt`) | `stmtvtab` | 4 | var (`set_stmtvtab_option`; testfixture açık) | `stmtvtab1.test` 7/7 PASS |
+| `BYTECODE_VTAB` (`bytecode`, `tables_used`) | `bytecode-vtab` | 7 | var (Cargo feature + `set_bytecode_vtab_option`; varsayılan kapalı, testfixture açık) | `vdbevtab.c` portu (`673fc259`; `fkey08/09.sql`, `misc004/005.sql` 0 hata) |
 | `CARRAY` (`src/carray.c`) | `carray` | 5 | var (Cargo feature `carray` = kod + varsayılan açık seçenek; `default` ve `cli-ref` kapalı; Tcl ikilileri `carray-code` ile derler, seçeneği çalışma anında açar) | eponim `carray` modülü, `"carray-bind"` ve `"carray"` işaretçileri, `Statement::bind_pointer`; Tcl: `sqlite3_carray_bind`, `bind_carray_intptr`, `*array_addr`, `inttoptr()` |
 | `ext/vec1` (vektör arama) | `vec1` | – | yok | trunk'ta var; K10 "Vector" maddesiyle ilişkili |
 | `MEMSTATVTAB` | `memstatvtab` | 1 | yok | |
@@ -173,10 +174,10 @@ Bu uzantılar `sqliters-cli` (ve gerekirse `sqliters-ext`) içinde ayrı feature
 |---|---|---|---|
 | `qrf` (çıktı biçimleme) | var | `shathree`, `sha1` | var |
 | `uint`, `decimal`, `ieee754`, `base64`, `base85` | var (doğrulanacak) | `regexp`, `series`, `fileio`, `completion` | var |
-| `appendvfs` | var (`sqliters-vfs/appendvfs` = kök `ext-appendvfs`; CLI ve `tclsuite` açar: `-append`, `.open --append`, `file:...?vfs=apndvfs`; CLI dosyayı sonundaki işaretle tanır, deduceDatabaseType) | `zipfile`, `sqlar` (`.archive`) | yok (zlib'in saf Rust portu gerekir) |
-| `expert` (`.expert`) | yok | `intck` (`.intck`) | var |
+| `appendvfs` | var (`sqliters-vfs/appendvfs` = kök `ext-appendvfs`; CLI ve `tclsuite` açar: `-append`, `.open --append`, `file:...?vfs=apndvfs`; CLI dosyayı sonundaki işaretle tanır, deduceDatabaseType) | `zipfile`, `sqlar` (`.archive`) | var (saf `std` RFC 1951/1950 `deflate`/`zlib`, `ext-zipfile` + `ext-sqlar` + CLI `.archive`/`-A`/`-zip`; `zipfile*.test` ve `shell8.test` 30/30 PASS) |
+| `expert` (`.expert`) | var (`ext-expert` + CLI `.expert`, `expert1.test` 131/131 PASS) | `intck` (`.intck`) | var |
 | `stmtrand`, `diskused` | var | `vfstrace`, `memtrace`, `pcachetrace` | yok |
-| `recover`, `dbdata` (`.recover`) | yok | `tryeval` (trunk'ta yeni) | yok |
+| `recover`, `dbdata` (`.recover`) | var (`ext-recover`, `ext-dbdata`, CLI `.recover`; `recover*.test` 20/20 PASS) | `tryeval` (trunk'ta yeni) | var (`ext-tryeval`) |
 | `optname`, `strdup`, `sqlite3_stdio` | C'ye özgü yardımcılar | | |
 
 `ext/misc` altındaki diğer yüklenebilir uzantılar (`csv`, `uuid`, `spellfix`, `closure`, `amatch`, `fuzzer`, `unionvtab`, `cksumvfs`, `vtablog`, `zorder`, `totype`, `nextchar`, `rot13`, `wholenumber`, `prefixes`, `qpvtab`, `randomjson`, `remember`, `urifuncs`, `vfsstat`, `vfslog`, `tmstmpvfs`, `btreeinfo`, `memstat`, `mmapwarm`, `explain`, `eval`, `noop`, `anycollseq`, `compress`, `fossildelta`, `normalize`, `templatevtab`) testfixture'a gömülüdür ve testlerde kullanılır. Her biri `ext-<ad>` feature'ıdır (yukarıdaki Y-30 tablosu; henüz port edilmeyenler gelince aynı kuralla). Port sırasını, onları kullanan test dosyalarının sayısı belirler (Faz 4).
