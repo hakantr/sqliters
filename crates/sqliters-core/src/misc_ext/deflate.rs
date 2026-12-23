@@ -135,6 +135,12 @@ impl<'a> BitReader<'a> {
         self.bit_cnt -= drop;
     }
 
+    /// Exact byte offset in `self.data` after byte-aligning the current bit position.
+    fn byte_pos(&mut self) -> usize {
+        self.align_byte();
+        self.pos - (self.bit_cnt / 8) as usize
+    }
+
     fn read_aligned_u16(&mut self) -> Result<u16, InflateError> {
         self.align_byte();
         let lo = self.read_bits(8)? as u16;
@@ -352,6 +358,13 @@ fn read_dynamic_tables(r: &mut BitReader<'_>) -> Result<(HuffDec, HuffDec), Infl
 /// `membudget` and returns `InflateError::Zlib(0)` (`Z_OK`) if output exceeds `expected_out`
 /// before `Z_STREAM_END` (`zipfile2-4.1`).
 pub(crate) fn raw_inflate(input: &[u8], expected_out: usize) -> Result<Vec<u8>, InflateError> {
+    raw_inflate_with_pos(input, expected_out).map(|(out, _)| out)
+}
+
+fn raw_inflate_with_pos(
+    input: &[u8],
+    expected_out: usize,
+) -> Result<(Vec<u8>, usize), InflateError> {
     let (mut out, _guard) = try_alloc_vec::<u8>(expected_out).map_err(|()| InflateError::NoMem)?;
     let mut r = BitReader::new(input);
 
@@ -416,7 +429,8 @@ pub(crate) fn raw_inflate(input: &[u8], expected_out: usize) -> Result<Vec<u8>, 
         }
     }
 
-    Ok(out)
+    let consumed = r.byte_pos();
+    Ok((out, consumed))
 }
 
 // ============================================================================
@@ -1042,6 +1056,75 @@ pub(crate) fn raw_deflate(input: &[u8]) -> Result<Vec<u8>, DeflateError> {
     Ok(bw.finish())
 }
 
+// ============================================================================
+// RFC 1950 Zlib Wrapper (Adler-32 + header/trailer)
+// ============================================================================
+
+/// Computes the RFC 1950 Adler-32 checksum (`MOD_ADLER = 65521`).
+pub(crate) fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    // 5552 is the largest chunk size that guarantees `b` cannot overflow u32 before modulo.
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= MOD_ADLER;
+        b %= MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
+/// Compresses `input` into a standard RFC 1950 zlib stream (`zlib` `compress()`):
+/// 2-byte header (`0x78 0x9C`: CM=8, CINFO=7, FDICT=0, FLEVEL=2) + raw RFC 1951 DEFLATE +
+/// 4-byte big-endian Adler-32 trailer.
+pub(crate) fn zlib_compress(input: &[u8]) -> Result<Vec<u8>, DeflateError> {
+    let raw = raw_deflate(input)?;
+    let total = raw.len().checked_add(6).ok_or(DeflateError::NoMem)?;
+    let (mut out, _guard) = try_alloc_vec::<u8>(total).map_err(|()| DeflateError::NoMem)?;
+    out.push(0x78); // CM=8 (DEFLATE), CINFO=7 (32K window)
+    out.push(0x9C); // FLEVEL=2 (default), FDICT=0, FCHECK=28 ((0x789C % 31) == 0)
+    out.extend_from_slice(&raw);
+    out.extend_from_slice(&adler32(input).to_be_bytes());
+    Ok(out)
+}
+
+/// Decompresses an RFC 1950 zlib stream (`zlib` `uncompress()`) into at most `max_out` bytes,
+/// validating the 2-byte CMF/FLG header (`CM==8`, `CINFO<=7`, `FDICT==0`, FCHECK mod 31) and
+/// the trailing 4-byte big-endian Adler-32 checksum.
+pub(crate) fn zlib_uncompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, InflateError> {
+    if input.len() < 6 {
+        return Err(InflateError::Zlib(Z_DATA_ERROR));
+    }
+    let cmf = input[0];
+    let flg = input[1];
+    if (cmf & 0x0f) != 8
+        || (cmf >> 4) > 7
+        || (flg & 0x20) != 0
+        || !((u16::from(cmf) << 8) | u16::from(flg)).is_multiple_of(31)
+    {
+        return Err(InflateError::Zlib(Z_DATA_ERROR));
+    }
+    let (out, consumed) = raw_inflate_with_pos(&input[2..], max_out)?;
+    let trailer_start = 2usize.checked_add(consumed).ok_or(InflateError::Zlib(Z_DATA_ERROR))?;
+    let trailer_end = trailer_start.checked_add(4).ok_or(InflateError::Zlib(Z_DATA_ERROR))?;
+    if trailer_end > input.len() {
+        return Err(InflateError::Zlib(Z_DATA_ERROR));
+    }
+    let expected_adler = u32::from_be_bytes([
+        input[trailer_start],
+        input[trailer_start + 1],
+        input[trailer_start + 2],
+        input[trailer_start + 3],
+    ]);
+    if adler32(&out) != expected_adler {
+        return Err(InflateError::Zlib(Z_DATA_ERROR));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1094,5 +1177,61 @@ mod tests {
         let rep = b"aaaaaaaaaabbbbbbbbbb";
         let cmp = raw_deflate(rep).unwrap();
         assert!(cmp.len() < rep.len(), "expected compression: {} < {}", cmp.len(), rep.len());
+    }
+
+    #[test]
+    fn adler32_known_vectors() {
+        assert_eq!(adler32(b""), 0x0000_0001);
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+        assert_eq!(adler32(b"123456789"), 0x091E_01DE);
+        // Exercise multi-chunk (>5552 bytes) reduction path.
+        let big = vec![b'A'; 12_000];
+        let mut a = 1u32;
+        let mut b = 0u32;
+        for &byte in &big {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        assert_eq!(adler32(&big), (b << 16) | a);
+    }
+
+    #[test]
+    fn zlib_compress_uncompress_roundtrips_and_validation() {
+        // Known C zlib compress() output for b"hello world"
+        let c_zlib_hello = [
+            0x78, 0x9C, 0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x57, 0x28, 0xCF, 0x2F, 0xCA, 0x49, 0x01,
+            0x00, 0x1A, 0x0B, 0x04, 0x5D,
+        ];
+        assert_eq!(zlib_uncompress(&c_zlib_hello, 11).unwrap(), b"hello world");
+        // Larger max_out is permitted by zlib uncompress() (returns actual uncompressed length).
+        assert_eq!(zlib_uncompress(&c_zlib_hello, 64).unwrap(), b"hello world");
+        // Undersized max_out fails.
+        assert!(zlib_uncompress(&c_zlib_hello, 5).is_err());
+
+        // Corrupted Adler-32 checksum must fail.
+        let mut bad_adler = c_zlib_hello;
+        bad_adler[18] ^= 0x01;
+        assert_eq!(zlib_uncompress(&bad_adler, 11), Err(InflateError::Zlib(Z_DATA_ERROR)));
+
+        // Bad CMF/FLG check bits, non-deflate CM, CINFO>7, FDICT=1, truncated input must fail.
+        let mut bad_hdr = c_zlib_hello;
+        bad_hdr[1] ^= 0x01;
+        assert_eq!(zlib_uncompress(&bad_hdr, 11), Err(InflateError::Zlib(Z_DATA_ERROR)));
+        assert_eq!(zlib_uncompress(&[0x78, 0xBB, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01], 10), Err(InflateError::Zlib(Z_DATA_ERROR)));
+        assert_eq!(zlib_uncompress(&[0x88, 0x1E, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01], 10), Err(InflateError::Zlib(Z_DATA_ERROR)));
+        assert_eq!(zlib_uncompress(&c_zlib_hello[..5], 11), Err(InflateError::Zlib(Z_DATA_ERROR)));
+
+        for data in [
+            b"".as_slice(),
+            b"abc".as_slice(),
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaa".as_slice(),
+            &b"SQLite archive test payload 0123456789\n".repeat(200),
+        ] {
+            let z = zlib_compress(data).expect("zlib_compress ok");
+            assert_eq!(z[0], 0x78);
+            assert_eq!(z[1], 0x9C);
+            let out = zlib_uncompress(&z, data.len()).expect("zlib_uncompress ok");
+            assert_eq!(out.as_slice(), data);
+        }
     }
 }
