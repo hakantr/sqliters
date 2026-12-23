@@ -972,6 +972,11 @@ impl NonRoot {
                 let sz = usize::from(self.sz[i]);
                 let i_ofst = off;
                 let i_after = i_ofst + sz;
+                // pageFreeArray (btree.c:7879; trunk 94a8a87): check bounds before merging
+                // into an earlier freed range.
+                if i_after > usable {
+                    return 0;
+                }
                 let mut j = 0;
                 while j < n_free {
                     if a_ofst[j] == i_after {
@@ -999,9 +1004,6 @@ impl NonRoot {
                     }
                     a_ofst[n_free] = i_ofst;
                     a_after[n_free] = i_after;
-                    if i_after > usable {
-                        return 0;
-                    }
                     n_free += 1;
                 }
                 n_ret += 1;
