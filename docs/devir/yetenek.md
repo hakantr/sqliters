@@ -673,3 +673,57 @@ Koordinatör Tur 5 yönergesindeki **9 dosya** C kaynak kodu ve referans C `test
 - **Tcl (`tclsuite`, `27b37bc5`):** `vtabH` **26/26**, `tkt-fc62af4523` **6/6**, `misc8` **18/18**, `capi3` **256/256**, `capi3c` **290/290**, `ctime` **90/90**, `stmtvtab1` **7/7**, `schemafault` **25/25**, `bitvec` **71/71** (**9/9 dosya, 789/789 alt test PASS**).
 - **Rust testi:** `cargo test --test v6b_compile_options`: **1/1 PASS**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya ve çalışan arka plan süreci yok.
+
+
+---
+
+# Tur 15 (Koordinatör Tur 6 — `d32` Cargo Bulguları + 6C Koşucu Eşliği & `tkt2565`, 2026-12-23)
+
+Koordinatör Tur 6 yönergesindeki **Görev 6A** (2 gerçek C karar hatası), **Görev 6B** (14 `27b37bc5` öncesi test beklentisi) ve **Görev 6C** (`memleak`/`soak`/`qrf04`/`recover`/`alias`/`win32*` koşucu eşliği + `tkt2565.test` `sqlite3_config_alt_pcache`) **tamamen kapatıldı** ve her biri canlı referans C trunk (`27b37bc52ecc262e032936c5eb5971df212b84cd`, `3.56.0`) ile doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `f066d546..HEAD`):**
+1. `f066d546` — **Görev 6A #1:** `EXPLAIN` EOF durumundayken `sqlite3VdbeNextOpcode` önce çalıştırılır (`vdbeaux.c:2526-2538`), `isInterrupted` ve `p->expired == 1` yalnızca sıradaki satır varsa denetlenir.
+2. `c6fd2e2f` — **Görev 6A #2:** `OP_Transaction` (`vdbe.c:4367-4369`) içinde `sqlite3VtabSavepoint(SAVEPOINT_BEGIN)` btree deyim savepoint'i (`sqlite3BtreeBeginStmt`) açılmadan önce çalıştırılır.
+3. `80c56258` — **Görev 6B.1:** Manifest kapı testleri (`phase5`/`phase6`/`phase7`) `5143f81e`'de eklenen 2 yeni ignored trunk testi (`fts5corruptD.test`, `vtabrecurse.test`) için güncellendi (`ignored: 210 -> 212`, `vtab: 26 -> 27`, `fts5: 153 -> 154`).
+4. `ce5fca8f` — **Görev 6B.2 & 6B.3:** 6 `v6b_*` testi canlı C `27b37bc5` (`340a9fa` `PRAGMA encoding` etkin deyim koruması; `aaf3117` `EXPLAIN PRAGMA temp.*` TEMP açılımı) ile hizalandı.
+5. `6a76b115` — **Görev 6B.4:** 5 FTS5 testi canlı C `27b37bc5` (`028c36f` `ft` sütunu SQL `NULL` / `"no such cursor"` / `ft NOT IN`; `7e4e637` `ORDER BY rank` yardımcı fonksiyon denetimi) ile hizalandı.
+6. `d45a9d54` — **Görev 6C.1:** `sqliters-tcltest` ana yorumlayıcıda `clock_second` (`test_thread.c:643`), `sqlthread` işçi yorumlayıcısında `clock_seconds` (`test_thread.c:119`) kaydeder; `tclsuite` `finish_test` çağrılmadan biten betiklerde `Subtests:` özeti basmaz ve hatasız çıkışta `rc=0` döner.
+7. `0a467c36` — **Görev 6C.2:** `test_pcache.c` (`installTestPCache`, `TESTPCACHE_NPAGE=217`, `TESTPCACHE_RESERVE=17`, `highStress`, `discardChance`, `testpcacheRandom`) `sqliters-pager`'a ve `sqlite3_config_alt_pcache` (`test_malloc.c:882`) `sqliters-tcltest`'e port edildi.
+
+## 1. Görev 6A — 2 Gerçek C Karar Hatası
+
+| # | Test | Kök neden & C dosya:satır | Düzeltme & Commit | Doğrulama |
+|---|---|---|---|---|
+| 1 | `v6b_explain_lifetime::explain_eof_keeps_writer_until_reset_or_finalize` | `RunningExec::MaterializedNoLock` (`crates/sqliters-core/src/lib.rs:14029`) `rows.next()` çağrısından önce `expired` denetliyordu. C `sqlite3VdbeList` (`vdbeaux.c:2526-2538`) önce `sqlite3VdbeNextOpcode` çağırır; EOF'taki `EXPLAIN` `PRAGMA defer_foreign_keys=ON` (`OP_Expire 0 0`) sonrasında bile `SQLITE_DONE` döner. | `rows.next()` önce çağrılır; `isInterrupted`/`expired` yalnız `Some(vals)` durumunda denetlenir (`f066d546`). | `v6b_explain_lifetime` **1/1 PASS**, `schemareset.test` **51/51 PASS** |
+| 2 | `c_align_h5_tests::fts5_flush_before_statement_savepoint_survives_rollback` | `16ae66b4` `open_vtab_stmt_savepoint()` çağrısını `OP_Transaction`'da `host.begin_write_trans(...)` sonrasına taşımıştı; `begin_write_trans` ise `stmt_sp_slot` dolu iken `sqlite3BtreeBeginStmt`'i hemen açıyordu. Bu yüzden FTS5'in `xSavepoint(BEGIN)` flush'ı deyim savepoint'inin içine düşüp geri alınıyordu (sayfa 2 C'den farklı). C `vdbe.c:4367-4369` önce `sqlite3VtabSavepoint`, sonra `sqlite3BtreeBeginStmt` çalıştırır. | `begin_write_trans` yazma işlemini `stmt_sp_slot` olmadan açar (`sqlite3BtreeBeginTrans`); çerez denetimi geçtikten sonra `open_vtab_stmt_savepoint` önce `vtab_savepoint_before_stmt` (`vdbe.c:4367`), sonra `ensure_write_db` ile `sqlite3BtreeBeginStmt` (`vdbe.c:4369`) açar (`crates/sqliters-vdbe/src/vdbe.rs`, `crates/sqliters-core/src/vdbe_host.rs`, `c6fd2e2f`). | `c_align_h5_tests` **21/21 PASS** (bayt-bayt C eşliği), `vtabrecurse.test` **68/68**, `fts5misc.test` **299/299**, `fts5content.test` **123/123**, `fts5savepoint.test` **12/12**, `savepoint.test` **139/139 PASS** |
+
+## 2. Görev 6B — 14 Eski Test Beklentisi (Canlı C `27b37bc5` Doğrulamalı)
+
+| Grup | Değişen testler | Canlı C `27b37bc5` teyidi | Commit |
+|---|---|---|---|
+| Manifest kapıları (3) | `phase5_window_analyze_planner_gate.rs`, `phase6_driver_backup_blob_gate.rs`, `phase7_vtab_json_fts5_rtree_gate.rs` | `5143f81e` `fts5corruptD.test` ve `vtabrecurse.test`'i manifeste `ignored` ekledi -> `ignored: 212`, `vtab: (27, 15)`, `fts5: (154, 26)`. | `80c56258` |
+| `340a9fa` (1) | `v6b_encoding_prepare.rs::active_statement_continues_after_advisory_encoding_expiry` | C `testfixture` (`pragma.c:2327`): etkin deyim varken `PRAGMA encoding='UTF-16be'` no-op (`UTF-8` kalır), deyim bitince `UTF-16be` olur. | `ce5fca8f` |
+| `aaf3117` (5) | `v6b_pragma_codegen.rs`, `v6b_auto_vacuum_prepare.rs`, `v6b_pragma_connection_prepare.rs`, `v6b_locking_mode_prepare.rs` (2 test) | C `testfixture` (`build.c:5486`, `misc005.sql:3900-3920`): `EXPLAIN PRAGMA temp.*` artık TEMP veritabanını açıp `Ok` döner; TEMP açık/kapalı yoklaması `PRAGMA database_list` ile, mesajsız `sqlite3Error()` ofset koruması sınır-dışı `bind(99)` (`SQLITE_RANGE`, `util.c:147-153`) ile doğrulandı (`v6b_pragma_codegen.rs:80` `unused_mut` uyarısı da temizlendi). | `ce5fca8f` |
+| `028c36f` & `7e4e637` (5) | `fts5_c_compat_tests::query_semantics_full`, `c_align_h7_tests::{fts5_cursor_ids_and_special_queries, fts5_rank_function_is_looked_up_when_rank_is_read}`, `c_align_h7b_tests::{fts5_auxiliary_function_first_argument_and_match_stub, fts5_in_list_on_the_table_column_is_a_match_per_value}` | C `sqlite3_ext --unsafe-testing` ile tüm sorgular satır-satır doğrulandı: `typeof(f) == null`, `"no such cursor"`, `ft NOT IN ('alpha3')` 0 satır, `ORDER BY rank` + `rank MATCH 'length()'` -> `"no such function: length"`. | `6a76b115` |
+
+## 3. Görev 6C — Koşucu Eşliği (`run-one.sh` / `report.py`) ve `tkt2565.test`
+
+| Dosya | C (`run-one.sh c`) | Rust (`run-one.sh rs`, sonra) | Kök neden & Not |
+|---|---|---|---|
+| `memleak.test` | `no-result` (`memleak_check` yok) | **`no-result` (eşit)** | `finish_test` çağrılmadığı için `tclsuite` `Subtests:` basmaz (`d45a9d54`). |
+| `soak.test` | `no-result` (`clock_seconds` yok) | **`no-result` (eşit)** | `test_thread.c:643` ana yorumlayıcıda `clock_second`, `test_thread.c:119` `sqlthread` işçisinde `clock_seconds` kaydeder (`d45a9d54`). |
+| `qrf04.test` | `no-result` (`finish_test` yok, `rc=0`) | **`no-result` (eşit)** | `qrf04.test` EOF'ta `finish_test` çağırmaz; `tclsuite` `rc=0` + `Subtests:` yok (`d45a9d54`). |
+| `alias.test`, `win32{heap,lock,longpath,nolock,shm}.test` (6 dosya) | `no-result` (erken `return`, `rc=0`) | **`no-result` (eşit)** | Erken `return` `finish_test` çağırmaz; `tclsuite` `rc=0` + `Subtests:` yok (`d45a9d54`). |
+| `recover.test` | `no-result` (düz `cbin/sqlite3` `ENABLE_DBPAGE_VTAB` olmadan derli; `sqlite3_ext` ile **20/20 PASS**) | **`pass` 20/20** | **Önemli not (koordinatöre):** `target/sqlite-ref/sqlite3_ext` `testfixture` yanına `sqlite3` adıyla konduğunda C `recover.test` **20/20 PASS** verir (Rust `sqliters` ile birebir eşit). `taban-c`'deki `no-result` yalnızca `target/sqlite-ref/sqlite3` düz ikilisinin `-DSQLITE_ENABLE_DBPAGE_VTAB` olmadan derlenmesindendir; Rust `.recover` bozulmadı. |
+| `tkt2565.test` | `pass` **30/30** | **`pass` 30/30 (eşit)** | `test_pcache.c` (`installTestPCache`) ve `sqlite3_config_alt_pcache` port edildi (`0a467c36`). |
+
+## 4. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme & Clippy:** `cargo check --workspace --all-targets`: 0 hata; değiştirilen tüm dosyalarda 0 derleyici uyarısı ve **0 Clippy uyarısı**.
+- **Rust testleri:**
+  - `phase5_gate`, `phase6_gate_1`, `phase7_gate_1`: **3/3 PASS**
+  - `v6b_explain_lifetime` (1/1), `v6b_encoding_prepare` (7/7), `v6b_auto_vacuum_prepare` (8/8), `v6b_pragma_codegen` (9/9), `v6b_pragma_connection_prepare` (6/6), `v6b_locking_mode_prepare` (25/25): **56/56 PASS**
+  - `c_align_h5_tests` (21/21), `fts5_c_compat_tests::query_semantics_full` + `c_align_h7_tests` (2) + `c_align_h7b_tests` (2): **26/26 PASS**
+  - `sqliters-pager --lib`: **38/38 PASS**
+- **Tcl (`run-one.sh` / `report.py`, `27b37bc5`):** `tkt2565` **30/30 (eşit)**, `memleak`/`soak`/`qrf04`/`alias`/`win32*` (9 dosya, tümü C ile `no-result` **eşit**), `8_3_names`/`analyze3` (`empty` **eşit**), `vtabrecurse` **68/68**, `fts5misc` **299/299**, `fts5content` **123/123**, `fts5savepoint` **12/12**, `savepoint` **139/139**, `schemareset` **51/51**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici `zz_*` / `testdir` / `__pycache__` yok; bu oturuma ait çalışan arka plan süreci yok.
