@@ -100,7 +100,10 @@ fn temp_uses_default_then_changes_geometry_and_data_version() {
     let conn = Connection::open_in_memory().unwrap();
     conn.prepare("PRAGMA page_size=1024").unwrap();
     conn.c_generated_program("PRAGMA temp.cache_spill").unwrap();
-    assert!(conn.prepare("EXPLAIN PRAGMA temp.cache_spill").is_err());
+    assert_eq!(conn.query("PRAGMA database_list", &[]).unwrap().rows.len(), 1);
+    // Trunk aaf3117 (build.c:5486): EXPLAIN PRAGMA temp.* opens temp and succeeds.
+    conn.prepare("EXPLAIN PRAGMA temp.cache_spill").unwrap();
+    assert_eq!(conn.query("PRAGMA database_list", &[]).unwrap().rows.len(), 2);
     assert_eq!(int(&conn, "PRAGMA temp.data_version"), 2);
     assert_eq!(int(&conn, "PRAGMA temp.cache_spill"), 1765);
     conn.prepare("PRAGMA temp.page_size=512").unwrap();

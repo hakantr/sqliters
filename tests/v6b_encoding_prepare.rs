@@ -71,12 +71,17 @@ fn transaction_and_late_error_keep_prepare_effects() {
 
 #[test]
 fn active_statement_continues_after_advisory_encoding_expiry() {
+    // Trunk 340a9fa (pragma.c:2327): PRAGMA encoding does not change the encoding
+    // while another statement is active (db->nVdbeActive > 0); once the active
+    // statement finishes, PRAGMA encoding succeeds and updates the encoding.
     let c=Connection::open_in_memory().unwrap();
     let mut active=c.prepare("SELECT 'one' UNION ALL SELECT 'İstanbul'").unwrap();
     assert!(matches!(active.step().unwrap(),StepResult::Row(ref r) if r.values()[0]==Value::Text("one".into())));
     c.prepare("PRAGMA encoding='UTF-16be'").unwrap();
     assert!(matches!(active.step().unwrap(),StepResult::Row(ref r) if r.values()[0]==Value::Text("İstanbul".into())));
     assert!(matches!(active.step().unwrap(),StepResult::Done));
+    assert_eq!(encoding(&c),"UTF-8");
+    c.prepare("PRAGMA encoding='UTF-16be'").unwrap();
     assert_eq!(encoding(&c),"UTF-16be");
 }
 
