@@ -291,11 +291,14 @@ pub fn sqlite3_alter_finish_add_column(p: &mut Parse, col_def: &Token) {
     }
 
     // Modify the CREATE TABLE statement.
-    let b = p.z_sql.as_bytes();
+    let b = p.z_sql_raw.as_deref().unwrap_or(p.z_sql.as_bytes());
     let (a, n) = (col_def.z as usize, col_def.n as usize);
     let frag: &[u8] = &b[a..(a + n).min(b.len())];
     let n_col_txt = alter_rtrim_fragment(frag);
-    let z_col = String::from_utf8_lossy(&frag[..n_col_txt]).into_owned();
+    let z_col = match std::str::from_utf8(&frag[..n_col_txt]) {
+        Ok(s) => Value::Text(s.to_owned()),
+        Err(_) => Value::RawText(frag[..n_col_txt].to_vec()),
+    };
     // substr() operations on characters, but addColOffset is in bytes. So we have to use
     // printf() to do the substr() operations.
     let off = p.tab(new).add_col_offset;

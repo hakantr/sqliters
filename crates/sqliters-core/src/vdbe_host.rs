@@ -1425,12 +1425,22 @@ impl WriteHost<'_, '_> {
                     }
                     Some(t)
                 };
+                let sql_raw = row.get(4).and_then(|m| {
+                    let vt = m.value_type();
+                    if ((vt == 3 && m.enc <= 1) || vt == 4) && std::str::from_utf8(&m.z).is_err() {
+                        let end = m.z.iter().position(|&c| c == 0).unwrap_or(m.z.len());
+                        Some(m.z[..end].to_vec())
+                    } else {
+                        None
+                    }
+                });
                 rows.push(sqliters_codegen::build_tab::SchemaRow {
                     ty: text(0).unwrap_or_default(),
                     name: text(1).unwrap_or_default(),
                     tbl_name: text(2).unwrap_or_default(),
                     rootpage: row.get(3).map(Mem::int_value).unwrap_or(0).clamp(0, i64::from(u32::MAX)) as u32,
                     sql: text(4),
+                    sql_raw,
                     name_null: row.get(1).is_none_or(|m| m.to_value() == Value::Null),
                     root_null: row.get(3).is_none_or(|m| m.to_value() == Value::Null),
                     root_invalid: false,
@@ -2784,12 +2794,22 @@ impl VdbeHost for WriteHost<'_, '_> {
                 n_init_row += 1;
                 let row = inner_vm.result_row();
                 let text = |k: usize| row.get(k).and_then(sqliters_vdbe::attach_c::value_text);
+                let sql_raw = row.get(4).and_then(|m| {
+                    let vt = m.value_type();
+                    if ((vt == 3 && m.enc <= 1) || vt == 4) && std::str::from_utf8(&m.z).is_err() {
+                        let end = m.z.iter().position(|&c| c == 0).unwrap_or(m.z.len());
+                        Some(m.z[..end].to_vec())
+                    } else {
+                        None
+                    }
+                });
                 init_rows.push(sqliters_codegen::build_tab::SchemaRow {
                     ty: text(0).unwrap_or_default(),
                     name: text(1).unwrap_or_default(),
                     tbl_name: text(2).unwrap_or_default(),
                     rootpage: row.get(3).map_or(0, |m| m.int_value() as u32),
                     sql: text(4),
+                    sql_raw,
                     name_null: row.get(1).is_none_or(|m| m.to_value() == Value::Null),
                     root_null: row.get(3).is_none_or(|m| m.to_value() == Value::Null),
                     root_invalid: false,

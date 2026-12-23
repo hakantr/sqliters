@@ -642,6 +642,8 @@ impl AggInfo {
 pub struct Column {
     /// Name of this column
     pub z_cn_name: String,
+    /// Raw column name bytes when the DDL contains invalid UTF-8 (`Parse::z_sql_raw`).
+    pub z_cn_name_raw: Option<Vec<u8>>,
     /// An OE_ code for handling a NOT NULL constraint
     pub not_null: u8,
     /// One of the standard types (`COLTYPE_*`)
@@ -658,6 +660,14 @@ pub struct Column {
     pub z_type: Option<String>,
     /// The collating sequence name (stored after the type in C when COLFLAG_HASCOLL)
     pub z_coll: Option<String>,
+}
+
+impl Column {
+    /// Raw UTF-8/byte slice of the column name for C-identical `sqlite3StrICmp` matching.
+    #[inline]
+    pub fn name_bytes(&self) -> &[u8] {
+        self.z_cn_name_raw.as_deref().unwrap_or(self.z_cn_name.as_bytes())
+    }
 }
 
 /// `struct FKey`: each foreign key constraint of a table (the child table).

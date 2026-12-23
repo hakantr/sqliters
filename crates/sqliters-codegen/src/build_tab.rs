@@ -46,6 +46,8 @@ pub struct SchemaRow {
     pub rootpage: u32,
     /// `sql`: NULL for the automatic indexes
     pub sql: Option<String>,
+    /// Raw SQL bytes when `sqlite_schema.sql` holds invalid UTF-8 (`Value::RawText`).
+    pub sql_raw: Option<Vec<u8>>,
     /// `argv[1]==0`: the `name` column is NULL (`corruptSchema()` names such an object "?")
     pub name_null: bool,
     /// `argv[3]==0`: the `rootpage` column is NULL (prepare.c:114 `corruptSchema()`)
@@ -452,12 +454,20 @@ pub fn sqlite3_add_column(p: &mut Parse, mut s_name: Token, mut s_type: Token) {
         let i_col = p.tab(tab).a_col.len() as u32;
         crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::ColumnName(tab, i_col), &s_name);
     }
-    let z = sqlite3_dequote(p.tok_str(&s_name));
-    if !p.tab(tab).a_col.is_empty() && crate::resolve::sqlite3_column_index(p, tab, &z) >= 0 {
+    let raw = crate::util::sqlite3_dequote_bytes(p.tok_bytes(&s_name));
+    let (z, z_raw) = match String::from_utf8(raw) {
+        Ok(s) => (s, None),
+        Err(e) => {
+            let b = e.into_bytes();
+            (String::from_utf8_lossy(&b).into_owned(), Some(b))
+        }
+    };
+    let raw_ref = z_raw.as_deref().unwrap_or(z.as_bytes());
+    if !p.tab(tab).a_col.is_empty() && crate::resolve::sqlite3_column_index_bytes(p, tab, raw_ref) >= 0 {
         p.error_msgf("duplicate column name: %s", &pf![z]);
         return;
     }
-    let mut col = Column { z_cn_name: z, ..Column::default() };
+    let mut col = Column { z_cn_name: z, z_cn_name_raw: z_raw, ..Column::default() };
     // (sqlite3ColumnPropertiesFromName: SQLITE_ENABLE_HIDDEN_COLUMNS is not compiled)
 
     if s_type.n == 0 {
@@ -2029,7 +2039,7 @@ pub fn sqlite3_init_row_error(sql: &str, ty: &str, name: &str, tbl_name: &str) -
     p.db.init_busy = true;
     p.init_i_db = 0;
     p.init_az = [ty.to_owned(), name.to_owned(), tbl_name.to_owned()];
-    init_parse(&mut p, sql);
+    init_parse(&mut p, sql, None);
     p.init_last_err.take().map(|(_, msg, _)| msg)
 }
 
@@ -2037,9 +2047,13 @@ pub fn sqlite3_init_row_error(sql: &str, ty: &str, name: &str, tbl_name: &str) -
 /// does (`sqlite3Prepare()` with `db->init.busy`, a Parse of its own in C): the schema object
 /// is built in the arenas of this Parse, no code is generated, and the counters of the
 /// statement being compiled are untouched. Returns false if the text does not parse.
-fn init_parse(p: &mut Parse, text: &str) -> bool {
-    let saved_sql = std::mem::replace(&mut p.z_sql, text.to_owned());
-    let saved_sql_raw = p.z_sql_raw.take();
+fn init_parse(p: &mut Parse, text: &str, raw: Option<&[u8]>) -> bool {
+    let (sql_aligned, sql_raw) = match raw {
+        Some(b) if std::str::from_utf8(b).is_err() => (crate::align_utf8_bytes(b), Some(b.to_vec())),
+        _ => (text.to_owned(), None),
+    };
+    let saved_sql = std::mem::replace(&mut p.z_sql, sql_aligned);
+    let saved_sql_raw = std::mem::replace(&mut p.z_sql_raw, sql_raw);
     let saved_tail = p.z_tail;
     let saved_last = p.s_last_token;
     let saved_rc = p.rc;
@@ -2299,7 +2313,7 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
             p.init_check = saved;
             p.init_load_err = Some((ck.rc, ck.err));
         }
-        let parsed = init_parse(p, &sql);
+        let parsed = init_parse(p, &sql, row.sql_raw.as_deref());
         p.init_imposter = false;
         p.init_imposter_readonly = false;
         if p.init_check.is_some() {

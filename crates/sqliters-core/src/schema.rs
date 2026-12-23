@@ -914,7 +914,7 @@ impl Schema {
             }
             // (the callback reads argv[] as text: a BLOB is its bytes)
             let col_text = |v: &Value| match v {
-                Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+                Value::Blob(b) | Value::RawText(b) => String::from_utf8_lossy(b).into_owned(),
                 other => other.as_str().unwrap_or("").to_owned(),
             };
             let obj_type_text = col_text(&cols[0]);
@@ -927,10 +927,12 @@ impl Schema {
                 Value::Text(t) => t.trim().parse::<u32>().unwrap_or(0),
                 other => other.as_i64().unwrap_or(0) as Pgno,
             };
-            // (the callback reads the column as text: a BLOB is its bytes)
+            // (the callback reads the column as text: a BLOB or invalid UTF-8 RawText is its bytes)
             let sql_opt = match cols.get(4) {
                 Some(Value::Text(t)) => Some(t.clone()),
-                Some(Value::Blob(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+                Some(Value::Blob(b)) | Some(Value::RawText(b)) => {
+                    Some(String::from_utf8_lossy(b).into_owned())
+                }
                 _ => None,
             };
             // (sqlite3InitCallback gets argv[4] as a C string: the statement ends at a NUL)
