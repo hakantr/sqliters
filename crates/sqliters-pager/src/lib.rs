@@ -1376,6 +1376,7 @@ impl Pager {
         }
         // sqlite3_deserialize: szMax = max(szBuf, sqlite3GlobalConfig.mxMemdbSize)
         store.set_size_limit(Path::new("deserialized.db"), (data.len() as i64).max(MEMDB_DEFAULT_MAXSIZE));
+        store.set_resizeable(Path::new("deserialized.db"), !readonly);
         self.memstore_vfs = Some(store);
 
         self.vfs = mem_vfs;
@@ -1390,6 +1391,7 @@ impl Pager {
         self.file = Some(mem_file);
         self.use_fetch = false;
         self.mapping_attempted = false;
+        self.fix_mmap_limit();
         self.pcache_reset();
         self.header = DatabaseHeader::new_with_page_size(self.header.page_size);
         self.header_loaded = false;
