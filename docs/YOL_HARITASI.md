@@ -362,14 +362,11 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 ## Faz 5 — CLI ve araçlar
 
 - [ ] F5.1 `docs/ACIK_MADDELER.md` K-01…K-05.
-- [ ] F5.2 zlib'in saf Rust portu (inflate/deflate). `zipfile`, `sqlar` ve `.archive` buna bağlı.
-- [ ] F5.3 `.recover` (`ext/recover`, `dbdata`), `.expert` (`ext/expert`).
+- [x] F5.2 zlib'in saf Rust portu (inflate/deflate). `zipfile`, `sqlar` ve `.archive` buna bağlı. (`5cd7e159`, `77163cae`, `76166efb`, birleştirme `a35a31c0`, `591cfb79`: saf `std` RFC 1951 Deflate/Inflate + CRC-32 + Adler-32 + RFC 1950 `zlib`, `ext-zipfile` `zipfile.test` 157/157 + `zipfile2.test` 88/88 + `zipfile3.sql` 3/0, `ext-sqlar` + CLI `.archive`/`.ar`/`-A`/`-zip`/`.open --zip` `shell8.test` 30/30 = C.)
+- [x] F5.3 `.recover` (`ext/recover`, `dbdata`), `.expert` (`ext/expert`). (`ext-recover` + `ext-dbdata` `recover1`/`recoverold`/`dbdata`/`recover.test` 20/20; `ext-expert` `64b290a1`, birleştirme `70d018ae`, `expert1.test` 131/131 PASS ve CLI `.expert` C ile bayt-bayt eşit.)
 - [ ] F5.4 `sqlite3_analyzer` (`tool/spaceanal.tcl` mantığı), `sqldiff`, `dbhash`, `sqlite3_rsync`.
 - [ ] F5.5 CLI eşlik testleri: `./sqltest` (168 doğruluk işi) ve `shell*.test`.
-- [ ] F5.6 `sqlite/test/*.sql` CLI test betikleri (25 dosya, testrunner `add_sql_jobs`: `sqlite3 DOSYA`). İlk ölçüm `benchmarks/tek-c-yolu/sql-testleri.md`'de: Rust 13 dosyada C'den farklı.
-  - Denetim düzeneğine (`tools/c-ref/run-all.sh`) eklenir; d8'den itibaren her tam denetimde koşulur.
-  - Önce C referans CLI'ının testrunner'ın derlediği CLI ile aynı seçeneklere sahip olduğu doğrulanır (C'nin kendi hataları: misc001/002/004/005, modeA; özetsiz: negzero, zipfile3).
-  - Bilinen bir veri farkı: misc002.sql 2806–2807, çok satırlı VALUES ile başlayan bileşik SELECT'in ORDER BY collation'ı (Rust BINARY, C NOCASE).
+- [x] F5.6 `sqlite/test/*.sql` CLI test betikleri (31 dosya, testrunner `add_sql_jobs`: `sqlite3 DOSYA`). `d33-sql` (`08cc39a9`, referans `d277650d`): **31/31 `.sql` betiğinin tamamı `ok` (`0` hata)** (`btree01.sql` 12/0, `zipfile3.sql` 3/0, `misc001..misc007.sql` tamamı 0 hata).
 
 ## Faz 6 — Test paketinin tamamı
 

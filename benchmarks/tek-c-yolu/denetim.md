@@ -737,4 +737,5 @@ Tam denetim (`d33`): Tur 5–13 birleştirmeleri + F2.19 C referans yenilemesi (
 - **`cargo test --workspace` (`d33`):** `08cc39a9`'da **49** (`48` Y-01 + `1` `prepare_v1_v2_utf8_tail_and_unstepped_handle_semantics`); Tur 14 `038c0167` ile `10/10 PASS` doğrulandı (**Y-01 dışı `0` hata**).
 - **CLI (`d33-sql`, 31 `.sql` betiği):** **31/31 = %100 `ok` (`0` hata)**!
 - **Tur 14 + Tur 15 (`03813c33`, `main` `24da1f2d`):** `fts3fault` (`636/636` non-OOM = C), `dbpagefault` (`92/92` non-OOM = C), `sortfault` (`6374/6374` non-OOM = C), `walfault` (`13.2/13.3` + izole non-OOM `0` fark), `pagerfault` (`pf2/16/17b/17e/34` + izole non-OOM `0` fark) ve `fts3rnd` (`129,480` non-OOM = C) tamamlandı.
+- **Tur 16 (`c1f922d6`, `main` `591cfb79`):** `F5.2` (Adler-32 + RFC 1950 `zlib` + `ext-sqlar` + CLI `.archive`/`.ar`/`-A`/`-zip`/`.open --zip`) tamamlandı (`shell8.test` 30/30 = C, C ↔ Rust SQLAR ve ZIP bayt-bayt eşit, `sqliters-cli` 100/100 PASS).
 - **Ham sonuçlar:** `target/c-ref-runs/d33*`, `target/c-ref-runs/bin/d33-08cc39a9/`.
