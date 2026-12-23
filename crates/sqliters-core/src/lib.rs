@@ -3935,16 +3935,25 @@ impl ConnectionInner {
             return sim_err;
         }
 
-        // vdbeaux.c `sqlite3VdbeHalt`, "special errors": SQLITE_IOERR and SQLITE_INTERRUPT of a
-        // write statement roll the whole transaction back; SQLITE_NOMEM, SQLITE_FULL and (trunk
-        // 6eaef90) SQLITE_TOOBIG roll back the statement when it has a statement journal
-        // (`p->usesStmtJournal`), else the whole transaction. Every other error keeps its action (ABORT unless a constraint or
-        // RAISE said FAIL / ROLLBACK); an ABORT without a statement journal rolls nothing back.
+        // vdbeaux.c `sqlite3VdbeHalt` (trunk a82bb00), "special errors": SQLITE_IOERR and
+        // SQLITE_INTERRUPT of a write statement roll the whole transaction back; SQLITE_NOMEM,
+        // SQLITE_FULL, SQLITE_TOOBIG (trunk 6eaef90), and SQLITE_CORRUPT other than
+        // SQLITE_CORRUPT_VTAB (trunk a82bb00) roll back the statement when it has a statement
+        // journal (`p->usesStmtJournal`), else the whole transaction. Every other error keeps its
+        // action (ABORT unless a constraint or RAISE said FAIL / ROLLBACK); an ABORT without a
+        // statement journal rolls nothing back.
         let has_stmt_journal = snap.stmt_sp_slot.is_some_and(|sp| sp != ELIDED_STMT_SP)
             && (!self.is_autocommit() || summary.other_writers > 0);
         let effective_effect = match err.code {
             ErrorCode::IoErr | ErrorCode::Interrupt => ConflictResolutionEffect::Rollback,
             ErrorCode::NoMem | ErrorCode::Full | ErrorCode::TooBig => {
+                if has_stmt_journal {
+                    ConflictResolutionEffect::Abort
+                } else {
+                    ConflictResolutionEffect::Rollback
+                }
+            }
+            ErrorCode::Corrupt if err.extended_code != extended::SQLITE_CORRUPT_VTAB => {
                 if has_stmt_journal {
                     ConflictResolutionEffect::Abort
                 } else {

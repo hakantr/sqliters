@@ -3479,6 +3479,19 @@ fn finish_write_vm(
         // next sqlite3_step() of the statement prepares it again
         *host.ctx.expire_self_only = true;
     }
+    // vdbeaux.c:3451-3459 (trunk a82bb00): isSpecialError for sqlite3VdbeHalt.
+    let is_special_error = |e: &SqliteError| {
+        matches!(
+            e.code,
+            ErrorCode::NoMem
+                | ErrorCode::IoErr
+                | ErrorCode::Interrupt
+                | ErrorCode::Full
+                | ErrorCode::TooBig
+        ) || (e.code == ErrorCode::Corrupt
+            && !vm.prog.read_only
+            && e.extended_code != sqliters_types::extended::SQLITE_CORRUPT_VTAB)
+    };
     // sqlite3VdbeHalt: "if( p->rc==SQLITE_OK || (p->errorAction==OE_Fail && !isSpecialError) )
     //   (void)sqlite3VdbeCheckFkImmediate(p);" (rc = SQLITE_CONSTRAINT_FOREIGNKEY, OE_Abort)
     let r = match r {
@@ -3486,7 +3499,7 @@ fn finish_write_vm(
         Err(e)
             if vm.n_fk_constraint != 0
                 && e.conflict_effect == sqliters_types::ConflictResolutionEffect::Fail
-                && !matches!(e.code, ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full | ErrorCode::TooBig) =>
+                && !is_special_error(&e) =>
         {
             Err(sqliters_vdbe::vdbe::fk_error())
         }
@@ -3522,7 +3535,7 @@ fn finish_write_vm(
         if vm.prog.change_cnt_on
             && let Err(e) = &r
             && e.conflict_effect == sqliters_types::ConflictResolutionEffect::Fail
-            && !matches!(e.code, ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full | ErrorCode::TooBig)
+            && !is_special_error(e)
         {
             let n = vm.n_change;
             host.set_changes(n);
