@@ -57,7 +57,7 @@ pub const DBCFG_DEFAULTS: [i32; 21] = [
     1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-const A_LIMIT: [&str; 16] = [
+const A_LIMIT: [&str; 17] = [
     "length",
     "sql_length",
     "column",
@@ -74,8 +74,9 @@ const A_LIMIT: [&str; 16] = [
     "schema",
     "trigger_steps",
     "ctes", // (trunk dac1b8d)
+    "recursion", // (trunk 0fe0bc3)
 ];
-pub const LIMIT_DEFAULTS: [i32; 16] = [
+pub const LIMIT_DEFAULTS: [i32; 17] = [
     1_000_000_000,
     1_000_000_000,
     2000,
@@ -92,6 +93,7 @@ pub const LIMIT_DEFAULTS: [i32; 16] = [
     10_000_000,
     65000,
     50000,
+    1000,
 ];
 
 /// `optionMatch()`.
@@ -2421,6 +2423,14 @@ pub fn display_stats(p: &mut ShellState, mut stmt: Option<&mut sqliters::Stateme
             p.outs(&format!("Schema Heap Usage:                   {i_cur} bytes\n"));
             let (i_cur, _) = status(p, 3, b_reset);
             p.outs(&format!("Statement Heap/Lookaside Usage:      {i_cur} bytes\n"));
+            // shell.c.in:3841-3849 (trunk 0fe0bc3)
+            let i_limit = p.db().limit(16, -1);
+            if i_limit > 0 {
+                let (_, i_hiwtr) = status(p, 14, b_reset);
+                p.outs(&format!(
+                    "Maximum Recursion Depth:             {i_hiwtr} (limit {i_limit})\n"
+                ));
+            }
         }
     }
     if let Some(stmt) = stmt.as_deref_mut()
@@ -5533,7 +5543,7 @@ fn dbconfig_access(p: &mut ShellState, ii: usize, set: Option<i32>) -> i32 {
 fn limit_access(p: &mut ShellState, i: usize, set: Option<i32>) -> i32 {
     // shell.c's aLimit[]: display order, with each name's SQLITE_LIMIT_* code. `.limit` calls
     // sqlite3_limit() on the connection (which caps and clamps the value) and reads it back.
-    const LIMIT_CODE: [i32; 16] = [0, 1, 2, 3, 12, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15];
+    const LIMIT_CODE: [i32; 17] = [0, 1, 2, 3, 12, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16];
     let code = LIMIT_CODE[i];
     let db = p.db();
     if let Some(v) = set {

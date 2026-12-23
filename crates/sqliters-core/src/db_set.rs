@@ -612,6 +612,9 @@ pub struct DatabaseSet {
     /// COMPOUND_SELECT, VDBE_OP, LIKE_PATTERN_LENGTH, VARIABLE_NUMBER, PARSER_DEPTH and
     /// SCHEMA. The others have their own fields.
     pub(crate) c_limits: [i32; SQLITE_N_LIMIT],
+    /// `db->nVdbeExec`, `db->nPrepare`, `db->mxRecursion`, and `db->aLimit[SQLITE_LIMIT_RECURSION]`
+    /// (trunk 0fe0bc3).
+    pub(crate) recursion: Arc<RecursionState>,
     /// `PRAGMA cell_size_check` (`SQLITE_CellSizeCk` in `sqlite3.flags`), applied to every
     /// database of the connection, including ones opened later.
     cell_size_check: bool,
@@ -806,6 +809,7 @@ impl DatabaseSet {
             worker_threads_limit: 0,
             sorter_spill: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             c_limits: SQLITE_LIMIT_DEFAULTS,
+            recursion: Arc::new(RecursionState::new()),
             cell_size_check: false,
             c_flags_toggled: 0,
             n_no_vtab_exec: 0,
@@ -3078,18 +3082,121 @@ fn c_stat_names(slot: &DbSlot) -> std::collections::HashSet<String> {
 }
 
 /// `SQLITE_N_LIMIT`
-pub(crate) const SQLITE_N_LIMIT: usize = 16;
+pub(crate) const SQLITE_N_LIMIT: usize = 17;
 /// The default `db->aLimit[]` of the reference build (`aHardLimit[]` of main.c, with
 /// SQLITE_DEFAULT_WORKER_THREADS 0).
 pub(crate) const SQLITE_LIMIT_DEFAULTS: [i32; SQLITE_N_LIMIT] = [
     1_000_000_000, 1_000_000_000, 2000, 1000, 500, 250_000_000, 1000, 10, 50_000, 32_766, 1000, 0,
-    2500, 10_000_000, 65_000, 50_000,
+    2500, 10_000_000, 65_000, 50_000, 1000,
 ];
 /// `aHardLimit[]` of main.c.
 pub(crate) const SQLITE_LIMIT_HARD: [i32; SQLITE_N_LIMIT] = [
     1_000_000_000, 1_000_000_000, 2000, 1000, 500, 250_000_000, 1000, 10, 50_000, 32_766, 1000, 8,
-    2500, 10_000_000, 65_000, 50_000,
+    2500, 10_000_000, 65_000, 50_000, 1000,
 ];
+
+/// `db->nVdbeExec`, `db->nPrepare`, `db->mxRecursion`, and `db->aLimit[SQLITE_LIMIT_RECURSION]`
+/// (sqliteInt.h, prepare.c:907-937, vdbe.c:9436-9451, main.c:3121-3130, status.c:408-419; trunk 0fe0bc3).
+///
+/// Stored behind `Arc` on both [`DatabaseSet`] and `ConnectionShared` so `sqlite3_limit` and
+/// `sqlite3_db_status` for recursion can be called reentrantly from inside SQL UDFs without
+/// re-entering the connection lock.
+#[derive(Debug)]
+pub(crate) struct RecursionState {
+    n_vdbe_exec: AtomicI32,
+    n_prepare: AtomicI32,
+    mx_recursion: AtomicI32,
+    limit: AtomicI32,
+}
+
+impl RecursionState {
+    pub(crate) fn new() -> Self {
+        Self {
+            n_vdbe_exec: AtomicI32::new(0),
+            n_prepare: AtomicI32::new(0),
+            mx_recursion: AtomicI32::new(0),
+            limit: AtomicI32::new(sqliters_codegen::consts::SQLITE_MAX_RECURSION),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn depth(&self) -> i32 {
+        self.n_vdbe_exec.load(Ordering::Relaxed) + self.n_prepare.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn limit(&self) -> i32 {
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    /// `sqlite3LockAndPrepare()` recursion check (prepare.c:907-922).
+    pub(crate) fn enter_prepare(&self) -> Result<()> {
+        let n_prep = self.n_prepare.fetch_add(1, Ordering::Relaxed) + 1;
+        let depth = self.n_vdbe_exec.load(Ordering::Relaxed) + n_prep;
+        if depth > self.mx_recursion.load(Ordering::Relaxed) {
+            if depth > self.limit.load(Ordering::Relaxed) {
+                self.n_prepare.fetch_sub(1, Ordering::Relaxed);
+                return Err(SqliteError::new(ErrorCode::Error, "recursion limit exceeded"));
+            }
+            self.mx_recursion.store(depth, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn leave_prepare(&self) {
+        self.n_prepare.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn enter_vdbe_exec(&self) {
+        self.n_vdbe_exec.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn leave_vdbe_exec(&self) {
+        self.n_vdbe_exec.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// `OP_Init` recursion check (vdbe.c:9436-9451).
+    pub(crate) fn check_exec_init(&self) -> Result<()> {
+        let depth = self.depth();
+        if depth > self.mx_recursion.load(Ordering::Relaxed) {
+            if depth > self.limit.load(Ordering::Relaxed) {
+                return Err(SqliteError::new(ErrorCode::Error, "recursion limit exceeded"));
+            }
+            self.mx_recursion.store(depth, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// `sqlite3_limit(db, SQLITE_LIMIT_RECURSION, new_limit)` (main.c:3114-3131).
+    pub(crate) fn get_or_set_limit(&self, new_limit: i32) -> i32 {
+        let old = self.limit.load(Ordering::Relaxed);
+        if new_limit >= 0 {
+            let mut v = new_limit.min(sqliters_codegen::consts::SQLITE_MAX_RECURSION);
+            let cur = self.depth();
+            if v < cur {
+                v = cur;
+            }
+            if self.mx_recursion.load(Ordering::Relaxed) > v {
+                self.mx_recursion.store(v, Ordering::Relaxed);
+            }
+            self.limit.store(v, Ordering::Relaxed);
+        }
+        old
+    }
+
+    /// `sqlite3_db_status64(db, SQLITE_DBSTATUS_RECURSION, ...)` (status.c:408-419).
+    pub(crate) fn db_status(&self, reset: bool) -> (i64, i64) {
+        let cur = self.depth();
+        let hi = self.mx_recursion.load(Ordering::Relaxed);
+        if reset {
+            self.mx_recursion.store(cur, Ordering::Relaxed);
+        }
+        (i64::from(cur), i64::from(hi))
+    }
+}
 
 /// The connection state `sqlite3RunVacuum` (vacuum.c) overrides while it runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

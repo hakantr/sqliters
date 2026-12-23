@@ -1932,6 +1932,8 @@ pub(crate) struct ConnectionShared {
     pub(crate) mirror_error_offset: std::sync::atomic::AtomicI64,
     /// `db->nVdbeExec`: statements of the connection inside a step right now.
     pub(crate) steps_active: AtomicUsize,
+    /// `db->nVdbeExec` / `db->nPrepare` / `db->mxRecursion` / `SQLITE_LIMIT_RECURSION` (trunk 0fe0bc3).
+    pub(crate) recursion: Arc<db_set::RecursionState>,
     /// `sqlite3_collation_needed()`: called with the name of a collation sequence a statement
     /// needs that is not defined; it may define it.
     pub(crate) collation_needed: std::sync::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
@@ -3230,6 +3232,14 @@ impl ConnectionInner {
         if slot.c_loaded {
             return Ok(());
         }
+        // prepare.c:392-415: sqlite3InitOne() runs sqlite3_exec("SELECT*FROM sqlite_schema ..."),
+        // which consumes one recursion level in sqlite3LockAndPrepare() (trunk 0fe0bc3).
+        // If that exceeds SQLITE_LIMIT_RECURSION, sqlite3InitOne() returns SQLITE_ERROR without
+        // marking the schema corrupt or loaded (sqllimits1-20.20..21).
+        if self.db_set.recursion.enter_prepare().is_err() {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        }
+        self.db_set.recursion.leave_prepare();
         let mx_page = bt.pager().page_count();
         let kept = self.db_set.slots()[idx].c_take_schema_rows();
         let Some(rows) = (match kept { Some(r) => Some(r), None => self.c_read_schema_rows(idx, false)? }) else { return Ok(()) };
@@ -5030,6 +5040,7 @@ impl Connection {
             panic_on_next_pending_drop: false,
         };
 
+        let recursion = Arc::clone(&inner.db_set.recursion);
         let shared = Arc::new_cyclic(|weak_self| ConnectionShared {
             weak_self: weak_self.clone(),
             conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
@@ -5057,6 +5068,7 @@ impl Connection {
             mirror_length_limit: std::sync::atomic::AtomicI32::new(SQLITE_MAX_LENGTH as i32),
             mirror_error_offset: std::sync::atomic::AtomicI64::new(-1),
             steps_active: AtomicUsize::new(0),
+            recursion,
             collation_needed: std::sync::Mutex::new(None),
             mirror_binding_settings: AtomicU64::new(inner.binding_settings().packed()),
             pending_drops: Mutex::new(Vec::new()),
@@ -5899,8 +5911,10 @@ impl Connection {
         const CACHE_USED_SHARED: i32 = 11;
         const CACHE_SPILL: i32 = 12;
         const TEMPBUF_SPILL: i32 = 13;
+        const RECURSION: i32 = 14;
         match op {
             LOOKASIDE_USED | SCHEMA_USED | STMT_USED | LOOKASIDE_HIT..=LOOKASIDE_MISS_FULL => Ok((0, 0)),
+            RECURSION => Ok(self.shared.recursion.db_status(reset)),
             CACHE_USED | CACHE_USED_SHARED => {
                 let session = self.shared.enter()?;
                 let inner = session.inner();
@@ -6643,6 +6657,7 @@ impl Connection {
             7 => as_i32(self.set_attached_limit(req)),
             10 => as_i32(self.set_trigger_depth_limit(req)),
             14 => as_i32(self.set_trigger_steps_limit(req)),
+            16 => self.shared.recursion.get_or_set_limit(new_limit),
             _ => {
                 let Ok(mut session) = self.shared.enter() else { return -1 };
                 let inner = session.inner_mut();
@@ -10558,7 +10573,7 @@ impl Statement {
         Self::prepare_in_session_flags(shared, inner, sql, mode, prep)
     }
 
-    /// sqlite3LockAndPrepare() with `prepFlags` (prepare.c:871-896).
+    /// sqlite3LockAndPrepare() with `prepFlags` (prepare.c:871-939; recursion check trunk 0fe0bc3).
     fn prepare_in_session_flags(
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
@@ -10566,6 +10581,17 @@ impl Statement {
         mode: PrepareMode,
         prep: u8,
     ) -> Result<Self> {
+        if let Err(err) = shared.recursion.enter_prepare() {
+            inner.record_c_prepare_error(Some(&err));
+            return Err(err);
+        }
+        struct PrepareRecursionGuard<'a>(&'a db_set::RecursionState);
+        impl Drop for PrepareRecursionGuard<'_> {
+            fn drop(&mut self) {
+                self.0.leave_prepare();
+            }
+        }
+        let _rec_guard = PrepareRecursionGuard(&shared.recursion);
         let _prep_flags = cgen::PrepFlagsScope::enter(prep);
         let mut result = Self::prepare_in_session_scoped(shared, inner, sql, mode);
         if let Ok(stmt) = &mut result {

@@ -9353,7 +9353,8 @@ fn cmd_sqlite3_limit(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclR
         "SQLITE_LIMIT_TRIGGER_STEPS" => 14,
         "SQLITE_LIMIT_TOOSMALL" => -1,
         "SQLITE_LIMIT_CTES" => 15,
-        "SQLITE_LIMIT_TOOBIG" => 16,
+        "SQLITE_LIMIT_RECURSION" => 16,
+        "SQLITE_LIMIT_TOOBIG" => 17,
         _ => {
             return Err(TclControl::Error(format!("unknown limit type: {limit_name}")));
         }
@@ -13968,6 +13969,14 @@ fn cmd_db_status(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclR
         // (sqlite3_db_status reports an int)
         return Ok(format!("0 {} 0", current as i32));
     }
+    if op == "RECURSION" || number == Some(14) {
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+        let reset = parse_tcl_bool(reset).map_err(TclControl::Error)?;
+        let (cur, hi) = conn
+            .db_status64(14, reset)
+            .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+        return Ok(format!("0 {} {}", cur as i32, hi as i32));
+    }
     if op == "CACHE_USED_SHARED" || number == Some(11) {
         // test1.c test_db_status: `[list SQLITE_OK cur hi]`
         let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
@@ -15985,6 +15994,7 @@ pub fn link_config_vars(interp: &mut TclInterp) {
         ("SQLITE_MAX_WORKER_THREADS", "8"),
         ("SQLITE_MAX_SCHEMA", "10000000"),
         ("SQLITE_MAX_TRIGGER_STEPS", "65000"),
+        ("SQLITE_MAX_RECURSION", "1000"),
         ("SQLITE_MAX_ATTACHED", "10"),
         ("SQLITE_MAX_PAGE_SIZE", "65536"),
         ("SQLITE_DEFAULT_PAGE_SIZE", "1024"),

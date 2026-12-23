@@ -910,6 +910,24 @@ impl Host for CgenHost<'_> {
     }
 
     fn schema_rows(&self, i_db: usize) -> Result<Vec<SchemaRow>, sqliters_codegen::build_tab::SchemaReadError> {
+        // prepare.c:392-415: sqlite3InitOne() runs sqlite3_exec("SELECT*FROM ... ORDER BY rowid"),
+        // which consumes one recursion level in sqlite3LockAndPrepare() (trunk 0fe0bc3).
+        // Count this only when C's schema is actually being loaded (!slot.c_loaded), not when
+        // codegen repopulates its in-memory SchemaCache for an already-loaded schema.
+        let is_unloaded = self.db_set().slots().get(i_db).is_some_and(|s| s.btree.is_some() && !s.c_loaded);
+        if is_unloaded {
+            if self.db_set().recursion.enter_prepare().is_err() {
+                let err = SqliteError::new(ErrorCode::Error, "SQL logic error");
+                if let Source::Lent { inner, .. } = &self.src {
+                    inner.borrow_mut().c_schema_read_err.get_or_insert(err.clone());
+                }
+                return Err(sqliters_codegen::build_tab::SchemaReadError {
+                    code: err.extended_code,
+                    message: err.message,
+                });
+            }
+            self.db_set().recursion.leave_prepare();
+        }
         // prepare.c:392-404: "SELECT*FROM\"%w\".%s ORDER BY rowid" run with sqlite3_exec() on the
         // connection: a prepare that is lent the connection reads the schema table itself; one
         // that only sees it takes the rows read at the point where C loads the schema
@@ -2277,7 +2295,7 @@ pub(crate) fn is_explain(sql: &str) -> bool {
 fn fill_c_limits(db: &mut Db<'_>, db_set: &crate::db_set::DatabaseSet, length_limit: i32) {
     use sqliters_codegen::consts::{
         SQLITE_LIMIT_COMPOUND_SELECT, SQLITE_LIMIT_CTES, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_LIKE_PATTERN_LENGTH,
-        SQLITE_LIMIT_PARSER_DEPTH, SQLITE_LIMIT_SCHEMA, SQLITE_LIMIT_SQL_LENGTH,
+        SQLITE_LIMIT_PARSER_DEPTH, SQLITE_LIMIT_RECURSION, SQLITE_LIMIT_SCHEMA, SQLITE_LIMIT_SQL_LENGTH,
         SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LIMIT_VDBE_OP,
     };
     for id in [
@@ -2293,5 +2311,6 @@ fn fill_c_limits(db: &mut Db<'_>, db_set: &crate::db_set::DatabaseSet, length_li
         db.a_limit[id as usize] = db_set.c_limits[id as usize];
     }
     db.a_limit[SQLITE_LIMIT_LENGTH as usize] = length_limit;
+    db.a_limit[SQLITE_LIMIT_RECURSION as usize] = db_set.recursion.limit();
 }
 

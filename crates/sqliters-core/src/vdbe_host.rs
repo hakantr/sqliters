@@ -692,6 +692,18 @@ macro_rules! host_common {
             self.dbs().index_searches.pop();
         }
 
+        fn enter_vdbe_exec(&mut self) {
+            self.dbs().recursion.enter_vdbe_exec();
+        }
+
+        fn leave_vdbe_exec(&mut self) {
+            self.dbs().recursion.leave_vdbe_exec();
+        }
+
+        fn check_recursion_init(&mut self) -> Result<()> {
+            self.dbs().recursion.check_exec_init()
+        }
+
         fn index_search_rollback_conflict(&mut self) -> Result<()> {
             if self.dbs().index_searches.is_empty() {
                 return Ok(());

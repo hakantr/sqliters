@@ -513,6 +513,14 @@ pub trait VdbeHost {
     fn no_vtab_exec(&self) -> bool {
         false
     }
+    /// `db->nVdbeExec++` (vdbeapi.c:940; trunk 0fe0bc3)
+    fn enter_vdbe_exec(&mut self) {}
+    /// `db->nVdbeExec--` (vdbeapi.c:946; trunk 0fe0bc3)
+    fn leave_vdbe_exec(&mut self) {}
+    /// `OP_Init` recursion limit check (`vdbe.c:9436-9451`; trunk 0fe0bc3)
+    fn check_recursion_init(&mut self) -> Result<()> {
+        Ok(())
+    }
     // --- `OP_AutoCommit`, `OP_Savepoint`: the transaction state of the connection ---
     /// `db->autoCommit`
     fn auto_commit(&self) -> bool {
@@ -3946,9 +3954,10 @@ impl Vdbe {
         } else {
             u64::MAX
         };
-        // vdbeapi.c:939-945 (trunk f600b79): track active SQLITE_PREPARE_NO_VTAB execution.
+        // vdbeapi.c:939-946 (trunk 0fe0bc3, f600b79): track active VdbeExec and NO_VTAB depth.
         const SQLITE_PREPARE_NO_VTAB: u8 = 0x04;
         let no_vtab = (self.prog.prep_flags & SQLITE_PREPARE_NO_VTAB) != 0;
+        host.enter_vdbe_exec();
         if no_vtab {
             host.enter_no_vtab_exec();
         }
@@ -3956,6 +3965,7 @@ impl Vdbe {
         if no_vtab {
             host.leave_no_vtab_exec();
         }
+        host.leave_vdbe_exec();
         // no_mem: "sqlite3OomFault(db); sqlite3VdbeError(p, "out of memory"); rc = SQLITE_NOMEM_BKPT;"
         // (vdbe.c:9716; also `sqlite3_result_error_nomem`, vdbeapi.c:736: every NOMEM of the
         // statement's own allocations)
@@ -7899,6 +7909,9 @@ impl Vdbe {
                     }
                     if op.opcode == OP_Init {
                         if self.frames.is_empty() {
+                            // vdbe.c:9436-9451 (trunk 0fe0bc3): check SQLITE_LIMIT_RECURSION once
+                            // when the statement starts.
+                            host.check_recursion_init()?;
                             self.init_p1 += 1;
                         } else {
                             // (the OP_Init of a sub-program counts in its own aOp[0].p1, which
