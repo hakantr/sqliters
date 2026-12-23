@@ -74,7 +74,10 @@ impl TempTestDir {
     pub fn new(prefix: &str) -> Self {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("sqliters_tcl_{prefix}_{pid}_{id}"));
+        // Avoid '_' or '%' in the working directory path so LIKE/GLOB path tests (e.g.
+        // vtabH.test:237 `![string match {*[_%]*} $pwd]`) do not skip subtests.
+        let safe_prefix = prefix.replace(['_', '%'], "-");
+        let dir = std::env::temp_dir().join(format!("sqliters-tcl-{safe_prefix}-{pid}-{id}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp test dir");
         Self { path: dir }
@@ -401,7 +404,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_exec", "sqlite3_exec"),
     ("sqlite3_exec_nr", "sqlite3_exec_nr"),
     ("sqlite3_memdebug_vfs_oom_test", "sqlite3_memdebug_vfs_oom_test"),
-    ("clock_seconds", "clock_seconds"),
+    // test_thread.c:643: main testfixture registers "clock_second" (not "clock_seconds");
+    // spawned sqlthread workers register "clock_seconds" (test_thread.c:119).
+    ("clock_second", "clock_seconds"),
     ("clock_milliseconds", "clock_milliseconds"),
     ("sqlite3_vfs_list", "sqlite3_vfs_list"),
     ("sqlite3_multiplex_initialize", "sqlite3_multiplex_initialize"),
@@ -413,6 +418,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_exec_printf", "sqlite3_exec_printf"),
     ("sqlite3_get_table_printf", "sqlite3_get_table_printf"),
     ("sqlite3_exec_hex", "sqlite3_exec_hex"),
+    ("sqlite_abort", "sqlite_abort"),
+    ("dbconfig_maindbname_icecube", "dbconfig_maindbname_icecube"),
     ("sqlite3_prepare", "sqlite3_prepare"),
     ("sqlite3_prepare_v2", "sqlite3_prepare_v2"),
     ("sqlite3_prepare_v3", "sqlite3_prepare_v3"),
@@ -545,6 +552,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_memory_highwater", "sqlite3_memory_highwater"),
     ("sqlite3_status", "sqlite3_status"),
     ("sqlite3_config_pagecache", "sqlite3_config_pagecache"),
+    ("sqlite3_config_alt_pcache", "sqlite3_config_alt_pcache"),
     ("sqlite3_memdebug_fail", "sqlite3_memdebug_fail"),
     ("sqlite3_memdebug_pending", "sqlite3_memdebug_pending"),
     ("sqlite3_memdebug_dump", "sqlite3_memdebug_dump"),
@@ -812,7 +820,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("sqllog", false),
     ("stat4", false),
     // C: 1. ext/misc/stmt.c, not yet ported
-    ("stmtvtab", false),
+    ("stmtvtab", true),
     ("subquery", true),
     ("tclvar", true),
     ("tempdb", true),
@@ -2112,6 +2120,10 @@ impl SqliteTestHost {
         sqliters_vfs::set_no_sync(true);
         // testfixture is compiled with SQLITE_ENABLE_DBPAGE_VTAB (the reference CLI is not).
         sqliters_core::set_dbpage_vtab_enabled(true);
+        // ... and SQLITE_ENABLE_STMTVTAB (ext/misc/stmt.c).
+        sqliters_types::set_stmtvtab_option(true);
+        // ... and the remaining C testfixture compile_options (main.mk TESTFIXTURE_FLAGS / ctime.c).
+        sqliters_types::set_testfixture_options(true);
         // ... and with SQLITE_ENABLE_FTS3 and SQLITE_ENABLE_FTS4 (no PARENTHESIS, no TOKENIZER).
         sqliters_types::set_fts3_options(true, false, false, true);
         sqliters_types::set_ext_options(true, true, true, true);
@@ -2131,8 +2143,18 @@ impl SqliteTestHost {
         for &(name, target) in DEFAULT_HOST_BUILTINS {
             cmd_table.insert(name.to_string(), HostCmdTarget::Builtin(target));
         }
+        if !seed_vfs {
+            // test_thread.c:119: sqlthread worker interpreters register "clock_seconds".
+            cmd_table.insert(
+                "clock_seconds".to_string(),
+                HostCmdTarget::Builtin("clock_seconds"),
+            );
+        }
 
         // (sqlite3GlobalConfig is per process in C: each test file starts with the default)
+        if seed_vfs {
+            sqliters_pager::set_alt_pcache(false, 0, 0, false);
+        }
         sqliters_vdbe::vdbesort::set_global_pmasz(sqliters_vdbe::vdbesort::DEFAULT_PMASZ);
         sqliters_core::set_global_covering_index_scan(true);
         // the pending byte starts at its default (sqlite3PendingByte 0x40000000, sqliteInt.h);
@@ -4311,6 +4333,31 @@ fn dispatch_host_builtin(
                 }
             }
         }
+        // test1.c:2253 sqlite_abort: immediate unclean process exit(255) to simulate a crash.
+        "sqlite_abort" => {
+            std::process::exit(255);
+        }
+        // test1.c:9033 test_dbconfig_maindbname_icecube: sqlite3_db_config(db, MAINDBNAME, "icecube").
+        "dbconfig_maindbname_icecube" => {
+            let [dbn] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} DB\"")));
+            };
+            let db_id = host
+                .borrow()
+                .resolve_db_id(dbn)
+                .ok_or_else(|| TclControl::Error(format!("not a database: {dbn}")))?;
+            let rc = {
+                let h = host.borrow();
+                let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
+                    return Err(TclControl::Error(format!("not a database: {dbn}")));
+                };
+                match db.conn.db_config_maindbname("icecube") {
+                    Ok(()) => 0,
+                    Err(e) => e.code as i32,
+                }
+            };
+            Ok(rc.to_string())
+        }
         // test_malloc.c test_vfs_oom_test: ?INTEGER?; sets and returns sqlite3_memdebug_vfs_oom_test
         "sqlite3_memdebug_vfs_oom_test" => {
             if args.len() > 1 {
@@ -5297,6 +5344,34 @@ fn dispatch_host_builtin(
             let (sz, n) = (int(&args[0])?, int(&args[1])?);
             let (psz, pn) = sqliters_types::membudget::config_pagecache(sz, n);
             Ok(format_list(&[psz.to_string(), pn.to_string()]))
+        }
+        // test_malloc.c:882 test_alt_pcache: INSTALLFLAG ?DISCARDCHANCE? ?PRNGSEED? ?HIGHSTRESS?
+        "sqlite3_config_alt_pcache" => {
+            if args.is_empty() || args.len() > 4 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} INSTALLFLAG DISCARDCHANCE PRNGSEEED HIGHSTRESS\""
+                )));
+            }
+            let int = |v: &String| {
+                parse_tcl_int(v.trim())
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))
+            };
+            let install_flag = int(&args[0])?;
+            let discard_chance = if args.len() >= 2 { int(&args[1])? } else { 0 };
+            let prng_seed = if args.len() >= 3 { int(&args[2])? } else { 0 };
+            let high_stress = if args.len() >= 4 { int(&args[3])? } else { 0 };
+            if !(0..=100).contains(&discard_chance) {
+                return Err(TclControl::Error(
+                    "discard-chance should be between 0 and 100".to_owned(),
+                ));
+            }
+            sqliters_pager::set_alt_pcache(
+                install_flag != 0,
+                discard_chance as u32,
+                prng_seed as u32,
+                high_stress != 0,
+            );
+            Ok(String::new())
         }
         // test_malloc.c test_memdebug_fail: COUNTER ?-repeat N? ?-benigncnt VAR?
         "sqlite3_memdebug_fail" => {

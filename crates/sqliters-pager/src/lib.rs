@@ -24,6 +24,7 @@ use sqliters_vfs::{
 };
 
 pub use header::{AutoVacuumMode, DB_HEADER_SIZE, DatabaseHeader};
+pub use pcache::set_alt_pcache;
 pub use super_journal::{
     SUPER_JOURNAL_COLLISION_RETRY_LIMIT, SUPER_JOURNAL_MAX_PATH_BYTES, apply_8_3_suffix,
     commit_pagers_two_phase, create_super_journal_file, format_super_journal_name,

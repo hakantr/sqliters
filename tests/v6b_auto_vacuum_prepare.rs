@@ -106,7 +106,10 @@ fn inspecting_temp_auto_vacuum_program_does_not_open_or_change_temp() {
     let conn = Connection::open_in_memory().unwrap();
     conn.c_generated_program("PRAGMA temp.auto_vacuum=2")
         .unwrap();
-    assert!(conn.prepare("EXPLAIN PRAGMA temp.auto_vacuum").is_err());
+    assert_eq!(conn.query("PRAGMA database_list", &[]).unwrap().rows.len(), 1);
+    // Trunk aaf3117 (build.c:5486): EXPLAIN PRAGMA temp.* opens temp and succeeds.
+    conn.prepare("EXPLAIN PRAGMA temp.auto_vacuum").unwrap();
+    assert_eq!(conn.query("PRAGMA database_list", &[]).unwrap().rows.len(), 2);
     assert_eq!(int(&conn, "PRAGMA temp.auto_vacuum"), 0);
 }
 

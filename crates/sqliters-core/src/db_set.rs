@@ -2197,13 +2197,24 @@ impl DatabaseSet {
         invalidation
     }
 
+    /// `SQLITE_DBCONFIG_MAINDBNAME` (`main.c:980`): renames the primary (`aDb[0]`) schema.
+    pub fn set_main_db_name(&mut self, name: String) {
+        self.slots[0].name = name;
+    }
+
     /// Finds a database slot by case-insensitive schema name across `0..nDb`, **including** slot `1`
-    /// (`"temp"`) even when `"temp"`'s [`Btree`] has not been opened yet (`sqlite3FindDbName`).
+    /// (`"temp"`) even when `"temp"`'s [`Btree`] has not been opened yet (`sqlite3FindDbName`,
+    /// `build.c:1038`: `"main"` is always an acceptable alias for slot `0`).
     pub fn find_db_id(&self, schema_name: &str) -> Option<DatabaseId> {
-        self.slots
-            .iter()
-            .position(|slot| slot.name.eq_ignore_ascii_case(schema_name))
-            .map(DatabaseId)
+        for (i, slot) in self.slots.iter().enumerate().rev() {
+            if slot.name.eq_ignore_ascii_case(schema_name) {
+                return Some(DatabaseId(i));
+            }
+            if i == 0 && schema_name.eq_ignore_ascii_case("main") {
+                return Some(DatabaseId::MAIN);
+            }
+        }
+        None
     }
 
     /// Finds an **open** database slot for `DETACH`, skipping any slot whose `btree` is `None`

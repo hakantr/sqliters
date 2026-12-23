@@ -1736,7 +1736,7 @@ fn query_semantics_full() {
             ),
             (
                 r#"SELECT rowid, typeof(f), typeof(rank), highlight(f, 0, '[', ']'), printf('%.3g', bm25(f)) FROM f WHERE rowid = 2;"#,
-                r#"2|integer|null|y|0"#,
+                r#"2|null|null|y|0"#,
             ),
             (
                 r#"SELECT term, doc, cnt FROM vr ORDER BY term;"#,

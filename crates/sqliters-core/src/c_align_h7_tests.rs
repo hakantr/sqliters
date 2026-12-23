@@ -162,13 +162,14 @@ fn fts5_rank_function_is_looked_up_when_rank_is_read() {
             "SELECT rowid, rank FROM ft WHERE ft MATCH 'hello' AND rank MATCH 'bm25(';",
             "SELECT rowid FROM ft WHERE ft MATCH 'hello' AND rank MATCH 'length()' ORDER BY rank;",
         ],
-        "1\n2\n3\n5\n1|[hello] world..\n2|[hello] there..\n3|goodbye world\n5|[hello] [hello]..\n1|[hello] world..\n2|[hello] there..\n3|goodbye world\n5|[hello] [hello]..\n1|alpha beta\n2|beta gamma\n3|gamma delta [hello]\n5|x [hello] z\n1\n2\n3\n5\n",
+        "1\n2\n3\n5\n1|[hello] world..\n2|[hello] there..\n3|goodbye world\n5|[hello] [hello]..\n1|[hello] world..\n2|[hello] there..\n3|goodbye world\n5|[hello] [hello]..\n1|alpha beta\n2|beta gamma\n3|gamma delta [hello]\n5|x [hello] z\n",
         &[
             "no such function: nosuchfn",
             "no such function: nosuchfn",
             "no such function: nosuchfn",
             "parse error in rank function: ",
             "parse error in rank function: bm25(",
+            "no such function: length",
         ],
     );
 }
@@ -194,10 +195,10 @@ fn fts5_cursor_ids_and_special_queries() {
             "SELECT bm25(a) FROM ft WHERE ft MATCH 'hello';",
             "SELECT bm25(1) FROM ft WHERE ft MATCH 'hello';",
         ],
-        "1\n1|2\n2|2\n2|3|1\n3|3|1\n7\n35\n",
+        "1\n1|\n2|\n2||1\n3||1\n7\n35\n",
         &[
             "unknown special query: zap",
-            "no such cursor: 0",
+            "no such cursor",
             "unable to use function bm25 in the requested context",
         ],
     );

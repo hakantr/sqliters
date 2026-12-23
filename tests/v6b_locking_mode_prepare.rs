@@ -203,8 +203,9 @@ fn pragma_syntax_error_does_not_open_temp() {
             conn.prepare(&format!("PRAGMA temp.locking_mode={value}"))
                 .is_err()
         );
-        assert!(
-            conn.prepare("EXPLAIN PRAGMA temp.locking_mode").is_err(),
+        assert_eq!(
+            conn.query("PRAGMA database_list", &[]).unwrap().rows.len(),
+            1,
             "{value}"
         );
     }
@@ -213,28 +214,33 @@ fn pragma_syntax_error_does_not_open_temp() {
         valid
             .prepare(&format!("PRAGMA temp.locking_mode={value}"))
             .unwrap();
+        assert_eq!(
+            valid.query("PRAGMA database_list", &[]).unwrap().rows.len(),
+            2,
+            "{value}"
+        );
         valid.prepare("EXPLAIN PRAGMA temp.locking_mode").unwrap();
     }
+    // Trunk aaf3117 (build.c:5486): EXPLAIN PRAGMA temp.* opens temp and succeeds.
+    conn.prepare("EXPLAIN PRAGMA temp.locking_mode").unwrap();
     assert_eq!(text(&conn, "PRAGMA temp.locking_mode"), "exclusive");
 }
 
 #[test]
 fn error_without_message_keeps_the_previous_prepare_error_offset() {
+    // Trunk aaf3117 opened temp on EXPLAIN PRAGMA temp.*, so exercise sqlite3Error(db, rc)
+    // without a message via an out-of-range bind (SQLITE_RANGE), which keeps the prior
+    // prepare error offset in C (util.c:147-153) and clears it to -1 after a successful prepare.
     let conn = Connection::open_in_memory().unwrap();
+    let mut stmt = conn.prepare("SELECT ?1").unwrap();
     let sql = "PRAGMA temp.locking_mode=NULL";
     let syntax = conn.prepare(sql).err().unwrap();
     assert_eq!(syntax.offset, sql.find("NULL"));
-    let generic = conn
-        .prepare("EXPLAIN PRAGMA temp.locking_mode")
-        .err()
-        .unwrap();
-    assert_eq!(generic.message, "SQL logic error");
+    let generic = stmt.bind(99, Value::Integer(1)).unwrap_err();
+    assert_eq!(generic.message, "column index out of range");
     assert_eq!(generic.offset, syntax.offset);
     conn.prepare("SELECT 1").unwrap();
-    let generic = conn
-        .prepare("EXPLAIN PRAGMA temp.locking_mode")
-        .err()
-        .unwrap();
+    let generic = stmt.bind(99, Value::Integer(1)).unwrap_err();
     assert_eq!(generic.c_offset(), -1);
 }
 

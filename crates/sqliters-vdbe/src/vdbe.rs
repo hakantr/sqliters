@@ -458,6 +458,9 @@ pub trait VdbeHost {
     ) -> Result<()> {
         Err(internal("virtual tables are not reachable from this statement"))
     }
+    /// Syncs the running statement's live `aCounter[]` and `memory_used()` into the host
+    /// before `OP_VFilter` (for `sqlite_stmt`, `ext/misc/stmt.c:218`).
+    fn sync_running_stmt_status(&mut self, _a_counter: &[u32; 9], _mem_used: usize) {}
     /// `pModule->xColumn(pVCur, &sContext, iCol)`
     fn vtab_column(&mut self, _vt: &P4Vtab, _cur: &mut dyn sqliters_types::VirtualCursor, _i_col: usize) -> Result<Value> {
         Err(internal("virtual tables are not reachable from this statement"))
@@ -663,9 +666,10 @@ pub trait VdbeHost {
     /// `OP_Transaction`'s cookie check failed: "if( db->aDb[pOp->p1].pSchema->schema_cookie!=iMeta ){
     /// sqlite3ResetOneSchema(db, pOp->p1); }" (vdbe.c, before `p->expired = 1; rc = SQLITE_SCHEMA`).
     fn schema_mismatch(&mut self, _i_db: usize, _i_meta: u32) {}
-    /// `OP_Transaction` (vdbe.c:4427): opens the statement savepoint on virtual tables after the
-    /// schema cookie check succeeds.
-    fn open_vtab_stmt_savepoint(&mut self) -> Result<()> {
+    /// `OP_Transaction` (vdbe.c:4367-4369): runs `sqlite3VtabSavepoint(SAVEPOINT_BEGIN)` once
+    /// (when `run_vtab_sp` is true) and then opens the b-tree statement savepoint
+    /// (`sqlite3BtreeBeginStmt`) on `i_db`, strictly after the schema cookie check.
+    fn open_vtab_stmt_savepoint(&mut self, _i_db: usize, _run_vtab_sp: bool) -> Result<()> {
         Ok(())
     }
     /// `OP_JournalMode` with `p3 == -1` (`PAGER_JOURNALMODE_QUERY`): current journal mode name.
@@ -1146,6 +1150,9 @@ struct VdbeFrame {
 pub struct Vdbe {
     /// The program (`aOp`)
     pub prog: Arc<Program>,
+    /// Budget share for the `Vdbe` runtime containers (`aMem`, `apCsr`, `aVar`, `rt`,
+    /// `sqlite3VdbeMakeReady`, vdbeaux.c:2257); returned on drop.
+    _mem_guard: sqliters_types::membudget::MemGuard,
     /// `pBt->pTmpSpace` / `pBt->nPreformatSize` after `OP_RowCell`
     /// (`sqlite3BtreeTransferRow`): the payload of the source cell, which the next
     /// `OP_Insert` / `OP_IdxInsert` with `OPFLAG_PREFORMAT` inserts.
@@ -3202,6 +3209,31 @@ impl Vdbe {
 
     /// `sqlite3VdbeMakeReady` (the run-time allocation) + `sqlite3VdbeRewind`.
     pub fn new(prog: Arc<Program>) -> Vdbe {
+        Self::new_with_guard(prog, sqliters_types::membudget::MemGuard::none())
+    }
+
+    /// Fallible `sqlite3VdbeMakeReady` (`vdbeaux.c:2257`): charges the real runtime buffers
+    /// (`Vdbe` + `aMem[]` + `apCsr[]` + `aVar[]` + `rt[]`) to the process memory budget and
+    /// returns `SQLITE_NOMEM` on budget exhaustion or fault injection.
+    pub fn try_new(prog: Arc<Program>) -> Result<Vdbe> {
+        let n_mem = prog.n_mem.max(1) as usize;
+        let n_cursor = prog.n_cursor.max(0) as usize;
+        let n_var = prog.n_var.max(0) as usize;
+        let n_op = prog.a_op.len();
+        let bytes = std::mem::size_of::<Self>()
+            + (n_mem + 1) * std::mem::size_of::<Mem>()
+            + n_cursor * std::mem::size_of::<Option<Box<VdbeCursor>>>()
+            + n_var * std::mem::size_of::<Mem>()
+            + n_op * std::mem::size_of::<OpRt>();
+        let guard = sqliters_types::membudget::charge(
+            bytes.max(1),
+            sqliters_types::membudget::Kind::Heap,
+        )
+        .map_err(|_| SqliteError::new(ErrorCode::NoMem, "out of memory"))?;
+        Ok(Self::new_with_guard(prog, guard))
+    }
+
+    fn new_with_guard(prog: Arc<Program>, _mem_guard: sqliters_types::membudget::MemGuard) -> Vdbe {
         let n_mem = prog.n_mem.max(1) as usize;
         let n_cursor = prog.n_cursor.max(0) as usize;
         let n_var = prog.n_var.max(0) as usize;
@@ -3212,6 +3244,7 @@ impl Vdbe {
         let sort_callback_error = None;
         Vdbe {
             prog,
+            _mem_guard,
             preformat_cell: Vec::new(),
             a_mem: vec![Mem { flags: MEM_UNDEFINED, enc: 1, ..Mem::default() }; n_mem + 1],
             ap_csr: (0..n_cursor).map(|_| None).collect(),
@@ -5677,10 +5710,12 @@ impl Vdbe {
                         self.schema_mismatch = true;
                         return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
                     }
-                    // vdbe.c:4427: open virtual table statement savepoint AFTER schema cookie check.
-                    if op.p2 != 0 && self.prog.uses_stmt_journal && !self.vtab_stmt_sp_opened {
+                    // vdbe.c:4367-4369: run sqlite3VtabSavepoint(SAVEPOINT_BEGIN) before
+                    // sqlite3BtreeBeginStmt on i_db, after the schema cookie check succeeds.
+                    if op.p2 != 0 && self.prog.uses_stmt_journal {
+                        let first = !self.vtab_stmt_sp_opened;
                         self.vtab_stmt_sp_opened = true;
-                        host.open_vtab_stmt_savepoint()?;
+                        host.open_vtab_stmt_savepoint(op.p1 as usize, first)?;
                     }
                 }
 
@@ -6832,6 +6867,11 @@ impl Vdbe {
                         .iter()
                         .map(|m| if m.flags & MEM_SUBTYPE != 0 { m.e_subtype } else { 0 })
                         .collect();
+                    // Sync live statement counters & memused before xFilter (sqlite_stmt, stmt.c:218).
+                    self.a_counter[SQLITE_STMTSTATUS_VM_STEP] =
+                        self.a_counter[SQLITE_STMTSTATUS_VM_STEP].wrapping_add(self.call_steps as u32);
+                    self.call_steps = 0;
+                    host.sync_running_stmt_status(&self.a_counter, self.memory_used());
                     let c = csr!(op.p1);
                     let Some(vc) = c.vcur.as_mut() else {
                         return Err(internal("OP_VFilter on a cursor that is not a virtual-table cursor"));

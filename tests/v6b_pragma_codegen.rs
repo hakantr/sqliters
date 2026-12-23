@@ -52,15 +52,21 @@ fn flag_pragmas_take_effect_at_prepare_including_explain() {
 
 #[test]
 fn explain_pragma_checks_that_the_named_btree_exists_before_lookup() {
+    // Trunk aaf3117 (build.c:5486, misc005.sql:3900-3920): EXPLAIN PRAGMA temp.*
+    // now opens the temp database if it is not yet open and succeeds, while an
+    // unknown schema name still fails with "unknown database <name>".
     let conn = Connection::open_in_memory().unwrap();
-    for name in ["automatic_index", "table_list", "unknown_pragma"] {
+    for name in ["automatic_index", "unknown_pragma"] {
         let error = conn
-            .prepare(&format!("EXPLAIN PRAGMA temp.{name}"))
+            .prepare(&format!("EXPLAIN PRAGMA nosuch.{name}"))
             .unwrap_err();
-        assert_eq!(error.message, "SQL logic error");
+        assert_eq!(error.message, "unknown database nosuch");
     }
-    conn.prepare("PRAGMA temp.unknown_pragma").unwrap();
-    conn.prepare("EXPLAIN PRAGMA temp.automatic_index").unwrap();
+    assert_eq!(conn.query("PRAGMA database_list", &[]).unwrap().rows.len(), 1);
+    for name in ["automatic_index", "table_list", "unknown_pragma"] {
+        conn.prepare(&format!("EXPLAIN PRAGMA temp.{name}")).unwrap();
+    }
+    assert_eq!(conn.query("PRAGMA database_list", &[]).unwrap().rows.len(), 2);
 }
 
 #[test]
@@ -77,7 +83,7 @@ fn table_list_reports_a_hidden_views_columns_as_c_initialized_them() {
     )
     .unwrap();
     let mut out = String::new();
-    let mut list = |conn: &Connection, out: &mut String| {
+    let list = |conn: &Connection, out: &mut String| {
         for row in conn.query("PRAGMA aux.table_list", &[]).unwrap().rows {
             let v: Vec<String> = row.values().iter().map(|v| v.to_text_lossy()).collect();
             out.push_str(&v.join("|"));

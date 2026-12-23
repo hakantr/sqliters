@@ -552,8 +552,8 @@ fn phase7_gate_1_capability_crate_dag_and_manifest_audit() {
     assert_eq!(active_ids.len(), 131, "expected 131 active manifest suites");
     assert_eq!(
         ignored_ids.len(),
-        210,
-        "expected 210 ignored manifest suites"
+        212,
+        "expected 212 ignored manifest suites"
     );
     assert_eq!(
         p7_by_family["json"],
@@ -562,13 +562,13 @@ fn phase7_gate_1_capability_crate_dag_and_manifest_audit() {
     );
     assert_eq!(
         p7_by_family["vtab"],
-        (26, 15),
-        "expected 15/26 active vtab*"
+        (27, 15),
+        "expected 15/27 active vtab*"
     );
     assert_eq!(
         p7_by_family["fts5"],
-        (153, 26),
-        "expected 26/153 active fts5*"
+        (154, 26),
+        "expected 26/154 active fts5*"
     );
     assert_eq!(
         p7_by_family["rtree"],

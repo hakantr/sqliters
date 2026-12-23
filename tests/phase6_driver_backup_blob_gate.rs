@@ -337,8 +337,8 @@ finish_test
     );
     assert_eq!(
         ignored_suites.len(),
-        210,
-        "expected 210 ignored manifest suites"
+        212,
+        "expected 212 ignored manifest suites"
     );
 
     let phase6_promoted_suites = [

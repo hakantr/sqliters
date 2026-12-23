@@ -1167,6 +1167,12 @@ impl VdbeHost for MachineHost<'_> {
         self.inner.db_set.c_op_transaction_schema_mismatch(i_db, i_meta);
     }
 
+    fn sync_running_stmt_status(&mut self, a_counter: &[u32; 9], mem_used: usize) {
+        if let Some(hid) = self.inner.running_stmt_hid {
+            self.inner.update_live_stmt_counters(hid, a_counter, mem_used, true);
+        }
+    }
+
     host_common!();
 }
 
@@ -1768,11 +1774,18 @@ impl VdbeHost for WriteHost<'_, '_> {
         self.meta_and_generation(i_db)
     }
 
-    fn open_vtab_stmt_savepoint(&mut self) -> Result<()> {
-        if let Some(sp_slot) = self.ctx.stmt_tx.stmt_sp_slot
+    fn open_vtab_stmt_savepoint(&mut self, i_db: usize, run_vtab_sp: bool) -> Result<()> {
+        // vdbe.c:4367-4369: flush virtual tables (xSavepoint) strictly BEFORE opening the
+        // statement b-tree savepoint (`sqlite3BtreeBeginStmt`) so flushed pending rows survive
+        // a statement rollback.
+        if run_vtab_sp
+            && let Some(sp_slot) = self.ctx.stmt_tx.stmt_sp_slot
             && self.ctx.inner.db_set.vtab_registry().has_any_in_tx()
         {
             crate::vtab_calls::vtab_savepoint_before_stmt(self.ctx, sp_slot)?;
+        }
+        if self.ctx.stmt_tx.stmt_sp_slot.is_some() {
+            self.ctx.ensure_write_db(DatabaseId(i_db), false)?;
         }
         Ok(())
     }
@@ -1806,7 +1819,13 @@ impl VdbeHost for WriteHost<'_, '_> {
                 self.ctx.inner.busy_policy.retry_btree(bt, |b| b.begin_exclusive())?;
             }
         }
-        self.ctx.ensure_write_db(DatabaseId(i_db), false)?;
+        // Start the write transaction WITHOUT opening the statement savepoint yet;
+        // `open_vtab_stmt_savepoint` opens `sqlite3BtreeBeginStmt` after `sqlite3VtabSavepoint`
+        // (vdbe.c:4367-4369).
+        let saved_sp = self.ctx.stmt_tx.stmt_sp_slot.take();
+        let res = self.ctx.ensure_write_db(DatabaseId(i_db), false);
+        self.ctx.stmt_tx.stmt_sp_slot = saved_sp;
+        res?;
         self.meta_and_generation(i_db)
     }
 
@@ -1976,6 +1995,12 @@ impl VdbeHost for WriteHost<'_, '_> {
         let db = self.vtab_db(vt)?;
         let mut host_ctx = crate::vtab::CoreVTabHostContext::new(self.ctx, &db, &vt.name);
         crate::vtab::catch_callback_panic("vtab xFilter", || cur.filter(&mut host_ctx, idx_num, idx_str, args))
+    }
+
+    fn sync_running_stmt_status(&mut self, a_counter: &[u32; 9], mem_used: usize) {
+        if let Some(hid) = self.ctx.inner.running_stmt_hid {
+            self.ctx.inner.update_live_stmt_counters(hid, a_counter, mem_used, true);
+        }
     }
 
     fn vtab_filter_in(
@@ -3796,6 +3821,7 @@ pub(crate) fn step(
     if prev_ts.is_none() {
         inner.runtime.stmt_timestamp_ms = Some(inner.db_set.main_btree().pager().vfs().current_unix_millis());
     }
+    let prev_running_hid = inner.running_stmt_hid.replace(hid);
     let mut pragma_schema_error_offset = None;
     let res = if vm.prog.needs_connection() {
         // Virtual tables: their methods run SQL of their own and reach the connection through
@@ -3842,6 +3868,7 @@ pub(crate) fn step(
         }
         r
     };
+    inner.running_stmt_hid = prev_running_hid;
     inner.runtime.stmt_timestamp_ms = prev_ts;
     // abort_due_to_error: "if( rc==SQLITE_CORRUPT && db->autoCommit==0 ){ db->flags |=
     // SQLITE_CorruptRdOnly; }"

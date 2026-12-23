@@ -437,6 +437,7 @@ fn main() {
     let mut sub_passed = 0usize;
     let mut sub_failed = 0usize;
     let mut script_errs = 0usize;
+    let mut any_finished = false;
 
     for item in &outcomes {
         match item {
@@ -447,12 +448,24 @@ fn main() {
             SuiteItemOutcome::Executed(r) => {
                 sub_passed += r.passed;
                 sub_failed += r.failed.len();
+                if r.finished {
+                    any_finished = true;
+                }
                 if r.script_error.is_some() {
                     script_errs += 1;
                 }
-                if r.is_ok() {
+                if r.is_ok() && r.finished {
                     files_ok += 1;
                     println!("PASS {:20} ({} subtests)", r.file_name, r.passed);
+                } else if !r.finished && r.failed.is_empty() && r.script_error.is_none() {
+                    // C testfixture exits 0 without printing a test summary when a script
+                    // returns early or reaches EOF without calling finish_test
+                    // (e.g. alias.test, win32*.test, qrf04.test).
+                    files_skipped += 1;
+                    println!(
+                        "SKIP {:20} ({} subtests, finish_test not called)",
+                        r.file_name, r.passed
+                    );
                 } else if r.skipped_zero_subtests && r.failed.is_empty() && r.script_error.is_none()
                 {
                     files_skipped += 1;
@@ -488,12 +501,14 @@ fn main() {
         "Files:    {}/{} passed ({} skipped/0-subtests, {} failed, {} with script errors)",
         files_ok, total_files, files_skipped, files_failed, script_errs
     );
-    println!(
-        "Subtests: {}/{} passed ({} failed)",
-        sub_passed,
-        sub_passed + sub_failed,
-        sub_failed
-    );
+    if any_finished {
+        println!(
+            "Subtests: {}/{} passed ({} failed)",
+            sub_passed,
+            sub_passed + sub_failed,
+            sub_failed
+        );
+    }
     if files_failed > 0 {
         std::process::exit(1);
     }
