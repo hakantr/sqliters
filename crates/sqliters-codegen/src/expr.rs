@@ -1759,12 +1759,15 @@ fn expr_is_binary_group_by_term(p: &mut Parse, e: ExprId, group_by: ExprListId) 
 /// `sqlite3ExprTextMayBeNumeric(pExpr)` (107cbc8): `e` has TEXT affinity. True if its value might
 /// be a number anyway: the USING column of a FULL JOIN (coalesce(L.x, R.x) with the affinity of
 /// L.x), or a column of a subquery, view or CTE that returns such a value.
-pub fn sqlite3_expr_text_may_be_numeric(p: &Parse, e: ExprId) -> bool {
+pub fn sqlite3_expr_text_may_be_numeric(p: &Parse, mut e: ExprId) -> bool {
     if sqlite3_expr_data_type(p, e) & 0x01 != 0 {
         return true;
     }
-    let e = sqlite3_expr_skip_collate(p, e);
-    if p.e(e).op == TK_COLUMN {
+    // expr.c:180 (trunk 7956863): skip TK_IF_NULL_ROW as well as TK_COLLATE
+    while e.nn() && matches!(p.e(e).op, TK_COLLATE | TK_IF_NULL_ROW) {
+        e = p.e(e).p_left;
+    }
+    if e.nn() && p.e(e).op == TK_COLUMN {
         let ic = p.e(e).i_column;
         // A rowid is numeric, so sqlite3ExprDataType() has already returned.
         if ic >= 0
@@ -2378,6 +2381,13 @@ fn find_or_create_agg_info_column(p: &mut Parse, agg: AggInfoId, e: ExprId) {
             return;
         }
         if c.i_table == i_table && c.i_column == i_column && op != TK_IF_NULL_ROW {
+            // expr.c:7892 (trunk 6983525, 1a469a8): propagate EP_SubtArg onto pCExpr so a
+            // VIRTUAL column is not read from an index where its subtype would be lost.
+            let c_expr = c.p_c_expr;
+            if c_expr.nn() {
+                let subt_flag = p.e(e).flags & EP_SubtArg;
+                p.em(c_expr).flags |= subt_flag;
+            }
             found = true;
             break;
         }

@@ -1690,6 +1690,8 @@ pub struct Parse<'a> {
     pub b_has_with: bool,
     /// OK to factor out constants
     pub ok_const_factor: bool,
+    /// Clear subtypes of new row values. See iSelfTab (sqliteInt.h:4018, trunk 6aa7b4d).
+    pub b_clr_subtype: bool,
     /// Causes schema cookie check after an error
     pub check_schema: bool,
     /// Size of the temporary register block
@@ -1975,6 +1977,7 @@ impl<'a> Parse<'a> {
             col_names_set: false,
             b_has_with: false,
             ok_const_factor: false,
+            b_clr_subtype: false,
             check_schema: false,
             n_range_reg: 0,
             i_range_reg: 0,

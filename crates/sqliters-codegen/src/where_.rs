@@ -2485,9 +2485,10 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
                     if p.tab(tab).has_rowid() || w.p_select.nn() {
                         b.p_new.ws_flags = (WHERE_IDX_ONLY | WHERE_INDEXED) as u32;
                     }
-                } else if m == (1u64 << 63)
-                    || (p.idx(probe).b_has_expr && !p.idx(probe).b_has_v_col)
-                    || p_part_wc.is_some()
+                // where.c:4384 (trunk 6983525): never treat an index with a virtual column
+                // as covering when checking high columns / expr / partial index.
+                } else if !p.idx(probe).b_has_v_col
+                    && (m == (1u64 << 63) || p.idx(probe).b_has_expr || p_part_wc.is_some())
                 {
                     let is_cov = where_is_covering_index(p, w, probe, src.i_cursor, p_part_wc);
                     if is_cov != 0 {

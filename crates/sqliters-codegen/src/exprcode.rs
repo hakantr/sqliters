@@ -993,7 +993,9 @@ fn sqlite3_expr_code_in(p: &mut Parse, e: ExprId, dest_if_false: i32, dest_if_nu
         // the LHS values to be in index order. Hence the Copy and Affinity operations.
         if n_vector == 1 {
             let aff = z_aff[0];
-            if aff >= SQLITE_AFF_TEXT && aff != sqlite3_expr_affinity(p, left) {
+            // expr.c:4538 (trunk 7956863): OP_Affinity may mutate the value even when pLeft
+            // has the same affinity (e.g. FULL JOIN USING column), so always copy rLhs.
+            if aff >= SQLITE_AFF_TEXT {
                 let r_tmp = sqlite3_get_temp_reg(p);
                 p.v.add_op3(OP_Copy, r_lhs, r_tmp, 0);
                 r_lhs = r_tmp;
@@ -1209,9 +1211,14 @@ pub fn sqlite3_expr_code_generated_column(p: &mut Parse, tab: TableId, i_col: us
         return;
     }
     p.n_nest_sel += 1;
+    let saved_b_clr_subtype = p.b_clr_subtype;
     let i_addr = if p.i_self_tab > 0 { p.v.add_op3(OP_IfNullRow, p.i_self_tab - 1, 0, reg_out) } else { 0 };
     let x = crate::build_tab::sqlite3_column_expr(p, tab, i_col);
+    // expr.c:4818 (trunk 6aa7b4d): a generated column must not inherit a subtype from another
+    // column of a new row that will not be there when read back.
+    p.b_clr_subtype = p.i_self_tab < 0;
     sqlite3_expr_code_copy(p, x, reg_out);
+    p.b_clr_subtype = saved_b_clr_subtype;
     let (col_flags, aff) = (p.tab(tab).a_col[i_col].col_flags, p.tab(tab).a_col[i_col].affinity);
     if (col_flags & COLFLAG_VIRTUAL as u16) != 0 && (p.tab(tab).tab_flags & TF_Strict) != 0 {
         let p3 = 2 + i_col as i32;
@@ -1419,6 +1426,29 @@ fn expr_node_can_return_subtype(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32
     let x = p.e(e);
     if x.op == TK_CASE || x.op == TK_UPLUS || x.op == TK_COLLATE || x.op == TK_CAST {
         return WRC_Continue;
+    }
+    // expr.c:5143 (trunk 6983525, 1a469a8): VIRTUAL generated columns may return subtypes.
+    if (x.op == TK_COLUMN || x.op == TK_AGG_COLUMN)
+        && x.use_y_tab()
+        && x.y_tab.nn()
+        && x.i_column >= 0
+    {
+        let (tab, ic) = (x.y_tab, x.i_column as usize);
+        if !p.tab(tab).is_virtual() && ic < p.tab(tab).a_col.len() {
+            let cf = p.tab(tab).a_col[ic].col_flags;
+            if (cf & COLFLAG_VIRTUAL as u16) != 0 && (cf & COLFLAG_BUSY as u16) == 0 {
+                p.tabm(tab).a_col[ic].col_flags |= COLFLAG_BUSY as u16;
+                let col_expr = crate::build_tab::sqlite3_column_expr(p, tab, ic);
+                if sqlite3_expr_can_return_subtype(p, col_expr) {
+                    w.e_code = 1;
+                }
+                p.tabm(tab).a_col[ic].col_flags &= !(COLFLAG_BUSY as u16);
+                if w.e_code != 0 {
+                    return WRC_Abort;
+                }
+            }
+        }
+        return WRC_Prune;
     }
     if x.op == TK_SUBTYPE {
         // expr.c:5134 (trunk 68e3758, 8ddcf3b): TK_SUBTYPE with non-NULL pRight may return a subtype.
@@ -1709,8 +1739,16 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
                             sqlite3_expr_code_generated_column(p, tab, i_col as usize, i_src);
                         }
                         p.tabm(tab).a_col[i_col as usize].col_flags &= !((COLFLAG_BUSY | COLFLAG_NOTAVAIL) as u16);
+                        // expr.c:5540 (trunk 6aa7b4d): clear subtype on STORED column; keep VIRTUAL.
+                        if p.b_clr_subtype && (cf & COLFLAG_STORED as u16) != 0 {
+                            p.v.add_op1(OP_ClrSubtype, i_src);
+                        }
                         return i_src;
-                    } else if aff == SQLITE_AFF_REAL {
+                    }
+                    if p.b_clr_subtype {
+                        p.v.add_op1(OP_ClrSubtype, i_src);
+                    }
+                    if aff == SQLITE_AFF_REAL {
                         p.v.add_op2(OP_SCopy, i_src, target);
                         p.v.add_op1(OP_RealAffinity, target);
                         return target;
@@ -1729,7 +1767,19 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
                 }
             }
             let (tab, i_column, op2) = (p.e(e).y_tab, p.e(e).i_column as i32, p.e(e).op2);
-            sqlite3_expr_code_get_column(p, tab, i_column, i_tab, target, op2)
+            // expr.c:5593 (trunk 6983525): if a VIRTUAL column may return a subtype and is an
+            // argument to a subtype-reading function, bypass pIdxEpr so it is computed rather
+            // than read from an index without its subtype.
+            let saved_idx_epr = if p.e(e).has(EP_SubtArg) && sqlite3_expr_can_return_subtype(p, e) {
+                Some(std::mem::take(&mut p.p_idx_epr))
+            } else {
+                None
+            };
+            let reg = sqlite3_expr_code_get_column(p, tab, i_column, i_tab, target, op2);
+            if let Some(saved) = saved_idx_epr {
+                p.p_idx_epr = saved;
+            }
+            reg
         }
         TK_INTEGER => {
             code_integer(p, e, false, target);
@@ -1962,6 +2012,7 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
             }
             let r1;
             if farg.nn() {
+                let b_clr_subtype_save = p.b_clr_subtype;
                 if const_mask != 0 {
                     r1 = p.n_mem + 1;
                     p.n_mem += n_farg;
@@ -1978,7 +2029,13 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
                         p.em(a0).op2 = (def.func_flags & OPFLAG_BYTELENARG as u32) as u8;
                     }
                 }
+                // expr.c:5907 (trunk 6aa7b4d): ensure new row values passed to subtype-aware
+                // functions in index-on-expr / generated columns have their subtypes cleared.
+                if p.i_self_tab < 0 && (def.func_flags & SQLITE_SUBTYPE as u32) != 0 {
+                    p.b_clr_subtype = true;
+                }
                 sqlite3_expr_code_expr_list(p, farg, r1, 0, SQLITE_ECEL_FACTOR as u8);
+                p.b_clr_subtype = b_clr_subtype_save;
             } else {
                 r1 = 0;
             }

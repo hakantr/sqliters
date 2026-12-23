@@ -1737,6 +1737,10 @@ fn xfer_compatible_index(p: &Parse, dest: IndexId, src: IndexId) -> bool {
     if d.on_error != s.on_error {
         return false; // Different conflict resolution strategies
     }
+    // insert.c:3036 (trunk e51167d): primary key index must match primary key index
+    if d.is_primary_key() != s.is_primary_key() {
+        return false;
+    }
     // insert.c:3033 (trunk fd27955): compare all nColumn columns, not only the key columns.
     for i in 0..s.n_column as usize {
         if s.ai_column[i] != d.ai_column[i] {
