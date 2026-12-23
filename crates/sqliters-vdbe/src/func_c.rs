@@ -433,7 +433,7 @@ pub(crate) fn eval_text_register(
     // before reading its byte length.
     let concat_ws = name.eq_ignore_ascii_case("concat_ws");
     if (concat_ws && args.len() >= 2) || (name.eq_ignore_ascii_case("concat") && !args.is_empty()) {
-        let to_utf8 = |arg: &Mem| -> Option<Cow<'_, [u8]>> {
+        fn to_utf8<'a>(arg: &'a Mem, encoding: TextEncoding) -> Option<Cow<'a, [u8]>> {
             if arg.flags & MEM_NULL != 0 {
                 return None;
             }
@@ -447,14 +447,18 @@ pub(crate) fn eval_text_register(
                 return Some(Cow::Owned(input.z));
             }
             value_text_register(arg)
-        };
+        }
         let (separator, values) = if concat_ws {
-            let Some(separator) = to_utf8(&args[0]) else { return Some(Ok(out)); };
+            let Some(separator) = to_utf8(&args[0], encoding) else { return Some(Ok(out)); };
             (separator, &args[1..])
         } else {
             (Cow::Borrowed(&[][..]), args)
         };
-        match concat_text_bytes(values.iter().filter_map(to_utf8), &separator, limit_length.max(0) as usize) {
+        match concat_text_bytes(
+            values.iter().filter_map(|arg| to_utf8(arg, encoding)),
+            &separator,
+            limit_length.max(0) as usize,
+        ) {
             Ok(bytes) => out.z = bytes,
             Err(error) => return Some(Err(error)),
         }
