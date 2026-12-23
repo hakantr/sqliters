@@ -679,7 +679,7 @@ fn phase7_gate_2_multi_root_tcl_suites_and_pragma5() {
         ("sqlite/test", "json101", 295),
         ("sqlite/test", "json501", 192),
         ("sqlite/test", "jsonb01", 45),
-        ("sqlite/test", "vtab2", 15),
+        ("sqlite/test", "vtab2", 18),
         ("sqlite/test", "vtab6", 76),
         ("sqlite/test", "vtabA", 18),
         ("sqlite/test", "vtab_alter", 13),

@@ -68,7 +68,7 @@ pub fn sqlite3_nested_parse(p: &mut Parse, z_format: &str, args: &[sqliters_type
     if p.e_parse_mode != 0 {
         return;
     }
-    let Some(z_sql) = p.vmprintf(z_format, args) else {
+    let Some(z_sql_bytes) = p.vmprintf(z_format, args) else {
         // build.c:317-323: "This can result either from an OOM or because the formatted string exceeds
         // SQLITE_LIMIT_LENGTH. In the latter case, we need to set an error"; the TOOBIG StrAccum already
         // called sqlite3ErrorToParser() (printf.c:140) which set `rc` and `nErr`.
@@ -76,12 +76,18 @@ pub fn sqlite3_nested_parse(p: &mut Parse, z_format: &str, args: &[sqliters_type
         p.n_err += 1;
         return;
     };
-    let z_sql = String::from_utf8_lossy(&z_sql).into_owned();
+    let (z_sql, z_sql_raw) = match String::from_utf8(z_sql_bytes) {
+        Ok(s) => (s, None),
+        Err(e) => {
+            let raw = e.into_bytes();
+            (crate::align_utf8_bytes(&raw), Some(raw))
+        }
+    };
     let saved_db_flags = p.db.m_db_flags;
     p.nested += 1;
     // memcpy(saveBuf, PARSE_TAIL(pParse), PARSE_TAIL_SZ); memset(PARSE_TAIL(pParse), 0, ...)
     let saved_sql = std::mem::replace(&mut p.z_sql, z_sql);
-    let saved_sql_raw = p.z_sql_raw.take();
+    let saved_sql_raw = std::mem::replace(&mut p.z_sql_raw, z_sql_raw);
     let saved_last = std::mem::replace(&mut p.s_last_token, Token::EMPTY);
     let saved_n_var = std::mem::replace(&mut p.n_var, 0);
     let saved_vnbmc = std::mem::take(&mut p.a_vnbmc);
@@ -153,8 +159,13 @@ pub fn sqlite3_open_schema_table(p: &mut Parse, i_db: i32) {
 /// routine is broken out from sqlite3VdbeAddOp4() since it needs to also needs to mark all
 /// btrees as having been accessed.
 pub fn sqlite3_vdbe_add_parse_schema_op(p: &mut Parse, i_db: i32, z_where: Option<&str>, p5: u16) {
+    sqlite3_vdbe_add_parse_schema_op_bytes(p, i_db, z_where.map(|w| w.as_bytes().to_vec()), p5);
+}
+
+/// [`sqlite3_vdbe_add_parse_schema_op`] preserving raw non-UTF-8 bytes in `z_where`.
+pub fn sqlite3_vdbe_add_parse_schema_op_bytes(p: &mut Parse, i_db: i32, z_where: Option<Vec<u8>>, p5: u16) {
     match z_where {
-        Some(w) => p.v.add_op4(OP_ParseSchema, i_db, 0, 0, P4::dynamic(w)),
+        Some(w) => p.v.add_op4(OP_ParseSchema, i_db, 0, 0, P4::Dynamic(w)),
         None => p.v.add_op4(OP_ParseSchema, i_db, 0, 0, P4::NotUsed),
     };
     p.v.change_p5(p5);

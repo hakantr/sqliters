@@ -241,33 +241,73 @@ pub fn sqlite3_vtab_finish_parse(p: &mut Parse, _end: Option<&Token>) {
             p.s_name_token.n = end.z - p.s_name_token.z + end.n;
         }
         // vtab.c:478: zStmt = sqlite3MPrintf(db, "CREATE VIRTUAL TABLE %T", &pParse->sNameToken)
-        let z_name_tok = p.tok_str(&p.s_name_token.clone()).to_owned();
-        let z_stmt = p.mprintf_s("CREATE VIRTUAL TABLE %T", &pf![z_name_tok]);
-
-        // A slot for the record has already been allocated in the schema table. We just need
-        // to update that slot with all the information we've collected.
-        //
-        // The VM register number pParse->u1.cr.regRowid holds the rowid of an entry in the
-        // sqlite_schema table that has already been allocated by sqlite3StartTable(). The
-        // pParse->u1.cr.regRowid register will be the same for all of the nested
-        // sqlite3_exec() calls.
         let i_db = p.tab(tab).i_db;
         let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
         let z_name = p.tab(tab).z_name.clone();
+        let z_name_raw = p.tab(tab).z_name_raw.clone();
         let reg_rowid = p.cr_reg_rowid;
-        crate::ddl::sqlite3_nested_parse(p, "UPDATE %Q.sqlite_master SET type='table', name=%Q, tbl_name=%Q, rootpage=0, sql=%Q WHERE rowid=#%d", &pf![z_db, z_name, z_name, z_stmt, reg_rowid]);
-        crate::select::sqlite3_get_vdbe(p);
-        crate::ddl::sqlite3_change_cookie(p, i_db);
+        if p.z_sql_raw.is_some() || z_name_raw.is_some() {
+            let raw_tok = p.tok_bytes(&p.s_name_token.clone()).to_vec();
+            let raw_stmt = p
+                .vmprintf("CREATE VIRTUAL TABLE %T", &[sqliters_types::Value::RawText(raw_tok)])
+                .unwrap_or_default();
+            let raw_name = z_name_raw.unwrap_or_else(|| z_name.as_bytes().to_vec());
+            let name_val = sqliters_types::Value::RawText(raw_name.clone());
+            let stmt_val = sqliters_types::Value::RawText(raw_stmt);
+            crate::ddl::sqlite3_nested_parse(
+                p,
+                "UPDATE %Q.sqlite_master SET type='table', name=%Q, tbl_name=%Q, rootpage=0, sql=%Q WHERE rowid=#%d",
+                &[
+                    sqliters_types::Value::Text(z_db),
+                    name_val.clone(),
+                    name_val.clone(),
+                    stmt_val.clone(),
+                    sqliters_types::Value::Integer(i64::from(reg_rowid)),
+                ],
+            );
+            crate::select::sqlite3_get_vdbe(p);
+            crate::ddl::sqlite3_change_cookie(p, i_db);
 
-        p.v.add_op0(sqliters_vdbe::opcodes::OP_Expire);
-        // vtab.c:504: zWhere = sqlite3MPrintf(db, "name=%Q AND sql=%Q", pTab->zName, zStmt)
-        let z_where = p.vmprintf("name=%Q AND sql=%Q", &pf![z_name, z_stmt]).map(|b| String::from_utf8_lossy(&b).into_owned());
-        crate::ddl::sqlite3_vdbe_add_parse_schema_op(p, i_db, z_where.as_deref(), 0);
+            p.v.add_op0(sqliters_vdbe::opcodes::OP_Expire);
+            // vtab.c:504: zWhere = sqlite3MPrintf(db, "name=%Q AND sql=%Q", pTab->zName, zStmt)
+            let z_where = p.vmprintf("name=%Q AND sql=%Q", &[name_val, stmt_val]);
+            crate::ddl::sqlite3_vdbe_add_parse_schema_op_bytes(p, i_db, z_where, 0);
 
-        p.n_mem += 1;
-        let i_reg = p.n_mem;
-        p.v.load_string(i_reg, &z_name);
-        p.v.add_op2(sqliters_vdbe::opcodes::OP_VCreate, i_db, i_reg);
+            p.n_mem += 1;
+            let i_reg = p.n_mem;
+            p.v.add_op4(
+                sqliters_vdbe::opcodes::OP_String8,
+                0,
+                i_reg,
+                0,
+                sqliters_vdbe::vdbeaux::P4::Dynamic(raw_name),
+            );
+            p.v.add_op2(sqliters_vdbe::opcodes::OP_VCreate, i_db, i_reg);
+        } else {
+            let z_name_tok = p.tok_str(&p.s_name_token.clone()).to_owned();
+            let z_stmt = p.mprintf_s("CREATE VIRTUAL TABLE %T", &pf![z_name_tok]);
+
+            // A slot for the record has already been allocated in the schema table. We just need
+            // to update that slot with all the information we've collected.
+            //
+            // The VM register number pParse->u1.cr.regRowid holds the rowid of an entry in the
+            // sqlite_schema table that has already been allocated by sqlite3StartTable(). The
+            // pParse->u1.cr.regRowid register will be the same for all of the nested
+            // sqlite3_exec() calls.
+            crate::ddl::sqlite3_nested_parse(p, "UPDATE %Q.sqlite_master SET type='table', name=%Q, tbl_name=%Q, rootpage=0, sql=%Q WHERE rowid=#%d", &pf![z_db, z_name, z_name, z_stmt, reg_rowid]);
+            crate::select::sqlite3_get_vdbe(p);
+            crate::ddl::sqlite3_change_cookie(p, i_db);
+
+            p.v.add_op0(sqliters_vdbe::opcodes::OP_Expire);
+            // vtab.c:504: zWhere = sqlite3MPrintf(db, "name=%Q AND sql=%Q", pTab->zName, zStmt)
+            let z_where = p.vmprintf("name=%Q AND sql=%Q", &pf![z_name, z_stmt]).map(|b| String::from_utf8_lossy(&b).into_owned());
+            crate::ddl::sqlite3_vdbe_add_parse_schema_op(p, i_db, z_where.as_deref(), 0);
+
+            p.n_mem += 1;
+            let i_reg = p.n_mem;
+            p.v.load_string(i_reg, &z_name);
+            p.v.add_op2(sqliters_vdbe::opcodes::OP_VCreate, i_db, i_reg);
+        }
     } else {
         // If we are rereading the sqlite_schema table create the in-memory record of the
         // table.
