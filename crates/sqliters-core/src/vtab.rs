@@ -414,6 +414,13 @@ impl VTabRegistry {
         Arc::clone(&self.fts5_aux)
     }
 
+    /// `hash.c:266`, `vtab.c:68` (trunk `195a22d`): whether `db->aModule` can accept `name`
+    /// under `SQLITE_TESTCTRL_MXHASH`.
+    pub(crate) fn can_insert_module(&self, name: &str) -> bool {
+        self.modules.contains_key(&name.to_ascii_lowercase())
+            || self.modules.len() < sqliters_types::mx_hash() as usize
+    }
+
     /// Registers a virtual table module on the connection.
     pub fn register_module(&mut self, module: Arc<dyn VirtualTableModule>) {
         let name = module.name().to_owned();

@@ -1558,7 +1558,13 @@ pub fn sqlite3_columns_from_expr_list(p: &mut Parse, e_list: ExprListId) -> Vec<
         if b_no_expand {
             col.col_flags |= COLFLAG_NOEXPAND as u16;
         }
-        ht.insert(z_name.to_ascii_lowercase(), i);
+        let key = z_name.to_ascii_lowercase();
+        // hash.c:266, select.c:2457 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on column ht.
+        if !ht.contains_key(&key) && ht.len() >= sqliters_types::mx_hash() as usize {
+            p.oom_fault();
+            break;
+        }
+        ht.insert(key, i);
         a_col.push(col);
         i += 1;
     }

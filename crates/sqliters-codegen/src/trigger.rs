@@ -194,7 +194,15 @@ pub fn sqlite3_add_returning(p: &mut Parse, list: ExprListId) {
     // (build.c:1555 names it "sqlite_returning_%p": one name per Parse, so that a statement
     // prepared inside this one, from a virtual table's xBestIndex, neither replaces nor removes
     // this one's entry; the arena index of the trigger is unique while both exist)
-    p.a_schema[1].trig_hash.insert(&format!("sqlite_returning_{}", trig.ix()), trig);
+    let rname = format!("sqlite_returning_{}", trig.ix());
+    // hash.c:266, build.c:1595 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on trigHash.
+    if p.a_schema[1].trig_hash.find(&rname).is_none()
+        && p.a_schema[1].trig_hash.len() >= sqliters_types::mx_hash() as usize
+    {
+        p.oom_fault();
+        return;
+    }
+    p.a_schema[1].trig_hash.insert(&rname, trig);
 }
 
 /// `isAsteriskTerm(pParse, pTerm)`: return true if the pExpr term from the RETURNING clause
@@ -525,6 +533,9 @@ impl<T: Copy> CHash<T> {
     }
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+    pub fn len(&self) -> usize {
+        self.count
     }
     /// The keys in iteration order.
     pub fn keys(&self) -> Vec<String> {
@@ -1000,6 +1011,13 @@ pub fn sqlite3_finish_trigger(p: &mut Parse, step_list: Vec<TriggerStep>, all: &
     let table = trig.table.clone();
     let tab_schema = trig.i_tab_schema;
     let id = p.new_trigger(trig);
+    // hash.c:266, trigger.c:439 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on trigHash.
+    if p.a_schema[i_db as usize].trig_hash.find(&z_name).is_none()
+        && p.a_schema[i_db as usize].trig_hash.len() >= sqliters_types::mx_hash() as usize
+    {
+        p.oom_fault();
+        return;
+    }
     p.a_schema[i_db as usize].trig_hash.insert(&z_name, id);
     if same_schema {
         let key = table.to_ascii_lowercase();

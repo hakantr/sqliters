@@ -56,6 +56,21 @@ pub const SQLITE_MAX_PAGE_SIZE: u32 = 65_536;
 /// Unlike `SQLITE_MAX_PAGE_COUNT`, this is a hard limit that cannot be raised.
 pub const SQLITE_MAX_PGNO: u32 = 0xffff_fffe;
 
+static MX_HASH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Maximum entries allowed in a symbol hash table (`sqlite3Config.mxHash`, `global.c:299`,
+/// `hash.c:266`; trunk `195a22d`). Defaults to `u32::MAX`.
+#[inline]
+pub fn mx_hash() -> u32 {
+    MX_HASH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets `sqlite3Config.mxHash` (`SQLITE_TESTCTRL_MXHASH`, `main.c:4385`; trunk `195a22d`).
+#[inline]
+pub fn set_mx_hash(n: u32) {
+    MX_HASH.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Maximum page count (`SQLITE_MAX_PAGE_COUNT`).
 pub const SQLITE_MAX_PAGE_COUNT: u32 = 0xffff_fffe;
 

@@ -843,6 +843,27 @@ pub fn sqlite3_create_foreign_key(p: &mut Parse, from_col: ExprListId, to: &Toke
             }
         }
     }
+    // hash.c:266, build.c:3876 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on fkeyHash.
+    let mx_hash = sqliters_types::mx_hash();
+    if mx_hash != u32::MAX && !p.in_rename_object() {
+        let i_db = p.tab(tab).i_db as usize;
+        let to_key = fk.z_to.to_ascii_lowercase();
+        let mut parents: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(sch) = p.a_schema.get(i_db) {
+            for &t in sch.tbl_hash.values() {
+                for existing in &p.tab(t).p_fkey {
+                    parents.insert(existing.z_to.to_ascii_lowercase());
+                }
+            }
+        }
+        for existing in &p.tab(tab).p_fkey {
+            parents.insert(existing.z_to.to_ascii_lowercase());
+        }
+        if !parents.contains(&to_key) && parents.len() >= mx_hash as usize {
+            p.oom_fault();
+            return;
+        }
+    }
     // Link the foreign key to the table as the last step: pFKey->pNextFrom = p->u.tab.pFKey
     p.tabm(tab).p_fkey.insert(0, fk);
 }
@@ -1238,6 +1259,13 @@ pub fn sqlite3_end_table(
     if p.db.init_busy {
         let i_db = p.tab(tab).i_db as usize;
         let key = p.tab(tab).z_name.to_ascii_lowercase();
+        // hash.c:266, build.c:3115 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on tblHash.
+        if !p.a_schema[i_db].tbl_hash.contains_key(&key)
+            && p.a_schema[i_db].tbl_hash.len() >= sqliters_types::mx_hash() as usize
+        {
+            p.oom_fault();
+            return;
+        }
         p.a_schema[i_db].tbl_hash.insert(key, tab);
         let zn = p.tab(tab).z_name.clone();
         p.a_schema[i_db].tbl_order.insert(&zn, tab);
@@ -1772,9 +1800,15 @@ pub fn sqlite3_create_index(
             // (sqlite3IndexHasDuplicateRootPage: the core opened the file; a corrupt schema
             // is not the generator's to detect)
         }
-        p.a_schema[i_db]
-            .idx_hash
-            .insert(z_name.to_ascii_lowercase(), ix);
+        let key = z_name.to_ascii_lowercase();
+        // hash.c:266, build.c:4588 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on idxHash.
+        if !p.a_schema[i_db].idx_hash.contains_key(&key)
+            && p.a_schema[i_db].idx_hash.len() >= sqliters_types::mx_hash() as usize
+        {
+            p.oom_fault();
+            return;
+        }
+        p.a_schema[i_db].idx_hash.insert(key, ix);
     } else if p.tab(tab).has_rowid() || tbl_name.nn() {
         // If this is the initial CREATE INDEX statement (or CREATE TABLE if the index is an
         // implied index for a UNIQUE or PRIMARY KEY constraint) then emit code to insert new
@@ -2193,7 +2227,9 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
                     if rc > ck.rc {
                         ck.rc = rc;
                     }
-                    if rc != SQLITE_INTERRUPT && (rc & 0xff) != 6 /* SQLITE_LOCKED */ {
+                    if rc == crate::sqliteint::SQLITE_NOMEM {
+                        ck.err = Some("out of memory".to_owned());
+                    } else if rc != SQLITE_INTERRUPT && (rc & 0xff) != 6 /* SQLITE_LOCKED */ {
                         corrupt_schema(p, row, Some(&msg));
                     }
                 }
@@ -2214,13 +2250,16 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         if let Some((rc, msg, false)) = last_err
             && !p.init_orphan_trigger
             && p.init_load_err.is_none()
-            && rc != SQLITE_INTERRUPT && (rc & 0xff) != 6 /* SQLITE_LOCKED */ && rc != crate::sqliteint::SQLITE_NOMEM
         {
-            let saved = p.init_check.replace(InitCheck { m_init_flags: 0, mx_page: 0, rc: SQLITE_OK, err: None });
-            corrupt_schema(p, row, Some(&msg));
-            let ck = p.init_check.take().expect("set above");
-            p.init_check = saved;
-            p.init_load_err = Some((ck.rc.max(rc), ck.err));
+            if rc == crate::sqliteint::SQLITE_NOMEM {
+                p.init_load_err = Some((rc, Some("out of memory".to_owned())));
+            } else if rc != SQLITE_INTERRUPT && (rc & 0xff) != 6 /* SQLITE_LOCKED */ {
+                let saved = p.init_check.replace(InitCheck { m_init_flags: 0, mx_page: 0, rc: SQLITE_OK, err: None });
+                corrupt_schema(p, row, Some(&msg));
+                let ck = p.init_check.take().expect("set above");
+                p.init_check = saved;
+                p.init_load_err = Some((ck.rc.max(rc), ck.err));
+            }
         }
         if !parsed && !c_error {
             // C loaded this row without error (the core runs on the same file): what failed
@@ -2326,7 +2365,16 @@ fn init_one(p: &mut Parse, i_db: usize) {
         tbl_name: schema_tab.to_owned(),
         rootpage: 1,
         sql: Some("CREATE TABLE x(type text,name text,tbl_name text,rootpage int,sql text)".to_owned()), ..Default::default() };
+    p.init_load_err = None;
     sqlite3_init_callback(p, i_db, &row0);
+    if let Some((rc, err)) = p.init_load_err.take() {
+        p.a_schema[i_db] = SchemaState::default();
+        p.z_err_msg = err;
+        p.rc = rc;
+        p.n_err += 1;
+        p.init_read_err = true;
+        return;
+    }
     if too_many_schema_objects(p, i_db, crate::sqliteint::SQLITE_ERROR) {
         return;
     }
@@ -2422,7 +2470,7 @@ fn init_one(p: &mut Parse, i_db: usize) {
     // ((db->flags&SQLITE_NoSchemaError) && rc!=SQLITE_NOMEM) ){ DB_SchemaLoaded; rc = OK }":
     // else the schema of the database is reset and the prepare fails
     if let Some((rc, err)) = p.init_load_err.take()
-        && p.db.flags & SQLITE_NoSchemaError == 0
+        && (p.db.flags & SQLITE_NoSchemaError == 0 || rc == crate::sqliteint::SQLITE_NOMEM)
     {
         p.a_schema[i_db] = SchemaState::default();
         p.z_err_msg = err;

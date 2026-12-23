@@ -289,6 +289,13 @@ pub fn sqlite3_vtab_finish_parse(p: &mut Parse, _end: Option<&Token>) {
         sqlite3_mark_all_shadow_tables_of(p, tab);
         let i_db = p.tab(tab).i_db as usize;
         let key = p.tab(tab).z_name.to_ascii_lowercase();
+        // hash.c:266, vtab.c:510 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on tblHash.
+        if !p.a_schema[i_db].tbl_hash.contains_key(&key)
+            && p.a_schema[i_db].tbl_hash.len() >= sqliters_types::mx_hash() as usize
+        {
+            p.oom_fault();
+            return;
+        }
         p.a_schema[i_db].tbl_hash.insert(key, tab);
         let zn = p.tab(tab).z_name.clone();
         p.a_schema[i_db].tbl_order.insert(&zn, tab);

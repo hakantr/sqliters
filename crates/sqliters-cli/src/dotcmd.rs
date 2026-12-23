@@ -2078,7 +2078,7 @@ use sqliters::core::misc_ext::optname::{optimization_mask, optimization_name};
 /// shell has the optimizations control; the others are reported as not supported.
 fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
     // (name, unSafe, usage); the control codes of C are not needed here
-    const A_CTRL: [(&str, bool, &str); 20] = [
+    const A_CTRL: [(&str, bool, &str); 21] = [
         ("always", true, "BOOLEAN"),
         ("assert", true, "BOOLEAN"),
         ("bitvec_test", true, "SIZE INT-ARRAY"),
@@ -2091,6 +2091,7 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
         ("internal_functions", false, ""),
         ("json_selfcheck", false, "BOOLEAN"),
         ("localtime_fault", false, "BOOLEAN"),
+        ("mxhash", true, "MAX"),
         ("never_corrupt", true, "BOOLEAN"),
         ("optimizations", false, "DISABLE-MASK ..."),
         ("pending_byte", true, "OFFSET  "),
@@ -2160,6 +2161,16 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
         let rc2 = p.db().test_control_fp_digits(n_in);
         p.outs(&format!("{rc2}\n"));
         return 0;
+    }
+    if name == "mxhash" {
+        // shell.c.in:13767 (trunk 195a22d): SQLITE_TESTCTRL_MXHASH
+        if n_arg == 3 {
+            let opt = crate::integer_value(&az[2]) as u32;
+            sqliters::types::set_mx_hash(opt);
+            return 0;
+        }
+        p.outs(&format!("Usage: .testctrl {name} {usage}\n"));
+        return 1;
     }
     if name == "extra_schema_checks" {
         // shell.c.in:13365 lists it, but the switch has no case for

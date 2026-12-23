@@ -5068,6 +5068,19 @@ fn dispatch_host_builtin(
                 let (_, connection, _) = resolve_db_conn_and_cmd_name(host, &args[1])?;
                 return Ok(connection.test_control_fp_digits(n_in).to_string());
             }
+            if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_MXHASH") {
+                // test1.c:8233 (trunk 195a22d): "sqlite3_test_control SQLITE_TESTCTRL_MXHASH VAL"
+                let [_, value] = args else {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"sqlite3_test_control SQLITE_TESTCTRL_MXHASH 0|1|2\""
+                            .to_owned(),
+                    ));
+                };
+                let val = parse_tcl_int(value.trim())
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{value}\"")))?;
+                sqliters_types::set_mx_hash((val as u64 & 0xffff_ffff) as u32);
+                return Ok(String::new());
+            }
             if args.first().is_none_or(|op| op != "SQLITE_TESTCTRL_LOCALTIME_FAULT") {
                 return Ok("0".to_string());
             }

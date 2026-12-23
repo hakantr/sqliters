@@ -2740,6 +2740,28 @@ impl VdbeHost for WriteHost<'_, '_> {
             self.ctx.inner.db_set.c_clear_all_schemas();
             return Err(e);
         }
+        // hash.c:266 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on tblHash/idxHash/trigHash.
+        let mx_hash = sqliters_types::mx_hash() as usize;
+        if mx_hash != u32::MAX as usize
+            && let Some(slot) = self.ctx.inner.db_set.slot(DatabaseId(i_db))
+        {
+            let n_tbl = 1
+                + slot.schema.tables.len()
+                + slot.schema.views.len()
+                + slot.schema.virtual_tables.len();
+            let n_idx = slot.schema.indexes.len();
+            let n_trig = slot.schema.triggers.len();
+            let exceeded = init_rows.iter().any(|r| match r.ty.as_str() {
+                "table" | "view" => n_tbl > mx_hash,
+                "index" => n_idx > mx_hash,
+                "trigger" => n_trig > mx_hash,
+                _ => false,
+            });
+            if exceeded {
+                self.ctx.inner.db_set.c_reset_all_schemas();
+                return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+            }
+        }
         self.note_c_schema_change(i_db, &tbl_before, true);
         crate::cgen::c_apply_schema_event(self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::Parse(init_rows));
         self.ctx.inner.db_set.rebind_all_collations(&self.ctx.inner.collations);

@@ -2518,6 +2518,13 @@ impl<'a> Parse<'a> {
     pub fn error_msgf(&mut self, fmt: &str, args: &[Value]) {
         self.error_msgf_ofs(fmt, args, -1);
     }
+
+    /// `sqlite3OomFault(db)` on the current parse (trunk `195a22d`, `hash.c:266`).
+    pub fn oom_fault(&mut self) {
+        self.rc = SQLITE_NOMEM;
+        self.n_err += 1;
+        self.z_err_msg = Some("out of memory".to_owned());
+    }
     pub fn error_msgf_tok(&mut self, fmt: &str, args: &[Value], t: &Token) {
         let ofs = if t.z != Token::NO_Z && t.n != 0 && (t.z as usize) < self.z_sql.len() { t.z as i32 } else { -1 };
         self.error_msgf_ofs(fmt, args, ofs);

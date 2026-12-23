@@ -2693,6 +2693,9 @@ impl ConnectionInner {
 
     /// [`Self::prepare_collation_change`] for the function of one encoding.
     fn prepare_collation_change_for(&mut self, name: &str, enc: TextEncoding) -> Result<()> {
+        if !self.collations.can_insert_entry(name) {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         if self.collations.has_comparator_for_encoding(name, enc) {
             if !self.activity.leases.is_empty() {
                 return Err(SqliteError::new(ErrorCode::Busy,
@@ -7196,6 +7199,9 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        if !inner.functions.can_insert_name(name) {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         let replacing = cgen::registration_replaces_definition(&inner.functions, name, arity);
         inner.prepare_function_change(replacing)?;
         register(&mut inner.functions);
@@ -7227,6 +7233,9 @@ impl Connection {
         let key = (name.to_ascii_uppercase(), arity);
         let mut slots = inner.enc_scalar_slots.get(&key).cloned().unwrap_or_default();
         let fresh = slots.iter().all(Option::is_none);
+        if func.is_some() && !inner.functions.can_insert_name(name) {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         let replacing = encodings.iter().any(|&enc| {
             let i = execution_context::encoding_slot(enc);
             slots[i].is_some()
@@ -7329,6 +7338,9 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        if !inner.functions.can_insert_name(name) {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         let replacing = cgen::registration_replaces_definition(&inner.functions, name, arity);
         inner.prepare_function_change(replacing)?;
         inner.functions.register_window_aggregate(
@@ -7530,6 +7542,9 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        if !inner.db_set.vtab_registry().can_insert_module(module.name()) {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         inner.db_set.vtab_registry_mut().register_module(module);
         inner.schema_generation += 1;
         inner.v1_expire_generation += 1;

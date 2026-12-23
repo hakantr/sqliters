@@ -5710,7 +5710,8 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) {
                     let mut x = p2;
                     if !p.tab(tab).has_rowid() {
                         let pk = sqlite3_primary_key_index(p, tab);
-                        x = p.idx(pk).ai_column[x as usize] as i32;
+                        // where.c:8112 (trunk 195a22d, 3c2769d): guard against out-of-range p2
+                        x = p.idx(pk).ai_column.get(x as usize).copied().map_or(0, i32::from);
                     } else {
                         x = sqlite3_storage_column_to_table(p.tab(tab), x);
                     }
