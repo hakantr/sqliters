@@ -1309,9 +1309,10 @@ fn deduce_appendvfs(name: &str) -> bool {
 /// `shell.c.in:15171`: `sqlite3_config(SQLITE_CONFIG_URI, 1)` enables URI filenames for every
 /// connection opened by the shell, including `:memory:` and private temporary databases.
 fn cli_open_options() -> sqliters::ConnectionOpenOptions {
-    let mut opts = sqliters::ConnectionOpenOptions::default();
-    opts.uri = true;
-    opts
+    sqliters::ConnectionOpenOptions {
+        uri: true,
+        ..sqliters::ConnectionOpenOptions::default()
+    }
 }
 
 /// `sqlite3_open_v2()` for the shell: `None` / "" = private temporary database, ":memory:" =
