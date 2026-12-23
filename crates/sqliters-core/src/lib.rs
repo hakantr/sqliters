@@ -7040,12 +7040,22 @@ impl Connection {
     ) -> Result<()> {
         // A copied value carries its existing subtype without adding either flag to the
         // SQLite function definition used by the compiler and PRAGMA function_list.
+        // vdbeapi.c:671-674 (trunk 64d79a5): sqlite3_result_value() does not duplicate
+        // pointer values (clears MEM_Term|MEM_Subtype on a pointer NULL).
         self.register_scalar_callback(
             name,
             Self::checked_function_arity(name, num_args)?,
             FunctionFlags::NONE,
             FunctionFlags::SUBTYPE | FunctionFlags::RESULT_SUBTYPE,
-            Arc::new(func),
+            Arc::new(move |args: &[RuntimeValue]| {
+                func(args).map(|rv| {
+                    if rv.pointer().is_some() {
+                        RuntimeValue::null()
+                    } else {
+                        rv
+                    }
+                })
+            }),
             None,
         )
     }
