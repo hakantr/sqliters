@@ -47,6 +47,8 @@ unknown-sql-function = ["sqliters/unknown-sql-function"]
 ordered-set-aggregates = ["sqliters/ordered-set-aggregates"]
 # SQLITE_ENABLE_HIDDEN_COLUMNS (off by default)
 hidden-columns = ["sqliters/hidden-columns"]
+# SQLITE_ENABLE_OFFSET_SQL_FUNC (off by default)
+offset-sql-func = ["sqliters/offset-sql-func"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

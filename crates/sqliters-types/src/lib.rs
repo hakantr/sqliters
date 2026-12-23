@@ -59,7 +59,7 @@ pub mod vtab_api;
 pub use bitvec::Bitvec;
 pub use compile_options::{
     SQLITE_REFERENCE_COMPILE_OPTIONS, bytecode_vtab_enabled, compile_options, dbstat_vtab_enabled, fts3_enabled, fts3_parenthesis_option, fts3_tokenizer_option, fts5_enabled, math_functions_enabled, rtree_enabled, set_bytecode_vtab_option, set_ext_options, set_geopoly_option, geopoly_enabled, set_carray_option, carray_enabled, set_dbpage_option, dbpage_enabled, set_debug_option, debug_enabled, stmt_scanstatus_enabled, set_stmtvtab_option, stmtvtab_enabled, set_testfixture_options, set_series_constraint_verify, series_constraint_verify, set_fts3_options, set_session_options, preupdate_hook_enabled, session_enabled,
-    sqlite_compileoption_get, sqlite_compileoption_used, unknown_sql_function_enabled,
+    sqlite_compileoption_get, sqlite_compileoption_used, unknown_sql_function_enabled, offset_sql_func_enabled,
 };
 pub use error::{ConflictResolutionEffect, ErrorCode, Result, SqliteError, extended};
 pub use fp::{FpDecode, fp_decode, real_to_text, sqlite_atof, sqlite_atoi64, write_real_text};

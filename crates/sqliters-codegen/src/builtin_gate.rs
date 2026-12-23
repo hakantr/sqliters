@@ -23,6 +23,10 @@ pub fn builtin_func_enabled(name: &str) -> bool {
     if name.eq_ignore_ascii_case("unknown") {
         return sqliters_types::unknown_sql_function_enabled();
     }
+    // func.c:3525 `#ifdef SQLITE_ENABLE_OFFSET_SQL_FUNC`: sqlite_offset(X)
+    if name.eq_ignore_ascii_case("sqlite_offset") {
+        return sqliters_types::offset_sql_func_enabled();
+    }
     sqliters_types::math_functions_enabled() || !MATH_FUNCTIONS.iter().any(|m| m.eq_ignore_ascii_case(name))
 }
 

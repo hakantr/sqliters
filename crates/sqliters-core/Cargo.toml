@@ -44,6 +44,8 @@ unknown-sql-function = ["sqliters-codegen/unknown-sql-function", "sqliters-types
 ordered-set-aggregates = ["sqliters-codegen/ordered-set-aggregates", "sqliters-syntax/ordered-set-aggregates", "sqliters-types/ordered-set-aggregates"]
 # SQLITE_ENABLE_HIDDEN_COLUMNS
 hidden-columns = ["sqliters-codegen/hidden-columns", "sqliters-types/hidden-columns"]
+# SQLITE_ENABLE_OFFSET_SQL_FUNC
+offset-sql-func = ["sqliters-codegen/offset-sql-func", "sqliters-types/offset-sql-func"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

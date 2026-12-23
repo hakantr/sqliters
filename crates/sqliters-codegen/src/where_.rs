@@ -5707,9 +5707,13 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) {
                 };
                 if p1 != level.i_tab_cur {
                     // no-op
-                } else if opcode == OP_Column {
+                } else if opcode == OP_Column
+                    || (cfg!(feature = "offset-sql-func") && opcode == OP_Offset)
+                {
                     let mut x = p2;
-                    if !p.tab(tab).has_rowid() {
+                    if cfg!(feature = "offset-sql-func") && opcode == OP_Offset {
+                        // where.c:8105: Do not need to translate the column number for OP_Offset
+                    } else if !p.tab(tab).has_rowid() {
                         let pk = sqlite3_primary_key_index(p, tab);
                         // where.c:8112 (trunk 195a22d, 3c2769d): guard against out-of-range p2
                         x = p.idx(pk).ai_column.get(x as usize).copied().map_or(0, i32::from);

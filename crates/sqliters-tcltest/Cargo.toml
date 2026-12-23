@@ -18,6 +18,8 @@ unknown-sql-function = ["sqliters-core/unknown-sql-function", "sqliters-types/un
 ordered-set-aggregates = ["sqliters-core/ordered-set-aggregates", "sqliters-types/ordered-set-aggregates"]
 # SQLITE_ENABLE_HIDDEN_COLUMNS (off by default)
 hidden-columns = ["sqliters-core/hidden-columns", "sqliters-types/hidden-columns"]
+# SQLITE_ENABLE_OFFSET_SQL_FUNC (off by default)
+offset-sql-func = ["sqliters-core/offset-sql-func", "sqliters-types/offset-sql-func"]
 
 [[bin]]
 name = "testfixture"

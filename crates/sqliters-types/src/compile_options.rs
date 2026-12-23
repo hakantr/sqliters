@@ -278,6 +278,11 @@ pub const fn unknown_sql_function_enabled() -> bool {
     cfg!(feature = "unknown-sql-function")
 }
 
+/// `SQLITE_ENABLE_OFFSET_SQL_FUNC` (`func.c`/`expr.c`/`where.c`/`vdbe.c`).
+pub const fn offset_sql_func_enabled() -> bool {
+    cfg!(feature = "offset-sql-func")
+}
+
 // Testfixture-only compile-time options present in C's `testfixture` (`main.mk` TESTFIXTURE_FLAGS
 // + `ctime.c`) but not in the bare reference CLI `sqlite3`. Switched on at start only by the
 // Tcl test binaries (`tclsuite` / `testfixture`), matching `set_debug_option` / `set_dbpage_option`.
@@ -358,6 +363,11 @@ pub fn compile_options() -> Vec<&'static str> {
     }
     if cfg!(feature = "hidden-columns") {
         let name = "ENABLE_HIDDEN_COLUMNS";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "offset-sql-func") {
+        let name = "ENABLE_OFFSET_SQL_FUNC";
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }

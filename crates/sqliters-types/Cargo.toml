@@ -43,6 +43,8 @@ unknown-sql-function = []
 ordered-set-aggregates = []
 # SQLITE_ENABLE_HIDDEN_COLUMNS (build.c/insert.c/select.c, off by default)
 hidden-columns = []
+# SQLITE_ENABLE_OFFSET_SQL_FUNC (func.c/expr.c/where.c/vdbe.c, off by default)
+offset-sql-func = []
 
 [lints]
 workspace = true
