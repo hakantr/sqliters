@@ -2562,7 +2562,9 @@ impl BtShared {
         depth: u32,
         n_entries: &mut u64,
     ) -> Result<()> {
-        self.check_interrupted()?;
+        // C clearDatabasePage() (btree.c:10385) does not check db->u1.isInterrupted;
+        // checking here caused OP_Destroy (DROP TABLE) to interrupt one opcode later
+        // than C (interrupt-1.2 ran 21 iterations instead of 20).
         if depth > 64 {
             return Err(crate::corrupt_bkpt(format!(
                 "b-tree deeper than 64 levels at page {pgno}"
