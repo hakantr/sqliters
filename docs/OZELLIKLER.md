@@ -70,7 +70,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | C seçeneği | Cargo | C blok | Durum | Not |
 |---|---|---|---|---|
 | `STAT4` | `stat4` | 68 | yok | Kullanıcının yayın sonrası ilk önceliği (`ileriPlanlama/oncelikler.md`). `sqlite_stat4`, `analyze3/5/6/8/9/B/C/D/E/F/G` testleri, dengesiz veri planları. |
-| `UPDATE_DELETE_LIMIT` | `update-delete-limit` | 14 | doğrulanacak | `DELETE … ORDER BY … LIMIT`; parse.y kuralları |
+| `UPDATE_DELETE_LIMIT` | `update-delete-limit` | 14 | var (Cargo feature; varsayılan kapalı) | `UPDATE/DELETE … ORDER BY … LIMIT` (`SQLITE_UDL_CAPABLE_PARSER`, `wherelimit`/`wherelimit2`/`wherelfault` 338/338 PASS, `99b64993`) |
 | `ORDERED_SET_AGGREGATES` | `ordered-set-aggregates` | 2 | var (Cargo feature; varsayılan kapalı) | `WITHIN GROUP (ORDER BY ...)` (`parse.y`, `percentile`/`median`/`percentile_cont`/`percentile_disc`; `percentile.test` 215/215 PASS, `0feb7121`) |
 | `NULL_TRIM` | `null-trim` | 9 | doğrulanacak | Kayıt sonundaki NULL'ların kırpılması (dosya baytları değişir) |
 | `SORTER_REFERENCES` | `sorter-references` | 16 | doğrulanacak | |
@@ -78,11 +78,11 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `COSTMULT` | `costmult` | 4 | yok | |
 | `QPSG` | `qpsg` | 1 | yok | Sorgu planlayıcı kararlılık garantisi |
 | `COLUMN_USED_MASK` | `column-used-mask` | 6 | yok | |
-| `HIDDEN_COLUMNS` | `hidden-columns` | 5 | doğrulanacak | |
-| `OFFSET_SQL_FUNC` | `offset-sql-func` | 6 | doğrulanacak | `sqlite_offset()` |
+| `HIDDEN_COLUMNS` | `hidden-columns` | 5 | var (Cargo feature; varsayılan kapalı) | `__hidden__` sütunları (`hidden.test` 28/28 PASS, `59e2ae8d`) |
+| `OFFSET_SQL_FUNC` | `offset-sql-func` | 6 | var (Cargo feature; varsayılan kapalı) | `sqlite_offset(X)` (`func6.test` 11/11, `offset1.test` 27/27 PASS, `76188b55`) |
 | `UNKNOWN_SQL_FUNCTION` | `unknown-sql-function` | 8 | var (Cargo feature; varsayılan kapalı) | `EXPLAIN` sırasında tanımsız fonksiyonlara `unknown(-1)` bağlama (`cf028b1e`) |
 | `SANDBOX_FUNCTION` | `sandbox-function` | 1 | var (Cargo feature; varsayılan kapalı) | `exprSandbox` (`expr.c:1259`, `d277650`, `sandbox1.sql` 12/0, `b51af0ba`) |
-| `NORMALIZE` | `normalize` | 14 | yok | `sqlite3_normalized_sql` |
+| `NORMALIZE` | `normalize` | 14 | var (Cargo feature; varsayılan kapalı) | `sqlite3_normalized_sql` + CLI `.trace --normalized` (`normalize.test` 69/69 PASS, `5ab2c597`) |
 | `MATH_FUNCTIONS` | `math-functions` | 5 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | `ceil`…`pi` (func.c:3587): kapalıyken `BUILTIN_FUNCS` girdileri `sqliters-codegen/src/builtin_gate.rs` ile elenir (bağlama, `pragma_function_list`, `no such function`). `PRAGMA compile_options`'ta `ENABLE_MATH_FUNCTIONS` yalnız açıkken |
 | `PERCENTILE` | `percentile` | 4 | var | |
 | `COLUMN_METADATA` | `column-metadata` | 13 | kısmi | sanal tablolar eksik |
