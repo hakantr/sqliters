@@ -254,6 +254,23 @@ pub trait LentSql {
     }
 }
 
+/// One prepared statement snapshot returned by the `sqlite_stmt` virtual table
+/// (`ext/misc/stmt.c:218`, `sqlite3_next_stmt` + `sqlite3_stmt_status`).
+#[derive(Debug, Clone)]
+pub struct StmtVtabRow {
+    pub sql: Option<String>,
+    pub ncol: i32,
+    pub ro: i32,
+    pub busy: i32,
+    pub nscan: i32,
+    pub nsort: i32,
+    pub naidx: i32,
+    pub nstep: i32,
+    pub reprep: i32,
+    pub run: i32,
+    pub mem: i32,
+}
+
 /// Controlled host execution context provided to virtual table callbacks during a host call.
 pub trait VTabHostContext {
     /// The connection, for a constructor that runs SQL (xCreate/xConnect run while the
@@ -375,6 +392,11 @@ pub trait VTabHostContext {
     /// `db->flags & SQLITE_Defensive`.
     fn defensive(&self) -> bool {
         false
+    }
+    /// Live prepared statements on this connection (`sqlite3_next_stmt` order: newest first),
+    /// for the `sqlite_stmt` virtual table (`ext/misc/stmt.c:218`).
+    fn stmt_vtab_rows(&mut self) -> Vec<StmtVtabRow> {
+        Vec::new()
     }
     /// `sqlite3FindDbName(db, zName)`: the index of the database, or `None`.
     fn find_db_name(&self, _name: &str) -> Option<usize> {

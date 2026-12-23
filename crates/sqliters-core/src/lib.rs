@@ -13,6 +13,7 @@ pub(crate) mod cgen;
 pub(crate) mod ast_util;
 pub mod db_set;
 mod dbpage;
+mod stmt_vtab;
 pub(crate) mod exec_ctx;
 pub(crate) mod hook_call;
 pub(crate) mod driver;
@@ -1719,6 +1720,11 @@ pub(crate) struct ConnectionInner {
     pub(crate) state: ConnectionState,
     pub(crate) next_handle_id: u64,
     pub(crate) open_handles: BTreeMap<HandleId, HandleKind>,
+    /// Live prepared statement metadata in creation order (`sqlite3_next_stmt` iterates in reverse,
+    /// newest first, matching `db->pVdbe` prepend in `vdbeaux.c:83`), backing `sqlite_stmt`.
+    pub(crate) live_stmts: Vec<(HandleId, sqliters_types::StmtVtabRow)>,
+    /// Currently executing statement handle inside `vdbe_host::step` (for live `sqlite_stmt` sync).
+    pub(crate) running_stmt_hid: Option<HandleId>,
     pub(crate) activity: ActivityTracker,
     pub(crate) savepoints: Vec<SqlSavepoint>,
     pub(crate) runtime: VmRuntimeContext,
@@ -2467,6 +2473,7 @@ impl Drop for ConnectionShared {
                     }
                     inner.activity.remove(handle_id);
                     inner.open_handles.remove(&handle_id);
+                    inner.remove_live_stmt(handle_id);
                     inner.db_set.vtab_registry_mut().release_stmt(handle_id.0);
                 }
                 PendingDrop::Blob { handle_id, .. } => {
@@ -2818,6 +2825,47 @@ impl ConnectionInner {
         self.next_handle_id += 1;
         self.open_handles.insert(id, kind);
         id
+    }
+
+    pub(crate) fn register_live_stmt(&mut self, id: HandleId, row: sqliters_types::StmtVtabRow) {
+        self.live_stmts.push((id, row));
+    }
+
+    pub(crate) fn update_live_stmt(&mut self, id: HandleId, row: sqliters_types::StmtVtabRow) {
+        if let Some((_, slot)) = self.live_stmts.iter_mut().find(|(hid, _)| *hid == id) {
+            *slot = row;
+        }
+    }
+
+    pub(crate) fn update_live_stmt_counters(
+        &mut self,
+        id: HandleId,
+        a_counter: &[u32; 9],
+        mem_used: usize,
+        busy: bool,
+    ) {
+        if let Some((_, slot)) = self.live_stmts.iter_mut().find(|(hid, _)| *hid == id) {
+            slot.busy = i32::from(busy);
+            slot.nscan = a_counter[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_FULLSCAN_STEP] as i32;
+            slot.nsort = a_counter[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT] as i32;
+            slot.naidx = a_counter[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_AUTOINDEX] as i32;
+            slot.nstep = a_counter[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] as i32;
+            let reprep = a_counter[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_REPREPARE] as i32;
+            if reprep > slot.reprep {
+                slot.reprep = reprep;
+            }
+            slot.run = a_counter[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_RUN] as i32;
+            slot.mem = i32::try_from(mem_used).unwrap_or(i32::MAX);
+        }
+    }
+
+    pub(crate) fn remove_live_stmt(&mut self, id: HandleId) {
+        self.live_stmts.retain(|(hid, _)| *hid != id);
+    }
+
+    /// `sqlite3_next_stmt` order (newest prepared statement first, `vdbeaux.c:83`).
+    pub(crate) fn stmt_vtab_rows(&self) -> Vec<sqliters_types::StmtVtabRow> {
+        self.live_stmts.iter().rev().map(|(_, row)| row.clone()).collect()
     }
 
     pub(crate) fn take_simulated_cleanup_error(&mut self) -> Option<SqliteError> {
@@ -4449,6 +4497,7 @@ impl ConnectionInner {
                         let _ = self.finish_running_exec(handle_id, *run, shared);
                     }
                     self.open_handles.remove(&handle_id);
+                    self.remove_live_stmt(handle_id);
                     self.db_set.vtab_registry_mut().release_stmt(handle_id.0);
                 }
                 PendingDrop::Blob {
@@ -5053,6 +5102,8 @@ impl Connection {
             state: ConnectionState::Open,
             next_handle_id: 1,
             open_handles: BTreeMap::new(),
+            live_stmts: Vec::new(),
+            running_stmt_hid: None,
             activity: ActivityTracker::new(),
             savepoints: Vec::new(),
             runtime: VmRuntimeContext::default(),
@@ -11265,7 +11316,7 @@ impl Statement {
         );
         let c_btree_mask = [c_explain.as_deref(), c_machine.as_deref(), c_write.as_deref()]
             .into_iter().flatten().fold(0, |m, p| m | p.btree_mask);
-        Ok(Self {
+        let stmt = Self {
             shared: Arc::clone(shared),
             handle_id: Some(hid),
             mode,
@@ -11315,7 +11366,59 @@ impl Statement {
             c_prepared_pragma,
             c_vacuum,
             c_nolock_program,
-        })
+        };
+        inner.register_live_stmt(hid, stmt.live_stmt_row());
+        Ok(stmt)
+    }
+
+    fn live_stmt_row(&self) -> sqliters_types::StmtVtabRow {
+        let (counters, mem) = match &self.lifecycle {
+            StatementLifecycle::Running(RunningExec::Machine { vm, .. }) => {
+                (&vm.a_counter, vm.memory_used())
+            }
+            StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) => {
+                (&state.vm.a_counter, state.vm.memory_used())
+            }
+            _ => match self.c_machine_vm.as_ref() {
+                Some(vm) => (&vm.a_counter, vm.memory_used()),
+                None => (
+                    &self.write_vm_counters,
+                    self.c_machine
+                        .as_ref()
+                        .or(self.c_machine_write.as_ref())
+                        .or(self.c_explain.as_ref())
+                        .map_or(0, |p| p.memory_used()),
+                ),
+            },
+        };
+        let reprep = if counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_REPREPARE] == 0 {
+            self.c_reprepare_count
+        } else {
+            counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_REPREPARE]
+        };
+        sqliters_types::StmtVtabRow {
+            sql: if self.mode == PrepareMode::V2 || !self.raw_sql.is_empty() {
+                Some(self.raw_sql.clone())
+            } else {
+                None
+            },
+            ncol: self.column_names.len() as i32,
+            ro: i32::from(self.c_stmt_readonly()),
+            busy: i32::from(self.is_busy()),
+            nscan: counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_FULLSCAN_STEP] as i32,
+            nsort: counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT] as i32,
+            naidx: counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_AUTOINDEX] as i32,
+            nstep: counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_VM_STEP] as i32,
+            reprep: reprep as i32,
+            run: counters[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_RUN] as i32,
+            mem: i32::try_from(mem).unwrap_or(i32::MAX),
+        }
+    }
+
+    fn sync_live_stmt(&self, inner: &mut ConnectionInner) {
+        if let Some(hid) = self.handle_id {
+            inner.update_live_stmt(hid, self.live_stmt_row());
+        }
     }
 
     /// Remaining uncompiled SQL text after the first semicolon (`pzTail` in `sqlite3_prepare_v2`).
@@ -11944,6 +12047,7 @@ impl Statement {
         };
         Self::transfer_c_cleanup_diagnostic(inner, ran && !unstarted, &result);
         self.c_nested_write_diagnostic = false;
+        self.sync_live_stmt(inner);
         result
     }
 
@@ -11978,6 +12082,7 @@ impl Statement {
             StatementLifecycle::Running(run) => inner.finish_running_exec(hid, run, shared),
         };
         inner.open_handles.remove(&hid);
+        inner.remove_live_stmt(hid);
         inner.db_set.vtab_registry_mut().release_stmt(hid.0);
         Self::transfer_c_cleanup_diagnostic(inner, ran && !self.c_v1_expired_before_run, &res);
         res
@@ -12331,7 +12436,7 @@ impl Statement {
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
     ) -> Result<StepResult> {
-        match self.step_in_session_c(shared, inner) {
+        let out = match self.step_in_session_c(shared, inner) {
             Err(error)
                 if self.mode == PrepareMode::V1
                     && !self.c_v1_expired_before_run
@@ -12350,7 +12455,9 @@ impl Statement {
                 Err(error)
             }
             result => result,
-        }
+        };
+        self.sync_live_stmt(inner);
+        out
     }
 
     fn step_in_session_c(

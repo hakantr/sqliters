@@ -57,7 +57,7 @@ pub mod vtab_api;
 
 pub use bitvec::Bitvec;
 pub use compile_options::{
-    SQLITE_REFERENCE_COMPILE_OPTIONS, compile_options, dbstat_vtab_enabled, fts3_enabled, fts3_parenthesis_option, fts3_tokenizer_option, fts5_enabled, math_functions_enabled, rtree_enabled, set_ext_options, set_geopoly_option, geopoly_enabled, set_carray_option, carray_enabled, set_dbpage_option, dbpage_enabled, set_debug_option, debug_enabled, stmt_scanstatus_enabled, set_series_constraint_verify, series_constraint_verify, set_fts3_options, set_session_options, preupdate_hook_enabled, session_enabled,
+    SQLITE_REFERENCE_COMPILE_OPTIONS, compile_options, dbstat_vtab_enabled, fts3_enabled, fts3_parenthesis_option, fts3_tokenizer_option, fts5_enabled, math_functions_enabled, rtree_enabled, set_ext_options, set_geopoly_option, geopoly_enabled, set_carray_option, carray_enabled, set_dbpage_option, dbpage_enabled, set_debug_option, debug_enabled, stmt_scanstatus_enabled, set_stmtvtab_option, stmtvtab_enabled, set_series_constraint_verify, series_constraint_verify, set_fts3_options, set_session_options, preupdate_hook_enabled, session_enabled,
     sqlite_compileoption_get, sqlite_compileoption_used,
 };
 pub use error::{ConflictResolutionEffect, ErrorCode, Result, SqliteError, extended};
@@ -89,7 +89,7 @@ pub use value::{
 pub use varint::{get_varint, get_varint_i64, push_varint, put_varint, put_varint_i64, varint_len};
 pub use vtab_api::{
     SQLITE_INDEX_SCAN_HEX, SQLITE_INDEX_SCAN_UNIQUE,
-    LentSql, ModuleBlob, VTabConfigOption, VTabConflictMode, VTabConstraint,
+    LentSql, ModuleBlob, StmtVtabRow, VTabConfigOption, VTabConflictMode, VTabConstraint,
     VTabConstraintOp, VTabConstraintUsage, VTabHostContext, VTabIndexInfo, VTabIndexInfoCalls, VTabOrderBy,
     VTabRiskFlags, VTabScalarFunction, VTabUpdateOperation, VirtualCursor, VirtualTable,
     VirtualTableModule,

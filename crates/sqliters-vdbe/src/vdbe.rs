@@ -458,6 +458,9 @@ pub trait VdbeHost {
     ) -> Result<()> {
         Err(internal("virtual tables are not reachable from this statement"))
     }
+    /// Syncs the running statement's live `aCounter[]` and `memory_used()` into the host
+    /// before `OP_VFilter` (for `sqlite_stmt`, `ext/misc/stmt.c:218`).
+    fn sync_running_stmt_status(&mut self, _a_counter: &[u32; 9], _mem_used: usize) {}
     /// `pModule->xColumn(pVCur, &sContext, iCol)`
     fn vtab_column(&mut self, _vt: &P4Vtab, _cur: &mut dyn sqliters_types::VirtualCursor, _i_col: usize) -> Result<Value> {
         Err(internal("virtual tables are not reachable from this statement"))
@@ -6861,6 +6864,11 @@ impl Vdbe {
                         .iter()
                         .map(|m| if m.flags & MEM_SUBTYPE != 0 { m.e_subtype } else { 0 })
                         .collect();
+                    // Sync live statement counters & memused before xFilter (sqlite_stmt, stmt.c:218).
+                    self.a_counter[SQLITE_STMTSTATUS_VM_STEP] =
+                        self.a_counter[SQLITE_STMTSTATUS_VM_STEP].wrapping_add(self.call_steps as u32);
+                    self.call_steps = 0;
+                    host.sync_running_stmt_status(&self.a_counter, self.memory_used());
                     let c = csr!(op.p1);
                     let Some(vc) = c.vcur.as_mut() else {
                         return Err(internal("OP_VFilter on a cursor that is not a virtual-table cursor"));

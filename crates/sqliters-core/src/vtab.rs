@@ -402,6 +402,10 @@ impl VTabRegistry {
         if sqliters_types::dbstat_vtab_enabled() {
             reg.register_module(Arc::new(DbStatModule));
         }
+        // main.c:58: sqlite3StmtVtabInit (SQLITE_ENABLE_STMTVTAB)
+        if sqliters_types::stmtvtab_enabled() {
+            reg.register_module(Arc::new(crate::stmt_vtab::StmtVtabModule));
+        }
         reg
     }
 
@@ -1575,6 +1579,9 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
 
     fn defensive(&self) -> bool {
         self.ctx.inner.db_set.defensive()
+    }
+    fn stmt_vtab_rows(&mut self) -> Vec<sqliters_types::StmtVtabRow> {
+        self.ctx.inner.stmt_vtab_rows()
     }
 
     fn find_db_name(&self, name: &str) -> Option<usize> {

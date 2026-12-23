@@ -1167,6 +1167,12 @@ impl VdbeHost for MachineHost<'_> {
         self.inner.db_set.c_op_transaction_schema_mismatch(i_db, i_meta);
     }
 
+    fn sync_running_stmt_status(&mut self, a_counter: &[u32; 9], mem_used: usize) {
+        if let Some(hid) = self.inner.running_stmt_hid {
+            self.inner.update_live_stmt_counters(hid, a_counter, mem_used, true);
+        }
+    }
+
     host_common!();
 }
 
@@ -1976,6 +1982,12 @@ impl VdbeHost for WriteHost<'_, '_> {
         let db = self.vtab_db(vt)?;
         let mut host_ctx = crate::vtab::CoreVTabHostContext::new(self.ctx, &db, &vt.name);
         crate::vtab::catch_callback_panic("vtab xFilter", || cur.filter(&mut host_ctx, idx_num, idx_str, args))
+    }
+
+    fn sync_running_stmt_status(&mut self, a_counter: &[u32; 9], mem_used: usize) {
+        if let Some(hid) = self.ctx.inner.running_stmt_hid {
+            self.ctx.inner.update_live_stmt_counters(hid, a_counter, mem_used, true);
+        }
     }
 
     fn vtab_filter_in(
@@ -3796,6 +3808,7 @@ pub(crate) fn step(
     if prev_ts.is_none() {
         inner.runtime.stmt_timestamp_ms = Some(inner.db_set.main_btree().pager().vfs().current_unix_millis());
     }
+    let prev_running_hid = inner.running_stmt_hid.replace(hid);
     let mut pragma_schema_error_offset = None;
     let res = if vm.prog.needs_connection() {
         // Virtual tables: their methods run SQL of their own and reach the connection through
@@ -3842,6 +3855,7 @@ pub(crate) fn step(
         }
         r
     };
+    inner.running_stmt_hid = prev_running_hid;
     inner.runtime.stmt_timestamp_ms = prev_ts;
     // abort_due_to_error: "if( rc==SQLITE_CORRUPT && db->autoCommit==0 ){ db->flags |=
     // SQLITE_CorruptRdOnly; }"

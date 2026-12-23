@@ -245,6 +245,20 @@ pub fn stmt_scanstatus_enabled() -> bool {
     BUILD_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
 }
 
+// SQLITE_ENABLE_STMTVTAB (ext/misc/stmt.c, main.c:58): enabled in testfixture builds.
+static STMTVTAB_OPTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Sets `SQLITE_ENABLE_STMTVTAB` (`ext/misc/stmt.c`).
+pub fn set_stmtvtab_option(on: bool) {
+    STMTVTAB_OPTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `SQLITE_ENABLE_STMTVTAB`
+pub fn stmtvtab_enabled() -> bool {
+    STMTVTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// ctime.c: the options in the sorted order of `sqlite3azCompileOpt`.
 pub fn compile_options() -> Vec<&'static str> {
     let sess = SESSION_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
@@ -275,6 +289,11 @@ pub fn compile_options() -> Vec<&'static str> {
             let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
             v.insert(at, name);
         }
+    }
+    if STMTVTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
+        let name = "ENABLE_STMTVTAB";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
     }
     v
 }

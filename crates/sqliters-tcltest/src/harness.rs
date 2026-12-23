@@ -817,7 +817,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("sqllog", false),
     ("stat4", false),
     // C: 1. ext/misc/stmt.c, not yet ported
-    ("stmtvtab", false),
+    ("stmtvtab", true),
     ("subquery", true),
     ("tclvar", true),
     ("tempdb", true),
@@ -2117,6 +2117,8 @@ impl SqliteTestHost {
         sqliters_vfs::set_no_sync(true);
         // testfixture is compiled with SQLITE_ENABLE_DBPAGE_VTAB (the reference CLI is not).
         sqliters_core::set_dbpage_vtab_enabled(true);
+        // ... and SQLITE_ENABLE_STMTVTAB (ext/misc/stmt.c).
+        sqliters_types::set_stmtvtab_option(true);
         // ... and with SQLITE_ENABLE_FTS3 and SQLITE_ENABLE_FTS4 (no PARENTHESIS, no TOKENIZER).
         sqliters_types::set_fts3_options(true, false, false, true);
         sqliters_types::set_ext_options(true, true, true, true);
