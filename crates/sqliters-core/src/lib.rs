@@ -15955,10 +15955,12 @@ mod tests {
             observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
             right.cmp(left)
         }).unwrap();
+        // build.c:5857 (`sqlite3KeyInfoOfIndex`): `zColl==sqlite3StrBINARY ? 0 : sqlite3LocateCollSeq`
+        // — an explicit `COLLATE BINARY` index resolves the connection's custom `"BINARY"` comparator.
         conn.execute_batch(
             "CREATE TABLE t(x TEXT, y TEXT);
-             CREATE INDEX ix ON t(x);
-             CREATE INDEX iy ON t(y DESC);
+             CREATE INDEX ix ON t(x COLLATE BINARY);
+             CREATE INDEX iy ON t(y COLLATE BINARY DESC);
              INSERT INTO t VALUES ('a', 'one'), ('b', 'two'), ('c', 'three');"
         ).unwrap();
 

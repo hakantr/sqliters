@@ -89,18 +89,18 @@ pub use sqliters_types::{
 pub use sqliters_vdbe::BtreeAccess;
 pub use sqliters_vfs::{LockLevel, MemoryVfs, OpenFlags, OsVfs, SyncFlags, Vfs, VfsFile};
 
-/// Returns the SQLite library version string (`"3.55.0"`), matching `sqlite3_libversion()`.
+/// Returns the SQLite library version string (`"3.56.0"`), matching `sqlite3_libversion()`.
 ///
 /// ```
-/// assert_eq!(sqliters::libversion(), "3.55.0");
-/// assert_eq!(sqliters::libversion_number(), 3_054_001);
+/// assert_eq!(sqliters::libversion(), "3.56.0");
+/// assert_eq!(sqliters::libversion_number(), 3_056_000);
 /// ```
 #[inline]
 pub const fn libversion() -> &'static str {
     SQLITE_VERSION
 }
 
-/// Returns the SQLite library version integer (`3_054_001`), matching `sqlite3_libversion_number()`.
+/// Returns the SQLite library version integer (`3_056_000`), matching `sqlite3_libversion_number()`.
 #[inline]
 pub const fn libversion_number() -> u32 {
     SQLITE_VERSION_NUMBER
