@@ -74,7 +74,10 @@ impl TempTestDir {
     pub fn new(prefix: &str) -> Self {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("sqliters_tcl_{prefix}_{pid}_{id}"));
+        // Avoid '_' or '%' in the working directory path so LIKE/GLOB path tests (e.g.
+        // vtabH.test:237 `![string match {*[_%]*} $pwd]`) do not skip subtests.
+        let safe_prefix = prefix.replace(['_', '%'], "-");
+        let dir = std::env::temp_dir().join(format!("sqliters-tcl-{safe_prefix}-{pid}-{id}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp test dir");
         Self { path: dir }
