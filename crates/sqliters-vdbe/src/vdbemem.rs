@@ -225,6 +225,10 @@ impl Clone for Mem {
     }
 }
 
+/// Flags for `Mem::integer_affinity` (`vdbeInt.h`, trunk `002a9ab`).
+pub const INTAFF_FROMTEXT: u8 = 0x01;
+pub const INTAFF_KEEPNEGZERO: u8 = 0x02;
+
 impl Mem {
     /// The `sqlite3VdbeMemGrow()` / `sqlite3VdbeMemClearAndResize()` charge: the budget share
     /// follows the capacity of `z` (the new share is taken before the old one is given back, as
@@ -496,27 +500,24 @@ impl Mem {
         self.flags = (self.flags & !(MEM_TYPE_MASK | MEM_ZERO)) | f;
     }
 
-    /// `sqlite3VdbeIntegerAffinity(pMem, bFromText)`: the MEM is already a MEM_Real or
-    /// MEM_IntReal. Try to make it a MEM_Int if we can: only if the REAL has no fractional part
-    /// and the value can be exactly expressed as a signed 64-bit integer.
+    /// `sqlite3VdbeIntegerAffinity(pMem, eFlags)` (`vdbemem.c:830`, trunk `002a9ab`): the MEM is
+    /// already a MEM_Real or MEM_IntReal. Try to make it a MEM_Int if we can: only if the REAL
+    /// has no fractional part and the value can be exactly expressed as a signed 64-bit integer.
     ///
-    /// `from_text` is true if the MEM was originally text. Then -9223372036854775808.0 is not
-    /// converted: text with that value would already have become an integer, so the original
-    /// text was some nearby value with the same IEEE 754 representation. A value that started
-    /// out as REAL may become -9223372036854775808.
-    pub fn integer_affinity(&mut self, from_text: bool) {
+    /// If `INTAFF_FROMTEXT` is set, the MEM was originally text, so -9223372036854775808.0 is not
+    /// converted. If `INTAFF_KEEPNEGZERO` is set (REAL affinity only), -0.0 stays a REAL.
+    pub fn integer_affinity(&mut self, e_flags: u8) {
         if self.flags & MEM_INT_REAL != 0 {
             self.set_type_flag(MEM_INT);
         } else {
             let ix = sqlite3_real_to_i64(self.r);
-            // Only mark the value as an integer if (1) the round-trip conversion real->int->real
-            // is a no-op, and (2) the integer is not the largest (nor, for text, the smallest)
-            // possible.
-            // (3) "(ix || !signbit(pMem->u.r))": -0.0 stays a REAL
+            // (1) round-trip real->int->real is a no-op,
+            // (2) integer is neither LARGEST_INT64 nor (from text) SMALLEST_INT64,
+            // (3) KEEPNEGZERO leaves -0.0 as REAL; other affinities convert -0.0 to 0.
             if self.r == ix as f64
                 && ix < LARGEST_INT64
-                && (!from_text || ix > SMALLEST_INT64)
-                && (ix != 0 || !self.r.is_sign_negative())
+                && ((e_flags & INTAFF_FROMTEXT) == 0 || ix > SMALLEST_INT64)
+                && (ix != 0 || (e_flags & INTAFF_KEEPNEGZERO) == 0 || !self.r.is_sign_negative())
             {
                 self.i = ix;
                 self.set_type_flag(MEM_INT);
@@ -603,8 +604,8 @@ impl Mem {
         rc == 0
     }
 
-    /// `applyNumericAffinity(pRec, bTryForInt)` (vdbe.c)
-    pub fn apply_numeric_affinity(&mut self, b_try_for_int: bool) {
+    /// `applyNumericAffinity(pRec, bTryForInt)` (vdbe.c:356, trunk `002a9ab`)
+    pub fn apply_numeric_affinity(&mut self, b_try_for_int: u8) {
         let (r_value, rc) = self.real_value_rc();
         if rc <= 0 {
             return;
@@ -618,8 +619,8 @@ impl Mem {
         } else {
             self.r = r_value;
             self.flags |= MEM_REAL;
-            if b_try_for_int {
-                self.integer_affinity(true);
+            if b_try_for_int != 0 {
+                self.integer_affinity(b_try_for_int);
             }
         }
         // TEXT->NUMERIC is many->one.  Hence, it is important to invalidate the string
@@ -657,12 +658,14 @@ impl Mem {
     pub fn apply_affinity_with_encoding(&mut self, affinity: u8, encoding: u8) {
         if affinity >= SQLITE_AFF_NUMERIC {
             if self.flags & MEM_INT == 0 {
+                // vdbe.c:410 (trunk 002a9ab): only REAL affinity preserves the sign of -0.0
+                let e_flags = if affinity == SQLITE_AFF_REAL { INTAFF_KEEPNEGZERO } else { 0 };
                 if self.flags & (MEM_REAL | MEM_INT_REAL) == 0 {
                     if self.flags & MEM_STR != 0 {
-                        self.apply_numeric_affinity(true);
+                        self.apply_numeric_affinity(INTAFF_FROMTEXT | e_flags);
                     }
                 } else if affinity <= SQLITE_AFF_REAL {
-                    self.integer_affinity(false);
+                    self.integer_affinity(e_flags);
                 }
             }
         } else if affinity == SQLITE_AFF_TEXT {

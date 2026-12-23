@@ -915,7 +915,7 @@ impl WinCtx {
                 };
                 // sqlite3_value_numeric_type(apArg[1]): a TEXT argument gets numeric affinity in place
                 if a1.value_type() == 3 {
-                    a1.apply_numeric_affinity(false);
+                    a1.apply_numeric_affinity(0);
                 }
                 let i_val = match a1.value_type() {
                     1 => a1.int_value(),
@@ -4726,11 +4726,11 @@ impl Vdbe {
                         if affinity >= SQLITE_AFF_NUMERIC {
                             if (flags1 | flags3) & MEM_STR != 0 {
                                 if flags1 & (MEM_INT | MEM_INT_REAL | MEM_REAL | MEM_STR) == MEM_STR {
-                                    self.a_mem[p1].apply_numeric_affinity(false);
+                                    self.a_mem[p1].apply_numeric_affinity(0);
                                     flags3 = self.a_mem[p3].flags;
                                 }
                                 if flags3 & (MEM_INT | MEM_INT_REAL | MEM_REAL | MEM_STR) == MEM_STR {
-                                    self.a_mem[p3].apply_numeric_affinity(false);
+                                    self.a_mem[p3].apply_numeric_affinity(0);
                                 }
                             }
                         } else if affinity == SQLITE_AFF_TEXT && (flags1 | flags3) & MEM_STR != 0 {
@@ -6190,7 +6190,7 @@ impl Vdbe {
                         let in3 = &mut self.a_mem[op.p3 as usize];
                         let flags3 = in3.flags;
                         if flags3 & (MEM_INT | MEM_REAL | MEM_INT_REAL | MEM_STR) == MEM_STR {
-                            in3.apply_numeric_affinity(false);
+                            in3.apply_numeric_affinity(0);
                         }
                         let i_key = in3.int_value(); // Get the integer key value
                         let new_type = in3.flags; // Record the type after applying numeric affinity
@@ -6428,7 +6428,7 @@ impl Vdbe {
                         // prepared statement.
                         let mut x = in3.clone();
                         if x.flags & MEM_STR != 0 {
-                            x.apply_numeric_affinity(true);
+                            x.apply_numeric_affinity(INTAFF_FROMTEXT);
                         }
                         if x.flags & MEM_INT != 0 {
                             i_key = x.i;
