@@ -1174,3 +1174,39 @@ Koordinatör Tur 18 yönergesindeki **3 isteğe bağlı C derleme özelliği** (
 - **Workspace birim testleri:** `PATH=.../target/sqlite-ref/cbin:$PATH cargo test --workspace --lib -j 8`: **tüm crate'ler 0 hata ile PASS**.
 - **Clippy:** Değiştirilen tüm dosya ve satırlarda **0 derleyici hatası ve 0 Clippy uyarısı**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici klasör ve bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 28 (Koordinatör Tur 19 — `DbInfo.sharable` Hizalaması + 4 İsteğe Bağlı Özellik: `hidden-columns`, `offset-sql-func`, `update-delete-limit`, `normalize`, 2026-12-24)
+
+Koordinatör Tur 19 yönergesindeki `sqlite3TableLock`/`DbInfo.sharable` hizalaması (`Görev 19.0`) ve **4 isteğe bağlı C derleme özelliği** (`hidden-columns`, `offset-sql-func`, `update-delete-limit`, `normalize`), tamamı **varsayılan kapalı** Cargo feature'ları olarak, ayrı commit'ler hâlinde port edilip canlı referans C (`testfixture` / `sqlite3_ext`) ile doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `fb2e3235..HEAD`, baz `main` = `7ce58779`):**
+1. `fb2e3235` — **Görev 19.0 (`DbInfo.sharable` / `OP_TableLock`, `sqlite/src/btree.c:2634, 2684-2691`):**
+   - `crates/sqliters-core/src/{db_set.rs,lib.rs,attach.rs,cgen.rs}`: `DbSlot.opened_with_uri` izlenerek `database_infos()` içindeki `sharable` hesabı C `sqlite3BtreeOpen` (`isTempDb == 0 && (isMemdb == 0 || (vfsFlags & SQLITE_OPEN_URI) != 0)`) kuralıyla birebir hizalandı (paylaşımsız `:memory:` ve `""` için `OP_TableLock` üretilmez; `SQLITE_DEBUG` altında disk ve URI veritabanları C `testfixture` ile aynıdır).
+   - **Doğrulama:** 6 açılış kipinin tamamı (`:memory:`, `""`, `file::memory:`, `file::memory:?cache=private`, `file::memory:?cache=shared`, disk) `target/sqlite-ref/testfixture` ile **bayt-birebir eşit**; 11/11 `shared*` süiti (`shared`, `shared2..4`, `shared6..9`, `sharedA`, `sharedB`, `sharedlock`) **446/446 PASS**.
+2. `59e2ae8d` — **Görev 19A.1 (`SQLITE_ENABLE_HIDDEN_COLUMNS` ↔ `hidden-columns`):**
+   - `Cargo.toml`, `crates/sqliters-{types,codegen,core,cli,tcltest}/Cargo.toml`, `compile_options.rs`, `harness.rs` (`hiddencolumns`): varsayılan kapalı `hidden-columns` feature'ı + `"ENABLE_HIDDEN_COLUMNS"`.
+   - `crates/sqliters-codegen/src/{build_tab.rs,select.rs,insert.rs}`: `sqlite3_column_properties_from_name` (`build.c:1520-1527`, `select.c:2456`) ve `xfer_optimization` gizli sütun kontrolü (`insert.c:3249`) port edildi.
+   - **Doğrulama:** `--features hidden-columns` `tclsuite`: `sqlite/test/hidden.test` **28/28 PASS (0 hata)**.
+3. `76188b55` — **Görev 19A.2 (`SQLITE_ENABLE_OFFSET_SQL_FUNC` ↔ `offset-sql-func`):**
+   - `Cargo.toml`, `crates/sqliters-{types,codegen,core,cli,tcltest}/Cargo.toml`, `compile_options.rs`, `types/lib.rs`, `harness.rs` (`offset_sql_func`): varsayılan kapalı `offset-sql-func` feature'ı + `"ENABLE_OFFSET_SQL_FUNC"`.
+   - `crates/sqliters-codegen/src/{builtin_funcs.rs,builtin_gate.rs,exprcode.rs,where_.rs}` & `crates/sqliters-core/src/vtab.rs`: `sqlite_offset(X)` (`func.c:3525`, `0x00c00801`, `INLINEFUNC_sqlite_offset = 6`), `OP_Offset` üretimi (`expr.c:5032`) ve kaplayıcı indeks `OP_Offset` yeniden yazımı (`where.c:8098, 8104`) port edildi.
+   - **Doğrulama:** `--features offset-sql-func` `tclsuite`: `sqlite/test/func6.test` **11/11 PASS**, `sqlite/test/offset1.test` **27/27 PASS**.
+4. `99b64993` — **Görev 19B (`SQLITE_ENABLE_UPDATE_DELETE_LIMIT` ↔ `update-delete-limit`):**
+   - `crates/sqliters-codegen/src/{parse_tables.rs,parse_tables_osa.rs}`: `sqlite/bld/lemon -S -DSQLITE_UDL_CAPABLE_PARSER` ile hem varsayılan hem `ordered-set-aggregates` LALR(1) tabloları yeniden üretildi (`ordered-set-aggregates` ile çakışmasız, 0 kural/belirteç kayması).
+   - `crates/sqliters-codegen/src/{parse.rs,delete.rs,update.rs}` & `crates/sqliters-syntax/src/parser.rs`: `updateDeleteLimitError` (`parse.y:147-160`), `sqlite3_limit_where` (`delete.c:182-278`), `VIEW` `sqlite3_materialize_view` (`delete.c:430`, `update.c:647`) ve `UPDATE ... FROM ... ORDER BY ... LIMIT ...` (`update_from_select`, `update.c:221-265`) port edildi.
+   - **Doğrulama:** `--features update-delete-limit` `tclsuite`: `wherelimit` **60/60**, `wherelimit2` **33/33**, `wherelfault` **245/245**, `e_delete` **105/105**, `e_update` **168/168**, `upfrom2` **65/65**, `upfrom4` **11/11** — **7/7 dosya 687/687 PASS**; `update-delete-limit,ordered-set-aggregates` birlikte `cargo check` 0 uyarı.
+5. `5ab2c597` — **Görev 19C (`SQLITE_ENABLE_NORMALIZE` ↔ `normalize`):**
+   - `crates/sqliters-vdbe/src/vdbeaux.rs`, `crates/sqliters-codegen/src/{resolve.rs,tokenize.rs}`, `crates/sqliters-core/src/{exec_ctx.rs,execution_context.rs,lib.rs,txn.rs,vdbe_host.rs}`, `crates/sqliters-cli/src/{main.rs,dotcmd.rs,help.rs}`, `crates/sqliters-tcltest/src/harness.rs`: `dblquote_strs` (`vdbeaux.c:79-112`, `resolve.c:764`), `sqlite3_normalize` (`tokenize.c:770-903`), `Statement::normalized_sql()` (`vdbeapi.c:2307`), `sqlite3_normalized_sql` Tcl komutu (`test1.c:5727, 9484`), `sqlite3_create_function` `"SQLITE_OK"` dönüşü (`test1.c:1308`) ve CLI `.trace --normalized` (`shell.c.in:5106, 6219, 14125`) port edildi.
+   - **Doğrulama:** `--features normalize` `tclsuite`: `sqlite/test/normalize.test` **69/69 PASS (0 hata)** (`200+` tüm `ifcapable normalize` blokları dâhil), `bind.test` **118/118 PASS**; `--features normalize` CLI `.trace --normalized` doğrulandı.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **7 özellik birlikte derleme:** `cargo check -j 8 -p sqliters-cli --features bytecode-vtab,unknown-sql-function,ordered-set-aggregates,hidden-columns,offset-sql-func,update-delete-limit,normalize`: **0 hata, 0 uyarı**.
+- **Varsayılan ikililer & sızıntı denetimi:** `cargo build -j 8 -p sqliters-tcltest --bins -p sqliters-cli` (`tclsuite`, `testfixture`, `sqliters`) 0 uyarı:
+  - `diff` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters` `PRAGMA compile_options`): **birebir eşit (0 fark)**.
+  - Varsayılan `tclsuite`: `ctime.test` **90/90**, `offset1.test` **27/27**, `normalize.test` **10/10** (`!normalize` dalı) — tümü PASS.
+- **Rust testleri:** `cargo test -j 8 -p sqliters-cli` (**100/100 PASS**) ve `cargo test --workspace --lib -j 8` (**tüm crate'ler 0 hata ile PASS**); değiştirilen dosyalarda **0 derleyici / 0 Clippy uyarısı**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici klasör ve bu oturuma ait arka plan süreci yok.
