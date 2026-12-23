@@ -160,11 +160,13 @@ pub struct P4Index {
 }
 
 /// A virtual-table instance named by a `P4_VTAB` operand. `id` identifies the connected
-/// instance in the core; `EXPLAIN` prints `vtab:<pointer>` for it.
+/// instance in the core; `EXPLAIN` prints `vtab:<module_name>` for it (vdbeaux.c:2019;
+/// trunk b3b5265).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct P4Vtab {
     pub id: u64,
     pub name: String,
+    pub module_name: String,
 }
 
 /// The P4 operand of an instruction: `p4type` and the `p4` union of C's `struct VdbeOp`.
@@ -1191,7 +1193,8 @@ pub fn sqlite3_vdbe_display_p4_bytes(op: &VdbeOp) -> Option<Vec<u8>> {
             Value::Blob(_) => text("(blob)".to_owned()),
             Value::RawText(b) => text(String::from_utf8_lossy(b).into_owned()),
         },
-        P4::Vtab(v) => text(format!("vtab:{:X}", v.id)), // (C: "vtab:%p")
+        // vdbeaux.c:2019 (trunk b3b5265): "vtab:%s", pOp->p4.pVtab->pMod->zName
+        P4::Vtab(v) => text(format!("vtab:{}", v.module_name)),
         P4::IntArray(ai) => {
             let mut x = String::new();
             for (i, v) in ai.iter().enumerate() {

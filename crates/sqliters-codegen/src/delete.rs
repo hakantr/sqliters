@@ -407,7 +407,9 @@ fn delete_from_body(
 
         // Delete the row
         if p.tab(tab).is_virtual() {
-            let vt = crate::vtab::sqlite3_get_vtable(p, tab).map(|v| v.id).unwrap_or(0);
+            let (vt, module_name) = crate::vtab::sqlite3_get_vtable(p, tab)
+                .map(|v| (v.id, v.module_name.clone()))
+                .unwrap_or_default();
             crate::vtab::sqlite3_vtab_make_writable(p, tab);
             sqlite3_may_abort(p);
             if e_one_pass == ONEPASS_SINGLE {
@@ -417,7 +419,7 @@ fn delete_from_body(
                 }
             }
             let name = p.tab(tab).z_name.clone();
-            p.v.add_op4(OP_VUpdate, 0, 1, i_key, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name })));
+            p.v.add_op4(OP_VUpdate, 0, 1, i_key, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name, module_name })));
             p.v.change_p5(OE_Abort as u16);
         } else {
             let count = p.nested == 0;

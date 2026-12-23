@@ -129,12 +129,14 @@ pub fn sqlite3_alter_rename_table(p: &mut Parse, src: SrcListId, name: &Token) {
     if crate::select::sqlite3_view_get_column_names(p, tab) != 0 {
         return;
     }
-    let mut vtab: Option<(u64, String)> = None;
+    let mut vtab: Option<(u64, String, String)> = None;
     if p.tab(tab).is_virtual() {
         // "pVTab = sqlite3GetVTable(db, pTab); if( pVTab->pVtab->pModule->xRename==0 ){
         // pVTab = 0; }"
         match crate::vtab::sqlite3_get_vtable(p, tab) {
-            Some(v) if v.has_rename => vtab = Some((v.id, p.tab(tab).z_name.clone())),
+            Some(v) if v.has_rename => {
+                vtab = Some((v.id, p.tab(tab).z_name.clone(), v.module_name.clone()))
+            }
             Some(_) => {}
             None => {
                 p.not_supported("ALTER TABLE RENAME of a virtual table without a connection");
@@ -172,7 +174,7 @@ pub fn sqlite3_alter_rename_table(p: &mut Parse, src: SrcListId, name: &Token) {
     // If this is a virtual table, invoke the xRename() function if one is defined. The
     // xRename() callback will modify the names of any resources (tables, etc.) used by the
     // virtual table implementation.
-    if let Some((id, vname)) = vtab {
+    if let Some((id, vname, module_name)) = vtab {
         p.n_mem += 1;
         let i = p.n_mem;
         p.v.load_string(i, &z_name);
@@ -184,6 +186,7 @@ pub fn sqlite3_alter_rename_table(p: &mut Parse, src: SrcListId, name: &Token) {
             P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab {
                 id,
                 name: vname,
+                module_name,
             })),
         );
     }

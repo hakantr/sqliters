@@ -887,7 +887,9 @@ fn update_virtual_table(
     where_: ExprId,
     on_error: i32,
 ) {
-    let vt = crate::vtab::sqlite3_get_vtable(p, tab).map(|v| v.id).unwrap_or(0);
+    let (vt, module_name) = crate::vtab::sqlite3_get_vtable(p, tab)
+        .map(|v| (v.id, v.module_name.clone()))
+        .unwrap_or_default();
     let n_col = p.tab(tab).n_col() as i32;
     let n_arg = 2 + n_col; // Number of arguments to VUpdate
     let i_csr = p.src(src).a[0].i_cursor; // Cursor used for virtual table scan
@@ -1011,7 +1013,7 @@ fn update_virtual_table(
     }
     crate::vtab::sqlite3_vtab_make_writable(p, tab);
     let name = p.tab(tab).z_name.clone();
-    p.v.add_op4(OP_VUpdate, 0, n_arg, reg_arg, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name })));
+    p.v.add_op4(OP_VUpdate, 0, n_arg, reg_arg, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name, module_name })));
     p.v.change_p5(if on_error == OE_Default { OE_Abort } else { on_error } as u16);
     sqlite3_may_abort(p);
 

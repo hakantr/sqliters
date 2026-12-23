@@ -205,7 +205,7 @@ fn table_valued_function_listing() {
             "0|Init|0|16|0||0|",
             "1|Noop|1|3|0||0|",
             "2|Integer|2|1|0||0|",
-            "3|VOpen|0|0|0|vtab:5C0B3D354148|0|",
+            "3|VOpen|0|0|0|vtab:generate_series|0|",
             "4|Integer|1|4|0||0|",
             "5|Integer|10|5|0||0|",
             "6|Integer|2|6|0||0|",
@@ -257,7 +257,7 @@ fn table_valued_function_join_plan() {
 #[test]
 fn table_valued_function_in_subquery() {
     let r = rows("EXPLAIN SELECT a FROM t WHERE a IN (SELECT value FROM generate_series(1,3))");
-    assert_eq!(r[5], "5|VOpen|1|0|0|vtab:5C0B3D354148|0|");
+    assert_eq!(r[5], "5|VOpen|1|0|0|vtab:generate_series|0|");
     assert_eq!(r[10], "10|VFilter|1|15|3||0|");
     assert_eq!(r[14], "14|VNext|1|11|0||0|");
     assert_eq!(r.len(), 27);
@@ -386,7 +386,7 @@ fn vtab_in_handled_by_the_module() {
         rows,
         [
             "0|Init|0|26|0||0|",
-            "1|VOpen|0|0|0|vtab:5C810A32DF38|0|",
+            "1|VOpen|0|0|0|vtab:vtx|0|",
             "2|BeginSubrtn|0|6|0||0|",
             "3|Once|0|15|0||0|",
             "4|OpenEphemeral|1|1|0|k(1,B)|0|",

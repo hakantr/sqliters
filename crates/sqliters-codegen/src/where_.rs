@@ -5260,7 +5260,7 @@ pub fn sqlite3_where_begin(
             // Do nothing
         } else if (l_ws_flags & WHERE_VIRTUALTABLE as u32) != 0 {
             let vt = crate::vtab::sqlite3_get_vtable(p, tab).cloned().unwrap_or_default();
-            p.v.add_op4(OP_VOpen, i_cursor, 0, 0, P4::Vtab(Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt.id, name: p.tab(tab).z_name.clone() })));
+            p.v.add_op4(OP_VOpen, i_cursor, 0, 0, P4::Vtab(Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt.id, name: p.tab(tab).z_name.clone(), module_name: vt.module_name })));
         } else if p.tab(tab).is_virtual() {
             // noop
         } else if ((l_ws_flags & WHERE_IDX_ONLY as u32) == 0 && (wctrl_flags as i32 & WHERE_OR_SUBCLAUSE) == 0)

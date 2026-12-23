@@ -83,9 +83,11 @@ pub fn sqlite3_finish_coding(p: &mut Parse) {
     }
     for i in 0..p.ap_vtab_lock.len() {
         let tab = p.ap_vtab_lock[i];
-        let vt = crate::vtab::sqlite3_get_vtable(p, tab).map(|v| v.id).unwrap_or(0);
+        let (vt, module_name) = crate::vtab::sqlite3_get_vtable(p, tab)
+            .map(|v| (v.id, v.module_name.clone()))
+            .unwrap_or_default();
         let name = p.tab(tab).z_name.clone();
-        p.v.add_op4(OP_VBegin, 0, 0, 0, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name })));
+        p.v.add_op4(OP_VBegin, 0, 0, 0, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name, module_name })));
     }
     p.ap_vtab_lock.clear();
     // Once all the cookies have been verified and transactions opened, obtain the required
