@@ -14628,6 +14628,7 @@ fn cmd_load_static_extension(
             "basexx" | "base64" | "base85" => sqliters_core::misc_ext::basexx::register_basexx(&conn),
             "diskused" => sqliters_core::misc_ext::diskused::register_diskused(&conn),
             "zipfile" => sqliters_core::misc_ext::zipfile::register_zipfile(&conn),
+            "sqlar" => sqliters_core::misc_ext::sqlar::register_sqlar(&conn),
             "vtablog" => conn.register_module(Arc::new(crate::vtab_helpers::VtabLogModule)),
             other => {
                 return Err(TclControl::Error(format!(

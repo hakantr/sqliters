@@ -2964,6 +2964,9 @@ impl<'scope> TclInterp<'scope> {
                     .to_string(),
             ));
         }
+        self.frames[0]
+            .vars
+            .insert("errorCode".to_string(), VarSlot::Scalar("NONE".to_string().into()));
         let (code, val) = match self.eval(&args[0]) {
             Ok(v) => (0, v),
             Err(TclControl::FinishTest) => return Err(TclControl::FinishTest),
@@ -2976,8 +2979,49 @@ impl<'scope> TclInterp<'scope> {
             && !var_name.is_empty()
         {
             let bytearray = matches!(code, 0 | 2) && self.last_result_is_bytearray;
-            self.set_scalar(var_name, TclScalar { text: val, bytearray, canonical_list: false, rep: Rep::Infer })
-                .map_err(TclControl::Error)?;
+            self.set_scalar(
+                var_name,
+                TclScalar {
+                    text: val.clone(),
+                    bytearray,
+                    canonical_list: false,
+                    rep: Rep::Infer,
+                },
+            )
+            .map_err(TclControl::Error)?;
+        }
+        if let Some(opt_name) = args.get(2)
+            && !opt_name.is_empty()
+        {
+            let mut pairs = vec![
+                "-code".to_string(),
+                code.to_string(),
+                "-level".to_string(),
+                "0".to_string(),
+            ];
+            if code == 1 {
+                let err_code = match self.frames[0].vars.get("errorCode") {
+                    Some(VarSlot::Scalar(s)) => s.text.clone(),
+                    _ => "NONE".to_string(),
+                };
+                pairs.push("-errorcode".to_string());
+                pairs.push(err_code);
+                pairs.push("-errorinfo".to_string());
+                pairs.push(val);
+                pairs.push("-errorline".to_string());
+                pairs.push("1".to_string());
+            }
+            let opts = format_list(&pairs);
+            self.set_scalar(
+                opt_name,
+                TclScalar {
+                    text: opts,
+                    bytearray: false,
+                    canonical_list: true,
+                    rep: Rep::List,
+                },
+            )
+            .map_err(TclControl::Error)?;
         }
         self.last_result_is_bytearray = false;
         Ok(code.to_string())
@@ -5791,6 +5835,7 @@ impl<'scope> TclInterp<'scope> {
             Ok(c) => c,
             Err(e) => return Err(TclControl::Error(format!("couldn't execute \"{prog}\": {e}"))),
         };
+        let child_pid = child.id();
         if let Some(data) = stdin_data
             && let Some(mut stdin) = child.stdin.take()
         {
@@ -5800,10 +5845,10 @@ impl<'scope> TclInterp<'scope> {
             });
             let output = child.wait_with_output();
             let _ = writer.join();
-            return self.finish_exec(output, keep_newline, ignore_stderr, stdout_file, stderr_file, stdout_chan, stderr_chan, stderr_to_stdout);
+            return self.finish_exec(child_pid, output, keep_newline, ignore_stderr, stdout_file, stderr_file, stdout_chan, stderr_chan, stderr_to_stdout);
         }
         let output = child.wait_with_output();
-        self.finish_exec(output, keep_newline, ignore_stderr, stdout_file, stderr_file, stdout_chan, stderr_chan, stderr_to_stdout)
+        self.finish_exec(child_pid, output, keep_newline, ignore_stderr, stdout_file, stderr_file, stdout_chan, stderr_chan, stderr_to_stdout)
     }
 
     /// Writes `data` to the open Tcl channel `chan` (`>@chan`, `2>@chan`): the interpreter's
@@ -5829,8 +5874,10 @@ impl<'scope> TclInterp<'scope> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_exec(
         &mut self,
+        child_pid: u32,
         output: std::io::Result<std::process::Output>,
         keep_newline: bool,
         ignore_stderr: bool,
@@ -5901,16 +5948,33 @@ impl<'scope> TclInterp<'scope> {
         #[cfg(not(unix))]
         let signal: Option<i32> = None;
         if let Some(signal) = signal {
+            let err_code = format_list(&[
+                "CHILDKILLED".to_string(),
+                child_pid.to_string(),
+                format!("SIG{signal}"),
+                tcl_signal_msg(signal).to_string(),
+            ]);
+            self.frames[0]
+                .vars
+                .insert("errorCode".to_string(), VarSlot::Scalar(err_code.into()));
             if !result.is_empty() {
                 result.push('\n');
             }
             result.push_str("child killed: ");
             result.push_str(tcl_signal_msg(signal));
-        } else if abnormal && !has_err {
-            if !result.is_empty() {
-                result.push('\n');
+        } else if abnormal {
+            if let Some(exit_code) = output.status.code() {
+                let err_code = format!("CHILDSTATUS {child_pid} {exit_code}");
+                self.frames[0]
+                    .vars
+                    .insert("errorCode".to_string(), VarSlot::Scalar(err_code.into()));
             }
-            result.push_str("child process exited abnormally");
+            if !has_err {
+                if !result.is_empty() {
+                    result.push('\n');
+                }
+                result.push_str("child process exited abnormally");
+            }
         }
         if abnormal || has_err {
             Err(TclControl::Error(result))

@@ -1074,3 +1074,36 @@ Koordinatör Tur 15 yönergesindeki **Görev 15A** (`walfault.test`), **Görev 1
 
 - **Derleme & Clippy:** Değiştirilen tüm satırlarda (`crates/sqliters-pager/src/lib.rs`) **0 derleyici hatası ve 0 Clippy uyarısı**; `target/debug/tclsuite` ve `target/debug/sqliters` güncel.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya ve bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 25 (Koordinatör Tur 16 — `F5.2`: Saf `std` RFC 1950 `zlib`, `ext-sqlar` ve CLI `.archive`/`-A`/`-zip`/`.open --zip`, 2026-12-24)
+
+Koordinatör Tur 16 yönergesindeki **Görev 16A** (Adler-32, RFC 1950 `zlib` sarmalayıcısı ve `ext-sqlar` uzantısı) ile **Görev 16B** (`shell.c.in` tüm `SQLITE_HAVE_ZLIB` blokları: `.archive`/`.ar`, `-A`, `-zip`, `.open --zip`, `deduceDatabaseType` ZIP algılama ve `shell8.test` 30/30 PASS) saf güvenli `std` Rust (`#![forbid(unsafe_code)]`, 0 harici crate) ile tamamlandı ve canlı referans C `sqlite/bld/sqlite3` (`zlib 1.3.1`) ile çapraz uyumluluk dâhil birebir doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `77163cae..HEAD`, baz `03813c33`):**
+1. `77163cae` — **Görev 16A (RFC 1950 `zlib` sarmalayıcısı + `ext-sqlar`):**
+   - `crates/sqliters-core/src/misc_ext/deflate.rs`: `adler32` (`MOD_ADLER = 65521`), `BitReader::byte_pos()`, `raw_inflate_with_pos`, `zlib_compress` (`0x78 0x9C` + raw RFC 1951 deflate + 4 bayt big-endian Adler-32) ve `zlib_uncompress` (`CM==8`, `CINFO<=7`, `FDICT==0`, `(CMF*256+FLG)%31==0`, raw inflate, Adler-32 denetimi, `membudget` bütçeli ayırma) eklendi; 2 yeni birim testi (`adler32_known_vectors`, `zlib_compress_uncompress_roundtrips_and_validation`, C zlib vektör uyumu dâhil) eklendi.
+   - `crates/sqliters-core/src/misc_ext/sqlar.rs` (yeni): `sqlite/ext/misc/sqlar.c:1-126` birebir port edildi (`sqlar_compress(X)`, `sqlar_uncompress(X, SZ)`, `FunctionFlags::INNOCUOUS`, `register_sqlar` + birim testi `sqlar_compress_uncompress_semantics`).
+   - `Cargo.toml`, `crates/sqliters-core/{Cargo.toml,src/misc_ext/mod.rs}`, `crates/sqliters-cli/{Cargo.toml,src/main.rs}`, `crates/sqliters-tcltest/{Cargo.toml,src/harness.rs}`: `ext-sqlar` Cargo feature'ı eklendi; CLI `open_db()` (`!b_safe_mode`, `shell.c.in:5839`) ve Tcl `load_static_extension "sqlar"` bağlandı.
+2. `76166efb` — **Görev 16B (CLI `.archive`/`.ar`, `-A`, `-zip`, `.open --zip`, `deduceDatabaseType`):**
+   - `crates/sqliters-cli/src/archive.rs` (yeni): `sqlite/src/shell.c.in:7486-8318` satır satır port edildi (`ar_parse_command` geleneksel tar + kısa/birleşik/uzun GNU seçenekleri, `ar_process_switch`, `ar_check_entries`, `ar_where_clause`, `ar_list_command`, `ar_remove_command`, `ar_extract_command` 3 geçişli `realpath` symlink-kaçış korumalı çıkarma + `shell_putsnl`, `ar_create_or_update_command`, `ar_exec_sql`, `ar_dot_command` SQLAR/ZIP/`apndvfs` kipleri, `--dryrun`/`--debug`, `-h`/`--help`).
+   - `crates/sqliters-cli/src/main.rs`: `SHELL_OPEN_ZIPFILE = 3`, `deduce_database_type` (`shell.c.in:5434-5474`, `PK\x05\x06` EOCD + `dflt_zip` `.zip` algılama), `open_db_with_flags` (`OPEN_DB_ZIPFILE`, `:memory:` + `CREATE VIRTUAL TABLE zip USING zipfile(%Q)`), `Z_OPTIONS` (`-A ARGS...`, `-zip`) ve Pass 1/Pass 2 `-zip` ile `-A` (tam çıkış kodu iletme, SQL/nokta-komut karışım reddi, `-A<arg>` bitişik biçim) eklendi.
+   - `crates/sqliters-cli/src/dotcmd.rs` & `help.rs`: `.archive`/`.ar` yönlendirmesi (`shell.c.in:11048`, safe-mode denetimi), `.open --zip` (`shell.c.in:12242`), `show_help_out`/`show_help_to_stderr`, `register_shell_putsnl` ve `AZ_HELP` içine `.archive ...` 21 satırlık yardım metni (`shell.c.in:4851-4872`) eklendi.
+   - `crates/sqliters-cli/tests/cli_c_parity_5j.rs`: `cmdline_help` beklenen `-help` çıktısı canlı C `SQLITE_HAVE_ZLIB` çıktısına (`-A ARGS...`, `-zip`) güncellendi.
+3. `6fd4cf06` — **`sqliters-tcltest` 3 argümanlı `catch` seçenek sözlüğü ve `exec` `CHILDSTATUS`:**
+   - `crates/sqliters-tcltest/src/interp.rs`: `cmd_catch` 3. argüman (`optionVarName`) Tcl seçenek sözlüğünü (`-code`, `-level`, hata hâlinde `-errorcode`, `-errorinfo`, `-errorline`) ve `finish_exec` anormal çıkışlarda `::errorCode` değişkenini (`CHILDSTATUS <pid> <code>` / `CHILDKILLED`) dolduruyor (`shell8-4.1`, `4.2`, `4.6` çıkış kodu doğrulaması için).
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Birim & Parite Testleri:**
+  - `sqliters-core --features ext-zipfile,ext-sqlar --lib misc_ext`: **6/6 PASS** (`adler32`, `crc32`, `deflate_inflate`, `inflate_zlib_vector_from_zipfile2`, `zlib_compress_uncompress_roundtrips_and_validation`, `sqlar_compress_uncompress_semantics`).
+  - `shell8.test`: **30/30 PASS (0 hata)** (canlı C `sqlite/bld/testfixture` + `sqlite/bld/sqlite3` `0 errors out of 31 tests` ile tam uyumlu).
+  - C `sqlite/bld/sqlite3` ↔ Rust `target/debug/sqliters` çapraz uyumluluk + bayt-birebir `diff`: `.help archive`, SQLAR oluşturma/listeleme/çapraz okuma (`-A -cf`/`-tvf`), ZIP oluşturma/çapraz okuma (`-zip`, `.open --zip`), `apndvfs` (`-A -c -a` / `-t -f`), `-A -x --debug` (3 geçişli `shell_putsnl`), hata/çıkış kodu/safe-mode (`--bad` rc=1, `-c -t` rc=1, `-f nosuch.db -t` rc=14, boş `-A` rc=1, `-n` rc=0, `SELECT 1 -A -t` rc=1, `.safe` + `.archive -t` rc=1) — **tümü bayt-birebir eşit**.
+  - `shell1..shellB`: **10/11 dosya PASS** (`shell1` 214, `shell3` 16, `shell4` 20, `shell5` 54, `shell6` 22, `shell7` 909, `shell8` 30, `shell9` 16, `shellA` 32, `shellB` 5 — toplam **1,318 alt test PASS**, 0 regresyon; `shell2` 45/47 yalnız mevcut FTS3 özelliği kapalı `shell2-4.4`/`4.5`).
+  - `zipfile*.test` (`TZ=UTC`): `zipfile` **157/157**, `zipfile2` **88/88**, `zipfilefault` **247/247** — **3/3 dosya 492/492 PASS**.
+  - `tools/c-ref/run-sql.sh rs`: **30/30 `.sql` betiği `ok` (1,338 test, 0 hata)** (`zipfile3.sql` 3/0, `misc001..misc007.sql` 0 hata).
+  - `cargo test -p sqliters-cli` (`PATH=.../cbin:$PATH`): **100/100 PASS** (`help` 1, `cli_c_parity_5h` 12, `cli_c_parity_5j` 76, `cli_shell_parity` 4, `cli_smoke` 1, `cli_trunk_denetim` 5, `r72_eqp_full` 1).
+- **Derleme & Clippy:** Değiştirilen tüm dosya ve satırlarda (`deflate.rs`, `sqlar.rs`, `archive.rs`, `main.rs`, `dotcmd.rs`, `help.rs`, `harness.rs`, `interp.rs`) **0 derleyici hatası ve 0 Clippy uyarısı**; `target/debug/sqliters` ve `target/debug/tclsuite` güncel.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici klasör ve bu oturuma ait arka plan süreci yok.
