@@ -1209,6 +1209,8 @@ impl ShellState {
                 let _ = sqliters::core::misc_ext::sha::register_sha_query(db);
                 let _ = sqliters::core::misc_ext::diskused::register_diskused(db);
                 let _ = sqliters::core::misc_ext::stmtrand::register_stmtrand(db);
+                // func.c:3607 (SQLITE_ENABLE_PERCENTILE, enabled in standard CLI build):
+                let _ = db.register_percentile_functions();
                 self.capable_state.store(
                     u8::from(self.b_safe_mode) | (u8::from(testmode_on) << 1),
                     std::sync::atomic::Ordering::Relaxed,
