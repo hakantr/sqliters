@@ -262,6 +262,18 @@ pub(crate) fn parse_cell(k: &PgKind, usable: u32, d: &[u8], pc: usize) -> Result
     }
 }
 
+#[inline]
+fn fault_sim_422() -> bool {
+    #[cfg(feature = "test-diagnostics")]
+    {
+        sqliters_types::test_diagnostics::fault_sim(422) != 0
+    }
+    #[cfg(not(feature = "test-diagnostics"))]
+    {
+        false
+    }
+}
+
 /// `btreeComputeFreeSpace`: the free bytes of a page (gap, freeblocks and fragments).
 ///
 /// C keeps this number in `MemPage.nFree` and updates it on every change; this engine has no
@@ -289,7 +301,7 @@ pub(crate) fn compute_free_space(
     let i_cell_last = usable - 4;
     // btreeComputeFreeSpace (btree.c:2146; trunk 3c9c9ae): cell content area must not
     // overlap the header or cell pointer array unless fault-sim 422 bypasses the check.
-    if top < i_cell_first && sqliters_types::test_diagnostics::fault_sim(422) == 0 {
+    if top < i_cell_first && !fault_sim_422() {
         return Err(corrupt("cell content area overlaps header or cell pointer array"));
     }
     let mut pc = be16(hdr + 1);
@@ -307,7 +319,7 @@ pub(crate) fn compute_free_space(
             let h = &d[pc..pc + 4];
             next = usize::from(u16::from_be_bytes([h[0], h[1]]));
             size = usize::from(u16::from_be_bytes([h[2], h[3]]));
-            if size < 4 && sqliters_types::test_diagnostics::fault_sim(422) == 0 {
+            if size < 4 && !fault_sim_422() {
                 return Err(corrupt("freeblock smaller than 4 bytes"));
             }
             n_free += size;
