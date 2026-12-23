@@ -1943,6 +1943,10 @@ pub struct Parse<'a> {
     /// `sqlite3VdbeReprepareOnBind()`. A `RefCell` because `exprCompareVariable()` has only a
     /// shared Parse.
     pub var_rep: std::cell::RefCell<Vec<u8>>,
+    /// `exprSandbox` (`sqlite/src/expr.c:1278-1286`): `N2` expressions of prior `sandbox()` calls
+    /// in this SQL statement, used to enforce per-statement key uniqueness.
+    #[cfg(feature = "sandbox-function")]
+    pub sandbox_keys: Vec<ExprId>,
 }
 
 impl Drop for Parse<'_> {
@@ -2094,6 +2098,8 @@ impl<'a> Parse<'a> {
             fk_action_triggers: Vec::new(),
             sub_parse_stack: Vec::new(),
             var_rep: std::cell::RefCell::new(Vec::new()),
+            #[cfg(feature = "sandbox-function")]
+            sandbox_keys: Vec::new(),
         }
     }
 
