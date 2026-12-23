@@ -396,9 +396,15 @@ fn vtab_call_constructor(p: &mut Parse, tab: TableId, module: &VtabModule) -> (i
                 return (SQLITE_ERROR, Some(p.mprintf_s("vtable constructor did not declare schema: %s", &pf![z_module_name])));
             };
             // sqlite3_declare_vtab(), called by the constructor
-            if !sqlite3_declare_vtab(p, tab, &text) {
-                p.not_supported("sqlite3_declare_vtab() text the generator could not load");
-                return (SQLITE_ERROR, None);
+            match sqlite3_declare_vtab(p, tab, &text) {
+                Ok(()) => {}
+                Err(Some((rc, msg))) => {
+                    return (rc, Some(msg));
+                }
+                Err(None) => {
+                    p.not_supported("sqlite3_declare_vtab() text the generator could not load");
+                    return (SQLITE_ERROR, None);
+                }
             }
             // If everything went according to plan, link the new VTable structure into the
             // linked list headed by pTab->u.vtab.p. Then loop through the columns of the
@@ -507,13 +513,11 @@ pub fn has_declare_vtab_prefix(sql: &str) -> bool {
 /// virtual table. It is only valid to call this function from within the xCreate() or
 /// xConnect() of a virtual table module. Returns false if the text does not declare a table
 /// the generator can load (C would fail the constructor; the core's modules never do).
-fn sqlite3_declare_vtab(p: &mut Parse, tab: TableId, z_create_table: &str) -> bool {
+fn sqlite3_declare_vtab(p: &mut Parse, tab: TableId, z_create_table: &str) -> Result<(), Option<(i32, String)>> {
     if !has_declare_vtab_prefix(z_create_table) {
-        return false;
+        return Err(None);
     }
-    let Some(new) = crate::build_tab::declare_vtab_parse(p, z_create_table) else {
-        return false;
-    };
+    let new = crate::build_tab::declare_vtab_parse(p, z_create_table)?;
     if p.tab(tab).a_col.is_empty() {
         let cols = std::mem::take(&mut p.tabm(new).a_col);
         let new_flags = p.tab(new).tab_flags;
@@ -530,7 +534,7 @@ fn sqlite3_declare_vtab(p: &mut Parse, tab: TableId, z_create_table: &str) -> bo
             p.idxm(i).p_table = tab;
         }
     }
-    true
+    Ok(())
 }
 
 /// `sqlite3VtabEponymousTableInit(pParse, pMod)`: check to see if virtual table module pMod can

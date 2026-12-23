@@ -27,6 +27,8 @@ pub mod optname;
 pub mod dbdata;
 #[cfg(feature = "ext-recover")]
 pub mod recover;
+#[cfg(feature = "ext-expert")]
+pub mod expert;
 #[cfg(feature = "ext-unionvtab")]
 pub mod unionvtab;
 #[cfg(feature = "ext-cksumvfs")]

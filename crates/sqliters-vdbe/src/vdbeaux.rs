@@ -1039,8 +1039,14 @@ impl Program {
     /// `explain` selects the mode independently of [`Program::explain`] so that a program can be
     /// listed by tools.
     pub fn list(&self, explain: u8) -> Vec<Vec<Value>> {
+        self.list_with_trigger_eqp(explain, false)
+    }
+
+    /// [`Self::list`] honoring `SQLITE_DBCONFIG_TRIGGER_EQP` (`vdbeaux.c:2493`:
+    /// `bListSubprogs = (p->explain==1 || (db->flags & SQLITE_TriggerEQP)!=0)`).
+    pub fn list_with_trigger_eqp(&self, explain: u8, trigger_eqp: bool) -> Vec<Vec<Value>> {
         let mut rows = Vec::new();
-        for (i, op) in self.list_ops(explain) {
+        for (i, op) in self.list_ops_with_trigger_eqp(explain, trigger_eqp) {
             // C returns the P4 column as TEXT. The core's TEXT value is a `String`, so a P4
             // text that is not valid UTF-8 (only the bytes of a blob literal, `OP_Blob`, can be)
             // is handed out as a BLOB holding the exact bytes: the shells print the same bytes
@@ -1081,9 +1087,14 @@ impl Program {
     /// in order, each with the address it is listed under (`*piAddr`: the index within its own
     /// program; main program first, then the sub-programs).
     pub fn list_ops(&self, explain: u8) -> Vec<(usize, VdbeOp)> {
+        self.list_ops_with_trigger_eqp(explain, false)
+    }
+
+    /// [`Self::list_ops`] honoring `SQLITE_DBCONFIG_TRIGGER_EQP` (`vdbeaux.c:2493`).
+    pub fn list_ops_with_trigger_eqp(&self, explain: u8, trigger_eqp: bool) -> Vec<(usize, VdbeOp)> {
         let mut rows = Vec::new();
-        // bListSubprogs = (p->explain==1 || (db->flags & SQLITE_TriggerEQP)!=0)
-        let b_list_subprogs = explain == 1;
+        // vdbeaux.c:2493: bListSubprogs = (p->explain==1 || (db->flags & SQLITE_TriggerEQP)!=0)
+        let b_list_subprogs = explain == 1 || trigger_eqp;
         let mut ap_sub: Vec<Arc<SubProgram>> = Vec::new();
         let mut n_row = self.a_op.len();
         let mut i_pc = 0usize;

@@ -4328,6 +4328,8 @@ pub fn table_exists(db: &Connection, schema: Option<&str>, table: &str) -> bool 
 
 /// `do_meta_command()`: 1 on error, 2 to exit, 0 otherwise.
 pub fn do_meta_command(z_line: &[u8], p: &mut ShellState) -> i32 {
+    // shell.c.in:10928-10930: cancel any armed `.expert` session when another dot-command runs.
+    p.expert = None;
     parse_dot_cmd_args(z_line, p);
     let n_arg = p.dot.n_arg;
     if n_arg == 0 {
@@ -4729,7 +4731,50 @@ fn meta_command_body(
             };
         }
     } else if c == b'e' && pfx(a0, "expert") {
-        return unsupported(p, "expert");
+        // shell.c.in:11535-11548 & 4233-4287 (`expertDotCommand`)
+        if p.b_safe_mode {
+            ceprintln!("Cannot run experimental commands such as \"{a0}\" in safe mode");
+            return 1;
+        }
+        if !p.open_db(false) {
+            return 1;
+        }
+        let mut verbose = false;
+        let mut i_sample: i32 = 0;
+        let mut i = 1usize;
+        while i < n_arg {
+            let mut z = az[i].as_str();
+            if z.starts_with("--") {
+                z = &z[1..];
+            }
+            if z.len() >= 2 && "-verbose".starts_with(z) {
+                verbose = true;
+            } else if z.len() >= 2 && "-sample".starts_with(z) {
+                if i + 1 == n_arg {
+                    ceprintln!("option requires an argument: {z}");
+                    return 0;
+                }
+                i += 1;
+                i_sample = integer_value(&az[i]) as i32;
+                if !(0..=100).contains(&i_sample) {
+                    ceprintln!("value out of range: {}", az[i]);
+                    return 0;
+                }
+            } else {
+                ceprintln!("unknown option: {z}");
+                return 0;
+            }
+            i += 1;
+        }
+        match sqliters::core::misc_ext::expert::SqliteExpert::new(p.db()) {
+            Ok(mut expert) => {
+                expert.config_sample(i_sample);
+                p.expert = Some(crate::ExpertInfo { expert, verbose });
+            }
+            Err(err) => {
+                ceprintln!("sqlite3_expert_new: {err}");
+            }
+        }
     } else if c == b'f' && pfx(a0, "filectrl") {
         return dot_cmd_filectrl(p);
     } else if c == b'f' && pfx(a0, "fullschema") {
@@ -5866,6 +5911,7 @@ fn dbconfig_access(p: &mut ShellState, ii: usize, set: Option<i32>) -> i32 {
         }
         "enable_trigger" => i32::from(p.db().db_config_enable_trigger(b)),
         "enable_qpsg" => i32::from(p.db().db_config_enable_qpsg(b)),
+        "trigger_eqp" => i32::from(p.db().db_config_trigger_eqp(b)),
         "enable_view" => i32::from(p.db().db_config_enable_view(b)),
         "trusted_schema" => {
             if let Some(v) = b {

@@ -332,10 +332,12 @@ impl YyParser {
             1 => p.explain = 2,  // explain ::= EXPLAIN QUERY PLAN
             2 => {
                 // cmdx ::= cmd
-                // (sqlite3FinishCoding(): while the schema is loaded there is no program:
-                // "if( db->init.busy ){ pParse->rc = SQLITE_DONE; return; }")
+                // (sqlite3FinishCoding(), build.c:161,172: while the schema is loaded there is
+                // no program: "if( db->init.busy ){ pParse->rc = SQLITE_DONE; return; }")
                 if !p.db.init_busy {
                     sqlite3_finish_coding(p)
+                } else if p.n_err == 0 {
+                    p.rc = SQLITE_DONE;
                 }
             }
             3 => {

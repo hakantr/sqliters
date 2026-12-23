@@ -103,6 +103,8 @@ enum HostCmdTarget {
     Superlock(u64),
     /// An object command of test_intck.c's sqlite3_intck.
     Intck(u64),
+    /// An object command (`sqlite3expertN`) of ext/expert/test_expert.c's sqlite3_expert_new.
+    Expert(u64),
     /// An object command (`sqlite_recoverN`) of test_recover.c's sqlite3_recover_init[_sql].
     Recover(u64),
     /// A session object command (`sqlite3session CMD DB DBNAME`, test_session.c).
@@ -571,6 +573,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_pmasz", "sqlite3_config_pmasz"),
     ("sqlite3_config_cis", "sqlite3_config_cis"),
     ("sqlite3_intck", "sqlite3_intck"),
+    ("sqlite3_expert_new", "sqlite3_expert_new"),
     ("sqlite3session", "session_cmd"),
     ("sqlite3changeset_start", "session_cmd"),
     ("sqlite3session_foreach", "session_cmd"),
@@ -1800,6 +1803,7 @@ pub struct SqliteTestHost {
     /// sqlite3demo_superlock: the connection holding each superlock, and whether it is WAL.
     superlocks: HashMap<u64, (Connection, bool)>,
     intcks: HashMap<u64, (sqliters_core::misc_ext::intck::Intck, Arc<Connection>)>,
+    experts: HashMap<u64, sqliters_core::misc_ext::expert::SqliteExpert>,
     /// `TestRecover`: `None` while the handle runs (its SQL callback is being called).
     recovers: HashMap<u64, Option<TestRecover>>,
     /// test3.c `btree_open` handles and `btree_cursor` cursors (`_btreeN`, `_btcursorN`).
@@ -2246,6 +2250,7 @@ impl SqliteTestHost {
             backups: HashMap::new(),
             superlocks: HashMap::new(),
             intcks: HashMap::new(),
+            experts: HashMap::new(),
             recovers: HashMap::new(),
             test_btrees: HashMap::new(),
             test_btree_cursors: HashMap::new(),
@@ -2617,6 +2622,9 @@ pub(crate) fn delete_host_cmd_if_exists(host: &SharedHost, interp: &mut TclInter
                 ck.close(&conn);
             }
         }
+        Some(HostCmdTarget::Expert(id)) => {
+            host.borrow_mut().experts.remove(&id);
+        }
         _ => {}
     }
 }
@@ -2686,6 +2694,9 @@ pub(crate) fn rename_or_delete_host_cmd(
                 if let Some((ck, conn)) = ck {
                     ck.close(&conn);
                 }
+            }
+            HostCmdTarget::Expert(id) => {
+                host.borrow_mut().experts.remove(&id);
             }
             // (the command has no delete proc: the handle stays)
             HostCmdTarget::Recover(_) => {}
@@ -3431,6 +3442,7 @@ pub fn invoke_host_cmd(
             Some(dispatch_backup_method(host, interp, cmd, backup_id, args))
         }
         HostCmdTarget::Intck(id) => Some(dispatch_intck_method(host, cmd, id, args)),
+        HostCmdTarget::Expert(id) => Some(dispatch_expert_method(host, interp, cmd, id, args)),
         HostCmdTarget::Recover(id) => Some(dispatch_recover_method(host, interp, cmd, id, args)),
         HostCmdTarget::Session(id) => Some(crate::session_cmds::session_method(host, interp, cmd, id, args)),
         HostCmdTarget::SessionIter(id) => Some(crate::session_cmds::iter_method(host, interp, cmd, id, args)),
@@ -3970,6 +3982,7 @@ fn dispatch_host_builtin(
         }
         "sorter_test_sort4_helper" => cmd_sorter_test_sort4_helper(host, args),
         "sqlite3_intck" => cmd_sqlite3_intck(host, args),
+        "sqlite3_expert_new" => cmd_sqlite3_expert_new(host, interp, args),
         "session_cmd" => crate::session_cmds::dispatch_builtin(host, interp, invoked_name, args),
         "sqlite3_recover_init" | "sqlite3_recover_init_sql" => cmd_sqlite3_recover_init(host, invoked_name, args),
         "sqlite3_dbdata_init" => cmd_sqlite3_dbdata_init(host, invoked_name, args),
@@ -9067,6 +9080,156 @@ fn cmd_sqlite3_intck(host: &SharedHost, args: &[String]) -> TclResult<String> {
     Ok(name)
 }
 
+/// ext/expert/test_expert.c `test_sqlite3_expert_new`: `sqlite3_expert_new DB`.
+fn cmd_sqlite3_expert_new(
+    host: &SharedHost,
+    interp: &mut TclInterp<'_>,
+    args: &[String],
+) -> TclResult<String> {
+    let [db] = args else {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_expert_new DB\"".to_owned(),
+        ));
+    };
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)
+        .map_err(|_| TclControl::Error(format!("no such handle: {db}")))?;
+    let _interp_guard = enter_interp_scope(interp);
+    let expert = sqliters_core::misc_ext::expert::SqliteExpert::new(&conn)
+        .map_err(TclControl::Error)?;
+    let mut h = host.borrow_mut();
+    let mut i_cmd = 1u64;
+    let name = loop {
+        let n = format!("sqlite3expert{i_cmd}");
+        i_cmd += 1;
+        if !h.cmd_table.contains_key(&n) {
+            break n;
+        }
+    };
+    let id = h.next_backup_id;
+    h.next_backup_id += 1;
+    h.experts.insert(id, expert);
+    h.cmd_table.insert(name.clone(), HostCmdTarget::Expert(id));
+    Ok(name)
+}
+
+/// ext/expert/test_expert.c `testExpertCmd`: subcommands `sql`, `analyze`, `count`, `report`,
+/// `destroy` (plus optional `config`).
+fn dispatch_expert_method(
+    host: &SharedHost,
+    interp: &mut TclInterp<'_>,
+    cmd: &str,
+    id: u64,
+    args: &[String],
+) -> TclResult<String> {
+    use sqliters_core::misc_ext::expert::{
+        EXPERT_REPORT_CANDIDATES, EXPERT_REPORT_INDEXES, EXPERT_REPORT_PLAN, EXPERT_REPORT_SQL,
+    };
+    let Some(sub_raw) = args.first() else {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{cmd} SUBCOMMAND ...\""
+        )));
+    };
+    const SUBS: &[(&str, usize, &str)] = &[
+        ("sql", 1, "TABLE"),
+        ("analyze", 0, ""),
+        ("count", 0, ""),
+        ("report", 2, "STMT EREPORT"),
+        ("destroy", 0, ""),
+        ("config", 2, "OP VAL"),
+    ];
+    let matches: Vec<usize> = SUBS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (name, _, _))| name.starts_with(sub_raw.as_str()).then_some(i))
+        .collect();
+    let exact = SUBS.iter().position(|(name, _, _)| *name == sub_raw.as_str());
+    let i_sub = match exact {
+        Some(i) => i,
+        None if matches.len() == 1 => matches[0],
+        _ => {
+            return Err(TclControl::Error(format!(
+                "bad sub-command \"{sub_raw}\": must be sql, analyze, count, report, or destroy"
+            )));
+        }
+    };
+    let (sub_name, n_arg, usage) = SUBS[i_sub];
+    if args.len() != 1 + n_arg {
+        let tail = if usage.is_empty() {
+            String::new()
+        } else {
+            format!(" {usage}")
+        };
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{cmd} {sub_name}{tail}\""
+        )));
+    }
+    if i_sub == 4 {
+        // destroy
+        let mut h = host.borrow_mut();
+        h.cmd_table.remove(cmd);
+        h.experts.remove(&id);
+        return Ok(String::new());
+    }
+    let mut expert = host
+        .borrow_mut()
+        .experts
+        .remove(&id)
+        .ok_or_else(|| TclControl::Error(format!("invalid command name \"{cmd}\"")))?;
+    let _interp_guard = enter_interp_scope(interp);
+    let res = match i_sub {
+        0 => match expert.add_sql(&args[1]) {
+            Ok(()) => Ok(String::new()),
+            Err((_, msg)) => Err(TclControl::Error(msg)),
+        },
+        1 => match expert.analyze() {
+            Ok(()) => Ok(String::new()),
+            Err((code, msg)) => Err(TclControl::Error(
+                msg.unwrap_or_else(|| sqlite_err_name(code as i32).to_owned()),
+            )),
+        },
+        2 => Ok(expert.count().to_string()),
+        3 => {
+            let i_stmt = parse_tcl_int(args[1].trim()).ok_or_else(|| {
+                TclControl::Error(format!("expected integer but got \"{}\"", args[1]))
+            })? as i32;
+            const REPORTS: &[(&str, i32)] = &[
+                ("sql", EXPERT_REPORT_SQL),
+                ("indexes", EXPERT_REPORT_INDEXES),
+                ("plan", EXPERT_REPORT_PLAN),
+                ("candidates", EXPERT_REPORT_CANDIDATES),
+            ];
+            let r_raw = args[2].as_str();
+            let r_exact = REPORTS.iter().position(|(n, _)| *n == r_raw);
+            let r_pfx: Vec<usize> = REPORTS
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (n, _))| n.starts_with(r_raw).then_some(i))
+                .collect();
+            let e_rep = match r_exact {
+                Some(i) => REPORTS[i].1,
+                None if r_pfx.len() == 1 => REPORTS[r_pfx[0]].1,
+                _ => {
+                    host.borrow_mut().experts.insert(id, expert);
+                    return Err(TclControl::Error(format!(
+                        "bad report \"{r_raw}\": must be sql, indexes, plan, or candidates"
+                    )));
+                }
+            };
+            Ok(expert.report(i_stmt, e_rep).unwrap_or("").to_owned())
+        }
+        5 => {
+            let val = parse_tcl_int(args[2].trim()).ok_or_else(|| {
+                TclControl::Error(format!("expected integer but got \"{}\"", args[2]))
+            })? as i32;
+            expert.config_sample(val);
+            Ok(String::new())
+        }
+        _ => unreachable!(),
+    };
+    host.borrow_mut().experts.insert(id, expert);
+    res
+}
+
 /// test_recover.c `TestRecover`
 struct TestRecover {
     p: sqliters_core::misc_ext::recover::Recover,
@@ -9935,6 +10098,19 @@ fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
             None => None,
         };
         return Ok(i32::from(conn.db_config_enable_qpsg(set)).to_string());
+    }
+    if opt == "TRIGGER_EQP" {
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+        let set = match args.get(2) {
+            Some(v) => {
+                let v = parse_tcl_int(v.trim()).ok_or_else(|| {
+                    TclControl::Error(format!("expected integer but got \"{v}\""))
+                })?;
+                (v >= 0).then_some(v > 0)
+            }
+            None => None,
+        };
+        return Ok(i32::from(conn.db_config_trigger_eqp(set)).to_string());
     }
     if opt == "ENABLE_FTS3_TOKENIZER" || opt == "FTS3_TOKENIZER" {
         let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
