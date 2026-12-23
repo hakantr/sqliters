@@ -1544,9 +1544,27 @@ impl BtShared {
             let i_idx = usize::from(cur.ai[cur.i_page - 1]);
             self.pager.write_page(parent)?;
             let page_ovfl = cur.take_ovfl(cur.i_page);
+            let page_size = self.pager.page_size() as usize;
             let par_ncell = {
                 let d = self.pager.read_page(parent)?;
-                get2(d, hdr_of(parent) + 3)
+                let (pkind, par_ncell, _) = page_state(d, parent, usable)?;
+                if cur.ovfl_n(cur.i_page - 1) == 0 {
+                    // balance (btree.c:9271-9289; trunk 2148d75): make sure cell iIdx of the
+                    // parent still points to pPage before calling balance_nonroot().
+                    if i_idx > par_ncell {
+                        return Err(corrupt("parent cell index out of range in balance"));
+                    }
+                    let hdr = hdr_of(parent);
+                    let p_child = if i_idx == par_ncell {
+                        hdr + 8
+                    } else {
+                        get2(d, hdr + 8 + pkind.child_ptr + 2 * i_idx) & (page_size - 1)
+                    };
+                    if p_child + 4 > usable || get4(d, p_child) != pgno {
+                        return Err(corrupt("parent cell does not point to child in balance"));
+                    }
+                }
+                par_ncell
             };
             let par_out = if kind.int_key_leaf
                 && page_ovfl.n == 1
