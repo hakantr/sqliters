@@ -207,6 +207,14 @@ pub struct Mem {
     pub(crate) budget: sqliters_types::membudget::MemGuard,
 }
 
+impl Mem {
+    /// Bytes currently charged to `SQLITE_STATUS_MEMORY_USED` by this `Mem`'s dynamic buffer.
+    #[inline]
+    pub fn budgeted_bytes(&self) -> usize {
+        self.budget.tracked_bytes()
+    }
+}
+
 impl Clone for Mem {
     fn clone(&self) -> Self {
         // The copied `z` buffer has its own storage. Only a move transfers the destructor.

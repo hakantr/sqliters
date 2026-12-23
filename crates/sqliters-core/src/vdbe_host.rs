@@ -1177,7 +1177,7 @@ impl VdbeHost for MachineHost<'_> {
 
     fn sync_running_stmt_status(&mut self, a_counter: &[u32; 9], mem_used: usize) {
         if let Some(hid) = self.inner.running_stmt_hid {
-            self.inner.update_live_stmt_counters(hid, a_counter, mem_used, true);
+            self.inner.update_live_stmt_counters(hid, a_counter, mem_used, None, true);
         }
     }
 
@@ -2018,7 +2018,7 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn sync_running_stmt_status(&mut self, a_counter: &[u32; 9], mem_used: usize) {
         if let Some(hid) = self.ctx.inner.running_stmt_hid {
-            self.ctx.inner.update_live_stmt_counters(hid, a_counter, mem_used, true);
+            self.ctx.inner.update_live_stmt_counters(hid, a_counter, mem_used, None, true);
         }
     }
 

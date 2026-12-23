@@ -1734,8 +1734,9 @@ pub(crate) struct ConnectionInner {
     pub(crate) next_handle_id: u64,
     pub(crate) open_handles: BTreeMap<HandleId, HandleKind>,
     /// Live prepared statement metadata in creation order (`sqlite3_next_stmt` iterates in reverse,
-    /// newest first, matching `db->pVdbe` prepend in `vdbeaux.c:83`), backing `sqlite_stmt`.
-    pub(crate) live_stmts: Vec<(HandleId, sqliters_types::StmtVtabRow)>,
+    /// newest first, matching `db->pVdbe` prepend in `vdbeaux.c:83`), backing `sqlite_stmt` and
+    /// `SQLITE_DBSTATUS_STMT_USED` (3rd tuple element: exact tracked `MemGuard` bytes).
+    pub(crate) live_stmts: Vec<(HandleId, sqliters_types::StmtVtabRow, usize)>,
     /// Currently executing statement handle inside `vdbe_host::step` (for live `sqlite_stmt` sync).
     pub(crate) running_stmt_hid: Option<HandleId>,
     pub(crate) activity: ActivityTracker,
@@ -2920,13 +2921,24 @@ impl ConnectionInner {
         id
     }
 
-    pub(crate) fn register_live_stmt(&mut self, id: HandleId, row: sqliters_types::StmtVtabRow) {
-        self.live_stmts.push((id, row));
+    pub(crate) fn register_live_stmt(
+        &mut self,
+        id: HandleId,
+        row: sqliters_types::StmtVtabRow,
+        budget_bytes: usize,
+    ) {
+        self.live_stmts.push((id, row, budget_bytes));
     }
 
-    pub(crate) fn update_live_stmt(&mut self, id: HandleId, row: sqliters_types::StmtVtabRow) {
-        if let Some((_, slot)) = self.live_stmts.iter_mut().find(|(hid, _)| *hid == id) {
+    pub(crate) fn update_live_stmt(
+        &mut self,
+        id: HandleId,
+        row: sqliters_types::StmtVtabRow,
+        budget_bytes: usize,
+    ) {
+        if let Some((_, slot, bytes)) = self.live_stmts.iter_mut().find(|(hid, _, _)| *hid == id) {
             *slot = row;
+            *bytes = budget_bytes;
         }
     }
 
@@ -2935,9 +2947,10 @@ impl ConnectionInner {
         id: HandleId,
         a_counter: &[u32; 9],
         mem_used: usize,
+        budget_bytes: Option<usize>,
         busy: bool,
     ) {
-        if let Some((_, slot)) = self.live_stmts.iter_mut().find(|(hid, _)| *hid == id) {
+        if let Some((_, slot, bytes)) = self.live_stmts.iter_mut().find(|(hid, _, _)| *hid == id) {
             slot.busy = i32::from(busy);
             slot.nscan = a_counter[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_FULLSCAN_STEP] as i32;
             slot.nsort = a_counter[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_SORT] as i32;
@@ -2949,16 +2962,19 @@ impl ConnectionInner {
             }
             slot.run = a_counter[sqliters_vdbe::vdbe::SQLITE_STMTSTATUS_RUN] as i32;
             slot.mem = i32::try_from(mem_used).unwrap_or(i32::MAX);
+            if let Some(b) = budget_bytes {
+                *bytes = b;
+            }
         }
     }
 
     pub(crate) fn remove_live_stmt(&mut self, id: HandleId) {
-        self.live_stmts.retain(|(hid, _)| *hid != id);
+        self.live_stmts.retain(|(hid, _, _)| *hid != id);
     }
 
     /// `sqlite3_next_stmt` order (newest prepared statement first, `vdbeaux.c:83`).
     pub(crate) fn stmt_vtab_rows(&self) -> Vec<sqliters_types::StmtVtabRow> {
-        self.live_stmts.iter().rev().map(|(_, row)| row.clone()).collect()
+        self.live_stmts.iter().rev().map(|(_, row, _)| row.clone()).collect()
     }
 
     pub(crate) fn take_simulated_cleanup_error(&mut self) -> Option<SqliteError> {
@@ -6216,10 +6232,17 @@ impl Connection {
         }
     }
 
+    /// `db->flags & SQLITE_NullCallback` (`PRAGMA empty_result_callbacks`), read without running
+    /// SQL or allocating memory (matching C `sqlite3_exec` / `sqlite3_get_table`, `table.c:130`).
+    pub fn empty_result_callbacks(&self) -> bool {
+        self.shared.enter().is_ok_and(|s| {
+            (s.inner().db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_NullCallback)
+                != 0
+        })
+    }
+
     /// `sqlite3_db_status64(db, op, &cur, &hiwtr, resetFlag)` (status.c): `(current,
-    /// highwater)` for a SQLITE_DBSTATUS_* verb, or SQLITE_ERROR for an unknown one. The
-    /// engine has no lookaside allocator and does not measure schema or statement heap
-    /// memory, so those verbs report zero.
+    /// highwater)` for a SQLITE_DBSTATUS_* verb, or SQLITE_ERROR for an unknown one.
     pub fn db_status64(&self, op: i32, reset: bool) -> Result<(i64, i64)> {
         const LOOKASIDE_USED: i32 = 0;
         const CACHE_USED: i32 = 1;
@@ -6236,7 +6259,19 @@ impl Connection {
         const TEMPBUF_SPILL: i32 = 13;
         const RECURSION: i32 = 14;
         match op {
-            LOOKASIDE_USED | SCHEMA_USED | STMT_USED | LOOKASIDE_HIT..=LOOKASIDE_MISS_FULL => Ok((0, 0)),
+            LOOKASIDE_USED | SCHEMA_USED | LOOKASIDE_HIT..=LOOKASIDE_MISS_FULL => Ok((0, 0)),
+            STMT_USED => {
+                // status.c:299-307 (`SQLITE_DBSTATUS_STMT_USED`): sum of budgeted heap bytes held
+                // by all live prepared statements on this connection; highwater is always 0.
+                let session = self.shared.enter()?;
+                let used: usize = session
+                    .inner()
+                    .live_stmts
+                    .iter()
+                    .map(|(_, _, bytes)| *bytes)
+                    .sum();
+                Ok((used as i64, 0))
+            }
             RECURSION => Ok(self.shared.recursion.db_status(reset)),
             CACHE_USED | CACHE_USED_SHARED => {
                 let session = self.shared.enter()?;
@@ -11615,8 +11650,21 @@ impl Statement {
             c_vacuum,
             c_nolock_program,
         };
-        inner.register_live_stmt(hid, stmt.live_stmt_row());
+        inner.register_live_stmt(hid, stmt.live_stmt_row(), stmt.budgeted_mem_used());
         Ok(stmt)
+    }
+
+    /// Exact tracked `MemGuard` bytes currently owned by this statement (`SQLITE_DBSTATUS_STMT_USED`).
+    fn budgeted_mem_used(&self) -> usize {
+        let prog = self._program_mem_guard.tracked_bytes();
+        let vm = match &self.lifecycle {
+            StatementLifecycle::Running(RunningExec::Machine { vm, .. }) => vm.budgeted_bytes(),
+            StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) => {
+                state.vm.budgeted_bytes()
+            }
+            _ => self.c_machine_vm.as_ref().map_or(0, |vm| vm.budgeted_bytes()),
+        };
+        prog + vm
     }
 
     fn live_stmt_row(&self) -> sqliters_types::StmtVtabRow {
@@ -11665,13 +11713,14 @@ impl Statement {
 
     fn sync_live_stmt(&self, inner: &mut ConnectionInner) {
         if let Some(hid) = self.handle_id {
+            let budget = self.budgeted_mem_used();
             if let StatementLifecycle::Running(RunningExec::Machine { vm, .. }) = &self.lifecycle {
                 // Fast in-place update while stepping rows: avoids cloning `raw_sql` and
                 // rebuilding the full `StmtVtabRow` on every `SQLITE_ROW`.
-                inner.update_live_stmt_counters(hid, &vm.a_counter, vm.memory_used(), true);
+                inner.update_live_stmt_counters(hid, &vm.a_counter, vm.memory_used(), Some(budget), true);
                 return;
             }
-            inner.update_live_stmt(hid, self.live_stmt_row());
+            inner.update_live_stmt(hid, self.live_stmt_row(), budget);
         }
     }
 
