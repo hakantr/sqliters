@@ -426,6 +426,36 @@ fn reverse_unordered_selects_spares_order_by_required_subqueries() {
 /// a080e2a, vdbemem.c sqlite3VdbeMemCast(): CAST() clears MEM_FromBind even when its operand is
 /// a bound parameter (misc007.sql 1800-1820).
 #[test]
+fn cast_clears_from_bind_for_scalar_udf() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_scalar_function("is_frombind", 1, sqliters::FunctionFlags::NONE, |args| {
+        Ok(sqliters::RuntimeValue::plain(Value::Integer(i64::from(args[0].is_from_bind()))))
+    })
+    .unwrap();
+
+    let q = conn
+        .query(
+            "SELECT is_frombind(?1), is_frombind(?1 || ''), is_frombind(CAST(?1 AS TEXT)), is_frombind(CAST(?1 AS BLOB))",
+            &[Value::Text("simple".into())],
+        )
+        .unwrap();
+    assert_eq!(
+        q.rows[0].values(),
+        &[Value::Integer(1), Value::Integer(0), Value::Integer(0), Value::Integer(0)]
+    );
+
+    let q = conn
+        .query(
+            "SELECT is_frombind(?1), is_frombind(CAST(?1 AS BLOB))",
+            &[Value::Blob(b"simple".to_vec())],
+        )
+        .unwrap();
+    assert_eq!(q.rows[0].values(), &[Value::Integer(1), Value::Integer(0)]);
+}
+
+/// a080e2a, vdbemem.c sqlite3VdbeMemCast(): CAST() clears MEM_FromBind for fts3_tokenizer().
+#[cfg(feature = "fts3")]
+#[test]
 fn cast_clears_from_bind_for_fts3_tokenizer() {
     let conn = Connection::open_in_memory().unwrap();
     let q = conn
