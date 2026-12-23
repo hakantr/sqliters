@@ -404,7 +404,9 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_exec", "sqlite3_exec"),
     ("sqlite3_exec_nr", "sqlite3_exec_nr"),
     ("sqlite3_memdebug_vfs_oom_test", "sqlite3_memdebug_vfs_oom_test"),
-    ("clock_seconds", "clock_seconds"),
+    // test_thread.c:643: main testfixture registers "clock_second" (not "clock_seconds");
+    // spawned sqlthread workers register "clock_seconds" (test_thread.c:119).
+    ("clock_second", "clock_seconds"),
     ("clock_milliseconds", "clock_milliseconds"),
     ("sqlite3_vfs_list", "sqlite3_vfs_list"),
     ("sqlite3_multiplex_initialize", "sqlite3_multiplex_initialize"),
@@ -2139,6 +2141,13 @@ impl SqliteTestHost {
         let mut cmd_table = HashMap::with_capacity(DEFAULT_HOST_BUILTINS.len() + 4);
         for &(name, target) in DEFAULT_HOST_BUILTINS {
             cmd_table.insert(name.to_string(), HostCmdTarget::Builtin(target));
+        }
+        if !seed_vfs {
+            // test_thread.c:119: sqlthread worker interpreters register "clock_seconds".
+            cmd_table.insert(
+                "clock_seconds".to_string(),
+                HostCmdTarget::Builtin("clock_seconds"),
+            );
         }
 
         // (sqlite3GlobalConfig is per process in C: each test file starts with the default)
