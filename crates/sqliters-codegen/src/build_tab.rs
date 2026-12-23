@@ -2190,6 +2190,13 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         if p.init_check.is_some() {
             corrupt_schema(p, row, None);
         } else {
+            if p.init_load_err.is_none() {
+                let saved = p.init_check.replace(InitCheck { m_init_flags: 0, mx_page: 0, rc: SQLITE_OK, err: None });
+                corrupt_schema(p, row, None);
+                let ck = p.init_check.take().expect("set above");
+                p.init_check = saved;
+                p.init_load_err = Some((ck.rc, ck.err));
+            }
             p.a_schema[i_db].bad.insert(row.name.to_ascii_lowercase(), "schema row without a root page");
         }
         return;
@@ -2306,10 +2313,17 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         }
         p.init_i_db = p.db.init_i_db; // prepare.c:157 saved_iDb
     } else if row.name_null || row.sql.as_deref().is_some_and(|s| !s.is_empty()) {
-        // "argv[1]==0 || (argv[4]!=0 && argv[4][0]!=0)": corruptSchema(pData, argv, 0)
+        // "argv[1]==0 || (argv[4]!=0 && argv[4][0]!=0)": corruptSchema(pData, argv, 0) (prepare.c:172)
         if p.init_check.is_some() {
             corrupt_schema(p, row, None);
             return;
+        }
+        if p.init_load_err.is_none() {
+            let saved = p.init_check.replace(InitCheck { m_init_flags: 0, mx_page: 0, rc: SQLITE_OK, err: None });
+            corrupt_schema(p, row, None);
+            let ck = p.init_check.take().expect("set above");
+            p.init_check = saved;
+            p.init_load_err = Some((ck.rc, ck.err));
         }
         p.a_schema[i_db].bad.insert(row.name.to_ascii_lowercase(), "schema row that is not a CREATE statement");
     } else {

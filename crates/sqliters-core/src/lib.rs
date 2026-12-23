@@ -11166,8 +11166,15 @@ impl Statement {
                 inner.db_set.c_mark_stat_dirty(i_db);
             }
         }
+        // (the statement's one prepare failed while it initialised the schema: its error is the
+        // result, check_c_prepare_error reports it; a second load here would run after
+        // DBFLAG_EncodingFixed was set by the first one's callback, prepare.c:327-345)
+        let c_prepare_failed = select_schema_use
+            .as_ref()
+            .is_some_and(|u| matches!(&*u.prepared.borrow(), Some(sqliters_codegen::PrepareResult::Error { .. })));
+        let c_schema_loaded = select_schema_use.as_ref().is_some_and(|u| u.schema_loaded);
         let c_reads_schema = needs_schema;
-        let c_first_load = c_reads_schema && c_unloaded;
+        let c_first_load = c_reads_schema && c_unloaded && (!c_prepare_failed || c_schema_loaded);
         if c_reads_schema {
             // sqlite3Pragma opens an explicitly named TEMP Btree before
             // sqlite3ReadSchema initializes the TEMP schema's cache setting.
@@ -11178,7 +11185,11 @@ impl Statement {
                 let encoding = inner.effective_encoding();
                 inner.db_set.ensure_temp_open(encoding, inner.writable_schema)?;
             }
-            inner.db_set.c_mark_schemas_loaded();
+            // prepare.c:432-445, 513-520: DB_SchemaLoaded is set only when sqlite3Init()
+            // succeeded, not when the schema load itself failed (e.g. SQLITE_CORRUPT).
+            if !c_prepare_failed || c_schema_loaded {
+                inner.db_set.c_mark_schemas_loaded();
+            }
         }
         if !inner.db_set.is_temp_open()
             && let Some(ref st) = stmt_opt
@@ -11190,12 +11201,6 @@ impl Statement {
         if needs_schema {
             inner.refresh_open_tx_schemas()?;
         }
-        // (the statement's one prepare failed while it initialised the schema: its error is the
-        // result, check_c_prepare_error reports it; a second load here would run after
-        // DBFLAG_EncodingFixed was set by the first one's callback, prepare.c:327-345)
-        let c_prepare_failed = select_schema_use
-            .as_ref()
-            .is_some_and(|u| matches!(&*u.prepared.borrow(), Some(sqliters_codegen::PrepareResult::Error { .. })));
         if needs_schema && !c_prepare_failed && c_unloaded_bt
         {
             let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
