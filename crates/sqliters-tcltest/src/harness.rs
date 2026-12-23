@@ -2119,6 +2119,8 @@ impl SqliteTestHost {
         sqliters_core::set_dbpage_vtab_enabled(true);
         // ... and SQLITE_ENABLE_STMTVTAB (ext/misc/stmt.c).
         sqliters_types::set_stmtvtab_option(true);
+        // ... and the remaining C testfixture compile_options (main.mk TESTFIXTURE_FLAGS / ctime.c).
+        sqliters_types::set_testfixture_options(true);
         // ... and with SQLITE_ENABLE_FTS3 and SQLITE_ENABLE_FTS4 (no PARENTHESIS, no TOKENIZER).
         sqliters_types::set_fts3_options(true, false, false, true);
         sqliters_types::set_ext_options(true, true, true, true);
