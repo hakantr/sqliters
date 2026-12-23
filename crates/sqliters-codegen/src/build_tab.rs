@@ -2001,6 +2001,7 @@ pub fn sqlite3_init_row_error(sql: &str, ty: &str, name: &str, tbl_name: &str) -
 /// statement being compiled are untouched. Returns false if the text does not parse.
 fn init_parse(p: &mut Parse, text: &str) -> bool {
     let saved_sql = std::mem::replace(&mut p.z_sql, text.to_owned());
+    let saved_sql_raw = p.z_sql_raw.take();
     let saved_tail = p.z_tail;
     let saved_last = p.s_last_token;
     let saved_rc = p.rc;
@@ -2068,6 +2069,7 @@ fn init_parse(p: &mut Parse, text: &str) -> bool {
     p.p_new_trigger = saved_new_trigger_flag;
     p.a_nc.truncate(saved_nc);
     p.z_sql = saved_sql;
+    p.z_sql_raw = saved_sql_raw;
     p.z_tail = saved_tail;
     p.s_last_token = saved_last;
     p.rc = saved_rc;
@@ -2095,6 +2097,7 @@ fn init_parse(p: &mut Parse, text: &str) -> bool {
 /// table the statement built (`sParse.pNewTable`), or None if the parse failed.
 pub fn declare_vtab_parse(p: &mut Parse, text: &str) -> Option<TableId> {
     let saved_sql = std::mem::replace(&mut p.z_sql, text.to_owned());
+    let saved_sql_raw = p.z_sql_raw.take();
     let saved_tail = p.z_tail;
     let saved_last = p.s_last_token;
     let saved_rc = p.rc;
@@ -2141,6 +2144,7 @@ pub fn declare_vtab_parse(p: &mut Parse, text: &str) -> Option<TableId> {
     p.p_new_table = saved_new;
     p.a_nc.truncate(saved_nc);
     p.z_sql = saved_sql;
+    p.z_sql_raw = saved_sql_raw;
     p.z_tail = saved_tail;
     p.s_last_token = saved_last;
     p.rc = saved_rc;

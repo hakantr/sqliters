@@ -1860,7 +1860,10 @@ fn c_prepare_impl(
             return (r, 0, host.schema_loaded.get(), host.schema_read.get());
         }
     }
-    let (mut r, tail) = sqliters_codegen::prepare_tail(db, sql);
+    let (mut r, tail) = match current_raw_sql_bytes_for(sql) {
+        Some(raw) => sqliters_codegen::prepare_tail_bytes(db, &raw),
+        None => sqliters_codegen::prepare_tail(db, sql),
+    };
     // prepare.c:104 "db->mDbFlags |= DBFLAG_EncodingFixed", the first thing the callback of the
     // first schema row does, a load that fails later included (a read-only prepare reports
     // nothing: the real prepare of the statement runs the load again)
@@ -1876,6 +1879,31 @@ fn c_prepare_impl(
     (r, tail, host.schema_loaded.get(), host.schema_read.get())
 }
 
+
+thread_local! {
+    /// Raw SQL bytes for the current `prepare_bytes` call when the SQL contains invalid UTF-8.
+    /// `sql` passed alongside it is the 1:1 byte-aligned UTF-8 mirror (`align_utf8_bytes`).
+    static RAW_SQL_BYTES: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn with_raw_sql_bytes<R>(raw: &[u8], f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Vec<u8>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RAW_SQL_BYTES.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = RAW_SQL_BYTES.with(|cell| cell.borrow_mut().replace(raw.to_vec()));
+    let _reset = Reset(prev);
+    f()
+}
+
+pub(crate) fn current_raw_sql_bytes_for(sql: &str) -> Option<Vec<u8>> {
+    RAW_SQL_BYTES.with(|cell| {
+        let guard = cell.borrow();
+        guard.as_ref().filter(|b| b.len() == sql.len()).cloned()
+    })
+}
 
 /// Runs `f` on the code generator's view of the connection (C's `sqlite3 *db` with its
 /// `Parse`-less callers: `sqlite3_blob_open()` builds a `Parse` of its own, vdbeblob.c:156).

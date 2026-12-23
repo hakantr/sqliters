@@ -7914,12 +7914,9 @@ impl Vdbe {
                         out.enc = encoding as u8;
                     }
                     if out.flags & MEM_STR != 0 && out.enc != encoding as u8 {
-                        if let Value::Text(text) = out.to_value() {
-                            out.z.clear();
-                            encoding.encode_into(&text, &mut out.z);
-                            out.enc = encoding as u8;
-                            out.owned_text = None;
-                        }
+                        // vdbe.c OP_Function: `sqlite3VdbeChangeEncoding(pOut, encoding)`
+                        // preserves lone UTF-16 surrogates via `utf.c` (`tkt-3fe897352e`).
+                        out.change_encoding(encoding as u8);
                     }
                     if out.too_big(limit_length) {
                         return Err(too_big());

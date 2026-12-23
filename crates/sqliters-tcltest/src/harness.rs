@@ -4599,8 +4599,11 @@ fn dispatch_host_builtin(
             if let Some(nul) = sql.iter().position(|&b| b == 0) {
                 sql.truncate(nul);
             }
-            let sql = String::from_utf8_lossy(&sql).into_owned();
-            match run_sql_exec_with_headers(host, interp, db_id, &sql) {
+            let res = match std::str::from_utf8(&sql) {
+                Ok(s) => run_sql_exec_with_headers(host, interp, db_id, s),
+                Err(_) => run_sql_exec_bytes_with_headers(host, interp, db_id, &sql),
+            };
+            match res {
                 Ok(flat) => Ok(format_list(&["0".to_string(), format_list(&flat)])),
                 Err(e) => {
                     // (sqlite3_exec()'s return code is the connection's error code under errMask)
@@ -7718,6 +7721,75 @@ fn run_sql_exec_with_headers(
     r
 }
 
+/// Raw-byte `sqlite3_exec` path for SQL containing invalid UTF-8 (e.g. `badutf.test`,
+/// `badutf2.test`): preserves the exact SQL bytes through `Connection::prepare_bytes`.
+fn run_sql_exec_bytes_with_headers(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    db_id: DbId,
+    sql: &[u8],
+) -> TclResult<Vec<String>> {
+    host.borrow_mut().clear_db_error(db_id);
+    let mut rem = sql;
+    let mut flat_out = Vec::new();
+    let mut headed = false;
+    while !rem.is_empty() {
+        while let Some(&b) = rem.first() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                rem = &rem[1..];
+            } else {
+                break;
+            }
+        }
+        if rem.is_empty() {
+            break;
+        }
+        let (conn, _) = checkout_db_conn(host, db_id)?;
+        let prep_res = {
+            let _interp_guard = enter_interp_scope(interp);
+            conn.prepare_bytes(rem)
+        };
+        drop(conn);
+        let mut stmt = match prep_res {
+            Ok(s) => s,
+            Err(e) => return Err(eval_statement_error(host, db_id, &e)),
+        };
+        let tail_len = stmt.tail().len();
+        let consumed = rem.len().saturating_sub(tail_len);
+        let cols = stmt.column_names().to_vec();
+        loop {
+            match step_in_interp(host, interp, db_id, &mut stmt, None) {
+                Ok(StepResult::Row(row)) => {
+                    if !headed {
+                        headed = true;
+                        flat_out.extend(cols.iter().cloned());
+                    }
+                    for v in row.values() {
+                        flat_out.push(if v.is_null() {
+                            "NULL".to_string()
+                        } else {
+                            value_to_tcl_str(v, "")
+                        });
+                    }
+                }
+                Ok(StepResult::Done) => break,
+                Err(e) => {
+                    let _ = stmt.finalize();
+                    return Err(eval_statement_error(host, db_id, &e));
+                }
+            }
+        }
+        if let Err(e) = stmt.finalize() {
+            return Err(eval_statement_error(host, db_id, &e));
+        }
+        if consumed == 0 {
+            break;
+        }
+        rem = &rem[consumed..];
+    }
+    Ok(flat_out)
+}
+
 thread_local! {
     /// db_eval runs on behalf of test1.c's sqlite3_exec (exec_printf_cb output).
     static EXEC_PRINTF_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -10773,20 +10845,31 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
             Value::real(r)
         }
         "text" => {
-            let raw = &args[2];
-            if let Some(nbyte_str) = args.get(3) {
+            // test1.c:4229 (`test_bind_text`): `Tcl_GetByteArrayFromObj(objv[3], &trueLength)`
+            // maps Latin-1 code points U+0000..U+00FF to raw bytes (preserving invalid UTF-8
+            // sequences like `\x80`, `\xFF`, `\xEF\xBF\xBD` in `badutf2-4.1.*`).
+            let raw_bytes: Vec<u8> = if args[2].chars().all(|c| (c as u32) <= 0xff) {
+                args[2].chars().map(|c| c as u8).collect()
+            } else {
+                args[2].as_bytes().to_vec()
+            };
+            let slice = if let Some(nbyte_str) = args.get(3) {
                 let nb = parse_tcl_int(nbyte_str.trim()).ok_or_else(|| {
                     TclControl::Error(format!("expected integer but got \"{nbyte_str}\""))
                 })?;
                 if nb >= 0 {
-                    let end = floor_utf8_boundary(raw, nb as usize);
-                    Value::Text(raw[..end].to_string())
+                    let lim = (nb as usize).min(raw_bytes.len());
+                    &raw_bytes[..lim]
                 } else {
-                    // (a negative length: the text ends at its first NUL)
-                    Value::Text(raw.split('\0').next().unwrap_or("").to_string())
+                    let end = raw_bytes.iter().position(|&b| b == 0).unwrap_or(raw_bytes.len());
+                    &raw_bytes[..end]
                 }
             } else {
-                Value::Text(raw.clone())
+                raw_bytes.as_slice()
+            };
+            match std::str::from_utf8(slice) {
+                Ok(s) => Value::Text(s.to_owned()),
+                Err(_) => Value::RawText(slice.to_vec()),
             }
         }
         "blob" => {
@@ -14675,13 +14758,44 @@ pub(crate) fn format_tcl_double(r: f64) -> String {
     crate::expr::tcl_print_double(r)
 }
 
+/// Decodes raw bytes into a Tcl 8.6 string (`Tcl_UtfToUniChar`): valid UTF-8 sequences
+/// decode to their Unicode scalar, while any invalid byte `>= 0x80` maps directly to
+/// `U+0080..U+00FF` (stops at first NUL byte for C-string text results).
+fn tcl86_raw_text_to_string(bytes: &[u8]) -> String {
+    let bytes = match bytes.iter().position(|&b| b == 0) {
+        Some(n) => &bytes[..n],
+        None => bytes,
+    };
+    let mut out = String::with_capacity(bytes.len());
+    let mut rem = bytes;
+    while !rem.is_empty() {
+        match std::str::from_utf8(rem) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(e) => {
+                let n = e.valid_up_to();
+                if n > 0 {
+                    out.push_str(std::str::from_utf8(&rem[..n]).expect("valid prefix"));
+                }
+                // Tcl 8.6 `Tcl_UtfToUniChar` consumes one invalid byte as Latin-1 U+00XX.
+                out.push(char::from(rem[n]));
+                rem = &rem[n + 1..];
+            }
+        }
+    }
+    out
+}
+
 fn value_to_tcl_str(v: &Value, nullvalue: &str) -> String {
     match v {
         Value::Null => nullvalue.to_string(),
         Value::Integer(i) => i.to_string(),
         Value::Real(r) => format_tcl_double(*r),
         Value::Text(s) => s.split('\0').next().unwrap_or("").to_string(),
-        Value::Blob(b) | Value::RawText(b) => String::from_utf8_lossy(b).into_owned(),
+        Value::RawText(b) => tcl86_raw_text_to_string(b),
+        Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
     }
 }
 

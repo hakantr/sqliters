@@ -5555,6 +5555,21 @@ impl Connection {
         self.prepare_with_flags(sql, mode, 0)
     }
 
+    /// `sqlite3_prepare_v2` over raw SQL bytes that may contain invalid UTF-8 inside string
+    /// literals (e.g. `badutf.test` / `badutf2.test` via `sqlite3_exec`).
+    pub fn prepare_bytes(&self, sql: &[u8]) -> Result<Statement> {
+        self.prepare_bytes_with_mode(sql, PrepareMode::V2)
+    }
+
+    /// `sqlite3_prepare` / `sqlite3_prepare_v2` over raw SQL bytes.
+    pub fn prepare_bytes_with_mode(&self, sql: &[u8], mode: PrepareMode) -> Result<Statement> {
+        if let Ok(s) = std::str::from_utf8(sql) {
+            return self.prepare_with_mode(s, mode);
+        }
+        let aligned = sqliters_codegen::align_utf8_bytes(sql);
+        cgen::with_raw_sql_bytes(sql, || self.prepare_with_mode(&aligned, mode))
+    }
+
     /// `prepFlags` of `sqlite3Prepare()` for an interface: v2/v3 add `SQLITE_PREPARE_SAVESQL`.
     fn prepare_with_flags(&self, sql: &str, mode: PrepareMode, flags: u32) -> Result<Statement> {
         let mut prep = (flags & sqliters_codegen::consts::SQLITE_PREPARE_MASK as u32) as u8;

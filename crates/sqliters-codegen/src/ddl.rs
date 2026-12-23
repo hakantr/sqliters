@@ -81,6 +81,7 @@ pub fn sqlite3_nested_parse(p: &mut Parse, z_format: &str, args: &[sqliters_type
     p.nested += 1;
     // memcpy(saveBuf, PARSE_TAIL(pParse), PARSE_TAIL_SZ); memset(PARSE_TAIL(pParse), 0, ...)
     let saved_sql = std::mem::replace(&mut p.z_sql, z_sql);
+    let saved_sql_raw = p.z_sql_raw.take();
     let saved_last = std::mem::replace(&mut p.s_last_token, Token::EMPTY);
     let saved_n_var = std::mem::replace(&mut p.n_var, 0);
     let saved_vnbmc = std::mem::take(&mut p.a_vnbmc);
@@ -104,6 +105,7 @@ pub fn sqlite3_nested_parse(p: &mut Parse, z_format: &str, args: &[sqliters_type
     crate::tokenize::sqlite3_run_parser(p);
     p.db.m_db_flags = saved_db_flags;
     p.z_sql = saved_sql;
+    p.z_sql_raw = saved_sql_raw;
     p.s_last_token = saved_last;
     p.n_var = saved_n_var;
     p.a_vnbmc = saved_vnbmc;

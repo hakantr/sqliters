@@ -94,14 +94,14 @@ fn yy_find_reduce_action(stateno: u16, i_look_ahead: u16) -> u16 {
 
 /// `tokenExpr(pParse, op, t)`: construct a new Expr object from a single token.
 fn token_expr(p: &mut Parse, op: u8, t: Token) -> ExprId {
-    let z = p.tok_str(&t).to_owned();
+    let raw = p.tok_bytes(&t).to_vec();
     let mut e = Expr { op, flags: EP_Leaf, w: t.z as i32, n_height: 1, ..Expr::default() };
-    if !z.is_empty() && is_quote(z.as_bytes()[0]) {
-        // sqlite3DequoteExpr(p)
-        e.flags |= if z.as_bytes()[0] == b'"' { EP_Quoted | EP_DblQuoted } else { EP_Quoted };
-        e.z_token = Some(sqlite3_dequote(&z));
+    if !raw.is_empty() && is_quote(raw[0]) {
+        // sqlite3DequoteExpr(p) preserving any invalid UTF-8 bytes in `z_token_raw`
+        e.flags |= if raw[0] == b'"' { EP_Quoted | EP_DblQuoted } else { EP_Quoted };
+        e.set_token_bytes(crate::util::sqlite3_dequote_bytes(&raw));
     } else {
-        e.z_token = Some(z);
+        e.set_token_bytes(raw);
     }
     let e = p.new_expr(e);
     if p.in_rename_object() {
