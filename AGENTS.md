@@ -37,7 +37,7 @@ sqliters, SQLite'ın Rust'a satır satır portudur. Kullanılan bir kütüphane 
 - **Commit.**
   - Her açık ya da adım ayrı commit olur. Commit mesajı İngilizce yazılır.
   - Yalnız yerel commit yapılır: push, tag ve yayın yok.
-  - `main` dalına doğrudan commit yapılmaz.
+  - Ana birleştirme dalı `main`'dir (`tek-c-yolu` kullanımdan kaldırıldı, kullanıcı kararı 2026-12-23). Alt ajanların doğrulanmamış ara işleri kendi worktree dallarında yapılır, koordinatör doğruladıktan sonra `main` dalına birleştirilir.
 - **Doğrulama.**
   - Bir açık kapatılınca yalnız onu ortaya çıkaran testler ve aynı özelliğin test dosyaları koşulur.
   - 5–9 açıkta bir tam denetim yapılır: bütün test dosyaları C ve Rust ile, ayrıca `cargo test --workspace`.
@@ -68,8 +68,8 @@ Bu bölüm kullanıcıyla alınan çalışma kararlarını tutar. Oturum hafıza
 3. **Sonra Faz 7, performans.** Hedef, her iş yükünde C'ye eşit ya da C'den hızlı olmak.
 4. **Kullanıcı kararı gereken konular** `docs/DURUM.md` → "Karar bekleyen konular"a yazılır. Çalışma bu yüzden durdurulmaz.
 
-### Koordinasyon (kullanıcı kararı, 2026-12-04)
-- **Koordinatör:** ana oturumdaki ajan. İş yapmaz, işleri alt ajanlara verir. Ajanların sonuçlarını bizzat doğrular, dallarını birleştirme dalı `tek-c-yolu`'na birleştirir. Tam denetimleri (`d<N>`) ana worktree'de koşar. Ortak belgeleri (`docs/DURUM.md`, `docs/YOL_HARITASI.md`, `docs/ACIK_MADDELER.md`, `benchmarks/`) günceller.
+### Koordinasyon (kullanıcı kararı, 2026-12-04; dal kararı güncellendi: 2026-12-23)
+- **Koordinatör:** ana oturumdaki ajan. İş yapmaz, işleri alt ajanlara verir. Ajanların sonuçlarını bizzat doğrular, dallarını birleştirme dalı `main`'e birleştirir (`tek-c-yolu` artık kullanılmaz). Tam denetimleri (`d<N>`) ana worktree'de (`main`) koşar. Ortak belgeleri (`docs/DURUM.md`, `docs/YOL_HARITASI.md`, `docs/ACIK_MADDELER.md`, `benchmarks/`) günceller.
 - **Alt ajanlar:**
   - Aynı anda en fazla 2 ajan çalışır. Her biri ayrı bir git worktree'de, kendi dalında çalışır; worktree'ler ve dallar `docs/DURUM.md` → "Etkin ajanlar"da listelenir.
   - Ajanlar alt ajan açmaz.
@@ -80,7 +80,7 @@ Bu bölüm kullanıcıyla alınan çalışma kararlarını tutar. Oturum hafıza
   - **Ne zaman:** ajan bağlamı dolmaya yaklaşınca, 6–8 commit'te bir ya da doğal bir duraklama noktasında. Önce bütün işini commit eder, sonra notu yazıp commit eder ve durur.
   - **İçerik:** (1) yapılanlar, commit kimlikleri ve C ile eşitlenen dosyalar; (2) şu anki durum; (3) yarım iş: değişen dosyalar ve sonraki adım; (4) öncelik sırasıyla kalan işler ve atlanan konuların değerlendirmesi.
   - Not kendi başına yeterli olmalı. Koordinatör yeni bir ajanı yalnız bu notla başlatır, ajan kaldığı yerden devam eder.
-- **Birleştirme:** koordinatör ajanın dalını kendisi doğrular (ilgili testler, gerekirse tam denetim). Sonra `tek-c-yolu`'na birleştirir ve ortak belgelere işler. Yeni ajandan önce worktree dalı `tek-c-yolu` ile güncellenir.
+- **Birleştirme:** koordinatör ajanın dalını kendisi doğrular (ilgili testler, gerekirse tam denetim). Sonra `main`'e birleştirir ve ortak belgelere işler. Yeni ajandan önce worktree dalı `main` ile güncellenir.
 - **Tek başına çalışırken:** tek ajan ya da koordinatör kendisi çalışıyorsa aşağıdaki "Bir oturuma nasıl başlanır" adımları olduğu gibi geçerlidir.
 
 ### Uzun koşular (kullanıcı kararı, 2026-12-04)

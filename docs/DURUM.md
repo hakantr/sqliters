@@ -6,7 +6,7 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
 
 ## Son durum
 
-- **Dal:** `tek-c-yolu`. `c-esligi-acik-maddeler@775194a`'dan açıldı; eski dal olduğu gibi duruyor.
+- **Dal:** `main` (kullanıcı kararı 2026-12-23: `tek-c-yolu` kullanımdan kaldırıldı, doğrulanmış birleştirmeler ve tam denetimler doğrudan `main` dalında yürütülür).
 - **Faz:** 1. F1.1 ve F1.2 tamam (motorun derleyicisi silindi, 81e2e4f).
   - F1.3: bütün CREATE/DROP, CREATE TABLE AS, CREATE VIRTUAL TABLE, sanal tablo DROP'u, ANALYZE ve ALTER makinede. ALTER'da motora düşenler: `OP_VRename`, `sqlite_check_type()` (C-01) ve yetkilendirici (F1.6).
   - F1.4: ATTACH/DETACH ve VACUUM makinede.
@@ -14,7 +14,9 @@ Bu dosya, işin nerede olduğunu gösteren tek yerdir. Her commit'ten sonra gün
   - F1.7: UTF-16 veritabanları makinede, uygulama collation'ı kayıtlıyken de (fb0a577).
   - F1.10: üretecin istediği sanal tablo bağlanıp deyim yeniden hazırlanıyor (8d75c74). C-30 imposter tabloları makinede (4c7dbd5).
   - Faz 2'den 7 trunk düzeltmesi port edildi.
-- **C referansı:** trunk `01d2ef3c` / 3.56.0 (fossil `ffdcaad7`), GitHub `master` 2026-12-09 21:06 UTC (`docs/REFERANS_C.md`).
+- **C referansı:** trunk `27b37bc5` / 3.56.0 (fossil `cd9619ac`), GitHub `master` 2026-12-23 08:58:10 UTC (`docs/REFERANS_C.md`).
+- **Referans güncellendi (2026-12-23, d32 öncesi):** `01d2ef3c` → `27b37bc5` (152 commit: ilk 6'sı R99 `28836e0`, kalan 146'sı Tur 1–4 paketlerinde). Yeni C tabanı `taban-c` (1554 dosya) ve `c-sql` (31 dosya); eskiler `taban-c-01d2ef3c`, `c-sql-01d2ef3c`, `target/sqlite-ref-01d2ef3c/`. `compile_options` listesine `MAX_RECURSION=1000` eklendi (`0fe0bc3`).
+- **Son birleştirme (`d36e4a2a`, 2026-12-23, `main`):** Doğrulanmış k14 + R99 + Tur 1–3 (`45c0ecc1`: K14 gerilemeleri, JSON/VDBE/Memdb Paket 1, B-tree/Pager/NO_VTAB/P4_VTAB/MXHASH Paket 2, MAX_RECURSION/şema-VTab yaşam döngüsü/pencere/yetkilendirici/VACUUM/prepare16/complete Paket 3) `main` dalına birleştirildi. Tur 4 (`ext/` ve `shell.c.in`) `sqliters-wt`'de sürüyor.
 - **Referans güncellendi (2026-12-10, d31 öncesi):** `e524460b` → `01d2ef3c` (15 commit; tablo ve port R64'te, `docs/YOL_HARITASI.md` F2.17). C ikilileri `sqliters-ref`'te derlenip ana ağaca kopyalandı; eskiler `target/sqlite-ref-e524460b/`. Yeni C tabanı `taban-c` (1544 dosya) ve `c-sql` (eskisiyle aynı); eskiler `taban-c-e524460b`, `c-sql-e524460b`. `compile_options` değişmedi. C'de sayısı değişen 28 dosya: index 120 → 302, reprepare 42 → 56, regexp2 81 → 92, func +3, tkt-9f2eb3abac 220 → 222 ve faultsim toplamları (fts5fault*, fts3fault*, fts4merge2, rtree3, crash).
 - **Son tam denetim: d31 (2026-12-10):** kod `df2a503b` (= `9b8682e`), referans `01d2ef3c`. Eşit 1300, sapma 2, kapsam eksik 82, fark 160; 1134 dosya C ile tam eşit. koord-r61'e göre kötü 3'ü yeni C testleri (func-4.41, regexp2-10.*, reprepare-1.5.x; R64 kapatır), index 302/302 iyi; backup_ioerr = C. `cargo test` 64 (yeni 5'i kaynak kimliği; R64 kapatır). CLI koord-r61 ile aynı. Ayrıntı `benchmarks/tek-c-yolu/denetim.md`.
 - **Koşucu:** `tools/c-ref/` (tek hat).
