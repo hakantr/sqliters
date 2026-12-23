@@ -42,6 +42,8 @@ sandbox-function = ["sqliters-codegen/sandbox-function", "sqliters-types/sandbox
 unknown-sql-function = ["sqliters-codegen/unknown-sql-function", "sqliters-types/unknown-sql-function"]
 # SQLITE_ENABLE_ORDERED_SET_AGGREGATES
 ordered-set-aggregates = ["sqliters-codegen/ordered-set-aggregates", "sqliters-syntax/ordered-set-aggregates", "sqliters-types/ordered-set-aggregates"]
+# SQLITE_ENABLE_HIDDEN_COLUMNS
+hidden-columns = ["sqliters-codegen/hidden-columns", "sqliters-types/hidden-columns"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

@@ -766,7 +766,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("geopoly", true),
     ("gettable", true),
     ("has_codec", false),
-    ("hiddencolumns", false),
+    ("hiddencolumns", cfg!(feature = "hidden-columns")),
     ("icu", false),
     ("icu_collations", false),
     ("incrblob", true),

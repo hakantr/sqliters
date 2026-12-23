@@ -41,6 +41,8 @@ sandbox-function = []
 unknown-sql-function = []
 # SQLITE_ENABLE_ORDERED_SET_AGGREGATES (parse.y WITHIN GROUP, off by default)
 ordered-set-aggregates = []
+# SQLITE_ENABLE_HIDDEN_COLUMNS (build.c/insert.c/select.c, off by default)
+hidden-columns = []
 
 [lints]
 workspace = true

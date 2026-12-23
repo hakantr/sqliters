@@ -16,6 +16,8 @@ sandbox-function = ["sqliters-core/sandbox-function", "sqliters-types/sandbox-fu
 unknown-sql-function = ["sqliters-core/unknown-sql-function", "sqliters-types/unknown-sql-function"]
 # SQLITE_ENABLE_ORDERED_SET_AGGREGATES (off by default)
 ordered-set-aggregates = ["sqliters-core/ordered-set-aggregates", "sqliters-types/ordered-set-aggregates"]
+# SQLITE_ENABLE_HIDDEN_COLUMNS (off by default)
+hidden-columns = ["sqliters-core/hidden-columns", "sqliters-types/hidden-columns"]
 
 [[bin]]
 name = "testfixture"
