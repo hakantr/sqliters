@@ -403,6 +403,10 @@ pub(crate) fn unescape_one_char(z: &[u8], n: u32) -> (u32, u32) {
             if n < 4 {
                 return (JSON_INVALID_CHAR, n);
             }
+            // json.c:3156 (trunk 0b2dd11): \x escape must be followed by two hex digits
+            if !json_is2hex(&z[2..]) {
+                return (JSON_INVALID_CHAR, 4);
+            }
             ((json_hex_to_int(zget(z, 2)) << 4) | json_hex_to_int(zget(z, 3)), 4)
         }
         0xe2 | b'\r' | b'\n' => {
@@ -2404,7 +2408,8 @@ pub fn translate_blob_to_text(p: &mut JsonParse<'_>, i: u32, out: &mut JsonStrin
                     b'\'' => out.append_char(b'\''),
                     b'v' => out.append_raw_nz(b"\\u000b"),
                     b'x' => {
-                        if sz2 < 4 {
+                        // json.c:2685 (trunk 0b2dd11): reject \x unless followed by two hex digits
+                        if sz2 < 4 || !json_is2hex(&all[zi + 2..zi + 4]) {
                             out.e_err |= JSTRING_MALFORMED;
                             sz2 = 2;
                         } else {
