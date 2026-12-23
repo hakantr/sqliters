@@ -1961,6 +1961,7 @@ pub(crate) fn prepare_nested_pragma_program_with(
     db.x_preupdate_callback = ctx.inner.mutation_pipeline.has_preupdate_hook();
     db.case_sensitive_like = ctx.inner.db_set.c_case_sensitive_like();
     db.encoding_fixed = ctx.inner.db_set.c_encoding_fixed();
+    db.n_vdbe_active = ctx.inner.activity.leases.len() as u32;
     db.a_db = database_infos(&ctx.inner.db_set);
     let pending_check = sqliters_codegen::take_check_schema();
     let result = sqliters_codegen::prepare(db, sql);
@@ -1995,6 +1996,8 @@ pub(crate) struct DbState<'s> {
     pub length_limit: i32,
     /// `db->nSqlExec`
     pub n_sql_exec: u8,
+    /// `db->nVdbeActive`
+    pub n_vdbe_active: u32,
     /// `db->xProgress`, `db->nProgressOps`
     pub progress: Option<&'s crate::execution_context::ProgressTracker>,
 }
@@ -2016,6 +2019,7 @@ impl<'s> DbState<'s> {
             authorizer: Some(&inner.authorizer),
             length_limit: inner.runtime.effective_length_limit(),
             n_sql_exec: 0,
+            n_vdbe_active: inner.activity.leases.len() as u32,
             progress: Some(&inner.progress),
         }
     }
@@ -2036,6 +2040,7 @@ impl<'s> DbState<'s> {
             authorizer: Some(&ctx.inner.authorizer),
             length_limit: ctx.inner.runtime.effective_length_limit(),
             n_sql_exec: ctx.stmt_tx.n_sql_exec,
+            n_vdbe_active: ctx.inner.activity.leases.len() as u32,
             progress: Some(&ctx.inner.progress),
         }
     }
@@ -2152,6 +2157,7 @@ fn make_db_from<'a>(st: &DbState<'_>, host: &'a CgenHost<'_>) -> Db<'a> {
     db.case_sensitive_like = st.db_set.c_case_sensitive_like();
     db.schema_not_loaded = st.db_set.c_prepare_unloaded();
     db.encoding_fixed = st.db_set.c_encoding_fixed();
+    db.n_vdbe_active = st.n_vdbe_active;
     db.a_db = database_infos(st.db_set);
     db
 }

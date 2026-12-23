@@ -557,10 +557,11 @@ pub fn sqlite3_pragma(
             }
         }
         14 => {
-            // pragma.c:2250–2297; callback.c:181–188. Encoding setters
+            // pragma.c:2321–2335; callback.c:181–188. Encoding setters
             // expire pending statements during prepare, even for the same value.
+            // Do not change the encoding while any statement is active (trunk 340a9fa).
             if let Some(z) = right {
-                if !p.db.encoding_fixed {
+                if !p.db.encoding_fixed && p.db.n_vdbe_active == 0 {
                     let enc = match z.to_ascii_lowercase().as_str() {
                         "utf8" | "utf-8" => Some(1),
                         "utf16le" | "utf-16le" => Some(2),

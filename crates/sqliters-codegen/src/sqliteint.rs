@@ -1560,6 +1560,9 @@ pub struct Db<'a> {
     /// `db->mDbFlags & DBFLAG_EncodingFixed`: some `sqlite_schema` row was read by this
     /// connection. While clear, `cmd ::= select` calls sqlite3ReadSchema() itself.
     pub encoding_fixed: bool,
+    /// `db->nVdbeActive`: number of statements currently running or paused between rows
+    /// (pragma.c:2327; trunk 340a9fa).
+    pub n_vdbe_active: u32,
     /// `PRAGMA case_sensitive_like = x` was run on the connection: like() was re-registered
     /// (`sqlite3RegisterLikeFunctions`)
     pub case_sensitive_like: bool,
@@ -1617,6 +1620,7 @@ impl<'a> Db<'a> {
             ],
             schema_not_loaded: false,
             encoding_fixed: false,
+            n_vdbe_active: 0,
             case_sensitive_like: false,
             x_auth: false,
             n_analysis_limit: 0,
