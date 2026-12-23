@@ -573,3 +573,75 @@ Commit aralığı: `e3ef236a..2415ed43` (11 kod commit'i + bu devir notu).
 - **Tcl (`tclsuite`, `27b37bc5`):** `sqllimits1` 3151/3151, `ctime` 79/79, `enc4` 1118/1118, `vtab4` 18/18, `schemafault` 21/21, `schemareset` 51/51, `vtabrecurse` 68/68, `alter` 122/122, `vtab_alter` 13/13, `vtab1` 222/222, `window1` 395/395, `autoindex6` 12/12, `insert4` 107/107, `subtype1` 33/33, `gencol1` 182/182, `indexexpr1` 144/144, `join8` 108/108, `returning1` 98/98, `main` 104/104, `auth` 396/396, `auth2` 19/19, `auth3` 28/28, `alterauth` 32/32, `vtab3` 24/24, `vacuum2` 40/40, `pager1` 1378/1378, `capi3` 250/256 (`capi3-2.10..2.17` PASS; kalan 6 önceden var olan `capi3-10-*`).
 - **CLI (`sqliters`, `27b37bc5`):** `.limit recursion` & `.stats` C ile birebir; `EXPLAIN PRAGMA temp.integrity_check;` C ile birebir; `complete_sql.sql` 470 PASS; `shell2-1.4.7b` PASS.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici `zz_*` dosyası yok; çalışan arka plan süreci yok.
+
+
+---
+
+# Tur 13 (Koordinatör Tur 4 — `28836e0..27b37bc5` Eklentiler + CLI `shell.c.in`, 2026-12-23)
+
+Koordinatör Tur 4 yönergesindeki **37 C commit** (FTS5 13, FTS3/4 5, R-Tree/Geopoly 2, Recover/dbdata 2, Session 1, Misc ext 7, CLI `shell.c.in` 7) eksiksiz incelendi, port edildi ve referans C trunk (`27b37bc52ecc262e032936c5eb5971df212b84cd`, `3.56.0`) test paketleriyle doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `ec30b8ab..HEAD`):**
+1. `ec30b8ab` — Görev 4A: 13 FTS5 sertleştirme ve `fts5cursor` işaretçi (`RuntimePointer`) commit'i
+2. `080dab39` — Görev 4B: FTS3/4 (5), R-Tree/Geopoly (2), Recover/dbdata (2), Session (1 denetim), Misc ext (fileio, spellfix, amatch + fossildelta/tryeval/vtablog denetimi)
+3. `2576b6f8` — Görev 4C: 7 CLI `src/shell.c.in` sertleştirme ve uyumluluk commit'i + 3 eski CLI snapshot güncellemesi
+
+## 1. Görev 4A — FTS5 (13 C Commit)
+
+| # | C commit | Durum | Rust dosya:satır & commit | Test kanıtı (`27b37bc5`) |
+|---|---|---|---|---|
+| 1 | `f9cbbaf` (`fts5_config.c`) | Port edildi (`content_rowid=... requires an external content table` `Normal` ve `unindexed_content` için) | `crates/sqliters-ext/src/fts5.rs`, `crates/sqliters-ext/src/fts5/main.rs` (`ec30b8ab`) | `fts5content.test` **123/123 PASS** |
+| 2 | `3504ed0` (`fts5_main.c`) | Port edildi (`VirtualCursor::column_pointer` ile `"fts5cursor"` `RuntimePointer` üretimi; SQL `NULL` görür) | `crates/sqliters-types/src/vtab_api.rs`, `crates/sqliters-core/src/vdbe_host.rs`, `crates/sqliters-ext/src/fts5/main.rs` (`ec30b8ab`) | `fts5aux.test` **122/122 PASS**, `fts5aux2.test` **9/9 PASS** |
+| 3 | `ef6e3ba` (`fts5_main.c`) | Port edildi (`Fts5Table::best_index_lent` içinde `FTS5_STMT_LOOKUP` bir kez hazırlanır, `reentrant_best_index_error` + `find_name_by_p4_id` ve `CsrCore::filter` `cfg.is_locked()` kontrolü) | `crates/sqliters-core/src/{cgen.rs,vtab.rs}`, `crates/sqliters-ext/src/fts5/main.rs` (`ec30b8ab`) | `fts5content.test` **123/123 PASS**, `fts5misc.test` **299/299 PASS** |
+| 4 | `028c36f` (`fts5_main.c`) | Port edildi (`Fts5AuxRegistry::resolve` `e_plan == 0 \|\| FTS5_PLAN_SPECIAL \|\| FTS5CSR_EOF` reddeder -> `"no such cursor"`) | `crates/sqliters-ext/src/fts5/main.rs` (`ec30b8ab`) | `fts5aux.test` **122/122 PASS**, `fts5aux2.test` **9/9 PASS** |
+| 5 | `2e21a28` (`fts5_index.c`) | Port edildi (`poslist_next64` `i > n` taşma kontrolü) | `crates/sqliters-ext/src/fts5_index.rs` (`ec30b8ab`) | `fts5corruptC.test` **33/33 PASS**, `fts5corrupt3.test` **2021/2021 PASS** |
+| 6 | `2f98790` (`fts5_index.c`) | Port edildi (hash ilerlemesinde `b_delete = false` sıfırlama) | `crates/sqliters-ext/src/fts5_index.rs` (`ec30b8ab`) | `fts5corrupt3.test` **2021/2021 PASS**, `fts5secure.test` **3576/3576 PASS** |
+| 7 | `16f67c7` (`fts5_index.c`) | Port edildi (`pgsz.min(0xFFFF - FTS5_DATA_PADDING)` üst sınırı) | `crates/sqliters-ext/src/fts5_index.rs` (`ec30b8ab`) | `fts5corrupt5.test` **38/38 PASS**, `fts5corruptC.test` **33/33 PASS** |
+| 8 | `a15b130` (`fts5_index.c`) | Port edildi (`iter_set_outputs_tokendata` içinde `!p.b_eof` koruması) | `crates/sqliters-ext/src/fts5_index/read.rs` (`ec30b8ab`) | `fts5corruptD.test` **3/3 PASS**, `fts5corruptC.test` **33/33 PASS** |
+| 9 | `ba0c2b9` (`fts5_main.c`) | Port edildi (`fts5cursor` işaretçi yaşam döngüsü ve `column_pointer` doğrulaması) | `crates/sqliters-ext/src/fts5/main.rs`, `crates/sqliters-core/src/vdbe_host.rs` (`ec30b8ab`) | `fts5aux.test` **122/122 PASS**, `fts5aux2.test` **9/9 PASS** |
+| 10 | `152da2a` (`fts5_index.c`) | Port edildi (`index_extract_colset` `p > p_end` ve `write_append_term` `n > n_term` -> `corrupt_idx()`) | `crates/sqliters-ext/src/fts5_index.rs`, `crates/sqliters-ext/src/fts5_index/read.rs` (`ec30b8ab`) | `fts5corruptC.test` **33/33 PASS**, `fts5corrupt3.test` **2021/2021 PASS** |
+| 11 | `9191c5f` (`fts5_index.c`) | Port edildi (`merge_prefix_lists` 64-bit `usize` uzunluk/taşma güvenliği) | `crates/sqliters-ext/src/fts5_index/read.rs` (`ec30b8ab`) | `fts5corrupt5.test` **38/38 PASS**, `fts5misc.test` **299/299 PASS** |
+| 12 | `e11b675` (`fts5_vocab.c`, `fts5_main.c`) | Port edildi (`fts5vocab` her `xFilter`'da önbellek temizler; `fts5` sıralı taramadan önce `find_rank_function` çağırır) | `crates/sqliters-ext/src/fts5/{vocab.rs,main.rs}` (`ec30b8ab`) | `fts5vocab.test` **576/576 PASS**, `fts5vocab2.test` **41/41 PASS**, `fts5rank.test` **51/51 PASS** |
+| 13 | `7e4e637` (`fts5_vocab.c`) | Port edildi (`open_fts5` hedef tabloyu `SQLITE_PREPARE_FROM_DDL` bayrağıyla doğrular) | `crates/sqliters-ext/src/fts5/vocab.rs`, `crates/sqliters-core/src/vtab_calls.rs` (`ec30b8ab`) | `fts5vocab.test` **576/576 PASS**, `fts5vocab2.test` **41/41 PASS** |
+
+## 2. Görev 4B — FTS3/4, R-Tree/Geopoly, Recover/dbdata, Session ve Misc Ext (17 C Commit)
+
+| # | C commit | Durum | Rust dosya:satır & commit | Test kanıtı (`27b37bc5`) |
+|---|---|---|---|---|
+| 14 | `f2fdd38` (`fts3_write.c`) | Port edildi (`truncate_segment` içinde `i_height` takibi; `i_new != i_height - 1` -> `corrupt()`) | `crates/sqliters-ext/src/fts3/incrmerge.rs` (`080dab39`) | `fts3corrupt4.test` **158/158 PASS**, `fts3corrupt5.test` **18/18 PASS** |
+| 15 | `b9551f9` (`fts3.c`) | Port edildi (`test_expr` içinde `!t.nodes[e].b_eof` denetimi) | `crates/sqliters-ext/src/fts3/eval.rs` (`080dab39`) | `fts3defer2.test` **48/48 PASS** |
+| 16 | `d829805` (`fts3.c`) | Port edildi (poslist/doclist/eval çıktı tamponu sınır denetimleri `max_end`/`max_tmp` -> `FTS_CORRUPT_VTAB`) | `crates/sqliters-ext/src/fts3/{util.rs,eval.rs,aux.rs}` (`080dab39`) | `fts3corrupt4.test` **158/158 PASS**, `fts3corrupt5.test` **18/18 PASS** |
+| 17 | `8a7ca3d` (`fts3_write.c`) | Port edildi (`seg_writer_add` içinde `n_req > 0x7FFF_FFFF` reddi) | `crates/sqliters-ext/src/fts3/segment.rs` (`080dab39`) | `e_fts3.test` **6203/6203 PASS** |
+| 18 | `5f02040` (`fts3.c`) | Port edildi (`fts3ContentColumns` `prepare_check_flags(..., SQLITE_PREPARE_FROM_DDL)` + `c_prepare_module_check` ödünç bağlantılı hazırlama) | `crates/sqliters-ext/src/fts3/mod.rs`, `crates/sqliters-core/src/{cgen.rs,vdbe_host.rs}` (`080dab39`) | `fts4content.test` **145/145 PASS** |
+| 19 | `d49f9d6` (`rtree.c`) | Port edildi (`split_node` `self.depth >= RTREE_MAX_DEPTH as i32 - 1` iken kök bölünmesini reddeder) | `crates/sqliters-ext/src/rtree.rs` (`080dab39`) | `rtreeE.test` **218/218 PASS** |
+| 20 | `b44d57e` (`rtree.c`, `geopoly.c`) | Port edildi (`SQLITE_PREPARE_NO_VTAB` `0x04` gölge tablo/rtreecheck sorgularında; `SQLITE_PREPARE_FROM_DDL` `0x20` `sqlite_stat1` sorgusunda) | `crates/sqliters-ext/src/rtree.rs`, `crates/sqliters-core/src/vtab_calls.rs` (`080dab39`) | `rtreeconnect.test` **11/11 PASS**, `sqlite_test_suite -- rtree_ext_rtreeconnect` **PASS** |
+| 21 | `b6aa64b` (`sqlite3recover.c`) | Port edildi (`recover_create_object` yalnızca `sqlite_schema`'da gerçekten oluşturulan nesneleri çıktıya yazar) | `crates/sqliters-core/src/misc_ext/recover.rs` (`080dab39`) | `recover.test` **20/20 PASS**, `misc001.sql` **42/42 PASS** |
+| 22 | `8a1d77e` (`dbdata.c`) | Port edildi (`> 65536` sayfa boyutu ve `< u` taşma sayfaları atlanır) | `crates/sqliters-core/src/misc_ext/dbdata.rs` (`080dab39`) | `dbdata.test` **23/23 PASS** |
+| 23 | `f5353f6` (`sqlite3session.c`) | Port'ta zaten var (`n_byte: i64` 64-bit bayt sayacı) | `crates/sqliters-core/src/session/mod.rs` (denetlendi) | `sessioncorrupt.test` **29/29 PASS** |
+| 24 | `78a3a3b` (`fileio.c`) | Port edildi (`out.flush().is_err()` yazma hatası denetimi) | `crates/sqliters-core/src/misc_ext/fileio.rs` (`080dab39`) | `cargo check` + `shell2.test` fileio kontrolleri PASS |
+| 25 | `913cbd4` (`spellfix.c`) | Port edildi (`u32` birikim + `> 0x10ffff -> 0xfffd` yedek karakteri) | `crates/sqliters-core/src/misc_ext/spellfix.rs` (`080dab39`) | `spellfix.test` **100/100 PASS** |
+| 26 | `99c8387` (`amatch.c`) | Port edildi (`z_next[last] == 0xff` sonlandırma + `RawText` ile `0xff` içeren kelimelerin korunması) | `crates/sqliters-core/src/misc_ext/amatch.rs` (`080dab39`) | `amatch1-1.0..2.0` **4/4**, `2.2` **5/5**, `3.0..10.3` **26/26 PASS** (0.19s; `2.1` unoptimized debug `fts4aux` yavaşlığı hariç tüm alt testler PASS) |
+| 27 | `6be3780` (`fossildelta.c`) | Özellik gelince (`fossildelta` eklentisi henüz port edilmedi) | — | Denetlendi |
+| 28 | `aff9621` (`fossildelta.c`) | Özellik gelince (`fossildelta` eklentisi henüz port edilmedi) | — | Denetlendi |
+| 29 | `363ad15` (`tryeval.c`) | Port'ta zaten var (`SQLITE_PREPARE_NO_VTAB` Tur 2'de port edildi) | `crates/sqliters-cli/src/shell_funcs.rs` (denetlendi) | `shell2.test` PASS |
+| 30 | `26563c3` / `bdef307` / `955b13c` (`vtablog.c`) | Port'ta zaten var (`VTABLOG_MAX_ROWS = 100_000`, `"abcdefghijklmnopqrstuvwxyz"`, `zSchema:"%s"` Tur 3'te port edildi) | `crates/sqliters-tcltest/src/vtablog.rs` (denetlendi) | `rtreeconnect.test` **11/11 PASS**, `fts4content.test` **145/145 PASS** |
+
+## 3. Görev 4C — CLI `src/shell.c.in` (7 C Commit)
+
+| # | C commit | Durum | Rust dosya:satır & commit | Test kanıtı (`27b37bc5`) |
+|---|---|---|---|---|
+| 31 | `909d1a7` (`shell.c.in`) | Port edildi (`.schema DBNAME.PATTERN` `lower(format('%s.%s',sname,tbl_name))`) | `crates/sqliters-cli/src/dotcmd.rs`, `crates/sqliters-cli/tests/cli_c_parity_5j.rs` (`2576b6f8`) | `shell1.test` **214/214 PASS** (`shell1-3.21.8` dahil), `dot_schema_main_plain` PASS |
+| 32 | `b11a745` (`shell.c.in`) | Port edildi (çalışma zamanı `edit()` safe-mode kontrolü, `removeUnsafeFeatures` (`safeModeAuth`, `fts3_tokenizer`/`readfile`/`writefile`/`lsmode`/`realpath`/`zipfile`/`tryeval`/`expire`, `fsdir`/`zipfile` modülleri, `PRAGMA writable_schema=RESET`), `open_db` safe-mode `fts3_tokenizer` kaldırma, `.dbconfig fts3_tokenizer on` engeli, `-nonce`/`.nonce` + `resumeSafeMode`) | `crates/sqliters-cli/src/{main.rs,dotcmd.rs,shell_funcs.rs}` (`2576b6f8`) | `shell2-4.1`, `4.2`, `4.3`, `4.10`, `4.11`, `4.12` **PASS** (`4.4`/`4.5` ref C `sqlite3` ile birebir `ENABLE_FTS3` eksikliği; `2.100.1/2.dump` önceden var olan readonly `writable_schema` farkı) |
+| 33 | `50502b3` (`shell.c.in`) | Port edildi (`is_dot_command_arg` sözcük biçimi denetimi) | `crates/sqliters-cli/src/main.rs` (`2576b6f8`) | `shell1.test` **214/214 PASS** (`shell1-15.1..15.6` dahil) |
+| 34 | `bac8282` (`shell.c.in`) | Port edildi (`is_dot_command_arg` `AZ_HELP` `.`/`,` önek eşleştirmesi) | `crates/sqliters-cli/src/main.rs` (`2576b6f8`) | `shell1.test` **214/214 PASS** (`shell1-15.7..15.11` dahil) |
+| 35 | `49c31d4` (`shell.c.in`) | Port edildi (`add_schema_name` önek eşleşmese de tek deyime kısaltma + tamamlama) | `crates/sqliters-cli/src/dotcmd.rs` (`2576b6f8`) | `misc006.sql` testcase 430 **PASS** |
+| 36 | `9598b32` (`shell.c.in`) | Port edildi (`SHFLG_SCHEMA_UNSAFE`, `no_dot_at_line_start`, `.dump`/`.schema`/`.fullschema` `--unsafe` seçeneği ve `help.rs` güncellemesi) | `crates/sqliters-cli/src/{main.rs,dotcmd.rs,help.rs}` (`2576b6f8`) | `complete_sql.sql` **29/29 PASS** (testcase 480–520 dahil) |
+| 37 | `cf1d625` (`shell.c.in`) | Port edildi (`MODE_TEST` kaldırıldı, `MODE_WWW = 22` `A_MODE_INFO` son satırıyla hizalandı) | `crates/sqliters-cli/src/main.rs`, `crates/sqliters-cli/tests/cli_c_parity_5j.rs` (`2576b6f8`) | `modeopt_tag_and_reuse` **PASS** (C `sqlite3` `.mode --list` ile birebir) |
+
+## 4. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme:** `cargo check --workspace --all-targets`: 0 hata; düzenlenen tüm crate'lerde (`sqliters-types`, `sqliters-ext`, `sqliters-core`, `sqliters-cli`, `sqliters-tcltest`) 0 uyarı.
+- **Rust CLI testleri:** `cargo test -p sqliters-cli` (`help` 1/1, `cli_c_parity_5h` 12/12, `cli_c_parity_5j` 76/76, `cli_shell_parity` 4/4): **93/93 PASS**.
+- **CLI `.sql` betikleri:** `complete_sql.sql` **29/29**, `if.sql` **85/85**, `misc001.sql` **42/42**, `misc006.sql` testcase 430 **PASS** (2 hata önceden var olan `vfs=memdb`).
+- **Tcl (`tclsuite`, `27b37bc5`):** FTS5 (12 dosya, 6.892/6.892 PASS), FTS3/4 (`e_fts3` 6203/6203, `fts3defer2` 48/48, `fts3corrupt4` 158/158, `fts3corrupt5` 18/18, `fts4content` 145/145), R-Tree (`rtreeE` 218/218, `rtreeconnect` 11/11), `recover` 20/20, `dbdata` 23/23, `sessioncorrupt` 29/29, `spellfix` 100/100, `amatch1` 3.0–10.3 26/26, `shell1` 214/214, `shell2` 41/45 (2 `ENABLE_FTS3` C ile eşit, 2 önceden var olan `2.100.1/2.dump`).
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya yok; çalışan arka plan süreci yok.

@@ -505,7 +505,8 @@ impl DbdataCursor {
                     let (page, n_page) = self.load_page(ctx, self.i_pgno as u32)?;
                     self.a_page = page;
                     self.n_page = n_page;
-                    if self.a_page.is_some() && self.n_page >= 256 {
+                    // dbdata.c:605 (trunk 8a1d77e): skip oversized pages (> 65536).
+                    if self.a_page.is_some() && self.n_page >= 256 && self.n_page <= 65536 {
                         break;
                     }
                     self.a_page = None;
@@ -621,8 +622,13 @@ impl DbdataCursor {
                                 let mut n_rem: i64 = n_payload - i64::from(n_local);
                                 let mut pgno_ovfl: u32 = get_uint32(&a_page[i_off as usize..]);
                                 while n_rem > 0 {
-                                    let (a_ovfl, _n_ovfl) = self.load_page(ctx, pgno_ovfl)?;
+                                    let (a_ovfl, n_ovfl) = self.load_page(ctx, pgno_ovfl)?;
+                                    // dbdata.c:734 (trunk 8a1d77e): treat an overflow page shorter
+                                    // than the b-tree page as missing.
                                     let Some(a_ovfl) = a_ovfl else { break };
+                                    if n_ovfl < u {
+                                        break;
+                                    }
 
                                     let mut n_copy: i32 = u - 4;
                                     if i64::from(n_copy) > n_rem {

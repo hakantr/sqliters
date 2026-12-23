@@ -1520,8 +1520,7 @@ impl WriteHost<'_, '_> {
     }
 
     fn fts5_aux(&mut self, name: &str, args: &[RuntimeValue]) -> Result<RuntimeValue> {
-        let vals: Vec<Value> = args.iter().map(|a| a.value.clone()).collect();
-        crate::vtab_calls::call_fts5_aux(self.ctx, name, &vals).map(RuntimeValue::plain)
+        crate::vtab_calls::call_fts5_aux(self.ctx, name, args).map(RuntimeValue::plain)
     }
 
     /// The database of the connected virtual table a `P4_VTAB` operand names.
@@ -3241,15 +3240,7 @@ pub(crate) fn module_statement_prepare_check(ctx: &mut ExecContext<'_>, sql: &st
     ctx.inner.c_read_pending_schema_rows()?;
     let flags = crate::cgen::module_prep_flags();
     let _prep_flags = (flags != 0).then(|| crate::cgen::PrepFlagsScope::enter(flags));
-    let (res, _) = crate::cgen::prepare_nested(
-        &crate::cgen::DbState::of_ctx(ctx),
-        &ctx.inner.functions,
-        &ctx.inner.collations,
-        sql,
-        true,
-        None,
-    );
-    match res {
+    match crate::cgen::c_prepare_module_check(ctx.inner, sql) {
         PrepareResult::Error { code, message, .. } => Err(SqliteError::with_extended(code, message)),
         _ => Ok(()),
     }

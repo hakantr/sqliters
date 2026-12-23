@@ -327,6 +327,11 @@ pub trait VTabHostContext {
     fn query_sql_flags(&mut self, sql: &str, params: &[Value], _prepare_flags: u32) -> Result<Vec<Vec<Value>>> {
         self.query_sql(sql, params)
     }
+    /// Prepares `sql` with `prepare_flags` and immediately finalizes it (`sqlite3_prepare_v3` +
+    /// `sqlite3_finalize`), returning any prepare error without executing the statement.
+    fn prepare_check_flags(&mut self, sql: &str, prepare_flags: u32) -> Result<()> {
+        self.query_sql_flags(sql, &[], prepare_flags).map(|_| ())
+    }
     /// A module that steps a statement once and resets it (`if( SQLITE_ROW==sqlite3_step(p) ){
     /// ..column.. } sqlite3_reset(p)`, e.g. fts5's `PRAGMA data_version`): the first row, with
     /// no second step. `query_sql_flags` with the machine stopping after the first row.
@@ -710,6 +715,14 @@ pub trait VirtualTable: Send + Sync {
         _sql: &mut dyn LentSql,
     ) -> Result<()> {
         self.best_index_calls(info, calls)
+    }
+
+    /// Optional error message to return if `xBestIndex` is re-entered on this same virtual table
+    /// while an outer `best_index_lent` is still on the call stack (e.g., FTS5 `pConfig->bLock`
+    /// check for recursively defined external content tables, `fts5_main.c:648`, trunk `ef6e3ba`).
+    #[doc(hidden)]
+    fn reentrant_best_index_error(&self) -> Option<&'static str> {
+        None
     }
 
     /// Opens a new cursor over this virtual table (`xOpen`).

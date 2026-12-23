@@ -176,6 +176,9 @@ pub struct ConnectedVTabEntry {
     /// the generator asks of it when a nested statement names the table again
     /// (`has_scalar_overloads()`, `has_rename()`).
     pub busy_caps: Option<(bool, bool)>,
+    /// Optional error message when `xBestIndex` is re-entered on this instance while checked out
+    /// by an outer `best_index_lent` (e.g., FTS5 `ef6e3ba` recursive content table).
+    pub busy_best_index_err: Option<&'static str>,
     /// What a `P4_VTAB` operand names the instance by (C: the VTable address, `vtab:%p`):
     /// the address of the module's table object, fixed for the instance's life and kept when
     /// a schema clear retires it, so a running statement still reaches it.
@@ -574,6 +577,16 @@ impl VTabRegistry {
             .and_then(|b| b.iter().find(|e| e.p4_id == id))
             .or_else(|| self.retired.iter().find(|e| e.p4_id == id))
             .or_else(|| bucket?.iter().find(|e| name_eq_ignore_case(&e.table_name, table_name)))
+    }
+
+    /// Resolves `(db_name, table_name)` for a connected virtual table given its `p4_id`
+    /// (used by nested prepares that inherit an already-connected schema from `lend_schema_out`).
+    pub fn find_name_by_p4_id(&self, id: u64) -> Option<(String, String)> {
+        self.connected
+            .values()
+            .flatten()
+            .find(|e| e.p4_id == id)
+            .map(|e| (e.db_name.clone(), e.table_name.clone()))
     }
 
     /// [`Self::checkout_vtab_instance`] of the instance a `P4_VTAB` operand names (a retired
@@ -1678,6 +1691,12 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         self.query_sql(sql, params)
     }
 
+    fn prepare_check_flags(&mut self, sql: &str, prepare_flags: u32) -> Result<()> {
+        let _flags = crate::cgen::ModulePrepFlagsScope::enter(prepare_flags);
+        let prepared = crate::vdbe_host::module_statement_prepare_check(self.ctx, sql);
+        self.nested(prepared)
+    }
+
     fn table_column_metadata(
         &mut self,
         db: Option<&str>,
@@ -2008,6 +2027,7 @@ pub fn ensure_vtab_connected(
             instance_id: 0,
             busy_addr: 0,
             busy_caps: None,
+            busy_best_index_err: None,
             p4_id: 0,
             stmt_refs: 0,
             unlock_pending: false,
@@ -2065,6 +2085,7 @@ pub fn ensure_vtab_connected(
                 instance_id: 0,
                 busy_addr: 0,
                 busy_caps: None,
+            busy_best_index_err: None,
                 p4_id: 0,
                 stmt_refs: 0,
                 unlock_pending: false,
@@ -4091,6 +4112,7 @@ mod tests {
             instance_id: 0,
             busy_addr: 0,
             busy_caps: None,
+            busy_best_index_err: None,
             p4_id: 0,
             stmt_refs: 0,
             unlock_pending: false,

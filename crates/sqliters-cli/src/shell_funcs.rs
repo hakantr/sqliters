@@ -207,9 +207,25 @@ fn edit_func(args: &[RuntimeValue]) -> Result<RuntimeValue> {
 }
 
 /// edit(VALUE) and edit(VALUE,EDITOR) (registered unless the system has no system()).
-pub(crate) fn register_edit(db: &Connection) -> Result<()> {
+/// Checks safe mode at run time (`editFunc`, shell.c.in:2811, trunk b11a745) because the
+/// authorizer never sees functions inside schema CHECK constraints.
+pub(crate) fn register_edit(
+    db: &Connection,
+    capable_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    safe_mode_violation: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+) -> Result<()> {
     for n_arg in [1, 2] {
-        db.create_scalar_function("edit", n_arg, FunctionFlags::NONE, edit_func)?;
+        let state = std::sync::Arc::clone(&capable_state);
+        let violation = std::sync::Arc::clone(&safe_mode_violation);
+        db.create_scalar_function("edit", n_arg, FunctionFlags::NONE, move |args| {
+            if (state.load(std::sync::atomic::Ordering::Relaxed) & 1) != 0 {
+                let msg = "cannot use the edit() function in safe mode";
+                *violation.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(msg.to_owned());
+                return Err(SqliteError::new(sqliters::ErrorCode::Error, msg));
+            }
+            edit_func(args)
+        })?;
     }
     Ok(())
 }

@@ -1927,7 +1927,9 @@ pub(crate) fn config_set_value(
         if !(32..=64 * 1024).contains(&pgsz) {
             ok = false;
         } else {
-            cfg.pgsz = pgsz;
+            // fts5_config.c:959 (trunk 2f98790): cap pgsz so leaf size + 14-byte worst-case
+            // trailer cannot overflow the 16-bit szLeaf header field.
+            cfg.pgsz = pgsz.min(0xFFFF - FTS5_DATA_PADDING as i32);
         }
     } else if key.eq_ignore_ascii_case("hashsize") {
         let n = int_val(val).unwrap_or(-1);
@@ -2236,6 +2238,8 @@ impl Fts5Index {
                 it.i_leaf_offset = i_off;
                 it.i_rowid = it.i_rowid.wrapping_add(d as i64);
             } else if (it.flags & FTS5_SEGITER_ONETERM) == 0 {
+                // fts5_index.c:2307 (trunk 2e21a28): advancing hash scan finalizes posting list.
+                self.b_delete = false;
                 if !Self::seg_iter_hash_advance(it) {
                     it.leaf = None;
                     return Ok(());
@@ -2329,6 +2333,8 @@ impl Fts5Index {
         } else if it.is_hash {
             let mut advanced = false;
             if (it.flags & FTS5_SEGITER_ONETERM) == 0 {
+                // fts5_index.c:2386 (trunk 2e21a28): advancing hash scan finalizes posting list.
+                self.b_delete = false;
                 advanced = Self::seg_iter_hash_advance(it);
             }
             if !advanced {
@@ -3336,8 +3342,11 @@ impl Fts5Index {
                 let mut n = n_term;
                 if !w.writer.term.is_empty() {
                     n = 1 + prefix_compress(n_min, &w.writer.term, term);
+                    if n > n_term {
+                        // fts5_index.c:4619 (trunk 9191c5f): occurs only if terms are out of order.
+                        return Err(self.corrupt_idx());
+                    }
                 }
-                let n = n.min(n_term);
                 self.write_btree_term(ctx, w, &term[..n])?;
             }
         } else {

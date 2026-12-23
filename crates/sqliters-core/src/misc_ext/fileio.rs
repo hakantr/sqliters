@@ -109,6 +109,10 @@ fn write_file(file: &str, data: &RuntimeValue, mode: u32, mtime: i64, written: &
         // also for TEXT that is not valid UTF-8 (a blob || blob result).
         let bytes: Vec<u8> = super::sha::value_bytes(data);
         let mut rc = out.write_all(&bytes).is_err();
+        // fileio.c:496 (trunk 78a3a3b): also check flush/close failures.
+        if !rc && out.flush().is_err() {
+            rc = true;
+        }
         drop(out);
         if !rc && mode != 0 && fs::set_permissions(file, fs::Permissions::from_mode(mode & 0o777)).is_err() {
             rc = true;

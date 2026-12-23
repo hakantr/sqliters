@@ -74,8 +74,9 @@ pub(crate) fn poslist_next64(a: &[u8], n: i32, pi: &mut i32, pi_off: &mut i64) -
         let (v, nb) = get_varint32(a, i as usize);
         i += nb as i32;
         i_val = v as u32;
-        if i_val < 2 {
-            // This is a corrupt record. So stop parsing it here.
+        if i_val < 2 || i > n {
+            // fts5_buffer.c:192 (trunk 2e21a28): corrupt record (malformed position or
+            // column marker at end of position list whose varints ran past n).
             *pi_off = -1;
             return true;
         }
@@ -258,7 +259,7 @@ fn index_extract_colset(
     pos: usize,
     n_pos: usize,
     out: &mut Vec<u8>,
-) -> Option<(usize, usize)> {
+) -> std::result::Result<Option<(usize, usize)>, ()> {
     let mut p = pos;
     let mut a_copy = p;
     let p_end = pos + n_pos;
@@ -268,7 +269,7 @@ fn index_extract_colset(
         while colset[i] < i_current {
             i += 1;
             if i == colset.len() {
-                return None;
+                return Ok(None);
             }
         }
         // Advance pointer p until it points to pEnd or an 0x01 byte that is not part of a
@@ -284,12 +285,12 @@ fn index_extract_colset(
         }
         if colset[i] == i_current {
             if colset.len() == 1 {
-                return Some((a_copy, p - a_copy));
+                return Ok(Some((a_copy, p - a_copy)));
             }
             append_range(out, a, a_copy, p);
         }
         if p >= p_end {
-            return None;
+            return Ok(None);
         }
         a_copy = p;
         p += 1;
@@ -300,6 +301,10 @@ fn index_extract_colset(
             let (v, nb) = get_varint32(a, p);
             p += nb;
             i_current = v;
+        }
+        if p > p_end {
+            // fts5_index.c:3827 (trunk a15b130): position list ends part way through column number.
+            return Err(());
         }
     }
 }
@@ -830,13 +835,17 @@ impl Fts5Index {
                     let off = s.i_leaf_offset.max(0) as usize;
                     match index_extract_colset(cs, &leaf.p, off, s.n_pos.max(0) as usize, &mut buf)
                     {
-                        Some((start, len)) => {
+                        Ok(Some((start, len))) => {
                             mi.data_src = DataSrc::Leaf(i_seg, start);
                             mi.n_data = len as i32;
                         }
-                        None => {
+                        Ok(None) => {
                             mi.data_src = DataSrc::Poslist(0);
                             mi.n_data = buf.len() as i32;
+                        }
+                        Err(()) => {
+                            mi.poslist = buf;
+                            return Err(self.corrupt_idx());
                         }
                     }
                     mi.poslist = buf;
@@ -1630,7 +1639,9 @@ impl Fts5Index {
                 // Populate an iterator for each poslist that will be merged
                 let mut readers: Vec<(usize, PoslistReader)> = Vec::new();
                 for (ii, p) in p_t.ap_iter.iter().enumerate() {
-                    if i_rowid == p.i_rowid {
+                    // fts5_index.c:7446 (trunk 16f67c7): skip sub-iterators at EOF even if
+                    // they still hold iRowid.
+                    if !p.b_eof && i_rowid == p.i_rowid {
                         readers.push((ii, PoslistReader::init(p.data(), p.n_data)));
                     }
                 }

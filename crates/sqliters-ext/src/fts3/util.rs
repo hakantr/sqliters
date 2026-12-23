@@ -91,12 +91,18 @@ pub(crate) fn get_delta_varint(a: &[u8], p: &mut usize, val: &mut i64) {
     *val = (*val as u64).wrapping_add(v as u64) as i64;
 }
 
-/// `fts3PutDeltaVarint` (fts3.c:1193).
-pub(crate) fn put_delta_varint(out: &mut Vec<u8>, prev: &mut i64, val: i64) {
-    if val.wrapping_sub(*prev) >= 0 {
-        put_varint(out, val.wrapping_sub(*prev));
+/// `fts3PutDeltaVarint` (fts3.c:2097, trunk d829805): returns `Err(())` (`FTS_CORRUPT_VTAB`)
+/// if the varint would exceed `max_end`.
+pub(crate) fn put_delta_varint(out: &mut Vec<u8>, max_end: usize, prev: &mut i64, val: i64) -> Result<(), ()> {
+    let diff = val.wrapping_sub(*prev);
+    if diff >= 0 {
+        if varint_len(diff as u64) > max_end.saturating_sub(out.len()) {
+            return Err(());
+        }
+        put_varint(out, diff);
         *prev = val;
     }
+    Ok(())
 }
 
 /// `fts3PoslistCopy` (fts3.c:1204): copies the list (with its 0x00 terminator) and
@@ -123,8 +129,8 @@ pub(crate) fn poslist_copy(out: Option<&mut Vec<u8>>, a: &[u8], p: &mut usize) {
     *p = end;
 }
 
-/// `fts3ColumnlistCopy` (fts3.c:1221).
-pub(crate) fn columnlist_copy(out: Option<&mut Vec<u8>>, a: &[u8], p: &mut usize) {
+/// `fts3ColumnlistCopy` (fts3.c:2184, trunk d829805).
+pub(crate) fn columnlist_copy(out: Option<&mut Vec<u8>>, max_end: usize, a: &[u8], p: &mut usize) -> Result<(), ()> {
     let mut end = *p;
     let mut c = 0u8;
     while 0xFE & (b(a, end) | c) != 0 {
@@ -135,11 +141,19 @@ pub(crate) fn columnlist_copy(out: Option<&mut Vec<u8>>, a: &[u8], p: &mut usize
         }
     }
     if let Some(out) = out {
+        let n = end - *p;
+        if n > max_end.saturating_sub(out.len()) {
+            return Err(());
+        }
         let lo = (*p).min(a.len());
         let hi = end.min(a.len());
         out.extend_from_slice(&a[lo..hi]);
+        for _ in hi..end {
+            out.push(0);
+        }
     }
     *p = end;
+    Ok(())
 }
 
 /// `fts3ReadNextPos` (fts3.c:1238).
@@ -154,19 +168,24 @@ fn read_next_pos(a: &[u8], p: &mut usize, i: &mut i64) {
     }
 }
 
-/// `fts3PutColNumber` (fts3.c:1251).
-fn put_col_number(out: &mut Vec<u8>, i_col: i32) -> usize {
+/// `fts3PutColNumber` (fts3.c:2259, trunk d829805).
+fn put_col_number(out: &mut Vec<u8>, max_end: usize, i_col: i32) -> Result<usize, ()> {
     if i_col != 0 {
+        let need = 1 + varint_len(i_col as u64);
+        if need > max_end.saturating_sub(out.len()) {
+            return Err(());
+        }
         out.push(0x01);
-        1 + put_varint(out, i_col as i64)
+        Ok(1 + put_varint(out, i_col as i64))
     } else {
-        0
+        Ok(0)
     }
 }
 
-/// `fts3PoslistMerge` (fts3.c:1261): `Err(())` is `FTS_CORRUPT_VTAB`.
+/// `fts3PoslistMerge` (fts3.c:2285, trunk d829805): `Err(())` is `FTS_CORRUPT_VTAB`.
 pub(crate) fn poslist_merge(
     out: &mut Vec<u8>,
+    max_end: usize,
     a1: &[u8],
     pp1: &mut usize,
     a2: &[u8],
@@ -205,7 +224,7 @@ pub(crate) fn poslist_merge(
             let mut i1 = 0i64;
             let mut i2 = 0i64;
             let mut prev = 0i64;
-            let n = put_col_number(out, col1);
+            let n = put_col_number(out, max_end, col1)?;
             p1 += n;
             p2 += n;
             prev_col1 = col1;
@@ -218,7 +237,7 @@ pub(crate) fn poslist_merge(
             loop {
                 let old1 = i1;
                 let old2 = i2;
-                put_delta_varint(out, &mut prev, if i1 < i2 { i1 } else { i2 });
+                put_delta_varint(out, max_end, &mut prev, if i1 < i2 { i1 } else { i2 })?;
                 prev -= 2;
                 if i1 == i2 {
                     read_next_pos(a1, &mut p1, &mut i1);
@@ -243,13 +262,16 @@ pub(crate) fn poslist_merge(
             }
         } else if col1 < col2 {
             prev_col1 = col1;
-            p1 += put_col_number(out, col1);
-            columnlist_copy(Some(out), a1, &mut p1);
+            p1 += put_col_number(out, max_end, col1)?;
+            columnlist_copy(Some(out), max_end, a1, &mut p1)?;
         } else {
             prev_col2 = col2;
-            p2 += put_col_number(out, col2);
-            columnlist_copy(Some(out), a2, &mut p2);
+            p2 += put_col_number(out, max_end, col2)?;
+            columnlist_copy(Some(out), max_end, a2, &mut p2)?;
         }
+    }
+    if out.len() >= max_end {
+        return Err(());
     }
     out.push(POS_END);
     *pp1 = p1 + 1;
@@ -262,10 +284,12 @@ fn posval_ok(x: i64) -> bool {
     (2..=0x7fffffffi64 + 2).contains(&x)
 }
 
-/// `fts3PoslistPhraseMerge` (fts3.c:1333). Returns true when something was written.
+/// `fts3PoslistPhraseMerge` (fts3.c:2427, trunk d829805). Returns `Ok(true)` when something was
+/// written, `Ok(false)` when empty, or `Err(())` (`FTS_CORRUPT_VTAB`) on output overflow.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn poslist_phrase_merge(
     out: &mut Vec<u8>,
+    max_end: usize,
     n_token: i32,
     is_save_left: bool,
     is_exact: bool,
@@ -273,7 +297,7 @@ pub(crate) fn poslist_phrase_merge(
     pp1: &mut usize,
     a2: &[u8],
     pp2: &mut usize,
-) -> bool {
+) -> Result<bool, ()> {
     let start_len = out.len();
     let mut p1 = *pp1;
     let mut p2 = *pp2;
@@ -287,7 +311,7 @@ pub(crate) fn poslist_phrase_merge(
             col1 = c;
             p1 += n;
             if col1 == 0 {
-                return false;
+                return Ok(false);
             }
         }
         if b(a2, p2) == POS_COLUMN {
@@ -296,7 +320,7 @@ pub(crate) fn poslist_phrase_merge(
             col2 = c;
             p2 += n;
             if col2 == 0 {
-                return false;
+                return Ok(false);
             }
         }
         loop {
@@ -307,6 +331,9 @@ pub(crate) fn poslist_phrase_merge(
                 let mut pos1 = 0i64;
                 let mut pos2 = 0i64;
                 if col1 != 0 {
+                    if 1 + varint_len(col1 as u64) > max_end.saturating_sub(out.len()) {
+                        return Err(());
+                    }
                     out.push(POS_COLUMN);
                     put_varint(out, col1 as i64);
                 }
@@ -322,7 +349,7 @@ pub(crate) fn poslist_phrase_merge(
                         || (!is_exact && pos2 > pos1 && pos2 <= pos1 + n_token)
                     {
                         let save = if is_save_left { pos1 } else { pos2 };
-                        put_delta_varint(out, &mut prev, save + 2);
+                        put_delta_varint(out, max_end, &mut prev, save + 2)?;
                         prev -= 2;
                         save_valid = false;
                     }
@@ -349,8 +376,8 @@ pub(crate) fn poslist_phrase_merge(
                 if save_valid {
                     out.truncate(save_len);
                 }
-                columnlist_copy(None, a1, &mut p1);
-                columnlist_copy(None, a2, &mut p2);
+                let _ = columnlist_copy(None, 0, a1, &mut p1);
+                let _ = columnlist_copy(None, 0, a2, &mut p2);
                 if b(a1, p1) == 0 || b(a2, p2) == 0 {
                     break;
                 }
@@ -363,7 +390,7 @@ pub(crate) fn poslist_phrase_merge(
                 col2 = c;
                 p2 += n;
             } else if col1 < col2 {
-                columnlist_copy(None, a1, &mut p1);
+                let _ = columnlist_copy(None, 0, a1, &mut p1);
                 if b(a1, p1) == 0 {
                     break;
                 }
@@ -372,7 +399,7 @@ pub(crate) fn poslist_phrase_merge(
                 col1 = c;
                 p1 += n;
             } else {
-                columnlist_copy(None, a2, &mut p2);
+                let _ = columnlist_copy(None, 0, a2, &mut p2);
                 if b(a2, p2) == 0 {
                     break;
                 }
@@ -383,51 +410,55 @@ pub(crate) fn poslist_phrase_merge(
             }
         }
     }
+    if out.len() != start_len && out.len() >= max_end {
+        return Err(());
+    }
     poslist_copy(None, a2, &mut p2);
     poslist_copy(None, a1, &mut p1);
     *pp1 = p1;
     *pp2 = p2;
     if out.len() == start_len {
-        return false;
+        return Ok(false);
     }
     out.push(0x00);
-    true
+    Ok(true)
 }
 
-/// `fts3PoslistNearMerge` (fts3.c:2516). The second value is false when `fts3PoslistMerge`
-/// found a corrupt list: C ignores that return value, so the bytes it wrote stay in the output
-/// buffer but `*pp` is not advanced (`out` holds them).
+/// `fts3PoslistNearMerge` (fts3.c:2587, trunk d829805).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn poslist_near_merge(
     out: &mut Vec<u8>,
+    max_tmp: usize,
     n_right: i32,
     n_left: i32,
     a1: &[u8],
     pp1: &mut usize,
     a2: &[u8],
     pp2: &mut usize,
-) -> (bool, bool) {
+) -> Result<bool, ()> {
     let p1 = *pp1;
     let p2 = *pp2;
     let mut tmp1: Vec<u8> = Vec::new();
-    poslist_phrase_merge(&mut tmp1, n_right, false, false, a1, pp1, a2, pp2);
+    poslist_phrase_merge(&mut tmp1, max_tmp, n_right, false, false, a1, pp1, a2, pp2)?;
+    let p_end = out.len() + (*pp2 - p2);
     *pp1 = p1;
     *pp2 = p2;
+    let rem_tmp = max_tmp.saturating_sub(tmp1.len());
     let mut tmp2: Vec<u8> = Vec::new();
-    poslist_phrase_merge(&mut tmp2, n_left, true, false, a2, pp2, a1, pp1);
+    poslist_phrase_merge(&mut tmp2, rem_tmp, n_left, true, false, a2, pp2, a1, pp1)?;
     if !tmp1.is_empty() && !tmp2.is_empty() {
         let (mut x, mut y) = (0usize, 0usize);
-        let ok = poslist_merge(out, &tmp1, &mut x, &tmp2, &mut y).is_ok();
-        (true, ok)
-    } else if !tmp1.is_empty() {
-        let mut x = 0;
-        poslist_copy(Some(out), &tmp1, &mut x);
-        (true, true)
-    } else if !tmp2.is_empty() {
-        let mut x = 0;
-        poslist_copy(Some(out), &tmp2, &mut x);
-        (true, true)
+        poslist_merge(out, p_end, &tmp1, &mut x, &tmp2, &mut y)?;
+        Ok(true)
+    } else if !tmp1.is_empty() || !tmp2.is_empty() {
+        let a_copy = if !tmp1.is_empty() { &tmp1 } else { &tmp2 };
+        if a_copy.len() > p_end.saturating_sub(out.len()) {
+            return Err(());
+        }
+        out.extend_from_slice(a_copy);
+        Ok(true)
     } else {
-        (false, true)
+        Ok(false)
     }
 }
 
@@ -480,7 +511,8 @@ pub(crate) fn doclist_or_merge(desc: bool, a1: &[u8], a2: &[u8]) -> Result<Vec<u
         if p1.is_some() && p2.is_some() && diff == 0 {
             put_delta_varint3(&mut out, desc, &mut prev, &mut first, i1);
             let (mut x, mut y) = (p1.unwrap(), p2.unwrap());
-            poslist_merge(&mut out, a1, &mut x, a2, &mut y)?;
+            let max_end = a1.len() + a2.len() + FTS3_VARINT_MAX - 1;
+            poslist_merge(&mut out, max_end, a1, &mut x, a2, &mut y)?;
             p1 = Some(x);
             p2 = Some(y);
             get_delta_varint3(a1, &mut p1, a1.len(), desc, &mut i1);
@@ -502,9 +534,10 @@ pub(crate) fn doclist_or_merge(desc: bool, a1: &[u8], a2: &[u8]) -> Result<Vec<u
     Ok(out)
 }
 
-/// `fts3DoclistPhraseMerge` (fts3.c:1560): `right` is replaced by the merged list.
-pub(crate) fn doclist_phrase_merge(desc: bool, n_dist: i32, left: &[u8], right: &mut Vec<u8>) {
+/// `fts3DoclistPhraseMerge` (fts3.c:2865, trunk d829805): `right` is replaced by the merged list.
+pub(crate) fn doclist_phrase_merge(desc: bool, n_dist: i32, left: &[u8], right: &mut Vec<u8>) -> Result<(), ()> {
     let a_right = std::mem::take(right);
+    let max_end = if desc { a_right.len() + FTS3_VARINT_MAX } else { a_right.len() };
     let mut i1 = 0i64;
     let mut i2 = 0i64;
     let mut prev = 0i64;
@@ -522,7 +555,7 @@ pub(crate) fn doclist_phrase_merge(desc: bool, n_dist: i32, left: &[u8], right: 
             let first_save = first;
             put_delta_varint3(&mut out, desc, &mut prev, &mut first, i1);
             let (mut x, mut y) = (p1.unwrap(), p2.unwrap());
-            let ok = poslist_phrase_merge(&mut out, n_dist, false, true, left, &mut x, &a_right, &mut y);
+            let ok = poslist_phrase_merge(&mut out, max_end, n_dist, false, true, left, &mut x, &a_right, &mut y)?;
             p1 = Some(x);
             p2 = Some(y);
             if !ok {
@@ -545,6 +578,7 @@ pub(crate) fn doclist_phrase_merge(desc: bool, n_dist: i32, left: &[u8], right: 
         }
     }
     *right = out;
+    Ok(())
 }
 
 /// `sqlite3Fts3FirstFilter` (fts3.c:2830). `list` starts at `pList` and holds the bytes after
@@ -560,7 +594,7 @@ pub(crate) fn first_filter(delta: i64, list: &[u8], n_list: usize, out: &mut Vec
             out.push(0x02);
             written = true;
         }
-        columnlist_copy(None, list, &mut p);
+        let _ = columnlist_copy(None, 0, list, &mut p);
     }
     while p < n_list {
         p += 1;
@@ -575,7 +609,7 @@ pub(crate) fn first_filter(delta: i64, list: &[u8], n_list: usize, out: &mut Vec
             put_varint(out, col);
             out.push(0x02);
         }
-        columnlist_copy(None, list, &mut p);
+        let _ = columnlist_copy(None, 0, list, &mut p);
     }
     if written {
         out.push(0x00);

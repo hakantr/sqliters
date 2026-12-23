@@ -211,11 +211,13 @@ impl Fts3Module {
             z_compress = None;
             z_uncompress = None;
             if a_col.is_empty() {
-                // fts3ContentColumns (fts3.c:501)
+                // fts3ContentColumns (fts3.c:1125, trunk 5f02040): prepare with
+                // SQLITE_PREPARE_FROM_DDL (0x20) so content= obeys schema safety rules.
+                const SQLITE_PREPARE_FROM_DDL: u32 = 0x20;
                 let db = ctx.db_name().to_owned();
                 let zc = z_content.as_deref().unwrap();
                 let sel = format!("SELECT * FROM {}.{} LIMIT 0", sq(&db), sq(zc));
-                let _ = ctx.query_sql(&sel, &[])?;
+                ctx.prepare_check_flags(&sel, SQLITE_PREPARE_FROM_DDL)?;
                 let info = ctx.query_sql(&format!("PRAGMA {}.table_info({})", sq(&db), sq(zc)), &[])?;
                 for row in info {
                     if let Some(Value::Text(name)) = row.get(1) {
@@ -1343,7 +1345,7 @@ impl Fts3Csr {
             self.cache_deferred_doclists(ctx)?;
         }
         let id = self.i_prev_id;
-        let hit = ev.test_expr(&mut self.tree, root, id);
+        let hit = ev.test_expr(&mut self.tree, root, id)?;
         for d in self.tree.deferred.iter_mut() {
             d.list = None;
         }
@@ -1375,7 +1377,7 @@ impl Fts3Csr {
             let mut ctx = ctx;
             // fts3EvalNext (fts3.c:5834)
             loop {
-                ev.next_row(&mut self.tree, root);
+                ev.next_row(&mut self.tree, root)?;
                 self.is_eof = self.tree.nodes[root].b_eof;
                 self.require_seek = true;
                 self.i_prev_id = self.tree.nodes[root].i_docid;
@@ -1387,7 +1389,7 @@ impl Fts3Csr {
                         return Err(err("SQL logic error"));
                     }
                     let id = self.i_prev_id;
-                    if ev.test_expr(&mut self.tree, root, id) {
+                    if ev.test_expr(&mut self.tree, root, id)? {
                         break;
                     }
                     continue;

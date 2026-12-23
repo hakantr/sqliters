@@ -1166,6 +1166,10 @@ pub(crate) fn seg_writer_add(
         n_req = (1 + varint_len(term.len() as u64) + term.len() + varint_len(doclist.len() as u64) + doclist.len()) as i64;
     }
     let _ = n_data;
+    // fts3_write.c:2350 (trunk 8a7ca3d): reject leaf entries larger than i32::MAX.
+    if n_req > 0x7FFF_FFFF {
+        return Err(corrupt());
+    }
     w.n_leaf_data += n_req;
     put_varint(&mut w.data, n_prefix as i64);
     put_varint(&mut w.data, n_suffix as i64);
