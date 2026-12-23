@@ -5568,7 +5568,15 @@ impl Pager {
             // already writable, as in allocateBtreePage)
             return Err(SqliteError::new(ErrorCode::Full, "database or disk is full"));
         }
-        let size_before_alloc = self.page_count;
+        // `btreeGetUnusedPage(pBt, pgno, &pPage, bNoContent)` -> getPageNormal: the page comes
+        // zeroed (or, after the image was shortened in this transaction, with the content the
+        // file holds: "this causes the pager to load and journal the current page content
+        // before overwriting it") and the reference stays with the caller; then
+        // `sqlite3PagerWrite`. (pager.c getPageNormal: "if( !isOpen(pPager->fd) ||
+        // pPager->dbSize<pgno || noContent )" the page is zero-filled without a read; `dbSize`
+        // still has the size before the allocation, `sqlite3PagerWrite` raises it later.) A
+        // failed fetch leaves the image size as it was, as in C.
+        let slot = self.pager_get(allocated_pgno, !self.image_truncated)?;
         self.page_count = allocated_pgno;
         self.header.database_size_pages = allocated_pgno;
         // The first page after page 1 is the root of the first table (in every state C can
@@ -5578,17 +5586,6 @@ impl Pager {
         self.tx_journaled.grow_to(allocated_pgno);
         self.commit_phase_one_done = false;
         self.cache_modified = true;
-        // `btreeGetUnusedPage(pBt, pgno, &pPage, bNoContent)`: the page comes zeroed (or, after
-        // the image was shortened in this transaction, with the content the file holds: "this
-        // causes the pager to load and journal the current page content before overwriting
-        // it") and the reference stays with the caller; then `sqlite3PagerWrite`.
-        // (pager.c getPageNormal: "if( !isOpen(pPager->fd) || pPager->dbSize<pgno || noContent )"
-        // the page is zero-filled without a read; `dbSize` still has the size before the
-        // allocation, `sqlite3PagerWrite` raises it later.)
-        self.page_count = size_before_alloc;
-        let got = self.pager_get(allocated_pgno, !self.image_truncated);
-        self.page_count = allocated_pgno;
-        let slot = got?;
         if self.db_size < allocated_pgno {
             self.db_size = allocated_pgno;
         }

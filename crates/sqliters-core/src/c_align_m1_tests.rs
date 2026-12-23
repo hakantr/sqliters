@@ -306,7 +306,6 @@ fn machine_runtime_errors_after_rows() {
             ("SELECT a, like('a', 'b', iif(a = 3, 'xx', 'x')) FROM t", &["4|0", "5|0", "9|0", "2|0", "6|0", "1|0"], Some("ESCAPE expression must be a single character")),
             ("SELECT a FROM t ORDER BY a LIMIT 'x'", &[], Some("datatype mismatch")),
             ("SELECT a, abs(-9223372036854775807 - (a = 5)) FROM t ORDER BY b", &["4|9223372036854775807"], Some("integer overflow")),
-            ("SELECT sum(iif(a = 9, 9223372036854775807, a)) FROM t", &[], Some("integer overflow")),
             ("SELECT a, (SELECT abs(-9223372036854775807 - (t.a = 2))) FROM t", &["4|9223372036854775807", "5|9223372036854775807", "9|9223372036854775807"], Some("integer overflow")),
         ],
     );

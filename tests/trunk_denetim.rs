@@ -373,3 +373,52 @@ fn replace_through_wrapped_cell_pointer_like_c() {
     assert!(report.is_ok(), "{report:?}");
     assert_eq!(report.passed, 4);
 }
+
+/// 13c5b82, func.c sumStep/sumInverse/sumFinalize: the integer inputs are kept in a signed
+/// 128-bit total, so sum() never raises "integer overflow"; a total outside i64 is the nearest
+/// double, and a window frame that overflows transiently returns to the exact integer.
+#[test]
+fn sum_keeps_a_128_bit_integer_total() {
+    let conn = Connection::open_in_memory().unwrap();
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT sum(x) FROM (SELECT 9223372036854775807 x UNION ALL SELECT 9223372036854775807 \
+             UNION ALL SELECT -9223372036854775807)"
+        ),
+        vec!["9223372036854775807"]
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT total(x), avg(x), sum(x) FROM (SELECT 9223372036854775807 x UNION ALL SELECT 9223372036854775807)"
+        ),
+        vec!["1.8446744073709552e19|9.223372036854776e18|1.8446744073709552e19"]
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT sum(x) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (SELECT 9223372036854775807 x \
+             UNION ALL SELECT 9223372036854775807 UNION ALL SELECT -5 UNION ALL SELECT 7)"
+        ),
+        vec!["9223372036854775807", "1.8446744073709552e19", "9223372036854775802", "2"]
+    );
+}
+
+/// bb8de29, where.c whereReverseScanOrder(): PRAGMA reverse_unordered_selects does not reverse
+/// the scan of a subquery marked SF_OrderByReqd (the sorted input of a window function) nor a
+/// MATERIALIZED CTE.
+#[test]
+fn reverse_unordered_selects_spares_order_by_required_subqueries() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a,b); INSERT INTO t VALUES(1,10),(2,20),(3,30),(4,40); PRAGMA reverse_unordered_selects=1;")
+        .unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT a, sum(b) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"),
+        vec!["1|10", "2|30", "3|50", "4|70"]
+    );
+    assert_eq!(
+        rows(&conn, "WITH c AS MATERIALIZED (SELECT a FROM t) SELECT * FROM c"),
+        vec!["1", "2", "3", "4"]
+    );
+}

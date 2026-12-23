@@ -744,7 +744,7 @@ fn show_help(p: &mut ShellState, z_pattern: Option<&str>) -> usize {
     let mut n = 0usize;
     let pat: String = match z_pattern {
         None => "[a-z]".to_owned(),
-        Some("-a" | "-all" | "--all") => ".".to_owned(),
+        Some("-a" | "-all" | "--all" | "*") => ".".to_owned(),
         Some("0") => {
             let mut show = false;
             for h in AZ_HELP {
@@ -762,18 +762,33 @@ fn show_help(p: &mut ShellState, z_pattern: Option<&str>) -> usize {
         }
         Some(x) => x.to_owned(),
     };
-    let z_pat = format!(".{}*", pat.strip_prefix('.').unwrap_or(&pat));
+    // Seek documented commands for which zPattern is an exact prefix: first the whole command
+    // word (".PATTERN *"), then any prefix (shell.c.in showHelp, trunk 51bbafa).
+    let bare = pat.strip_prefix('.').unwrap_or(&pat);
+    let mut z_pat = format!(".{bare} *");
     let mut z_hit: Option<&str> = None;
     let mut j = 0usize;
-    for (i, h) in AZ_HELP.iter().enumerate() {
-        if glob(&z_pat, h) {
-            if let Some(hit) = z_hit {
-                p.outs(&format!("{hit}\n"));
+    let mut k = 0;
+    loop {
+        for (i, h) in AZ_HELP.iter().enumerate() {
+            if glob(&z_pat, h) {
+                if let Some(hit) = z_hit {
+                    p.outs(&format!("{hit}\n"));
+                }
+                z_hit = Some(h);
+                j = i + 1;
+                n += 1;
+                if k == 0 {
+                    z_pat = format!(".{bare}*");
+                    break;
+                }
             }
-            z_hit = Some(h);
-            j = i + 1;
-            n += 1;
         }
+        k += 1;
+        if !(n == 0 && k < 2) {
+            break;
+        }
+        z_pat = format!(".{bare}*");
     }
     if n > 0 {
         let hit = z_hit.unwrap_or("");

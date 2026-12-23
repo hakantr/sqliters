@@ -2015,13 +2015,16 @@ impl AggregateKind {
     }
 }
 
+/// `SumCtx` (func.c:1944, trunk 13c5b82): the sum of the integer inputs is `i_hi * 2^64 + i_lo`
+/// (cannot overflow), `n_non_int` counts the non-integer inputs. The element count `nAll` is
+/// kept by the owner (`AggregateAccumulator::count`, `FastSumAccum::count`).
 #[derive(Debug, Clone, Default)]
 struct SumCtx {
     r_sum: f64,
     r_err: f64,
-    i_sum: i64,
-    approx: bool,
-    ovrfl: bool,
+    i_lo: i64,
+    i_hi: i64,
+    n_non_int: i64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2089,109 +2092,146 @@ impl SumCtx {
         }
     }
 
+    /// `sumAddInt128()` (func.c:2014).
+    #[inline]
+    fn add_int128(&mut self, i_val: i64) {
+        let x = match self.i_lo.checked_add(i_val) {
+            Some(x) => x,
+            None => {
+                self.i_hi += if i_val > 0 { 1 } else { -1 };
+                self.i_lo.wrapping_add(i_val)
+            }
+        };
+        self.i_lo = x;
+    }
+
+    /// `sumSubInt128()` (func.c:2023).
+    #[inline]
+    fn sub_int128(&mut self, i_val: i64) {
+        let x = match self.i_lo.checked_sub(i_val) {
+            Some(x) => x,
+            None => {
+                self.i_hi -= if i_val > 0 { 1 } else { -1 };
+                self.i_lo.wrapping_sub(i_val)
+            }
+        };
+        self.i_lo = x;
+    }
+
+    /// `sumInt128ToDouble()` (func.c:2043): the double nearest to `i_hi * 2^64 + i_lo`.
+    fn int128_to_double(&self) -> f64 {
+        let mut h = (self.i_hi as u64).wrapping_sub((self.i_lo < 0) as u64);
+        let mut l = self.i_lo as u64;
+        let neg = (h as i64) < 0;
+        if neg {
+            l = (!l).wrapping_add(1);
+            h = (!h).wrapping_add((l == 0) as u64);
+        }
+        let mut r = 1.0f64;
+        while h != 0 {
+            l = (l >> 1) | (h << 63) | (l & 1);
+            h >>= 1;
+            r *= 2.0;
+        }
+        r *= l as f64;
+        if neg { -r } else { r }
+    }
+
+    /// `sumInitApprox()` (func.c:2067).
+    fn init_approx(&mut self) {
+        self.kbn_init(self.i_lo);
+        if self.i_hi != 0 {
+            self.kbn_step(self.i_hi as f64 * 18446744073709551616.0);
+        }
+    }
+
+    /// `sumAsDouble()` (func.c:2076).
+    fn as_double(&self) -> f64 {
+        if self.n_non_int != 0 {
+            let mut r = self.r_sum;
+            if self.r_err.is_finite() {
+                r += self.r_err;
+            }
+            r
+        } else if self.i_hi == 0 {
+            self.i_lo as f64
+        } else {
+            self.int128_to_double()
+        }
+    }
+
+    /// `sumStep()` (func.c:2095) after `sqlite3_value_numeric_type()`.
     fn step_val(&mut self, v: &Value, encoding: TextEncoding) {
         let Some(num) = Self::classify_numeric(v, encoding) else {
             return;
         };
-        if !self.approx {
-            match num {
-                SumNumeric::Float(f) => {
-                    self.kbn_init(self.i_sum);
-                    self.approx = true;
-                    self.kbn_step(f);
-                }
-                SumNumeric::Int(i) => {
-                    if let Some(next) = self.i_sum.checked_add(i) {
-                        self.i_sum = next;
-                    } else {
-                        self.ovrfl = true;
-                        self.kbn_init(self.i_sum);
-                        self.approx = true;
-                        self.kbn_step_i64(i);
-                        // (trunk a1d660d) "p->iSum = (i64)((u64)p->iSum + (u64)iVal);"
-                        self.i_sum = self.i_sum.wrapping_add(i);
-                    }
+        match num {
+            SumNumeric::Int(i) => {
+                self.add_int128(i);
+                if self.n_non_int != 0 {
+                    self.kbn_step_i64(i);
                 }
             }
-        } else {
-            match num {
-                SumNumeric::Int(i) => {
-                    self.kbn_step_i64(i);
-                    // (trunk a1d660d)
-                    if self.ovrfl {
-                        self.i_sum = self.i_sum.wrapping_add(i);
-                    }
+            SumNumeric::Float(f) => {
+                if self.n_non_int == 0 {
+                    self.init_approx();
                 }
-                SumNumeric::Float(f) => {
-                    self.ovrfl = false;
-                    self.kbn_step(f);
-                }
+                self.n_non_int += 1;
+                self.kbn_step(f);
             }
         }
     }
 
+    /// `sumInverse()` (func.c:2117) after `sqlite3_value_numeric_type()`.
     fn inverse_val(&mut self, v: &Value, encoding: TextEncoding) {
         let Some(num) = Self::classify_numeric(v, encoding) else {
             return;
         };
-        if !self.approx
-            && let SumNumeric::Int(i) = num
-        {
-            if let Some(next) = self.i_sum.checked_sub(i) {
-                self.i_sum = next;
-                return;
-            }
-            self.ovrfl = true;
-            self.approx = true;
-            self.kbn_init(self.i_sum);
-        }
         match num {
             SumNumeric::Int(i) => {
-                if i != i64::MIN {
-                    self.kbn_step_i64(-i);
-                } else {
-                    self.kbn_step_i64(i64::MAX);
-                    self.kbn_step_i64(1);
-                }
-                // (trunk a1d660d)
-                if self.ovrfl {
-                    self.i_sum = self.i_sum.wrapping_sub(i);
-                    self.recover_from_overflow();
+                self.sub_int128(i);
+                if self.n_non_int != 0 {
+                    if i != i64::MIN {
+                        self.kbn_step_i64(-i);
+                    } else {
+                        self.kbn_step_i64(i64::MAX);
+                        self.kbn_step_i64(1);
+                    }
                 }
             }
             SumNumeric::Float(f) => {
+                // Once the last non-integer value is removed, the result comes from the exact
+                // integer sum again.
+                debug_assert!(self.n_non_int > 0);
+                self.n_non_int -= 1;
                 self.kbn_step(-f);
             }
         }
     }
 
-    /// `sumRecoverFromOverflow(p)` (trunk a1d660d): if p->ovrfl is set, then the sum so far
-    /// consisted of integers only and overflowed an i64 at some point. In that case p->iSum
-    /// holds the exact value of the sum modulo 2^64, and the Kahan-Babuska-Neumaier
-    /// accumulator holds an approximation of the true sum that is accurate to far less than
-    /// 2^63. If the approximation shows that the true sum is once again within the range of an
-    /// i64, then it is equal to p->iSum, so return to exact integer arithmetic. This happens in
-    /// window frames when an xInverse call removes a row after the xStep call for a new row
-    /// caused a transient overflow.
-    fn recover_from_overflow(&mut self) {
-        let d = (self.r_sum + self.r_err - self.i_sum as f64) / 18446744073709551616.0;
-        if d > -0.5 && d < 0.5 {
-            self.approx = false;
-            self.ovrfl = false;
+    /// `sumFinalize()` (func.c:2152) for `n_all > 0`.
+    fn finalize_sum(&self, n_all: i64) -> Value {
+        if n_all == 0 {
+            Value::Null
+        } else if self.n_non_int == 0 && self.i_hi == 0 {
+            Value::Integer(self.i_lo)
+        } else {
+            Value::real(self.as_double())
         }
     }
 
-    #[inline]
-    fn combined_f64(&self) -> f64 {
-        if self.approx {
-            if self.r_err.is_finite() {
-                self.r_sum + self.r_err
-            } else {
-                self.r_sum
-            }
+    /// `avgFinalize()` (func.c:2165).
+    fn finalize_avg(&self, n_all: i64) -> Value {
+        if n_all == 0 {
+            Value::Null
         } else {
-            self.i_sum as f64
+            Value::real(self.as_double() / (n_all as f64))
         }
+    }
+
+    /// `totalFinalize()` (func.c:2173).
+    fn finalize_total(&self) -> Value {
+        Value::real(self.as_double())
     }
 }
 
@@ -2213,9 +2253,9 @@ impl FastSumAccum {
             ctx: SumCtx {
                 r_sum: 0.0,
                 r_err: 0.0,
-                i_sum: 0,
-                approx: false,
-                ovrfl: false,
+                i_lo: 0,
+                i_hi: 0,
+                n_non_int: 0,
             },
         }
     }
@@ -2234,19 +2274,9 @@ impl FastSumAccum {
     #[inline(always)]
     pub fn step_i64(&mut self, i: i64) {
         self.count += 1;
-        if !self.ctx.approx {
-            if let Some(next) = self.ctx.i_sum.checked_add(i) {
-                self.ctx.i_sum = next;
-                return;
-            }
-            self.ctx.ovrfl = true;
-            self.ctx.kbn_init(self.ctx.i_sum);
-            self.ctx.approx = true;
-        }
-        self.ctx.kbn_step_i64(i);
-        // (trunk a1d660d) "p->iSum = (i64)((u64)p->iSum + (u64)iVal);" once overflowed
-        if self.ctx.ovrfl {
-            self.ctx.i_sum = self.ctx.i_sum.wrapping_add(i);
+        self.ctx.add_int128(i);
+        if self.ctx.n_non_int != 0 {
+            self.ctx.kbn_step_i64(i);
         }
     }
 
@@ -2256,12 +2286,10 @@ impl FastSumAccum {
             return;
         }
         self.count += 1;
-        if !self.ctx.approx {
-            self.ctx.kbn_init(self.ctx.i_sum);
-            self.ctx.approx = true;
-        } else {
-            self.ctx.ovrfl = false;
+        if self.ctx.n_non_int == 0 {
+            self.ctx.init_approx();
         }
+        self.ctx.n_non_int += 1;
         self.ctx.kbn_step(f);
     }
 
@@ -2311,36 +2339,17 @@ impl FastSumAccum {
 
     #[inline]
     pub fn finalize_sum(&self) -> Result<Value> {
-        if self.count == 0 {
-            return Ok(Value::Null);
-        }
-        if self.ctx.approx {
-            if self.ctx.ovrfl {
-                Err(SqliteError::new(ErrorCode::Error, "integer overflow"))
-            } else {
-                Ok(Value::real(self.ctx.combined_f64()))
-            }
-        } else {
-            Ok(Value::Integer(self.ctx.i_sum))
-        }
+        Ok(self.ctx.finalize_sum(self.count))
     }
 
     #[inline]
     pub fn finalize_total(&self) -> Value {
-        if self.count == 0 && !self.ctx.approx {
-            Value::Real(0.0)
-        } else {
-            Value::real(self.ctx.combined_f64())
-        }
+        self.ctx.finalize_total()
     }
 
     #[inline]
     pub fn finalize_avg(&self) -> Value {
-        if self.count == 0 {
-            Value::Null
-        } else {
-            Value::real(self.ctx.combined_f64() / (self.count as f64))
-        }
+        self.ctx.finalize_avg(self.count)
     }
 }
 
@@ -2688,36 +2697,9 @@ impl AggregateAccumulator {
         }
         match self.kind {
             AggregateKind::CountStar | AggregateKind::Count => Ok(Value::Integer(self.count)),
-            AggregateKind::Sum => {
-                if self.count == 0 {
-                    return Ok(Value::Null);
-                }
-                if self.sum_ctx.approx {
-                    if self.sum_ctx.ovrfl {
-                        Err(SqliteError::new(ErrorCode::Error, "integer overflow"))
-                    } else {
-                        Ok(Value::real(self.sum_ctx.combined_f64()))
-                    }
-                } else {
-                    Ok(Value::Integer(self.sum_ctx.i_sum))
-                }
-            }
-            AggregateKind::Total => {
-                if self.count == 0 && !self.sum_ctx.approx {
-                    Ok(Value::Real(0.0))
-                } else {
-                    Ok(Value::real(self.sum_ctx.combined_f64()))
-                }
-            }
-            AggregateKind::Avg => {
-                if self.count == 0 {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::real(
-                        self.sum_ctx.combined_f64() / (self.count as f64),
-                    ))
-                }
-            }
+            AggregateKind::Sum => Ok(self.sum_ctx.finalize_sum(self.count)),
+            AggregateKind::Total => Ok(self.sum_ctx.finalize_total()),
+            AggregateKind::Avg => Ok(self.sum_ctx.finalize_avg(self.count)),
             AggregateKind::Min | AggregateKind::Max => Ok(self.best.clone().unwrap_or(Value::Null)),
             AggregateKind::GroupConcat => {
                 if self.concat_count == 0 {

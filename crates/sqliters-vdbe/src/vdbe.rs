@@ -7566,10 +7566,10 @@ impl Vdbe {
                         self.a_mem[reg].set_flags(MEM_AGG);
                         // sqlite3_aggregate_context(): "sqlite3VdbeMemClearAndResize(pMem, nByte)"
                         // (at least 32 bytes: sqlite3VdbeMemGrow); the sizes of the built-in
-                        // contexts: CountCtx 8, SumCtx 40, a Mem for min()/max().
+                        // contexts: CountCtx 8, SumCtx 48, a Mem for min()/max().
                         let n_byte = match &self.a_agg[reg] {
                             Some(AggCtx::MinMax { .. }) => 56,
-                            Some(AggCtx::Host(_)) if matches!(func.name.to_ascii_lowercase().as_str(), "sum" | "total" | "avg") => 40,
+                            Some(AggCtx::Host(_)) if matches!(func.name.to_ascii_lowercase().as_str(), "sum" | "total" | "avg") => 48,
                             _ => 32,
                         };
                         let m = &mut self.a_mem[reg];
