@@ -727,3 +727,73 @@ Koordinatör Tur 6 yönergesindeki **Görev 6A** (2 gerçek C karar hatası), **
   - `sqliters-pager --lib`: **38/38 PASS**
 - **Tcl (`run-one.sh` / `report.py`, `27b37bc5`):** `tkt2565` **30/30 (eşit)**, `memleak`/`soak`/`qrf04`/`alias`/`win32*` (9 dosya, tümü C ile `no-result` **eşit**), `8_3_names`/`analyze3` (`empty` **eşit**), `vtabrecurse` **68/68**, `fts5misc` **299/299**, `fts5content` **123/123**, `fts5savepoint` **12/12**, `savepoint` **139/139**, `schemareset` **51/51**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici `zz_*` / `testdir` / `__pycache__` yok; bu oturuma ait çalışan arka plan süreci yok.
+
+
+---
+
+# Tur 16 (Koordinatör Tur 7 — `phase7_gate_2`, `shell7`/`shellB`, Thread Ailesi, `interrupt` & `fts3defer`, 2026-12-23)
+
+Koordinatör Tur 7 yönergesindeki **Görev 7A**, **Görev 7B**, **Görev 7C** ve **Görev 7D** tamamlandı; her biri canlı referans C trunk (`27b37bc52ecc262e032936c5eb5971df212b84cd`, `3.56.0`) ile doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `cb9eecd6..HEAD`):**
+1. `cb9eecd6` — **Görev 7A:** `tests/phase7_vtab_json_fts5_rtree_gate.rs` içindeki `phase7_gate_2` alt test sayıları canlı C `27b37bc5` ile güncellendi (`json101`: 281->295, `jsonb01`: 40->45, `fts5limits`: 7->20). Not: `phase7_gate_2` listesinde `vtab2` de bulunduğu ve `fts3=1` olduğundan `vtab2` artık `vtab2-5.3`'ü çalıştırıp Tur 5'te belgelenen yapısal UTF-8 `&str` / ham `&[u8]` farkına takılır (17/18); diğer 3 kapı testi (`phase7_gate_1`, `phase7_gate_3`, `phase7_gate_4`) **PASS**'tır.
+2. `cb2e3b15` — **Görev 7B.1 (`shell7.test`):** `load_static_extension` (`crates/sqliters-tcltest/src/harness.rs`) içine `"diskused" => register_diskused` bağlandı; `crates/sqliters-core/src/misc_ext/diskused.rs:328` (`ext/misc/diskused.c:474`) ilk `pragma_database_list` sorgusundan dönen SQL/OOM hatasını `"no such database"` diye yutmak yerine `fail!()` ile üst katmana iletecek şekilde düzeltildi. `shell7.test` **909/909 PASS** (0 hata; C düz CLI'daki 3 `dbstat` hatası Rust'ta yok, toplam farkı `shell7-3-oom-*` `bellek-sayi`).
+3. `89f51620` — **Görev 7B.2 (`shellB.test` / `vacuum01.clitest`):**
+   - `crates/sqliters-cli/src/dotcmd.rs`: `.testctrl fault_install` (`shell.c.in:8663-8699, 13950-14027`) tam port edildi.
+   - `crates/sqliters-core/src/vdbe_host/vacuum.rs`: `fault_sim(601)` (`vacuum.c:58`) üzerindeki `#[cfg(feature = "test-diagnostics")]` kısıtı kaldırıldı.
+   - `crates/sqliters-core/src/lib.rs`: `VACUUM` (`vacuum.c:218`) `SQLITE_WriteSchema` (ancak `SQLITE_NoSchemaError` olmadan) etkin iken, `c_check_schema_load` C bayraklarıyla geçtikten sonra ikincil `Schema::ensure_fresh_with_rows` yüklemesine `writable_schema=true` iletilir. `vacuum01.clitest` **3/3**, `shellB.test` **5/5**, `vacuum2.test` **40/40** (tüm 7 `vacuum*.test` **3475/3475 PASS**).
+4. `bdb41d05` — **Görev 7D.1 (`interrupt.test`):** `crates/sqliters-btree/src/lib.rs:2565` (`clear_database_page_pinned`) içindeki gereksiz `self.check_interrupted()?` kaldırıldı (C `clearDatabasePage`, `btree.c:10385` `isInterrupted` denetlemez). Bu düzeltme hem `interrupt-1.2`'deki fazla 1 yinelemeyi (21->20, -2 alt test) kaldırdı hem de PRNG sırasını C ile eşitleyip `interrupt-4`'ü 2186->2187 (+1 alt test) yaptı: `interrupt.test` **3098/3098 (C ile EŞİT)**, `interrupt2.test` **27/27 (C ile EŞİT)**.
+5. `f30a76ae` — **Görev 7C.1 (`thread001`, `thread002`, `thread005`):**
+   - `sqliters-tcltest` bağlantı tutamaçları (ve `Changegroup::db`) `Rc<Connection>` -> `Arc<Connection>` yapıldı; ebeveyn ve `sqlthread spawn` işçileri arasında paylaşımlı `SharedDbPtrs` tablosu ve `dispatch_host_builtin` girişinde otomatik `ptr:0x...` içeri aktarma eklendi.
+   - `enter_db_mutex` / `leave_db_mutex` (`test_mutex.c:425-465`) yeniden girilebilir (`ReentrantDbMutex`) per-DB kilidiyle eklendi.
+   - `sqlthread open` (50ms tekrar deneyen `xBusy` ile, `test_thread.c:255-285`), `sqlthread id` (`test_thread.c:300-310`) ve `sqlthread parent` eklendi.
+   - Doğrulama: `thread001.test` **51/51**, `thread002.test` **14/14**, `thread005.test` **502/502** (tümü C ile **EŞİT**).
+6. `7a29ba87` — **Görev 7C.2 (`thread1`, `thread2`):** `sqlite/src/test4.c` içindeki tüm 15 komut (`thread_create`, `thread_wait`, `thread_halt`, `thread_argc`, `thread_argv`, `thread_colname`, `thread_result`, `thread_error`, `thread_compile`, `thread_step`, `thread_finalize`, `thread_swap`, `thread_db_get`, `thread_db_put`, `thread_stmt_get`) güvenli Rust'ta `crates/sqliters-tcltest/src/test4.rs` olarak port edildi (`Drop`'ta otomatik `halt_all`). Doğrulama: `thread1.test` **23/23 (C ile EŞİT)**, `thread2.test` **17/17 (C ile EŞİT)**.
+
+## 1. Görev 7D.2 — `sqlite/test/fts3defer.test` Teşhisi (`686` vs C `1760`)
+
+- `fts3defer.test` içindeki `dmt_modes` `{0 1 2}` -> `0` (yalnızca malloc-dışı alt testler) yapılarak C ve Rust koşuldu:
+  - **Malloc-dışı alt testler (`dmt_modes=0`):** C = **198/198** (`0 errors out of 199 tests`), Rust = **198/198** (**birebir eşit**, eksik yetenek/komut veya atlanan işlevsel test **yok**).
+  - **OOM faultsim alt testleri (`dmt_modes={1,2}` -> `fts3defer-2.3.5.{1,2}.{1..6}.{transient,persistent}.100000.*`):** C = **1562** (`1760 - 198`), Rust = **488** (`686 - 198`; Tur 5 `Vdbe`/`Program` `MemGuard` bütçelemesiyle `662`'den `686`'ya çıkmıştır).
+- **Sonuç:** Aradaki 1074 (önceki tabanda 1098) alt test farkı **%100 `do_malloc_test` / `bellek-sayi`** (FTS3 ertelenmiş belirteç yükleme yolundaki C `malloc` nokta sayısı farkı) kaynaklıdır; `sapmalar.tsv` koordinatör tarafından işlenmek üzere değiştirilmedi.
+
+## 2. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme & Clippy:** `cargo check -j 4 --workspace --all-targets`: 0 hata; değiştirilen tüm dosyalarda 0 derleyici ve **0 Clippy uyarısı**.
+- **Tcl & CLI (`27b37bc5`):** `shell7` **909/909**, `vacuum01.clitest` **3/3**, `shellB` **5/5**, `vacuum*` (7 dosya) **3475/3475**, `interrupt` **3098/3098 (C eşit)**, `interrupt2` **27/27 (C eşit)**, `thread001` **51/51 (C eşit)**, `thread002` **14/14 (C eşit)**, `thread005` **502/502 (C eşit)**, `thread1` **23/23 (C eşit)**, `thread2` **17/17 (C eşit)**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya / `__pycache__` / `testdir` ve bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 17 (Koordinatör Tur 8 — `btreeLockCarefully` & `lockMask`, `shared_err` 6550/6550, Ham Bayt `TEXT`, 2026-12-23)
+
+Koordinatör Tur 8 yönergesindeki **Görev 8A**, **Görev 8B** ve **Görev 8C** tamamlandı; her biri canlı referans C trunk (`27b37bc52ecc262e032936c5eb5971df212b84cd`, `3.56.0`) ile doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `622cfe34..HEAD`):**
+1. `622cfe34` — **Görev 8A (`btreeLockCarefully` & `sqlite3VdbeEnter` `lockMask`):**
+   - `crates/sqliters-btree/src/lib.rs`: C `btmutex.c:90-136` (`btreeLockCarefully`) tam port edildi (`Btree::enter_carefully`, `enter_all`, `enter_selected`, `SharedSlot::id`); ters sırada kilit isteyen iki iş parçacığında AB-BA kilitlenmesini engelleyen birim testi (`shared_slot_tests::enter_carefully_prevents_abba_deadlock`, 50 yineleme) eklendi.
+   - `crates/sqliters-core/src/attach.rs:183`: `ATTACH` içindeki çıplak `new_bt.enter()` yerine `ctx.inner.db_set.enter_new_btree(&mut new_bt)` (`btreeLockCarefully`) kullanıldı; `DualConnSession` her iki bağlantının paylaşımlı btree'lerini tek artan `SharedSlot::id` sıralamasıyla (ortak slotta kendini kilitlemeden) kilitleyecek şekilde düzeltildi.
+   - `crates/sqliters-core/src/lib.rs`, `db_set.rs`, `txn.rs`, `exec_ctx.rs`, `vdbe_host.rs`: C `vdbeaux.c:2125-2160` (`sqlite3VdbeEnter`/`sqlite3VdbeLeave`) port edildi — `Statement::step_inner` artık yalnızca deyimin `prog.btree_mask` kümesindeki btree'leri girer; `reprepare`/`abort`/`ScopedScalarSession`/çoklu-DB `commit_all_databases` yolları gerektiğinde `with_all_btrees` (`btreeLockCarefully`) ile güvenli şekilde yükseltir.
+   - `crates/sqliters-tcltest/src/{harness.rs,interp.rs}`: `cmd_lappend` için `lappend_in_place` (sonuç atıldığında $O(N^2)$ metin kopyasını kaldırır), `cmd_step` gereksiz `column_names` klon temizliği ve `import_shared_db_ptrs`'ın deyim tutamaçlarında (`stmt_serial`) genel `shared_ptrs` kilidini almaması eklendi.
+   - **`thread002.test` süre analizi (koordinatöre önemli not):**
+     - `gdb` ve `/proc/<pid>/stat` örneklemesiyle doğrulandı: `thread002.test` kilitlenmiyor (tüm iş parçacıkları sürekli ilerliyor, art arda **3/3 koşu `14/14 PASS`, `secs=92, 88, 88`**).
+     - `TIMEOUT=25`'in dolma nedeni kilitlenme değil, `target/debug/tclsuite` (`Cargo.toml` gereği `sqliters-core`/`sqliters-vdbe`/`sqliters-btree` `opt-level = 0`) çalışma hızı: 10×500 satırlık `SELECT * FROM aux1.t1` C `-O2` + bytecode Tcl'de `17 ms` sürerken debug `tclsuite`'de `195 ms` (`step` `90 ms` + string-eval `TclInterp` `105 ms`) sürer. Okuma kilidinin ~11× uzun tutulması 10 iş parçacığında `SQLITE_LOCKED` -> `after 200` bekleme sayısını ~4× artırır (C ~10s, debug `tclsuite` ~88s; `run-one.sh` varsayılanı `TIMEOUT=1500`).
+   - **Doğrulama:** `thread002` **3/3 ardışık 14/14 PASS** (88s/88s/92s), `thread001` **51/51 PASS**, `thread005` **502/502 PASS**, `thread1` **23/23 PASS**, `thread2` **17/17 PASS**, `shared` **210/210**, `shared2` **12/12**, `shared3` **15/15**, `shared6` **39/39**, `sharedlock` **12/12**, `backup` **873/873**, `sqliters-btree::shared_slot_tests` **2/2 PASS**.
+2. `7c7a2f1b` — **Görev 8B (`shared_err.test` 6550/6550 PASS):**
+   - `shared_err-9.transient.{0,3}`: `Pager::set_pragma_page_size` (`crates/sqliters-pager/src/lib.rs:3817`) C `sqlite3PagerSetPagesize` (`pager.c:3912-3926`) gibi yeni `pTmpSpace` bütçesini (`Self::charge_pager_tmp(size)?`) sayfa boyutunu/önbelleği değiştirmeden **önce** ayırıp `Result<()>` döner; `PrepareEffect::PageSize` (`crates/sqliters-core/src/lib.rs:9880`, `pragma.c:1165`) ve `ensure_temp_open` (`db_set.rs:2182`) `SQLITE_NOMEM`'i üst katmana iletir.
+   - `shared_err-12.{transient.{1,2},persistent.0}`: `invoke_db_delete_hook` (`crates/sqliters-tcltest/src/harness.rs:3045`) üzerine yazılan Tcl veritabanı komutunun `Arc<Connection>` kopyasını `shared_ptrs`'tan da çıkarır (kilidin dışında düşürür); böylece `shared_err-11`'deki eski `db` bağlantısı `SHARED_CACHE_LIST`'te sızıp `forcedelete test.db` sonrasında `shared_err-12`'ye bayat `BtShared` taşımaz.
+   - **Doğrulama:** `shared_err.test` **6550/6550 PASS (0 hata)**.
+3. `212b63de` — **Görev 8C (Ham bayt / geçersiz UTF-8 `TEXT` ve SQL metin sabitleri):**
+   - `crates/sqliters-vdbe/src/vdbe.rs:7916` (`OP_Function`): `out.to_value()` + `encode_into` (UTF-16 tekil vekilleri `U+FFFD`'ye çeviren kayıplı yol) yerine `out.change_encoding(encoding as u8)` (`vdbe.c` `sqlite3VdbeChangeEncoding` -> `utf::translate_bytes`) çağrıldı -> `tkt-3fe897352e.test` **4/4 PASS** (`EDA080`/`EDBFBF`).
+   - `crates/sqliters-vdbe/src/func_c.rs` & `crates/sqliters-types/src/record.rs`: `HEX`/`OCTET_LENGTH`/`value_text(Blob)` ve UTF-16 kayıt kodlaması `Value::RawText` için `utf::translate_bytes` / `read_utf8_c` kullanır.
+   - `crates/sqliters-codegen/src/{lib.rs,sqliteint.rs,tokenize.rs,parse.rs,util.rs,build_tab.rs,ddl.rs}` & `crates/sqliters-core/src/{cgen.rs,lib.rs}`: `Parse::z_sql_raw`, `align_utf8_bytes` (1:1 bayt hizalı UTF-8 ayna; geçersiz baytlar `CC_ID` uyumlu `'_'`), `sqlite3_dequote_bytes`, `prepare_tail_bytes` ve `Connection::prepare_bytes` eklendi (`build_tab.rs`/`ddl.rs` iç içe şema derlemelerinde `z_sql_raw` kaydedilip temizlenir).
+   - `crates/sqliters-tcltest/src/harness.rs`: `sqlite3_exec`/`sqlite3_exec_hex` geçersiz UTF-8 içeren ham SQL baytlarını `prepare_bytes` ile yürütür; `sqlite3_bind_text` (`test1.c:4229` `Tcl_GetByteArrayFromObj`) ham baytları `Value::RawText` olarak bağlar; `value_to_tcl_str` `Value::RawText`'i Tcl 8.6 `Tcl_UtfToUniChar` kuralıyla çözer.
+   - **Doğrulama:** `tkt-3fe897352e` **4/4 PASS**, `badutf2` **49/49 PASS**, `badutf` **36/36 PASS**, `enc` **116/116**, `enc2` **89/89**, `enc3` **15/15**, `bind` **118/118**, `func` **15039/15039**, `func2..5` **394/394**, `cast` **136/136**, `printf` **1436/1436**, `sqliters-vdbe` `utf::tests` + `func_c::tests` **4/4 PASS**.
+   - **CLI `misc004.sql`:** Testcase `1200..1223` (ve diğer 201 testcase) **PASS**; kalan 5 hata yalnızca `sqliters-cli`'de kayıtlı olmayan `percentile()` (testcase `2000..2004`, ham bayt/UTF-8 ile ilgisiz).
+   - **Kalan parser kapsamı notu (`vtab2-5.3`):** `vtab2-5.2` artık **PASS** (`vtab2` 17/18); yalnızca `vtab2-5.3` (UTF-16 veritabanında geçersiz UTF-8 *tablo tanıtıcısı* `%C8`/`%C9` için `Table::z_name` & `sqlite_master` DDL kaydı) açık kaldı (dize sabitleri tam ham bayt, şema tanıtıcıları hâlâ `String`).
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme & Clippy:** `cargo check -j 4 --workspace --all-targets`: 0 hata; değiştirilen tüm satırlarda **0 Clippy uyarısı**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya / `__pycache__` / `/tmp/t002*` ve bu oturuma ait arka plan süreci yok.

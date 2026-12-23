@@ -32,14 +32,15 @@ pub fn hex_to_int(h: u8) -> u8 {
 
 /// `sqlite3Dequote(z)`: convert an SQL-style quoted string into a normal string by removing
 /// the quote characters. The text is returned unchanged if it does not start with a quote.
-pub fn sqlite3_dequote(z: &str) -> String {
-    let b = z.as_bytes();
+/// Byte-preserving `sqlite3Dequote` (`util.c`): strips matching SQL quotes and unescapes
+/// doubled quote bytes without modifying raw non-UTF-8 bytes inside the token.
+pub fn sqlite3_dequote_bytes(b: &[u8]) -> Vec<u8> {
     if b.is_empty() {
-        return String::new();
+        return Vec::new();
     }
     let mut quote = b[0];
     if !is_quote(quote) {
-        return z.to_owned();
+        return b.to_vec();
     }
     if quote == b'[' {
         quote = b']';
@@ -65,7 +66,15 @@ pub fn sqlite3_dequote(z: &str) -> String {
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+pub fn sqlite3_dequote(z: &str) -> String {
+    let b = z.as_bytes();
+    if b.is_empty() || !is_quote(b[0]) {
+        return z.to_owned();
+    }
+    String::from_utf8_lossy(&sqlite3_dequote_bytes(b)).into_owned()
 }
 
 /// `sqlite3StrICmp(a,b)==0`

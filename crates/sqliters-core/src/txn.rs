@@ -30,6 +30,27 @@ pub(crate) fn rollback_all_databases_trip(
     reload_schemas_if_changed: bool,
     trip_code: i32,
 ) -> Result<()> {
+    let escalated = !ctx.inner.db_set.all_btrees_held()
+        && ctx.inner.db_set.slots().iter().any(|s| {
+            s.btree.as_ref().is_some_and(|bt| {
+                !bt.holds_mutex() && bt.transaction_state() != TransactionState::Open
+            })
+        });
+    if escalated {
+        ctx.inner.db_set.enter_btrees();
+    }
+    let res = rollback_all_databases_trip_inner(ctx, reload_schemas_if_changed, trip_code);
+    if escalated {
+        ctx.inner.db_set.leave_btrees();
+    }
+    res
+}
+
+fn rollback_all_databases_trip_inner(
+    ctx: &mut ExecContext<'_>,
+    reload_schemas_if_changed: bool,
+    trip_code: i32,
+) -> Result<()> {
     // main.c `sqlite3RollbackAll`: `db->flags &= ~(SQLITE_DeferFKs|SQLITE_CorruptRdOnly)`.
     ctx.inner.db_set.set_corrupt_rdonly(false);
     let write_only = !ctx.inner.schema_changed_in_tx;
@@ -236,14 +257,37 @@ pub(crate) fn commit_all_databases(
     }
 
     // Step 5: Atomic two-phase commit across all open `Btree`s (`commit_btrees_two_phase`).
+    // If any unheld sharable btree is in a transaction or we need `main`'s path for a multi-DB
+    // super-journal, escalate to hold all btree mutexes (`btreeLockCarefully`) for Step 5.
+    let n_write = ctx
+        .inner
+        .db_set
+        .slots()
+        .iter()
+        .filter(|s| s.btree.as_ref().is_some_and(|bt| bt.transaction_state() == TransactionState::Write))
+        .count();
+    let need_escalate = !ctx.inner.db_set.all_btrees_held()
+        && ((!ctx.inner.db_set.main_btree().holds_mutex() && n_write > 1)
+            || ctx.inner.db_set.slots().iter().any(|s| {
+                s.btree.as_ref().is_some_and(|bt| {
+                    !bt.holds_mutex() && bt.transaction_state() != TransactionState::Open
+                })
+            }));
+    if need_escalate {
+        ctx.inner.db_set.enter_btrees();
+    }
     let vfs = Arc::clone(ctx.inner.db_set.disk_vfs());
-    let main_db_path = ctx.inner.db_set.main_btree().db_path().map(Path::to_path_buf);
+    let main_db_path = if ctx.inner.db_set.main_btree().holds_mutex() {
+        ctx.inner.db_set.main_btree().db_path().map(Path::to_path_buf)
+    } else {
+        None
+    };
     let enable_8_3 = ctx.inner.db_set.slots().iter().any(|s| s.enable_8_3_names);
 
     let mut open_indices = Vec::with_capacity(ctx.inner.db_set.slot_count());
     let mut retain_reads = Vec::with_capacity(ctx.inner.db_set.slot_count());
     for (idx, slot) in ctx.inner.db_set.slots().iter().enumerate() {
-        if slot.btree.is_some() {
+        if slot.btree.as_ref().is_some_and(|bt| bt.holds_mutex()) {
             open_indices.push(idx);
             let bit = 1u16.checked_shl(idx as u32).unwrap_or(0);
             retain_reads.push((ctx.activity.other_read_db_mask & bit) != 0);
@@ -255,7 +299,7 @@ pub(crate) fn commit_all_databases(
             .inner.db_set
             .slots_mut()
             .iter_mut()
-            .filter_map(|s| s.btree.as_mut())
+            .filter_map(|s| s.btree.as_mut().filter(|bt| bt.holds_mutex()))
             .collect();
         commit_btrees_two_phase(
             vfs.as_ref(),
@@ -265,6 +309,9 @@ pub(crate) fn commit_all_databases(
             &retain_reads,
         )
     };
+    if need_escalate {
+        ctx.inner.db_set.leave_btrees();
+    }
 
     if let Err(e) = two_phase_res {
         return Err(pager_commit_failure(ctx, e));
@@ -487,7 +534,9 @@ pub(crate) fn c_statement_halt(ctx: &mut ExecContext<'_>) {
         ctx.stmt_tx.c_rowid_hi = None;
         ctx.stmt_tx.reverse_mixed_scan = false;
         for slot in ctx.inner.db_set.slots_mut() {
-            if let Some(ref mut bt) = slot.btree {
+            if let Some(ref mut bt) = slot.btree
+                && bt.holds_mutex()
+            {
                 bt.statement_end();
             }
         }

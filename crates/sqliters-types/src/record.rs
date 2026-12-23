@@ -69,7 +69,7 @@ pub fn serial_type_for_with_encoding(value: &Value, enc: TextEncoding) -> (u64, 
         }
         Value::RawText(b) if enc == TextEncoding::Utf8 => ((b.len() as u64) * 2 + 13, b.len()),
         Value::RawText(b) => {
-            let n = enc.encoded_byte_len(&String::from_utf8_lossy(b));
+            let n = enc.encoded_byte_len(&crate::value::read_utf8_c(b));
             ((n as u64) * 2 + 13, n)
         }
     }
@@ -460,7 +460,7 @@ fn write_serial_value(out: &mut Vec<u8>, value: &Value, serial_type: u64, enc: T
         (Value::Blob(b), _) => out.extend_from_slice(b),
         (Value::Text(s), _) => enc.encode_into(s, out),
         (Value::RawText(b), _) if enc == TextEncoding::Utf8 => out.extend_from_slice(b),
-        (Value::RawText(b), _) => enc.encode_into(&String::from_utf8_lossy(b), out),
+        (Value::RawText(b), _) => enc.encode_into(&crate::value::read_utf8_c(b), out),
         _ => unreachable!("serial_type matched value in encode_record"),
     }
 }

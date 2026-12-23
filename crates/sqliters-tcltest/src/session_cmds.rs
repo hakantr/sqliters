@@ -5,7 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use sqliters_core::Connection;
 use sqliters_core::session::{
@@ -35,7 +35,7 @@ const SQLITE_ERROR: i32 = 1;
 /// `TestSession` (line 24)
 struct TestSession {
     session: Option<Session>,
-    conn: Rc<Connection>,
+    conn: Arc<Connection>,
     filter_script: Option<String>,
 }
 
@@ -211,7 +211,7 @@ fn test_iter_data(it: &ChangesetIter) -> String {
     format_list(&var)
 }
 
-fn db_conn(host: &SharedHost, name: &str) -> TclResult<Rc<Connection>> {
+fn db_conn(host: &SharedHost, name: &str) -> TclResult<Arc<Connection>> {
     match crate::harness::resolve_db_conn_and_cmd_name(host, name) {
         Ok((_, conn, _)) => Ok(conn),
         Err(_) => err(format!("no such handle: {name}")),
@@ -282,7 +282,7 @@ pub(crate) fn destroy_iter(id: u64) {
     ITERS.with(|s| s.borrow_mut().remove(&id));
 }
 
-fn with_session<R>(id: u64, f: impl FnOnce(&Session, &Rc<Connection>) -> R) -> R {
+fn with_session<R>(id: u64, f: impl FnOnce(&Session, &Arc<Connection>) -> R) -> R {
     SESSIONS.with(|s| {
         let s = s.borrow();
         let t = s.get(&id).expect("session object");

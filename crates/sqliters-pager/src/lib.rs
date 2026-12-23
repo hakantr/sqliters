@@ -3814,20 +3814,25 @@ impl Pager {
 
     /// PRAGMA page_size's prepare-time sqlite3BtreeSetPageSize call, without a schema read.
     /// A fixed Btree ignores requests; nextPagesize belongs to the connection instead.
-    pub fn set_pragma_page_size(&mut self, size: i32) {
-        let Ok(mut size) = u32::try_from(size) else { return; };
-        if self.page_size_fixed || !DatabaseHeader::is_valid_page_size(size) { return; }
+    pub fn set_pragma_page_size(&mut self, size: i32) -> Result<()> {
+        let Ok(mut size) = u32::try_from(size) else { return Ok(()); };
+        if self.page_size_fixed || !DatabaseHeader::is_valid_page_size(size) { return Ok(()); }
         // sqlite3PagerSetPagesize() changes the size only while no page is referenced
         // (sqlite3PcacheRefCount()==0): a b-tree transaction holds page 1
-        if self.state != TransactionState::Open { return; }
+        if self.state != TransactionState::Open { return Ok(()); }
         if size == 512 && self.header.reserved_bytes > 32 { size = 1024; }
         if size != self.header.page_size {
+            // pager.c:3912 (`sqlite3PagerSetPagesize`): allocate new `pTmpSpace` BEFORE
+            // modifying `pageSize` or freeing the existing buffer; on OOM return
+            // `SQLITE_NOMEM` leaving the pager untouched (`shared_err-9`).
+            let guard = Self::charge_pager_tmp(size)?;
             self.notify_backup_restart();
             self.bump_data_version();
             self.header.page_size = size;
             self.pcache_reset();
-            self.pcache_sync_page_size();
+            self.pcache_sync_page_size_with(Some(guard));
         }
+        Ok(())
     }
 
     /// `sqlite3BtreeSetPageSize` -> `sqlite3PagerSetPagesize` (pager.c:3850): no I/O in the OPEN

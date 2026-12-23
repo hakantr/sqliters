@@ -444,7 +444,11 @@ fn analyze_filter_keyword(z: &[u8], mut pos: usize, last_token: i32) -> u8 {
 /// `sqlite3RunParser(pParse, zSql)`: run the parser (and, from its reduce actions, the code
 /// generator) on the statement text `pParse.z_sql`. Returns the number of errors.
 pub fn sqlite3_run_parser(p: &mut Parse) -> i32 {
-    let z: Vec<u8> = p.z_sql.as_bytes().to_vec();
+    let z: Vec<u8> = p
+        .z_sql_raw
+        .as_deref()
+        .unwrap_or_else(|| p.z_sql.as_bytes())
+        .to_vec();
     let mut pos: usize = 0;
     let mut last_token_parsed: i32 = -1;
     let mut mx_sql_len: i64 = p.db.a_limit[SQLITE_LIMIT_SQL_LENGTH as usize] as i64;

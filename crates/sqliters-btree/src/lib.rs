@@ -418,6 +418,12 @@ impl SharedSlot {
         })
     }
 
+    /// Monotonic ordering identifier for `btreeLockCarefully` (btmutex.c:105-136).
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// `sqlite3BtreeConnectionCount` (btree.c:11690): `pBt->nRef`.
     pub fn connection_count(&self) -> usize {
         self.n_ref.load(std::sync::atomic::Ordering::SeqCst)
@@ -558,12 +564,29 @@ impl Btree {
     }
 
     /// `sqlite3BtreeEnterAll` over the sharable handles of one connection (btmutex.c:200-222):
-    /// locks in ascending slot order, which is what `btreeLockCarefully`'s release and
-    /// re-acquire of the later `BtShared` mutexes achieves (btmutex.c:98-120).
+    /// locks in ascending slot order using `btreeLockCarefully` (btmutex.c:90-136), so even
+    /// nested/escalating calls when some higher-`id` handles are already locked cannot deadlock.
     pub fn enter_all(handles: &mut [&mut Btree]) {
-        handles.sort_by_key(|h| h.slot.as_ref().map_or(0, |s| s.id));
-        for handle in handles.iter_mut() {
-            handle.enter();
+        handles.sort_by_key(|h| h.slot_id());
+        for i in 0..handles.len() {
+            let (_, rest) = handles.split_at_mut(i);
+            let (cur, later) = rest.split_first_mut().expect("non-empty tail");
+            cur.enter_carefully_sorted(later);
+        }
+    }
+
+    /// `sqlite3VdbeEnter` (vdbeaux.c:2125-2142): enters only the sharable handles marked `true`,
+    /// while remaining deadlock-safe against any higher-`id` handles in `handles` that are
+    /// already locked on the same connection (`btreeLockCarefully`, btmutex.c:90-136).
+    pub fn enter_selected(handles: &mut [(&mut Btree, bool)]) {
+        handles.sort_by_key(|(h, _)| h.slot_id());
+        for i in 0..handles.len() {
+            if !handles[i].1 {
+                continue;
+            }
+            let (_, rest) = handles.split_at_mut(i);
+            let ((cur, _), later) = rest.split_first_mut().expect("non-empty tail");
+            cur.enter_carefully_selected_sorted(later);
         }
     }
 
@@ -930,8 +953,37 @@ impl Btree {
         self.slot.as_ref().map_or(1, |slot| slot.connection_count())
     }
 
-    /// `sqlite3BtreeEnter` (btmutex.c:105-133).
-    pub fn enter(&mut self) {
+    /// Ordering key for `btreeLockCarefully` (replaces `BtShared *` address order in
+    /// btmutex.c:105-136).
+    #[inline]
+    fn slot_id(&self) -> u64 {
+        self.slot.as_ref().map_or(0, |s| s.id)
+    }
+
+    /// `unlockBtreeMutex` (btmutex.c:41) without modifying `want_to_lock`: temporarily drops the
+    /// mutex so a lower-`id` slot can be locked without forming an AB-BA wait cycle.
+    fn release_mutex_keep_want(&mut self) {
+        if self.locked {
+            if let (Some(slot), Some(shared)) = (self.slot.as_ref(), self.shared.take()) {
+                slot.unlock(shared);
+            }
+            self.locked = false;
+        }
+    }
+
+    /// Re-acquires the `BtShared` mutex after [`Self::release_mutex_keep_want`] (btmutex.c:129-135).
+    fn reacquire_mutex_if_wanted(&mut self) {
+        if self.sharable && self.want_to_lock > 0 && !self.locked
+            && let Some(slot) = self.slot.as_ref()
+        {
+            self.shared = Some(slot.lock());
+            self.locked = true;
+        }
+    }
+
+    /// `btreeLockCarefully` (btmutex.c:90-136) when `later` is already sorted by ascending
+    /// `slot_id()` and contains all other handles on the connection with `slot_id() >= self.slot_id()`.
+    fn enter_carefully_sorted(&mut self, later: &mut [&mut Btree]) {
         let Some(slot) = self.slot.clone() else { return };
         if !self.sharable {
             return;
@@ -940,11 +992,92 @@ impl Btree {
         if self.locked {
             return;
         }
-        // `btreeLockCarefully` (btmutex.c:90-120): try without blocking first. (The ordered
-        // release of the connection's other handles before waiting is the job of
-        // `sqlite3BtreeEnterAll`, D2.)
-        self.shared = Some(slot.try_lock().unwrap_or_else(|| slot.lock()));
+        if let Some(shared) = slot.try_lock() {
+            self.shared = Some(shared);
+            self.locked = true;
+            return;
+        }
+        let my_id = slot.id;
+        for h in later.iter_mut() {
+            if h.sharable && h.slot_id() > my_id && h.locked {
+                h.release_mutex_keep_want();
+            }
+        }
+        self.shared = Some(slot.lock());
         self.locked = true;
+        for h in later.iter_mut() {
+            if h.sharable && h.slot_id() > my_id && h.want_to_lock > 0 && !h.locked {
+                h.reacquire_mutex_if_wanted();
+            }
+        }
+    }
+
+    fn enter_carefully_selected_sorted(&mut self, later: &mut [(&mut Btree, bool)]) {
+        let Some(slot) = self.slot.clone() else { return };
+        if !self.sharable {
+            return;
+        }
+        self.want_to_lock += 1;
+        if self.locked {
+            return;
+        }
+        if let Some(shared) = slot.try_lock() {
+            self.shared = Some(shared);
+            self.locked = true;
+            return;
+        }
+        let my_id = slot.id;
+        for (h, _) in later.iter_mut() {
+            if h.sharable && h.slot_id() > my_id && h.locked {
+                h.release_mutex_keep_want();
+            }
+        }
+        self.shared = Some(slot.lock());
+        self.locked = true;
+        for (h, _) in later.iter_mut() {
+            if h.sharable && h.slot_id() > my_id && h.want_to_lock > 0 && !h.locked {
+                h.reacquire_mutex_if_wanted();
+            }
+        }
+    }
+
+    /// `sqlite3BtreeEnter` with full `btreeLockCarefully` (btmutex.c:90-136) against the
+    /// connection's other sharable handles `others` (e.g. `ATTACH` entering a newly opened handle
+    /// while the connection already holds higher-`id` btree locks).
+    pub fn enter_carefully(&mut self, others: &mut [&mut Btree]) {
+        let Some(slot) = self.slot.clone() else { return };
+        if !self.sharable {
+            return;
+        }
+        self.want_to_lock += 1;
+        if self.locked {
+            return;
+        }
+        if let Some(shared) = slot.try_lock() {
+            self.shared = Some(shared);
+            self.locked = true;
+            return;
+        }
+        others.sort_by_key(|h| h.slot_id());
+        let my_id = slot.id;
+        for h in others.iter_mut() {
+            if h.sharable && h.slot_id() > my_id && h.locked {
+                h.release_mutex_keep_want();
+            }
+        }
+        self.shared = Some(slot.lock());
+        self.locked = true;
+        for h in others.iter_mut() {
+            if h.sharable && h.slot_id() > my_id && h.want_to_lock > 0 && !h.locked {
+                h.reacquire_mutex_if_wanted();
+            }
+        }
+    }
+
+    /// `sqlite3BtreeEnter` (btmutex.c:105-133) for a single standalone handle (no other sharable
+    /// handles held by this connection).
+    pub fn enter(&mut self) {
+        self.enter_carefully(&mut []);
     }
 
     /// `sqlite3BtreeLeave` (btmutex.c:168-179).
@@ -2562,7 +2695,9 @@ impl BtShared {
         depth: u32,
         n_entries: &mut u64,
     ) -> Result<()> {
-        self.check_interrupted()?;
+        // C clearDatabasePage() (btree.c:10385) does not check db->u1.isInterrupted;
+        // checking here caused OP_Destroy (DROP TABLE) to interrupt one opcode later
+        // than C (interrupt-1.2 ran 21 iterations instead of 20).
         if depth > 64 {
             return Err(crate::corrupt_bkpt(format!(
                 "b-tree deeper than 64 levels at page {pgno}"
@@ -7279,5 +7414,50 @@ mod shared_slot_tests {
         private.enter();
         let _ = private.transaction_state();
         private.leave();
+    }
+
+    /// btmutex.c:90-136 (`btreeLockCarefully`): entering a lower-`id` slot while holding a
+    /// higher-`id` slot releases the higher-`id` slot, waits for the lower-`id` slot, and
+    /// re-acquires the higher-`id` slot so opposite-order acquisition cannot AB-BA deadlock.
+    #[test]
+    fn enter_carefully_prevents_abba_deadlock() {
+        let slot1 = SharedSlot::new(BtShared::open_in_memory().unwrap());
+        let slot2 = SharedSlot::new(BtShared::open_in_memory().unwrap());
+        assert!(slot1.id() < slot2.id());
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (s1_a, s2_a, b_a) = (Arc::clone(&slot1), Arc::clone(&slot2), Arc::clone(&barrier));
+        let (s1_b, s2_b, b_b) = (Arc::clone(&slot1), Arc::clone(&slot2), Arc::clone(&barrier));
+
+        // Thread A holds slot2 (higher id), then carefully enters slot1 (lower id).
+        let ta = std::thread::spawn(move || {
+            for _ in 0..50 {
+                let mut h1 = Btree::attach(Arc::clone(&s1_a));
+                let mut h2 = Btree::attach(Arc::clone(&s2_a));
+                h2.enter();
+                b_a.wait();
+                h1.enter_carefully(&mut [&mut h2]);
+                assert!(h1.holds_mutex() && h2.holds_mutex());
+                h1.leave();
+                h2.leave();
+                b_a.wait();
+            }
+        });
+        // Thread B holds slot1 (lower id), then carefully enters slot2 (higher id).
+        let tb = std::thread::spawn(move || {
+            for _ in 0..50 {
+                let mut h1 = Btree::attach(Arc::clone(&s1_b));
+                let mut h2 = Btree::attach(Arc::clone(&s2_b));
+                h1.enter();
+                b_b.wait();
+                h2.enter_carefully(&mut [&mut h1]);
+                assert!(h1.holds_mutex() && h2.holds_mutex());
+                h2.leave();
+                h1.leave();
+                b_b.wait();
+            }
+        });
+        ta.join().unwrap();
+        tb.join().unwrap();
     }
 }

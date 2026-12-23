@@ -773,13 +773,14 @@ impl ScopedScalarSession<'_> {
         first_only: bool,
         prep_flags: u32,
     ) -> Result<ScopedQuery> {
-        let parsed = parse_one_for_prepare(sql).map(|(parsed, _)| parsed);
-        let inner = &mut *self.inner;
-        inner.ensure_usable()?;
-        let mut stmt = match Statement::prepare_in_session_flags(
-            self.shared,
-            inner,
-            sql,
+        let shared = self.shared;
+        self.inner.with_all_btrees(|inner| {
+            let parsed = parse_one_for_prepare(sql).map(|(parsed, _)| parsed);
+            inner.ensure_usable()?;
+            let mut stmt = match Statement::prepare_in_session_flags(
+                shared,
+                inner,
+                sql,
             PrepareMode::V2,
             prep_flags as u8,
         ) {
@@ -806,7 +807,7 @@ impl ScopedScalarSession<'_> {
         };
         if q.has_statement && (q.readonly || !readonly_only) {
             loop {
-                match stmt.step_in_session(self.shared, inner) {
+                match stmt.step_in_session(shared, inner) {
                     Ok(StepResult::Row(row)) => {
                         q.rows.push(row);
                         if first_only {
@@ -821,8 +822,9 @@ impl ScopedScalarSession<'_> {
                 }
             }
         }
-        let _ = stmt.finalize_in_session(self.shared, inner);
+        let _ = stmt.finalize_in_session(shared, inner);
         Ok(q)
+        })
     }
 }
 
@@ -878,37 +880,46 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
         if mode == PrepareMode::V2 {
             prep |= sqliters_codegen::consts::SQLITE_PREPARE_SAVESQL as u8;
         }
-        self.inner.ensure_usable()?;
-        Statement::prepare_in_session_flags(self.shared, self.inner, sql, mode, prep)
+        let shared = self.shared;
+        self.inner.with_all_btrees(|inner| {
+            inner.ensure_usable()?;
+            Statement::prepare_in_session_flags(shared, inner, sql, mode, prep)
+        })
     }
 
     fn finalize_stmt(&mut self, mut stmt: Statement) -> Result<()> {
-        stmt.finalize_in_session(self.shared, self.inner)
+        let shared = self.shared;
+        self.inner.with_all_btrees(|inner| stmt.finalize_in_session(shared, inner))
     }
 
     fn step_stmt(&mut self, stmt: &mut Statement) -> Result<StepResult> {
         // (Statement::step on the lent connection)
-        let res = stmt.step_in_session(self.shared, self.inner);
+        let shared = self.shared;
+        let res = self.inner.with_all_btrees(|inner| stmt.step_in_session(shared, inner));
         stmt.shared.mirror_error_offset.store(-1, Ordering::Relaxed);
         res.map_err(|e| stmt.shared.c_errmsg(e))
     }
 
     fn reset_stmt(&mut self, stmt: &mut Statement) -> Result<()> {
-        stmt.reset_lent(self.shared, self.inner)
+        let shared = self.shared;
+        self.inner.with_all_btrees(|inner| stmt.reset_lent(shared, inner))
     }
 
     fn table_column_metadata(&mut self, db: Option<&str>, table: &str, column: Option<&str>) -> Result<ColumnMetadata> {
-        self.inner.ensure_usable()?;
-        self.inner.ensure_schemas_loaded_for_prepare(false)?;
-        table_column_metadata_in(self.inner, db, table, column)
+        self.inner.with_all_btrees(|inner| {
+            inner.ensure_usable()?;
+            inner.ensure_schemas_loaded_for_prepare(false)?;
+            table_column_metadata_in(inner, db, table, column)
+        })
     }
 
     fn blob_open(&mut self, db: &str, table: &str, column: &str, rowid: i64, rw: bool) -> Result<Blob> {
-        Blob::open_lent(self.shared, self.inner, db, table, column, rowid, rw)
+        let shared = self.shared;
+        self.inner.with_all_btrees(|inner| Blob::open_lent(shared, inner, db, table, column, rowid, rw))
     }
 
     fn blob_close(&mut self, blob: Blob) -> Result<()> {
-        blob.close_lent(self.inner)
+        self.inner.with_all_btrees(|inner| blob.close_lent(inner))
     }
 
     fn set_hook(&mut self, hook: LentHook) -> Result<()> {
@@ -936,41 +947,43 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
     ) -> Result<(usize, QueryResult)> {
         // (any statement: the core's own checks refuse what C refuses while another
         // statement runs, such as DROP TABLE under an active reader)
-        let inner = &mut *self.inner;
-        inner.ensure_usable()?;
-        let mut stmt = Statement::prepare_in_session(self.shared, inner, sql, PrepareMode::V2)?;
-        let consumed = sql.len() - stmt.tail().len();
-        let result = (|| {
-            let names = stmt.named_parameters().clone();
-            for (name, position) in names {
-                let value = execution_context::catch_callback_panic("SQL parameter binding", || {
-                    Ok(binding(&name))
-                })?;
-                if let Some(value) = value
-                    && let Err(error) = stmt.set_bound_value(position, value, inner.binding_settings())
-                {
-                    let error = Statement::positional_bind_error(inner, error);
-                    if error.code != ErrorCode::TooBig {
-                        return Err(error);
+        let shared = self.shared;
+        self.inner.with_all_btrees(|inner| {
+            inner.ensure_usable()?;
+            let mut stmt = Statement::prepare_in_session(shared, inner, sql, PrepareMode::V2)?;
+            let consumed = sql.len() - stmt.tail().len();
+            let result = (|| {
+                let names = stmt.named_parameters().clone();
+                for (name, position) in names {
+                    let value = execution_context::catch_callback_panic("SQL parameter binding", || {
+                        Ok(binding(&name))
+                    })?;
+                    if let Some(value) = value
+                        && let Err(error) = stmt.set_bound_value(position, value, inner.binding_settings())
+                    {
+                        let error = Statement::positional_bind_error(inner, error);
+                        if error.code != ErrorCode::TooBig {
+                            return Err(error);
+                        }
                     }
                 }
-            }
-            let mut rows = Vec::new();
-            while let StepResult::Row(row) = stmt.step_in_session(self.shared, inner)? {
-                rows.push(row);
-                if first_row_only {
-                    break;
+                let mut rows = Vec::new();
+                while let StepResult::Row(row) = stmt.step_in_session(shared, inner)? {
+                    rows.push(row);
+                    if first_row_only {
+                        break;
+                    }
                 }
-            }
-            Ok(QueryResult {
-                column_names: stmt.column_names.clone(),
-                rows,
-            })
-        })();
-        let finalized = stmt.finalize_in_session(self.shared, inner);
-        let result = result?;
-        finalized?;
-        Ok((consumed, result))
+                Ok(QueryResult {
+                    column_names: stmt.column_names.clone(),
+                    rows,
+                })
+            })();
+            let finalized = stmt.finalize_in_session(shared, inner);
+            let result = result?;
+            finalized?;
+            Ok((consumed, result))
+        })
     }
 }
 
@@ -2103,6 +2116,14 @@ impl ConnectionShared {
     }
 
     pub(crate) fn enter(&self) -> Result<ConnSession<'_>> {
+        self.enter_with_btree_mask(None)
+    }
+
+    /// Enters the connection locking either all sharable btrees (`mask == None`, matching
+    /// `sqlite3BtreeEnterAll`, btmutex.c:200-222) or only the btrees in `mask` (`Some(mask)`,
+    /// matching `sqlite3VdbeEnter`, vdbeaux.c:2125-2142). When pending drops are queued, all
+    /// btrees are entered so drop cleanup can safely release any btree resources.
+    pub(crate) fn enter_with_btree_mask(&self, mask: Option<u32>) -> Result<ConnSession<'_>> {
         if is_conn_active_on_current_thread(self.conn_id) {
             return Err(SqliteError::misuse(
                 "reentrant call into active Connection on the same thread",
@@ -2118,15 +2139,20 @@ impl ConnectionShared {
         };
         let stack_guard = ActiveConnStackGuard::push(self.conn_id);
         let inner_guard = self.lock_inner();
+        let has_drops = self.has_pending_drops.load(Ordering::SeqCst);
+        let effective_mask = if has_drops { None } else { mask };
         // Transfer gate release responsibility to `ConnSession` BEFORE running `process_pending_drops`!
         gate_unwind.armed = false;
         let mut session = ConnSession {
             shared: self,
             guard: Some(inner_guard),
+            entered_btree_mask: effective_mask,
             _stack_guard: stack_guard,
         };
-        // `sqlite3BtreeEnterAll` of the API entry points (btmutex.c:200-222)
-        session.inner_mut().db_set.enter_btrees();
+        match effective_mask {
+            None => session.inner_mut().db_set.enter_btrees(),
+            Some(m) => session.inner_mut().db_set.enter_btrees_mask(m),
+        }
         sqliters_types::fp::set_fp_digits(self.fp_digits.load(Ordering::Relaxed));
         crate::schema::set_schema_sql_length_limit(session.inner().db_set.c_limits[1]);
         execution_context::set_current_text_encoding(session.inner().effective_encoding());
@@ -2134,7 +2160,7 @@ impl ConnectionShared {
         execution_context::set_current_like_pattern_limit(
             session.inner().runtime.like_pattern_limit.unwrap_or(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH as i32),
         );
-        if self.has_pending_drops.load(Ordering::SeqCst) {
+        if has_drops {
             let initial_drops = {
                 let mut pq = self.lock_pending_drops();
                 let batch = std::mem::take(&mut *pq);
@@ -2248,16 +2274,44 @@ impl ConnectionShared {
             second,
             first_guard: Some(first_guard),
             second_guard: Some(second_guard),
+            entered_second_mask: 0,
             src_is_first,
             _second_stack: second_stack,
             _first_stack: first_stack,
         };
-        if let Some(g) = session.first_guard.as_mut() {
-            g.db_set.enter_btrees();
+        // Lock all sharable btrees from both connections together in ascending `SharedSlot::id`
+        // order (`btmutex.c:90-136`) so opposite-order backups cannot AB-BA deadlock on shared
+        // slots. Skip duplicate `SharedSlot`s already owned by `first` to avoid self-deadlock.
+        let mut entered_second_mask = 0u64;
+        if let (Some(fg), Some(sg)) = (session.first_guard.as_mut(), session.second_guard.as_mut()) {
+            let mut first_slot_ids = Vec::new();
+            let mut handles = Vec::new();
+            for slot in fg.db_set.slots_mut() {
+                if let Some(bt) = slot.btree.as_mut()
+                    && bt.sharable()
+                {
+                    if let Some(s) = bt.shared_slot() {
+                        first_slot_ids.push(s.id());
+                    }
+                    handles.push(bt);
+                }
+            }
+            for (idx, slot) in sg.db_set.slots_mut().iter_mut().enumerate() {
+                if let Some(bt) = slot.btree.as_mut()
+                    && bt.sharable()
+                    && !bt.shared_slot().is_some_and(|s| first_slot_ids.contains(&s.id()))
+                {
+                    if idx < 64 {
+                        entered_second_mask |= 1u64 << idx;
+                    }
+                    handles.push(bt);
+                }
+            }
+            if !handles.is_empty() {
+                Btree::enter_all(&mut handles);
+            }
         }
-        if let Some(g) = session.second_guard.as_mut() {
-            g.db_set.enter_btrees();
-        }
+        session.entered_second_mask = entered_second_mask;
 
         if first.has_pending_drops.load(Ordering::SeqCst) {
             let first_drops = {
@@ -2553,6 +2607,7 @@ impl Drop for ConnectionShared {
 pub(crate) struct ConnSession<'a> {
     pub(crate) shared: &'a ConnectionShared,
     guard: Option<MutexGuard<'a, ConnectionInner>>,
+    entered_btree_mask: Option<u32>,
     _stack_guard: ActiveConnStackGuard,
 }
 
@@ -2579,7 +2634,10 @@ impl Drop for ConnSession<'_> {
             self.shared.sync_binding_settings(g);
         }
         if let Some(ref mut g) = self.guard {
-            g.db_set.leave_btrees();
+            match self.entered_btree_mask {
+                None => g.db_set.leave_btrees(),
+                Some(m) => g.db_set.leave_btrees_mask(m),
+            }
         }
         drop(self.guard.take());
         self.shared.drain_and_release_gate();
@@ -2591,6 +2649,7 @@ pub(crate) struct DualConnSession<'a> {
     second: &'a ConnectionShared,
     first_guard: Option<MutexGuard<'a, ConnectionInner>>,
     second_guard: Option<MutexGuard<'a, ConnectionInner>>,
+    entered_second_mask: u64,
     src_is_first: bool,
     _second_stack: ActiveConnStackGuard,
     _first_stack: ActiveConnStackGuard,
@@ -2622,7 +2681,14 @@ impl Drop for DualConnSession<'_> {
             self.first.sync_binding_settings(g);
         }
         if let Some(g) = self.second_guard.as_mut() {
-            g.db_set.leave_btrees();
+            for (idx, slot) in g.db_set.slots_mut().iter_mut().enumerate() {
+                if idx < 64
+                    && (self.entered_second_mask & (1u64 << idx)) != 0
+                    && let Some(bt) = slot.btree.as_mut()
+                {
+                    bt.leave();
+                }
+            }
         }
         if let Some(g) = self.first_guard.as_mut() {
             g.db_set.leave_btrees();
@@ -2648,6 +2714,24 @@ impl ConnectionInner {
         }
     }
 
+    /// Ensures all sharable btrees on this connection are entered for the duration of `f`
+    /// (`sqlite3BtreeEnterAll`, btmutex.c:200-222). Zero-cost pass-through when all btrees are
+    /// already held; safely escalates via `btreeLockCarefully` when under a partial `lockMask`.
+    pub(crate) fn with_all_btrees<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.db_set.all_btrees_held() {
+            return f(self);
+        }
+        struct LeaveAllOnDrop<'a>(&'a mut ConnectionInner);
+        impl Drop for LeaveAllOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.db_set.leave_btrees();
+            }
+        }
+        self.db_set.enter_btrees();
+        let guard = LeaveAllOnDrop(self);
+        f(guard.0)
+    }
+
     pub(crate) fn ensure_usable(&self) -> Result<()> {
         match &self.state {
             ConnectionState::Open => Ok(()),
@@ -2659,7 +2743,7 @@ impl ConnectionInner {
 
     #[inline]
     pub(crate) fn effective_encoding(&self) -> TextEncoding {
-        if self.db_set.main_btree().pager().page_count() > 0 {
+        if self.db_set.main_btree().holds_mutex() && self.db_set.main_btree().pager().page_count() > 0 {
             self.db_set.main_btree().encoding()
         } else {
             self.connection_encoding
@@ -2801,10 +2885,12 @@ impl ConnectionInner {
 
     #[inline]
     pub(crate) fn check_any_interrupted(&self) -> Result<()> {
-        if self.active_interrupt_flag.load(Ordering::SeqCst) {
+        if self.active_interrupt_flag.load(Ordering::SeqCst)
+            || self.db_set.interrupt_flag().load(Ordering::SeqCst)
+        {
             return Err(SqliteError::new(ErrorCode::Interrupt, "interrupted"));
         }
-        self.db_set.main_btree().check_interrupted()
+        Ok(())
     }
 
     pub(crate) fn publish(&self, shared: &ConnectionShared) {
@@ -3082,6 +3168,10 @@ impl ConnectionInner {
     }
 
     fn ensure_schemas_loaded_for_prepare(&mut self, force_recheck_open: bool) -> Result<bool> {
+        self.with_all_btrees(|this| this.ensure_schemas_loaded_for_prepare_inner(force_recheck_open))
+    }
+
+    fn ensure_schemas_loaded_for_prepare_inner(&mut self, force_recheck_open: bool) -> Result<bool> {
         let mut any_changed = false;
         let slot_cnt = self.db_set.slot_count();
         // prepare.c:459–478: main first, attached databases in reverse order,
@@ -3131,6 +3221,7 @@ impl ConnectionInner {
                 // (the rows of the one read of the load: the catalog is built from them, and the
                 // generator takes them again, prepare.c:392)
                 let pre = self.c_load_rows_of(idx);
+                let in_vacuum = self.db_set.vacuum.is_some();
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
@@ -3138,7 +3229,20 @@ impl ConnectionInner {
                 let prev_loaded = slot.c_loaded && slot.schema.loaded;
                 let load_res = match check {
                     Err(e) => Err(e),
-                    Ok(()) => slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref()),
+                    Ok(()) => {
+                        // vacuum.c:218 sets SQLITE_WriteSchema (not SQLITE_NoSchemaError) for
+                        // nested VACUUM statements; c_check_schema_load above already validated
+                        // the schema under C's exact flags.
+                        let prev_ws = bt.writable_schema();
+                        if in_vacuum {
+                            bt.set_writable_schema(true);
+                        }
+                        let r = slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref());
+                        if in_vacuum {
+                            bt.set_writable_schema(prev_ws);
+                        }
+                        r
+                    }
                 };
                 if let Some(rows) = pre {
                     if load_res.is_ok() { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
@@ -3191,6 +3295,7 @@ impl ConnectionInner {
                 // (the rows of the one read of the load: the catalog is built from them, and the
                 // generator takes them again, prepare.c:392)
                 let pre = self.c_load_rows_of(idx);
+                let in_vacuum = self.db_set.vacuum.is_some();
                 let slot = &mut self.db_set.slots_mut()[idx];
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
@@ -3198,7 +3303,20 @@ impl ConnectionInner {
                 let prev_loaded = slot.c_loaded && slot.schema.loaded;
                 let load_res = match check {
                     Err(e) => Err(e),
-                    Ok(()) => slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref()),
+                    Ok(()) => {
+                        // vacuum.c:218 sets SQLITE_WriteSchema (not SQLITE_NoSchemaError) for
+                        // nested VACUUM statements; c_check_schema_load above already validated
+                        // the schema under C's exact flags.
+                        let prev_ws = bt.writable_schema();
+                        if in_vacuum {
+                            bt.set_writable_schema(true);
+                        }
+                        let r = slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref());
+                        if in_vacuum {
+                            bt.set_writable_schema(prev_ws);
+                        }
+                        r
+                    }
                 };
                 if let Some(rows) = pre {
                     if load_res.is_ok() { self.db_set.slots_mut()[idx].c_store_schema_rows(rows); }
@@ -3558,7 +3676,9 @@ impl ConnectionInner {
             // `sqlite3VdbeHalt` → `closeAllCursors`: the cursors of the statement give their
             // pages back before its transaction (if it owns one) ends.
             for slot in self.db_set.slots_mut() {
-                if let Some(ref mut bt) = slot.btree {
+                if let Some(ref mut bt) = slot.btree
+                    && bt.holds_mutex()
+                {
                     bt.statement_end();
                 }
             }
@@ -3633,12 +3753,31 @@ impl ConnectionInner {
                             .get(1)
                             .is_some_and(|s| s.btree.is_some());
                     if need_sweep && summary.other_readers == 0 && summary.other_writers == 0 {
-                        for slot in self.db_set.slots_mut() {
-                            if let Some(ref mut bt) = slot.btree
-                                && bt.transaction_state() == TransactionState::Read
-                                && let Err(e) = bt.end_read_if_unused()
-                            {
-                                return Err(e);
+                        let need_all = self.db_set.slots().iter().any(|s| {
+                            s.btree.as_ref().is_some_and(|bt| {
+                                !bt.holds_mutex() && bt.transaction_state() == TransactionState::Read
+                            })
+                        });
+                        if need_all {
+                            self.with_all_btrees(|this| {
+                                for slot in this.db_set.slots_mut() {
+                                    if let Some(ref mut bt) = slot.btree
+                                        && bt.transaction_state() == TransactionState::Read
+                                    {
+                                        bt.end_read_if_unused()?;
+                                    }
+                                }
+                                Result::Ok(())
+                            })?;
+                        } else {
+                            for slot in self.db_set.slots_mut() {
+                                if let Some(ref mut bt) = slot.btree
+                                    && bt.holds_mutex()
+                                    && bt.transaction_state() == TransactionState::Read
+                                    && let Err(e) = bt.end_read_if_unused()
+                                {
+                                    return Err(e);
+                                }
                             }
                         }
                     }
@@ -3892,6 +4031,15 @@ impl ConnectionInner {
         err: &SqliteError,
         shared: &ConnectionShared,
     ) -> SqliteError {
+        self.with_all_btrees(|this| this.abort_read_io_error_inner(hid, err, shared))
+    }
+
+    fn abort_read_io_error_inner(
+        &mut self,
+        hid: HandleId,
+        err: &SqliteError,
+        shared: &ConnectionShared,
+    ) -> SqliteError {
         // vdbeaux.c:3370–3401: SQLITE_IOERR also rolls back a read-only
         // reader's whole transaction. INTERRUPT on a reader is different.
         self.activity.remove(hid);
@@ -3917,6 +4065,16 @@ impl ConnectionInner {
     }
 
     fn abort_write_statement(
+        &mut self,
+        hid: HandleId,
+        err: &SqliteError,
+        snap: WriteAbortSnapshot,
+        shared: &ConnectionShared,
+    ) -> SqliteError {
+        self.with_all_btrees(|this| this.abort_write_statement_guarded(hid, err, snap, shared))
+    }
+
+    fn abort_write_statement_guarded(
         &mut self,
         hid: HandleId,
         err: &SqliteError,
@@ -5395,6 +5553,21 @@ impl Connection {
 
     pub fn prepare_with_mode(&self, sql: &str, mode: PrepareMode) -> Result<Statement> {
         self.prepare_with_flags(sql, mode, 0)
+    }
+
+    /// `sqlite3_prepare_v2` over raw SQL bytes that may contain invalid UTF-8 inside string
+    /// literals (e.g. `badutf.test` / `badutf2.test` via `sqlite3_exec`).
+    pub fn prepare_bytes(&self, sql: &[u8]) -> Result<Statement> {
+        self.prepare_bytes_with_mode(sql, PrepareMode::V2)
+    }
+
+    /// `sqlite3_prepare` / `sqlite3_prepare_v2` over raw SQL bytes.
+    pub fn prepare_bytes_with_mode(&self, sql: &[u8], mode: PrepareMode) -> Result<Statement> {
+        if let Ok(s) = std::str::from_utf8(sql) {
+            return self.prepare_with_mode(s, mode);
+        }
+        let aligned = sqliters_codegen::align_utf8_bytes(sql);
+        cgen::with_raw_sql_bytes(sql, || self.prepare_with_mode(&aligned, mode))
     }
 
     /// `prepFlags` of `sqlite3Prepare()` for an interface: v2/v3 add `SQLITE_PREPARE_SAVESQL`.
@@ -9719,7 +9892,8 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
             PrepareEffect::PageSize { i_db, size } => {
                 inner.db_set.next_page_size = size;
                 if let Some(bt) = inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) {
-                    bt.pager_mut().set_pragma_page_size(size);
+                    // pragma.c:1165: `if( SQLITE_NOMEM==sqlite3BtreeSetPageSize(...) ) sqlite3OomFault(db)`
+                    bt.pager_mut().set_pragma_page_size(size)?;
                 }
             }
             PrepareEffect::Synchronous { i_db, level } => {
@@ -11417,6 +11591,12 @@ impl Statement {
 
     fn sync_live_stmt(&self, inner: &mut ConnectionInner) {
         if let Some(hid) = self.handle_id {
+            if let StatementLifecycle::Running(RunningExec::Machine { vm, .. }) = &self.lifecycle {
+                // Fast in-place update while stepping rows: avoids cloning `raw_sql` and
+                // rebuilding the full `StmtVtabRow` on every `SQLITE_ROW`.
+                inner.update_live_stmt_counters(hid, &vm.a_counter, vm.memory_used(), true);
+                return;
+            }
             inner.update_live_stmt(hid, self.live_stmt_row());
         }
     }
@@ -11997,7 +12177,8 @@ impl Statement {
             return Ok(());
         }
         let shared = Arc::clone(&self.shared);
-        let mut session = shared.enter()?;
+        let mask = if matches!(self.lifecycle, StatementLifecycle::Running(_)) { None } else { Some(0) };
+        let mut session = shared.enter_with_btree_mask(mask)?;
         self.reset_in_session(&shared, session.inner_mut())
     }
 
@@ -12056,7 +12237,8 @@ impl Statement {
     /// no-op), and returning any prior execution or halt/cleanup error.
     pub fn finalize(mut self) -> Result<()> {
         let shared = Arc::clone(&self.shared);
-        let mut session = shared.enter()?;
+        let mask = if matches!(self.lifecycle, StatementLifecycle::Running(_)) { None } else { Some(0) };
+        let mut session = shared.enter_with_btree_mask(mask)?;
         self.finalize_in_session(&shared, session.inner_mut())
     }
 
@@ -12103,16 +12285,18 @@ impl Statement {
     }
 
     fn reprepare_in_open_tx(&mut self, inner: &mut ConnectionInner) -> Result<()> {
-        // sqlite3Reprepare() is a sqlite3Prepare(): the generator's sqlite3_log calls of its one
-        // pass are written (where.c constructAutomaticIndex, SQLITE_WARNING_AUTOINDEX)
-        #[cfg(feature = "test-diagnostics")]
-        let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
-        let res = self.reprepare_in_open_tx_logged(inner);
-        #[cfg(feature = "test-diagnostics")]
-        if capture {
-            sqliters_types::test_diagnostics::end_codegen_log_capture();
-        }
-        res
+        inner.with_all_btrees(|inner| {
+            // sqlite3Reprepare() is a sqlite3Prepare(): the generator's sqlite3_log calls of its one
+            // pass are written (where.c constructAutomaticIndex, SQLITE_WARNING_AUTOINDEX)
+            #[cfg(feature = "test-diagnostics")]
+            let capture = sqliters_types::test_diagnostics::begin_codegen_log_capture();
+            let res = self.reprepare_in_open_tx_logged(inner);
+            #[cfg(feature = "test-diagnostics")]
+            if capture {
+                sqliters_types::test_diagnostics::end_codegen_log_capture();
+            }
+            res
+        })
     }
 
     fn reprepare_in_open_tx_logged(&mut self, inner: &mut ConnectionInner) -> Result<()> {
@@ -12413,13 +12597,36 @@ impl Statement {
         res.map_err(|e| self.shared.c_errmsg(e))
     }
 
+    /// `sqlite3VdbeEnter` (`vdbeaux.c:2125-2142`): returns `Some(btree_mask)` when this step
+    /// runs a pure VDBE program that only touches the btrees in `btree_mask`, or `None` when
+    /// all sharable btrees should be entered upfront.
+    fn step_btree_mask(&self) -> Option<u32> {
+        match &self.lifecycle {
+            StatementLifecycle::Running(RunningExec::Machine { vm, .. })
+                if !vm.prog.needs_connection() =>
+            {
+                Some(vm.prog.btree_mask)
+            }
+            StatementLifecycle::Ready | StatementLifecycle::Halted { .. }
+                if !self.expired
+                    && (self.category == Some(StmtCategory::Read)
+                        || (self.category == Some(StmtCategory::Write)
+                            && matches!(
+                                self.stmt.as_ref(),
+                                Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))
+                            ))) =>
+            {
+                let prog = self.c_machine.as_deref().or(self.c_machine_write.as_deref())?;
+                (!prog.needs_connection()).then_some(prog.btree_mask)
+            }
+            _ => None,
+        }
+    }
+
     fn step_inner(&mut self) -> Result<StepResult> {
-
-
-
-
         let shared = Arc::clone(&self.shared);
-        let mut session = shared.enter()?;
+        let mask = self.step_btree_mask();
+        let mut session = shared.enter_with_btree_mask(mask)?;
         self.step_in_session(&shared, session.inner_mut())
     }
 
@@ -13301,14 +13508,7 @@ impl Statement {
                 let summary = inner.activity.summary_excluding(hid, &inner.db_set);
                 let prev_ts = inner.runtime.stmt_timestamp_ms;
                 if prev_ts.is_none() {
-                    inner.runtime.stmt_timestamp_ms = Some(
-                        inner
-                            .db_set
-                            .main_btree()
-                            .pager()
-                            .vfs()
-                            .current_unix_millis(),
-                    );
+                    inner.runtime.stmt_timestamp_ms = Some(inner.db_set.current_unix_millis());
                 }
                 let mut expire_self_only = false;
                 let mut stmt_tx = StmtTxTracker {
@@ -13520,14 +13720,7 @@ impl Statement {
                 let param_ptr = &self.param_ptr;
                 let prev_ts = inner.runtime.stmt_timestamp_ms;
                 if prev_ts.is_none() {
-                    inner.runtime.stmt_timestamp_ms = Some(
-                        inner
-                            .db_set
-                            .main_btree()
-                            .pager()
-                            .vfs()
-                            .current_unix_millis(),
-                    );
+                    inner.runtime.stmt_timestamp_ms = Some(inner.db_set.current_unix_millis());
                 }
                 let mut expire_self_only = false;
                 let legacy_view_schema_changed = false;
@@ -13560,7 +13753,7 @@ impl Statement {
                             // (test oracle: C's program for the statement, on the machine)
                             if ctx.inner.runtime.stmt_timestamp_ms.is_none() {
                                 ctx.inner.runtime.stmt_timestamp_ms =
-                                    Some(ctx.inner.db_set.main_btree().pager().vfs().current_unix_millis());
+                                    Some(ctx.inner.db_set.current_unix_millis());
                             }
                             if step_live_vm {
                                 let mut vm = Box::new(vdbe_host::begin_write_vm(
@@ -13856,8 +14049,7 @@ impl Statement {
         let summary = inner.activity.summary_excluding(hid, &inner.db_set);
         let prev_timestamp = inner.runtime.stmt_timestamp_ms;
         if prev_timestamp.is_none() {
-            inner.runtime.stmt_timestamp_ms =
-                Some(inner.db_set.main_btree().pager().vfs().current_unix_millis());
+            inner.runtime.stmt_timestamp_ms = Some(inner.db_set.current_unix_millis());
         }
         let mut stmt_tx = state.returning_tail_tracker();
         let mut expire_self_only = false;

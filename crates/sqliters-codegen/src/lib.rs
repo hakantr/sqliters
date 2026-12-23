@@ -86,6 +86,50 @@ pub fn prepare(db: Db<'_>, z_sql: &str) -> PrepareResult {
     prepare_tail(db, z_sql).0
 }
 
+/// Converts raw SQL bytes into a valid UTF-8 `String` of the **exact same byte length**:
+/// valid UTF-8 chunks are copied verbatim and each invalid byte is replaced by `'?'` (1 byte).
+/// That guarantees every token byte offset in `raw` maps 1:1 to a valid UTF-8 boundary.
+pub fn align_utf8_bytes(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rem = raw;
+    while !rem.is_empty() {
+        match std::str::from_utf8(rem) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(e) => {
+                let n = e.valid_up_to();
+                if n > 0 {
+                    out.push_str(std::str::from_utf8(&rem[..n]).expect("valid prefix"));
+                }
+                let bad = e.error_len().unwrap_or(rem.len() - n);
+                for _ in 0..bad {
+                    // Any byte >= 0x80 is `CC_ID` (identifier char) in SQLite's tokenizer,
+                    // never `?` (`TK_VARIABLE`). Using `_` keeps `sqliters-syntax` aligned.
+                    out.push('_');
+                }
+                rem = &rem[n + bad..];
+            }
+        }
+    }
+    debug_assert_eq!(out.len(), raw.len());
+    out
+}
+
+/// [`prepare_tail`] over raw SQL bytes that may contain malformed UTF-8 inside string literals.
+pub fn prepare_tail_bytes(db: Db<'_>, z_sql_bytes: &[u8]) -> (PrepareResult, usize) {
+    if let Ok(s) = std::str::from_utf8(z_sql_bytes) {
+        return prepare_tail(db, s);
+    }
+    let mut p = Parse::new_bytes(db, z_sql_bytes);
+    p.adopt_schema_cache();
+    begin_imposter(&mut p);
+    tokenize::sqlite3_run_parser(&mut p);
+    let tail = p.z_tail;
+    (prepare_result(p), tail)
+}
+
 /// [`prepare`], also returning `pzTail`: the byte offset in `z_sql` of the first character
 /// past the statement that was compiled.
 pub fn prepare_tail(db: Db<'_>, z_sql: &str) -> (PrepareResult, usize) {

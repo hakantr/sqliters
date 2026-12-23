@@ -1756,6 +1756,10 @@ pub struct Parse<'a> {
 
     // ---- the statement text (C: zTail points at it; token offsets are relative to it) ----
     pub z_sql: String,
+    /// Original SQL bytes when the input contains invalid UTF-8; `z_sql` holds a 1:1
+    /// byte-aligned UTF-8 mirror (each invalid byte replaced by `'?'`) so every token byte
+    /// offset `t.z..t.z+t.n` is valid in both `z_sql` and `z_sql_raw`.
+    pub z_sql_raw: Option<Vec<u8>>,
     /// `pParse->zTail` after `sqlite3RunParser()`: byte offset of the first character past
     /// the statement
     pub z_tail: usize,
@@ -2012,6 +2016,7 @@ impl<'a> Parse<'a> {
             p_v_list: VList::default(),
             p_with: WithId::NULL,
             z_sql: z_sql.to_owned(),
+            z_sql_raw: None,
             z_tail: 0,
             a_expr: vec![Expr::default()],
             a_list: vec![ExprList::default()],
@@ -2494,6 +2499,27 @@ impl<'a> Parse<'a> {
     }
 
     /// The text of token `t` ("" for an empty or NULL token).
+    pub fn new_bytes(db: Db<'a>, z_sql_bytes: &[u8]) -> Parse<'a> {
+        if let Ok(s) = std::str::from_utf8(z_sql_bytes) {
+            return Self::new(db, s);
+        }
+        let aligned = crate::align_utf8_bytes(z_sql_bytes);
+        let mut p = Self::new(db, &aligned);
+        p.z_sql_raw = Some(z_sql_bytes.to_vec());
+        p
+    }
+
+    pub fn tok_bytes(&self, t: &Token) -> &[u8] {
+        if t.z == Token::NO_Z || t.n == 0 {
+            &[]
+        } else {
+            let src = self.z_sql_raw.as_deref().unwrap_or_else(|| self.z_sql.as_bytes());
+            let a = (t.z as usize).min(src.len());
+            let b = (a + (t.n & 0x7fff_ffff) as usize).min(src.len());
+            &src[a..b]
+        }
+    }
+
     pub fn tok_str(&self, t: &Token) -> &str {
         if t.z == Token::NO_Z || t.n == 0 {
             ""

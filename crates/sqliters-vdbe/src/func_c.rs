@@ -25,8 +25,8 @@ fn value_text<'a>(v: &'a Value, enc: TextEncoding) -> Option<Cow<'a, [u8]>> {
             if enc == TextEncoding::Utf8 {
                 Some(Cow::Borrowed(b.as_slice()))
             } else {
-                // The blob is text in the database encoding (UTF-16).
-                Some(Cow::Owned(enc.decode_bytes(b).into_bytes()))
+                // The blob is text in the database encoding (UTF-16), translated via utf.c.
+                Some(Cow::Owned(crate::utf::translate_bytes(b, enc as u8, 1)))
             }
         }
     }
@@ -870,6 +870,10 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
         "OCTET_LENGTH" if args.len() == 1 => Ok(match &args[0] {
             Value::Null => Value::Null,
             Value::Blob(b) => Value::Integer(b.len() as i64),
+            Value::RawText(b) if enc == TextEncoding::Utf8 => Value::Integer(b.len() as i64),
+            Value::RawText(b) => {
+                Value::Integer(crate::utf::translate_bytes(b, 1, enc as u8).len() as i64)
+            }
             Value::Text(s) => {
                 if enc == TextEncoding::Utf8 {
                     Value::Integer(s.len() as i64)
@@ -888,6 +892,8 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
                 Value::Null => Cow::Borrowed(&[][..]),
                 Value::Blob(b) => Cow::Borrowed(b.as_slice()),
                 Value::Text(s) if enc == TextEncoding::Utf8 => Cow::Borrowed(s.as_bytes()),
+                Value::RawText(b) if enc == TextEncoding::Utf8 => Cow::Borrowed(b.as_slice()),
+                Value::RawText(b) => Cow::Owned(crate::utf::translate_bytes(b, 1, enc as u8)),
                 // A number has no stored text: sqlite3_value_blob() renders it as UTF-8.
                 Value::Integer(_) | Value::Real(_) => {
                     Cow::Owned(args[0].to_text_lossy().into_bytes())
@@ -897,15 +903,7 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
                     if enc == TextEncoding::Utf8 {
                         Cow::Owned(s.into_bytes())
                     } else {
-                        let mut out = Vec::with_capacity(s.len() * 2);
-                        for u in s.encode_utf16() {
-                            if enc == TextEncoding::Utf16Be {
-                                out.extend_from_slice(&u.to_be_bytes());
-                            } else {
-                                out.extend_from_slice(&u.to_le_bytes());
-                            }
-                        }
-                        Cow::Owned(out)
+                        Cow::Owned(crate::utf::translate_bytes(s.as_bytes(), 1, enc as u8))
                     }
                 }
             };

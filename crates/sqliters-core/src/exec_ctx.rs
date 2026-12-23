@@ -359,11 +359,7 @@ impl ExecContext<'_> {
 
     #[inline]
     pub(crate) fn encoding(&self) -> TextEncoding {
-        if self.inner.db_set.main_btree().pager().page_count() > 0 {
-            self.inner.db_set.main_btree().encoding()
-        } else {
-            self.inner.connection_encoding
-        }
+        self.inner.effective_encoding()
     }
 
     #[inline]

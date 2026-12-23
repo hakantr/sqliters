@@ -93,10 +93,7 @@ impl WriteHost<'_, '_> {
                 // vacuum.c:54-58 (trunk 077dcbf): only allow the exact SQL prefixes that SQLite
                 // writes for tables, indexes, and data copy so corrupt schemas cannot execute
                 // CREATE TRIGGER / CREATE VIRTUAL TABLE / arbitrary SQL during VACUUM.
-                #[cfg(feature = "test-diagnostics")]
                 let fault601 = || sqliters_types::test_diagnostics::fault_sim(601) != 0;
-                #[cfg(not(feature = "test-diagnostics"))]
-                let fault601 = || false;
                 if b_select
                     && let Some(sub) = sub
                     && (sub.starts_with("CREATE TABLE ")
