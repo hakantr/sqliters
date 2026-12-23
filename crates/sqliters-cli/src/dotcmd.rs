@@ -2372,7 +2372,7 @@ fn shell_faultsim_callback(i_arg: i32) -> i32 {
 }
 
 fn dot_cmd_testctrl_fault_install(p: &mut ShellState, az: &[String]) -> i32 {
-    use sqliters::types::test_diagnostics::set_fault_sim_callback;
+    use sqliters::types::fault::set_fault_sim_callback;
     let n_arg = az.len();
     let mut b_show_help = n_arg <= 2;
     let mut rc = 0;

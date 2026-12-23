@@ -37,6 +37,7 @@ pub mod carray_mem;
 pub use carray_mem::{test_pointer_to_string, test_string_to_pointer, CarrayBind, CarrayBlock, CarrayData, CarrayMemory};
 pub mod compile_options;
 pub mod error;
+pub mod fault;
 pub mod fp;
 #[doc(hidden)]
 pub mod function_aux;
