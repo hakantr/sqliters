@@ -422,3 +422,33 @@ fn reverse_unordered_selects_spares_order_by_required_subqueries() {
         vec!["1", "2", "3", "4"]
     );
 }
+
+/// a080e2a, vdbemem.c sqlite3VdbeMemCast(): CAST() clears MEM_FromBind even when its operand is
+/// a bound parameter (misc007.sql 1800-1820).
+#[test]
+fn cast_clears_from_bind_for_fts3_tokenizer() {
+    let conn = Connection::open_in_memory().unwrap();
+    let q = conn
+        .query(
+            "SELECT typeof(fts3_tokenizer(?1)), typeof(fts3_tokenizer(?1 || ''))",
+            &[Value::Text("simple".into())],
+        )
+        .unwrap();
+    assert_eq!(q.rows[0].values(), &[Value::Text("blob".into()), Value::Text("null".into())]);
+
+    let q = conn
+        .query(
+            "SELECT typeof(fts3_tokenizer(CAST(?1 AS TEXT)))",
+            &[Value::Text("simple".into())],
+        )
+        .unwrap();
+    assert_eq!(q.rows[0].values(), &[Value::Text("null".into())]);
+
+    let q = conn
+        .query(
+            "SELECT typeof(fts3_tokenizer(CAST(?1 AS BLOB)))",
+            &[Value::Blob(b"simple".to_vec())],
+        )
+        .unwrap();
+    assert_eq!(q.rows[0].values(), &[Value::Text("null".into())]);
+}
