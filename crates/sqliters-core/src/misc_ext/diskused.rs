@@ -326,7 +326,11 @@ fn diskused(sql: &mut dyn ScopedScalarSql, schema: Option<String>) -> std::resul
         &mut ii,
         &pf("SELECT 1 FROM pragma_database_list WHERE name=%Q COLLATE nocase", &[sch()]),
     );
-    if rc != 0 || ii == 0 {
+    // diskused.c:474-478: propagate SQL/OOM error before checking whether the schema exists.
+    if rc != 0 {
+        fail!();
+    }
+    if ii == 0 {
         s.reset();
         return Ok(Some("no such database".to_owned()));
     }
