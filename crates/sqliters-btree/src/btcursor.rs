@@ -972,8 +972,13 @@ impl BtShared {
         }
         let mut ovfl_in = 0;
         if info.n_payload > u32::from(info.n_local) {
-            // "if( aIn+nIn+4>pSrc->pPage->aDataEnd ) return SQLITE_CORRUPT_PAGE"
-            if info.payload + u32::from(info.n_local) + 4 > usable {
+            // sqlite3BtreeTransferRow (btree.c:9918; trunk bc35c61):
+            // "if( aIn+nIn+4>pSrc->pPage->aDataEnd
+            //  || (nRem-nIn)/(pSrc->pBt->usableSize-4)>=btreePagecount(pSrc->pBt) )"
+            if info.payload + u32::from(info.n_local) + 4 > usable
+                || (info.n_payload - u32::from(info.n_local)) / (usable - 4)
+                    >= self.pager.page_count()
+            {
                 return Err(corrupt());
             }
             let d = self.pager.pinned_page(m.pgno, m.source)?;
