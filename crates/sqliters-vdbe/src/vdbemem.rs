@@ -492,12 +492,13 @@ impl Mem {
         self.real_value() != 0.0
     }
 
-    /// `MemSetTypeFlag(p, f)`
+    /// `MemSetTypeFlag(p, f)` (`vdbeInt.h:364`, trunk `c6a90bf`): clears type, zero, and
+    /// `MEM_FromBind` flags before setting `f`.
     #[inline]
     pub fn set_type_flag(&mut self, f: u16) {
         self.pointer = None;
         // MemSetTypeFlag changes the type while retaining the previous allocation.
-        self.flags = (self.flags & !(MEM_TYPE_MASK | MEM_ZERO)) | f;
+        self.flags = (self.flags & !(MEM_TYPE_MASK | MEM_ZERO | MEM_FROM_BIND)) | f;
     }
 
     /// `sqlite3VdbeIntegerAffinity(pMem, eFlags)` (`vdbemem.c:830`, trunk `002a9ab`): the MEM is
@@ -562,6 +563,8 @@ impl Mem {
     }
 
     pub fn cast_with_encoding(&mut self, aff: u8, encoding: u8) {
+        // vdbemem.c:956 (trunk a080e2a): a CAST result is not a bound parameter
+        self.flags &= !MEM_FROM_BIND;
         if self.flags & MEM_NULL != 0 {
             return;
         }
