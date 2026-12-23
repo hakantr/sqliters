@@ -310,8 +310,8 @@ fn phase5_gate_c_reference_and_manifest_audit() {
 
     p5_active_ids.sort();
     assert_eq!(
-        p3_active, 15,
-        "expected 15 active Phase 3 manifest suites (including promoted upfrom2 & view)"
+        p3_active, 18,
+        "expected 18 active Phase 3 manifest suites (including promoted upfrom2, view, date2, index6 & with1)"
     );
     assert_eq!(p3_ignored, 3, "expected 3 ignored Phase 3 manifest suites (alterdropcol3 from trunk)");
     assert_eq!(
@@ -352,7 +352,7 @@ fn phase5_gate_c_reference_and_manifest_audit() {
             "sqlite/test/windowpushd.test",
         ]
     );
-    assert_eq!(manifest_active_total, 131);
+    assert_eq!(manifest_active_total, 134);
     assert_eq!(manifest_ignored_total, 212);
 
     let uname_out = Command::new("uname")

@@ -7,8 +7,8 @@
     "sqlite/ext/rtree"
   ],
   "summary": {
-    "total_registered": 343,
-    "active": 131,
+    "total_registered": 346,
+    "active": 134,
     "ignored": 212
   },
   "tests": [
@@ -4458,6 +4458,25 @@
       "expected_subtest_count": 0
     },
     {
+      "id": "sqlite/test/date2.test",
+      "source_root": "sqlite/test",
+      "relative_path": "date2.test",
+      "source_path": "sqlite/test/date2.test",
+      "sha256": "7c9ca959a071438b1721b7e5814a92ffe532e0c3ed68ae93bc2b3b337abdab60",
+      "wrapper_path": "tests/sqlite_test/date2.rs",
+      "module_name": "date2",
+      "test_fn": "test_date2",
+      "phase": "3",
+      "required_capabilities": [
+        "datetime"
+      ],
+      "external_dependencies": [],
+      "status": "active",
+      "ignore_reason": null,
+      "observed_passed_subtests": 29,
+      "expected_subtest_count": 29
+    },
+    {
       "id": "sqlite/test/incrvacuum.test",
       "source_root": "sqlite/test",
       "relative_path": "incrvacuum.test",
@@ -4543,6 +4562,25 @@
       "ignore_reason": "requires C do_ioerr_test I/O fault-simulation harness",
       "observed_passed_subtests": 0,
       "expected_subtest_count": 4
+    },
+    {
+      "id": "sqlite/test/index6.test",
+      "source_root": "sqlite/test",
+      "relative_path": "index6.test",
+      "source_path": "sqlite/test/index6.test",
+      "sha256": "06bf678b7f3100dcf971eaceab48faab4ef24f43652f816c6c48df2581758296",
+      "wrapper_path": "tests/sqlite_test/index6.rs",
+      "module_name": "index6",
+      "test_fn": "test_index6",
+      "phase": "3",
+      "required_capabilities": [
+        "vtab"
+      ],
+      "external_dependencies": [],
+      "status": "active",
+      "ignore_reason": null,
+      "observed_passed_subtests": 96,
+      "expected_subtest_count": 96
     },
     {
       "id": "sqlite/test/json101.test",
@@ -7301,6 +7339,25 @@
       "ignore_reason": null,
       "observed_passed_subtests": 35,
       "expected_subtest_count": 35
+    },
+    {
+      "id": "sqlite/test/with1.test",
+      "source_root": "sqlite/test",
+      "relative_path": "with1.test",
+      "source_path": "sqlite/test/with1.test",
+      "sha256": "3486bdf537b0cfdbc5a345afbdcaa53a105302f439a04fc6983945688832b21c",
+      "wrapper_path": "tests/sqlite_test/with1.rs",
+      "module_name": "with1",
+      "test_fn": "test_with1",
+      "phase": "3",
+      "required_capabilities": [
+        "cte"
+      ],
+      "external_dependencies": [],
+      "status": "active",
+      "ignore_reason": null,
+      "observed_passed_subtests": 117,
+      "expected_subtest_count": 117
     },
     {
       "id": "sqlite/test/withM.test",
