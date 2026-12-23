@@ -19,8 +19,9 @@ use crate::{
     CLISTAT_STMT, CLISTAT_VMSTEP, CLISTAT_XMEM, CLISTAT_XSTMT, CLISTAT_ZIPVFS, DFLT_CHAR_LIMIT,
     DFLT_LINE_LIMIT, DFLT_TITLE_LIMIT, MFLG_CRLF, MFLG_ECHO, MFLG_HDR, MODE_INSERT, MODE_N_USER,
     MODE_SPLIT, MODE_WWW, Redirect, SHFLG_COUNT_CHANGES, SHFLG_DUMP_DATA_ONLY, SHFLG_DUMP_NO_SYS,
-    SHFLG_PRESERVE_ROWID, ShellState, StdioBuf, boolean_value, c_string, integer_value, is_space,
-    process_input, resolve_backslashes, shell_exec, sqlite3_incomplete, text_of,
+    SHFLG_PRESERVE_ROWID, SHFLG_SCHEMA_UNSAFE, ShellState, StdioBuf, boolean_value, c_string,
+    integer_value, is_space, process_input, resolve_backslashes, shell_exec, sqlite3_incomplete,
+    text_of,
 };
 
 pub const QRF_ESC_NAMES: [&str; 4] = ["auto", "off", "ascii", "symbol"];
@@ -320,9 +321,27 @@ fn first_statement_len(z: &str) -> (usize, bool) {
     (z.len(), false)
 }
 
-/// `truncateToOneStatement()` (shell.c.in:1304): keep at most one SQL statement of `out`;
-/// a ";" that ended the statement is dropped unless `b_semi`.
-fn truncate_to_one_statement(out: &mut String, b_semi: bool) {
+/// `noDotAtLineStart()` (shell.c.in:1322, trunk 9598b32): insert a single space at the start
+/// of every line of `out` that would otherwise begin with `.`, unless `unsafe_ok`
+/// (`SHFLG_SchemaUnsafe`) is set.
+fn no_dot_at_line_start(out: &mut String, unsafe_ok: bool) {
+    if unsafe_ok || !out.contains("\n.") {
+        return;
+    }
+    let mut res = String::with_capacity(out.len() + 4);
+    let mut rest = out.as_str();
+    while let Some(pos) = rest.find("\n.") {
+        res.push_str(&rest[..=pos]);
+        res.push(' ');
+        rest = &rest[pos + 1..];
+    }
+    res.push_str(rest);
+    *out = res;
+}
+
+/// `truncateToOneStatement()` (shell.c.in:1351, trunk 9598b32): keep at most one SQL statement
+/// of `out`; a ";" that ended the statement is dropped unless `b_semi`, and no line starts with `.`.
+fn truncate_to_one_statement(out: &mut String, b_semi: bool, unsafe_ok: bool) {
     let (mut n, complete) = first_statement_len(out);
     if complete && !b_semi {
         n -= 1;
@@ -330,14 +349,15 @@ fn truncate_to_one_statement(out: &mut String, b_semi: bool) {
     if n < out.len() {
         out.truncate(n);
     }
+    no_dot_at_line_start(out, unsafe_ok);
 }
 
 /// `shell_complete_sql(SQL, FLAGS)`.
-fn shell_complete_sql(sql: &str, flags: i32) -> String {
+fn shell_complete_sql(sql: &str, flags: i32, unsafe_ok: bool) -> String {
     let mut out = String::new();
     if flags & 0x08 != 0 {
         out.push_str(sql);
-        truncate_to_one_statement(&mut out, flags & 0x01 != 0);
+        truncate_to_one_statement(&mut out, flags & 0x01 != 0, unsafe_ok);
         if flags & 0x02 != 0 {
             let z = std::mem::take(&mut out);
             append_completion(&mut out, &z, flags & 0x05);
@@ -360,6 +380,7 @@ fn shell_complete_sql(sql: &str, flags: i32) -> String {
 pub(crate) fn register_schema_helpers(
     db: &Connection,
     out: std::sync::Arc<std::sync::Mutex<crate::OutSink>>,
+    schema_unsafe: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> sqliters::Result<()> {
     use sqliters::{FunctionFlags, RuntimeValue};
     let text_arg = |v: &Value| match v {
@@ -368,15 +389,17 @@ pub(crate) fn register_schema_helpers(
     };
     // shell_add_schema(S,X,N): shellFakeSchema() of a view runs PRAGMA table_info on this
     // connection, which a function can do only where the connection is lent to it.
+    let su_add = std::sync::Arc::clone(&schema_unsafe);
     db.register_scoped_scalar_function("shell_add_schema", 3, FunctionFlags::NONE, move |args, mut sql| {
         let z_in = text_arg(&args[0].value);
         let z_schema = text_arg(&args[1].value);
         let z_name = text_arg(&args[2].value);
+        let unsafe_ok = su_add.load(std::sync::atomic::Ordering::Relaxed);
         let mut run = |q: &str| match sql.as_mut() {
             Some(s) => scoped_query_text(Some(&mut **s), q),
             None => Vec::new(),
         };
-        Ok(match add_schema_name(&mut run, z_in.as_deref(), z_schema.as_deref(), z_name.as_deref()) {
+        Ok(match add_schema_name(&mut run, z_in.as_deref(), z_schema.as_deref(), z_name.as_deref(), unsafe_ok) {
             Some(r) => RuntimeValue::plain(Value::Text(r)),
             // (sqlite3_result_value(pCtx, apVal[0]))
             None => RuntimeValue::plain(args[0].value.clone()),
@@ -408,15 +431,18 @@ pub(crate) fn register_schema_helpers(
         Ok(RuntimeValue::plain(args[0].value.clone()))
     })?;
     for n_arg in [1, 2] {
-        db.create_scalar_function("shell_complete_sql", n_arg, FunctionFlags::NONE, |args| {
+        let su_comp = std::sync::Arc::clone(&schema_unsafe);
+        db.create_scalar_function("shell_complete_sql", n_arg, FunctionFlags::NONE, move |args| {
             let flags = if args.len() == 2 { (0xf & args[1].value.to_integer_lossy()) as i32 } else { 0 };
+            let unsafe_ok = su_comp.load(std::sync::atomic::Ordering::Relaxed);
             Ok(match &args[0].value {
                 Value::Null => RuntimeValue::null(),
-                v => RuntimeValue::plain(Value::Text(shell_complete_sql(&v.to_text_lossy(), flags))),
+                v => RuntimeValue::plain(Value::Text(shell_complete_sql(&v.to_text_lossy(), flags, unsafe_ok))),
             })
         })?;
     }
-    db.create_scalar_function("shell_format_schema", 2, FunctionFlags::NONE, |args| {
+    let su_fmt = std::sync::Arc::clone(&schema_unsafe);
+    db.create_scalar_function("shell_format_schema", 2, FunctionFlags::NONE, move |args| {
         let flags = args[1].value.to_integer_lossy() as i32;
         if flags & 0x01 == 0 {
             // sqlite3_result_value(pCtx, apVal[0])
@@ -426,10 +452,11 @@ pub(crate) fn register_schema_helpers(
             Value::Null => String::new(),
             v => v.to_text_lossy(),
         };
+        let unsafe_ok = su_fmt.load(std::sync::atomic::Ordering::Relaxed);
         Ok(RuntimeValue::plain(Value::Text(if z_sql.is_empty() {
             String::new()
         } else {
-            shell_format_schema(&z_sql, flags)
+            shell_format_schema(&z_sql, flags, unsafe_ok)
         })))
     })?;
     db.create_scalar_function("shell_temp_filename", 1, FunctionFlags::NONE, |args| {
@@ -523,9 +550,16 @@ fn shell_add_schema(
     z_in: &str,
     z_schema: Option<&str>,
     z_name: Option<&str>,
+    unsafe_ok: bool,
 ) -> String {
-    add_schema_name(&mut |q| query_text(db, q).unwrap_or_default(), Some(z_in), z_schema, z_name)
-        .unwrap_or_else(|| z_in.to_owned())
+    add_schema_name(
+        &mut |q| query_text(db, q).unwrap_or_default(),
+        Some(z_in),
+        z_schema,
+        z_name,
+        unsafe_ok,
+    )
+    .unwrap_or_else(|| z_in.to_owned())
 }
 
 /// `shellAddSchemaName()` over a query runner: `None` where the function returns its
@@ -535,6 +569,7 @@ fn add_schema_name(
     z_in: Option<&str>,
     z_schema: Option<&str>,
     z_name: Option<&str>,
+    unsafe_ok: bool,
 ) -> Option<String> {
     let z_in = z_in?;
     const PREFIX: [&str; 6] = [
@@ -561,7 +596,7 @@ fn add_schema_name(
                 } else {
                     out.push_str(z_in);
                 }
-                truncate_to_one_statement(&mut out, true);
+                truncate_to_one_statement(&mut out, true, unsafe_ok);
                 let base = out.clone();
                 append_completion(&mut out, &base, 1);
                 if let Some(name) = z_name
@@ -574,7 +609,14 @@ fn add_schema_name(
             }
         }
     }
-    None
+    // shell.c.in:2214 (trunk 49c31d4, 9598b32): text that matches none of the prefixes above,
+    // such as lower-case "create trigger" from a corrupt schema, is still cut down to a single
+    // statement so that it cannot carry a dot-command.
+    let mut out = z_in.to_owned();
+    truncate_to_one_statement(&mut out, true, unsafe_ok);
+    let base = out.clone();
+    append_completion(&mut out, &base, 1);
+    Some(out)
 }
 
 /// `wsToEol()`.
@@ -594,7 +636,7 @@ fn ws_to_eol(z: &[u8]) -> bool {
 }
 
 /// `shell_format_schema(SQL,FLAGS)`.
-pub(crate) fn shell_format_schema(z_sql: &str, flags: i32) -> String {
+pub(crate) fn shell_format_schema(z_sql: &str, flags: i32, unsafe_ok: bool) -> String {
     if flags & 0x01 == 0 {
         return z_sql.to_owned();
     }
@@ -709,7 +751,10 @@ pub(crate) fn shell_format_schema(z_sql: &str, flags: i32) -> String {
     } else {
         out = z;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let mut res = String::from_utf8_lossy(&out).into_owned();
+    // shell.c.in:3512 (trunk 9598b32): collapsing whitespace might have undone noDotAtLineStart().
+    no_dot_at_line_start(&mut res, unsafe_ok);
+    res
 }
 
 /// `printSchemaLine()`.
@@ -1920,11 +1965,8 @@ fn selftest_text(v: &sqliters::Value) -> Option<String> {
 
 /// `dotCmdSafe()`: `.safe` puts the CLI into safe mode, for good.
 fn dot_cmd_safe(p: &mut ShellState) -> i32 {
-    p.b_safe_mode = true;
+    p.set_safe_mode(true);
     p.b_safe_mode_persist = true;
-    p.capable_state.fetch_or(1, std::sync::atomic::Ordering::Relaxed);
-    // (sqlite3_enable_load_extension(p->db, 0), and the fsdir/zipfile modules and the
-    // writefile/zipfile/tryeval/expire functions removed from every open connection)
     p.disable_unsafe_features();
     0
 }
@@ -3414,6 +3456,7 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
     let n_arg = p.dot.n_arg;
     let az = p.dot.az_arg.clone();
     let saved_flags = p.shell_flgs;
+    let mut b_unsafe = false;
     p.shell_flgs &= !(SHFLG_PRESERVE_ROWID | SHFLG_DUMP_DATA_ONLY | SHFLG_DUMP_NO_SYS);
     let mut z_like: Option<String> = None;
     for i in 1..n_arg {
@@ -3426,6 +3469,7 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
                 "preserve-rowids" => p.shell_flgs |= SHFLG_PRESERVE_ROWID,
                 "data-only" => p.shell_flgs |= SHFLG_DUMP_DATA_ONLY,
                 "nosys" => p.shell_flgs |= SHFLG_DUMP_NO_SYS,
+                "unsafe" => b_unsafe = true,
                 _ => {
                     p.dot_cmd_error(i, Some("unknown option"), None);
                     return 1;
@@ -3470,6 +3514,11 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
     }
     p.writable_schema = false;
     p.mode.spec.b_titles = QRF_NO;
+    if b_unsafe {
+        p.shell_flgs |= SHFLG_SCHEMA_UNSAFE;
+        p.schema_unsafe.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let unsafe_ok = p.has_flag(SHFLG_SCHEMA_UNSAFE);
     let _ = p
         .db()
         .execute_batch("SAVEPOINT dump; PRAGMA writable_schema=ON");
@@ -3489,7 +3538,7 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
             ) else {
                 continue;
             };
-            let sq = shell_complete_sql(&sq, 8);
+            let sq = shell_complete_sql(&sq, 8, unsafe_ok);
             dump_callback(p, &name, &ty, &sq);
         }
         Ok(())
@@ -3511,8 +3560,11 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
         match query_text(p.db(), &sql) {
             Ok(rows) => {
                 for r in rows {
-                    let z =
-                        shell_complete_sql(&r.first().cloned().flatten().unwrap_or_default(), 8);
+                    let z = shell_complete_sql(
+                        &r.first().cloned().flatten().unwrap_or_default(),
+                        8,
+                        unsafe_ok,
+                    );
                     p.outs(&z);
                     if z.contains("--") {
                         p.outs("\n;\n");
@@ -3544,6 +3596,7 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
         });
     }
     p.shell_flgs = saved_flags;
+    p.schema_unsafe.store(p.has_flag(SHFLG_SCHEMA_UNSAFE), std::sync::atomic::Ordering::Relaxed);
     p.mode = saved_mode;
     i32::from(p.n_err > 0)
 }
@@ -3571,6 +3624,7 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
     let mut b_debug = false;
     let mut b_no_sys = false;
     let mut b_indent = 0;
+    let mut b_unsafe = false;
     for a in az.iter().take(n_arg).skip(1) {
         if option_match(a, "indent") {
             b_indent = 1;
@@ -3578,6 +3632,8 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
             b_debug = true;
         } else if option_match(a, "nosys") {
             b_no_sys = true;
+        } else if option_match(a, "unsafe") {
+            b_unsafe = true;
         } else if a.starts_with('-') {
             ceprintln!("Unknown option: \"{a}\"");
             return 1;
@@ -3640,8 +3696,8 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
         if let Some(name) = &z_name {
             let b_glob = name.contains(['*', '?', '[']);
             if name.contains('.') {
-                // (appended unformatted: the query compares the text '%%s.%%s')
-                z_sql.push_str("lower(format('%%s.%%s',sname,tbl_name))");
+                // shell.c.in:12627 (trunk 909d1a7): format('%s.%s',sname,tbl_name).
+                z_sql.push_str("lower(format('%s.%s',sname,tbl_name))");
             } else {
                 z_sql.push_str("lower(tbl_name)");
             }
@@ -3688,6 +3744,7 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
             };
             let name = text_of(&v[2]);
             // shell_format_schema(NULL, 1) is '' (an empty row), with flags 0 it stays NULL.
+            let unsafe_ok = b_unsafe || p.has_flag(SHFLG_SCHEMA_UNSAFE);
             let sql2 = match raw_sql {
                 Some(s) => {
                     let sc = if z_db.eq_ignore_ascii_case("main") {
@@ -3696,8 +3753,9 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
                         Some(z_db.as_str())
                     };
                     Some(shell_format_schema(
-                        &shell_add_schema(p.db(), &s, sc, Some(&name)),
+                        &shell_add_schema(p.db(), &s, sc, Some(&name), unsafe_ok),
                         b_indent,
+                        unsafe_ok,
                     ))
                 }
                 None if b_indent != 0 => Some(String::new()),
@@ -3748,14 +3806,12 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
             (Some(x), Some(y)) => x.as_bytes().cmp(y.as_bytes()),
         })
     });
+    let unsafe_ok = b_unsafe || p.has_flag(SHFLG_SCHEMA_UNSAFE);
     for r in &rows {
         if let Some(name) = &z_name {
             let subject = if name.contains('.') {
-                // The C shell builds this operand with "lower(format('%%s.%%s',sname,tbl_name))"
-                // (the doubled percent signs reach SQL unchanged), which evaluates to the
-                // constant '%s.%s' whatever the schema and table are.
-                let _ = &r.sname;
-                "%s.%s".to_owned()
+                // shell.c.in:12627 (trunk 909d1a7): lower(format('%s.%s',sname,tbl_name)).
+                format!("{}.{}", r.sname, r.tbl_name).to_ascii_lowercase()
             } else {
                 r.tbl_name.to_ascii_lowercase()
             };
@@ -3773,7 +3829,7 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
             continue;
         }
         let Some(sql) = &r.sql else { continue };
-        let line = shell_complete_sql(sql, 1);
+        let line = shell_complete_sql(sql, 1, unsafe_ok);
         p.outs(&line);
         p.outs("\n");
     }
@@ -4109,7 +4165,9 @@ pub fn do_meta_command(z_line: &[u8], p: &mut ShellState) -> i32 {
             p.output_reset();
         }
     }
-    p.b_safe_mode = p.b_safe_mode_persist;
+    if !(c == b'n' && a0 == "nonce" && rc == 0) {
+        p.resume_safe_mode();
+    }
     p.dot.n_arg = 0;
     if p.exit_code.is_some() && rc == 0 {
         rc = 1;
@@ -4367,6 +4425,13 @@ fn meta_command_body(
             }
             found = true;
             let set: Option<i32> = if n_arg >= 3 { Some(boolean_value(&az[2])) } else { None };
+            // shell.c.in:11197 (trunk b11a745): forbid enabling fts3_tokenizer in safe mode.
+            if *name == "fts3_tokenizer"
+                && set.is_some_and(|v| v != 0)
+                && p.fail_if_safe_mode("cannot enable fts3_tokenizer in safe mode")
+            {
+                return 1;
+            }
             let v = dbconfig_access(p, ii, set);
             p.outs(&format!(
                 "{name:>19} {}\n",
@@ -4489,26 +4554,36 @@ fn meta_command_body(
     } else if c == b'f' && pfx(a0, "filectrl") {
         return dot_cmd_filectrl(p);
     } else if c == b'f' && pfx(a0, "fullschema") {
-        let mut na = n_arg;
         let mut b_indent = 0;
-        if na == 2 && option_match(&az[1], "indent") {
-            na = 1;
-            b_indent = 1;
-        }
-        if na != 1 {
-            ceprintln!("Usage: .fullschema ?--indent?");
-            return 1;
+        let mut b_unsafe = false;
+        for a in az.iter().take(n_arg).skip(1) {
+            if option_match(a, "indent") {
+                b_indent = 1;
+            } else if option_match(a, "unsafe") {
+                b_unsafe = true;
+            } else {
+                ceprintln!("Usage: .fullschema ?--indent? ?--unsafe?");
+                return 1;
+            }
         }
         if !p.open_db(false) {
             return 1;
         }
+        let unsafe_ok = b_unsafe || p.has_flag(SHFLG_SCHEMA_UNSAFE);
         let sql = "SELECT sql FROM  (SELECT sql sql, type type, tbl_name tbl_name, name name, rowid x     FROM sqlite_schema UNION ALL   SELECT sql, type, tbl_name, name, rowid FROM sqlite_temp_schema) WHERE type!='meta' AND sql NOTNULL  AND name NOT LIKE 'sqlite__%' ESCAPE '_' ORDER BY x";
         let ok = match query_text(p.db(), sql) {
             Ok(rows) => {
                 for r in rows {
-                    let s =
-                        shell_complete_sql(&r.first().cloned().flatten().unwrap_or_default(), 8);
-                    let s = if b_indent != 0 && !s.is_empty() { shell_format_schema(&s, b_indent) } else { s };
+                    let s = shell_complete_sql(
+                        &r.first().cloned().flatten().unwrap_or_default(),
+                        8,
+                        unsafe_ok,
+                    );
+                    let s = if b_indent != 0 && !s.is_empty() {
+                        shell_format_schema(&s, b_indent, unsafe_ok)
+                    } else {
+                        s
+                    };
                     p.outs(&s);
                     p.outs(";\n");
                 }
@@ -4755,10 +4830,13 @@ fn meta_command_body(
         if n_arg != 2 {
             ceprintln!("Usage: .nonce NONCE");
             rc = 1;
-        } else {
+        } else if p.z_nonce.as_deref() != Some(az[1].as_str()) {
             ceprintln!("line {}: incorrect nonce: \"{}\"", p.lineno, az[1]);
             p.exit_code = Some(1);
             return 1;
+        } else {
+            p.set_safe_mode(false);
+            return 0;
         }
     } else if c == b'n' && pfx(a0, "nullvalue") {
         if n_arg == 2 {
@@ -5510,6 +5588,7 @@ fn dbconfig_access(p: &mut ShellState, ii: usize, set: Option<i32>) -> i32 {
             db_int(p.db(), "PRAGMA foreign_keys") as i32
         }
         "writable_schema" => i32::from(p.db().db_config_writable_schema(b)),
+        "fts3_tokenizer" => i32::from(p.db().db_config_enable_fts3_tokenizer(b)),
         "reverse_scanorder" => {
             if let Some(v) = b {
                 let _ = p.db().execute_batch(if v {

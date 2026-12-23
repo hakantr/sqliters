@@ -121,6 +121,8 @@ pub const SHFLG_DUMP_DATA_ONLY: u32 = 0x0000_0100;
 pub const SHFLG_DUMP_NO_SYS: u32 = 0x0000_0200;
 pub const SHFLG_TESTING_MODE: u32 = 0x0000_0400;
 pub const SHFLG_VERBOSE: u32 = 0x0000_0800;
+/// `SHFLG_SchemaUnsafe` (shell.c.in:568, trunk 9598b32): schema lines may start with ".".
+pub const SHFLG_SCHEMA_UNSAFE: u32 = 0x0000_1000;
 
 pub const MODE_ASCII: u8 = 0;
 pub const MODE_COLUMN: u8 = 3;
@@ -129,12 +131,8 @@ pub const MODE_INSERT: u8 = 7;
 pub const MODE_LIST: u8 = 12;
 pub const MODE_QBOX: u8 = 16;
 pub const MODE_SPLIT: u8 = 18;
-/// `MODE_Test` (22): trunk fc3d4dc took the "test" row out of `aModeInfo[]` but kept the
-/// numbers, so index 22 of the table is now the "www" row.
-pub const MODE_TEST: u8 = 22;
-/// `MODE_Www` (23): one past the end of `aModeInfo[]` in trunk C. `.mode --list` therefore
-/// lists "www", `.mode www` selects row 22, and only `.www` sets this value.
-pub const MODE_WWW: u8 = 23;
+/// `MODE_Www` (22, shell.c.in:604, trunk cf1d625): full web-page output, last row of `A_MODE_INFO`.
+pub const MODE_WWW: u8 = 22;
 pub const MODE_BATCH: u8 = 50;
 pub const MODE_TTY: u8 = 51;
 pub const MODE_USER: u8 = 75;
@@ -225,8 +223,7 @@ pub static A_MODE_INFO: [ModeInfo; 23] = [
     mi!("www", 0, 0, 11, 4, 4, 0, 3, 7, 0, 0),
 ];
 
-/// `aModeInfo[eMode]`. C indexes the table with `MODE_Www` (23, set only by `.www`) and reads
-/// past its end; the port takes the last row ("www") for that value.
+/// `aModeInfo[eMode]` (`ArraySize(aModeInfo) == MODE_BUILTIN + 1`, trunk cf1d625).
 pub fn mode_info(e_mode: u8) -> &'static ModeInfo {
     A_MODE_INFO.get(usize::from(e_mode)).unwrap_or(&A_MODE_INFO[A_MODE_INFO.len() - 1])
 }
@@ -467,6 +464,10 @@ pub struct ShellState {
     /// `p->eTraceType`
     pub e_trace_type: u8,
     pub b_safe_mode_persist: bool,
+    /// `p->zNonce`: nonce for temporary safe-mode escapes via `.nonce`.
+    pub z_nonce: Option<String>,
+    /// Shared mirror of `SHFLG_SCHEMA_UNSAFE` for schema helper SQL functions (trunk 9598b32).
+    pub schema_unsafe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub e_restore_state: u8,
     pub m_stats: u8,
     pub n_pop_output: u8,
@@ -571,16 +572,59 @@ impl Write for CaptureWriter {
 }
 
 impl ShellState {
-    /// What `dotCmdSafe()` removes from every open connection: the fsdir module and the
-    /// writefile(), zipfile(), tryeval() and expire() functions.
+    /// Updates `b_safe_mode` and keeps bit 0 of `capable_state` in sync.
+    pub fn set_safe_mode(&mut self, on: bool) {
+        self.b_safe_mode = on;
+        if on {
+            self.capable_state.fetch_or(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.capable_state.fetch_and(!1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// `resumeSafeMode()` (shell.c.in:3286, trunk b11a745): restore safe mode after the one
+    /// command that follows `.nonce`, removing unsafe features from any opened connections.
+    pub fn resume_safe_mode(&mut self) {
+        if self.b_safe_mode != self.b_safe_mode_persist {
+            self.set_safe_mode(self.b_safe_mode_persist);
+            self.disable_unsafe_features();
+        }
+    }
+
+    /// `removeUnsafeFeatures()` (shell.c.in:3247, trunk b11a745): install `safeModeAuth`,
+    /// remove unsafe functions (`fts3_tokenizer`, `readfile`, `writefile`, `lsmode`,
+    /// `realpath`, `zipfile`, `tryeval`, `expire`) and modules (`fsdir`, `zipfile`), and
+    /// reset the schema so already-connected virtual tables are disconnected.
     pub fn disable_unsafe_features(&mut self) {
+        let violation_src = std::sync::Arc::clone(&self.safe_mode_violation);
         let dbs = self.db.iter().chain(self.aux.iter().filter_map(|a| a.db.as_ref()));
         for db in dbs {
-            let _ = db.unregister_module("fsdir");
-            let _ = db.unregister_module("zipfile");
-            for (name, n) in [("writefile", -1), ("zipfile", -1), ("tryeval", -1), ("expire", 1), ("expire", 2)] {
+            let violation = std::sync::Arc::clone(&violation_src);
+            let _ = db.set_authorizer(Some(Box::new(move |op, _a1, a2, _a3, _a4| {
+                if let Some(msg) = safe_mode_auth(op, a2) {
+                    *violation.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(msg);
+                }
+                sqliters::AuthorizerResult::Ok
+            })));
+            for (name, n) in [
+                ("fts3_tokenizer", 1),
+                ("fts3_tokenizer", 2),
+                ("readfile", 1),
+                ("writefile", -1),
+                ("lsmode", 1),
+                ("realpath", 1),
+                ("zipfile", -1),
+                ("tryeval", -1),
+                ("expire", 1),
+                ("expire", 2),
+            ] {
                 let _ = db.unregister_scalar_function(name, n);
             }
+            let _ = db.unregister_module("fsdir");
+            let _ = db.unregister_module("zipfile");
+            let b_writable = db.db_config_writable_schema(None);
+            let _ = db.execute_batch("PRAGMA writable_schema=RESET");
+            let _ = db.db_config_writable_schema(Some(b_writable));
         }
     }
 
@@ -1173,9 +1217,17 @@ impl ShellState {
                 let _ = shell_funcs::register_shell_funcs(db);
                 let _ = shell_funcs::register_dualrep(db);
                 let _ = shell_funcs::register_prompt_test(db, std::sync::Arc::clone(&self.prompt_env));
-                let _ = dotcmd::register_schema_helpers(db, std::sync::Arc::clone(&self.out_sink));
+                let _ = dotcmd::register_schema_helpers(
+                    db,
+                    std::sync::Arc::clone(&self.out_sink),
+                    std::sync::Arc::clone(&self.schema_unsafe),
+                );
                 #[cfg(unix)]
-                let _ = shell_funcs::register_edit(db);
+                let _ = shell_funcs::register_edit(
+                    db,
+                    std::sync::Arc::clone(&self.capable_state),
+                    std::sync::Arc::clone(&self.safe_mode_violation),
+                );
                 let _ = sqliters::core::misc_ext::decimal::register_decimal(db);
                 let _ = sqliters::core::misc_ext::basexx::register_basexx(db);
                 let _ = sqliters::core::misc_ext::regexp::register_regexp(db);
@@ -1183,6 +1235,10 @@ impl ShellState {
                 let _ = db.register_module(std::sync::Arc::new(sqliters::ext::GenerateSeriesModule));
                 if !self.b_safe_mode {
                     let _ = shell_funcs::register_tryeval(db);
+                } else {
+                    // shell.c.in:5703 (trunk b11a745): remove fts3_tokenizer() in safe mode.
+                    let _ = db.unregister_scalar_function("fts3_tokenizer", 1);
+                    let _ = db.unregister_scalar_function("fts3_tokenizer", 2);
                 }
                 #[cfg(unix)]
                 if !self.b_safe_mode {
@@ -1928,10 +1984,18 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
     // executor: the observable behaviour is the same, error classification included.
     // (with `PRAGMA count_changes` on, INSERT / UPDATE / DELETE return a row: not a batch)
     if plain && util::is_pure_non_returning_batch_sql(z_sql) && !p.db().count_changes() {
-        let db = p.db();
-        return match db.execute_batch(z_sql) {
+        let _ = p.take_safe_mode_violation();
+        let res = p.db().execute_batch(z_sql);
+        if let Some(msg) = p.take_safe_mode_violation()
+            && p.b_safe_mode
+        {
+            p.fail_if_safe_mode(&msg);
+            return Ok(());
+        }
+        return match res {
             Ok(()) => Ok(()),
             Err(err) => {
+                let db = p.db();
                 let mut rest = z_sql;
                 loop {
                     rest = rest.trim_start_matches(|c: char| c.is_ascii() && is_space(c as u8));
@@ -2106,6 +2170,13 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
             });
         }
         let fin = stmt.finalize();
+        if let Some(msg) = p.take_safe_mode_violation()
+            && p.b_safe_mode
+        {
+            // editFunc() (shell.c.in:2811, trunk b11a745): runtime failIfSafeMode() exit.
+            p.fail_if_safe_mode(&msg);
+            return Ok(());
+        }
         if let Err(err) = rc.and(fin) {
             return Err(ShellSqlError {
                 err,
@@ -2432,7 +2503,7 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
                 p.mode_pop();
                 p.n_pop_mode = 0;
             }
-            p.b_safe_mode = p.b_safe_mode_persist;
+            p.resume_safe_mode();
             if p.exit_code.is_some() {
                 break;
             }
@@ -2452,6 +2523,7 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
             p.mode_pop();
             p.n_pop_mode = 0;
         }
+        p.resume_safe_mode();
     }
     p.input_nesting -= 1;
     while p.n_if_level > p.n_if_at_start {
@@ -2745,6 +2817,8 @@ fn shell_main(argv: &[String]) -> i32 {
         trace_out: None,
         e_trace_type: SHELL_TRACE_PLAIN,
         b_safe_mode_persist: false,
+        z_nonce: None,
+        schema_unsafe: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         e_restore_state: 0,
         m_stats: 0,
         n_pop_output: 0,
@@ -2839,7 +2913,7 @@ fn shell_main(argv: &[String]) -> i32 {
         if !z_full.starts_with('-') || i > n_opts_end {
             if p.aux[0].z_db_filename.is_none()
                 && !b_test_mode
-                && !(z_full.starts_with('.') && z_full.as_bytes().get(1).is_some_and(u8::is_ascii_lowercase))
+                && !is_dot_command_arg(z_full)
                 && !is_script_file(z_full)
             {
                 p.aux[0].z_db_filename = Some(z_full.to_owned());
@@ -2888,6 +2962,9 @@ fn shell_main(argv: &[String]) -> i32 {
                 {
                     ceprintln!("no such VFS: \"{v}\"");
                     return 1;
+                }
+                if z == "-nonce" {
+                    p.z_nonce = Some(v.to_owned());
                 }
                 if z == "-cmdline-edit" {
                     let _ = boolean_value(v);
@@ -3088,8 +3165,8 @@ fn shell_main(argv: &[String]) -> i32 {
             }
             "-interactive" => p.stdin_is_interactive = true,
             "-screenwidth" | "-heap" | "-mmap" | "-memtrace" | "-pcachetrace" | "-vfs"
-            | "-vfstrace" => i += 1,
-            "-pagecache" | "-lookaside" | "-threadsafe" | "-nonce" | "-cmdline-edit" => i += 2,
+            | "-vfstrace" | "-nonce" | "-cmdline-edit" | "-threadsafe" => i += 1,
+            "-pagecache" | "-lookaside" => i += 2,
             "-help" => {
                 usage(&argv0, true);
                 return finish(&mut p, 0);
@@ -3121,6 +3198,7 @@ fn shell_main(argv: &[String]) -> i32 {
                         p.output_reset();
                         p.n_pop_output = 0;
                     }
+                    p.resume_safe_mode();
                     if let Some(c) = p.exit_code {
                         return finish(&mut p, c);
                     }
@@ -3287,6 +3365,38 @@ fn run_shell_subprocess(z_prog: &str, z_script: &str, n_err: &mut i64, n_test: &
 
 /// `sqlite3_sourceid()` as the C shell prints it: the core's identifier without the
 /// " (sqliters)" marker that the port appends.
+/// `isDotCommandArg()` (shell.c.in:5415, trunk 50502b3 + bac8282):
+/// true if command-line argument `z` looks like a dot-command name (or prefix of an entry
+/// in `help::AZ_HELP`) rather than a database filename.
+fn is_dot_command_arg(z: &str) -> bool {
+    let b = z.as_bytes();
+    if b.len() < 2 || b[0] != b'.' || !b[1].is_ascii_lowercase() {
+        return false;
+    }
+    let mut i = 2usize;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        i += 1;
+    }
+    let n = i;
+    if i < b.len() && b[i] == b';' {
+        i += 1;
+    }
+    if i < b.len() && !is_space(b[i]) {
+        return false;
+    }
+    let prefix = &b[1..n];
+    for h in help::AZ_HELP {
+        let hb = h.as_bytes();
+        if (hb.first() == Some(&b'.') || hb.first() == Some(&b','))
+            && hb.len() >= n
+            && &hb[1..n] == prefix
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// `safeModeAuth()`: the message failIfSafeMode() prints for an operation safe mode forbids
 /// (ATTACH, and the functions that reach the file system or load code).
 fn safe_mode_auth(op: sqliters::AuthorizerAction, z_a2: Option<&str>) -> Option<String> {
