@@ -692,3 +692,19 @@ Birleşik hal. k13 = k12 + paylasim `cf31d6ee` (R90, R93) + trunk-denetim `d5eb8
 - **`cargo test --workspace`:** 59 (k12: 69; 9 `vtab_tests` ve `pragma_programs_match_c_*` düzeldi; yeni ad yok).
 - **CLI:** k12 ile aynı.
 - **Ham sonuçlar:** `target/c-ref-runs/koord-k13/`, `koord-k13.tsv`, `koord-k13-sql.tsv`, `koord-k13-cargo-fails.txt`.
+
+## d32 (`main` `26acbabb`, referans `27b37bc5`, 2026-12-23) ve koord-tur6 (`a4e6d631`)
+
+Tam denetim (`d32`): k14 + R99 + Koordinatör Tur 1–4 (`01d2ef3c..27b37bc5` arasındaki 152 upstream C commit'inin tamamı port edildi/denetlendi; C referansı `27b37bc5` / 3.56.0, fossil `cd9619ac`, 2026-12-23 08:58:10 UTC; 1554 Tcl dosyası, 31 CLI `.sql` betiği).
+
+- **Rust (`d32`, ikililer `d32-26acbab`, JOBS=5, TIMEOUT=3000; `backup_ioerr` tek başına 81376/81376 = C):**
+  - **C ile eşit: 1379** (k13: 1370), **bilinçli sapma: 3**, **kapsam eksik: 108**, **fark: 64**; **1207 dosya C ile tam eşit** (k13: 1204, d31: 1134).
+  - **koord-k13'e göre iyi 62:** `enc` (116/116), `ioerr` (10884/10884), `ioerr2` (2619/2619), `incrvacuum_ioerr` (4393/4393), yeni/büyüyen `fts5aux/aux2/content/corruptC/corruptD/misc/rank/secure/vocab/vocab2`, `rtreeE`, `rtreeconnect` (11/11), `sessioncorrupt` (29/29), `alterauth` (32/32), `auth/auth2/auth3`, `corruptL/N`, `dbdata` (23/23), `delete4` (48/48), `enc3/enc4` (1118/1118), `fts4content` (145/145), `func/func9`, `insert4`, `jsonb01`, `main` (104/104), `memdb1` (62/62), `mxhash` (25/25), `autoindex6` (12/12), `vtabrecurse` (68/68), `pager1` (1378/1378), `schemareset` (51/51), `shell1` (214/214), `sort5` (41/41), `sqllimits1` (3151/3151), `vacuum2` (40/40), `vtab3/4`, `window1` (395/395), `windowE` (29/29).
+  - **Gerçek düşüşler ve çözümleri:**
+    - `fts5faultG`, `fts3conf`, `fts3fault3`: `16ae66b4` içindeki `OP_Transaction` sanal tablo deyim savepoint sırasındandı → **Tur 6 (`c6fd2e2f`) ile kapatıldı** (tek başına 50/50, 104/104, 52/52 PASS doğrulandı).
+    - `shellB`: yeni `vacuum01.clitest` → **Tur 7 (`89f51620`) ile kapatıldı** (5/5 PASS).
+    - `malloc.test` (`malloc-malloc-8.*`), `malloc4.test` (`malloc4-1.0.4.2..6`) ve `ptrchng.test` (30 → 13): Tur 9 kuyruğuna alındı.
+- **`cargo test --workspace`:** `d32`'de 76 (15 yeni C beklentisi + 2 gerçek karar farkı); **Tur 6 (`a4e6d631`, `koord-tur6`) ile 17 farkın tamamı sıfırlanıp `59`'a indirildi** (`d30`/`k13`'e göre yeni düşen 0; `window1::test_window1` ve `upstream_window_tcl_suites_audit` kapandı).
+- **CLI (31 `.sql` betiği):** yeni/büyüyen `complete_sql.sql` (29/0), `if.sql` (85/0), `json01.sql` (23/0), `misc001.sql` (42/0), `negzero.sql` (8/0), `sandbox1.sql` (1/0) tam geçti; kalan farklar `misc002.sql` (4: CLI `percentile`), `misc004.sql` (5: CLI `percentile`), `misc005.sql` (2: `.progress` + 2800), `misc006.sql` (2: yerleşik `vfs=memdb`), `misc007.sql` (1: testcase 100), `btree01.sql` (2: Y-67).
+- **Tur 5 + Tur 6 (`a4e6d631`, `main`'e birleştirildi):** `d32` üstüne 16 ek dosya daha C ile eşitlendi (`vtabH` 26/26, `tkt-fc62af4523` 6/6, `misc8` 18/18, `capi3` 256/256, `stmtvtab1` 7/7, `ctime` 90/90, `tkt2565` 30/30 ve 9 koşucu `no-result` dosyası: `memleak`, `soak`, `qrf04`, `alias`, `win32*`).
+- **Ham sonuçlar:** `target/c-ref-runs/d32*`, `target/c-ref-runs/koord-tur6-cargo*`.
