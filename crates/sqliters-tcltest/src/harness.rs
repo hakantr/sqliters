@@ -416,6 +416,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_exec_printf", "sqlite3_exec_printf"),
     ("sqlite3_get_table_printf", "sqlite3_get_table_printf"),
     ("sqlite3_exec_hex", "sqlite3_exec_hex"),
+    ("sqlite_abort", "sqlite_abort"),
     ("sqlite3_prepare", "sqlite3_prepare"),
     ("sqlite3_prepare_v2", "sqlite3_prepare_v2"),
     ("sqlite3_prepare_v3", "sqlite3_prepare_v3"),
@@ -4313,6 +4314,10 @@ fn dispatch_host_builtin(
                     Ok(format_list(&[rc.to_string(), e.err_msg()]))
                 }
             }
+        }
+        // test1.c:2253 sqlite_abort: immediate unclean process exit(255) to simulate a crash.
+        "sqlite_abort" => {
+            std::process::exit(255);
         }
         // test_malloc.c test_vfs_oom_test: ?INTEGER?; sets and returns sqlite3_memdebug_vfs_oom_test
         "sqlite3_memdebug_vfs_oom_test" => {
