@@ -2454,6 +2454,11 @@ impl<'a> Parser<'a> {
             None
         };
         let returning = self.parse_optional_returning()?;
+        #[cfg(feature = "update-delete-limit")]
+        {
+            let _ = self.parse_optional_order_by()?;
+            let _ = self.parse_optional_limit()?;
+        }
 
         Ok(UpdateStmt {
             ctes,
@@ -2472,6 +2477,14 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Delete)?;
         self.expect(TokenKind::From)?;
         let table = self.parse_qualified_name()?;
+        #[cfg(feature = "update-delete-limit")]
+        let alias = self.parse_optional_table_alias(&[
+            TokenKind::Where,
+            TokenKind::Returning,
+            TokenKind::Order,
+            TokenKind::Limit,
+        ])?;
+        #[cfg(not(feature = "update-delete-limit"))]
         let alias = self.parse_optional_table_alias(&[TokenKind::Where, TokenKind::Returning])?;
         let indexed_by = self.parse_optional_index_hint()?;
         let selection = if self.eat(TokenKind::Where) {
@@ -2480,6 +2493,11 @@ impl<'a> Parser<'a> {
             None
         };
         let returning = self.parse_optional_returning()?;
+        #[cfg(feature = "update-delete-limit")]
+        {
+            let _ = self.parse_optional_order_by()?;
+            let _ = self.parse_optional_limit()?;
+        }
         Ok(DeleteStmt {
             ctes,
             table,

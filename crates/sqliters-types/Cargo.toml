@@ -45,6 +45,8 @@ ordered-set-aggregates = []
 hidden-columns = []
 # SQLITE_ENABLE_OFFSET_SQL_FUNC (func.c/expr.c/where.c/vdbe.c, off by default)
 offset-sql-func = []
+# SQLITE_ENABLE_UPDATE_DELETE_LIMIT (delete.c/update.c/parse.y, off by default)
+update-delete-limit = []
 
 [lints]
 workspace = true

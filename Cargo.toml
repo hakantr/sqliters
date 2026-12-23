@@ -71,6 +71,8 @@ ordered-set-aggregates = ["sqliters-core/ordered-set-aggregates"]
 hidden-columns = ["sqliters-core/hidden-columns"]
 # SQLITE_ENABLE_OFFSET_SQL_FUNC
 offset-sql-func = ["sqliters-core/offset-sql-func"]
+# SQLITE_ENABLE_UPDATE_DELETE_LIMIT
+update-delete-limit = ["sqliters-core/update-delete-limit"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

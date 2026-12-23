@@ -20,6 +20,8 @@ ordered-set-aggregates = ["sqliters-core/ordered-set-aggregates", "sqliters-type
 hidden-columns = ["sqliters-core/hidden-columns", "sqliters-types/hidden-columns"]
 # SQLITE_ENABLE_OFFSET_SQL_FUNC (off by default)
 offset-sql-func = ["sqliters-core/offset-sql-func", "sqliters-types/offset-sql-func"]
+# SQLITE_ENABLE_UPDATE_DELETE_LIMIT (off by default)
+update-delete-limit = ["sqliters-core/update-delete-limit", "sqliters-types/update-delete-limit"]
 
 [[bin]]
 name = "testfixture"

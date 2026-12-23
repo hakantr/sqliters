@@ -838,7 +838,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("truncate_opt", true),
     ("unknown_sql_function", cfg!(feature = "unknown-sql-function")),
     ("unlock_notify", false),
-    ("update_delete_limit", false),
+    ("update_delete_limit", cfg!(feature = "update-delete-limit")),
     ("uri_00_error", false),
     ("utf16", true),
     ("vacuum", true),

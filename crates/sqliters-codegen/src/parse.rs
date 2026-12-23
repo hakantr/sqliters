@@ -1601,11 +1601,23 @@ impl YyParser {
                 m!(-1).i = v;
             }
             152 => {
-                // cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret
-                let (x, i, w) = (SrcListId(m!(-2).id), m!(-1).tok, ex!(0));
+                // cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret orderby_opt limit_opt
+                let (x, i, w, o, l) = (SrcListId(m!(-4).id), m!(-3).tok, ex!(-2), el!(-1), ex!(0));
                 {
                     sqlite3_src_list_indexed_by(p, x, &i);
-                    crate::delete::sqlite3_delete_from(p, x, w, ExprListId::NULL, ExprId::NULL);
+                    #[cfg(not(feature = "update-delete-limit"))]
+                    let (o, l) = if o.nn() || l.nn() {
+                        // parse.y:147-160 (`updateDeleteLimitError`)
+                        if o.nn() {
+                            p.error_msg("syntax error near \"ORDER BY\"");
+                        } else {
+                            p.error_msg("syntax error near \"LIMIT\"");
+                        }
+                        (ExprListId::NULL, ExprId::NULL)
+                    } else {
+                        (o, l)
+                    };
+                    crate::delete::sqlite3_delete_from(p, x, w, o, l);
                 }
             }
             157 => {
@@ -1621,8 +1633,17 @@ impl YyParser {
                 m!(-3).id = x;
             }
             159 => {
-                // cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from where_opt_ret
-                let (r, mut x, i, y, f, w) = (m!(-6).i, SrcListId(m!(-5).id), m!(-4).tok, el!(-2), SrcListId(m!(-1).id), ex!(0));
+                // cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from where_opt_ret orderby_opt limit_opt
+                let (r, mut x, i, y, f, w, o, l) = (
+                    m!(-8).i,
+                    SrcListId(m!(-7).id),
+                    m!(-6).tok,
+                    el!(-4),
+                    SrcListId(m!(-3).id),
+                    ex!(-2),
+                    el!(-1),
+                    ex!(0),
+                );
                 {
                     sqlite3_src_list_indexed_by(p, x, &i);
                     crate::expr::sqlite3_expr_list_check_length(p, y, "set list");
@@ -1645,7 +1666,19 @@ impl YyParser {
                         }
                         x = crate::build::sqlite3_src_list_append_list(p, x, from_clause);
                     }
-                    crate::update::sqlite3_update(p, x, y, w, r, ExprListId::NULL, ExprId::NULL, UpsertId::NULL);
+                    #[cfg(not(feature = "update-delete-limit"))]
+                    let (o, l) = if o.nn() || l.nn() {
+                        // parse.y:147-160 (`updateDeleteLimitError`)
+                        if o.nn() {
+                            p.error_msg("syntax error near \"ORDER BY\"");
+                        } else {
+                            p.error_msg("syntax error near \"LIMIT\"");
+                        }
+                        (ExprListId::NULL, ExprId::NULL)
+                    } else {
+                        (o, l)
+                    };
+                    crate::update::sqlite3_update(p, x, y, w, r, o, l, UpsertId::NULL);
                 }
             }
             160 => {
