@@ -11,6 +11,8 @@ workspace = true
 
 [features]
 test-diagnostics = ["sqliters-vdbe/test-diagnostics", "sqliters-types/test-diagnostics"]
+# SQLITE_ENABLE_SANDBOX_FUNCTION (expr.c `exprSandbox`, off by default)
+sandbox-function = ["sqliters-types/sandbox-function"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

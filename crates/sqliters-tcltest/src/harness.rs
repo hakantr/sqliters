@@ -813,7 +813,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("rowid32", false),
     ("rtree", true),
     ("rtree_int_only", false),
-    ("sandbox", false),
+    ("sandbox", cfg!(feature = "sandbox-function")),
     ("scanstatus", false),
     ("schema_pragmas", true),
     ("schema_version", true),

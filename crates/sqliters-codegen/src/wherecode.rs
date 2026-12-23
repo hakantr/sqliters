@@ -942,7 +942,7 @@ fn where_expr_is_ready(p: &Parse, w: &WhereInfo, i_level: usize, jtype: i32, e: 
 /// `sqlite3ExprContainsSubquery(p)` (expr.c; placed here because expr.rs is being edited by
 /// another change set): walk an expression tree. Return true if the expression contains a
 /// subquery of some kind.
-fn sqlite3_expr_contains_subquery(p: &mut Parse, e: ExprId) -> bool {
+pub(crate) fn sqlite3_expr_contains_subquery(p: &mut Parse, e: ExprId) -> bool {
     let mut w = Walker {
         e_code: 1,
         x_expr_callback: Some(crate::walker::sqlite3_expr_walk_noop),

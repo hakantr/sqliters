@@ -33,6 +33,8 @@ math-functions = []
 # SQLITE_ENABLE_PREUPDATE_HOOK, SQLITE_ENABLE_SESSION (needs the pre-update hook)
 preupdate-hook = []
 session = ["preupdate-hook"]
+# SQLITE_ENABLE_SANDBOX_FUNCTION (expr.c `exprSandbox`, off by default)
+sandbox-function = []
 
 [lints]
 workspace = true

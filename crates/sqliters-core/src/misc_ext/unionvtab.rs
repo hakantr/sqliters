@@ -650,28 +650,48 @@ impl UnionvtabModule {
              FROM pragma_table_info({}, ?)",
             fmt_big_q(Some(&tab.src[0].tab))
         );
+        // unionvtab.c:1001-1018: prepare with unionPreparePrintf ("sql error: %s"), step ONCE
+        // (not to SQLITE_DONE), declare_vtab on SQLITE_ROW, then unionFinalize (plain errmsg).
         // (the second argument of pragma_table_info is never bound: NULL)
-        let rows: Vec<Vec<Value>> = if tab.swarm {
+        let mut i_pk = 0i64;
+        if tab.swarm {
             let conn = tab.src[0].conn.as_ref().expect("open source");
             let mut st = conn.prepare(&decl_sql).map_err(sql_error)?;
-            let mut rows = Vec::new();
-            while let StepResult::Row(row) = st.step()? {
-                rows.push(row.into_values());
+            let step_res = st.step();
+            let mut decl_res = Ok(());
+            match step_res {
+                Ok(StepResult::Row(row)) => {
+                    let vals = row.into_values();
+                    decl_res = match vals.first().and_then(text_of) {
+                        Some(decl) => ctx.declare_vtab(&decl),
+                        None => ctx.declare_vtab(""),
+                    };
+                    i_pk = vals.get(1).map_or(0, Value::to_integer_lossy);
+                }
+                Ok(StepResult::Done) => {}
+                Err(e) => {
+                    let _ = st.finalize();
+                    return Err(e);
+                }
             }
-            st.finalize()?;
-            rows
+            let fin_res = st.finalize();
+            decl_res?;
+            fin_res?;
         } else {
-            ctx.query_sql(&decl_sql, &[Value::Null]).map_err(sql_error)?
-        };
-        let mut i_pk = 0i64;
-        if let Some(row) = rows.first() {
-            if let Some(decl) = row.first().and_then(text_of) {
-                ctx.declare_vtab(&decl)?;
-            } else {
-                // sqlite3_declare_vtab(db, NULL)
-                ctx.declare_vtab("")?;
+            let mut st = prepare_main(ctx, &decl_sql)?;
+            let stepped = lent(ctx, |l| l.step_stmt(&mut *st))?;
+            let mut decl_res = Ok(());
+            if let Ok(Some(row)) = &stepped {
+                decl_res = match row.first().and_then(text_of) {
+                    Some(decl) => ctx.declare_vtab(&decl),
+                    None => ctx.declare_vtab(""),
+                };
+                i_pk = row.get(1).map_or(0, Value::to_integer_lossy);
             }
-            i_pk = row.get(1).map_or(0, Value::to_integer_lossy);
+            let fin = lent(ctx, |l| l.finalize_stmt(st))?;
+            stepped?;
+            decl_res?;
+            fin?;
         }
         Ok(i_pk as i32)
     }

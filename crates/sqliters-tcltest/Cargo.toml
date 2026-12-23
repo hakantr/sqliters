@@ -9,6 +9,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# SQLITE_ENABLE_SANDBOX_FUNCTION (off by default)
+sandbox-function = ["sqliters-core/sandbox-function", "sqliters-types/sandbox-function"]
+
 [[bin]]
 name = "testfixture"
 path = "src/bin/testfixture.rs"

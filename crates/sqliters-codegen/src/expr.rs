@@ -614,6 +614,39 @@ pub fn sqlite3_expr_and(p: &mut Parse, left: ExprId, right: ExprId) -> ExprId {
     }
 }
 
+/// `exprSandbox(pParse, pOrig)` (`sqlite/src/expr.c:1259-1292`, including trunk `d277650`
+/// constant-before-compare ordering): rewrites `sandbox(N1, E, N2)` into `E` if and only if
+/// `N1` is a constant without variables, `N1 == N2`, `E` contains no subquery, and `N1` is
+/// unique across all `sandbox()` calls in the same SQL statement; otherwise reports
+/// `"sandbox violation"`.
+#[cfg(feature = "sandbox-function")]
+fn expr_sandbox(p: &mut Parse, orig: ExprId) -> ExprId {
+    let list = p.e(orig).x_list();
+    if list.is_null() || p.l(list).a.len() != 3 {
+        p.error_msg("sandbox violation");
+        return orig;
+    }
+    let a0 = p.l(list).a[0].p_expr;
+    let a1 = p.l(list).a[1].p_expr;
+    let a2 = p.l(list).a[2].p_expr;
+    if sqlite3_expr_is_constant(p, a0) == 0
+        || sqlite3_expr_is_constant_or_function(p, a0, 0) == 0
+        || sqlite3_expr_compare(p, true, a0, a2, 0) != 0
+        || crate::wherecode::sqlite3_expr_contains_subquery(p, a1)
+    {
+        p.error_msg("sandbox violation");
+        return orig;
+    }
+    for &prev in &p.sandbox_keys {
+        if sqlite3_expr_compare(p, true, a0, prev, 0) == 0 {
+            p.error_msg("sandbox violation");
+            return orig;
+        }
+    }
+    p.sandbox_keys.push(a2);
+    a1
+}
+
 /// `sqlite3ExprFunction(pParse, pList, pToken, eDistinct)`: construct a new expression node
 /// for a function with multiple arguments.
 pub fn sqlite3_expr_function(p: &mut Parse, list: ExprListId, token: &Token, e_distinct: i32) -> ExprId {
@@ -628,6 +661,10 @@ pub fn sqlite3_expr_function(p: &mut Parse, list: ExprListId, token: &Token, e_d
     sqlite3_expr_set_height_and_flags(p, e);
     if e_distinct == SF_Distinct as i32 {
         p.em(e).flags |= EP_Distinct;
+    }
+    #[cfg(feature = "sandbox-function")]
+    if p.tok_str(token).eq_ignore_ascii_case("SANDBOX") {
+        return expr_sandbox(p, e);
     }
     e
 }
