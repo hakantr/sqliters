@@ -2179,7 +2179,7 @@ impl DatabaseSet {
             bt.pager_mut().set_mmap_limit(self.mmap_limit);
             let legacy = self.legacy_file_format();
             bt.pager_mut().set_legacy_file_format(legacy);
-            bt.pager_mut().set_pragma_page_size(self.next_page_size);
+            bt.pager_mut().set_pragma_page_size(self.next_page_size)?;
             bt.set_interrupt_flag(Some(Arc::clone(&self.interrupt_flag)));
             bt.set_writable_schema(writable_schema);
             bt.set_cell_size_check(self.cell_size_check);

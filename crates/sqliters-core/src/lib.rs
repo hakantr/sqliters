@@ -9877,7 +9877,8 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
             PrepareEffect::PageSize { i_db, size } => {
                 inner.db_set.next_page_size = size;
                 if let Some(bt) = inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) {
-                    bt.pager_mut().set_pragma_page_size(size);
+                    // pragma.c:1165: `if( SQLITE_NOMEM==sqlite3BtreeSetPageSize(...) ) sqlite3OomFault(db)`
+                    bt.pager_mut().set_pragma_page_size(size)?;
                 }
             }
             PrepareEffect::Synchronous { i_db, level } => {

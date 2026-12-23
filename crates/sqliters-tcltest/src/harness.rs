@@ -3043,7 +3043,7 @@ fn incrblob_close_in(host: &SharedHost, chan_id: &str, scope: Option<&mut dyn Sc
 /// detaches the Tcl command registration once without prematurely destroying
 /// an in-flight `db_eval` or externally-owned `Statement` handles.
 fn invoke_db_delete_hook(host: &SharedHost, db_id: DbId) {
-    let dropped_slot = {
+    let (dropped_slot, dropped_shared) = {
         let mut h = host.borrow_mut();
         let should_drop = match h.dbs.get_mut(&db_id) {
             Some(DbSlot::Present(db)) => {
@@ -3061,12 +3061,28 @@ fn invoke_db_delete_hook(host: &SharedHost, db_id: DbId) {
             None => false,
         };
         if should_drop {
+            let shared_ptrs = Arc::clone(&h.shared_ptrs);
+            let mut removed_shared = Vec::new();
+            {
+                let mut sp = shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                let keys: Vec<String> = sp
+                    .ptrs
+                    .iter()
+                    .filter_map(|(k, (id, _))| (*id == db_id).then(|| k.clone()))
+                    .collect();
+                for k in keys {
+                    if let Some((_, c)) = sp.ptrs.remove(&k) {
+                        removed_shared.push(c);
+                    }
+                }
+            }
             h.ptr_to_db.retain(|_, &mut id| id != db_id);
-            h.dbs.remove(&db_id)
+            (h.dbs.remove(&db_id), removed_shared)
         } else {
-            None
+            (None, Vec::new())
         }
     };
+    drop(dropped_shared);
     drop(dropped_slot);
 }
 
