@@ -40,6 +40,8 @@ repository.workspace = true
 workspace = true
 
 [features]
+# SQLITE_ENABLE_BYTECODE_VTAB (`bytecode` and `tables_used` virtual tables, vdbevtab.c)
+bytecode-vtab = ["sqliters-core/bytecode-vtab", "sqliters-types/bytecode-vtab"]
 # SQLITE_ENABLE_DBPAGE_VTAB (docs/OZELLIKLER.md)
 dbpage-vtab = ["sqliters-core/dbpage-vtab"]
 # SQLITE_ENABLE_FTS3 / FTS4 / FTS3_PARENTHESIS / FTS3_TOKENIZER
@@ -61,6 +63,10 @@ preupdate-hook = ["sqliters-core/preupdate-hook"]
 session = ["sqliters-core/session"]
 # SQLITE_ENABLE_SANDBOX_FUNCTION
 sandbox-function = ["sqliters-core/sandbox-function"]
+# SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION
+unknown-sql-function = ["sqliters-core/unknown-sql-function"]
+# SQLITE_ENABLE_ORDERED_SET_AGGREGATES
+ordered-set-aggregates = ["sqliters-core/ordered-set-aggregates"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

@@ -1135,3 +1135,42 @@ Koordinatör Tur 17 yönergesindeki **`d33` tam denetiminin yakaladığı 5 geri
 - **Workspace birim testleri:** `PATH=.../target/sqlite-ref/cbin:$PATH cargo test --workspace --lib -j 8`: **tüm crate'ler 0 hata ile PASS** (`sqliters-codegen` 48/48, `sqliters-core` 345/345, `sqliters-btree` 24/24, `sqliters-types` 18/18, `sqliters-vdbe` 15/15, `sqliters-vfs` 18/18 vd.).
 - **Derleme & Clippy:** Değiştirilen tüm dosya ve satırlarda **0 derleyici hatası ve 0 Clippy uyarısı**; `target/debug/tclsuite` ve `target/debug/sqliters` güncel.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici klasör ve bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 27 (Koordinatör Tur 18 — Faz 3/4 İsteğe Bağlı Özellik Paketi: `bytecode-vtab`, `unknown-sql-function`, `ordered-set-aggregates`, 2026-12-24)
+
+Koordinatör Tur 18 yönergesindeki **3 isteğe bağlı C derleme özelliği** (`SQLITE_ENABLE_BYTECODE_VTAB`, `SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION`, `SQLITE_ENABLE_ORDERED_SET_AGGREGATES`), `docs/OZELLIKLER.md` §1.4 kuralı uyarınca tamamı **varsayılan kapalı** Cargo feature'ları olarak, ayrı mantıksal commit'ler hâlinde port edildi ve canlı referans C (`sqlite/bld/sqlite3` & `target/sqlite-ref/sqlite3_ext`) ile birebir doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `673fc259..HEAD`, baz `main` = `b40290b9`):**
+1. `673fc259` — **Görev 18A (`SQLITE_ENABLE_BYTECODE_VTAB` ↔ `bytecode-vtab`):**
+   - `Cargo.toml`, `crates/sqliters-{types,core,cli}/Cargo.toml`: varsayılan kapalı `bytecode-vtab` feature'ı eklendi.
+   - `crates/sqliters-types/src/{compile_options.rs,lib.rs,vtab_api.rs}`: `"ENABLE_BYTECODE_VTAB"` `TESTFIXTURE_EXTRA_OPTIONS` sabit listesinden çıkarılarak `BYTECODE_VTAB_OPTION` (`cfg!(feature = "bytecode-vtab")`, `set_bytecode_vtab_option` / `bytecode_vtab_enabled`) olarak dinamikleştirildi (`stmtvtab` deseni); `VTabHostContext` üzerine `bytecode_vtab_rows` ve `bytecode_vtab_rows_from_pointer` eklendi (`crates/sqliters-tcltest/src/harness.rs` başlangıçta etkinleştirir).
+   - `crates/sqliters-vdbe/src/vdbeaux.rs`: `BytecodeRow` ve `Program::list_bytecode_rows(show_subprograms, tables_used)` (`vdbeaux.c:2331-2446`, `vdbevtab.c:302-313` alt program özyinelemesi: `"(FK)"` / `"TRIGGER <ad>"`) eklendi.
+   - `crates/sqliters-core/src/{bytecode_vtab.rs,lib.rs,vtab.rs}`: `sqlite/src/vdbevtab.c:1-475` birebir port edildi (`bytecode` ve `tables_used` eponymous-only sanal tabloları, SQL metni + `"stmt-pointer"`, `"argument to bytecode()/tables_used() is not a valid SQL statement"` hatası, çoklu `stmt=?` çakışması -> 0 satır, `subprog IS NULL` -> `idxNum=1`, tetikleyici/FK alt programları, birim testi `bytecode_vtab::tests::bytecode_and_tables_used_basic_and_errors`).
+   - `crates/sqliters-cli/src/dotcmd.rs`: `.scanstats vm` uyarısı `shell.c.in:12747-12754` ile hizalandı.
+   - **Doğrulama:** `--features bytecode-vtab` CLI: `fkey08.sql` **37/0**, `fkey09.sql` **72/0**, `misc004.sql` **210/0**, `misc005.sql` **156/0** (tümü 0 hata); `bytecode_vtab` birim testi **1/1 PASS**; varsayılan `tclsuite` `ctime.test` **90/90 PASS**; varsayılan CLI'da `ENABLE_BYTECODE_VTAB=0` ve `bytecode` tablosu yok.
+2. `cf028b1e` — **Görev 18B (`SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION` ↔ `unknown-sql-function`):**
+   - `Cargo.toml`, `crates/sqliters-{types,codegen,core,cli,tcltest}/Cargo.toml`: varsayılan kapalı `unknown-sql-function` feature'ı eklendi.
+   - `crates/sqliters-types/src/{compile_options.rs,lib.rs}`: `unknown_sql_function_enabled()` ve `compile_options`'ta `"ENABLE_UNKNOWN_SQL_FUNCTION"`.
+   - `crates/sqliters-codegen/src/{builtin_funcs.rs,builtin_gate.rs,resolve.rs,exprcode.rs}` & `crates/sqliters-vdbe/src/{func_c.rs,functions.rs}` & `crates/sqliters-core/src/vtab.rs`: `func.c:1813-1833, 3630` (`unknown(-1)` no-op NULL), `resolve.c:1377` (`p.explain != 0` iken `"no such function"` bastırma) ve `expr.c:5882` (`p.explain != 0` iken `"unknown"` `FuncDef` ikamesi) port edildi (`func.c:2532`, `expr.c:5183, 7342` `None` korumaları zaten mevcut).
+   - `crates/sqliters-tcltest/src/harness.rs`: `("unknown_sql_function", cfg!(feature = "unknown-sql-function"))`.
+   - `crates/sqliters-core/src/c_align_v1_tests.rs`: `explain_unknown_sql_function_enabled` (ON) ve `explain_unknown_function_error` (OFF) testleri eklendi.
+   - **Doğrulama:** Canlı C `sqlite/bld/sqlite3` ile yan yana: `EXPLAIN SELECT nosuchfunc(1, 2)` (`Function 3 2 1 unknown(-1)`), `EXPLAIN QUERY PLAN SELECT * FROM t1 WHERE nosuchfunc(a)` (`SCAN t1`), `SELECT unknown(1, 2)` (`NULL`), `EXPLAIN SELECT abs(1, 2, 3)` (`wrong number of arguments`), `EXPLAIN SELECT sqlite_drop_column(1, 2, 3)` (`unknown function`), `SELECT nosuchfunc(1)` (`no such function`) — **tümü bayt-birebir eşit**; ON & OFF birim testleri **PASS**.
+3. `0feb7121` — **Görev 18C (`SQLITE_ENABLE_ORDERED_SET_AGGREGATES` ↔ `ordered-set-aggregates`):**
+   - `Cargo.toml`, `crates/sqliters-{types,syntax,codegen,core,cli,tcltest}/Cargo.toml`: varsayılan kapalı `ordered-set-aggregates` feature'ı eklendi.
+   - `crates/sqliters-types/src/{compile_options.rs,runtime_api.rs}` & `crates/sqliters-core/src/{cgen.rs,percentile.rs}`: `"ENABLE_ORDERED_SET_AGGREGATES"`, `FunctionFlags::SELF_ORDER1` (`0x0200_0000`, `SQLITE_SELFORDER1`), `cgen::func_flags` iletimi ve `percentile`/`median`/`percentile_cont`/`percentile_disc` üzerine `SELF_ORDER1` bayrağı eklendi.
+   - `crates/sqliters-codegen/src/{parse_tables_osa.rs,lib.rs,tk.rs,parse.rs,expr.rs,exprcode.rs}`: `sqlite/bld/lemon -S -DSQLITE_ENABLE_ORDERED_SET_AGGREGATES` + `tools/gen_parse_tables.py` ile birebir C LALR(1) tablosu (`parse_tables_osa.rs`, 414 kural, `TK_WITHIN=96`) üretildi; `sqlite3_expr_add_orderedset_function` (`parse.y:1270-1304`: `fn(args) WITHIN GROUP (ORDER BY y)` → `fn(y, args)`, `"%s() is not an ordered-set aggregate"`, `"DISTINCT not allowed on ordered-set aggregate %s()"`) port edildi; `exprcode.rs` içindeki aritmetik/bit operatörleri (`OP_BitAnd..OP_Concat`, `OP_BitNot`) `TK_*` kaymasına karşı açık `OP_*` eşlemesine alındı.
+   - `crates/sqliters-syntax/src/parser.rs`: `#[cfg(feature = "ordered-set-aggregates")]` altında `WITHIN GROUP (ORDER BY expr)` sözdizimi ön ayrıştırıcıya eklendi.
+   - `crates/sqliters-tcltest/src/harness.rs`: `("ordered_set_aggregates", cfg!(feature = "ordered-set-aggregates"))`.
+   - **Doğrulama:** `--features ordered-set-aggregates` `tclsuite`: `sqlite/test/percentile.test` **215/215 PASS (0 hata)** (tüm `ifcapable ordered_set_aggregates` blokları dâhil) ve `percentile::tests::ordered_set_aggregates_within_group_and_errors` **1/1 PASS**.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Varsayılan derleme & sızıntı denetimi:** `target/debug/tclsuite` ve `target/debug/sqliters` varsayılan özelliklerle (ek feature'sız) yeniden derlendi (0 uyarı):
+  - `diff` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters` `PRAGMA compile_options`): **birebir eşit (0 fark)**.
+  - Varsayılan `tclsuite`: `ctime.test` **90/90 PASS**, `percentile.test` **127/127 PASS** (`!ordered_set_aggregates` dalı).
+- **Workspace birim testleri:** `PATH=.../target/sqlite-ref/cbin:$PATH cargo test --workspace --lib -j 8`: **tüm crate'ler 0 hata ile PASS**.
+- **Clippy:** Değiştirilen tüm dosya ve satırlarda **0 derleyici hatası ve 0 Clippy uyarısı**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici klasör ve bu oturuma ait arka plan süreci yok.

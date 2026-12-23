@@ -799,7 +799,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("null_trim", false),
     ("offset_sql_func", false),
     ("or_opt", true),
-    ("ordered_set_aggregates", false),
+    ("ordered_set_aggregates", cfg!(feature = "ordered-set-aggregates")),
     ("ordered_set_funcs", false),
     ("oversize_cell_check", false),
     ("pagecache_overflow_stats", true),
@@ -836,6 +836,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("trace", true),
     ("trigger", true),
     ("truncate_opt", true),
+    ("unknown_sql_function", cfg!(feature = "unknown-sql-function")),
     ("unlock_notify", false),
     ("update_delete_limit", false),
     ("uri_00_error", false),
@@ -2242,6 +2243,7 @@ impl SqliteTestHost {
         sqliters_core::set_dbpage_vtab_enabled(true);
         // ... and SQLITE_ENABLE_STMTVTAB (ext/misc/stmt.c).
         sqliters_types::set_stmtvtab_option(true);
+        sqliters_types::set_bytecode_vtab_option(true);
         // ... and the remaining C testfixture compile_options (main.mk TESTFIXTURE_FLAGS / ctime.c).
         sqliters_types::set_testfixture_options(true);
         // ... and with SQLITE_ENABLE_FTS3 and SQLITE_ENABLE_FTS4 (no PARENTHESIS, no TOKENIZER).

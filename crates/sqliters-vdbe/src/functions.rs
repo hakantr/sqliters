@@ -243,6 +243,9 @@ fn builtin_scalar_flags_upper(upper: &str, enable_test_functions: bool) -> Optio
         }
         "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "DATE" | "TIME" | "DATETIME"
         | "UNIXEPOCH" | "JULIANDAY" | "STRFTIME" | "TIMEDIFF" => Some(FunctionFlags::INNOCUOUS),
+        "UNKNOWN" if sqliters_types::unknown_sql_function_enabled() => {
+            Some(FunctionFlags::INNOCUOUS)
+        }
         _ => scalar_function_arity_with_flag(upper, enable_test_functions)
             .map(|_| FunctionFlags::DETERMINISTIC | FunctionFlags::INNOCUOUS),
     }
@@ -1224,6 +1227,8 @@ fn scalar_function_arity_with_flag(
         "REPLACE" => Some((3, 3)),
         // func.c:3521 `#ifdef SQLITE_DEBUG`
         "FPDECODE" if sqliters_types::debug_enabled() => Some((3, 3)),
+        // func.c:3630 `#ifdef SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION`
+        "UNKNOWN" if sqliters_types::unknown_sql_function_enabled() => Some((0, usize::MAX)),
         "UNISTR" | "UNISTR_QUOTE" => Some((1, 1)),
         "CONCAT" => Some((1, usize::MAX)),
         "CONCAT_WS" => Some((2, usize::MAX)),

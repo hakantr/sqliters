@@ -327,7 +327,29 @@ impl YyParser {
                 SelectId(m!($k).id)
             };
         }
-        match yyruleno {
+        #[cfg(feature = "ordered-set-aggregates")]
+        let rule = if yyruleno == 192 {
+            // expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist RP WITHIN GROUP LP ORDER BY expr RP
+            let t = m!(-11).tok;
+            m!(-11).id = sqlite3_expr_add_orderedset_function(p, &t, m!(-9).i, el!(-8), ex!(-1)).0;
+            usize::MAX
+        } else if yyruleno == 196 {
+            // expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist RP WITHIN GROUP LP ORDER BY expr RP filter_over
+            let t = m!(-12).tok;
+            let e = sqlite3_expr_add_orderedset_function(p, &t, m!(-10).i, el!(-9), ex!(-2));
+            crate::window::sqlite3_window_attach(p, e, WindowId(m!(0).id));
+            m!(-12).id = e.0;
+            usize::MAX
+        } else if yyruleno < 192 {
+            yyruleno
+        } else if yyruleno <= 195 {
+            yyruleno - 1
+        } else {
+            yyruleno - 2
+        };
+        #[cfg(not(feature = "ordered-set-aggregates"))]
+        let rule = yyruleno;
+        match rule {
             0 => p.explain = 1,  // explain ::= EXPLAIN  (pParse->pReprepare==0 always here)
             1 => p.explain = 2,  // explain ::= EXPLAIN QUERY PLAN
             2 => {
@@ -1794,7 +1816,7 @@ impl YyParser {
                 // cmd ::= DROP TABLE ifexists fullname ; cmd ::= DROP VIEW ifexists fullname
                 let (e, x) = (m!(-1).i, SrcListId(m!(0).id));
                 {
-                    crate::ddl::sqlite3_drop_table(p, x, yyruleno == 83, e != 0);
+                    crate::ddl::sqlite3_drop_table(p, x, rule == 83, e != 0);
                 }
             }
             248 => {
@@ -1951,13 +1973,15 @@ impl YyParser {
             }
             254 | 256 => {
                 let (x, z, y) = (m!(-3).tok, m!(-2).tok, m!(0).tok);
-                crate::pragma::sqlite3_pragma(p, &x, &z, Some(&y), yyruleno == 256);
+                crate::pragma::sqlite3_pragma(p, &x, &z, Some(&y), rule == 256);
             }
             255 | 257 => {
                 let (x, z, y) = (m!(-4).tok, m!(-3).tok, m!(-1).tok);
-                crate::pragma::sqlite3_pragma(p, &x, &z, Some(&y), yyruleno == 257);
+                crate::pragma::sqlite3_pragma(p, &x, &z, Some(&y), rule == 257);
             }
-            n if (n as i32) < YYNRULE_WITH_ACTION => {
+            #[cfg(feature = "ordered-set-aggregates")]
+            usize::MAX => {}
+            _ if (yyruleno as i32) < YYNRULE_WITH_ACTION => {
                 // A rule with an action in parse.y that step V1 does not port: CREATE / DROP /
                 // ALTER, INSERT / UPDATE / DELETE, triggers, PRAGMA, VACUUM, ATTACH, ANALYZE,
                 // REINDEX, virtual tables.

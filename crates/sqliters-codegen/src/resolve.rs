@@ -1117,7 +1117,10 @@ fn resolve_expr_step(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
                     p.error_msg_expr(msg, e);
                     p.ncm(nc).n_nc_err += 1;
                     is_agg = false;
-                } else if no_such_func != 0 && (!p.db.init_busy || (no_such_func == 2 && p.db.init_busy_alter)) {
+                } else if no_such_func != 0
+                    && (!p.db.init_busy || (no_such_func == 2 && p.db.init_busy_alter))
+                    && !(cfg!(feature = "unknown-sql-function") && p.explain != 0)
+                {
                     // Suppress "no such function" errors when reading the sqlite_schema table.
                     // Except, do raise the error if init.busy is 2, meaning the schema parse is
                     // due to an ALTER TABLE, and the function is an internal-use-only function.

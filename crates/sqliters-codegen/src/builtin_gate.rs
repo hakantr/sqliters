@@ -19,6 +19,10 @@ pub fn builtin_func_enabled(name: &str) -> bool {
     if name.eq_ignore_ascii_case("fpdecode") {
         return sqliters_types::debug_enabled();
     }
+    // func.c:3630 `#ifdef SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION`: unknown(...)
+    if name.eq_ignore_ascii_case("unknown") {
+        return sqliters_types::unknown_sql_function_enabled();
+    }
     sqliters_types::math_functions_enabled() || !MATH_FUNCTIONS.iter().any(|m| m.eq_ignore_ascii_case(name))
 }
 

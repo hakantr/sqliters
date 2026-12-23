@@ -5589,7 +5589,11 @@ fn meta_command_body(
             if !p.open_db(false) {
                 return 1;
             }
-            ceprintln!("Warning: .scanstats not available in this build.");
+            if !sqliters::types::stmt_scanstatus_enabled() {
+                ceprintln!("Warning: .scanstats not available in this build.");
+            } else if !sqliters::types::bytecode_vtab_enabled() && p.mode.scanstats_on == 3 {
+                ceprintln!("Warning: \".scanstats vm\" not available in this build.");
+            }
         } else {
             ceprintln!("Usage: .scanstats on|off|est");
             rc = 1;

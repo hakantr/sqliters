@@ -289,7 +289,8 @@ pub(crate) fn func_flags(flags: FunctionFlags) -> u32 {
             | FunctionFlags::DIRECTONLY.0
             | FunctionFlags::SUBTYPE.0
             | FunctionFlags::INNOCUOUS.0
-            | FunctionFlags::RESULT_SUBTYPE.0);
+            | FunctionFlags::RESULT_SUBTYPE.0
+            | FunctionFlags::SELF_ORDER1.0);
     // The SQLITE_INNOCUOUS flag is the same bit as SQLITE_FUNC_UNSAFE. But the meaning is
     // inverted. So flip the bit.
     1 /* SQLITE_UTF8 */ | (extra ^ SQLITE_FUNC_UNSAFE)

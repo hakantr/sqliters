@@ -37,8 +37,14 @@ fts3-tokenizer = ["sqliters/fts3-tokenizer"]
 # SQLITE_ENABLE_PREUPDATE_HOOK / SQLITE_ENABLE_SESSION (the cli-ref shell has neither)
 preupdate-hook = ["sqliters/preupdate-hook"]
 session = ["sqliters/session"]
+# SQLITE_ENABLE_BYTECODE_VTAB (off by default in cli-ref)
+bytecode-vtab = ["sqliters/bytecode-vtab"]
 # SQLITE_ENABLE_SANDBOX_FUNCTION (off by default)
 sandbox-function = ["sqliters/sandbox-function"]
+# SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION (off by default)
+unknown-sql-function = ["sqliters/unknown-sql-function"]
+# SQLITE_ENABLE_ORDERED_SET_AGGREGATES (off by default)
+ordered-set-aggregates = ["sqliters/ordered-set-aggregates"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

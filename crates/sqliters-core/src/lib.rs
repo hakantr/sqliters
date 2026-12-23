@@ -13,6 +13,7 @@ pub(crate) mod cgen;
 pub(crate) mod ast_util;
 pub mod db_set;
 mod dbpage;
+mod bytecode_vtab;
 mod stmt_vtab;
 pub(crate) mod exec_ctx;
 pub(crate) mod hook_call;
@@ -10984,7 +10985,7 @@ impl Statement {
     }
 
     /// sqlite3LockAndPrepare() with `prepFlags` (prepare.c:871-939; recursion check trunk 0fe0bc3).
-    fn prepare_in_session_flags(
+    pub(crate) fn prepare_in_session_flags(
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
         sql: &str,
@@ -11738,6 +11739,15 @@ impl Statement {
         }
     }
 
+    /// Compiled VDBE program for `bytecode()` / `tables_used()` (`vdbevtab.c`).
+    pub(crate) fn compiled_program(&self) -> Option<Arc<sqliters_vdbe::vdbeaux::Program>> {
+        self.c_explain
+            .as_ref()
+            .or(self.c_machine.as_ref())
+            .or(self.c_machine_write.as_ref())
+            .cloned()
+    }
+
     /// Remaining uncompiled SQL text after the first semicolon (`pzTail` in `sqlite3_prepare_v2`).
     #[inline]
     pub fn tail(&self) -> &str {
@@ -12386,7 +12396,7 @@ impl Statement {
         self.finalize_in_session(&shared, session.inner_mut())
     }
 
-    fn finalize_in_session(
+    pub(crate) fn finalize_in_session(
         &mut self,
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,

@@ -165,6 +165,7 @@ fn explain_compound_union_by_merge() {
     assert_eq!(got, want);
 }
 
+#[cfg(not(feature = "unknown-sql-function"))]
 #[test]
 fn explain_unknown_function_error() {
     let conn = Connection::open_in_memory().unwrap();
@@ -173,6 +174,53 @@ fn explain_unknown_function_error() {
         "ERR 15 no such function: nosuch",
     ];
     assert_eq!(got, want);
+}
+
+#[cfg(feature = "unknown-sql-function")]
+#[test]
+fn explain_unknown_sql_function_enabled() {
+    use sqliters_types::Value;
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute("CREATE TABLE t1(a)").unwrap();
+
+    // EXPLAIN substitutes dummy unknown(-1) instead of "no such function" (func.c:3630, resolve.c:1377, expr.c:5882)
+    let got = explain(&conn, "EXPLAIN SELECT nosuchfunc(1, 2);");
+    let want: [&str; 7] = [
+        "0|Init|0|4|0||0|",
+        "1|Function|3|2|1|unknown(-1)|0|",
+        "2|ResultRow|1|1|0||0|",
+        "3|Halt|0|0|0||0|",
+        "4|Integer|1|2|0||0|",
+        "5|Integer|2|3|0||0|",
+        "6|Goto|0|1|0||0|",
+    ];
+    assert_eq!(got, want);
+
+    // EXPLAIN QUERY PLAN also succeeds with unknown functions
+    let eqp = conn
+        .query("EXPLAIN QUERY PLAN SELECT * FROM t1 WHERE nosuchfunc(a)", &[])
+        .unwrap();
+    assert_eq!(eqp.rows.len(), 1);
+    assert_eq!(eqp.rows[0][3], Value::Text("SCAN t1".to_owned()));
+
+    // Direct call to unknown() is a no-op returning NULL (func.c:1823)
+    let res = conn.query("SELECT unknown(1, 2), typeof(unknown(1, 2))", &[]).unwrap();
+    assert_eq!(res.rows[0][0], Value::Null);
+    assert_eq!(res.rows[0][1], Value::Text("null".to_owned()));
+
+    // Normal execution still errors with "no such function"
+    let err = conn.query("SELECT nosuchfunc(1)", &[]).unwrap_err();
+    assert_eq!(err.message, "no such function: nosuchfunc");
+
+    // Wrong argument count to existing function still errors under EXPLAIN
+    let err = conn.query("EXPLAIN SELECT abs(1, 2, 3)", &[]).unwrap_err();
+    assert_eq!(err.message, "wrong number of arguments to function abs()");
+
+    // compile_options exposes ENABLE_UNKNOWN_SQL_FUNCTION
+    let res = conn
+        .query("SELECT sqlite_compileoption_used('ENABLE_UNKNOWN_SQL_FUNCTION')", &[])
+        .unwrap();
+    assert_eq!(res.rows[0][0], Value::Integer(1));
 }
 
 #[test]

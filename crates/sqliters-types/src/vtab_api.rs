@@ -398,6 +398,27 @@ pub trait VTabHostContext {
     fn stmt_vtab_rows(&mut self) -> Vec<StmtVtabRow> {
         Vec::new()
     }
+    /// Prepares `sql` on the connection and lists rows for `bytecode()` / `tables_used()`
+    /// (`vdbevtab.c:366-409`, `vdbeaux.c:2331-2446`). Returns `Ok(None)` when `sql` is not a
+    /// valid non-empty SQL statement (caller reports `"argument to ...() is not a valid SQL statement"`).
+    fn bytecode_vtab_rows(
+        &mut self,
+        _sql: &str,
+        _is_tables_used: bool,
+        _show_subprograms: bool,
+    ) -> Result<Option<Vec<(i64, Vec<Value>)>>> {
+        Ok(None)
+    }
+    /// Lists rows for `bytecode()` / `tables_used()` from an ephemeral `"stmt-pointer"`
+    /// (`vdbevtab.c:395`). Returns `Ok(None)` if the pointer is not a valid statement pointer.
+    fn bytecode_vtab_rows_from_pointer(
+        &mut self,
+        _ptr: &crate::RuntimePointer,
+        _is_tables_used: bool,
+        _show_subprograms: bool,
+    ) -> Result<Option<Vec<(i64, Vec<Value>)>>> {
+        Ok(None)
+    }
     /// `sqlite3FindDbName(db, zName)`: the index of the database, or `None`.
     fn find_db_name(&self, _name: &str) -> Option<usize> {
         None

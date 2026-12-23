@@ -406,6 +406,11 @@ impl VTabRegistry {
         if sqliters_types::stmtvtab_enabled() {
             reg.register_module(Arc::new(crate::stmt_vtab::StmtVtabModule));
         }
+        // vdbevtab.c:469: sqlite3VdbeBytecodeVtabInit (SQLITE_ENABLE_BYTECODE_VTAB)
+        if sqliters_types::bytecode_vtab_enabled() {
+            reg.register_module(Arc::new(crate::bytecode_vtab::BytecodeVtabModule::bytecode()));
+            reg.register_module(Arc::new(crate::bytecode_vtab::BytecodeVtabModule::tables_used()));
+        }
         reg
     }
 
@@ -1582,6 +1587,55 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
     fn stmt_vtab_rows(&mut self) -> Vec<sqliters_types::StmtVtabRow> {
         self.ctx.inner.stmt_vtab_rows()
+    }
+
+    fn bytecode_vtab_rows(
+        &mut self,
+        sql: &str,
+        is_tables_used: bool,
+        show_subprograms: bool,
+    ) -> Result<Option<Vec<(i64, Vec<Value>)>>> {
+        let shared = self.ctx.shared.arc();
+        let mut stmt = match crate::Statement::prepare_in_session_flags(
+            &shared,
+            &mut *self.ctx.inner,
+            sql,
+            crate::PrepareMode::V2,
+            0,
+        ) {
+            Ok(s) => s,
+            Err(e) if e.code == ErrorCode::NoMem => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let prog = stmt.compiled_program();
+        let rows = prog.map(|p| {
+            crate::bytecode_vtab::format_rows(
+                &self.ctx.inner.db_set,
+                &p,
+                is_tables_used,
+                show_subprograms,
+            )
+        });
+        let _ = stmt.finalize_in_session(&shared, &mut *self.ctx.inner);
+        Ok(rows)
+    }
+
+    fn bytecode_vtab_rows_from_pointer(
+        &mut self,
+        ptr: &sqliters_types::RuntimePointer,
+        is_tables_used: bool,
+        show_subprograms: bool,
+    ) -> Result<Option<Vec<(i64, Vec<Value>)>>> {
+        let Some(prog) = ptr.downcast_ref::<Arc<sqliters_vdbe::vdbeaux::Program>>("stmt-pointer")
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::bytecode_vtab::format_rows(
+            &self.ctx.inner.db_set,
+            prog,
+            is_tables_used,
+            show_subprograms,
+        )))
     }
 
     fn find_db_name(&self, name: &str) -> Option<usize> {
@@ -4043,7 +4097,7 @@ pub fn enabled_builtin_function_list() -> impl Iterator<Item = &'static (&'stati
         .filter(|f| sqliters_codegen::builtin_gate::builtin_func_enabled(f.0))
 }
 
-const fn builtin_function_list() -> [(&'static str, &'static str, i64, i64); 162] {
+const fn builtin_function_list() -> [(&'static str, &'static str, i64, i64); 163] {
     use sqliters_codegen::builtin_funcs::BUILTIN_FUNCS;
     use sqliters_codegen::consts::SQLITE_FUNC_INTERNAL;
     use sqliters_types::FunctionFlags;
@@ -4054,7 +4108,7 @@ const fn builtin_function_list() -> [(&'static str, &'static str, i64, i64); 162
 
     // The pinned native dump preserves the sqlite3BuiltinFunctions hash walk.
     // pragmaFunclistLine hides internal functions and inverts SQLITE_FUNC_UNSAFE.
-    let mut rows = [("", "", 0, 0); 162];
+    let mut rows = [("", "", 0, 0); 163];
     let mut builtin = 0;
     let mut row = 0;
     while builtin < BUILTIN_FUNCS.len() {

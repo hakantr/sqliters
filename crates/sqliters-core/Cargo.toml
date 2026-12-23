@@ -11,6 +11,8 @@ workspace = true
 
 [features]
 test-diagnostics = ["sqliters-ext/test-diagnostics", "sqliters-codegen/test-diagnostics", "sqliters-btree/test-diagnostics"]
+# SQLITE_ENABLE_BYTECODE_VTAB: bytecode and tables_used virtual tables
+bytecode-vtab = ["sqliters-types/bytecode-vtab"]
 # SQLITE_ENABLE_DBPAGE_VTAB: sqlite_dbpage is built into every connection
 dbpage-vtab = ["sqliters-types/dbpage-vtab"]
 fts3 = ["sqliters-types/fts3"]
@@ -36,6 +38,10 @@ preupdate-hook = ["sqliters-types/preupdate-hook"]
 session = ["sqliters-types/session"]
 # SQLITE_ENABLE_SANDBOX_FUNCTION
 sandbox-function = ["sqliters-codegen/sandbox-function", "sqliters-types/sandbox-function"]
+# SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION
+unknown-sql-function = ["sqliters-codegen/unknown-sql-function", "sqliters-types/unknown-sql-function"]
+# SQLITE_ENABLE_ORDERED_SET_AGGREGATES
+ordered-set-aggregates = ["sqliters-codegen/ordered-set-aggregates", "sqliters-syntax/ordered-set-aggregates", "sqliters-types/ordered-set-aggregates"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

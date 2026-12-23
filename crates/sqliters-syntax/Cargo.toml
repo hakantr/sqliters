@@ -9,5 +9,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# SQLITE_ENABLE_ORDERED_SET_AGGREGATES (parse.y WITHIN GROUP, off by default)
+ordered-set-aggregates = []
+
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

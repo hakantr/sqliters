@@ -1141,6 +1141,82 @@ impl Program {
         }
         rows
     }
+
+    /// `sqlite3VdbeNextOpcode()` (`vdbeaux.c:2331-2446`) + `subprog` naming (`vdbevtab.c:302-313`)
+    /// for `bytecode()` (`tables_used == false`) and `tables_used()` (`tables_used == true`).
+    pub fn list_bytecode_rows(&self, show_subprograms: bool, tables_used: bool) -> Vec<BytecodeRow> {
+        const OPFLAG_P2ISREG: u16 = 0x10;
+        let mut rows = Vec::new();
+        let mut ap_sub: Vec<Arc<SubProgram>> = Vec::new();
+        let mut n_row = self.a_op.len();
+        let mut i_pc = 0usize;
+        while i_pc < n_row {
+            let mut i = i_pc;
+            i_pc += 1;
+            let (op, subprog) = if i < self.a_op.len() {
+                (self.a_op[i].clone(), None)
+            } else {
+                i -= self.a_op.len();
+                let mut j = 0usize;
+                while i >= ap_sub[j].a_op.len() {
+                    i -= ap_sub[j].a_op.len();
+                    j += 1;
+                }
+                let sp = &ap_sub[j];
+                // vdbevtab.c:302-313: aOp[0] is OP_Init; if p4 starts with "-- ", strip "-- ",
+                // otherwise "(FK)".
+                let sub_name = match sp.a_op.first().and_then(|init| match &init.p4 {
+                    P4::Static(s) => Some(s.as_bytes()),
+                    P4::Dynamic(b) => Some(b.as_slice()),
+                    _ => None,
+                }) {
+                    Some(b) if b.starts_with(b"-- ") => {
+                        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                        String::from_utf8_lossy(&b[3..end]).into_owned()
+                    }
+                    _ => "(FK)".to_owned(),
+                };
+                (sp.a_op[i].clone(), Some(sub_name))
+            };
+            if show_subprograms && let P4::SubProgram(sp0) = &op.p4 {
+                let sp = if sp0.is_stub() {
+                    self.p_program.get(sp0.n_csr as usize).unwrap_or(sp0)
+                } else {
+                    sp0
+                };
+                if !ap_sub.iter().any(|s| Arc::ptr_eq(s, sp)) {
+                    ap_sub.push(sp.clone());
+                    n_row += sp.a_op.len();
+                }
+            }
+            if tables_used {
+                let keep = op.opcode == OP_OpenRead
+                    || (op.opcode == OP_OpenWrite && (op.p5 & OPFLAG_P2ISREG) == 0)
+                    || op.opcode == OP_ReopenIdx
+                    || op.opcode == OP_Clear
+                    || op.opcode == OP_Destroy;
+                if !keep {
+                    continue;
+                }
+            }
+            rows.push(BytecodeRow {
+                rowid: i_pc as i64,
+                addr: i as i32,
+                op,
+                subprog,
+            });
+        }
+        rows
+    }
+}
+
+/// One row emitted by [`Program::list_bytecode_rows`] (`vdbevtab.c` / `vdbeaux.c:2331-2446`).
+#[derive(Debug, Clone)]
+pub struct BytecodeRow {
+    pub rowid: i64,
+    pub addr: i32,
+    pub op: VdbeOp,
+    pub subprog: Option<String>,
 }
 
 /// `sqlite3VdbeDisplayP4(db, pOp)` as text: [`sqlite3_vdbe_display_p4_bytes`] with bytes that

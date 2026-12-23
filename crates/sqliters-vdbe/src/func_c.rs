@@ -1011,6 +1011,8 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
             };
             replace_bytes(&s, &pat, &rep, 1_000_000_000).map(text_value)
         }
+        // unknownFunc (func.c:1823, SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION): no-op returning NULL.
+        "UNKNOWN" if sqliters_types::unknown_sql_function_enabled() => Ok(Value::Null),
         // fpdecodeFunc (func.c:3348, SQLITE_DEBUG): "%c%.*s/%d" of sqlite3FpDecode(), or "NaN".
         "FPDECODE" if args.len() == 3 && sqliters_types::debug_enabled() => {
             use crate::vdbemem::Mem;
