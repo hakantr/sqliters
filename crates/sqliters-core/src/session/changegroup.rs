@@ -10,7 +10,7 @@ use super::record::{
 use super::*;
 use sqliters_types::membudget::MemGuard;
 use crate::Connection;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// `SQLITE_CHANGEGROUP_CONFIG_PATCHSET`
 pub const SQLITE_CHANGEGROUP_CONFIG_PATCHSET: i32 = 1;
@@ -287,7 +287,7 @@ pub struct Changegroup {
     pub b_patch: bool,
     pub p_list: Vec<SessionTable>,
     /// `db` and `zDb`, configured by `sqlite3changegroup_schema()`
-    pub db: Option<Rc<Connection>>,
+    pub db: Option<Arc<Connection>>,
     pub z_db: String,
     cd: ChangeData,
     /// `rec` (line 6213): the buffer sessionChangesetExtendRecord() writes to; it keeps its
@@ -321,7 +321,7 @@ impl Changegroup {
     }
 
     /// `sqlite3changegroup_schema()` (line 6846)
-    pub fn schema(&mut self, db: Rc<Connection>, z_db: &str) -> i32 {
+    pub fn schema(&mut self, db: Arc<Connection>, z_db: &str) -> i32 {
         if !self.p_list.is_empty() || self.db.is_some() {
             SQLITE_MISUSE
         } else {

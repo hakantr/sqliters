@@ -5506,6 +5506,7 @@ impl<'scope> TclInterp<'scope> {
         sqlite_test_dir: PathBuf,
         source_roots: Vec<PathBuf>,
         pending_byte: u64,
+        shared_ptrs: std::sync::Arc<std::sync::Mutex<crate::harness::SharedDbPtrs>>,
     ) -> TclResult<String> {
         let cwd = self.cwd.clone();
         let (send, result) = mpsc::sync_channel(1);
@@ -5513,7 +5514,7 @@ impl<'scope> TclInterp<'scope> {
             .name("sqlite-tcl-worker".to_owned())
             .spawn(move || {
                 let host = crate::harness::SqliteTestHost::new_worker_shared(
-                    "sqlthread", sqlite_test_dir, source_roots,
+                    "sqlthread", sqlite_test_dir, source_roots, shared_ptrs,
                 );
                 // sqlite3PendingByte is one global of the process (sqliteInt.h): a worker
                 // thread's connections use the value the spawning interpreter has set

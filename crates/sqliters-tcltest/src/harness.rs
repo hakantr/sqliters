@@ -153,8 +153,8 @@ struct TclIncrblobChannel {
 
 struct TclBackupHandle {
     backup: Option<Backup>,
-    dest_conn: Rc<Connection>,
-    src_conn: Rc<Connection>,
+    dest_conn: Arc<Connection>,
+    src_conn: Arc<Connection>,
     dest_db_id: DbId,
 }
 
@@ -242,7 +242,7 @@ fn with_function_destructor_result(command: impl FnOnce() -> TclResult<String>) 
 }
 
 struct DbHandle {
-    conn: Rc<Connection>,
+    conn: Arc<Connection>,
     eval_statements: VecDeque<Statement>,
     eval_cache_limit: usize,
     last_sort: u32,
@@ -302,6 +302,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite_orig", "sqlite3"),
     ("run_thread_tests", "run_thread_tests"),
     ("sqlthread", "sqlthread"),
+    ("enter_db_mutex", "enter_db_mutex"),
+    ("leave_db_mutex", "leave_db_mutex"),
     ("do_test", "do_test"),
     ("set_test_counter", "set_test_counter"),
     ("source", "source"),
@@ -1737,12 +1739,58 @@ struct InitWrapped {
     pcache_fail: bool,
 }
 
+/// Reentrant per-database mutex for `enter_db_mutex` / `leave_db_mutex` (`test_mutex.c:425-465`).
+pub(crate) struct ReentrantDbMutex {
+    state: std::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
+    cv: std::sync::Condvar,
+}
+
+impl ReentrantDbMutex {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((None, 0)),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn enter(&self) {
+        let me = std::thread::current().id();
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.0.is_some() && g.0 != Some(me) {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.0 = Some(me);
+        g.1 += 1;
+    }
+
+    pub(crate) fn leave(&self) {
+        let me = std::thread::current().id();
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 == Some(me) && g.1 > 0 {
+            g.1 -= 1;
+            if g.1 == 0 {
+                g.0 = None;
+                self.cv.notify_one();
+            }
+        }
+    }
+}
+
+/// Process-shared `ptr:0x...` database handle registry across `sqlthread spawn` workers.
+#[derive(Default)]
+pub(crate) struct SharedDbPtrs {
+    next_id: u64,
+    ptrs: HashMap<String, (DbId, Arc<Connection>)>,
+    mutexes: HashMap<String, Arc<ReentrantDbMutex>>,
+}
+
 pub struct SqliteTestHost {
     /// The script `sqlite3_test_control_fault_install` installed (`faultSimScript`).
     fault_sim_script: Option<String>,
     cmd_table: HashMap<String, HostCmdTarget>,
     dbs: HashMap<DbId, DbSlot>,
     ptr_to_db: HashMap<String, DbId>,
+    shared_ptrs: Arc<std::sync::Mutex<SharedDbPtrs>>,
     next_db_id: u64,
     stmts: HashMap<String, StmtSlot>,
     next_stmt_id: u64,
@@ -1751,7 +1799,7 @@ pub struct SqliteTestHost {
     backups: HashMap<u64, TclBackupHandle>,
     /// sqlite3demo_superlock: the connection holding each superlock, and whether it is WAL.
     superlocks: HashMap<u64, (Connection, bool)>,
-    intcks: HashMap<u64, (sqliters_core::misc_ext::intck::Intck, Rc<Connection>)>,
+    intcks: HashMap<u64, (sqliters_core::misc_ext::intck::Intck, Arc<Connection>)>,
     /// `TestRecover`: `None` while the handle runs (its SQL callback is being called).
     recovers: HashMap<u64, Option<TestRecover>>,
     /// test3.c `btree_open` handles and `btree_cursor` cursors (`_btreeN`, `_btcursorN`).
@@ -2090,7 +2138,8 @@ impl SqliteTestHost {
         sqlite_test_dir: PathBuf,
         source_roots: Vec<PathBuf>,
     ) -> SharedHost {
-        Self::new_shared_inner(file_name, sqlite_test_dir, source_roots, true)
+        let shared_ptrs = Arc::new(std::sync::Mutex::new(SharedDbPtrs::default()));
+        Self::new_shared_inner(file_name, sqlite_test_dir, source_roots, true, shared_ptrs)
     }
 
     /// The host of an `sqlthread spawn` worker. C's VFS list (os.c `vfsList`) is one list for
@@ -2101,8 +2150,9 @@ impl SqliteTestHost {
         file_name: &str,
         sqlite_test_dir: PathBuf,
         source_roots: Vec<PathBuf>,
+        shared_ptrs: Arc<std::sync::Mutex<SharedDbPtrs>>,
     ) -> SharedHost {
-        Self::new_shared_inner(file_name, sqlite_test_dir, source_roots, false)
+        Self::new_shared_inner(file_name, sqlite_test_dir, source_roots, false, shared_ptrs)
     }
 
     fn new_shared_inner(
@@ -2110,6 +2160,7 @@ impl SqliteTestHost {
         sqlite_test_dir: PathBuf,
         source_roots: Vec<PathBuf>,
         seed_vfs: bool,
+        shared_ptrs: Arc<std::sync::Mutex<SharedDbPtrs>>,
     ) -> SharedHost {
         // A SQLITE_TEST build's default VFS returns zeros from xRandomness (os_unix.c
         // unixRandomness), so testfixture's sqlite3_randomness() sequence starts the same in
@@ -2179,6 +2230,7 @@ impl SqliteTestHost {
             cmd_table,
             dbs: HashMap::new(),
             ptr_to_db: HashMap::new(),
+            shared_ptrs,
             next_db_id: 1,
             stmts: HashMap::new(),
             next_stmt_id: 1,
@@ -2339,17 +2391,65 @@ impl SqliteTestHost {
         self.ptr_to_db.get(clean).copied()
     }
 
+    fn import_shared_db_ptrs(&mut self, args: &[String]) {
+        for arg in args {
+            let clean = arg.strip_prefix("::").unwrap_or(arg);
+            if !clean.starts_with("ptr:0x") || self.ptr_to_db.contains_key(clean) {
+                continue;
+            }
+            let found = {
+                let sp = self.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                sp.ptrs.get(clean).map(|(id, c)| (*id, Arc::clone(c)))
+            };
+            if let Some((db_id, conn_arc)) = found {
+                self.ptr_to_db.insert(clean.to_owned(), db_id);
+                self.dbs.entry(db_id).or_insert_with(|| {
+                    DbSlot::Present(DbHandle {
+                        conn: conn_arc,
+                        eval_statements: VecDeque::new(),
+                        eval_cache_limit: DEFAULT_EVAL_CACHE_LIMIT,
+                        last_sort: 0,
+                        last_step: 0,
+                        last_autoindex: 0,
+                        last_vmstep: 0,
+                        nullvalue: String::new(),
+                        extended_result_codes: false,
+                        last_errcode: 0,
+                        last_extended_errcode: 0,
+                        last_errmsg: None,
+                        cmd_registered: false,
+                        eval_refs: 0,
+                        tx_depth: 0,
+                        cb_meta: Rc::new(RefCell::new(DbCallbackMeta::default())),
+                    })
+                });
+            }
+        }
+    }
+
     fn register_new_db(&mut self, cmd_name: String, conn: Connection) -> (DbId, String) {
         self.sqlite_initialized = true;
         register_builtin_test_extensions(&conn, &self.result_text_count);
-        let db_id = DbId(self.next_db_id);
-        self.next_db_id += 1;
+        let db_id = {
+            let mut sp = self.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+            sp.next_id += 1;
+            DbId(sp.next_id)
+        };
+        self.next_db_id = self.next_db_id.max(db_id.0 + 1);
         let ptr_token = db_ptr_token(db_id.0);
+        let conn_arc = Arc::new(conn);
+        {
+            let mut sp = self.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+            sp.ptrs.insert(ptr_token.clone(), (db_id, Arc::clone(&conn_arc)));
+            sp.mutexes
+                .entry(ptr_token.clone())
+                .or_insert_with(|| Arc::new(ReentrantDbMutex::new()));
+        }
         self.ptr_to_db.insert(ptr_token.clone(), db_id);
         self.dbs.insert(
             db_id,
             DbSlot::Present(DbHandle {
-                conn: Rc::new(conn),
+                conn: conn_arc,
                 eval_statements: VecDeque::new(),
                 eval_cache_limit: DEFAULT_EVAL_CACHE_LIMIT,
                 last_sort: 0,
@@ -3281,6 +3381,7 @@ fn dispatch_host_builtin(
     builtin: &'static str,
     args: &[String],
 ) -> TclResult<String> {
+    host.borrow_mut().import_shared_db_ptrs(args);
     if let Some(r) = crate::printf_cmds::dispatch(builtin, args) {
         return r;
     }
@@ -3526,28 +3627,107 @@ fn dispatch_host_builtin(
             interp.set_var("::run_thread_tests_called", "1".to_owned()).map_err(TclControl::Error)?;
             Ok("1".to_owned())
         }
-        "sqlthread" => {
-            let [method, variable, script] = args else {
-                return Err(TclControl::Error("wrong # args: should be \"sqlthread spawn VARNAME SCRIPT\"".to_owned()));
-            };
-            if method != "spawn" {
-                return Err(TclControl::Error(format!("unknown sqlthread option \"{method}\"")));
+        // test_mutex.c:425-465: enter_db_mutex DB / leave_db_mutex DB
+        "enter_db_mutex" | "leave_db_mutex" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB\""
+                )));
             }
-            let (sqlite_test_dir, roots, pending_byte) = {
-                let host = host.borrow();
-                (
-                    host.sqlite_test_dir.clone(),
-                    host.source_roots.clone(),
-                    host.lock_geometry.pending_byte_offset(),
+            let mtx = {
+                let h = host.borrow();
+                let Some(db_id) = h.resolve_db_id(&args[0]) else {
+                    return Err(TclControl::Error(format!("not a database: {}", args[0])));
+                };
+                let ptr_token = h
+                    .ptr_to_db
+                    .iter()
+                    .find_map(|(k, &v)| (v == db_id).then(|| k.clone()))
+                    .unwrap_or_else(|| db_ptr_token(db_id.0));
+                let mut sp = h.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(
+                    sp.mutexes
+                        .entry(ptr_token)
+                        .or_insert_with(|| Arc::new(ReentrantDbMutex::new())),
                 )
             };
-            interp.spawn_sql_thread(
-                variable.clone(),
-                script.clone(),
-                sqlite_test_dir,
-                roots,
-                pending_byte,
-            )
+            if builtin == "enter_db_mutex" {
+                mtx.enter();
+            } else {
+                mtx.leave();
+            }
+            Ok(String::new())
+        }
+        // test_thread.c:235-359: sqlthread spawn|open|id|parent
+        "sqlthread" => {
+            let Some(method) = args.first().map(String::as_str) else {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} SUB-COMMAND\""
+                )));
+            };
+            match method {
+                "spawn" => {
+                    if args.len() < 3 {
+                        return Err(TclControl::Error(
+                            "wrong # args: should be \"sqlthread spawn VARNAME SCRIPT\"".to_owned(),
+                        ));
+                    }
+                    let (sqlite_test_dir, roots, pending_byte, shared_ptrs) = {
+                        let host = host.borrow();
+                        (
+                            host.sqlite_test_dir.clone(),
+                            host.source_roots.clone(),
+                            host.lock_geometry.pending_byte_offset(),
+                            Arc::clone(&host.shared_ptrs),
+                        )
+                    };
+                    interp.spawn_sql_thread(
+                        args[1].clone(),
+                        args[2].clone(),
+                        sqlite_test_dir,
+                        roots,
+                        pending_byte,
+                        shared_ptrs,
+                    )
+                }
+                "open" => {
+                    if args.len() < 2 {
+                        return Err(TclControl::Error(
+                            "wrong # args: should be \"sqlthread open DBNAME\"".to_owned(),
+                        ));
+                    }
+                    let ptr = cmd_api_open(host, interp, false, &[args[1].clone()])?;
+                    if let Ok((_, conn, _)) = resolve_db_conn_and_cmd_name(host, &ptr) {
+                        // test_thread.c:255-285: xBusy sleeps 50ms and retries.
+                        let _ = conn.busy_handler(Some(Box::new(|_| {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            true
+                        })));
+                    }
+                    Ok(ptr)
+                }
+                "id" => {
+                    // test_thread.c:300-310: Tcl_GetCurrentThread() as integer.
+                    static NEXT_TID: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    thread_local! {
+                        static THREAD_NUM: u64 = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let id = THREAD_NUM.with(|&n| n);
+                    Ok(id.to_string())
+                }
+                "parent" => {
+                    if args.len() < 2 {
+                        return Err(TclControl::Error(
+                            "wrong # args: should be \"sqlthread parent SCRIPT\"".to_owned(),
+                        ));
+                    }
+                    Ok(String::new())
+                }
+                _ => Err(TclControl::Error(format!(
+                    "bad sub-command \"{method}\": must be parent, spawn, open, or id"
+                ))),
+            }
         }
         "sqlite3_initialize" | "sqlite3_shutdown" => {
             if !args.is_empty() {
@@ -4134,7 +4314,7 @@ fn dispatch_host_builtin(
             let conn = {
                 let h = host.borrow();
                 h.resolve_db_id(&args[0]).and_then(|id| match h.dbs.get(&id) {
-                    Some(DbSlot::Present(db)) => Some(Rc::clone(&db.conn)),
+                    Some(DbSlot::Present(db)) => Some(Arc::clone(&db.conn)),
                     _ => None,
                 })
             };
@@ -4150,7 +4330,7 @@ fn dispatch_host_builtin(
             let conn = {
                 let h = host.borrow();
                 h.resolve_db_id(&args[0]).and_then(|id| match h.dbs.get(&id) {
-                    Some(DbSlot::Present(db)) => Some(Rc::clone(&db.conn)),
+                    Some(DbSlot::Present(db)) => Some(Arc::clone(&db.conn)),
                     _ => None,
                 })
             };
@@ -4173,7 +4353,7 @@ fn dispatch_host_builtin(
             let conn = {
                 let h = host.borrow();
                 h.resolve_db_id(&args[0]).and_then(|id| match h.dbs.get(&id) {
-                    Some(DbSlot::Present(db)) => Some((id, Rc::clone(&db.conn))),
+                    Some(DbSlot::Present(db)) => Some((id, Arc::clone(&db.conn))),
                     _ => None,
                 })
             };
@@ -4933,7 +5113,7 @@ fn dispatch_host_builtin(
                     let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
                         return Err(TclControl::Error(format!("no such db: {db_tok}")));
                     };
-                    Rc::clone(&db.conn)
+                    Arc::clone(&db.conn)
                 };
                 for name in ["utf16_unaligned", "utf16_aligned"] {
                     let f: sqliters_core::execution_context::CollationFn = Arc::new(|a: &str, b: &str| {
@@ -4956,7 +5136,7 @@ fn dispatch_host_builtin(
             let conn = {
                 let h = host.borrow();
                 match h.resolve_db_id(db_tok).and_then(|id| match h.dbs.get(&id) {
-                    Some(DbSlot::Present(db)) => Some(Rc::clone(&db.conn)),
+                    Some(DbSlot::Present(db)) => Some(Arc::clone(&db.conn)),
                     _ => None,
                 }) {
                     Some(c) => c,
@@ -5545,7 +5725,7 @@ fn dispatch_host_builtin(
                 let Some(DbSlot::Present(d)) = h.dbs.get(&id) else {
                     return Err(TclControl::Error(format!("no such db: {db}")));
                 };
-                Rc::clone(&d.conn)
+                Arc::clone(&d.conn)
             };
             conn.create_scalar_function("rank", -1, FunctionFlags::NONE, move |args| {
                 // rankfunc (test_func.c:859)
@@ -6375,7 +6555,7 @@ fn dispatch_db_method(
                     let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
                         return Err(TclControl::Error(format!("unknown db {db_name}")));
                     };
-                    Rc::clone(&db.conn)
+                    Arc::clone(&db.conn)
                 };
                 let timeout_ms = if ms <= 0 { 0u64 } else { ms as u64 };
                 conn.busy_timeout(timeout_ms)
@@ -6506,7 +6686,7 @@ fn dispatch_db_method(
                 let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
                     return Err(TclControl::Error(format!("unknown db {db_name}")));
                 };
-                (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+                (Arc::clone(&db.conn), Rc::clone(&db.cb_meta))
             };
             if args.len() > 2 {
                 return Err(TclControl::Error(format!("wrong # args: should be \"{db_name} profile ?CALLBACK?\"")));
@@ -6604,8 +6784,18 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
     close_db_incrblobs(host, db_id);
     // Only statements checked out of the internal cache should keep the handle busy.
     flush_eval_cache(host, db_id);
-    let conn = {
+    let (ptr_token, conn) = {
         let mut h = host.borrow_mut();
+        let shared_ptrs = Arc::clone(&h.shared_ptrs);
+        let ptr_token = h
+            .ptr_to_db
+            .iter()
+            .find_map(|(k, &v)| (v == db_id).then(|| k.clone()));
+        // Release the registry's Arc copy before checking strong_count so we still detect
+        // open backups/sessions/other threads holding this Connection.
+        if let Some(ref tok) = ptr_token {
+            let _ = shared_ptrs.lock().unwrap_or_else(|e| e.into_inner()).ptrs.remove(tok);
+        }
         let Some(slot) = h.dbs.get_mut(&db_id) else {
             return Err(TclControl::Error(format!(
                 "invalid command name \"{db_name}\""
@@ -6616,7 +6806,14 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
                 "unable to close due to unfinalized statements or unfinished backups".to_string(),
             ));
         };
-        if Rc::strong_count(&db.conn) > 1 {
+        if Arc::strong_count(&db.conn) > 1 {
+            if let Some(ref tok) = ptr_token {
+                shared_ptrs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .ptrs
+                    .insert(tok.clone(), (db_id, Arc::clone(&db.conn)));
+            }
             // delDatabaseRef(): sqlite3_close() fails with SQLITE_BUSY while statements or
             // backups are open and leaves the connection open; DB_CLOSE still deleted the
             // command and reports nothing.
@@ -6659,12 +6856,15 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
         let DbSlot::Present(owned) = prev else {
             unreachable!()
         };
-        Rc::try_unwrap(owned.conn).expect("verified unique Rc<Connection>")
+        (ptr_token, Arc::try_unwrap(owned.conn).expect("verified unique Arc<Connection>"))
     };
 
     match conn.try_close() {
         Ok(()) => {
             let mut h = host.borrow_mut();
+            if let Some(ref tok) = ptr_token {
+                h.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner()).mutexes.remove(tok);
+            }
             if matches!(h.cmd_table.get(db_name), Some(&HostCmdTarget::Db(id)) if id == db_id) {
                 h.cmd_table.remove(db_name);
             }
@@ -6699,10 +6899,18 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
                         {
                             h.cmd_table.remove(db_name);
                         }
+                        let conn_arc = Arc::new(connection);
+                        if let Some(ref tok) = ptr_token {
+                            h.shared_ptrs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .ptrs
+                                .insert(tok.clone(), (db_id, Arc::clone(&conn_arc)));
+                        }
                         h.dbs.insert(
                             db_id,
                             DbSlot::Present(DbHandle {
-                                conn: Rc::new(connection),
+                                conn: conn_arc,
                                 eval_statements: VecDeque::new(),
                                 eval_cache_limit,
                                 last_sort,
@@ -6834,7 +7042,7 @@ fn exec_db_internal_sql(
     let (conn, cb_meta) = {
         let h = host.borrow();
         match h.dbs.get(&db_id) {
-            Some(DbSlot::Present(db)) => (Rc::clone(&db.conn), Rc::clone(&db.cb_meta)),
+            Some(DbSlot::Present(db)) => (Arc::clone(&db.conn), Rc::clone(&db.cb_meta)),
             _ => return Err("database connection is closed".to_string()),
         }
     };
@@ -6886,10 +7094,10 @@ fn flush_xferopt_delta(host: &SharedHost, interp: &mut TclInterp, db_id: DbId) {
     }
 }
 
-fn checkout_db_conn(host: &SharedHost, db_id: DbId) -> TclResult<(Rc<Connection>, String)> {
+fn checkout_db_conn(host: &SharedHost, db_id: DbId) -> TclResult<(Arc<Connection>, String)> {
     let h = host.borrow();
     match h.dbs.get(&db_id) {
-        Some(DbSlot::Present(db)) => Ok((Rc::clone(&db.conn), db.nullvalue.clone())),
+        Some(DbSlot::Present(db)) => Ok((Arc::clone(&db.conn), db.nullvalue.clone())),
         _ => Err(TclControl::Error(
             "database connection is closed".to_string(),
         )),
@@ -7000,7 +7208,7 @@ fn take_eval_statement(host: &SharedHost, db_id: DbId, sql: &str) -> Option<(Sta
 /// `stmt_text` is the statement at the start of `sql`: it is what gets prepared, the rest of the
 /// script is only counted (a statement keeps a copy of the text it was prepared from).
 fn checkout_eval_statement(
-    host: &SharedHost, interp: &mut TclInterp, db_id: DbId, conn: Rc<Connection>, sql: &str,
+    host: &SharedHost, interp: &mut TclInterp, db_id: DbId, conn: Arc<Connection>, sql: &str,
     stmt_text: &str,
 ) -> TclResult<(Statement, usize)> {
     let prepared = if let Some(cached) = take_eval_statement(host, db_id, sql) {
@@ -7569,7 +7777,7 @@ fn cmd_wal_checkpoint(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("not a database: {}", args[0])));
         };
-        (db_id, Rc::clone(&db.conn))
+        (db_id, Arc::clone(&db.conn))
     };
     let db_name = args.get(1).map(String::as_str);
     let cp_res = {
@@ -7609,7 +7817,7 @@ fn cmd_wal_checkpoint_v2(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("not a database: {}", args[0])));
         };
-        (db_id, Rc::clone(&db.conn))
+        (db_id, Arc::clone(&db.conn))
     };
 
     let mode_arg = args[1].trim();
@@ -7716,7 +7924,7 @@ fn cmd_wal_autocheckpoint(host: &SharedHost, args: &[String]) -> TclResult<Strin
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("not a database: {}", args[0])));
         };
-        (db_id, Rc::clone(&db.conn))
+        (db_id, Arc::clone(&db.conn))
     };
     match conn.wal_autocheckpoint(val as i32) {
         Ok(()) => {
@@ -7953,7 +8161,7 @@ fn cmd_multiplex_control(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
         let Some(DbSlot::Present(db)) = h.resolve_db_id(&args[0]).and_then(|id| h.dbs.get(&id)) else {
             return Err(TclControl::Error(format!("expected database handle, got \"{}\"", args[0])));
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     let subs = [
         ("enable", MULTIPLEX_CTRL_ENABLE),
@@ -7998,7 +8206,7 @@ fn cmd_file_control_persist_wal(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("not a database: {}", args[0])));
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     match conn.file_control_persist_wal(None, flag) {
         Ok(persisted) => Ok(format!("0 {}", i32::from(persisted))),
@@ -8038,7 +8246,7 @@ fn cmd_db_filename(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclRes
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("not a database: {}", args[0])));
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     Ok(conn
         .db_filename(&args[1])
@@ -8691,7 +8899,7 @@ struct TestRecover {
 }
 
 /// test_recover.c `getDbPointer()`: the connection of a database command.
-fn recover_db_pointer(host: &SharedHost, name: &str) -> TclResult<Rc<Connection>> {
+fn recover_db_pointer(host: &SharedHost, name: &str) -> TclResult<Arc<Connection>> {
     match resolve_db_conn_and_cmd_name(host, name) {
         Ok((_, conn, _)) => Ok(conn),
         Err(_) => Err(TclControl::Error(format!("no such handle: {name}"))),
@@ -9419,7 +9627,7 @@ fn cmd_sqlite3_limit(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclR
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("not a database: {}", args[0])));
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     let val = parse_tcl_int(args[2].trim())
         .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[2])))?;
@@ -9463,7 +9671,7 @@ fn db_config_subcmd(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("unknown db {db_name}")));
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     if args.is_empty() {
         return Ok(format!(
@@ -9539,7 +9747,7 @@ fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
             let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
                 return Ok("0".to_string());
             };
-            Rc::clone(&db.conn)
+            Arc::clone(&db.conn)
         };
         let set = match args.get(2) {
             Some(v) => {
@@ -9597,7 +9805,7 @@ fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
             let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
                 return Ok("0".to_string());
             };
-            Rc::clone(&db.conn)
+            Arc::clone(&db.conn)
         };
         let set = match args.get(2) {
             Some(v) => {
@@ -9783,7 +9991,7 @@ fn cmd_prepare_flags(
         let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
             return Err(TclControl::Error(format!("not a database: {dbn}")));
         };
-        (id, Rc::clone(&db.conn))
+        (id, Arc::clone(&db.conn))
     };
 
     let (slice_sql, raw_limit) = if n_bytes < 0 {
@@ -11941,7 +12149,7 @@ fn db_busy_cmd(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("unknown db {db_name}")));
         };
-        (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+        (Arc::clone(&db.conn), Rc::clone(&db.cb_meta))
     };
     let Some(proc_arg) = args.first() else {
         return Ok(cb_meta.borrow().busy.clone());
@@ -11989,7 +12197,7 @@ fn db_progress_cmd(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("unknown db {db_name}")));
         };
-        (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+        (Arc::clone(&db.conn), Rc::clone(&db.cb_meta))
     };
     if args.is_empty() {
         // (returns the callback, then "sqlite3_progress_handler(pDb->db, 0, 0, 0)")
@@ -12049,7 +12257,7 @@ fn db_authorizer_cmd(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("unknown db {db_name}")));
         };
-        (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+        (Arc::clone(&db.conn), Rc::clone(&db.cb_meta))
     };
     let Some(proc_arg) = args.first() else {
         return Ok(cb_meta.borrow().auth.clone());
@@ -12116,7 +12324,7 @@ fn db_update_hook_cmd(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("unknown db {db_name}")));
         };
-        (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+        (Arc::clone(&db.conn), Rc::clone(&db.cb_meta))
     };
     let prev = cb_meta.borrow().update_hook.clone();
     let Some(proc_arg) = args.first() else {
@@ -12178,7 +12386,7 @@ fn db_preupdate_cmd(host: &SharedHost, db_name: &str, db_id: DbId, args: &[Strin
                 let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
                     return Err(TclControl::Error(format!("unknown db {db_name}")));
                 };
-                (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+                (Arc::clone(&db.conn), Rc::clone(&db.cb_meta))
             };
             let prev = cb_meta.borrow().preupdate_hook.clone();
             let Some(proc_arg) = args.get(1) else {
@@ -12254,7 +12462,7 @@ fn db_commit_hook_cmd(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("unknown db {db_name}")));
         };
-        (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+        (Arc::clone(&db.conn), Rc::clone(&db.cb_meta))
     };
     let prev = cb_meta.borrow().commit_hook.clone();
     let Some(proc_arg) = args.first() else {
@@ -12297,7 +12505,7 @@ fn db_rollback_hook_cmd(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("unknown db {db_name}")));
         };
-        (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+        (Arc::clone(&db.conn), Rc::clone(&db.cb_meta))
     };
     let prev = cb_meta.borrow().rollback_hook.clone();
     let Some(proc_arg) = args.first() else {
@@ -12334,7 +12542,7 @@ fn db_trace_cmd(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("unknown db {db_name}")));
         };
-        (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+        (Arc::clone(&db.conn), Rc::clone(&db.cb_meta))
     };
     let prev = cb_meta.borrow().trace.clone();
     let Some(proc_arg) = args.first() else {
@@ -12375,7 +12583,7 @@ fn db_trace_v2_cmd(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("unknown db {db_name}")));
         };
-        (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+        (Arc::clone(&db.conn), Rc::clone(&db.cb_meta))
     };
     let prev = cb_meta.borrow().trace_v2.clone();
     let Some(proc_arg) = args.first() else {
@@ -12456,7 +12664,7 @@ fn db_wal_hook_cmd(
         let Some(DbSlot::Present(db)) = h.dbs.get(&db_id) else {
             return Err(TclControl::Error(format!("unknown db {db_name}")));
         };
-        (Rc::clone(&db.conn), Rc::clone(&db.cb_meta))
+        (Arc::clone(&db.conn), Rc::clone(&db.cb_meta))
     };
     let prev = cb_meta.borrow().wal_hook.clone();
     let Some(proc_arg) = args.first() else {
@@ -12726,7 +12934,7 @@ fn cmd_sqlite3_backup(
         let Some(DbSlot::Present(s_db)) = h.dbs.get(&s_id) else {
             return Err(TclControl::Error(format!("not a database: {src_handle}")));
         };
-        (d_id, Rc::clone(&d_db.conn), Rc::clone(&s_db.conn))
+        (d_id, Arc::clone(&d_db.conn), Arc::clone(&s_db.conn))
     };
 
     let init_res = {
@@ -13031,7 +13239,7 @@ fn cmd_create_window_function(
         let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
             return Err(TclControl::Error(format!("not a database: {db_tok}")));
         };
-        (id, Rc::clone(&db.conn))
+        (id, Arc::clone(&db.conn))
     };
 
     let step_words = parse_list(&x_step).unwrap_or_else(|_| vec![x_step.clone()]);
@@ -13143,7 +13351,7 @@ fn cmd_create_sumint(host: &SharedHost, invoked_name: &str, args: &[String]) -> 
         let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
             return Err(TclControl::Error(format!("not a database: {}", args[0])));
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     register_sumint_on_conn(&conn, "sumint").map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
     Ok(String::new())
@@ -13163,7 +13371,7 @@ fn cmd_override_sum(host: &SharedHost, invoked_name: &str, args: &[String]) -> T
         let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
             return Err(TclControl::Error(format!("not a database: {}", args[0])));
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     conn.create_aggregate_function("sum", 1, FunctionFlags::default(), || {
         Box::new(SumIntAcc { count: 0, sum: 0 })
@@ -13231,7 +13439,7 @@ fn cmd_create_aggregate(
         let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
             return Err(TclControl::Error(format!("not a database: {}", args[0])));
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     conn.create_aggregate_function("x_count", 0, FunctionFlags::default(), || {
         Box::new(XCountAcc(0))
@@ -13276,7 +13484,7 @@ fn cmd_add_test_collate(
         let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
             return Ok(String::new());
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     // test1.c test_collate(): "test_collate" for UTF-8, UTF-16LE and UTF-16BE (each set when
     // its flag is true, else cleared); the function calls the Tcl proc `test_collate ENC A B`
@@ -13624,7 +13832,7 @@ fn cmd_delete_function(
         let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
             return Ok("SQLITE_OK".to_string());
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     // (test1.c: the name of the result code of sqlite3_create_function / _collation)
     match conn.remove_scalar_function(fn_name, -1) {
@@ -13651,7 +13859,7 @@ fn cmd_delete_collation(
         let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
             return Ok("SQLITE_OK".to_string());
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     // (test1.c: the name of the result code of sqlite3_create_function / _collation)
     match conn.remove_collation(col_name) {
@@ -13676,7 +13884,7 @@ fn cmd_busy_timeout(host: &SharedHost, invoked_name: &str, args: &[String]) -> T
         let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
             return Err(TclControl::Error(format!("not a database: {}", args[0])));
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     let timeout_ms = if ms <= 0 { 0u64 } else { ms as u64 };
     let _ = conn.busy_timeout(timeout_ms);
@@ -13774,7 +13982,7 @@ fn cmd_get_table_printf(host: &SharedHost, interp: &mut TclInterp, builtin: &str
 pub(crate) fn resolve_db_conn_and_cmd_name(
     host: &SharedHost,
     raw_token: &str,
-) -> Result<(DbId, Rc<Connection>, String), TclControl> {
+) -> Result<(DbId, Arc<Connection>, String), TclControl> {
     let h = host.borrow();
     let Some(id) = h.resolve_db_id(raw_token) else {
         return Err(TclControl::Error(format!("not a database: {raw_token}")));
@@ -13790,7 +13998,7 @@ pub(crate) fn resolve_db_conn_and_cmd_name(
             _ => None,
         })
         .unwrap_or_else(|| raw_token.to_string());
-    Ok((id, Rc::clone(&db.conn), cmd_name))
+    Ok((id, Arc::clone(&db.conn), cmd_name))
 }
 
 fn cmd_load_static_extension(
@@ -16644,7 +16852,7 @@ fn cmd_test_create_function(host: &SharedHost, args: &[String]) -> TclResult<Str
         let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
             return Err(TclControl::Error(format!("no such db: {}", args[0])));
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     let text_of = |v: &Value| -> Option<String> {
         match v {
@@ -16919,7 +17127,7 @@ fn cmd_add_test_function(host: &SharedHost, args: &[String]) -> TclResult<String
         let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
             return Err(TclControl::Error(format!("no such db: {}", args[0])));
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     for (i, (enc, label)) in [
         (TextEncoding::Utf8, "UTF-8"),
@@ -16967,7 +17175,7 @@ fn cmd_add_test_collate_needed(host: &SharedHost, interp: &mut TclInterp, args: 
         let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
             return Err(TclControl::Error(format!("no such db: {}", args[0])));
         };
-        Rc::clone(&db.conn)
+        Arc::clone(&db.conn)
     };
     let _ = interp.set_var("::sqlite_last_needed_collation", String::new());
     // (the callback cannot hold the connection: it asks the harness to define the collation
