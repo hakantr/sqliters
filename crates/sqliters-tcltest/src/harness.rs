@@ -552,6 +552,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_memory_highwater", "sqlite3_memory_highwater"),
     ("sqlite3_status", "sqlite3_status"),
     ("sqlite3_config_pagecache", "sqlite3_config_pagecache"),
+    ("sqlite3_config_alt_pcache", "sqlite3_config_alt_pcache"),
     ("sqlite3_memdebug_fail", "sqlite3_memdebug_fail"),
     ("sqlite3_memdebug_pending", "sqlite3_memdebug_pending"),
     ("sqlite3_memdebug_dump", "sqlite3_memdebug_dump"),
@@ -2151,6 +2152,9 @@ impl SqliteTestHost {
         }
 
         // (sqlite3GlobalConfig is per process in C: each test file starts with the default)
+        if seed_vfs {
+            sqliters_pager::set_alt_pcache(false, 0, 0, false);
+        }
         sqliters_vdbe::vdbesort::set_global_pmasz(sqliters_vdbe::vdbesort::DEFAULT_PMASZ);
         sqliters_core::set_global_covering_index_scan(true);
         // the pending byte starts at its default (sqlite3PendingByte 0x40000000, sqliteInt.h);
@@ -5340,6 +5344,34 @@ fn dispatch_host_builtin(
             let (sz, n) = (int(&args[0])?, int(&args[1])?);
             let (psz, pn) = sqliters_types::membudget::config_pagecache(sz, n);
             Ok(format_list(&[psz.to_string(), pn.to_string()]))
+        }
+        // test_malloc.c:882 test_alt_pcache: INSTALLFLAG ?DISCARDCHANCE? ?PRNGSEED? ?HIGHSTRESS?
+        "sqlite3_config_alt_pcache" => {
+            if args.is_empty() || args.len() > 4 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} INSTALLFLAG DISCARDCHANCE PRNGSEEED HIGHSTRESS\""
+                )));
+            }
+            let int = |v: &String| {
+                parse_tcl_int(v.trim())
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))
+            };
+            let install_flag = int(&args[0])?;
+            let discard_chance = if args.len() >= 2 { int(&args[1])? } else { 0 };
+            let prng_seed = if args.len() >= 3 { int(&args[2])? } else { 0 };
+            let high_stress = if args.len() >= 4 { int(&args[3])? } else { 0 };
+            if !(0..=100).contains(&discard_chance) {
+                return Err(TclControl::Error(
+                    "discard-chance should be between 0 and 100".to_owned(),
+                ));
+            }
+            sqliters_pager::set_alt_pcache(
+                install_flag != 0,
+                discard_chance as u32,
+                prng_seed as u32,
+                high_stress != 0,
+            );
+            Ok(String::new())
         }
         // test_malloc.c test_memdebug_fail: COUNTER ?-repeat N? ?-benigncnt VAR?
         "sqlite3_memdebug_fail" => {

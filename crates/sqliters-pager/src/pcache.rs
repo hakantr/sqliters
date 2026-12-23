@@ -336,9 +336,47 @@ pub(crate) struct PageCache {
     /// Trace id of the cache (C: order of opening among named database files; 0 = not traced).
     #[allow(dead_code)]
     pub(crate) tr_id: i32,
+    /// Alternative test page cache state (`test_pcache.c`, `sqlite3_config_alt_pcache`).
+    alt_installed: bool,
+    alt_discard_chance: u32,
+    alt_high_stress: bool,
+    alt_rand: u32,
     /// Pages read without a reference (see [`Shadow`]).
     pub(crate) shadow: Shadow,
 }
+
+/// Process-global configuration of the alternative test page cache (`test_pcache.c`,
+/// `sqlite3_config_alt_pcache`).
+#[derive(Clone, Copy)]
+struct AltPcacheConfig {
+    installed: bool,
+    discard_chance: u32,
+    prng_seed: u32,
+    high_stress: bool,
+}
+
+static ALT_PCACHE: std::sync::Mutex<AltPcacheConfig> = std::sync::Mutex::new(AltPcacheConfig {
+    installed: false,
+    discard_chance: 0,
+    prng_seed: 0,
+    high_stress: false,
+});
+
+/// `installTestPCache(installFlag, discardChance, prngSeed, highStress)` (`test_pcache.c:432`).
+pub fn set_alt_pcache(installed: bool, discard_chance: u32, prng_seed: u32, high_stress: bool) {
+    let mut g = ALT_PCACHE.lock().unwrap_or_else(|e| e.into_inner());
+    g.installed = installed;
+    g.discard_chance = discard_chance.min(100);
+    g.prng_seed = prng_seed ^ (prng_seed << 16);
+    g.high_stress = high_stress;
+}
+
+fn current_alt_pcache() -> AltPcacheConfig {
+    *ALT_PCACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const TESTPCACHE_NPAGE: u32 = 217;
+const TESTPCACHE_RESERVE: u32 = 17;
 
 impl PageCache {
     pub(crate) fn memory_used(&self) -> u64 {
@@ -358,6 +396,7 @@ impl PageCache {
 
     /// `sqlite3PcacheOpen` + `pcache1Create` + `sqlite3PcacheSetCachesize(100)`.
     pub(crate) fn new(sz_page: u32, purgeable: bool) -> Self {
+        let alt = current_alt_pcache();
         let mut c = Self {
             dense_slots: Vec::new(),
             sparse_slots: FastPgnoMap::default(),
@@ -384,11 +423,25 @@ impl PageCache {
             lru_head: NIL,
             lru_tail: NIL,
             tr_id: 0,
+            alt_installed: alt.installed,
+            alt_discard_chance: alt.discard_chance,
+            alt_high_stress: alt.high_stress,
+            alt_rand: alt.prng_seed,
             shadow: Shadow::new(),
         };
         let n = c.number_of_cache_pages();
         c.pcache1_cachesize(n);
         c
+    }
+
+    /// `testpcacheRandom(p)` (`test_pcache.c:127-135`).
+    fn alt_random(&mut self) -> u32 {
+        let mut x = 0u32;
+        for _ in 0..4 {
+            self.alt_rand = self.alt_rand.wrapping_mul(69069).wrapping_add(5);
+            x = (x << 8) | ((self.alt_rand >> 16) & 0xff);
+        }
+        x
     }
 
     // ------------------------------------------------------------------ lookups
@@ -585,6 +638,10 @@ impl PageCache {
 
     /// `pcache1Cachesize`.
     fn pcache1_cachesize(&mut self, n_max: i32) {
+        if self.alt_installed {
+            // testpcacheCachesize (test_pcache.c:171-176) is a no-op; capacity is TESTPCACHE_NPAGE.
+            return;
+        }
         if self.b_purgeable {
             // (`n = (u32)nMax`, clamped to 0x7fff0000 with a private group)
             let mut n = n_max as u32;
@@ -638,7 +695,23 @@ impl PageCache {
         // Step 3: "Abort if createFlag is 1 but the cache is nearly full".
         let n_pinned = self.n_page - self.n_recyclable;
         let pressure = self.under_memory_pressure();
-        if create_flag == 1
+        if self.alt_installed {
+            // testpcacheFetch (test_pcache.c:218-262)
+            if n_pinned >= TESTPCACHE_NPAGE {
+                return Stage2::Refused;
+            }
+            if n_pinned >= TESTPCACHE_NPAGE - TESTPCACHE_RESERVE && create_flag < 2 {
+                return Stage2::Refused;
+            }
+            if self.alt_high_stress && create_flag < 2 {
+                return Stage2::Refused;
+            }
+            let n_free = TESTPCACHE_NPAGE.saturating_sub(self.n_page);
+            let can_alloc = n_free > TESTPCACHE_RESERVE || (create_flag == 2 && n_free > 0);
+            if !can_alloc && !self.b_purgeable {
+                return Stage2::Refused;
+            }
+        } else if create_flag == 1
             && (n_pinned >= self.mx_pinned
                 || n_pinned >= self.n90pct
                 || (pressure && self.n_recyclable < n_pinned))
@@ -659,7 +732,13 @@ impl PageCache {
         // Step 4: "Try to recycle a page."
         let slot;
         let mut fresh = None;
-        if self.b_purgeable && self.lru_tail != NIL && (self.n_page + 1 >= self.n_max || pressure) {
+        let should_recycle = if self.alt_installed {
+            let n_free = TESTPCACHE_NPAGE.saturating_sub(self.n_page);
+            !(n_free > TESTPCACHE_RESERVE || (create_flag == 2 && n_free > 0))
+        } else {
+            self.n_page + 1 >= self.n_max || pressure
+        };
+        if self.b_purgeable && self.lru_tail != NIL && should_recycle {
             let id = self.lru_tail;
             slot = self.idents[id as usize].slot;
             #[cfg(sqliters_dtrace)]
@@ -759,8 +838,15 @@ impl PageCache {
     /// `pcache1Unpin(p, pPg, reuseUnlikely)`: an unreferenced clean page goes to the LRU list —
     /// or is freed at once when the cache holds more than `nMax` pages. Returns `true` when
     /// the page was freed.
-    fn pcache1_unpin(&mut self, slot: u32, reuse_unlikely: bool) -> bool {
-        if reuse_unlikely || self.n_page > self.n_max {
+    fn pcache1_unpin(&mut self, slot: u32, mut reuse_unlikely: bool) -> bool {
+        if self.alt_installed && self.b_purgeable {
+            // testpcacheUnpin (test_pcache.c:300-304)
+            let r = self.alt_random() % 100;
+            if 100 - self.alt_discard_chance <= r {
+                reuse_unlikely = true;
+            }
+        }
+        if reuse_unlikely || (!self.alt_installed && self.n_page > self.n_max) {
             pctr!(
                 self,
                 "TR|pc|drop|c={} pg={} reuse={} npage={} nmax={}",
