@@ -188,6 +188,9 @@ pub const TK_QNUMBER: u8 = 183;
 pub const TK_SPACE: u8 = 184;
 pub const TK_COMMENT: u8 = 185;
 pub const TK_ILLEGAL: u8 = 186;
+/// Synthetic AST-only token for window aggregate subtype preservation (parse.y:2155, trunk 68e3758).
+/// Placed after `TK_ILLEGAL` so Lemon parser table terminal IDs remain unchanged.
+pub const TK_SUBTYPE: u8 = 187;
 
 /// Number of token codes that are terminals of the grammar (`YYNTOKEN`).
 pub const YYNTOKEN: usize = 187;

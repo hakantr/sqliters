@@ -1216,9 +1216,10 @@ impl YyParser {
                 m!(-4).id = m!(-1).id;
             }
             318 => {
-                // windowdefn_list ::= windowdefn_list COMMA windowdefn
+                // windowdefn_list ::= windowdefn_list COMMA windowdefn (trunk 3dd3417:
+                // sqlite3WindowChain runs later in sqlite3WindowUpdate so WINDOW definitions
+                // may refer to windows declared later in the list).
                 let (y, z) = (WindowId(m!(-2).id), WindowId(m!(0).id));
-                crate::window::sqlite3_window_chain(p, z, y);
                 p.wm(z).p_next_win = y;
                 m!(-2).id = z.0;
             }

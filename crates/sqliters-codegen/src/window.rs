@@ -96,8 +96,11 @@ pub fn sqlite3_window_update(p: &mut Parse, list: WindowId, win: WindowId, func:
         w.e_end = src.e_end;
         w.e_frm_type = src.e_frm_type;
         w.e_exclude = src.e_exclude;
-    } else {
-        sqlite3_window_chain(p, win, list);
+        w.z_base = src.z_base;
+    }
+    // window.c:682 (trunk 3dd3417): resolve chained window definitions (including forward refs)
+    if sqlite3_window_chain(p, win, list) != 0 {
+        return;
     }
     let w = p.w(win);
     if w.e_frm_type == TK_RANGE
@@ -143,6 +146,35 @@ pub fn sqlite3_window_update(p: &mut Parse, list: WindowId, win: WindowId, func:
 // ---------------------------------------------------------------------------------------------
 // sqlite3WindowRewrite
 // ---------------------------------------------------------------------------------------------
+
+/// `windowSubColumn(pParse, p, pExpr, bSubtype)` (window.c:752-775; trunk 68e3758):
+/// Return the index of the column of sub-select expression list `w.p_sub` holding the value
+/// (or subtype if `b_subtype`) of `e`, appending a new column if required.
+fn window_sub_column(p: &mut Parse, w: &mut Walker, e: ExprId, b_subtype: bool) -> i32 {
+    if w.p_sub.nn() {
+        for i in 0..p.l(w.p_sub).a.len() {
+            let mut pe = p.l(w.p_sub).a[i].p_expr;
+            if b_subtype {
+                if p.e(pe).op != TK_SUBTYPE {
+                    continue;
+                }
+                pe = p.e(pe).p_left;
+            }
+            if sqlite3_expr_compare(p, false, pe, e, -1) == 0 {
+                return i as i32;
+            }
+        }
+    }
+    let mut dup = sqlite3_expr_dup(p, e, 0);
+    if dup.nn() && p.e(dup).op == TK_AGG_FUNCTION {
+        p.em(dup).op = TK_FUNCTION;
+    }
+    if b_subtype {
+        dup = sqlite3_p_expr(p, TK_SUBTYPE, dup, ExprId::NULL);
+    }
+    w.p_sub = sqlite3_expr_list_append(p, w.p_sub, dup);
+    if w.p_sub.nn() { p.l(w.p_sub).n_expr() - 1 } else { -1 }
+}
 
 /// `selectWindowRewriteExprCb(pWalker, pExpr)`: callback of selectWindowRewriteEList(). If
 /// necessary, appends to the output expression-list and updates the expression in place.
@@ -196,40 +228,43 @@ fn select_window_rewrite_expr_cb(p: &mut Parse, w: &mut Walker, e: ExprId) -> i3
         fall = true;
     }
     if fall || op == TK_IF_NULL_ROW || op == TK_AGG_FUNCTION || op == TK_COLUMN {
-        let mut i_col: i32 = -1;
-        if w.p_sub.nn() {
-            for i in 0..p.l(w.p_sub).a.len() {
-                let x = p.l(w.p_sub).a[i].p_expr;
-                if sqlite3_expr_compare(p, false, x, e, -1) == 0 {
-                    i_col = i as i32;
-                    break;
-                }
-            }
-        }
-        if i_col < 0 {
-            let dup = sqlite3_expr_dup(p, e, 0);
-            if dup.nn() && p.e(dup).op == TK_AGG_FUNCTION {
-                p.em(dup).op = TK_FUNCTION;
-            }
-            w.p_sub = sqlite3_expr_list_append(p, w.p_sub, dup);
-        }
+        // window.c:836-885 (trunk 68e3758, 8ddcf3b): carry subtypes of aggregate/column
+        // expressions through the ephemeral table via an extra TK_SUBTYPE column.
+        let b_subtype = p.e(e).has(EP_SubtArg)
+            && crate::exprcode::sqlite3_expr_can_return_subtype(p, e);
+        let i_col = window_sub_column(p, w, e, false);
+        let i_sub_col = if b_subtype { window_sub_column(p, w, e, true) } else { -1 };
         if w.p_sub.nn() {
             let f = p.e(e).flags & (EP_Collate | EP_OuterON | EP_InnerON);
             let i_join = p.e(e).w;
             // sqlite3ExprDelete(pParse->db, pExpr) (with EP_Static): the Window objects of the
             // deleted tree are unlinked from their SELECT
             expr_delete_unlink_windows(p, e);
-            let n = p.l(w.p_sub).n_expr();
             let i_eph = p.w(w.p_win).i_eph_csr;
             *p.em(e) = Expr {
                 op: TK_COLUMN,
-                i_column: (if i_col < 0 { n - 1 } else { i_col }) as i16,
+                i_column: i_col as i16,
                 i_table: i_eph,
                 y_tab: w.p_tab,
                 flags: f,
                 w: if f & (EP_OuterON | EP_InnerON) != 0 { i_join } else { 0 },
                 ..Expr::default()
             };
+            if b_subtype {
+                // Transform e to TK_SUBTYPE(<value>, <subtype>)
+                let val_expr = sqlite3_expr_dup(p, e, 0);
+                let sub_expr = sqlite3_expr_dup(p, e, 0);
+                if sub_expr.nn() {
+                    p.em(sub_expr).i_column = i_sub_col as i16;
+                }
+                let new_expr = sqlite3_p_expr(p, TK_SUBTYPE, val_expr, sub_expr);
+                if new_expr.nn() {
+                    let mut cloned = p.e(new_expr).clone();
+                    cloned.flags |= f;
+                    *p.em(e) = cloned;
+                    return WRC_Prune;
+                }
+            }
         }
     }
     WRC_Continue
@@ -635,17 +670,37 @@ pub fn sqlite3_window_assemble(
     win
 }
 
-/// `sqlite3WindowChain(pParse, pWin, pList)`: Window *pWin has just been created from a WINDOW
-/// clause. Token pBase is the base window. Earlier windows from the same WINDOW clause are
-/// stored in the linked list starting at pWin->pNextWin. This function either updates *pWin
-/// according to the base specification, or else leaves an error in pParse.
-pub fn sqlite3_window_chain(p: &mut Parse, win: WindowId, list: WindowId) {
-    if let Some(z_base) = p.w(win).z_base.clone() {
-        let exist = window_find(p, list, &z_base);
-        if exist.nn() {
-            let z_err = if p.w(win).p_partition.nn() {
+/// `sqlite3WindowChain(pParse, pWin, pList)` (window.c:1349-1402; trunk 23f753e, 3dd3417):
+/// Resolves chained window specifications (including forward references within `pList`) and
+/// rejects unknown base windows and recursive window chains.
+pub fn sqlite3_window_chain(p: &mut Parse, win: WindowId, list: WindowId) -> i32 {
+    let mut n_max = 1i32;
+    let mut cur = list;
+    while cur.nn() {
+        n_max += 1;
+        cur = p.w(cur).p_next_win;
+    }
+
+    while p.w(win).z_base.is_some() {
+        let mut n = 0i32;
+        let mut target = win;
+        while let Some(z_base) = p.w(target).z_base.clone() {
+            let exist = window_find(p, list, &z_base);
+            if exist.is_null() {
+                return SQLITE_ERROR;
+            }
+            if p.w(exist).z_base.is_some() {
+                target = exist;
+                n += 1;
+                if n > n_max {
+                    p.error_msg("recursive window chain");
+                    return SQLITE_ERROR;
+                }
+                continue;
+            }
+            let z_err = if p.w(target).p_partition.nn() {
                 Some("PARTITION clause")
-            } else if p.w(exist).p_order_by.nn() && p.w(win).p_order_by.nn() {
+            } else if p.w(exist).p_order_by.nn() && p.w(target).p_order_by.nn() {
                 Some("ORDER BY clause")
             } else if p.w(exist).b_implicit_frame == 0 {
                 Some("frame specification")
@@ -654,19 +709,20 @@ pub fn sqlite3_window_chain(p: &mut Parse, win: WindowId, list: WindowId) {
             };
             if let Some(z_err) = z_err {
                 p.error_msgf("cannot override %s of window: %s", &pf![z_err, z_base]);
-            } else {
-                let part = p.w(exist).p_partition;
-                let part = sqlite3_expr_list_dup(p, part, 0);
-                p.wm(win).p_partition = part;
-                let ob = p.w(exist).p_order_by;
-                if ob.nn() {
-                    let ob = sqlite3_expr_list_dup(p, ob, 0);
-                    p.wm(win).p_order_by = ob;
-                }
-                p.wm(win).z_base = None;
+                return SQLITE_ERROR;
             }
+            let part = p.w(exist).p_partition;
+            let part = sqlite3_expr_list_dup(p, part, 0);
+            p.wm(target).p_partition = part;
+            let ob = p.w(exist).p_order_by;
+            if ob.nn() {
+                let ob = sqlite3_expr_list_dup(p, ob, 0);
+                p.wm(target).p_order_by = ob;
+            }
+            p.wm(target).z_base = None;
         }
     }
+    SQLITE_OK
 }
 
 /// `sqlite3WindowAttach(pParse, p, pWin)`: attach window object pWin to expression p.
