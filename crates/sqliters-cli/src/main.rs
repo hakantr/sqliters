@@ -140,6 +140,12 @@ pub struct ProgressState {
     pub start_time: Option<std::time::Instant>,
 }
 
+/// Active `.expert` mode state (`ExpertInfo`, `shell.c.in:352-355`).
+pub struct ExpertInfo {
+    pub expert: sqliters::core::misc_ext::expert::SqliteExpert,
+    pub verbose: bool,
+}
+
 pub const MODE_ASCII: u8 = 0;
 pub const MODE_COLUMN: u8 = 3;
 pub const MODE_CSV: u8 = 5;
@@ -531,6 +537,8 @@ pub struct ShellState {
     pub out_sink: std::sync::Arc<std::sync::Mutex<OutSink>>,
     /// State for `.progress` (`shell.c.in:434, 445-447`).
     pub progress_state: std::sync::Arc<std::sync::Mutex<ProgressState>>,
+    /// Active `.expert` analysis session (`p->expert`, `shell.c.in:422`).
+    pub expert: Option<ExpertInfo>,
     /// What safeModeAuth() objected to while the current statement was prepared.
     pub safe_mode_violation: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// `nTestRun` / `nTestErr`: the `.check` commands run and failed.
@@ -2005,6 +2013,54 @@ fn bind_prepared_stmt(p: &ShellState, stmt: &mut sqliters::Statement) {
 /// `shell_exec()`: runs every statement of `z_sql` and renders the results.
 pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> {
     p.sync_prompt_env();
+    // shell.c.in:4354-4357: while `.expert` is armed, feed the next SQL input to sqlite3expert
+    // and emit the recommendation report (or cancel on error).
+    if let Some(mut exp) = p.expert.take() {
+        use sqliters::core::misc_ext::expert::{
+            EXPERT_REPORT_CANDIDATES, EXPERT_REPORT_INDEXES, EXPERT_REPORT_PLAN, EXPERT_REPORT_SQL,
+        };
+        if let Err((code, msg)) = exp.expert.add_sql(z_sql) {
+            return Err(ShellSqlError {
+                err: SqliteError::new(code, msg),
+                in_prepare: false,
+                stepping: false,
+                sql: z_sql.to_owned(),
+            });
+        }
+        if let Err((code, msg)) = exp.expert.analyze() {
+            return Err(ShellSqlError {
+                err: SqliteError::new(
+                    code,
+                    msg.unwrap_or_else(|| code.as_str().to_owned()),
+                ),
+                in_prepare: false,
+                stepping: false,
+                sql: z_sql.to_owned(),
+            });
+        }
+        let n_query = exp.expert.count();
+        if exp.verbose {
+            let z_cand = exp.expert.report(0, EXPERT_REPORT_CANDIDATES).unwrap_or("");
+            p.outs("-- Candidates -----------------------------\n");
+            p.outs(&format!("{z_cand}\n"));
+        }
+        for i in 0..n_query {
+            let z_sql = exp.expert.report(i as i32, EXPERT_REPORT_SQL).unwrap_or("");
+            let z_idx = exp
+                .expert
+                .report(i as i32, EXPERT_REPORT_INDEXES)
+                .unwrap_or("(no new indexes)\n");
+            let z_eqp = exp.expert.report(i as i32, EXPERT_REPORT_PLAN).unwrap_or("");
+            if exp.verbose {
+                p.outs(&format!(
+                    "-- Query {} --------------------------------\n{z_sql}\n\n",
+                    i + 1
+                ));
+            }
+            p.outs(&format!("{z_idx}\n{z_eqp}\n"));
+        }
+        return Ok(());
+    }
     // (The "count" mode prints a row count for every statement, also those without rows.)
     let plain = p.mode.auto_eqp == 0
         && p.m_stats == 0
@@ -2901,6 +2957,7 @@ fn shell_main(argv: &[String]) -> i32 {
         log_out: std::sync::Arc::default(),
         out_sink: std::sync::Arc::new(std::sync::Mutex::new(OutSink::Null)),
         progress_state: std::sync::Arc::new(std::sync::Mutex::new(ProgressState::default())),
+        expert: None,
         n_test_run: 0,
         n_test_err: 0,
         z_testcase: String::new(),
