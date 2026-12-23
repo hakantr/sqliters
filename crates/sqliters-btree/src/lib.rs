@@ -5524,12 +5524,13 @@ impl BtShared {
                 return Err(crate::corrupt_bkpt("leaf cell offset out of range"));
             }
             let sz = balance::cell_size(&lkind, usable as u32, d, off);
+            // sqlite3BtreeDelete (btree.c:10124; trunk 2f7172e): cell must not extend past usable page end.
+            if off + sz > usable {
+                return Err(crate::corrupt_bkpt("leaf cell extends past end of page"));
+            }
             // `insertCell(pPage, iCellIdx, pCell-4, nCell+4-(pCell[0]==2), pTmp, n)`: a leaf
             // cell reported with the 4-byte minimum really has 3 bytes when its payload is 2.
             let ins = sz + 4 - usize::from(d[off] == 2);
-            if off + ins - 4 > d.len() {
-                return Err(crate::corrupt_bkpt("leaf cell extends past end of page"));
-            }
             cellbuf.extend_from_slice(&[0, 0, 0, 0]);
             cellbuf.extend_from_slice(&d[off..off + ins - 4]);
             sz
