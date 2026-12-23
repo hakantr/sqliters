@@ -1107,3 +1107,31 @@ Koordinatör Tur 16 yönergesindeki **Görev 16A** (Adler-32, RFC 1950 `zlib` sa
   - `cargo test -p sqliters-cli` (`PATH=.../cbin:$PATH`): **100/100 PASS** (`help` 1, `cli_c_parity_5h` 12, `cli_c_parity_5j` 76, `cli_shell_parity` 4, `cli_smoke` 1, `cli_trunk_denetim` 5, `r72_eqp_full` 1).
 - **Derleme & Clippy:** Değiştirilen tüm dosya ve satırlarda (`deflate.rs`, `sqlar.rs`, `archive.rs`, `main.rs`, `dotcmd.rs`, `help.rs`, `harness.rs`, `interp.rs`) **0 derleyici hatası ve 0 Clippy uyarısı**; `target/debug/sqliters` ve `target/debug/tclsuite` güncel.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici klasör ve bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 26 (Koordinatör Tur 17 — `d33` Tam Denetimindeki 5 Gerilemenin Tamamının Kapatılması, 2026-12-24)
+
+Koordinatör Tur 17 yönergesindeki **`d33` tam denetiminin yakaladığı 5 gerilemenin tamamı** (**Görev 17A**, **Görev 17B**, **Görev 17C**) mantıksal ayrı commit'ler hâlinde kapatıldı ve tüm ilgili Tcl/Rust testleriyle doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `8e578164..HEAD`, baz `main` = `a4164331`):**
+1. `8e578164` — **Görev 17A (`alter.test` `115/122` → `122/122 PASS = C`):**
+   - `crates/sqliters-codegen/src/{sqliteint.rs,build_tab.rs,resolve.rs,ddl.rs,alter.rs}`: `Column::z_cn_name_raw` ve `Column::name_bytes()`, `SchemaRow::sql_raw`, `init_parse(..., raw: Option<&[u8]>)`, `sqlite3_column_index_bytes` (`lookup_name` içinde `p.e(right).tok_bytes()` ile ASCII büyüklük duyarsız ham bayt eşleşmesi) eklendi; `sqlite3_end_table` (`ddl.rs:424`), `sqlite3_create_index` (`ddl.rs:637`) ve `sqlite3_alter_finish_add_column` (`alter.rs:294`) `p.z_sql_raw` ham baytlarını koruyarak `Value::RawText` olarak `sqlite_master.sql`'e yazıyor (`add_col_offset` tam C bayt uzunluğunda kalıyor).
+   - `crates/sqliters-core/src/{db_set.rs,schema.rs,vdbe_host.rs}`: `DbSlot::read_schema_rows` (`extract_record_raw_bytes`), `Schema::load_from_btree` (`Value::RawText` desteği) ve `vdbe_host` `OP_ParseSchema` (`Mem.z` ham bayt okuması) geçersiz UTF-8 DDL baytlarını kayıpsız taşıyor.
+   - **Doğrulama:** `alter` **122/122**, `alter2` **46/46**, `alter3` **77/77**, `alter4` **63/63**, `altercol` **378/378**, `altertab` **137/137**, `altertab2` **49/49**, `altertab3` **135/135**, `badutf` **36/36**, `badutf2` **49/49**, `tkt-3fe897352e` **4/4**, `vtab2` **18/18** — **12/12 dosya 1,114/1,114 PASS**.
+2. `60563b0a` — **Görev 17B (`dbstatus` `147/153`, `memsubsys1` `23/23 = C`, `tableapi` `40/40 = %100`):**
+   - `crates/sqliters-types/src/membudget.rs`, `crates/sqliters-vdbe/src/{vdbemem.rs,vdbeaux.rs,vdbe.rs}`, `crates/sqliters-core/src/{lib.rs,vdbe_host.rs}`:
+     - `MemGuard::tracked_bytes()`, `Mem::budgeted_bytes()`, `Vdbe::budgeted_bytes()` ve `Statement::budgeted_mem_used()` ile bağlantıdaki canlı `Statement` tutamaklarının bütçelenen bellek toplamı `live_stmts` içinde izlenip `Connection::db_status64(SQLITE_DBSTATUS_STMT_USED)` (`sqlite/src/status.c:299-307`) tarafından döndürülüyor (`dbstatus-3.*.b` 12/12 PASS -> `147/153`, yalnız kalıcı `bellek-bayt` `dbstatus-4.*` 6 alt test kalır).
+     - `Vdbe::make_ready` (`vdbeaux.rs:855`) `self.a_op.shrink_to_fit()` çağırıyor ve `Vdbe::try_new` (`vdbe.rs:3218`) `Vdbe`/`aMem[]`/`apCsr[]`/`aVar[]`/`rt[]` `MemGuard` ayırmalarını C `sqlite3VdbeMakeReady`'deki gibi ayrı `membudget::charge` çağrılarına bölüyor (`memsubsys1-4.5` `maxreq < 9000` PASS -> `23/23`).
+   - `crates/sqliters-core/src/lib.rs` & `crates/sqliters-tcltest/src/harness.rs`: `Connection::empty_result_callbacks()` eklendi; `cmd_get_table_printf` içindeki tek atımlık OOM enjeksiyonunu yutan hayalet `PRAGMA empty_result_callbacks` sorgusu kaldırılarak doğrudan `SQLITE_NullCallback` bayrağı okunuyor (`sqlite/src/table.c:130`, `tableapi-7.transient.{0,1}` PASS -> `40/40`).
+   - **Doğrulama:** `dbstatus` **147/153** (yalnız `4.*`), `memsubsys1` **23/23**, `memsubsys2` **25/25**, `tableapi` **40/40**, `capi3` **256/256**, `malloc` **1410/1410**, `malloc4` **28/28**.
+3. `7ac36b11` — **Görev 17C (`walvfs.test` `33/34` → `34/34 PASS = C`):**
+   - `crates/sqliters-core/src/lib.rs`: `Statement::prepare_in_session_flags` içinde `in_vfs_callback` etkinken `ErrorCode::NoMem` döndüğünde C `sqlite3OomFault` (`sqlite/src/malloc.c:836-841`) ve `wal.c:2397` gibi `shared.malloc_failed = true` ve `inner.active_interrupt_flag = true` işaretleniyor (`ScopedScalarSession` üzerinden çalışan `xWrite` içi `catchsql { SELECT hex(randomblob(4000)) }` sonrası `PRAGMA wal_checkpoint` `{1 {out of memory}}` döndürür).
+   - **Doğrulama:** `walvfs` **34/34**, `wal` **580/580**, `wal2` **265/265**, `wal3` **489/489**, `wal4` **42/42**, `wal5` **412/412**, `walmode` **93/93**, `walshared` **5/5**, `interrupt` **3098/3098**.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Workspace birim testleri:** `PATH=.../target/sqlite-ref/cbin:$PATH cargo test --workspace --lib -j 8`: **tüm crate'ler 0 hata ile PASS** (`sqliters-codegen` 48/48, `sqliters-core` 345/345, `sqliters-btree` 24/24, `sqliters-types` 18/18, `sqliters-vdbe` 15/15, `sqliters-vfs` 18/18 vd.).
+- **Derleme & Clippy:** Değiştirilen tüm dosya ve satırlarda **0 derleyici hatası ve 0 Clippy uyarısı**; `target/debug/tclsuite` ve `target/debug/sqliters` güncel.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici klasör ve bu oturuma ait arka plan süreci yok.

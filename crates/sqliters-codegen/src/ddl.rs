@@ -10,6 +10,7 @@ use crate::consts::*;
 use crate::sqliteint::*;
 use crate::tk::*;
 use crate::util::*;
+use sqliters_types::Value;
 use sqliters_vdbe::opcodes::*;
 use sqliters_vdbe::pf;
 use sqliters_vdbe::vdbeaux::P4;
@@ -410,8 +411,8 @@ pub fn end_table_code(
     }
 
     // Compute the complete text of the CREATE statement
-    let z_stmt = if select.nn() {
-        Some(create_table_stmt(p, tab))
+    let z_stmt: Value = if select.nn() {
+        Value::Text(create_table_stmt(p, tab))
     } else {
         let end2 = if tab_opts != 0 {
             p.s_last_token
@@ -420,21 +421,25 @@ pub fn end_table_code(
         };
         let name_z = p.s_name_token.z as usize;
         let mut n = end2.z as usize - name_z;
-        let first = p
-            .z_sql
-            .as_bytes()
-            .get(end2.z as usize)
-            .copied()
-            .unwrap_or(0);
+        let b = p.z_sql_raw.as_deref().unwrap_or(p.z_sql.as_bytes());
+        let first = b.get(end2.z as usize).copied().unwrap_or(0);
         if first != b';' {
             n += end2.n as usize;
         }
-        let b = p.z_sql.as_bytes();
-        let txt = String::from_utf8_lossy(&b[name_z..(name_z + n).min(b.len())]).into_owned();
+        let raw_slice = &b[name_z..(name_z + n).min(b.len())];
         // build.c:3026: sqlite3MPrintf(db, "CREATE %s %.*s", zType2, n, ...); NULL on TOOBIG
-        let n_i = txt.len() as i32;
-        p.vmprintf("CREATE %s %.*s", &pf![z_type2, n_i, txt])
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
+        let n_i = raw_slice.len() as i32;
+        let txt_val = match std::str::from_utf8(raw_slice) {
+            Ok(s) => Value::Text(s.to_owned()),
+            Err(_) => Value::RawText(raw_slice.to_vec()),
+        };
+        match p.vmprintf("CREATE %s %.*s", &pf![z_type2, n_i, txt_val]) {
+            Some(bytes) => match String::from_utf8(bytes) {
+                Ok(s) => Value::Text(s),
+                Err(e) => Value::RawText(e.into_bytes()),
+            },
+            None => Value::Null,
+        }
     };
 
     // A slot for the record has already been allocated in the schema table. We just need to
@@ -627,23 +632,31 @@ pub fn create_index_code(
     p.v.add_op3(OP_CreateBtree, i_db, i_mem, BTREE_BLOBKEY);
 
     // Gather the complete text of the CREATE INDEX statement into the zStmt variable
-    let z_stmt: Option<String> = if start.is_some() {
+    let z_stmt: Value = if start.is_some() {
         let last = p.s_last_token;
-        let b = p.z_sql.as_bytes();
+        let b = p.z_sql_raw.as_deref().unwrap_or(p.z_sql.as_bytes());
         let mut n = (last.z as usize + last.n as usize) - name.z as usize;
         if n > 0 && b.get(name.z as usize + n - 1) == Some(&b';') {
             n -= 1;
         }
-        let txt = String::from_utf8_lossy(&b[name.z as usize..(name.z as usize + n).min(b.len())])
-            .into_owned();
+        let raw_slice = &b[name.z as usize..(name.z as usize + n).min(b.len())];
         // build.c:4605: sqlite3MPrintf(db, "CREATE%s INDEX %.*s", ...); NULL on TOOBIG
-        let n_i = txt.len() as i32;
+        let n_i = raw_slice.len() as i32;
         let uniq = if on_error == OE_None { "" } else { " UNIQUE" };
-        p.vmprintf("CREATE%s INDEX %.*s", &pf![uniq, n_i, txt])
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
+        let txt_val = match std::str::from_utf8(raw_slice) {
+            Ok(s) => Value::Text(s.to_owned()),
+            Err(_) => Value::RawText(raw_slice.to_vec()),
+        };
+        match p.vmprintf("CREATE%s INDEX %.*s", &pf![uniq, n_i, txt_val]) {
+            Some(bytes) => match String::from_utf8(bytes) {
+                Ok(s) => Value::Text(s),
+                Err(e) => Value::RawText(e.into_bytes()),
+            },
+            None => Value::Null,
+        }
     } else {
         // An automatic index created by a PRIMARY KEY or UNIQUE constraint
-        None
+        Value::Null
     };
 
     // Add an entry in sqlite_schema for this index

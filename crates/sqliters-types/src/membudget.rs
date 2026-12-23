@@ -286,6 +286,16 @@ impl MemGuard {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Bytes currently charged to `SQLITE_STATUS_MEMORY_USED` by this guard (0 if untracked or
+    /// backed by a fixed `SQLITE_CONFIG_PAGECACHE` slot).
+    pub fn tracked_bytes(&self) -> usize {
+        if self.untracked || self.slot {
+            0
+        } else {
+            self.bytes
+        }
+    }
 }
 
 impl Drop for MemGuard {

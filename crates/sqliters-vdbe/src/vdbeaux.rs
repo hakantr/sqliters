@@ -851,6 +851,7 @@ impl Vdbe {
             }
             n_res_column = 12 - 4 * sizing.explain as u16;
         }
+        self.a_op.shrink_to_fit();
         Program {
             a_op: self.a_op,
             update_case_blocks: self.update_case_blocks,

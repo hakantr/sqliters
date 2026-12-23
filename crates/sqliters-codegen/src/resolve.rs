@@ -92,8 +92,14 @@ fn are_double_quoted_strings_enabled(p: &Parse, top_nc: NcId) -> bool {
 /// `sqlite3ColumnIndex(pTab, zCol)`: the index of the column named `z_col` in table `tab`,
 /// or -1 if there is no such column.
 pub fn sqlite3_column_index(p: &Parse, tab: TableId, z_col: &str) -> i32 {
+    sqlite3_column_index_bytes(p, tab, z_col.as_bytes())
+}
+
+/// Byte-level `sqlite3ColumnIndex` matching `Column::name_bytes()` with ASCII case-folding
+/// (exact C `sqlite3StrICmp`, preserving invalid UTF-8 identifiers like `alter-11.*`).
+pub fn sqlite3_column_index_bytes(p: &Parse, tab: TableId, z_col: &[u8]) -> i32 {
     for (i, c) in p.tab(tab).a_col.iter().enumerate() {
-        if c.z_cn_name.eq_ignore_ascii_case(z_col) {
+        if c.name_bytes().eq_ignore_ascii_case(z_col) {
             return i as i32;
         }
     }
@@ -251,6 +257,7 @@ fn lookup_name(p: &mut Parse, z_db: Option<String>, z_tab: Option<String>, right
     let mut nc = nc;
     let mut e_new_expr_op = TK_COLUMN;
     let z_col = p.e(right).tok().to_owned();
+    let z_col_bytes = p.e(right).tok_bytes().to_vec();
     let mut z_db = z_db;
 
     // Initialize the node to no-match
@@ -381,7 +388,7 @@ fn lookup_name(p: &mut Parse, z_db: Option<String>, z_tab: Option<String>, right
                         crate::rename::sqlite3_rename_token_remap(p, None, crate::rename::RenameKey::ExprYTab(e));
                     }
                 }
-                let j = sqlite3_column_index(p, tab, &z_col);
+                let j = sqlite3_column_index_bytes(p, tab, &z_col_bytes);
                 if j >= 0 {
                     if cnt > 0 {
                         if !is_using || crate::build::sqlite3_id_list_index(p, p_using, &z_col) < 0 {

@@ -14470,13 +14470,8 @@ fn cmd_get_table_printf(host: &SharedHost, interp: &mut TclInterp, builtin: &str
     let mut n_row = 0usize;
     let mut n_col: Option<usize> = None;
     let mut rest = sql.as_str();
-    // (PRAGMA empty_result_callbacks: SQLITE_NullCallback)
-    let null_callback = {
-        let _interp = enter_interp_scope(interp);
-        conn.query("PRAGMA empty_result_callbacks", &[]).ok()
-            .and_then(|q| q.rows.first().and_then(|r| r.values().first().cloned()))
-            .is_some_and(|v| matches!(v, Value::Integer(1)))
-    };
+    // (PRAGMA empty_result_callbacks: SQLITE_NullCallback, table.c:130)
+    let null_callback = conn.empty_result_callbacks();
     let outcome: Result<(), (i32, String)> = (|| {
         let _interp = enter_interp_scope(interp);
         while !rest.trim().is_empty() {

@@ -520,6 +520,11 @@ impl DbSlot {
                 }
                 t
             });
+            let sql_raw = if enc == sqliters_types::TextEncoding::Utf8 {
+                Self::extract_record_raw_bytes(payload, 4).filter(|b| std::str::from_utf8(b).is_err())
+            } else {
+                None
+            };
             // sqlite3GetUInt32(argv[3], &db->init.newTnum)==0 (prepare.c:135)
             let root_invalid = match cols.get(3) {
                 Some(Value::Text(t)) => t.trim().parse::<u32>().is_err(),
@@ -532,12 +537,46 @@ impl DbSlot {
                 tbl_name: text(cols.get(2)).unwrap_or_default(),
                 rootpage,
                 sql,
+                sql_raw,
                 name_null: matches!(cols.get(1), None | Some(Value::Null)),
                 root_null,
                 root_invalid,
             });
         }
         Ok((rows, raw))
+    }
+
+    /// Extracts the raw bytes of a TEXT/BLOB column from a serialized SQLite record (up to the
+    /// first NUL byte) without lossy UTF-8 conversion, preserving invalid UTF-8 DDL bytes on
+    /// `sqlite_schema` loads (`alter-11.*`).
+    fn extract_record_raw_bytes(record: &[u8], col_idx: usize) -> Option<Vec<u8>> {
+        let (hdr_size_u64, mut hdr_pos) = sqliters_types::varint::get_varint(record).ok()?;
+        let hdr_size = usize::try_from(hdr_size_u64).ok()?;
+        if hdr_size > record.len() || hdr_pos > hdr_size {
+            return None;
+        }
+        let mut body_pos = hdr_size;
+        let mut idx = 0usize;
+        while hdr_pos < hdr_size {
+            let (st, used) = sqliters_types::varint::get_varint(&record[hdr_pos..hdr_size]).ok()?;
+            hdr_pos += used;
+            let len = sqliters_types::record::serial_type_len(st).ok()?;
+            let end = body_pos.checked_add(len)?;
+            if end > record.len() {
+                return None;
+            }
+            if idx == col_idx {
+                if st >= 12 {
+                    let slice = &record[body_pos..end];
+                    let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                    return Some(slice[..nul].to_vec());
+                }
+                return None;
+            }
+            body_pos = end;
+            idx += 1;
+        }
+        None
     }
 
     /// `sqlite3AnalysisLoad()` (analyze.c:1850): "SELECT tbl,idx,stat FROM %Q.sqlite_stat1" run
