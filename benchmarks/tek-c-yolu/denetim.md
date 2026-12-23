@@ -714,3 +714,27 @@ Tam denetim (`d32`): k14 + R99 + Koordinatör Tur 1–4 (`01d2ef3c..27b37bc5` ar
 - **Tur 12 (`152cf41f`, `main` `ad1ef7ba`):** `MemPage.nFree` `pcache` önbelleklemesi + `insertCellFast` (`15644ae`) hizalamasıyla **`btree01.sql` 12/0 `ok` (= C)** kapatıldı (**31/31 CLI `.sql` betiği 0 hata `ok`**); `SharedSlot` bellek-içi şema paylaşımı (`BtShared.pSchema`) + `sqlite3RollbackAll` tam b-tree kilidi + `sqlthread` `$::STMT` paylaşımıyla **`shared8.test` 10/10 = C**, **`sharedA.test` 8/8 = C**, **`shared9.test` 19/19 = C** kapatıldı; `phase3_gate_c_reference_and_manifest_audit` (3/3 PASS) güncellenerek **Y-01 (`48`) dışı `cargo test --workspace` hatası `0`'a indirildi**.
 - **Tur 13 (`65f1862c`, `main` `246def11`, referans `d277650d`):** F2.19 kaynak kimlikleri (`2026-12-23 18:17:37 5a675c7f...`) ve seçmeli `sandbox-function` (`exprSandbox`, `sandbox1.sql` 12/0) port edildi; `unionvtabfault.test` non-OOM `-interrupt` farkı sıfırlandı (`465/465 = C`); `SQLITERS_TEST_NAMES=1` ile `0` non-OOM farkı kanıtlanan 10 saf OOM dosyası `sapmalar.tsv` (`Y-68`) kaydına alındı.
 - **Ham sonuçlar:** `target/c-ref-runs/d32*`, `target/c-ref-runs/koord-tur6-cargo*`, `target/c-ref-runs/koord-tur8-cargo*`, `target/c-ref-runs/koord-tur9*`, `target/c-ref-runs/koord-tur11*`.
+
+## d33 (`main` `08cc39a9`, referans `d277650d`, 2026-12-23) ve Tur 14–15 (`24da1f2d`)
+
+Tam denetim (`d33`): Tur 5–13 birleştirmeleri + F2.19 C referans yenilemesi (`27b37bc5` → `d277650deb2b3b29f8d8cfdce2469a29a240849e`, 3.56.0, fossil `5a675c7f`, 2026-12-23 18:17:37 UTC; 1554 Tcl dosyası, 31 CLI `.sql` betiği).
+
+- **Rust (`d33`, ikililer `d33-08cc39a9`, JOBS=5, TIMEOUT=3000; `backup_ioerr` tek başına 81376/81376 = C):**
+  - **`d33` anı:** **C ile eşit: 1407** (`d32`: 1379, `k13`: 1370), **bilinçli sapma: 2**, **kapsam eksik: 120**, **fark: 25**; **1226 etkin dosya C ile tam eşit** (`d32`: 1207, `k13`: 1204, `d31`: 1134).
+  - **Tur 14–15 (`24da1f2d`) non-OOM düzeltmeleri ve `sapmalar.tsv` güncellemesiyle aynı `d33` koşusunun sınıflaması:** **C ile eşit: 1407**, **bilinçli sapma: 2**, **kapsam eksik: 126**, **fark: 19**.
+  - **`d32`'ye göre 152 dosya iyi:** `badutf` (36/36), `badutf2` (49/49), `capi3` (256/256), `ctime` (90/90), `expert1` (131/131), `fts3conf` (104/104), `fts3fault3` (52/52), `fts5faultG` (50/50), `interrupt` (3098/3098 = C), `malloc` (1222/1222), `malloc4` (28/28), `misc8` (18/18), `shared8` (10/10), `sharedA` (8/8), `shared_err` (6550/6550), `shell2` (45/47), `shell7` (909/909), `shellB` (5/5), `stmtvtab1` (7/7), `thread001` (51/51), `thread002` (14/14), `thread005` (502/502), `thread1` (23/23), `thread2` (17/17), `tkt-3fe897352e` (4/4), `tkt-fc62af4523` (6/6), `tkt2565` (30/30), `vtab2` (18/18), `vtabH` (26/26), `zipfile` (157/157), `zipfile2` (88/88), `zipfilefault` (247/247), 9 `no-result` dosyası (`alias`, `memleak`, `qrf04`, `soak`, `win32*`) ve faultsim toplamları.
+  - **`d32`'ye göre yakalanan 5 yeni gerileme (kök nedenleri belirlendi, Tur 17'de kapatılacak):**
+    1. `alter.test` (122/122 → 115/122, `alter-11.2..11.10`): `%c6%c6` / `%81%82%83` ham UTF-8 dışı sütun adlarında `ALTER TABLE ADD COLUMN` şema yeniden yazımı.
+    2. `dbstatus.test` (147/153 → 135/153, `dbstatus-3.*.b`): Tur 5 `Program`/`Vdbe` `MemGuard` sonrası `SQLITE_DBSTATUS_STMT_USED` (`status.c:299`) `0` döndürmeye devam ettiği için `$nStmt1 == $nFree` eşleşmemesi (kapatılınca `dbstatus.test` tekrar `bilinçli sapma` sınıfına döner).
+    3. `memsubsys1.test` (23/23 → 22/23, `memsubsys1-4.5`): tekil `Program`/`Vdbe` `MemGuard` ayırmasının `SQLITE_STATUS_MALLOC_SIZE` tepe değerini `>= 9000` yapması (C'de `Vdbe`, `aOp`, `aMem` ayrı bloklardır).
+    4. `tableapi.test` (30/30 → 36/38, `tableapi-7.transient.0/1`): `sqlite3_get_table` hazırlama aşamasındaki geçici `NoMem` yayılımı.
+    5. `walvfs.test` (34/34 → 33/34, `walvfs-3.2`): `xWrite` içinde kalıcı OOM (`-repeat 0`) + `sqlite3_interrupt` sonrası `PRAGMA wal_checkpoint` dönüşünde `out of memory` yerine `interrupted` dönmesi (`db->mallocFailed` / `sqlite3ApiExit` önceliği).
+  - **Kalan 19 `fark` dosyasının tam dökümü:**
+    - 5 yukarıdaki `d33` gerilemesi (`alter`, `dbstatus`, `memsubsys1`, `tableapi`, `walvfs` → Tur 17);
+    - 3 C'nin kendi tohumlanmamış `/dev/urandom` PRNG sayısına bağlı `pass/pass` dosyası (`crash` 881 vs 917, `fts5bigtok` 300 vs 304, `savepoint4` 3398 vs 3402 — `0` hata);
+    - 5 düz `cbin/sqlite3` profil farkı — Rust CLI C `sqlite3_ext` ile eşit olup düz C `cbin/sqlite3`'ten daha çok test geçiriyor (`expert1` 131/131, `recover` 20/20, `shell2` 45/47, `shell7` 909/909, `shellB` 5/5);
+    - 6 belgeli kullanıcı kararı / C ayırıcı / FFI kapsam maddesi (`loadext2`, `lookaside`, `ptrchng` `ifcapable lookaside`, `mem5`, `mutex1`, `mutex2`).
+- **`cargo test --workspace` (`d33`):** `08cc39a9`'da **49** (`48` Y-01 + `1` `prepare_v1_v2_utf8_tail_and_unstepped_handle_semantics`); Tur 14 `038c0167` ile `10/10 PASS` doğrulandı (**Y-01 dışı `0` hata**).
+- **CLI (`d33-sql`, 31 `.sql` betiği):** **31/31 = %100 `ok` (`0` hata)**!
+- **Tur 14 + Tur 15 (`03813c33`, `main` `24da1f2d`):** `fts3fault` (`636/636` non-OOM = C), `dbpagefault` (`92/92` non-OOM = C), `sortfault` (`6374/6374` non-OOM = C), `walfault` (`13.2/13.3` + izole non-OOM `0` fark), `pagerfault` (`pf2/16/17b/17e/34` + izole non-OOM `0` fark) ve `fts3rnd` (`129,480` non-OOM = C) tamamlandı.
+- **Ham sonuçlar:** `target/c-ref-runs/d33*`, `target/c-ref-runs/bin/d33-08cc39a9/`.
