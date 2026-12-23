@@ -48,6 +48,8 @@ hidden-columns = ["sqliters-codegen/hidden-columns", "sqliters-types/hidden-colu
 offset-sql-func = ["sqliters-codegen/offset-sql-func", "sqliters-types/offset-sql-func"]
 # SQLITE_ENABLE_UPDATE_DELETE_LIMIT
 update-delete-limit = ["sqliters-codegen/update-delete-limit", "sqliters-syntax/update-delete-limit", "sqliters-types/update-delete-limit"]
+# SQLITE_ENABLE_NORMALIZE
+normalize = ["sqliters-codegen/normalize", "sqliters-types/normalize"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

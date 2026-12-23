@@ -648,6 +648,11 @@ fn lookup_name(p: &mut Parse, z_db: Option<String>, z_tab: Option<String>, right
                 // sorely regret putting in this hack. The effect of this hack is that
                 // misspelled identifier names are silently converted into string literals
                 // when they ought to be throwing errors.
+                #[cfg(feature = "normalize")]
+                {
+                    let z_col = p.e(e).tok().to_owned();
+                    p.v.add_dblquote_str(&z_col);
+                }
                 let x = p.em(e);
                 x.op = TK_STRING;
                 x.y_tab = TableId::NULL;

@@ -360,6 +360,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_normalize", "sqlite3_normalize"),
     ("btree_varint_test", "btree_varint_test"),
     ("sqlite3_expanded_sql", "sqlite3_expanded_sql"),
+    #[cfg(feature = "normalize")]
+    ("sqlite3_normalized_sql", "sqlite3_normalized_sql"),
     ("sqlite3_quota_glob", "sqlite3_quota_glob"),
     ("sqlite3_quota_initialize", "sqlite3_quota_initialize"),
     ("sqlite3_quota_shutdown", "sqlite3_quota_shutdown"),
@@ -795,7 +797,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("multiplex_ext_overwrite", false),
     ("mutex", true),
     ("mutex_noop", false),
-    ("normalize", false),
+    ("normalize", cfg!(feature = "normalize")),
     ("null_trim", false),
     ("offset_sql_func", cfg!(feature = "offset-sql-func")),
     ("or_opt", true),
@@ -4942,6 +4944,19 @@ fn dispatch_host_builtin(
             let st = h.lock_stmts();
             match st.get(id.as_str()) {
                 Some(StmtSlot::Present(rec)) => Ok(rec.stmt.expanded_sql().unwrap_or_default()),
+                _ => Ok(String::new()),
+            }
+        }
+        // test1.c:5727 test_norm_sql: STMT (`SQLITE_ENABLE_NORMALIZE`)
+        #[cfg(feature = "normalize")]
+        "sqlite3_normalized_sql" => {
+            let [id] = args else {
+                return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} STMT\"")));
+            };
+            let h = host.borrow();
+            let st = h.lock_stmts();
+            match st.get(id.as_str()) {
+                Some(StmtSlot::Present(rec)) => Ok(rec.stmt.normalized_sql().unwrap_or_default()),
                 _ => Ok(String::new()),
             }
         }
@@ -17624,8 +17639,9 @@ fn cmd_test_create_function(host: &SharedHost, args: &[String]) -> TclResult<Str
         }));
     }
     match rc {
-        Ok(()) => Ok(String::new()),
-        Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code & 0xff).to_string())),
+        // test1.c:1308: Tcl_SetResult(interp, (char *)t1ErrorName(rc), 0); return TCL_OK;
+        Ok(()) => Ok("SQLITE_OK".to_owned()),
+        Err(e) => Ok(sqlite_err_name(e.extended_code & 0xff).to_string()),
     }
 }
 

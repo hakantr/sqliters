@@ -4027,7 +4027,18 @@ pub(crate) fn nested_trace_start(ctx: &mut ExecContext<'_>, sql: &str) -> Result
         .unwrap_or_default();
         ctx.inner.call_trace_hook(&z)?;
         if ctx.inner.trace_v2_mask() & crate::TRACE_STMT != 0 {
-            let event = crate::TraceV2Event::Stmt { stmt: id, sql: &z, text: TraceStmtText { sql, expanded: sql } };
+            #[cfg(feature = "normalize")]
+            let norm = sqliters_codegen::tokenize::sqlite3_normalize(sql, &[]);
+            let event = crate::TraceV2Event::Stmt {
+                stmt: id,
+                sql: &z,
+                text: TraceStmtText {
+                    sql,
+                    expanded: sql,
+                    #[cfg(feature = "normalize")]
+                    normalized: &norm,
+                },
+            };
             ctx.inner.call_trace_v2(event)?;
         }
     }
@@ -4041,7 +4052,17 @@ pub(crate) fn nested_trace_start(ctx: &mut ExecContext<'_>, sql: &str) -> Result
 pub(crate) fn nested_trace_row(ctx: &mut ExecContext<'_>, t: &NestedTrace, sql: &str) -> Result<()> {
     use crate::execution_context::TraceStmtText;
     if ctx.inner.trace_v2_mask() & crate::TRACE_ROW != 0 {
-        let event = crate::TraceV2Event::Row { stmt: t.id, text: TraceStmtText { sql, expanded: sql } };
+        #[cfg(feature = "normalize")]
+        let norm = sqliters_codegen::tokenize::sqlite3_normalize(sql, &[]);
+        let event = crate::TraceV2Event::Row {
+            stmt: t.id,
+            text: TraceStmtText {
+                sql,
+                expanded: sql,
+                #[cfg(feature = "normalize")]
+                normalized: &norm,
+            },
+        };
         ctx.inner.call_trace_v2(event)?;
     }
     Ok(())
@@ -4055,7 +4076,18 @@ pub(crate) fn nested_trace_end(ctx: &mut ExecContext<'_>, t: NestedTrace, sql: &
     let nanos = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
     ctx.inner.call_profile_hook(sql, nanos)?;
     if ctx.inner.trace_v2_mask() & crate::TRACE_PROFILE != 0 {
-        let event = crate::TraceV2Event::Profile { stmt: t.id, nanos, text: TraceStmtText { sql, expanded: sql } };
+        #[cfg(feature = "normalize")]
+        let norm = sqliters_codegen::tokenize::sqlite3_normalize(sql, &[]);
+        let event = crate::TraceV2Event::Profile {
+            stmt: t.id,
+            nanos,
+            text: TraceStmtText {
+                sql,
+                expanded: sql,
+                #[cfg(feature = "normalize")]
+                normalized: &norm,
+            },
+        };
         ctx.inner.call_trace_v2(event)?;
     }
     Ok(())

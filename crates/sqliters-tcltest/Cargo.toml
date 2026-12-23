@@ -22,6 +22,8 @@ hidden-columns = ["sqliters-core/hidden-columns", "sqliters-types/hidden-columns
 offset-sql-func = ["sqliters-core/offset-sql-func", "sqliters-types/offset-sql-func"]
 # SQLITE_ENABLE_UPDATE_DELETE_LIMIT (off by default)
 update-delete-limit = ["sqliters-core/update-delete-limit", "sqliters-types/update-delete-limit"]
+# SQLITE_ENABLE_NORMALIZE (off by default)
+normalize = ["sqliters-core/normalize", "sqliters-types/normalize"]
 
 [[bin]]
 name = "testfixture"

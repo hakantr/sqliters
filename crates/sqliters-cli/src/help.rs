@@ -174,6 +174,8 @@ pub(crate) const AZ_HELP: &[&str] = &[
     "    stderr                  Send output to stderr",
     "    off                     Disable tracing",
     "    --expanded              Expand query parameters",
+    #[cfg(feature = "normalize")]
+    "    --normalized            Normalize SQL statements",
     "    --plain                 Show SQL as it is input",
     "    --stmt                  Trace statement execution (SQLITE_TRACE_STMT)",
     "    --profile               Profile statements (SQLITE_TRACE_PROFILE)",

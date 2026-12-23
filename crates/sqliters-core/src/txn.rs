@@ -627,8 +627,21 @@ pub(crate) fn trace_subprogram(ctx: &mut ExecContext<'_>, text: Option<&str>) ->
     ctx.inner.call_trace_hook(text)?;
     let stmt = ctx.stmt_tx.trace_stmt_id;
     if ctx.inner.trace_v2_mask() & crate::TRACE_STMT != 0 {
-        let (sql, expanded) = ctx.stmt_tx.trace_stmt_text.as_ref().map_or(("", ""), |(s, e)| (s.as_str(), e.as_str()));
-        let event = crate::TraceV2Event::Stmt { stmt, sql: text, text: crate::TraceStmtText { sql, expanded } };
+        let (sql, expanded, _normalized) = ctx
+            .stmt_tx
+            .trace_stmt_text
+            .as_ref()
+            .map_or(("", "", ""), |(s, e, n)| (s.as_str(), e.as_str(), n.as_str()));
+        let event = crate::TraceV2Event::Stmt {
+            stmt,
+            sql: text,
+            text: crate::TraceStmtText {
+                sql,
+                expanded,
+                #[cfg(feature = "normalize")]
+                normalized: _normalized,
+            },
+        };
         ctx.inner.call_trace_v2(event)?;
     }
     Ok(())

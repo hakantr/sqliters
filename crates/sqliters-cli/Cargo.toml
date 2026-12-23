@@ -51,6 +51,8 @@ hidden-columns = ["sqliters/hidden-columns"]
 offset-sql-func = ["sqliters/offset-sql-func"]
 # SQLITE_ENABLE_UPDATE_DELETE_LIMIT (off by default)
 update-delete-limit = ["sqliters/update-delete-limit"]
+# SQLITE_ENABLE_NORMALIZE (off by default)
+normalize = ["sqliters/normalize"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

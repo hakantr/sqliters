@@ -23,6 +23,8 @@ hidden-columns = ["sqliters-types/hidden-columns"]
 offset-sql-func = ["sqliters-types/offset-sql-func"]
 # SQLITE_ENABLE_UPDATE_DELETE_LIMIT (delete.c/update.c/parse.y, off by default)
 update-delete-limit = ["sqliters-types/update-delete-limit"]
+# SQLITE_ENABLE_NORMALIZE (tokenize.c sqlite3Normalize / resolve.c DQS tracking, off by default)
+normalize = ["sqliters-types/normalize"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

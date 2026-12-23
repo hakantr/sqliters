@@ -47,6 +47,8 @@ hidden-columns = []
 offset-sql-func = []
 # SQLITE_ENABLE_UPDATE_DELETE_LIMIT (delete.c/update.c/parse.y, off by default)
 update-delete-limit = []
+# SQLITE_ENABLE_NORMALIZE (tokenize.c sqlite3Normalize / sqlite3_normalized_sql, off by default)
+normalize = []
 
 [lints]
 workspace = true
