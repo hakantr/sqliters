@@ -1471,6 +1471,15 @@ impl BtShared {
     #[cold]
     #[inline(never)]
     pub(crate) fn balance(&mut self, cur: &mut BalCursor) -> Result<()> {
+        let res = self.balance_loop(cur);
+        // balance (btree.c:9343; trunk ccb8b1e): discard any overflow cells left on error.
+        if res.is_err() {
+            cur.ovfl.clear();
+        }
+        res
+    }
+
+    fn balance_loop(&mut self, cur: &mut BalCursor) -> Result<()> {
         let usable = self.pager.usable_size() as usize;
         if cur.vc != usize::MAX {
             // (callers: `pCur->eState = CURSOR_INVALID` after `balance()`)
