@@ -140,11 +140,16 @@ pub fn prepare_tail(db: Db<'_>, z_sql: &str) -> (PrepareResult, usize) {
 /// Compile the internal `SELECT * FROM "<db>".sqlite_master WHERE ... ORDER BY rowid` of
 /// `OP_ParseSchema` (`vdbe.c:7330-7341`), where `db->init.busy == 1` suppresses `OP_Transaction`
 /// schema-cookie verification (`p5 = 0`) and authorizer checks while compiling a normal `SELECT`.
-pub fn prepare_parse_schema_select(mut db: Db<'_>, z_sql: &str) -> PrepareResult {
+pub fn prepare_parse_schema_select(db: Db<'_>, z_sql: &str) -> PrepareResult {
+    prepare_parse_schema_select_bytes(db, z_sql.as_bytes())
+}
+
+/// [`prepare_parse_schema_select`] over raw SQL bytes (preserving invalid UTF-8 in `WHERE`).
+pub fn prepare_parse_schema_select_bytes(mut db: Db<'_>, z_sql_bytes: &[u8]) -> PrepareResult {
     db.x_auth = false;
     db.encoding_fixed = true;
     db.schema_not_loaded = false;
-    let mut p = Parse::new(db, z_sql);
+    let mut p = Parse::new_bytes(db, z_sql_bytes);
     p.adopt_schema_cache();
     build_tab::sqlite3_init(&mut p);
     tokenize::sqlite3_run_parser(&mut p);

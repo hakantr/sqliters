@@ -622,7 +622,7 @@ pub trait VdbeHost {
         Err(internal("OP_SetCookie is not supported on this host"))
     }
     /// `OP_ParseSchema`: run the nested catalog scan and reload schema of database `i_db`.
-    fn parse_schema(&mut self, _i_db: usize, _z_where: Option<&str>, _p5: u16) -> Result<()> {
+    fn parse_schema(&mut self, _i_db: usize, _z_where: Option<&[u8]>, _p5: u16) -> Result<()> {
         Err(internal("OP_ParseSchema is not supported on this host"))
     }
     /// `OP_Expire` with `p1 == 0`: expire all prepared statements on the connection.
@@ -6062,7 +6062,7 @@ impl Vdbe {
                     if host.parse_active() {
                         return Err(schema_busy()); // vdbe.c:7428
                     }
-                    let z_where = p4_text(&op.p4).map(|b| String::from_utf8_lossy(b).into_owned());
+                    let z_where = p4_text(&op.p4).map(|b| b.to_vec());
                     self.park_cursors(host);
                     let res = host.parse_schema(op.p1 as usize, z_where.as_deref(), op.p5);
                     if res.is_ok() {

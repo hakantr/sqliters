@@ -1151,6 +1151,17 @@ impl Schema {
                                 }),
                                 true,
                             )) => {
+                                // build.c:1399 (`sqlite3StartTable`): reject duplicate table/vtab
+                                // names during OP_ParseSchema / schema load (e.g. two invalid UTF-8
+                                // names that both decode to U+FFFD in a UTF-16 database, vtab2-5.3).
+                                let dup = tables.iter().any(|t| t.name.eq_ignore_ascii_case(&name))
+                                    || virtual_tables.iter().any(|v| v.name.eq_ignore_ascii_case(&name));
+                                if dup {
+                                    if writable_schema {
+                                        continue;
+                                    }
+                                    return Err(corrupt(Some(&format!("table {name} already exists"))));
+                                }
                                 virtual_tables.push(VirtualTableDef {
                                     schema_rowid: rowid,
                                     name,

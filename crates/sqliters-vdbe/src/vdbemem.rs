@@ -348,11 +348,22 @@ impl Mem {
         self.z.len() as i32
     }
 
-    /// `sqlite3VdbeMemExpandBlob` (`ExpandBlob(P)`)
+    /// `sqlite3VdbeMemExpandBlob` (`ExpandBlob(P)`, `vdbemem.c:309`)
     #[inline]
     pub fn expand_blob(&mut self) {
-        if self.expand_blob_unbudgeted() {
-            self.account();
+        if self.flags & MEM_ZERO != 0 {
+            let n = self.z.len().saturating_add(self.n_zero.max(0) as usize);
+            let Ok(guard) = sqliters_types::membudget::charge(n, sqliters_types::membudget::Kind::Heap) else {
+                sqliters_types::membudget::set_malloc_failed();
+                return;
+            };
+            if self.z.try_reserve(self.n_zero.max(0) as usize).is_err() {
+                sqliters_types::membudget::set_malloc_failed();
+                return;
+            }
+            self.z.resize(n, 0);
+            self.flags &= !(MEM_ZERO | MEM_TERM);
+            self.budget = guard;
         }
     }
 
@@ -408,18 +419,25 @@ impl Mem {
 
     /// sqlite3VdbeChangeEncoding, for a text cell only.
     pub fn change_encoding(&mut self, encoding: u8) {
+        let _ = self.try_change_encoding(encoding);
+    }
+
+    /// Fallible `sqlite3VdbeChangeEncoding` (`vdbemem.c:218`, `utf.c:308`): returns `false` on
+    /// OOM when allocating the transcoded buffer (`columnMallocFailure`, `vdbeapi.c:1453`).
+    pub fn try_change_encoding(&mut self, encoding: u8) -> bool {
         // "if( !(pMem->flags&MEM_Str) ){ pMem->enc = desiredEnc; return SQLITE_OK; }"
         if self.flags & MEM_STR == 0 {
             self.enc = encoding;
-            return;
+            return true;
         }
         if self.enc != encoding {
             self.z = crate::utf::translate_bytes(&self.z, self.enc, encoding);
             self.enc = encoding;
             self.flags |= MEM_TERM;
             self.owned_text = None;
-            self.account();
+            return self.account();
         }
+        true
     }
 
     /// `sqlite3VdbeIntValue`
@@ -776,9 +794,9 @@ impl Mem {
     /// `sqlite3_column_text16()` bytes in native UTF-16 up to and including the first
     /// even-aligned 16-bit zero terminator (`vdbe.c:3370-3385`, `vdbemem.c:988-994`,
     /// `test1.c:6022-6028`, trunk `fcd110a`). Returns `None` for NULL.
-    pub fn to_utf16_native_terminated(&self) -> Option<Vec<u8>> {
+    pub fn to_utf16_native_terminated(&self) -> sqliters_types::Result<Option<Vec<u8>>> {
         if self.flags & MEM_NULL != 0 {
-            return None;
+            return Ok(None);
         }
         let native = if cfg!(target_endian = "little") { 2u8 } else { 3u8 };
         let mut m = self.clone();
@@ -788,7 +806,13 @@ impl Mem {
             m.expand_blob_unbudgeted();
             m.flags |= MEM_STR;
         }
-        m.change_encoding(native);
+        if !m.try_change_encoding(native) {
+            let _ = sqliters_types::membudget::take_malloc_failed();
+            return Err(sqliters_types::SqliteError::new(
+                sqliters_types::ErrorCode::NoMem,
+                "out of memory",
+            ));
+        }
         // vdbe.c:3382-3385 (trunk fcd110a): three zero bytes guarantee a 16-bit NUL
         // terminator at an even offset even when an odd-length UTF-16 string comes from
         // a malformed database.
@@ -798,7 +822,7 @@ impl Mem {
             n += 2;
         }
         m.z.truncate(n + 2);
-        Some(m.z)
+        Ok(Some(m.z))
     }
 
     /// The value as a virtual-table module gets it (`sqlite3_value` of xUpdate/xFilter, a column of
@@ -812,6 +836,40 @@ impl Mem {
             return Value::RawText(self.z.clone());
         }
         self.to_value()
+    }
+
+    /// Fallible [`Self::to_module_value`]: when materializing a `MEM_ZERO` blob (`zeroblob`),
+    /// charges `membudget` and uses `try_reserve_exact` (`vdbemem.c:309` `sqlite3VdbeMemExpandBlob`
+    /// -> `sqlite3VdbeMemGrow`), returning `SQLITE_NOMEM` if `hard_heap_limit` or OS memory is
+    /// exceeded.
+    pub fn try_to_module_value(&self) -> sqliters_types::Result<Value> {
+        if self.value_type() == 4 && self.flags & MEM_ZERO != 0 {
+            let total = self.z.len().saturating_add(self.n_zero.max(0) as usize);
+            if total > 0 {
+                let _guard = sqliters_types::membudget::charge(
+                    total,
+                    sqliters_types::membudget::Kind::Heap,
+                )
+                .map_err(|_| {
+                    sqliters_types::SqliteError::new(
+                        sqliters_types::ErrorCode::NoMem,
+                        "out of memory",
+                    )
+                })?;
+                let mut v = Vec::new();
+                if v.try_reserve_exact(total).is_err() {
+                    return Err(sqliters_types::SqliteError::new(
+                        sqliters_types::ErrorCode::NoMem,
+                        "out of memory",
+                    ));
+                }
+                v.extend_from_slice(&self.z);
+                v.resize(total, 0);
+                return Ok(Value::Blob(v));
+            }
+            return Ok(Value::Blob(Vec::new()));
+        }
+        Ok(self.to_module_value())
     }
 
     /// The value as a function argument (`sqlite3_value` with its subtype).

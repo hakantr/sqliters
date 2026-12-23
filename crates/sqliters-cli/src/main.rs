@@ -124,6 +124,22 @@ pub const SHFLG_VERBOSE: u32 = 0x0000_0800;
 /// `SHFLG_SchemaUnsafe` (shell.c.in:568, trunk 9598b32): schema lines may start with ".".
 pub const SHFLG_SCHEMA_UNSAFE: u32 = 0x0000_1000;
 
+/// Bits in `ProgressState::flg_progress` (`shell.c.in:541-547`).
+pub const SHELL_PROGRESS_QUIET: u32 = 0x01;
+pub const SHELL_PROGRESS_RESET: u32 = 0x02;
+pub const SHELL_PROGRESS_ONCE: u32 = 0x04;
+pub const SHELL_PROGRESS_TMOUT: u32 = 0x08;
+
+/// Shared state for `.progress` (`shell.c.in:434, 445-447`).
+#[derive(Default)]
+pub struct ProgressState {
+    pub n_progress: u32,
+    pub mx_progress: u32,
+    pub flg_progress: u32,
+    pub tm_progress: f64,
+    pub start_time: Option<std::time::Instant>,
+}
+
 pub const MODE_ASCII: u8 = 0;
 pub const MODE_COLUMN: u8 = 3;
 pub const MODE_CSV: u8 = 5;
@@ -513,6 +529,8 @@ pub struct ShellState {
     pub log_out: std::sync::Arc<std::sync::Mutex<Option<TraceOut>>>,
     /// `p->out` for the SQL functions that write to it (see [`OutSink`])
     pub out_sink: std::sync::Arc<std::sync::Mutex<OutSink>>,
+    /// State for `.progress` (`shell.c.in:434, 445-447`).
+    pub progress_state: std::sync::Arc<std::sync::Mutex<ProgressState>>,
     /// What safeModeAuth() objected to while the current statement was prepared.
     pub safe_mode_violation: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// `nTestRun` / `nTestErr`: the `.check` commands run and failed.
@@ -1135,7 +1153,7 @@ impl ShellState {
             }
             let res = if self.open_hexdb {
                 // sqlite3_open(0, &p->db), then the "dbtotxt" image is deserialized into it
-                let res = Connection::open_in_memory();
+                let res = Connection::open_in_memory_with_options(cli_open_options());
                 if let Ok(c) = &res
                     && let Some(data) = self.read_hex_db()
                 {
@@ -1185,7 +1203,7 @@ impl ShellState {
                         self.exit_code = Some(1);
                         return false;
                     }
-                    match Connection::open_in_memory() {
+                    match Connection::open_in_memory_with_options(cli_open_options()) {
                         Ok(c) => {
                             ceprintln!(
                                 "Notice: using substitute in-memory database instead of \"{}\"",
@@ -1209,6 +1227,8 @@ impl ShellState {
                 let _ = sqliters::core::misc_ext::sha::register_sha_query(db);
                 let _ = sqliters::core::misc_ext::diskused::register_diskused(db);
                 let _ = sqliters::core::misc_ext::stmtrand::register_stmtrand(db);
+                // func.c:3607 (SQLITE_ENABLE_PERCENTILE, enabled in standard CLI build):
+                let _ = db.register_percentile_functions();
                 self.capable_state.store(
                     u8::from(self.b_safe_mode) | (u8::from(testmode_on) << 1),
                     std::sync::atomic::Ordering::Relaxed,
@@ -1286,6 +1306,14 @@ fn deduce_appendvfs(name: &str) -> bool {
     f.seek(SeekFrom::End(-25)).is_ok() && f.read_exact(&mut mark).is_ok() && &mark[..17] == b"Start-Of-SQLite3-"
 }
 
+/// `shell.c.in:15171`: `sqlite3_config(SQLITE_CONFIG_URI, 1)` enables URI filenames for every
+/// connection opened by the shell, including `:memory:` and private temporary databases.
+fn cli_open_options() -> sqliters::ConnectionOpenOptions {
+    let mut opts = sqliters::ConnectionOpenOptions::default();
+    opts.uri = true;
+    opts
+}
+
 /// `sqlite3_open_v2()` for the shell: `None` / "" = private temporary database, ":memory:" =
 /// in-memory database, anything else a file (or a `file:` URI).
 fn open_connection(
@@ -1298,11 +1326,11 @@ fn open_connection(
     sz_max: i64,
 ) -> sqliters::Result<Connection> {
     match name {
-        None | Some("") => Connection::open_private_temporary(),
-        Some(":memory:") => Connection::open_in_memory(),
+        None | Some("") => Connection::open_private_temporary_with_options(cli_open_options()),
+        Some(":memory:") => Connection::open_in_memory_with_options(cli_open_options()),
         Some(path) => {
             if deserialize {
-                let c = Connection::open_in_memory()?;
+                let c = Connection::open_in_memory_with_options(cli_open_options())?;
                 // readFile() failure: the connection stays an empty database.
                 if let Ok(data) = std::fs::read(path)
                 {
@@ -1324,6 +1352,7 @@ fn open_connection(
                 } else {
                     OpenFlags::READWRITE
                 };
+                let flags = OpenFlags(flags.0 | OpenFlags::URI.0);
                 let disk: std::sync::Arc<dyn sqliters::Vfs> = std::sync::Arc::new(sqliters::OsVfs::new());
                 let vfs: std::sync::Arc<dyn sqliters::Vfs> =
                     std::sync::Arc::new(sqliters::vfs::appendvfs::AppendVfs::new(disk));
@@ -2298,6 +2327,16 @@ pub fn run_one_sql_line(
             &sql_cow
         }
     };
+    {
+        // shell.c.in:14456 & 2316: reset per-statement progress count and record timeout start.
+        let mut ps = p.progress_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ps.flg_progress & SHELL_PROGRESS_RESET != 0 {
+            ps.n_progress = 0;
+        }
+        if ps.flg_progress & SHELL_PROGRESS_TMOUT != 0 {
+            ps.start_time = Some(std::time::Instant::now());
+        }
+    }
     let timer = p.enable_timer != 0 && !p.b_test_parse;
     let (t0, cpu0) = if timer {
         (Some(std::time::Instant::now()), cpu_times())
@@ -2860,6 +2899,7 @@ fn shell_main(argv: &[String]) -> i32 {
         safe_mode_violation: std::sync::Arc::default(),
         log_out: std::sync::Arc::default(),
         out_sink: std::sync::Arc::new(std::sync::Mutex::new(OutSink::Null)),
+        progress_state: std::sync::Arc::new(std::sync::Mutex::new(ProgressState::default())),
         n_test_run: 0,
         n_test_err: 0,
         z_testcase: String::new(),

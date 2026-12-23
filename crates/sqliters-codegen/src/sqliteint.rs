@@ -910,6 +910,8 @@ pub struct SchemaState {
 #[derive(Debug, Clone, Default)]
 pub struct Table {
     pub z_name: String,
+    /// Raw identifier bytes when the SQL input contains invalid UTF-8 (`Parse::z_sql_raw`).
+    pub z_name_raw: Option<Vec<u8>>,
     pub a_col: Vec<Column>,
     /// Root BTree page for this table
     pub tnum: u32,

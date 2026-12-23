@@ -1259,7 +1259,7 @@ impl WriteHost<'_, '_> {
     /// connection's catalogue is loaded again.
     /// The `zSql` of `sqlite3InitOne()` (prepare.c:392) and `OP_ParseSchema` (vdbe.c:7468): `sqlite3MPrintf()` under
     /// `aLimit[SQLITE_LIMIT_LENGTH]`; TOOBIG is NULL, which both callers turn into `SQLITE_NOMEM`.
-    fn schema_select_sql(&self, db_name: &str, z_where: Option<&str>) -> Result<String> {
+    fn schema_select_sql(&self, db_name: &str, z_where: Option<&[u8]>) -> Result<Vec<u8>> {
         use sqliters_vdbe::printf::sqlite3_vmprintf;
         let name = Value::RawText(db_name.as_bytes().to_vec());
         let lim = usize::try_from(self.limit_length()).unwrap_or(0);
@@ -1267,12 +1267,12 @@ impl WriteHost<'_, '_> {
             None => sqlite3_vmprintf(b"SELECT*FROM\"%w\".sqlite_master ORDER BY rowid", &[name], lim),
             Some(w) => sqlite3_vmprintf(
                 b"SELECT*FROM\"%w\".sqlite_master WHERE %s ORDER BY rowid",
-                &[name, Value::RawText(w.as_bytes().to_vec())],
+                &[name, Value::RawText(w.to_vec())],
                 lim,
             ),
         };
         match z {
-            Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+            Ok(b) => Ok(b),
             Err(_) => Err(SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str())),
         }
     }
@@ -1326,7 +1326,8 @@ impl WriteHost<'_, '_> {
         // prepare.c:392 sqlite3MPrintf(db, "SELECT*FROM\"%w\".%s ORDER BY rowid", zDbSName, zSchema); a TOOBIG
         // result is NULL: "if( zSql==0 ){ rc = SQLITE_NOMEM_BKPT; }"
         let z_sql = self.schema_select_sql(&db_name, None)?;
-        let rows = match self.read_schema_table(&z_sql) {
+        let z_sql_str = String::from_utf8_lossy(&z_sql);
+        let rows = match self.read_schema_table(&z_sql_str) {
             Ok(rows) => rows,
             Err(e) => {
                 self.ctx.inner.db_set.c_reset_all_schemas();
@@ -2714,11 +2715,11 @@ impl VdbeHost for WriteHost<'_, '_> {
         }
     }
 
-    fn parse_schema(&mut self, i_db: usize, z_where: Option<&str>, p5: u16) -> Result<()> {
+    fn parse_schema(&mut self, i_db: usize, z_where: Option<&[u8]>, p5: u16) -> Result<()> {
         if !self.ctx.stmt_tx.c_parsed_schema_dbs.contains(&i_db) {
             self.ctx.stmt_tx.c_parsed_schema_dbs.push(i_db);
         }
-        let Some(where_sql) = z_where else {
+        let Some(where_bytes) = z_where else {
             return self.parse_schema_reload(i_db, p5);
         };
         if p5 != 0 {
@@ -2737,7 +2738,7 @@ impl VdbeHost for WriteHost<'_, '_> {
             (slot.name.clone(), mx)
         };
         // vdbe.c:7468 sqlite3MPrintf(db, "SELECT*FROM\"%w\".%s WHERE %s ORDER BY rowid", zDbSName, zSchema, p4.z)
-        let z_sql = self.schema_select_sql(&db_name, Some(where_sql))?;
+        let z_sql = self.schema_select_sql(&db_name, Some(where_bytes))?;
         let no_host = sqliters_codegen::NoHost::default();
         let mut db = sqliters_codegen::Db::new(&no_host);
         db.enc = match self.encoding {
@@ -2747,7 +2748,7 @@ impl VdbeHost for WriteHost<'_, '_> {
         };
         db.flags ^= self.ctx.inner.db_set.c_flags_toggled();
         db.a_db = crate::cgen::database_infos(&self.ctx.inner.db_set);
-        let prog = match sqliters_codegen::prepare_parse_schema_select(db, &z_sql) {
+        let prog = match sqliters_codegen::prepare_parse_schema_select_bytes(db, &z_sql) {
             PrepareResult::Program(p) => p,
             PrepareResult::Error { code, message, .. } => {
                 self.ctx.inner.db_set.c_reset_all_schemas();
@@ -2804,8 +2805,9 @@ impl VdbeHost for WriteHost<'_, '_> {
         // sqlite3InitCallback() runs for the rows the WHERE clause selects only. The rows of a
         // CREATE TABLE ("tbl_name='%q' AND type!='trigger'", sqlite3EndTable()) are read into
         // the catalog incrementally; other rows make the whole schema be read again.
-        let created_table = where_sql
-            .strip_prefix("tbl_name='")
+        let created_table = std::str::from_utf8(where_bytes)
+            .ok()
+            .and_then(|w| w.strip_prefix("tbl_name='"))
             .and_then(|rest| rest.strip_suffix("' AND type!='trigger'"))
             .filter(|q| !q.replace("''", "").contains('\''))
             .map(|q| q.replace("''", "'"));
@@ -3889,7 +3891,16 @@ pub(crate) fn step(
         inner.db_set.set_corrupt_rdonly(true);
     }
     let row = match res {
-        Ok(true) => Ok(Some(vm.result_row().iter().map(module_row_value).collect())),
+        Ok(true) => match vm.result_row().iter().map(Mem::try_to_module_value).collect::<Result<Vec<_>>>() {
+            Ok(vals) => Ok(Some(vals)),
+            Err(e) => {
+                if vm.not_halted {
+                    let mut host = MachineHost::new(inner);
+                    vm.halt(&mut host);
+                }
+                Err(e)
+            }
+        },
         Ok(false) => Ok(None),
         Err(e) => {
             if let Some(path) = std::env::var_os("SQLITERS_VDBE_ERRLOG") {
@@ -4037,7 +4048,8 @@ impl WriteHost<'_, '_> {
         // (prepare.c:392: the program of the schema table; its rows are the callback's, here
         // the catalogue the core keeps is built from the b-tree's rows of the same transaction)
         let z_sql = self.schema_select_sql(z_name, None)?;
-        self.read_schema_table(&z_sql)?;
+        let z_sql_str = String::from_utf8_lossy(&z_sql);
+        self.read_schema_table(&z_sql_str)?;
         let bt = self.ctx.inner.db_set.slot_mut(id).and_then(|s| s.btree.as_mut())
             .ok_or_else(|| SqliteError::new(ErrorCode::Internal, "attached database has no b-tree"))?;
         let (rows, raw) = crate::db_set::DbSlot::read_schema_rows(bt)?;

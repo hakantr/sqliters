@@ -209,6 +209,37 @@ pub fn sqlite3_find_index(p: &Parse, z_name: &str, z_db: Option<&str>) -> IndexI
 /// TABLE statement is parsed, additional action routines will be called to add more
 /// information to this record. At the end of the CREATE TABLE statement, the
 /// sqlite3EndTable() routine is called to complete the construction of the new table record.
+/// Byte-level `sqlite3Dequote` for raw identifier tokens containing invalid UTF-8.
+fn dequote_bytes(z: &[u8]) -> Vec<u8> {
+    if z.len() < 2 {
+        return z.to_vec();
+    }
+    let quote = z[0];
+    let close = match quote {
+        b'\'' | b'"' | b'`' => quote,
+        b'[' => b']',
+        _ => return z.to_vec(),
+    };
+    if *z.last().unwrap() != close {
+        return z.to_vec();
+    }
+    let inner = &z[1..z.len() - 1];
+    if quote == b'[' {
+        return inner.to_vec();
+    }
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        out.push(inner[i]);
+        if inner[i] == quote && i + 1 < inner.len() && inner[i + 1] == quote {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 pub fn sqlite3_start_table(
     p: &mut Parse,
     name1: &Token,
@@ -309,8 +340,15 @@ pub fn sqlite3_start_table(
             return;
         }
     }
+    let z_name_raw = if p.z_sql_raw.is_some() && !(p.db.init_busy && p.init_new_tnum == 1) {
+        let raw = dequote_bytes(p.tok_bytes(&name));
+        if std::str::from_utf8(&raw).is_err() { Some(raw) } else { None }
+    } else {
+        None
+    };
     let tab = p.new_tab(Table {
         z_name,
+        z_name_raw,
         i_p_key: -1,
         i_db,
         n_tab_ref: 1,
@@ -2190,6 +2228,13 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         if p.init_check.is_some() {
             corrupt_schema(p, row, None);
         } else {
+            if p.init_load_err.is_none() {
+                let saved = p.init_check.replace(InitCheck { m_init_flags: 0, mx_page: 0, rc: SQLITE_OK, err: None });
+                corrupt_schema(p, row, None);
+                let ck = p.init_check.take().expect("set above");
+                p.init_check = saved;
+                p.init_load_err = Some((ck.rc, ck.err));
+            }
             p.a_schema[i_db].bad.insert(row.name.to_ascii_lowercase(), "schema row without a root page");
         }
         return;
@@ -2306,10 +2351,17 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
         }
         p.init_i_db = p.db.init_i_db; // prepare.c:157 saved_iDb
     } else if row.name_null || row.sql.as_deref().is_some_and(|s| !s.is_empty()) {
-        // "argv[1]==0 || (argv[4]!=0 && argv[4][0]!=0)": corruptSchema(pData, argv, 0)
+        // "argv[1]==0 || (argv[4]!=0 && argv[4][0]!=0)": corruptSchema(pData, argv, 0) (prepare.c:172)
         if p.init_check.is_some() {
             corrupt_schema(p, row, None);
             return;
+        }
+        if p.init_load_err.is_none() {
+            let saved = p.init_check.replace(InitCheck { m_init_flags: 0, mx_page: 0, rc: SQLITE_OK, err: None });
+            corrupt_schema(p, row, None);
+            let ck = p.init_check.take().expect("set above");
+            p.init_check = saved;
+            p.init_load_err = Some((ck.rc, ck.err));
         }
         p.a_schema[i_db].bad.insert(row.name.to_ascii_lowercase(), "schema row that is not a CREATE statement");
     } else {

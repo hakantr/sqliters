@@ -797,3 +797,53 @@ Koordinatör Tur 8 yönergesindeki **Görev 8A**, **Görev 8B** ve **Görev 8C**
 
 - **Derleme & Clippy:** `cargo check -j 4 --workspace --all-targets`: 0 hata; değiştirilen tüm satırlarda **0 Clippy uyarısı**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya / `__pycache__` / `/tmp/t002*` ve bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 18 (Koordinatör Tur 9 — `malloc`/`malloc4` OOM, CLI `.sql` Paketi + `shell2`, `vtab2-5.3`, 2026-12-23)
+
+Koordinatör Tur 9 yönergesindeki **Görev 9A**, **Görev 9B** (tamamı: `misc002`, `misc004`, `misc005`, `misc006`, `misc007`, `shell2-2.100.{1,2}.dump`) ve **Görev 9C** (`vtab2` 18/18 + `phase7_vtab_json_fts5_rtree_gate` 4/4) tamamlandı; `expert1.test` kapsamı analiz edilip aşağıya yazıldı.
+
+**Bu turdaki commit'ler (`yetenek`, `fdac5a5a..315c29e8`, baz `main` = `90bc6a3b`):**
+1. `fdac5a5a` — **Görev 9A (`malloc4.test` 28/28, `malloc.test` 1222/1222, `enc3.test` 15/15):**
+   - `crates/sqliters-vdbe/src/vdbemem.rs`: `Mem::try_change_encoding` (`vdbemem.c:218`, `utf.c:308`) ve `Mem::to_utf16_native_terminated -> Result<Option<Vec<u8>>>` eklendi; UTF-16 dönüşümündeki OOM artık yutulmuyor, `membudget::take_malloc_failed()` temizlenerek `SQLITE_NOMEM` dönüyor.
+   - `crates/sqliters-core/src/lib.rs` & `crates/sqliters-tcltest/src/harness.rs`: `Statement::c_column_malloc_failed` (`vdbeapi.c:1453` `columnMallocFailure`: `p->rc = SQLITE_NOMEM`) eklendi; `column_text16_terminated` OOM'da NULL dönüp `step`/`reset`/`finalize`'da `SQLITE_NOMEM` raporluyor. Ayrıca `sqlite3_open16` (`main.c:3827-3829`) `PRAGMA encoding='UTF-16le'` SQL yürütmek (ve OOM yutmak) yerine doğrudan `Connection::set_initial_encoding(native)` ile `ENC(db)` ayarlıyor (`malloc-17.transient.{1,2}` kapanışı).
+   - **Doğrulama:** `malloc4` **28/28 PASS**, `malloc` **1222/1222 PASS**, `enc3` **15/15 PASS**, `enc` **116/116 PASS**.
+2. `a5415a90` — **Standalone `sqliters-cli` derleme düzeltmesi (`fault_sim`):**
+   - `crates/sqliters-types/src/fault.rs` (yeni), `lib.rs`, `test_diagnostics.rs`, `crates/sqliters-core/src/vdbe_host/vacuum.rs`, `crates/sqliters-cli/src/dotcmd.rs`: `sqlite3FaultSim` / `SQLITE_TESTCTRL_FAULT_INSTALL` (`fault.c:119-135`) `test-diagnostics` feature dışına çıkarılarak re-export edildi; böylece `cargo build -p sqliters-cli` bağımsız derleniyor ve `.testctrl fault_install` (`misc005.sql` testcase 3650) çalışıyor.
+3. `bb04a118` — **Görev 9B.1 (`misc002.sql` 236/0, `misc004.sql` 206/0):**
+   - `crates/sqliters-cli/src/main.rs`: `open_db()` içinde `db.register_percentile_functions()` (`func.c:3607` `SQLITE_ENABLE_PERCENTILE`) kaydedildi.
+   - **Doğrulama:** `misc002.sql` **236/0**, `misc004.sql` **206/0**, `cli_c_parity_5h` **12/12**, `cli_c_parity_5j` **76/76**, `cli_shell_parity` **4/4**, `cli_trunk_denetim` **5/5**, `r72_eqp_full` **1/1**.
+4. `05321b8e` — **Görev 9B.2 (`misc006.sql` 27/0):**
+   - `crates/sqliters-cli/src/main.rs`: C `shell.c.in:15171` (`sqlite3_config(SQLITE_CONFIG_URI, 1)`) karşılığı olarak shell'in açtığı tüm bağlantılarda (`:memory:`, geçici `""`, `--hexdb`, `--deserialize`, `appendvfs`, dosya) `ConnectionOpenOptions { uri: true, .. }` etkinleştirildi; böylece `:memory:` bağlantısı üzerinde `ATTACH 'file:/bug43?vfs=memdb'` yerleşik `memdb` VFS'i ile çalışır.
+   - **Doğrulama:** `misc006.sql` **27/0**, `memdb1.test` **62/62 PASS**, `uri.test` **122/122 PASS**.
+5. `a4f3f390` & `7f81091d` — **Görev 9B.3 (`misc005.sql` 134/0):**
+   - `a4f3f390`: `crates/sqliters-vdbe/src/vdbemem.rs` (`Mem::expand_blob`, `Mem::try_to_module_value`) & `crates/sqliters-core/src/vdbe_host.rs`: `MEM_ZERO` (`zeroblob`) gerçek tampon genişlemesi `membudget::charge(..., Kind::Heap)` ve `Vec::try_reserve_exact` üzerinden geçirildi (`vdbemem.c:309` `sqlite3VdbeMemExpandBlob`). `PRAGMA hard_heap_limit=2000000; SELECT sha1_query('SELECT zeroblob(10000000+(random()&0))');` (testcase 2800) artık temizce `out of memory` dönüyor.
+   - `7f81091d`: `crates/sqliters-cli/src/{main.rs,dotcmd.rs}`: C `shell.c.in:541-547, 3520-3545, 12424-12480, 14456` birebir port edilerek `.progress N [--limit N] [--once] [--quiet|-q] [--reset] [--timeout SEC]` ve `.progress 0` eklendi (testcase 3600/3630).
+   - **Doğrulama:** `misc005.sql` **134/0**, `zeroblob.test` **81/81 PASS**, `malloc.test` **1222/1222 PASS**, `malloc4.test` **28/28 PASS**.
+6. `3ee7355d` — **Görev 9B.5 (`shell2-2.100.{1,2}.dump`):**
+   - `crates/sqliters-codegen/src/build_tab.rs`: `sqlite3_init_callback` içinde `row.root_null` (`prepare.c:114`) ve `CREATE` ile başlamayan `sql` (`prepare.c:172`, ör. `.print INJECTED` / `SELECT 'INJECTED'`) dallarında normal yükleme yolunda da `p.init_load_err` (`corruptSchema`) kaydedildi.
+   - `crates/sqliters-core/src/lib.rs`: `prepare_program_in_session` içindeki `c_mark_schemas_loaded()` yalnızca `!c_prepare_failed || c_schema_loaded` olduğunda çağrılıyor (`prepare.c:432-445, 513-520`); böylece bozuk `-readonly` şema üzerindeki bir sözdizimi hatası sonrası `c_loaded` yanlışlıkla `true` işaretlenmiyor.
+   - **Doğrulama:** `shell2-2.100.1.dump` & `2.100.2.dump` **PASS** (`shell2.test` 43/45; kalan 2 alt test `shell2-4.4`/`4.5` yalnızca `sqliters-cli` varsayılan derlemesinde `fts3` feature'ının kapalı olmasından kaynaklanır), `corrupt.test` **12287/12287 PASS**, `corrupt2.test` **30/30 PASS**, `schema5.test` **7/7 PASS**.
+7. `e00cf4e2` & `d75235c6` — **Görev 9B.4 (`misc007.sql` 53/0 + `misc003`/`misc004` regresyon koruması):**
+   - `e00cf4e2`: `crates/sqliters-btree/src/btcursor.rs`: `bc_trip_parked` (`btree.c:4510-4536` `sqlite3BtreeTripAllCursors`) artık `write_only == true` iken `BTCF_WRITE_FLAG` taşıyan park edilmiş yazma imleçlerini de `CURSOR_FAULT` (`SQLITE_ABORT_ROLLBACK`) durumuna geçiriyor (`tryeval()` içindeki bozuk `DELETE` rollback'i dış `DELETE`'i `abort due to ROLLBACK` ile sonlandırıyor).
+   - `d75235c6`: `crates/sqliters-btree/src/lib.rs` (`rollback_to_subsavepoint`, `btree.c:4678-4680` `saveAllCursors(pBt, 0, 0)`) ve `crates/sqliters-core/src/lib.rs` (`vdbeaux.c:3328-3352` `sqlite3VdbeCloseStatement`): şema değiştirmeyen bir iç deyim geri alımı (`SQLITE_LOCKED` gibi) dış yazma imleçlerini `SQLITE_ABORT_ROLLBACK` ile düşürmek yerine konumlarını saklar.
+   - **Doğrulama:** `tools/c-ref/run-sql.sh rs tur9-clean`: **`misc001..misc007.sql` tümü 0 hata (`misc001` 42/0, `misc002` 236/0, `misc003` 123/0, `misc004` 206/0, `misc005` 134/0, `misc006` 27/0, `misc007` 53/0; toplam 29/31 `.sql` `ok`)**, `savepoint.test` **139/139 PASS**, `savepoint2.test` **181/181 PASS**.
+8. `315c29e8` — **Görev 9C (`vtab2.test` 18/18 PASS + `phase7_vtab_json_fts5_rtree_gate` 4/4 PASS):**
+   - `crates/sqliters-codegen/src/{sqliteint.rs,build_tab.rs,ddl.rs,vtab.rs,lib.rs}`, `crates/sqliters-vdbe/src/vdbe.rs`, `crates/sqliters-core/src/{vdbe_host.rs,schema.rs}`: `Table::z_name_raw`, `dequote_bytes`, `sqlite3_nested_parse` ham bayt koruması, `OP_ParseSchema` `Option<&[u8]>` (`prepare_parse_schema_select_bytes`) ve `OP_String8` ham bayt yüklemesi eklendi; `Schema::load_for_parse_schema` yinelenen `CreateVirtualTable` adlarını `build.c:1399` gibi `malformed database schema (...) - table ... already exists` ile reddediyor.
+   - `tests/phase7_vtab_json_fts5_rtree_gate.rs:682`: `vtab2` beklenen alt test sayısı `15` -> `18` güncellendi.
+   - **Doğrulama:** `vtab2.test` **18/18 PASS**, `vtab1` **222/222**, `vtab3` **24/24**, `badutf` **36/36**, `badutf2` **49/49**, `tkt-3fe897352e` **4/4**, `phase7_vtab_json_fts5_rtree_gate` **4/4 PASS**.
+
+## 1. `sqlite/ext/expert/expert1.test` Kapsam Analizi (Tur 10 İçin)
+
+- **Kaynak büyüklüğü:** `sqlite3expert.c` **2296 satır**, `sqlite3expert.h` **168 satır**, `test_expert.c` **212 satır**, `expert1.test` **827 satır** (toplam 3746 satır) -> tek başına tam bir tur işi.
+- **Mimari gereksinimler:**
+  1. `crates/sqliters-core/src/misc_ext/expert.rs` (veya `crates/sqliters-ext/src/expert.rs`): `sqlite3_expert_new`, `sqlite3_expert_config(EXPERT_CONFIG_SAMPLE)`, `sqlite3_expert_sql`, `sqlite3_expert_analyze`, `sqlite3_expert_count`, `sqlite3_expert_report(SQL|INDEXES|PLAN|CANDIDATES)`, `sqlite3_expert_destroy`.
+  2. İç mekanizma: Kullanıcı veritabanının şemasını iki bellek içi bağlantı (`dbm` aday toplayıcı + `dbv` sanal tablo proxy'si) üzerine kopyalar; `sqlite_expert_table` sanal tablosunun `xBestIndex` geri çağrısıyla sorguların kullandığı `WHERE`/`ORDER BY` kısıtlarından aday indeks listesi çıkarır, `sqlite_stat1` istatistiği (örnekleme oranıyla) üretir ve `EXPLAIN QUERY PLAN` çıktısını karşılaştırır.
+  3. Test ve CLI bağlantısı: `crates/sqliters-tcltest` içine `sqlite3_expert_new` + nesne alt komutları (`sql`, `analyze`, `count`, `report`, `destroy`, `test_expert.c:45-212`); isteğe bağlı olarak `crates/sqliters-cli/src/dotcmd.rs:4731` `.expert` komutu.
+
+## 2. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme:** `cargo check -j 4 --workspace --all-targets`: 0 hata, değiştirilen tüm dosyalarda 0 uyarı; `sqliters`, `tclsuite`, `testfixture` ikilileri güncel.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; `testdir/` ve geçici `/tmp/sq9b*` temizlendi; bu oturuma ait arka plan süreci yok.

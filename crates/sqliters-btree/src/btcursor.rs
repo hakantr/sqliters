@@ -495,18 +495,22 @@ impl BtShared {
         Ok(())
     }
 
-    /// `sqlite3BtreeTripAllCursors(pBtree, errCode, writeOnly)` for the cursors of suspended
-    /// statements (they are all read cursors): with `write_only` a positioned cursor saves
-    /// its position, otherwise the cursor goes to `CURSOR_FAULT` with `errCode`; either way
-    /// it gives its pages back (`btreeReleaseAllCursorPages`).
+    /// `sqlite3BtreeTripAllCursors(pBtree, errCode, writeOnly)` (`btree.c:4510-4536`) for parked
+    /// cursors (both suspended read cursors and cursors parked across nested SQL calls such as
+    /// `tryeval()`): when `write_only` is set and the cursor is read-only (`BTCF_WRITE_FLAG == 0`),
+    /// save its position; otherwise fault it with `CURSOR_FAULT` and `err_code`. Either way
+    /// release its page references (`btreeReleaseAllCursorPages`).
     pub(crate) fn bc_trip_parked(&mut self, err_code: i32, write_only: bool) {
         for i in 0..self.bcs.len() {
             if !self.bcs[i].in_use {
                 continue;
             }
             let mut c = std::mem::replace(&mut self.bcs[i].cur, Box::new(BtCursor::detached()));
-            let mut faulted = !write_only;
-            if write_only && (c.e_state == CURSOR_VALID || c.e_state == CURSOR_SKIPNEXT) && self.bc_save_cursor_position(&mut c).is_err() {
+            let mut faulted = !write_only || (c.cur_flags & BTCF_WRITE_FLAG) != 0;
+            if !faulted
+                && (c.e_state == CURSOR_VALID || c.e_state == CURSOR_SKIPNEXT)
+                && self.bc_save_cursor_position(&mut c).is_err()
+            {
                 faulted = true;
             }
             if faulted {

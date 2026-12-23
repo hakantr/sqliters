@@ -1700,6 +1700,10 @@ impl BtShared {
     /// sqlite3BtreeSavepoint(SAVEPOINT_ROLLBACK): restore page images, then
     /// recreate page 1 if the restored database was initially empty.
     pub fn rollback_to_subsavepoint(&mut self, index: usize) -> Result<()> {
+        // btree.c:4678-4680 (`sqlite3BtreeSavepoint`): saveAllCursors(pBt, 0, 0) before rolling
+        // back the pager savepoint so concurrent cursors survive with saved positions.
+        self.save_all_cursors(None, None)?;
+        self.bc_save_parked(None)?;
         self.init_pages.clear();
         self.pager.rollback_to_subsavepoint(index)?;
         self.pager.initialize_empty_btree_after_savepoint()
