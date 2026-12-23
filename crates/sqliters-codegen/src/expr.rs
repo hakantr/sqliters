@@ -669,6 +669,41 @@ pub fn sqlite3_expr_function(p: &mut Parse, list: ExprListId, token: &Token, e_d
     e
 }
 
+/// `sqlite3ExprAddOrderedsetFunction(pParse, pFuncname, isDistinct, pOrig, pOrderby)`
+/// (`parse.y:1270-1304`, `SQLITE_ENABLE_ORDERED_SET_AGGREGATES`):
+/// syntactic sugar rewriting `fn(args) WITHIN GROUP (ORDER BY y)` into `fn(y, args)`
+/// when the target function carries `SQLITE_SELFORDER1`.
+#[cfg(feature = "ordered-set-aggregates")]
+pub fn sqlite3_expr_add_orderedset_function(
+    p: &mut Parse,
+    funcname: &Token,
+    is_distinct: i32,
+    orig: ExprListId,
+    order_by: ExprId,
+) -> ExprId {
+    let mut list = sqlite3_expr_list_append(p, ExprListId::NULL, order_by);
+    if orig.nn() {
+        let n = p.l(orig).a.len();
+        for i in 0..n {
+            let item_expr = p.l(orig).a[i].p_expr;
+            list = sqlite3_expr_list_append(p, list, item_expr);
+        }
+    }
+    let e = sqlite3_expr_function(p, list, funcname, 0);
+    if p.n_err == 0 {
+        let name = p.e(e).tok().to_owned();
+        let def = crate::callback::sqlite3_find_function(p, &name, -2, 0);
+        if def.is_none_or(|d| (d.func_flags & SQLITE_SELFORDER1 as u32) == 0) {
+            let msg = pfmsg("%s() is not an ordered-set aggregate", pf![p.e(e).tok()]);
+            p.error_msg_expr(msg, e);
+        } else if is_distinct == SF_Distinct as i32 {
+            let msg = pfmsg("DISTINCT not allowed on ordered-set aggregate %s()", pf![p.tok_str(funcname)]);
+            p.error_msg_tok(msg, funcname);
+        }
+    }
+    e
+}
+
 /// `sqlite3ExprOrderByAggregateError(pParse, p)`
 pub fn sqlite3_expr_order_by_aggregate_error(p: &mut Parse, e: ExprId) {
     let msg = pfmsg("ORDER BY may not be used with non-aggregate %s()", pf![p.e(e).tok()]);

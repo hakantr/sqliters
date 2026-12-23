@@ -4054,6 +4054,30 @@ impl<'a> Parser<'a> {
                             FunctionArgs::Ordered { exprs, order_by }
                         }
                     };
+                    #[cfg(feature = "ordered-set-aggregates")]
+                    let (args, distinct) = {
+                        let mut args = args;
+                        let mut distinct = distinct;
+                        if matches!(args, FunctionArgs::Exprs(_))
+                            && self.peek().kind == TokenKind::Id
+                            && self.peek().text.eq_ignore_ascii_case("WITHIN")
+                            && self.peek_n(1).kind == TokenKind::Group
+                        {
+                            self.advance();
+                            self.expect(TokenKind::Group)?;
+                            self.expect(TokenKind::Lp)?;
+                            self.expect(TokenKind::Order)?;
+                            self.expect(TokenKind::By)?;
+                            let order_expr = self.parse_expr()?;
+                            self.expect(TokenKind::Rp)?;
+                            if let FunctionArgs::Exprs(mut exprs) = args {
+                                exprs.insert(0, order_expr);
+                                args = FunctionArgs::Exprs(exprs);
+                            }
+                            distinct = false;
+                        }
+                        (args, distinct)
+                    };
                     let filter = if self.eat(TokenKind::Filter) {
                         self.expect(TokenKind::Lp)?;
                         self.expect(TokenKind::Where)?;

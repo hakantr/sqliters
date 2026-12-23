@@ -30,6 +30,10 @@ pub mod insert;
 pub mod mainapi;
 pub mod merge;
 pub mod parse;
+#[cfg(not(feature = "ordered-set-aggregates"))]
+pub mod parse_tables;
+#[cfg(feature = "ordered-set-aggregates")]
+#[path = "parse_tables_osa.rs"]
 pub mod parse_tables;
 pub mod pragma;
 pub mod alter_cons;

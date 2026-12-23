@@ -97,106 +97,109 @@ pub const TK_EXCLUDE: u8 = 92;
 pub const TK_GROUPS: u8 = 93;
 pub const TK_OTHERS: u8 = 94;
 pub const TK_TIES: u8 = 95;
-pub const TK_GENERATED: u8 = 96;
-pub const TK_ALWAYS: u8 = 97;
-pub const TK_MATERIALIZED: u8 = 98;
-pub const TK_REINDEX: u8 = 99;
-pub const TK_RENAME: u8 = 100;
-pub const TK_CTIME_KW: u8 = 101;
-pub const TK_ANY: u8 = 102;
-pub const TK_BITAND: u8 = 103;
-pub const TK_BITOR: u8 = 104;
-pub const TK_LSHIFT: u8 = 105;
-pub const TK_RSHIFT: u8 = 106;
-pub const TK_PLUS: u8 = 107;
-pub const TK_MINUS: u8 = 108;
-pub const TK_STAR: u8 = 109;
-pub const TK_SLASH: u8 = 110;
-pub const TK_REM: u8 = 111;
-pub const TK_CONCAT: u8 = 112;
-pub const TK_PTR: u8 = 113;
-pub const TK_COLLATE: u8 = 114;
-pub const TK_BITNOT: u8 = 115;
-pub const TK_ON: u8 = 116;
-pub const TK_INDEXED: u8 = 117;
-pub const TK_STRING: u8 = 118;
-pub const TK_JOIN_KW: u8 = 119;
-pub const TK_CONSTRAINT: u8 = 120;
-pub const TK_DEFAULT: u8 = 121;
-pub const TK_NULL: u8 = 122;
-pub const TK_PRIMARY: u8 = 123;
-pub const TK_UNIQUE: u8 = 124;
-pub const TK_CHECK: u8 = 125;
-pub const TK_REFERENCES: u8 = 126;
-pub const TK_AUTOINCR: u8 = 127;
-pub const TK_INSERT: u8 = 128;
-pub const TK_DELETE: u8 = 129;
-pub const TK_UPDATE: u8 = 130;
-pub const TK_SET: u8 = 131;
-pub const TK_DEFERRABLE: u8 = 132;
-pub const TK_FOREIGN: u8 = 133;
-pub const TK_DROP: u8 = 134;
-pub const TK_UNION: u8 = 135;
-pub const TK_ALL: u8 = 136;
-pub const TK_EXCEPT: u8 = 137;
-pub const TK_INTERSECT: u8 = 138;
-pub const TK_SELECT: u8 = 139;
-pub const TK_VALUES: u8 = 140;
-pub const TK_DISTINCT: u8 = 141;
-pub const TK_DOT: u8 = 142;
-pub const TK_FROM: u8 = 143;
-pub const TK_JOIN: u8 = 144;
-pub const TK_USING: u8 = 145;
-pub const TK_ORDER: u8 = 146;
-pub const TK_GROUP: u8 = 147;
-pub const TK_HAVING: u8 = 148;
-pub const TK_LIMIT: u8 = 149;
-pub const TK_WHERE: u8 = 150;
-pub const TK_RETURNING: u8 = 151;
-pub const TK_INTO: u8 = 152;
-pub const TK_NOTHING: u8 = 153;
-pub const TK_FLOAT: u8 = 154;
-pub const TK_BLOB: u8 = 155;
-pub const TK_INTEGER: u8 = 156;
-pub const TK_VARIABLE: u8 = 157;
-pub const TK_CASE: u8 = 158;
-pub const TK_WHEN: u8 = 159;
-pub const TK_THEN: u8 = 160;
-pub const TK_ELSE: u8 = 161;
-pub const TK_INDEX: u8 = 162;
-pub const TK_ALTER: u8 = 163;
-pub const TK_ADD: u8 = 164;
-pub const TK_WINDOW: u8 = 165;
-pub const TK_OVER: u8 = 166;
-pub const TK_FILTER: u8 = 167;
-pub const TK_COLUMN: u8 = 168;
-pub const TK_AGG_FUNCTION: u8 = 169;
-pub const TK_AGG_COLUMN: u8 = 170;
-pub const TK_TRUEFALSE: u8 = 171;
-pub const TK_FUNCTION: u8 = 172;
-pub const TK_UPLUS: u8 = 173;
-pub const TK_UMINUS: u8 = 174;
-pub const TK_TRUTH: u8 = 175;
-pub const TK_REGISTER: u8 = 176;
-pub const TK_VECTOR: u8 = 177;
-pub const TK_SELECT_COLUMN: u8 = 178;
-pub const TK_IF_NULL_ROW: u8 = 179;
-pub const TK_ASTERISK: u8 = 180;
-pub const TK_SPAN: u8 = 181;
-pub const TK_ERROR: u8 = 182;
-pub const TK_QNUMBER: u8 = 183;
-pub const TK_SPACE: u8 = 184;
-pub const TK_COMMENT: u8 = 185;
-pub const TK_ILLEGAL: u8 = 186;
+#[cfg(feature = "ordered-set-aggregates")]
+pub const TK_WITHIN: u8 = 96;
+const OSA_SHIFT: u8 = cfg!(feature = "ordered-set-aggregates") as u8;
+pub const TK_GENERATED: u8 = 96 + OSA_SHIFT;
+pub const TK_ALWAYS: u8 = 97 + OSA_SHIFT;
+pub const TK_MATERIALIZED: u8 = 98 + OSA_SHIFT;
+pub const TK_REINDEX: u8 = 99 + OSA_SHIFT;
+pub const TK_RENAME: u8 = 100 + OSA_SHIFT;
+pub const TK_CTIME_KW: u8 = 101 + OSA_SHIFT;
+pub const TK_ANY: u8 = 102 + OSA_SHIFT;
+pub const TK_BITAND: u8 = 103 + OSA_SHIFT;
+pub const TK_BITOR: u8 = 104 + OSA_SHIFT;
+pub const TK_LSHIFT: u8 = 105 + OSA_SHIFT;
+pub const TK_RSHIFT: u8 = 106 + OSA_SHIFT;
+pub const TK_PLUS: u8 = 107 + OSA_SHIFT;
+pub const TK_MINUS: u8 = 108 + OSA_SHIFT;
+pub const TK_STAR: u8 = 109 + OSA_SHIFT;
+pub const TK_SLASH: u8 = 110 + OSA_SHIFT;
+pub const TK_REM: u8 = 111 + OSA_SHIFT;
+pub const TK_CONCAT: u8 = 112 + OSA_SHIFT;
+pub const TK_PTR: u8 = 113 + OSA_SHIFT;
+pub const TK_COLLATE: u8 = 114 + OSA_SHIFT;
+pub const TK_BITNOT: u8 = 115 + OSA_SHIFT;
+pub const TK_ON: u8 = 116 + OSA_SHIFT;
+pub const TK_INDEXED: u8 = 117 + OSA_SHIFT;
+pub const TK_STRING: u8 = 118 + OSA_SHIFT;
+pub const TK_JOIN_KW: u8 = 119 + OSA_SHIFT;
+pub const TK_CONSTRAINT: u8 = 120 + OSA_SHIFT;
+pub const TK_DEFAULT: u8 = 121 + OSA_SHIFT;
+pub const TK_NULL: u8 = 122 + OSA_SHIFT;
+pub const TK_PRIMARY: u8 = 123 + OSA_SHIFT;
+pub const TK_UNIQUE: u8 = 124 + OSA_SHIFT;
+pub const TK_CHECK: u8 = 125 + OSA_SHIFT;
+pub const TK_REFERENCES: u8 = 126 + OSA_SHIFT;
+pub const TK_AUTOINCR: u8 = 127 + OSA_SHIFT;
+pub const TK_INSERT: u8 = 128 + OSA_SHIFT;
+pub const TK_DELETE: u8 = 129 + OSA_SHIFT;
+pub const TK_UPDATE: u8 = 130 + OSA_SHIFT;
+pub const TK_SET: u8 = 131 + OSA_SHIFT;
+pub const TK_DEFERRABLE: u8 = 132 + OSA_SHIFT;
+pub const TK_FOREIGN: u8 = 133 + OSA_SHIFT;
+pub const TK_DROP: u8 = 134 + OSA_SHIFT;
+pub const TK_UNION: u8 = 135 + OSA_SHIFT;
+pub const TK_ALL: u8 = 136 + OSA_SHIFT;
+pub const TK_EXCEPT: u8 = 137 + OSA_SHIFT;
+pub const TK_INTERSECT: u8 = 138 + OSA_SHIFT;
+pub const TK_SELECT: u8 = 139 + OSA_SHIFT;
+pub const TK_VALUES: u8 = 140 + OSA_SHIFT;
+pub const TK_DISTINCT: u8 = 141 + OSA_SHIFT;
+pub const TK_DOT: u8 = 142 + OSA_SHIFT;
+pub const TK_FROM: u8 = 143 + OSA_SHIFT;
+pub const TK_JOIN: u8 = 144 + OSA_SHIFT;
+pub const TK_USING: u8 = 145 + OSA_SHIFT;
+pub const TK_ORDER: u8 = 146 + OSA_SHIFT;
+pub const TK_GROUP: u8 = 147 + OSA_SHIFT;
+pub const TK_HAVING: u8 = 148 + OSA_SHIFT;
+pub const TK_LIMIT: u8 = 149 + OSA_SHIFT;
+pub const TK_WHERE: u8 = 150 + OSA_SHIFT;
+pub const TK_RETURNING: u8 = 151 + OSA_SHIFT;
+pub const TK_INTO: u8 = 152 + OSA_SHIFT;
+pub const TK_NOTHING: u8 = 153 + OSA_SHIFT;
+pub const TK_FLOAT: u8 = 154 + OSA_SHIFT;
+pub const TK_BLOB: u8 = 155 + OSA_SHIFT;
+pub const TK_INTEGER: u8 = 156 + OSA_SHIFT;
+pub const TK_VARIABLE: u8 = 157 + OSA_SHIFT;
+pub const TK_CASE: u8 = 158 + OSA_SHIFT;
+pub const TK_WHEN: u8 = 159 + OSA_SHIFT;
+pub const TK_THEN: u8 = 160 + OSA_SHIFT;
+pub const TK_ELSE: u8 = 161 + OSA_SHIFT;
+pub const TK_INDEX: u8 = 162 + OSA_SHIFT;
+pub const TK_ALTER: u8 = 163 + OSA_SHIFT;
+pub const TK_ADD: u8 = 164 + OSA_SHIFT;
+pub const TK_WINDOW: u8 = 165 + OSA_SHIFT;
+pub const TK_OVER: u8 = 166 + OSA_SHIFT;
+pub const TK_FILTER: u8 = 167 + OSA_SHIFT;
+pub const TK_COLUMN: u8 = 168 + OSA_SHIFT;
+pub const TK_AGG_FUNCTION: u8 = 169 + OSA_SHIFT;
+pub const TK_AGG_COLUMN: u8 = 170 + OSA_SHIFT;
+pub const TK_TRUEFALSE: u8 = 171 + OSA_SHIFT;
+pub const TK_FUNCTION: u8 = 172 + OSA_SHIFT;
+pub const TK_UPLUS: u8 = 173 + OSA_SHIFT;
+pub const TK_UMINUS: u8 = 174 + OSA_SHIFT;
+pub const TK_TRUTH: u8 = 175 + OSA_SHIFT;
+pub const TK_REGISTER: u8 = 176 + OSA_SHIFT;
+pub const TK_VECTOR: u8 = 177 + OSA_SHIFT;
+pub const TK_SELECT_COLUMN: u8 = 178 + OSA_SHIFT;
+pub const TK_IF_NULL_ROW: u8 = 179 + OSA_SHIFT;
+pub const TK_ASTERISK: u8 = 180 + OSA_SHIFT;
+pub const TK_SPAN: u8 = 181 + OSA_SHIFT;
+pub const TK_ERROR: u8 = 182 + OSA_SHIFT;
+pub const TK_QNUMBER: u8 = 183 + OSA_SHIFT;
+pub const TK_SPACE: u8 = 184 + OSA_SHIFT;
+pub const TK_COMMENT: u8 = 185 + OSA_SHIFT;
+pub const TK_ILLEGAL: u8 = 186 + OSA_SHIFT;
 /// Synthetic AST-only token for window aggregate subtype preservation (parse.y:2155, trunk 68e3758).
 /// Placed after `TK_ILLEGAL` so Lemon parser table terminal IDs remain unchanged.
-pub const TK_SUBTYPE: u8 = 187;
+pub const TK_SUBTYPE: u8 = 187 + OSA_SHIFT;
 
 /// Number of token codes that are terminals of the grammar (`YYNTOKEN`).
-pub const YYNTOKEN: usize = 187;
+pub const YYNTOKEN: usize = 187 + OSA_SHIFT as usize;
 
 /// The SQL keywords (upper case, sorted) and their token codes (`keywordCode()`).
-pub static KEYWORDS: [(&str, u8); 147] = [
+pub static KEYWORDS: &[(&str, u8)] = &[
     ("ABORT", TK_ABORT),
     ("ACTION", TK_ACTION),
     ("ADD", TK_ADD),
@@ -343,11 +346,13 @@ pub static KEYWORDS: [(&str, u8); 147] = [
     ("WHERE", TK_WHERE),
     ("WINDOW", TK_WINDOW),
     ("WITH", TK_WITH),
+    #[cfg(feature = "ordered-set-aggregates")]
+    ("WITHIN", TK_WITHIN),
     ("WITHOUT", TK_WITHOUT),
 ];
 
 /// `yyTokenName[]`: names of the terminals and non-terminals of the grammar.
-pub static YY_TOKEN_NAME: [&str; 322] = [
+pub static YY_TOKEN_NAME: &[&str] = &[
     "$",
     "SEMI",
     "EXPLAIN",
@@ -444,6 +449,8 @@ pub static YY_TOKEN_NAME: [&str; 322] = [
     "GROUPS",
     "OTHERS",
     "TIES",
+    #[cfg(feature = "ordered-set-aggregates")]
+    "WITHIN",
     "GENERATED",
     "ALWAYS",
     "MATERIALIZED",

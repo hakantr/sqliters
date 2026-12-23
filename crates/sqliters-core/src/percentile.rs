@@ -183,7 +183,7 @@ pub(crate) fn register(functions: &mut crate::FunctionRegistry) {
         functions.register_window_aggregate(
             name,
             Some(arity),
-            FunctionFlags::INNOCUOUS,
+            FunctionFlags::INNOCUOUS | FunctionFlags::SELF_ORDER1,
             true,
             true,
             move || {
@@ -201,5 +201,55 @@ pub(crate) fn register(functions: &mut crate::FunctionRegistry) {
     }
     for name in ["median", "percentile", "percentile_cont", "percentile_disc"] {
         functions.mark_builtin_tier(name);
+    }
+}
+
+#[cfg(all(test, feature = "ordered-set-aggregates"))]
+mod tests {
+    use crate::Connection;
+    use sqliters_types::Value;
+
+    #[test]
+    fn ordered_set_aggregates_within_group_and_errors() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.register_percentile_functions().expect("register percentile");
+        conn.execute_batch(
+            "CREATE TABLE t1(x);
+             INSERT INTO t1 VALUES(1),(4),(6),(7),(8),(9),(11),(11),(11);",
+        )
+        .expect("schema");
+
+        let res = conn
+            .query(
+                "SELECT percentile(50) WITHIN GROUP (ORDER BY x),
+                        percentile_cont(0.5) WITHIN GROUP (ORDER BY x),
+                        percentile_disc(0.5) WITHIN GROUP (ORDER BY x),
+                        median() WITHIN GROUP (ORDER BY x)
+                 FROM t1",
+                &[],
+            )
+            .expect("within group query");
+        assert_eq!(res.rows[0][0], Value::Real(8.0));
+        assert_eq!(res.rows[0][1], Value::Real(8.0));
+        assert_eq!(res.rows[0][2], Value::Real(8.0));
+        assert_eq!(res.rows[0][3], Value::Real(8.0));
+
+        // Non-ordered-set aggregate rejected (parse.y:1295)
+        let err = conn
+            .query("SELECT sum(50) WITHIN GROUP (ORDER BY x) FROM t1", &[])
+            .expect_err("sum is not ordered-set");
+        assert_eq!(err.message, "sum() is not an ordered-set aggregate");
+
+        // DISTINCT rejected on ordered-set aggregate (parse.y:1297)
+        let err = conn
+            .query("SELECT percentile(DISTINCT 50) WITHIN GROUP (ORDER BY x) FROM t1", &[])
+            .expect_err("distinct disallowed");
+        assert_eq!(err.message, "DISTINCT not allowed on ordered-set aggregate percentile()");
+
+        // compile_options reports ENABLE_ORDERED_SET_AGGREGATES
+        let opt = conn
+            .query("SELECT sqlite_compileoption_used('ENABLE_ORDERED_SET_AGGREGATES')", &[])
+            .expect("compileoption");
+        assert_eq!(opt.rows[0][0], Value::Integer(1));
     }
 }

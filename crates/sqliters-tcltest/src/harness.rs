@@ -799,7 +799,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("null_trim", false),
     ("offset_sql_func", false),
     ("or_opt", true),
-    ("ordered_set_aggregates", false),
+    ("ordered_set_aggregates", cfg!(feature = "ordered-set-aggregates")),
     ("ordered_set_funcs", false),
     ("oversize_cell_check", false),
     ("pagecache_overflow_stats", true),

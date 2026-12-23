@@ -1890,7 +1890,20 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
                 r2 = sqlite3_expr_code_temp(p, right, &mut reg_free2);
                 addr_is_null = 0;
             }
-            p.v.add_op3(op, r2, r1, target);
+            let opcode = match op {
+                TK_BITAND => OP_BitAnd,
+                TK_BITOR => OP_BitOr,
+                TK_LSHIFT => OP_ShiftLeft,
+                TK_RSHIFT => OP_ShiftRight,
+                TK_PLUS => OP_Add,
+                TK_MINUS => OP_Subtract,
+                TK_STAR => OP_Multiply,
+                TK_SLASH => OP_Divide,
+                TK_REM => OP_Remainder,
+                TK_CONCAT => OP_Concat,
+                _ => unreachable!(),
+            };
+            p.v.add_op3(opcode, r2, r1, target);
             if addr_is_null != 0 {
                 let a = p.v.current_addr() + 2;
                 p.v.add_op2(OP_Goto, 0, a);
@@ -1928,7 +1941,8 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
         TK_BITNOT | TK_NOT => {
             let left = p.e(e).p_left;
             let r1 = sqlite3_expr_code_temp(p, left, &mut reg_free1);
-            p.v.add_op2(op, r1, in_reg);
+            let opcode = if op == TK_BITNOT { OP_BitNot } else { OP_Not };
+            p.v.add_op2(opcode, r1, in_reg);
             sqlite3_release_temp_reg(p, reg_free1);
             sqlite3_release_temp_reg(p, reg_free2);
             in_reg

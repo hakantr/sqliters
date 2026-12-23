@@ -379,6 +379,8 @@ impl FunctionFlags {
     pub const INNOCUOUS: Self = Self(0x0020_0000);
     /// Function is permitted to set result subtypes via `sqlite3_result_subtype` (`SQLITE_RESULT_SUBTYPE`).
     pub const RESULT_SUBTYPE: Self = Self(0x0100_0000);
+    /// Aggregate orders its first argument internally and accepts `WITHIN GROUP (ORDER BY ...)` (`SQLITE_SELFORDER1`).
+    pub const SELF_ORDER1: Self = Self(0x0200_0000);
 
     #[inline]
     pub const fn contains(self, flag: Self) -> bool {

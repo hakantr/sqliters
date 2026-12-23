@@ -15,6 +15,8 @@ test-diagnostics = ["sqliters-vdbe/test-diagnostics", "sqliters-types/test-diagn
 sandbox-function = ["sqliters-types/sandbox-function"]
 # SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION (func.c/resolve.c/expr.c, off by default)
 unknown-sql-function = ["sqliters-types/unknown-sql-function"]
+# SQLITE_ENABLE_ORDERED_SET_AGGREGATES (parse.y WITHIN GROUP, off by default)
+ordered-set-aggregates = ["sqliters-types/ordered-set-aggregates"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

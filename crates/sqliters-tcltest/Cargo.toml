@@ -14,6 +14,8 @@ workspace = true
 sandbox-function = ["sqliters-core/sandbox-function", "sqliters-types/sandbox-function"]
 # SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION (off by default)
 unknown-sql-function = ["sqliters-core/unknown-sql-function", "sqliters-types/unknown-sql-function"]
+# SQLITE_ENABLE_ORDERED_SET_AGGREGATES (off by default)
+ordered-set-aggregates = ["sqliters-core/ordered-set-aggregates", "sqliters-types/ordered-set-aggregates"]
 
 [[bin]]
 name = "testfixture"

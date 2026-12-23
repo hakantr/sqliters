@@ -39,6 +39,8 @@ session = ["preupdate-hook"]
 sandbox-function = []
 # SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION (func.c/resolve.c/expr.c, off by default)
 unknown-sql-function = []
+# SQLITE_ENABLE_ORDERED_SET_AGGREGATES (parse.y WITHIN GROUP, off by default)
+ordered-set-aggregates = []
 
 [lints]
 workspace = true
