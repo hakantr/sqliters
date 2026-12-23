@@ -1774,11 +1774,18 @@ impl VdbeHost for WriteHost<'_, '_> {
         self.meta_and_generation(i_db)
     }
 
-    fn open_vtab_stmt_savepoint(&mut self) -> Result<()> {
-        if let Some(sp_slot) = self.ctx.stmt_tx.stmt_sp_slot
+    fn open_vtab_stmt_savepoint(&mut self, i_db: usize, run_vtab_sp: bool) -> Result<()> {
+        // vdbe.c:4367-4369: flush virtual tables (xSavepoint) strictly BEFORE opening the
+        // statement b-tree savepoint (`sqlite3BtreeBeginStmt`) so flushed pending rows survive
+        // a statement rollback.
+        if run_vtab_sp
+            && let Some(sp_slot) = self.ctx.stmt_tx.stmt_sp_slot
             && self.ctx.inner.db_set.vtab_registry().has_any_in_tx()
         {
             crate::vtab_calls::vtab_savepoint_before_stmt(self.ctx, sp_slot)?;
+        }
+        if self.ctx.stmt_tx.stmt_sp_slot.is_some() {
+            self.ctx.ensure_write_db(DatabaseId(i_db), false)?;
         }
         Ok(())
     }
@@ -1812,7 +1819,13 @@ impl VdbeHost for WriteHost<'_, '_> {
                 self.ctx.inner.busy_policy.retry_btree(bt, |b| b.begin_exclusive())?;
             }
         }
-        self.ctx.ensure_write_db(DatabaseId(i_db), false)?;
+        // Start the write transaction WITHOUT opening the statement savepoint yet;
+        // `open_vtab_stmt_savepoint` opens `sqlite3BtreeBeginStmt` after `sqlite3VtabSavepoint`
+        // (vdbe.c:4367-4369).
+        let saved_sp = self.ctx.stmt_tx.stmt_sp_slot.take();
+        let res = self.ctx.ensure_write_db(DatabaseId(i_db), false);
+        self.ctx.stmt_tx.stmt_sp_slot = saved_sp;
+        res?;
         self.meta_and_generation(i_db)
     }
 

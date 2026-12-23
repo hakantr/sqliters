@@ -666,9 +666,10 @@ pub trait VdbeHost {
     /// `OP_Transaction`'s cookie check failed: "if( db->aDb[pOp->p1].pSchema->schema_cookie!=iMeta ){
     /// sqlite3ResetOneSchema(db, pOp->p1); }" (vdbe.c, before `p->expired = 1; rc = SQLITE_SCHEMA`).
     fn schema_mismatch(&mut self, _i_db: usize, _i_meta: u32) {}
-    /// `OP_Transaction` (vdbe.c:4427): opens the statement savepoint on virtual tables after the
-    /// schema cookie check succeeds.
-    fn open_vtab_stmt_savepoint(&mut self) -> Result<()> {
+    /// `OP_Transaction` (vdbe.c:4367-4369): runs `sqlite3VtabSavepoint(SAVEPOINT_BEGIN)` once
+    /// (when `run_vtab_sp` is true) and then opens the b-tree statement savepoint
+    /// (`sqlite3BtreeBeginStmt`) on `i_db`, strictly after the schema cookie check.
+    fn open_vtab_stmt_savepoint(&mut self, _i_db: usize, _run_vtab_sp: bool) -> Result<()> {
         Ok(())
     }
     /// `OP_JournalMode` with `p3 == -1` (`PAGER_JOURNALMODE_QUERY`): current journal mode name.
@@ -5709,10 +5710,12 @@ impl Vdbe {
                         self.schema_mismatch = true;
                         return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
                     }
-                    // vdbe.c:4427: open virtual table statement savepoint AFTER schema cookie check.
-                    if op.p2 != 0 && self.prog.uses_stmt_journal && !self.vtab_stmt_sp_opened {
+                    // vdbe.c:4367-4369: run sqlite3VtabSavepoint(SAVEPOINT_BEGIN) before
+                    // sqlite3BtreeBeginStmt on i_db, after the schema cookie check succeeds.
+                    if op.p2 != 0 && self.prog.uses_stmt_journal {
+                        let first = !self.vtab_stmt_sp_opened;
                         self.vtab_stmt_sp_opened = true;
-                        host.open_vtab_stmt_savepoint()?;
+                        host.open_vtab_stmt_savepoint(op.p1 as usize, first)?;
                     }
                 }
 
