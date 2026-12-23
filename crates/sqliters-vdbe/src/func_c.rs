@@ -428,17 +428,33 @@ pub(crate) fn eval_text_register(
         out.change_encoding(encoding as u8);
         return Some(Ok(out));
     }
+    // func.c:1735-1770, 1803-1809 (trunk a08e08a, ae13b2c): convert each non-NULL
+    // argument and the concat_ws separator (including BLOBs under UTF-16) to UTF-8 text
+    // before reading its byte length.
     let concat_ws = name.eq_ignore_ascii_case("concat_ws");
-    if ((concat_ws && args.len() >= 2) || (name.eq_ignore_ascii_case("concat") && !args.is_empty()))
-        && args.iter().all(|arg| arg.value_type() != 4)
-    {
+    if (concat_ws && args.len() >= 2) || (name.eq_ignore_ascii_case("concat") && !args.is_empty()) {
+        let to_utf8 = |arg: &Mem| -> Option<Cow<'_, [u8]>> {
+            if arg.flags & MEM_NULL != 0 {
+                return None;
+            }
+            let is_blob_only = arg.flags & MEM_STR == 0 && arg.flags & MEM_BLOB != 0;
+            if is_blob_only && encoding != TextEncoding::Utf8 {
+                let mut input = arg.clone();
+                input.expand_blob_unbudgeted();
+                input.enc = encoding as u8;
+                input.flags |= MEM_STR;
+                input.change_encoding(TextEncoding::Utf8 as u8);
+                return Some(Cow::Owned(input.z));
+            }
+            value_text_register(arg)
+        };
         let (separator, values) = if concat_ws {
-            let Some(separator) = value_text_register(&args[0]) else { return Some(Ok(out)); };
+            let Some(separator) = to_utf8(&args[0]) else { return Some(Ok(out)); };
             (separator, &args[1..])
         } else {
             (Cow::Borrowed(&[][..]), args)
         };
-        match concat_text_bytes(values.iter().filter_map(value_text_register), &separator, limit_length.max(0) as usize) {
+        match concat_text_bytes(values.iter().filter_map(to_utf8), &separator, limit_length.max(0) as usize) {
             Ok(bytes) => out.z = bytes,
             Err(error) => return Some(Err(error)),
         }
@@ -1209,7 +1225,12 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
                 }
                 (Cow::Borrowed(&[][..]), args)
             };
-            concat_text_bytes(rest.iter().filter_map(|arg| value_text(arg, enc)), &sep, usize::MAX).map(text_value)
+            concat_text_bytes(
+                rest.iter().filter_map(|arg| value_text(arg, enc)),
+                &sep,
+                usize::try_from(ctx.effective_length_limit()).unwrap_or(0),
+            )
+            .map(text_value)
         }
         "UNISTR" if args.len() == 1 => {
             let Some(full) = value_text(&args[0], enc) else {
