@@ -1978,7 +1978,8 @@ impl BtShared {
         Ok(cur.e_state != CURSOR_VALID)
     }
 
-    /// `sqlite3BtreeRowCountEst`
+    /// `sqlite3BtreeRowCountEst` (btree.c:6352-6368; trunk b615d93): compute product as
+    /// `f64` and convert via `sqlite3RealToI64` so it cannot overflow `i64`.
     pub fn bc_row_count_est(&self, cur: &BtCursor) -> i64 {
         if cur.e_state != CURSOR_VALID {
             return 0;
@@ -1986,11 +1987,15 @@ impl BtShared {
         if !cur.pg().leaf {
             return -1;
         }
-        let mut n = i64::from(cur.pg().n_cell);
+        let mut n = f64::from(cur.pg().n_cell);
         for i in 0..cur.i_page as usize {
-            n *= i64::from(cur.ap[i].n_cell) + 1;
+            n *= f64::from(cur.ap[i].n_cell) + 1.0;
         }
-        n
+        if n > 9223372036854774784.0 {
+            i64::MAX
+        } else {
+            n as i64
+        }
     }
 
     /// True when a cursor in `CURSOR_REQUIRESEEK` carries an index key.
