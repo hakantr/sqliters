@@ -1167,6 +1167,9 @@ pub struct Vdbe {
     /// `rewind` ran: the first `exec` records the host's expiry stamp in `expire_stamp`.
     expire_stamp_unset: bool,
     expire_stamp: u64,
+    /// `Vdbe.enc` (`vdbeInt.h:522`, `vdbeapi.c:896`, trunk `4d0c238`): text encoding captured
+    /// when the statement starts running (`VDBE_RUN_STATE`).
+    pub enc: TextEncoding,
     /// Executed instructions (`nVmStep`)
     pub n_vm_step: u64,
     /// `nVmStep`, `nProgressLimit` and `db->nProgressOps` of the running `sqlite3VdbeExec` call
@@ -3198,6 +3201,7 @@ impl Vdbe {
             expire_seq: 0,
             expire_stamp_unset: true,
             expire_stamp: 0,
+            enc: TextEncoding::Utf8,
             n_vm_step: 0,
             call_steps: 0,
             n_change: 0,
@@ -3912,6 +3916,8 @@ impl Vdbe {
         if self.expire_stamp_unset {
             // the statement starts: expiries of the connection from now on expire it
             self.expire_stamp_unset = false;
+            // vdbeapi.c:896 (trunk 4d0c238): p->enc = ENC(db) when the statement starts
+            self.enc = host.text_encoding();
             if let Some(stamp) = host.c_expire_stamp(self.prog.btree_mask) {
                 self.expire_stamp = stamp;
             }
@@ -3995,6 +4001,8 @@ impl Vdbe {
         let mut i_compare: i32 = 0;
         let mut col_cache_ctr: u32 = 0;
         let limit_length = host.limit_length();
+        // vdbe.c:925 (trunk 4d0c238): u8 encoding = p->enc;
+        let stmt_enc = self.enc;
         #[cfg(sqliters_dtrace)]
         let mut tr_prev: Option<usize> = None;
 
@@ -4289,7 +4297,7 @@ impl Vdbe {
                     }
                     let limit_literal = false;
                     let is_blob = op.p3 > 0 && self.a_mem[op.p3 as usize].i == i64::from(op.p5);
-                    let encoding = host.text_encoding();
+                    let encoding = stmt_enc;
                     let m = &mut self.a_mem[op.p2 as usize];
                     m.z.clear();
                     if !rewritten && op.opcode == OP_String8 && encoding != sqliters_types::TextEncoding::Utf8 {
@@ -4333,7 +4341,7 @@ impl Vdbe {
                 }
 
                 OP_Blob => {
-                    let encoding = host.text_encoding() as u8;
+                    let encoding = stmt_enc as u8;
                     let m = &mut self.a_mem[op.p2 as usize];
                     match &op.p4 {
                         P4::Dynamic(z) => {
@@ -4353,7 +4361,7 @@ impl Vdbe {
                             m.expand_blob();
                         }
                     }
-                    m.enc = host.text_encoding() as u8;
+                    m.enc = encoding;
                     crate::functions::note_max_blobsize(&self.a_mem[op.p2 as usize]);
                 }
 
@@ -4437,7 +4445,7 @@ impl Vdbe {
                 OP_Concat => {
                     let (p1, p2, p3) = (op.p1 as usize, op.p2 as usize, op.p3 as usize);
                     let flags1 = self.a_mem[p1].flags;
-                    let encoding = host.text_encoding();
+                    let encoding = stmt_enc;
                     if (flags1 | self.a_mem[p2].flags) & MEM_NULL != 0 {
                         self.a_mem[p3].set_null();
                     } else {
@@ -4657,7 +4665,7 @@ impl Vdbe {
                 OP_Cast => {
                     let m = &mut self.a_mem[op.p1 as usize];
                     m.expand_blob();
-                    m.cast_with_encoding(op.p2 as u8, host.text_encoding() as u8);
+                    m.cast_with_encoding(op.p2 as u8, stmt_enc as u8);
                     crate::functions::note_max_blobsize(&self.a_mem[op.p1 as usize]);
                 }
 
@@ -4947,7 +4955,7 @@ impl Vdbe {
                         self.a_mem[budget].set_int64(errors_left - (report.messages.len() as i64 - 1));
                         let message = report.messages.join("\n");
                         self.a_mem[budget + 1].set_str(message.as_bytes());
-                        self.a_mem[budget + 1].change_encoding(host.text_encoding() as u8);
+                        self.a_mem[budget + 1].change_encoding(stmt_enc as u8);
                     }
                     check_int!();
                     crate::functions::note_max_blobsize(&self.a_mem[(op.p1 + 1) as usize]);
@@ -5035,7 +5043,7 @@ impl Vdbe {
                     let mut ci = op.p1 as usize;
                     let mut p2 = op.p2 as u32;
                     let p3 = op.p3 as usize;
-                    let encoding = host.text_encoding() as u8;
+                    let encoding = stmt_enc as u8;
                     'col: loop {
                         // op_column_restart:
                         let pc_ = csr!(ci);
@@ -5438,7 +5446,7 @@ impl Vdbe {
                     }
                     // C cells reaching record serialization carry database encoding.
                     for cell in &mut self.a_mem[d0..d0 + n_field] {
-                        cell.change_encoding(host.text_encoding() as u8);
+                        cell.change_encoding(stmt_enc as u8);
                     }
                     // Loop through the elements that will make up the record to figure out
                     // how much space is required for the new record.
@@ -5963,7 +5971,7 @@ impl Vdbe {
                     };
                     let out = &mut self.a_mem[op.p2 as usize];
                     out.set_str(mode.as_bytes());
-                    out.change_encoding(host.text_encoding() as u8);
+                    out.change_encoding(stmt_enc as u8);
                 }
 
                 OP_ReopenIdx | OP_OpenRead | OP_OpenWrite => {
@@ -6558,7 +6566,7 @@ impl Vdbe {
                             let i_db = c.i_db as usize;
                             let n_field = c.n_field;
                             let pu = self.make_preupdate(PREUPDATE_INSERT, t, n_key, op.p2 as usize, -1, n_field, Vec::new())
-                                .with_encoding(host.text_encoding());
+                                .with_encoding(stmt_enc);
                             host.preupdate_hook(i_db, &t.name, &pu)?;
                         }
                         if !host.has_update_hook() || t.no_cols {
@@ -6898,7 +6906,7 @@ impl Vdbe {
                             n_field,
                             rec,
                         )
-                        .with_encoding(host.text_encoding());
+                        .with_encoding(stmt_enc);
                         host.preupdate_hook(i_db, &t.name, &pu)?;
                     }
                     if op.p2 as u16 & OPFLAG_ISNOOP != 0 {
@@ -7661,7 +7669,7 @@ impl Vdbe {
                         None => Mem::null(),
                     };
                     // OP_AggFinal and OP_AggValue expose text in the database encoding.
-                    rv.change_encoding(host.text_encoding() as u8);
+                    rv.change_encoding(stmt_enc as u8);
                     if rv.too_big(limit_length) {
                         return Err(too_big());
                     }
@@ -7745,7 +7753,7 @@ impl Vdbe {
                         out = m;
                     } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
                         && let Some(value) = crate::func_c::eval_text_register(
-                            &func.name, &self.a_mem[p2..p2 + argc], host.text_encoding(), limit_length,
+                            &func.name, &self.a_mem[p2..p2 + argc], stmt_enc, limit_length,
                         )
                     {
                         out = value.map_err(|e| vdbe_error_s(e, limit_length))?;
@@ -7767,7 +7775,7 @@ impl Vdbe {
                     // vdbeapi.c:sqlite3_result_text/value stores text in pCtx->enc; OP_Function:
                     // "if( pOut->flags & (MEM_Str|MEM_Blob) ) sqlite3VdbeChangeEncoding(pOut,
                     // encoding)" (a blob only takes the encoding)
-                    let encoding = host.text_encoding();
+                    let encoding = stmt_enc;
                     if out.flags & (MEM_STR | MEM_BLOB) == MEM_BLOB {
                         out.enc = encoding as u8;
                     }
