@@ -37,6 +37,8 @@ fts3-tokenizer = ["sqliters/fts3-tokenizer"]
 # SQLITE_ENABLE_PREUPDATE_HOOK / SQLITE_ENABLE_SESSION (the cli-ref shell has neither)
 preupdate-hook = ["sqliters/preupdate-hook"]
 session = ["sqliters/session"]
+# SQLITE_ENABLE_BYTECODE_VTAB (off by default in cli-ref)
+bytecode-vtab = ["sqliters/bytecode-vtab"]
 # SQLITE_ENABLE_SANDBOX_FUNCTION (off by default)
 sandbox-function = ["sqliters/sandbox-function"]
 

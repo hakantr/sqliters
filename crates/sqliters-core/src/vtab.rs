@@ -406,6 +406,11 @@ impl VTabRegistry {
         if sqliters_types::stmtvtab_enabled() {
             reg.register_module(Arc::new(crate::stmt_vtab::StmtVtabModule));
         }
+        // vdbevtab.c:469: sqlite3VdbeBytecodeVtabInit (SQLITE_ENABLE_BYTECODE_VTAB)
+        if sqliters_types::bytecode_vtab_enabled() {
+            reg.register_module(Arc::new(crate::bytecode_vtab::BytecodeVtabModule::bytecode()));
+            reg.register_module(Arc::new(crate::bytecode_vtab::BytecodeVtabModule::tables_used()));
+        }
         reg
     }
 
@@ -1582,6 +1587,55 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
     fn stmt_vtab_rows(&mut self) -> Vec<sqliters_types::StmtVtabRow> {
         self.ctx.inner.stmt_vtab_rows()
+    }
+
+    fn bytecode_vtab_rows(
+        &mut self,
+        sql: &str,
+        is_tables_used: bool,
+        show_subprograms: bool,
+    ) -> Result<Option<Vec<(i64, Vec<Value>)>>> {
+        let shared = self.ctx.shared.arc();
+        let mut stmt = match crate::Statement::prepare_in_session_flags(
+            &shared,
+            &mut *self.ctx.inner,
+            sql,
+            crate::PrepareMode::V2,
+            0,
+        ) {
+            Ok(s) => s,
+            Err(e) if e.code == ErrorCode::NoMem => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let prog = stmt.compiled_program();
+        let rows = prog.map(|p| {
+            crate::bytecode_vtab::format_rows(
+                &self.ctx.inner.db_set,
+                &p,
+                is_tables_used,
+                show_subprograms,
+            )
+        });
+        let _ = stmt.finalize_in_session(&shared, &mut *self.ctx.inner);
+        Ok(rows)
+    }
+
+    fn bytecode_vtab_rows_from_pointer(
+        &mut self,
+        ptr: &sqliters_types::RuntimePointer,
+        is_tables_used: bool,
+        show_subprograms: bool,
+    ) -> Result<Option<Vec<(i64, Vec<Value>)>>> {
+        let Some(prog) = ptr.downcast_ref::<Arc<sqliters_vdbe::vdbeaux::Program>>("stmt-pointer")
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::bytecode_vtab::format_rows(
+            &self.ctx.inner.db_set,
+            prog,
+            is_tables_used,
+            show_subprograms,
+        )))
     }
 
     fn find_db_name(&self, name: &str) -> Option<usize> {

@@ -259,11 +259,24 @@ pub fn stmtvtab_enabled() -> bool {
     STMTVTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// SQLITE_ENABLE_BYTECODE_VTAB (`src/vdbevtab.c`): `bytecode` and `tables_used` virtual tables.
+static BYTECODE_VTAB_OPTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(cfg!(feature = "bytecode-vtab"));
+
+/// Sets `SQLITE_ENABLE_BYTECODE_VTAB` (`src/vdbevtab.c`).
+pub fn set_bytecode_vtab_option(on: bool) {
+    BYTECODE_VTAB_OPTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `SQLITE_ENABLE_BYTECODE_VTAB`
+pub fn bytecode_vtab_enabled() -> bool {
+    BYTECODE_VTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 // Testfixture-only compile-time options present in C's `testfixture` (`main.mk` TESTFIXTURE_FLAGS
 // + `ctime.c`) but not in the bare reference CLI `sqlite3`. Switched on at start only by the
 // Tcl test binaries (`tclsuite` / `testfixture`), matching `set_debug_option` / `set_dbpage_option`.
 const TESTFIXTURE_EXTRA_OPTIONS: &[&str] = &[
-    "ENABLE_BYTECODE_VTAB",
     "ENABLE_EXPLAIN_COMMENTS",
     "ENABLE_MEMSYS5",
     "ENABLE_PERCENTILE",
@@ -315,6 +328,11 @@ pub fn compile_options() -> Vec<&'static str> {
     }
     if STMTVTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
         let name = "ENABLE_STMTVTAB";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if BYTECODE_VTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
+        let name = "ENABLE_BYTECODE_VTAB";
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }

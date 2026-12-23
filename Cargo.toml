@@ -40,6 +40,8 @@ repository.workspace = true
 workspace = true
 
 [features]
+# SQLITE_ENABLE_BYTECODE_VTAB (`bytecode` and `tables_used` virtual tables, vdbevtab.c)
+bytecode-vtab = ["sqliters-core/bytecode-vtab", "sqliters-types/bytecode-vtab"]
 # SQLITE_ENABLE_DBPAGE_VTAB (docs/OZELLIKLER.md)
 dbpage-vtab = ["sqliters-core/dbpage-vtab"]
 # SQLITE_ENABLE_FTS3 / FTS4 / FTS3_PARENTHESIS / FTS3_TOKENIZER

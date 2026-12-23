@@ -12,6 +12,8 @@ test-diagnostics = []
 debug = []
 # SQLITE_ENABLE_STMT_SCANSTATUS (the option bit only: the statement counters are not ported)
 stmt-scanstatus = []
+# SQLITE_ENABLE_BYTECODE_VTAB (bytecode and tables_used virtual tables)
+bytecode-vtab = []
 # SQLITE_ENABLE_DBPAGE_VTAB (the sqlite_dbpage virtual table)
 dbpage-vtab = []
 # SQLITE_ENABLE_FTS3, SQLITE_ENABLE_FTS4, SQLITE_ENABLE_FTS3_PARENTHESIS, SQLITE_ENABLE_FTS3_TOKENIZER
