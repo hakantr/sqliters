@@ -189,8 +189,26 @@ pub(crate) fn vtab_call_destroy(ctx: &mut ExecContext<'_>, db_id: DatabaseId, ta
     if ctx.activity.other_vtab_cursors.iter().any(|&k| k == key || k == 1) {
         return Err(SqliteError::new(ErrorCode::Locked, "database table is locked"));
     }
+    // vtab.c:955 (trunk 0fe0bc3): the table might already be gone if SQL run by a virtual
+    // table method dropped it while this DROP TABLE was running.
+    if crate::cgen::c_find_table(ctx.inner, db_id, table).is_none() {
+        return Ok(());
+    }
     crate::vtab::ensure_vtab_connected_unheld(ctx, db_id, table, false)?;
-    let mut vt = ctx.inner.db_set.vtab_registry_mut().checkout_vtab_instance(&db_name, table)?;
+    let mut vt = ctx
+        .inner.db_set
+        .vtab_registry_mut()
+        .checkout_vtab_instance(&db_name, table)
+        .map_err(|e| {
+            // vtab.c:979, vdbe.c:8730/8787/9029/9103 (trunk ddce6cc/0fe0bc3):
+            // an in-progress callback (xOpen/xUpdate/xIntegrity/xBegin/xRename/xDestroy/xSavepoint)
+            // holds nRef++, so a recursive DROP TABLE fails with SQLITE_LOCKED.
+            if e.code == ErrorCode::Locked {
+                SqliteError::new(ErrorCode::Locked, "database table is locked")
+            } else {
+                e
+            }
+        })?;
     let destroy_res = {
         let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db_name, table);
         crate::vtab::catch_callback_panic("virtual table destroy", || vt.destroy(&mut host_ctx))

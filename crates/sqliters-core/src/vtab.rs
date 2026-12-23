@@ -506,6 +506,11 @@ impl VTabRegistry {
         self.constructing.pop();
     }
 
+    #[inline]
+    pub(crate) fn is_constructing(&self) -> bool {
+        !self.constructing.is_empty()
+    }
+
     pub fn get_module(&self, name: &str) -> Option<Arc<dyn VirtualTableModule>> {
         if !name.bytes().any(|b| b.is_ascii_uppercase()) {
             return self.modules.get(name).map(|module| Arc::clone(&module.implementation));
@@ -2225,27 +2230,33 @@ pub fn vtab_perform_update_with_nochange(
 /// (retired instances included: `db->aVTrans` still holds them).
 pub fn vtab_sync_all(ctx: &mut ExecContext<'_>) -> Result<()> {
     let active = ctx.inner.db_set.vtab_registry().active_tx_instances();
-    for (id, db_name, table_name) in active {
-        let mut vt = ctx
-            .inner.db_set
-            .vtab_registry_mut()
-            .checkout_vtab_by_id(id, &table_name)?;
-        let res = {
-            let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
-            host_ctx.syncing = true;
-            let result = catch_callback_panic("vtab xSync", || vt.sync(&mut host_ctx));
-            result.and_then(|()| host_ctx.sync_error.map_or(Ok(()), Err))
-        };
-        ctx.inner.db_set.vtab_registry_mut().restore_vtab_by_id(id, vt);
-        res?;
-    }
-    Ok(())
+    ctx.inner.db_set.vtab_in_sync_enter();
+    let res = (|| {
+        for (id, db_name, table_name) in active {
+            let mut vt = ctx
+                .inner.db_set
+                .vtab_registry_mut()
+                .checkout_vtab_by_id(id, &table_name)?;
+            let res = {
+                let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
+                host_ctx.syncing = true;
+                let result = catch_callback_panic("vtab xSync", || vt.sync(&mut host_ctx));
+                result.and_then(|()| host_ctx.sync_error.map_or(Ok(()), Err))
+            };
+            ctx.inner.db_set.vtab_registry_mut().restore_vtab_by_id(id, vt);
+            res?;
+        }
+        Ok(())
+    })();
+    ctx.inner.db_set.vtab_in_sync_leave();
+    res
 }
 
 /// Invokes `VirtualTable::commit` on all virtual tables participating in the current transaction.
 pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
     let active = ctx.inner.db_set.vtab_registry().active_tx_instances();
     let mut first_err: Option<SqliteError> = None;
+    ctx.inner.db_set.vtab_in_sync_enter();
     for (id, db_name, table_name) in active {
         let Ok(mut vt) = ctx
             .inner.db_set
@@ -2267,6 +2278,7 @@ pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
             first_err = Some(e);
         }
     }
+    ctx.inner.db_set.vtab_in_sync_leave();
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
@@ -2276,6 +2288,7 @@ pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
 /// Invokes `VirtualTable::rollback` on all virtual tables participating in the current transaction.
 pub fn vtab_rollback_all(ctx: &mut ExecContext<'_>) {
     let active = ctx.inner.db_set.vtab_registry().active_tx_instances();
+    ctx.inner.db_set.vtab_in_sync_enter();
     for (id, db_name, table_name) in active {
         let Ok(mut vt) = ctx
             .inner.db_set
@@ -2292,6 +2305,7 @@ pub fn vtab_rollback_all(ctx: &mut ExecContext<'_>) {
         registry.restore_vtab_by_id(id, vt);
         registry.leave_tx_by_id(id);
     }
+    ctx.inner.db_set.vtab_in_sync_leave();
 }
 
 /// vtab.c `sqlite3VtabSavepoint`: the result code of xSavepoint / xRelease / xRollbackTo is all

@@ -31,6 +31,13 @@ fn unable_to_open(ctx: &ExecContext<'_>, z_file: &str) -> SqliteError {
 /// `sqlite3Init()` every schema of the connection.
 pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str) -> Result<()> {
     let (z_file, z_name) = (z_file.to_owned(), z_name.to_owned());
+    // attach.c:116 (trunk ddce6cc): the statement being prepared might hold pointers into db->aDb[]
+    if ctx.inner.db_set.c_parse_active() {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            "cannot ATTACH database while another statement is being prepared",
+        ));
+    }
     if ctx.inner.db_set.attached_count() >= ctx.inner.db_set.max_attached() {
         return Err(SqliteError::new(
             ErrorCode::Error,
@@ -220,6 +227,13 @@ fn detach_msg(fmt: &[u8], z_name: &str) -> String {
 /// DETACH program calls.
 pub(crate) fn detach_func(ctx: &mut ExecContext<'_>, z_name: &str) -> Result<()> {
     let z_name = z_name.to_owned();
+    // attach.c:338 (trunk ddce6cc)
+    if ctx.inner.db_set.c_parse_active() {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            "cannot DETACH database while another statement is being prepared",
+        ));
+    }
     let Some(db_id) = ctx.inner.db_set.find_open_db_id_for_detach(&z_name) else {
         return Err(SqliteError::new(ErrorCode::Error, detach_msg(b"no such database: %s", &z_name)));
     };

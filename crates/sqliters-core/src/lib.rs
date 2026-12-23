@@ -3978,13 +3978,18 @@ impl ConnectionInner {
             self.schema_changed_in_tx = false;
             // main.c:1548-1550 sqlite3RollbackAll: "if( schemaChange ){
             // sqlite3ExpirePreparedStatements(db, 0); sqlite3ResetAllSchemasOfConnection(db); }";
-            // the statements that run on (vdbe.c:4584 OP_OpenRead) then abort with ABORT_ROLLBACK
-            self.db_set.c_expire_all();
+            // c_reset_all_schemas() also retires virtual tables with unlock_pending=true (build.c:696,
+            // trunk 416d42e) so xDisconnect runs at the next prepare when nVdbeActive==0.
+            self.db_set.c_reset_all_schemas();
             self.restore_schemas_snapshot(&snap.schemas_before);
             self.db_set.rebind_all_collations(&self.collations);
             let _ = self.db_set.reconcile_temp_triggers();
             self.schema_generation += 1;
             self.v1_expire_generation += 1;
+        } else if self.db_set.recursion.n_vdbe_exec() > 0 {
+            // main.c:1555 (trunk ddce6cc): an outer statement is still inside sqlite3VdbeExec();
+            // expire running writers so they fail with SQLITE_ABORT_ROLLBACK at OP_OpenRead/Write.
+            self.db_set.c_expire_running_writers();
         }
         self.publish(shared);
         if let Err(hk_err) = self.call_rollback_hook_halting(shared, halting) {
@@ -4051,6 +4056,15 @@ impl ConnectionInner {
                 }
             }
             _ => err.conflict_effect,
+        };
+        // vdbeaux.c:3542 (trunk ddce6cc): while a virtual table xSync, xCommit, or xRollback
+        // method is ending the transaction, downgrade OR ROLLBACK to statement-only rollback.
+        let effective_effect = if self.db_set.vtab_in_sync()
+            && matches!(effective_effect, ConflictResolutionEffect::Rollback)
+        {
+            ConflictResolutionEffect::Abort
+        } else {
+            effective_effect
         };
 
         #[allow(unexpected_cfgs)]

@@ -89,6 +89,10 @@ pub(crate) fn rollback_all_databases_trip(
         let _ = ctx.inner.db_set.reconcile_temp_triggers();
         ctx.inner.schema_generation += 1;
         ctx.inner.v1_expire_generation += 1;
+    } else if ctx.inner.db_set.recursion.n_vdbe_exec() > 1 {
+        // main.c:1555 (trunk ddce6cc): outer statements still inside sqlite3VdbeExec that
+        // might write must not continue using the rolled-back transaction.
+        ctx.inner.db_set.c_expire_running_writers();
     }
     // Without DBFLAG_SchemaChange (main.c:1534) sqlite3RollbackAll keeps the schema as it is,
     // even one that was loaded inside the transaction after PRAGMA writable_schema=RESET.

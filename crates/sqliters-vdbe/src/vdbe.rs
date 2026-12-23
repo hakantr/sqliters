@@ -393,6 +393,14 @@ pub trait VdbeHost {
     fn c_expire_stamp(&self, _btree_mask: u32) -> Option<u64> {
         None
     }
+    /// `sqlite3ExpireRunningStatements` stamp for write statements (main.c:1555; trunk ddce6cc).
+    fn c_writer_expire_stamp(&self) -> Option<u64> {
+        None
+    }
+    /// `sqlite3VtabInSync(db)` (vdbe.c:4041; trunk ddce6cc).
+    fn vtab_in_sync(&self) -> bool {
+        false
+    }
     /// `db->xUpdateCallback!=0`
     fn has_update_hook(&self) -> bool {
         false
@@ -655,6 +663,11 @@ pub trait VdbeHost {
     /// `OP_Transaction`'s cookie check failed: "if( db->aDb[pOp->p1].pSchema->schema_cookie!=iMeta ){
     /// sqlite3ResetOneSchema(db, pOp->p1); }" (vdbe.c, before `p->expired = 1; rc = SQLITE_SCHEMA`).
     fn schema_mismatch(&mut self, _i_db: usize, _i_meta: u32) {}
+    /// `OP_Transaction` (vdbe.c:4427): opens the statement savepoint on virtual tables after the
+    /// schema cookie check succeeds.
+    fn open_vtab_stmt_savepoint(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// `OP_JournalMode` with `p3 == -1` (`PAGER_JOURNALMODE_QUERY`): current journal mode name.
     fn journal_mode_name(&mut self, _i_db: usize) -> &'static str {
         "delete"
@@ -1170,6 +1183,8 @@ pub struct Vdbe {
     /// that code: `sqlite3_step` treats both alike once `p->rc` is SQLITE_SCHEMA, the Rust
     /// caller needs the origin only to know that the schema was reset by the opcode.
     schema_mismatch: bool,
+    /// Whether `open_vtab_stmt_savepoint` has run for this execution (`p->iStatement != 0`).
+    vtab_stmt_sp_opened: bool,
     /// Scratch buffers
     scratch: Vec<u8>,
     u_temp: Vec<u32>,
@@ -1189,6 +1204,7 @@ pub struct Vdbe {
     /// `rewind` ran: the first `exec` records the host's expiry stamp in `expire_stamp`.
     expire_stamp_unset: bool,
     expire_stamp: u64,
+    writer_expire_stamp: u64,
     /// `Vdbe.enc` (`vdbeInt.h:522`, `vdbeapi.c:896`, trunk `4d0c238`): text encoding captured
     /// when the statement starts running (`VDBE_RUN_STATE`).
     pub enc: TextEncoding,
@@ -3214,6 +3230,7 @@ impl Vdbe {
             rt_ready: false,
             sort_callback_error,
             schema_mismatch: false,
+            vtab_stmt_sp_opened: false,
             scratch: Vec::new(),
             u_temp: Vec::new(),
             min_write_file_format: mwf,
@@ -3223,6 +3240,7 @@ impl Vdbe {
             expire_seq: 0,
             expire_stamp_unset: true,
             expire_stamp: 0,
+            writer_expire_stamp: 0,
             enc: TextEncoding::Utf8,
             n_vm_step: 0,
             call_steps: 0,
@@ -3804,6 +3822,7 @@ impl Vdbe {
         self.expired = false;
         self.expired_on_reset = false;
         self.expire_stamp_unset = true;
+        self.vtab_stmt_sp_opened = false;
         self.n_change = 0;
         // sqlite3VdbeRewind: "p->nFkConstraint = 0"
         self.n_fk_constraint = 0;
@@ -3904,10 +3923,19 @@ impl Vdbe {
         if let Some(stamp) = host.c_expire_stamp(self.prog.btree_mask) {
             self.expire_stamp = stamp;
         }
+        if let Some(stamp) = host.c_writer_expire_stamp() {
+            self.writer_expire_stamp = stamp;
+        }
     }
 
     fn is_expired<H: VdbeHost>(&mut self, host: &H) -> bool {
         if !self.expired && host.c_expire_stamp(self.prog.btree_mask).is_some_and(|stamp| stamp != self.expire_stamp) {
+            self.expired = true;
+        }
+        if !self.expired
+            && !self.prog.read_only
+            && host.c_writer_expire_stamp().is_some_and(|stamp| stamp != self.writer_expire_stamp)
+        {
             self.expired = true;
         }
         self.expired
@@ -3945,6 +3973,9 @@ impl Vdbe {
             self.enc = host.text_encoding();
             if let Some(stamp) = host.c_expire_stamp(self.prog.btree_mask) {
                 self.expire_stamp = stamp;
+            }
+            if let Some(stamp) = host.c_writer_expire_stamp() {
+                self.writer_expire_stamp = stamp;
             }
         }
         self.not_halted = false;
@@ -5646,9 +5677,22 @@ impl Vdbe {
                         self.schema_mismatch = true;
                         return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
                     }
+                    // vdbe.c:4427: open virtual table statement savepoint AFTER schema cookie check.
+                    if op.p2 != 0 && self.prog.uses_stmt_journal && !self.vtab_stmt_sp_opened {
+                        self.vtab_stmt_sp_opened = true;
+                        host.open_vtab_stmt_savepoint()?;
+                    }
                 }
 
                 OP_Savepoint => {
+                    // vdbe.c:4041 (trunk ddce6cc): a virtual table xSync, xCommit, or xRollback
+                    // method may not start or end a savepoint, since the transaction is ending.
+                    if host.vtab_in_sync() {
+                        return Err(SqliteError::new(
+                            ErrorCode::Locked,
+                            "cannot use savepoints while a virtual table transaction is ending",
+                        ));
+                    }
                     let p1 = op.p1;
                     let z_name = p4_text(&op.p4).map(|z| String::from_utf8_lossy(z).into_owned()).unwrap_or_default();
                     if p1 == SAVEPOINT_BEGIN {

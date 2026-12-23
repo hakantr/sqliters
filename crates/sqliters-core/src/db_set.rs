@@ -654,6 +654,12 @@ pub struct DatabaseSet {
     /// machine that is running then fails with SQLITE_ABORT_ROLLBACK at its next
     /// `OP_OpenRead`.
     c_expire_seq: u64,
+    /// Number of times `sqlite3ExpireRunningStatements` ran on rollback while `nVdbeExec > 1`
+    /// (main.c:1555, vdbeaux.c:5441; trunk ddce6cc): expires only running writers.
+    c_writer_expire_seq: u64,
+    /// `db->pVtabSync != 0` nesting depth (`sqlite3VtabInSync`, trunk ddce6cc): true while
+    /// virtual table `xSync`, `xCommit`, or `xRollback` callbacks are running.
+    vtab_in_sync_depth: usize,
     /// The b-trees (database, root page) an index search is positioned in while a collating
     /// function runs SQL: a nested statement may read them but not write them (U6).
     pub(crate) index_searches: Vec<(usize, u32)>,
@@ -829,6 +835,8 @@ impl DatabaseSet {
             c_encoding_fixed: false,
             c_parse_depth: 0,
             c_expire_seq: 0,
+            c_writer_expire_seq: 0,
+            vtab_in_sync_depth: 0,
             index_searches: Vec::new(),
             c_expire_using: [0; 32],
             c_reset_wanted: 0,
@@ -1333,6 +1341,31 @@ impl DatabaseSet {
         self.c_expire_seq
     }
 
+    /// `sqlite3ExpireRunningStatements(db)` (main.c:1555, vdbeaux.c:5441; trunk ddce6cc).
+    pub fn c_expire_running_writers(&mut self) {
+        self.c_writer_expire_seq += 1;
+    }
+
+    pub const fn c_writer_expire_seq(&self) -> u64 {
+        self.c_writer_expire_seq
+    }
+
+    /// `sqlite3VtabInSync(db)` (vdbe.c:4041, vdbeaux.c:3542; trunk ddce6cc).
+    #[inline]
+    pub const fn vtab_in_sync(&self) -> bool {
+        self.vtab_in_sync_depth > 0
+    }
+
+    #[inline]
+    pub fn vtab_in_sync_enter(&mut self) {
+        self.vtab_in_sync_depth += 1;
+    }
+
+    #[inline]
+    pub fn vtab_in_sync_leave(&mut self) {
+        self.vtab_in_sync_depth = self.vtab_in_sync_depth.saturating_sub(1);
+    }
+
     pub(crate) fn c_note_explicit_ddl_rollback(&mut self) {
         self.c_ddl_rollback_expire_seq = Some(self.c_expire_seq);
     }
@@ -1610,13 +1643,23 @@ impl DatabaseSet {
         self.c_clear_all_schemas();
     }
 
-    /// build.c:652–673: clearing schemas alone does not expire active VDBEs.
+    /// build.c:652–696: clearing schemas alone does not expire active VDBEs.
+    /// - trunk 75f3783 (build.c:693): if a virtual table constructor holds the schema lock,
+    ///   record `DB_ResetWanted` (`bPendingSchemaReset`) so the reset is retried later.
+    /// - trunk 416d42e (build.c:696): defer `xDisconnect` (`unlock_pending = true`) while a
+    ///   statement may be active; `unlock_and_reap_vtabs` runs it at the next prepare/close.
     pub fn c_clear_all_schemas(&mut self) {
         self.c_cookie_ahead = None;
-        for slot in &mut self.slots {
-            slot.c_clear_schema();
+        if self.vtab_registry.is_constructing() {
+            for i in 0..self.slots.len() {
+                self.c_note_reset_wanted(i);
+            }
+        } else {
+            for slot in &mut self.slots {
+                slot.c_clear_schema();
+            }
         }
-        self.vtab_registry.retire_schemas(None);
+        self.vtab_registry.retire_schemas_with_defer(None, true);
     }
 
     /// `sqlite3SchemaClear` of database `i_db` and of temp (`sqlite3ResetOneSchema`, and
@@ -3127,6 +3170,11 @@ impl RecursionState {
     #[inline]
     pub(crate) fn depth(&self) -> i32 {
         self.n_vdbe_exec.load(Ordering::Relaxed) + self.n_prepare.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn n_vdbe_exec(&self) -> i32 {
+        self.n_vdbe_exec.load(Ordering::Relaxed)
     }
 
     #[inline]

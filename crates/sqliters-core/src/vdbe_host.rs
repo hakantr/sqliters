@@ -1052,6 +1052,14 @@ impl VdbeHost for MachineHost<'_> {
         Some(self.inner.db_set.c_expire_stamp(btree_mask))
     }
 
+    fn c_writer_expire_stamp(&self) -> Option<u64> {
+        Some(self.inner.db_set.c_writer_expire_seq())
+    }
+
+    fn vtab_in_sync(&self) -> bool {
+        self.inner.db_set.vtab_in_sync()
+    }
+
     /// `sqlite3ExpirePreparedStatements(db, iCode)` (OP_Expire with P1 0)
     fn expire_prepared_statements(&mut self, advisory: bool) {
         if advisory {
@@ -1256,6 +1264,13 @@ impl WriteHost<'_, '_> {
     }
 
     fn parse_schema_reload(&mut self, i_db: usize, p5: u16) -> Result<()> {
+        // vdbe.c:7476 (trunk ddce6cc): "if( db->nSchemaLock ) goto abort_due_to_schema_busy;"
+        if self.ctx.inner.db_set.vtab_registry().is_constructing() {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "cannot change the schema while another statement is being prepared",
+            ));
+        }
         let (db_name, mx_page) = {
             let slot = self
                 .ctx
@@ -1754,6 +1769,15 @@ impl VdbeHost for WriteHost<'_, '_> {
         self.meta_and_generation(i_db)
     }
 
+    fn open_vtab_stmt_savepoint(&mut self) -> Result<()> {
+        if let Some(sp_slot) = self.ctx.stmt_tx.stmt_sp_slot
+            && self.ctx.inner.db_set.vtab_registry().has_any_in_tx()
+        {
+            crate::vtab_calls::vtab_savepoint_before_stmt(self.ctx, sp_slot)?;
+        }
+        Ok(())
+    }
+
     fn schema_mismatch(&mut self, i_db: usize, i_meta: u32) {
         self.ctx.inner.db_set.c_op_transaction_schema_mismatch(i_db, i_meta);
     }
@@ -1860,12 +1884,13 @@ impl VdbeHost for WriteHost<'_, '_> {
     fn vtab_rename(&mut self, vt: &P4Vtab, new_name: &str) -> Result<()> {
         let db = self.vtab_db(vt)?;
         let ctx = &mut *self.ctx;
-        ctx.inner.db_set.vtab_registry_mut().rename_connected(&db, &vt.name, new_name);
-        let mut table = ctx.inner.db_set.vtab_registry_mut().checkout_vtab_instance(&db, new_name)?;
+        // vdbe.c:9029 (trunk ddce6cc): keep the instance checked out (nRef++) under its current
+        // name while xRename runs so a recursive DROP TABLE of the same table fails with LOCKED.
+        let mut table = ctx.inner.db_set.vtab_registry_mut().checkout_vtab_instance(&db, &vt.name)?;
         let was_legacy = ctx.inner.legacy_alter_table;
         ctx.inner.legacy_alter_table = true;
         let r = {
-            let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db, new_name);
+            let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db, &vt.name);
             crate::vtab::catch_callback_panic("virtual table rename", || {
                 table.rename(&mut host_ctx, new_name)
             })
@@ -1873,9 +1898,9 @@ impl VdbeHost for WriteHost<'_, '_> {
         if !was_legacy {
             ctx.inner.legacy_alter_table = false;
         }
-        ctx.inner.db_set.vtab_registry_mut().restore_vtab(&db, new_name, table);
-        if r.is_err() {
-            ctx.inner.db_set.vtab_registry_mut().rename_connected(&db, new_name, &vt.name);
+        ctx.inner.db_set.vtab_registry_mut().restore_vtab(&db, &vt.name, table);
+        if r.is_ok() {
+            ctx.inner.db_set.vtab_registry_mut().rename_connected(&db, &vt.name, new_name);
         }
         r
     }
@@ -2051,6 +2076,14 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn c_expire_stamp(&self, btree_mask: u32) -> Option<u64> {
         Some(self.ctx.inner.db_set.c_expire_stamp(btree_mask))
+    }
+
+    fn c_writer_expire_stamp(&self) -> Option<u64> {
+        Some(self.ctx.inner.db_set.c_writer_expire_seq())
+    }
+
+    fn vtab_in_sync(&self) -> bool {
+        self.ctx.inner.db_set.vtab_in_sync()
     }
 
     fn has_update_hook(&self) -> bool {
@@ -2425,6 +2458,13 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn vacuum(&mut self, i_db: usize, into: Option<Value>) -> Result<()> {
+        // vdbe.c:8509 (trunk ddce6cc): "if( db->pParse ) goto abort_due_to_schema_busy;"
+        if self.ctx.inner.db_set.c_parse_active() {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "cannot change the schema while another statement is being prepared",
+            ));
+        }
         match self.run_vacuum(i_db, into) {
             Ok(()) => Ok(()),
             Err(VacuumFail::Clean(e)) => Err(e),
@@ -2995,13 +3035,11 @@ fn begin_write_vm_inner(
     // `Vdbe.usesStmtJournal` (C: `isMultiWrite && mayAbort`): without it C opens no
     // statement transaction.
     sqliters_types::dtrace!("TR|stmt|usj|v={}", u8::from(prog.uses_stmt_journal));
-    if let Some(sp_slot) = ctx.stmt_tx.stmt_sp_slot {
+    if let Some(_sp_slot) = ctx.stmt_tx.stmt_sp_slot {
         if prog.uses_stmt_journal {
             sqliters_types::dtrace!("TR|stmt|journal|open");
-            // OP_Transaction: "rc = sqlite3VtabSavepoint(db, SAVEPOINT_BEGIN, p->iStatement-1)"
-            if ctx.inner.db_set.vtab_registry().has_any_in_tx() {
-                crate::vtab_calls::vtab_savepoint_before_stmt(ctx, sp_slot)?;
-            }
+            // OP_Transaction (vdbe.c:4427) invokes open_vtab_stmt_savepoint() after checking the
+            // schema cookie so a recursive DDL in xSavepoint does not cause a false SQLITE_SCHEMA.
         } else {
             ctx.stmt_tx.stmt_sp_slot = None;
             ctx.stmt_tx.no_stmt_journal = true;
