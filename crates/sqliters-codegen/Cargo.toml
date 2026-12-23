@@ -13,6 +13,8 @@ workspace = true
 test-diagnostics = ["sqliters-vdbe/test-diagnostics", "sqliters-types/test-diagnostics"]
 # SQLITE_ENABLE_SANDBOX_FUNCTION (expr.c `exprSandbox`, off by default)
 sandbox-function = ["sqliters-types/sandbox-function"]
+# SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION (func.c/resolve.c/expr.c, off by default)
+unknown-sql-function = ["sqliters-types/unknown-sql-function"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

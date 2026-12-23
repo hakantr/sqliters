@@ -63,6 +63,8 @@ preupdate-hook = ["sqliters-core/preupdate-hook"]
 session = ["sqliters-core/session"]
 # SQLITE_ENABLE_SANDBOX_FUNCTION
 sandbox-function = ["sqliters-core/sandbox-function"]
+# SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION
+unknown-sql-function = ["sqliters-core/unknown-sql-function"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

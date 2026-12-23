@@ -37,6 +37,8 @@ preupdate-hook = []
 session = ["preupdate-hook"]
 # SQLITE_ENABLE_SANDBOX_FUNCTION (expr.c `exprSandbox`, off by default)
 sandbox-function = []
+# SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION (func.c/resolve.c/expr.c, off by default)
+unknown-sql-function = []
 
 [lints]
 workspace = true

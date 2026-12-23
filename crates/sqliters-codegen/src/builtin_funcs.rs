@@ -8,7 +8,7 @@
 /// (name, nArg, funcFlags, SQLITE_PTR_TO_INT(pUserData) or -1 for a real pointer, xFinalize!=0, xValue!=0)
 pub type BuiltinFunc = (&'static str, i16, u32, i64, bool, bool);
 
-pub static BUILTIN_FUNCS: [BuiltinFunc; 176] = [
+pub static BUILTIN_FUNCS: [BuiltinFunc; 177] = [
     ("pow", 2, 0x00800801, -1, false, false),
     ("group_concat", 1, 0x00800001, 0, true, true),
     ("group_concat", 2, 0x00800001, 0, true, true),
@@ -164,6 +164,8 @@ pub static BUILTIN_FUNCS: [BuiltinFunc; 176] = [
     ("log2", 1, 0x00800801, 2, false, false),
     ("like", 2, 0x00800805, -1, false, false),
     ("like", 3, 0x00800805, -1, false, false),
+    // SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION only (func.c:3630; hidden unless `unknown_sql_function_enabled()`, see builtin_gate.rs)
+    ("unknown", -1, 0x00800001, 0, false, false),
     ("max", -3, 0x00800821, 1, false, false),
     ("max", 1, 0x08801021, 1, true, true),
     ("min", -3, 0x00800821, 0, false, false),

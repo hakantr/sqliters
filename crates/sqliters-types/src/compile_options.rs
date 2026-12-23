@@ -273,6 +273,11 @@ pub fn bytecode_vtab_enabled() -> bool {
     BYTECODE_VTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION` (`func.c`/`resolve.c`/`expr.c`).
+pub const fn unknown_sql_function_enabled() -> bool {
+    cfg!(feature = "unknown-sql-function")
+}
+
 // Testfixture-only compile-time options present in C's `testfixture` (`main.mk` TESTFIXTURE_FLAGS
 // + `ctime.c`) but not in the bare reference CLI `sqlite3`. Switched on at start only by the
 // Tcl test binaries (`tclsuite` / `testfixture`), matching `set_debug_option` / `set_dbpage_option`.
@@ -338,6 +343,11 @@ pub fn compile_options() -> Vec<&'static str> {
     }
     if cfg!(feature = "sandbox-function") {
         let name = "ENABLE_SANDBOX_FUNCTION";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "unknown-sql-function") {
+        let name = "ENABLE_UNKNOWN_SQL_FUNCTION";
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }

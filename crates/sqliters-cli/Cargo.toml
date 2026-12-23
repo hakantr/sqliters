@@ -41,6 +41,8 @@ session = ["sqliters/session"]
 bytecode-vtab = ["sqliters/bytecode-vtab"]
 # SQLITE_ENABLE_SANDBOX_FUNCTION (off by default)
 sandbox-function = ["sqliters/sandbox-function"]
+# SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION (off by default)
+unknown-sql-function = ["sqliters/unknown-sql-function"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

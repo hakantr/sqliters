@@ -1980,6 +1980,13 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, mut e: ExprId, target: i32) -> i3
             let n_farg = if farg.nn() { p.l(farg).n_expr() } else { 0 };
             let z_id = p.e(e).tok().to_owned();
             let def = sqlite3_find_function(p, &z_id, n_farg, 0);
+            // expr.c:5882 (`SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION`)
+            #[cfg(feature = "unknown-sql-function")]
+            let def = if def.is_none() && p.explain != 0 {
+                sqlite3_find_function(p, "unknown", n_farg, 0)
+            } else {
+                def
+            };
             let mut def = match def {
                 Some(d)
                     if !d.x_finalize

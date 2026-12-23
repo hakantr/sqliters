@@ -12,6 +12,8 @@ workspace = true
 [features]
 # SQLITE_ENABLE_SANDBOX_FUNCTION (off by default)
 sandbox-function = ["sqliters-core/sandbox-function", "sqliters-types/sandbox-function"]
+# SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION (off by default)
+unknown-sql-function = ["sqliters-core/unknown-sql-function", "sqliters-types/unknown-sql-function"]
 
 [[bin]]
 name = "testfixture"
