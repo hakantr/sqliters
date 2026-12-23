@@ -419,17 +419,7 @@ pub(crate) fn register_schema_helpers(
             None => RuntimeValue::null(),
         })
     })?;
-    // shell_putsnl(X): X and a newline to p->out, then X.
-    db.create_scalar_function("shell_putsnl", 1, FunctionFlags::NONE, move |args| {
-        let mut line = match &args[0].value {
-            // (cli_printf "%s" of NULL on Linux)
-            Value::Null => b"(null)".to_vec(),
-            v => sqliters::core::qrf::value_text(v),
-        };
-        line.push(b'\n');
-        out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write(&line);
-        Ok(RuntimeValue::plain(args[0].value.clone()))
-    })?;
+    register_shell_putsnl(db, out)?;
     for n_arg in [1, 2] {
         let su_comp = std::sync::Arc::clone(&schema_unsafe);
         db.create_scalar_function("shell_complete_sql", n_arg, FunctionFlags::NONE, move |args| {
@@ -782,6 +772,47 @@ fn database_list(db: &Connection) -> sqliters::Result<Vec<(String, String)>> {
 /// Runs `sql` the way `shell_exec(p, zSql, 0)` does for an internal query (errors ignored).
 fn exec_quiet(p: &mut ShellState, sql: &str) -> bool {
     shell_exec(p, sql).is_ok()
+}
+
+/// `shellPutsFunc` (`shell.c.in:2783`): `shell_putsnl(X)` writes X and a newline to `p->out`, then returns X.
+pub(crate) fn register_shell_putsnl(
+    db: &Connection,
+    out: std::sync::Arc<std::sync::Mutex<crate::OutSink>>,
+) -> sqliters::Result<()> {
+    db.create_scalar_function("shell_putsnl", 1, sqliters::FunctionFlags::NONE, move |args| {
+        let mut line = match &args[0].value {
+            // (cli_printf "%s" of NULL on Linux)
+            Value::Null => b"(null)".to_vec(),
+            v => sqliters::core::qrf::value_text(v),
+        };
+        line.push(b'\n');
+        out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write(&line);
+        Ok(sqliters::RuntimeValue::plain(args[0].value.clone()))
+    })
+}
+
+/// `showHelp()` writing to `p->out` (`arUsage(p->out)`).
+pub(crate) fn show_help_out(p: &mut ShellState, z_pattern: &str) {
+    let _ = show_help(p, Some(z_pattern));
+}
+
+/// `showHelp()` writing to `stderr` (`arUsage(stderr)`).
+pub(crate) fn show_help_to_stderr(z_pattern: &str) {
+    use crate::help::AZ_HELP;
+    let prefix = format!(".{z_pattern} ");
+    let mut i = 0usize;
+    while i < AZ_HELP.len() {
+        if AZ_HELP[i].starts_with(&prefix) {
+            ceprintln!("{}", AZ_HELP[i]);
+            i += 1;
+            while i < AZ_HELP.len() && AZ_HELP[i].starts_with(' ') {
+                ceprintln!("{}", AZ_HELP[i]);
+                i += 1;
+            }
+            break;
+        }
+        i += 1;
+    }
 }
 
 /// `showHelp()`.
@@ -4401,6 +4432,15 @@ fn meta_command_body(
         return dot_cmd_if(p);
     } else if c == b's' && a0 == "safe" {
         return dot_cmd_safe(p);
+    } else if c == b'a' && pfx(a0, "archive") {
+        // shell.c.in:11048-11052
+        if !p.open_db(false) {
+            return 1;
+        }
+        if p.fail_if_safe_mode("cannot run .archive in safe mode") {
+            return 1;
+        }
+        return crate::archive::ar_dot_command(p, false, &az[..n_arg]);
     } else if c == b'a' && pfx(a0, "auth") {
         return unsupported(p, "auth");
     } else if (c == b'b' && n >= 3 && pfx(a0, "backup")) || (c == b's' && n >= 3 && pfx(a0, "save"))
@@ -5079,6 +5119,7 @@ fn meta_command_body(
         let mut hexdb = false;
         let mut append = false;
         let mut normal = false;
+        let mut zip = false;
         // (--maxsize sets p->szMax, which .open then resets to 0 before it opens the
         // database: only the command line's -maxsize limits a --deserialize database)
         let mut sz_max: i64 = 0;
@@ -5087,8 +5128,10 @@ fn meta_command_body(
             let z = az[i_name].as_str();
             if option_match(z, "new") {
                 new_flag = true;
+            } else if option_match(z, "zip") && !p.b_safe_mode {
+                (deser, hexdb, append, normal, zip) = (false, false, false, false, true);
             } else if option_match(z, "append") && !p.b_safe_mode {
-                (deser, hexdb, append, normal) = (false, false, true, false);
+                (deser, hexdb, append, normal, zip) = (false, false, true, false, false);
             } else if option_match(z, "readonly") {
                 readonly = true;
                 create = false;
@@ -5098,11 +5141,11 @@ fn meta_command_body(
             } else if option_match(z, "nofollow") {
                 nofollow = true;
             } else if option_match(z, "deserialize") {
-                (deser, hexdb, append, normal) = (true, false, false, false);
+                (deser, hexdb, append, normal, zip) = (true, false, false, false, false);
             } else if option_match(z, "hexdb") {
-                (deser, hexdb, append, normal) = (false, true, false, false);
+                (deser, hexdb, append, normal, zip) = (false, true, false, false, false);
             } else if option_match(z, "normal") {
-                (deser, hexdb, append, normal) = (false, false, false, true);
+                (deser, hexdb, append, normal, zip) = (false, false, false, true, false);
             } else if option_match(z, "maxsize") && i_name + 1 < n_arg {
                 i_name += 1;
                 sz_max = crate::integer_value(&az[i_name]);
@@ -5130,7 +5173,15 @@ fn meta_command_body(
         p.open_nofollow = nofollow;
         p.open_deserialize = deser;
         p.open_hexdb = hexdb;
-        p.open_kind = if append { 2 } else { u8::from(normal) };
+        p.open_kind = if zip {
+            crate::SHELL_OPEN_ZIPFILE
+        } else if append {
+            crate::SHELL_OPEN_APPENDVFS
+        } else if normal {
+            crate::SHELL_OPEN_NORMAL
+        } else {
+            crate::SHELL_OPEN_UNSPEC
+        };
         let _ = sz_max;
         p.sz_max = 0;
         if z_fn.is_none() && hexdb {

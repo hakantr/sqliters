@@ -73,6 +73,7 @@ macro_rules! ceprintln {
     }};
 }
 
+mod archive;
 mod completion;
 mod prompt;
 mod shell_funcs;
@@ -463,6 +464,11 @@ pub struct DotCmdLine {
     pub ab_quot: Vec<bool>,
     pub n_arg: usize,
 }
+
+pub(crate) const SHELL_OPEN_UNSPEC: u8 = 0;
+pub(crate) const SHELL_OPEN_NORMAL: u8 = 1;
+pub(crate) const SHELL_OPEN_APPENDVFS: u8 = 2;
+pub(crate) const SHELL_OPEN_ZIPFILE: u8 = 3;
 
 /// `ShellState`.
 pub struct ShellState {
@@ -1144,6 +1150,11 @@ impl ShellState {
     /// `open_db()`. With `keep_alive` an open failure falls back to an in-memory database;
     /// otherwise the shell exits (returns false with `exit_code` set).
     pub fn open_db(&mut self, keep_alive: bool) -> bool {
+        self.open_db_with_flags(keep_alive, false)
+    }
+
+    /// `open_db(p, openFlags)` (`shell.c.in:5725`): `prefer_zip` corresponds to `OPEN_DB_ZIPFILE`.
+    pub fn open_db_with_flags(&mut self, keep_alive: bool, prefer_zip: bool) -> bool {
         if self.db.is_none() {
             let mut name = self.db_filename().map(str::to_owned);
             if let Some(n) = &name
@@ -1153,6 +1164,13 @@ impl ShellState {
                 && !home.is_empty()
             {
                 name = Some(format!("{home}{}", &n[1..]));
+            }
+            if self.open_kind == SHELL_OPEN_UNSPEC && !self.open_deserialize && !self.open_hexdb {
+                if name.as_deref().is_none_or(str::is_empty) {
+                    self.open_kind = SHELL_OPEN_NORMAL;
+                } else if let Some(n) = name.as_deref() {
+                    self.open_kind = deduce_database_type(n, prefer_zip);
+                }
             }
             if !self.open_flags_set {
                 self.open_create = true;
@@ -1173,11 +1191,11 @@ impl ShellState {
                     }
                 }
                 res
+            } else if self.open_kind == SHELL_OPEN_ZIPFILE {
+                // shell.c.in:5774: SHELL_OPEN_ZIPFILE opens :memory: and creates `zip` vtab below.
+                Connection::open_in_memory_with_options(cli_open_options())
             } else {
-                // "if( p->openMode==SHELL_OPEN_UNSPEC ) p->openMode = deduceDatabaseType(...)"
-                let unspec = self.open_kind == 0 && !self.open_deserialize;
-                let append = self.open_kind == 2
-                    || (unspec && name.as_deref().is_some_and(|n| !n.is_empty() && deduce_appendvfs(n)));
+                let append = self.open_kind == SHELL_OPEN_APPENDVFS;
                 open_connection(
                     name.as_deref(),
                     self.open_readonly,
@@ -1276,6 +1294,14 @@ impl ShellState {
                     let _ = sqliters::core::misc_ext::sqlar::register_sqlar(db);
                 }
                 let _ = db.register_module(std::sync::Arc::new(completion::CompletionModule));
+                if self.open_kind == SHELL_OPEN_ZIPFILE {
+                    // shell.c.in:5917-5922
+                    let sql = format!(
+                        "CREATE VIRTUAL TABLE zip USING zipfile({});",
+                        archive::sql_quote_opt(name.as_deref())
+                    );
+                    let _ = db.execute(&sql);
+                }
                 let _ = db.set_trusted_schema(testmode_on);
                 let _ = db.db_config_defensive(Some(!testmode_on));
                 if self.busy_timeout > 0 {
@@ -1301,24 +1327,51 @@ impl ShellState {
     }
 }
 
-/// `deduceDatabaseType()` (shell.c.in:5241), the part that decides on SHELL_OPEN_APPENDVFS: the
-/// file exists, is no ordinary database (no "SQLite format 3" header) and ends with the
-/// 25-byte "Start-Of-SQLite3-" append mark. (A file whose size is a multiple of 512 is never
-/// one with a mark: isDatabaseFile() / the header test decide it as an ordinary database.)
-fn deduce_appendvfs(name: &str) -> bool {
+/// `deduceDatabaseType()` (`shell.c.in:5434-5474`): deduce whether `name` is an ordinary SQLite
+/// database, an `apndvfs` appended database, or a ZIP archive.
+pub(crate) fn deduce_database_type(name: &str, dflt_zip: bool) -> u8 {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = File::open(name) else { return false };
+    let is_zip_ext = |s: &str| {
+        s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".zip")
+    };
+    let by_name = || {
+        if dflt_zip && is_zip_ext(name) {
+            SHELL_OPEN_ZIPFILE
+        } else {
+            SHELL_OPEN_NORMAL
+        }
+    };
+    if !std::path::Path::new(name).exists() {
+        return by_name();
+    }
+    let Ok(mut f) = File::open(name) else {
+        return by_name();
+    };
     let mut hdr = [0u8; 16];
     if f.read_exact(&mut hdr).is_ok() && &hdr == b"SQLite format 3\0" {
-        return false;
+        return SHELL_OPEN_NORMAL;
     }
     let mut mark = [0u8; 25];
-    f.seek(SeekFrom::End(-25)).is_ok() && f.read_exact(&mut mark).is_ok() && &mark[..17] == b"Start-Of-SQLite3-"
+    if f.seek(SeekFrom::End(-25)).is_ok()
+        && f.read_exact(&mut mark).is_ok()
+        && &mark[..17] == b"Start-Of-SQLite3-"
+    {
+        return SHELL_OPEN_APPENDVFS;
+    }
+    let mut eocd = [0u8; 22];
+    if f.seek(SeekFrom::End(-22)).is_ok() && f.read_exact(&mut eocd).is_ok() {
+        if eocd[0] == 0x50 && eocd[1] == 0x4b && eocd[2] == 0x05 && eocd[3] == 0x06 {
+            return SHELL_OPEN_ZIPFILE;
+        }
+    } else if dflt_zip && is_zip_ext(name) {
+        return SHELL_OPEN_ZIPFILE;
+    }
+    SHELL_OPEN_UNSPEC
 }
 
 /// `shell.c.in:15171`: `sqlite3_config(SQLITE_CONFIG_URI, 1)` enables URI filenames for every
 /// connection opened by the shell, including `:memory:` and private temporary databases.
-fn cli_open_options() -> sqliters::ConnectionOpenOptions {
+pub(crate) fn cli_open_options() -> sqliters::ConnectionOpenOptions {
     sqliters::ConnectionOpenOptions {
         uri: true,
         ..sqliters::ConnectionOpenOptions::default()
@@ -1327,7 +1380,7 @@ fn cli_open_options() -> sqliters::ConnectionOpenOptions {
 
 /// `sqlite3_open_v2()` for the shell: `None` / "" = private temporary database, ":memory:" =
 /// in-memory database, anything else a file (or a `file:` URI).
-fn open_connection(
+pub(crate) fn open_connection(
     name: Option<&str>,
     readonly: bool,
     create: bool,
@@ -2799,6 +2852,7 @@ fn process_sqliterc(p: &mut ShellState, override_file: Option<&str>) {
 
 const Z_OPTIONS: &str = concat!(
     "   --                   treat no subsequent arguments as options\n",
+    "   -A ARGS...           run \".archive ARGS\" and exit\n",
     "   -append              append the database to the end of the file\n",
     "   -ascii               set '.mode ascii'\n",
     "   -bail                stop after hitting an error\n",
@@ -2847,6 +2901,7 @@ const Z_OPTIONS: &str = concat!(
     "   -version             show SQLite version\n",
     "   -vfs NAME            use NAME as the default VFS\n",
     "   -vfstrace            enable tracing of all VFS calls\n",
+    "   -zip                 open the file as a ZIP Archive\n",
 );
 
 /// `usage()`.
@@ -3088,13 +3143,23 @@ fn shell_main(argv: &[String]) -> i32 {
             }
             "-deserialize" => {
                 p.open_deserialize = true;
-                p.open_kind = 0;
+                p.open_kind = SHELL_OPEN_UNSPEC;
+                p.open_hexdb = false;
             }
-            // (the last of -append, -deserialize and -hexdb wins: p->openMode)
+            // (the last of -append, -zip, -deserialize and -hexdb wins: p->openMode)
             "-append" => {
-                p.open_kind = 2;
+                p.open_kind = SHELL_OPEN_APPENDVFS;
                 p.open_deserialize = false;
                 p.open_hexdb = false;
+            }
+            "-zip" => {
+                p.open_kind = SHELL_OPEN_ZIPFILE;
+                p.open_deserialize = false;
+                p.open_hexdb = false;
+            }
+            _ if z.starts_with("-A") => {
+                // shell.c.in:15625-15628: remaining arguments belong to `.archive`.
+                break;
             }
             "-maxsize" if i + 1 < argc => {
                 i += 1;
@@ -3215,6 +3280,11 @@ fn shell_main(argv: &[String]) -> i32 {
                     }
                 }
             }
+            "-zip" => {
+                p.open_kind = SHELL_OPEN_ZIPFILE;
+                p.open_deserialize = false;
+                p.open_hexdb = false;
+            }
             "-append" | "-deserialize" | "-nofollow" | "-noinit" | "-exclusive" | "-bail"
             | "-batch" | "-utf8" | "-no-utf8" | "-no-rowid-in-view" | "-unsafe-testing"
             | "-unsafe" | "-v" | "-runtests" | "-test-parse" => {}
@@ -3306,6 +3376,29 @@ fn shell_main(argv: &[String]) -> i32 {
                         return finish(&mut p, rc);
                     }
                 }
+            }
+            _ if z.starts_with("-A") => {
+                // shell.c.in:15984-16003
+                if !az_cmd.is_empty() {
+                    ceprintln!("Error: cannot mix regular SQL or dot-commands with \"{z}\"");
+                    return finish(&mut p, 1);
+                }
+                if !p.open_db_with_flags(false, true) {
+                    return finish(&mut p, 1);
+                }
+                let ar_args: Vec<String> = if z.len() > 2 {
+                    let mut v = Vec::with_capacity(argc - i + 1);
+                    v.push(argv[i - 1].clone());
+                    v.push(z[2..].to_owned());
+                    v.extend_from_slice(&argv[i + 1..]);
+                    v
+                } else {
+                    argv[i..].to_vec()
+                };
+                rc = archive::ar_dot_command(&mut p, true, &ar_args);
+                read_stdin = false;
+                p.stdin_is_interactive = false;
+                break 'second;
             }
             "-safe" => {
                 p.b_safe_mode = true;
