@@ -847,3 +847,36 @@ Koordinatör Tur 9 yönergesindeki **Görev 9A**, **Görev 9B** (tamamı: `misc0
 
 - **Derleme:** `cargo check -j 4 --workspace --all-targets`: 0 hata, değiştirilen tüm dosyalarda 0 uyarı; `sqliters`, `tclsuite`, `testfixture` ikilileri güncel.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; `testdir/` ve geçici `/tmp/sq9b*` temizlendi; bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 19 (Koordinatör Tur 10 — `ext/expert`: `sqlite3expert.c` + `test_expert.c` + CLI `.expert`, 2026-12-23)
+
+Koordinatör Tur 10 yönergesindeki tüm maddeler (`sqlite3expert.c`/`sqlite3expert.h` saf Rust portu, `SQLITE_DBCONFIG_TRIGGER_EQP`, `test_expert.c` Tcl bağlaması, `sqliters-cli` `.expert` nokta komutu) tamamlandı ve canlı referans C trunk (`27b37bc52ecc262e032936c5eb5971df212b84cd`, `3.56.0`) ile birebir doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `188a573e..5c4c5065`, baz `main` = `38747204`):**
+1. `188a573e` — **`SQLITE_DBCONFIG_TRIGGER_EQP` (`vdbeaux.c:2493`, `wherecode.c:125,253`):**
+   - `crates/sqliters-vdbe/src/vdbeaux.rs`: `Program::list_with_trigger_eqp(explain, trigger_eqp)` ve `list_ops_with_trigger_eqp` eklendi (`b_list_subprogs = explain == 1 || trigger_eqp`).
+   - `crates/sqliters-codegen/src/{build.rs,trigger.rs,wherecode.rs}`: `toplevel_explain` / `explain_opcodes_wanted_toplevel` eklendi; `wherecode.rs:160,239` (`wherecode.c:125,253` `sqlite3ParseToplevel(pParse)->explain==2`) tetikleyici alt programları içinde üretim derlemesinde (`sqliters-cli`) de `OP_Explain` üretiyor (`expert1-4.14`).
+   - `crates/sqliters-core/src/{lib.rs,vdbe_host.rs}`: `Connection::db_config_trigger_eqp(Option<bool>) -> bool` eklendi ve 3 `c_list_rows` çağrı noktasına iletildi.
+2. `c9d965a8` — **Kod üreteci C eşlik düzeltmeleri (`build.c:161,172`, `vtab.c:882`):**
+   - `crates/sqliters-codegen/src/parse.rs:333`: `cmdx ::= cmd` kuralında `p.db.init_busy && p.n_err == 0` iken `p.rc = SQLITE_DONE` ayarlandı (`build.c:161,172`); böylece `PRAGMA writable_schema=ON` altında `sqlite_schema.sql` içindeki `; ATTACH ...` ekleri dış sorgunun VDBE programına derlenmiyor (`expert1-12.2`).
+   - `crates/sqliters-codegen/src/{build_tab.rs,vtab.rs}`: `declare_vtab_parse` / `sqlite3_declare_vtab` içindeki `SQLITE_ERROR_MISSING_COLLSEQ` (`no such collation sequence: ...`) `not_supported` olarak yutulmak yerine `prepare_with_mode_logged`'a iletilerek `collation_needed` geri çağrısını tetikliyor (`expert1-10.1.1`).
+3. `ffbd5967` — **`sqlite3expert.c` saf Rust portu (`ext-expert` feature):**
+   - `Cargo.toml`, `crates/sqliters-core/Cargo.toml`, `crates/sqliters-core/src/misc_ext/{mod.rs,expert.rs}`: `unsafe` ve harici crate olmadan `SqliteExpert` (`new`, `config_sample`, `add_sql`, `analyze`, `count`, `report`) tam C mimarisiyle port edildi: iki bellek içi bağlantı (`dbm` + `dbv`), `"expert"` sanal tablo modülü (`ExpertModule`/`ExpertVtab`/`ExpertCsr`), `xBestIndex` kısıt/ORDER BY yakalama, `idxAuthCallback` + `temp.UNIQUE_TABLE_NAME` tetikleyici zinciri, `IdxHash` LIFO aday adlandırma/uyumluluk denetimi, `sqlite_expert_rem()` / `sqlite_expert_sample()` ile `sqlite_stat1` örneklemesi ve `EXPLAIN QUERY PLAN` raporlaması.
+4. `5c4c5065` — **Tcl `sqlite3_expert_new` (`test_expert.c`) ve CLI `.expert` + `.dbconfig trigger_eqp`:**
+   - `crates/sqliters-tcltest/{Cargo.toml,src/harness.rs}`: `ext-expert` etkinleştirildi; `sqlite3_expert_new` ve nesne alt komutları (`sql`, `analyze`, `count`, `report`, `destroy`, `config`), `enter_interp_scope` kapsamı, `SQLITE_ERROR` `zErr==NULL` geri dönüşü (`test_expert.c:140`) ve `sqlite3_db_config ... TRIGGER_EQP` bağlandı.
+   - `crates/sqliters-cli/{Cargo.toml,src/main.rs,src/dotcmd.rs}`: `ext-expert` etkinleştirildi; `.expert [--verbose] [--sample N]` (`shell.c.in:4169-4287, 4354-4357, 10928-10930, 11535-11548`) ve `.dbconfig trigger_eqp` bağlandı.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme & Clippy:** `cargo check -j 4 --workspace --all-targets`: 0 hata; değiştirilen tüm dosya ve satırlarda (yeni `expert.rs` dâhil) **0 derleyici ve 0 Clippy uyarısı**; `sqliters`, `tclsuite`, `testfixture` güncel.
+- **`expert1.test` (C vs Rust):**
+  - `target/debug/tclsuite -v sqlite/ext/expert/expert1.test`: **131/131 PASS (0 hata)** (C referansı `target/sqlite-ref/testfixture` 131/132, yalnız `expert1-4.20.0` C'de düşüyor; Rust `4.20.0` dâhil tamamını geçiyor).
+- **CLI `.expert` ve `.dbconfig trigger_eqp` (C `target/sqlite-ref/sqlite3_ext` ile yan yana `diff`):**
+  - 18/18 senaryo (temel, `--verbose`, `--sample 0/50/100/-5/150/abc/eksik`, `no_new_indexes`, çoklu deyim, tetikleyici EQP, nokta komutuyla iptal, geçersiz seçenek, hatalı SQL + sonraki sorgu, `.help expert`, `.dbconfig trigger_eqp`) stdout/stderr/çıkış kodu **bayt-birebir eşit**.
+- **Regresyon testleri:**
+  - Tcl: `eqp` (64/64), `schema5` (7/7), `trigger1` (93/93), `trigger9` (28/28), `vtab1` (222/222), `vtabA` (18/18) — toplam **6/6 dosya, 432/432 PASS**.
+  - Rust CLI parite süitleri: `cli_c_parity_5h` (12/12), `cli_c_parity_5j` (76/76), `cli_shell_parity` (4/4), `cli_trunk_denetim` (5/5) — toplam **97/97 PASS**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya (`testdir/`, `/tmp/sq10*`) ve bu oturuma ait arka plan süreci yok.
