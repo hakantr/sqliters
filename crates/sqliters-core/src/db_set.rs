@@ -1688,6 +1688,14 @@ impl DatabaseSet {
             btree.init_schema_cache_size();
             self.temp_schema_cache_size = btree.schema_cache_size();
         }
+        // prepare.c:277-281: sqlite3InitOne(db, 1) marks the empty TEMP schema
+        // DB_SchemaLoaded when pBt==0 (or a fresh empty TEMP Btree was just opened
+        // before sqlite3ReadSchema, e.g. PRAGMA temp.* or sqlite3OpenTempDatabase).
+        if !temp.schema.loaded
+            && temp.btree.as_ref().is_none_or(|bt| bt.pager().page_count() == 0)
+        {
+            temp.schema.loaded = true;
+        }
         let rev = self.c_flags_toggled & 0x1000 != 0;
         // sqlite3InitOne(iDb==0): a main database in file format 4 or later clears
         // SQLITE_LegacyFileFmt (ticket #2804)
@@ -2039,6 +2047,12 @@ impl DatabaseSet {
             let mut bt = bt;
             bt.pager_mut().set_reset_database(self.reset_database);
             self.slots[1].btree = Some(bt);
+            // prepare.c:277-281, build.c:5482-5509: if sqlite3InitOne(db, 1) already
+            // set DB_SchemaLoaded while pBt==0, opening the fresh empty TEMP Btree
+            // keeps the empty TEMP schema loaded.
+            if self.slots[1].c_loaded {
+                self.slots[1].schema.loaded = true;
+            }
             self.apply_subj_in_memory();
         }
         Ok(&mut self.slots[1])
