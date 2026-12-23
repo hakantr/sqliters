@@ -1806,6 +1806,8 @@ pub struct SqliteTestHost {
     test_btrees: HashMap<u64, sqliters_btree::Btree>,
     test_btree_cursors: HashMap<u64, TestBtCursor>,
     next_test_btree_id: u64,
+    /// test4.c worker threads (`A`..`Z`).
+    pub(crate) test4: crate::test4::Test4Threads,
     next_backup_id: u64,
     active_evals: usize,
     default_page_size: u32,
@@ -2190,8 +2192,13 @@ impl SqliteTestHost {
         sqliters_core::session::set_strm_chunk_size(64);
         // (a fresh testfixture process starts with sqlite3Config.bExtraSchemaChecks on)
         sqliters_core::set_extra_schema_checks(true);
-        let mut cmd_table = HashMap::with_capacity(DEFAULT_HOST_BUILTINS.len() + 4);
+        let mut cmd_table = HashMap::with_capacity(
+            DEFAULT_HOST_BUILTINS.len() + crate::test4::TEST4_BUILTINS.len() + 4,
+        );
         for &(name, target) in DEFAULT_HOST_BUILTINS {
+            cmd_table.insert(name.to_string(), HostCmdTarget::Builtin(target));
+        }
+        for &(name, target) in crate::test4::TEST4_BUILTINS {
             cmd_table.insert(name.to_string(), HostCmdTarget::Builtin(target));
         }
         if !seed_vfs {
@@ -2243,6 +2250,7 @@ impl SqliteTestHost {
             test_btrees: HashMap::new(),
             test_btree_cursors: HashMap::new(),
             next_test_btree_id: 1,
+            test4: crate::test4::Test4Threads::default(),
             next_backup_id: 1,
             active_evals: 0,
             default_page_size: TESTFIXTURE_DEFAULT_PAGE_SIZE,
@@ -2299,7 +2307,7 @@ impl SqliteTestHost {
         self.lock_geometry
     }
 
-    fn open_options(&self) -> ConnectionOpenOptions {
+    pub(crate) fn open_options(&self) -> ConnectionOpenOptions {
         ConnectionOpenOptions {
             default_page_size: self.default_page_size,
             lock_geometry: self.lock_geometry,
@@ -2327,7 +2335,7 @@ impl SqliteTestHost {
     }
 
     /// sqlite3_vfs_find(0): the head of the registered list.
-    fn disk_vfs(&self) -> Arc<dyn Vfs> {
+    pub(crate) fn disk_vfs(&self) -> Arc<dyn Vfs> {
         sqliters_vfs::vfs_find(None).unwrap_or_else(|| Arc::clone(&self.disk_vfs))
     }
 
@@ -2389,6 +2397,62 @@ impl SqliteTestHost {
             return Some(id);
         }
         self.ptr_to_db.get(clean).copied()
+    }
+
+    pub(crate) fn register_arc_db(&mut self, conn_arc: Arc<Connection>) -> String {
+        let db_id = {
+            let mut sp = self.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+            sp.next_id += 1;
+            DbId(sp.next_id)
+        };
+        self.next_db_id = self.next_db_id.max(db_id.0 + 1);
+        let ptr_token = db_ptr_token(db_id.0);
+        {
+            let mut sp = self.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+            sp.ptrs.insert(ptr_token.clone(), (db_id, Arc::clone(&conn_arc)));
+            sp.mutexes
+                .entry(ptr_token.clone())
+                .or_insert_with(|| Arc::new(ReentrantDbMutex::new()));
+        }
+        self.ptr_to_db.insert(ptr_token.clone(), db_id);
+        self.dbs.insert(
+            db_id,
+            DbSlot::Present(DbHandle {
+                conn: conn_arc,
+                eval_statements: VecDeque::new(),
+                eval_cache_limit: DEFAULT_EVAL_CACHE_LIMIT,
+                last_sort: 0,
+                last_step: 0,
+                last_autoindex: 0,
+                last_vmstep: 0,
+                nullvalue: String::new(),
+                extended_result_codes: false,
+                last_errcode: 0,
+                last_extended_errcode: 0,
+                last_errmsg: None,
+                cmd_registered: false,
+                eval_refs: 0,
+                tx_depth: 0,
+                cb_meta: Rc::new(RefCell::new(DbCallbackMeta::default())),
+            }),
+        );
+        ptr_token
+    }
+
+    pub(crate) fn register_raw_stmt(&mut self, stmt: Statement) -> String {
+        let col_names = stmt.column_names().to_vec();
+        let id = stmt_ptr_token(self.next_stmt_id);
+        self.next_stmt_id += 1;
+        self.stmts.insert(
+            id.clone(),
+            StmtSlot::Present(Box::new(PreparedStmtRecord {
+                stmt,
+                owner_db_id: DbId(0),
+                current_row: None,
+                column_names: col_names,
+            })),
+        );
+        id
     }
 
     fn import_shared_db_ptrs(&mut self, args: &[String]) {
@@ -3383,6 +3447,9 @@ fn dispatch_host_builtin(
 ) -> TclResult<String> {
     host.borrow_mut().import_shared_db_ptrs(args);
     if let Some(r) = crate::printf_cmds::dispatch(builtin, args) {
+        return r;
+    }
+    if let Some(r) = crate::test4::dispatch(host, interp, invoked_name, builtin, args) {
         return r;
     }
     match builtin {

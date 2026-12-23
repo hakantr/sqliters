@@ -18,6 +18,7 @@ mod printf_cmds;
 pub mod regex;
 mod rtree_helpers;
 mod session_cmds;
+mod test4;
 pub mod vtab_helpers;
 
 use std::fs;
