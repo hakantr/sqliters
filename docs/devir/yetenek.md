@@ -957,3 +957,45 @@ Koordinatör Tur 12 yönergesindeki **Görev 12A** (`btree01.sql` testcase 600 &
 
 - **Derleme & Clippy:** Değiştirilen tüm dosya ve satırlarda **0 derleyici hatası ve 0 Clippy uyarısı**; `sqliters` ve `tclsuite` ikilileri güncel.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya (`testdir/`, `/tmp/sq12*`, `cov-20261218.db`) ve bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 22 (Koordinatör Tur 13 — C Trunk `d277650` `SOURCE_ID` + `SQLITE_ENABLE_SANDBOX_FUNCTION`, `unionvtabfault` & `fuzzerfault` Non-OOM Eşliği, Y-68 `SQLITERS_TEST_NAMES=1` Denetimi, 2026-12-23)
+
+Koordinatör Tur 13 yönergesindeki **Görev 13A** (`SQLITE_SOURCE_ID` / `FTS5_SOURCE_ID` trunk `d277650` güncellemesi + varsayılan kapalı `sandbox-function` Cargo feature'ı ile `exprSandbox`) ve **Görev 13B** (`fuzzerfault.test` / `unionvtabfault.test` non-OOM eşliği + sıkı `SQLITERS_TEST_NAMES=1` denetimiyle `tools/c-ref/sapmalar.tsv` güncellemesi) tamamlandı ve canlı referans C trunk (`d277650deb2b3b29f8d8cfdce2469a29a240849e`, `2026-12-23 18:17:37 5a675c7f...`) ile doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `b51af0ba..75e8bebf`, baz `main` = `8450c900`):**
+1. `b51af0ba` — **Görev 13A (`SQLITE_SOURCE_ID` / `FTS5_SOURCE_ID` + `SQLITE_ENABLE_SANDBOX_FUNCTION`):**
+   - `crates/sqliters-types/src/limits.rs:11` (`SQLITE_SOURCE_ID`) ve `crates/sqliters-ext/src/fts5.rs:40` (`FTS5_SOURCE_ID`) C trunk `d277650deb2b3b29f8d8cfdce2469a29a240849e` (`2026-12-23 18:17:37 5a675c7f9f4d5303b185de1b5bf436689b09e0b81a858b91eecda21d459ab8f8`) değerine güncellendi.
+   - Varsayılan olarak kapalı `sandbox-function` Cargo feature'ı `Cargo.toml`, `crates/{sqliters-types,sqliters-codegen,sqliters-core,sqliters-cli,sqliters-tcltest}/Cargo.toml` boyunca bağlandı; `crates/sqliters-types/src/compile_options.rs:321` yalnızca feature açıkken `"ENABLE_SANDBOX_FUNCTION"` ekler; `crates/sqliters-tcltest/src/harness.rs:816` `("sandbox", cfg!(feature = "sandbox-function"))` olarak güncellendi.
+   - `crates/sqliters-codegen/src/{expr.rs,sqliteint.rs,wherecode.rs}`: C `sqlite/src/expr.c:1259-1292` (`exprSandbox`, trunk `d277650` sabitlik-karşılaştırmadan-önce düzeltmesi dâhil) port edildi: `len == 3`, `sqlite3_expr_is_constant(a0) != 0`, `sqlite3_expr_is_constant_or_function(a0, 0) != 0`, `sqlite3_expr_compare(a0, a2) == 0`, `!sqlite3_expr_contains_subquery(a1)` ve aynı deyimde `Parse::sandbox_keys` benzersizlik kontrolü.
+   - **Doğrulama:**
+     - `--features sandbox-function` CLI (`sqliters < sqlite/test/sandbox1.sql`): **`12 tests run with 0 errors`** (`100..210`, `180` ve `181` dâhil).
+     - Varsayılan CLI (`sqliters -list < sqlite/test/sandbox1.sql`): **`1 test run with 0 errors`** (testcase 999 = C `sqlite3_ext -list`).
+     - `diff -u` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters`): `sqlite_version()`, `sqlite_source_id()`, `fts5_source_id()` ve `PRAGMA compile_options;` **bayt-birebir eşit (0 fark)**.
+     - `ctime.test`: **90/90 PASS**; `sqliters-types --lib`: **18/18 PASS**; `sqliters-codegen --lib` (varsayılan + `--features sandbox-function`): **48/48 PASS**.
+2. `1e11263c` — **Görev 13B.1 (`unionvtabfault.test` & `fuzzerfault.test` non-OOM eşliği):**
+   - `fuzzerfault.test` canlı C `testfixture` ile karşılaştırıldığında zaten **27/27 non-OOM alt testi %100 eşit** (C `2397/0`, R `264/0`; fark yalnız `-oom-{transient,persistent}`).
+   - `unionvtabfault.test` karşılaştırmasında 1 fazla `-interrupt` noktası (`unionvtabfault-1.1-interrupt.434`, C'de `433`) saptandı. Kök neden: `crates/sqliters-core/src/misc_ext/unionvtab.rs:645-670` `pragma_table_info` bildirim sorgusunu `ctx.query_sql` / `while let StepResult::Row` döngüsüyle **iki kez** adımlıyordu (son `Halt` için 1 fazla VDBE adımı); oysa C `sqlite/ext/misc/unionvtab.c:1001-1018` `sqlite3_step(pStmt)` çağrısını **bir kez** yapıp `sqlite3_declare_vtab` sonrası `unionFinalize` çağırır.
+   - `unionvtab.rs` C `unionvtab.c:1001-1018` ile birebir hizalandı (`prepare_main`, tek `step_stmt`, `declare_vtab`, `finalize_stmt`).
+   - **Doğrulama:** `unionvtabfault.test` **C `2191/0` (non-OOM `465`), R `646/0` (non-OOM `465`) -> `nonOOM_diff C=0 R=0`**; `unionvtab.test` **117/117**, `swarmvtab.test` **39/39**, `swarmvtab2.test` **7/7**, `swarmvtab3.test` **24/24**, `swarmvtabfault.test` **77/77**, `sqliters-core --features fts5,rtree --lib` **345/345 PASS**.
+3. `75e8bebf` — **Görev 13B.2 (Sıkı `SQLITERS_TEST_NAMES=1` denetimi ve `tools/c-ref/sapmalar.tsv`):**
+   - Canlı C `target/sqlite-ref/testfixture` vs `SQLITERS_TEST_NAMES=1 target/debug/tclsuite` ile 11 dosya denetlendi; her iki tarafta `0` hata **ve** non-OOM alt test adı farkı **sıfır** olan **10 dosya** `tools/c-ref/sapmalar.tsv`'ye (`bellek-sayi ... Y-68 geçici`) eklendi:
+     - `fts3defer.test` (C `1760/0`, R `686/0`, non-OOM fark `0`)
+     - `fts3fault2.test` (C `21232/0`, R `1607/0`, non-OOM `277/277`, fark `0`)
+     - `fuzzerfault.test` (C `2397/0`, R `264/0`, non-OOM `27/27`, fark `0`)
+     - `incrblob_err.test` (C `2699/0`, R `1873/0`, non-OOM fark `0`)
+     - `malloc3.test` (C `1602/0`, R `14/0`, saf `pc=X.iFail=Y` malloc döngüsü, non-OOM `0/0`)
+     - `malloc4.test` (C `14/0`, R `28/0`, saf `sqlite3_memdebug_fail $n` döngüsü, non-OOM `0/0`)
+     - `mallocJ.test` (C `336/0`, R `44/0`, saf `do_malloc_test`, non-OOM `0/0`)
+     - `shared_err.test` (C `9035/0`, R `6550/0`, `shared_ioerr-*` dâhil non-OOM `6438/6438`, fark `0`)
+     - `unionvtabfault.test` (C `2191/0`, R `646/0`, `-interrupt`/`-ioerr` dâhil non-OOM `465/465`, fark `0`)
+     - `zipfilefault.test` (C `1122/0`, R `247/0`, non-OOM `45/45`, fark `0`)
+   - **Dışarıda bırakılan dosya (`sapmalar.tsv`'ye EKLENMEDİ):**
+     - `sqlite/test/fts3fault.test` (C `20582/0`, R `2122/0`): **`fts3fault-8.{3,4,5}-ioerr-{persistent,transient}.<N>` altında 294 fazla non-OOM I/O alt testi** (`matchinfo(t8, 'a')`/`'l'` çağrısında 50.000 tekrarlı `'c '` belirtecinin 49 taşma sayfası C'de `fts4_deferred` ile atlanırken Rust'ta okunuyor).
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme & Clippy:** Değiştirilen tüm dosyalarda **0 derleyici hatası ve 0 Clippy uyarısı**; varsayılan `target/debug/sqliters` ve `target/debug/tclsuite` ikilileri güncel.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; `testdir/` ve geçici dosyalar temizlendi; bu oturuma ait arka plan süreci yok.
