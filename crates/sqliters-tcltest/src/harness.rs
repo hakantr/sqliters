@@ -7130,8 +7130,12 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
     match conn.try_close() {
         Ok(()) => {
             let mut h = host.borrow_mut();
-            if let Some(ref tok) = ptr_token {
-                h.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner()).mutexes.remove(tok);
+            {
+                let mut sp = h.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref tok) = ptr_token {
+                    sp.mutexes.remove(tok);
+                }
+                sp.diags.remove(&db_id);
             }
             if matches!(h.cmd_table.get(db_name), Some(&HostCmdTarget::Db(id)) if id == db_id) {
                 h.cmd_table.remove(db_name);
@@ -7168,12 +7172,16 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
                             h.cmd_table.remove(db_name);
                         }
                         let conn_arc = Arc::new(connection);
-                        if let Some(ref tok) = ptr_token {
-                            h.shared_ptrs
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .ptrs
-                                .insert(tok.clone(), (db_id, Arc::clone(&conn_arc)));
+                        {
+                            let mut sp = h.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref tok) = ptr_token {
+                                sp.ptrs.insert(tok.clone(), (db_id, Arc::clone(&conn_arc)));
+                            }
+                            let d = sp.diags.entry(db_id).or_default();
+                            d.last_errcode = error.extended_code & 0xff;
+                            d.last_extended_errcode = error.extended_code;
+                            d.last_errmsg = Some(errmsg.clone());
+                            d.extended_result_codes = extended_result_codes;
                         }
                         h.dbs.insert(
                             db_id,
