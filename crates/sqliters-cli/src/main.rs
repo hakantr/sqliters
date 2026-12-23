@@ -1270,8 +1270,9 @@ impl ShellState {
                 }
                 #[cfg(unix)]
                 if !self.b_safe_mode {
-                    let _ = sqliters::core::misc_ext::fileio::register_fileio(db);
+                    let _ = sqliters::core::misc_ext::fileio::register_fileio_functions(db);
                     let _ = db.register_module(std::sync::Arc::new(fsdir::FsDirModule::new(std::sync::Arc::clone(&self.fsdir_max_length))));
+                    let _ = sqliters::core::misc_ext::zipfile::register_zipfile(db);
                 }
                 let _ = db.register_module(std::sync::Arc::new(completion::CompletionModule));
                 let _ = db.set_trusted_schema(testmode_on);
