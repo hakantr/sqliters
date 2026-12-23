@@ -30,19 +30,13 @@ pub(crate) fn rollback_all_databases_trip(
     reload_schemas_if_changed: bool,
     trip_code: i32,
 ) -> Result<()> {
-    let escalated = !ctx.inner.db_set.all_btrees_held()
-        && ctx.inner.db_set.slots().iter().any(|s| {
-            s.btree.as_ref().is_some_and(|bt| {
-                !bt.holds_mutex() && bt.transaction_state() != TransactionState::Open
-            })
-        });
-    if escalated {
-        ctx.inner.db_set.enter_btrees();
-    }
+    // main.c:1522 (`sqlite3RollbackAll`): unconditionally obtain all b-tree mutexes before
+    // rolling back any database and hold them through `sqlite3ResetAllSchemasOfConnection`
+    // (`main.c:1558`), so no other shared-cache connection can slip in between the page rollback
+    // and the shared schema reset (`sharedA-2.4`).
+    ctx.inner.db_set.enter_btrees();
     let res = rollback_all_databases_trip_inner(ctx, reload_schemas_if_changed, trip_code);
-    if escalated {
-        ctx.inner.db_set.leave_btrees();
-    }
+    ctx.inner.db_set.leave_btrees();
     res
 }
 
@@ -257,22 +251,9 @@ pub(crate) fn commit_all_databases(
     }
 
     // Step 5: Atomic two-phase commit across all open `Btree`s (`commit_btrees_two_phase`).
-    // If any unheld sharable btree is in a transaction or we need `main`'s path for a multi-DB
-    // super-journal, escalate to hold all btree mutexes (`btreeLockCarefully`) for Step 5.
-    let n_write = ctx
-        .inner
-        .db_set
-        .slots()
-        .iter()
-        .filter(|s| s.btree.as_ref().is_some_and(|bt| bt.transaction_state() == TransactionState::Write))
-        .count();
-    let need_escalate = !ctx.inner.db_set.all_btrees_held()
-        && ((!ctx.inner.db_set.main_btree().holds_mutex() && n_write > 1)
-            || ctx.inner.db_set.slots().iter().any(|s| {
-                s.btree.as_ref().is_some_and(|bt| {
-                    !bt.holds_mutex() && bt.transaction_state() != TransactionState::Open
-                })
-            }));
+    // Escalate to hold all btree mutexes (`sqlite3BtreeEnterAll`, vdbeaux.c:2850) when under a
+    // partial `lockMask` so unheld sharable btrees are never dereferenced without their mutex.
+    let need_escalate = !ctx.inner.db_set.all_btrees_held();
     if need_escalate {
         ctx.inner.db_set.enter_btrees();
     }

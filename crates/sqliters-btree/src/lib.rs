@@ -353,6 +353,10 @@ pub struct SharedSlot {
     /// Orders the slots a connection locks together (replaces the `BtShared` address order of
     /// btmutex.c:131-139: every handle locks in ascending `id`, so no wait cycle can form).
     id: u64,
+    /// `BtShared.pSchema` (btreeInt.h:448, btree.c:11586 `sqlite3BtreeSchema`): opaque in-memory
+    /// schema owned by the shared cache while `nRef > 0` and dropped automatically when the last
+    /// connection leaves the sharing list (`removeFromSharingList`, btree.c:3001-3004).
+    shared_schema: std::sync::Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
 }
 
 /// `sqlite3SharedCacheList` (btree.c:85): the process-wide list of `BtShared` objects that
@@ -415,7 +419,33 @@ impl SharedSlot {
             key,
             vfs_name,
             id: NEXT_SLOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            shared_schema: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Accesses or lazily initializes the opaque `BtShared.pSchema` slot (`sqlite3BtreeSchema`,
+    /// btree.c:11586-11596).
+    pub fn with_shared_schema<T, R>(&self, init: impl FnOnce() -> T, f: impl FnOnce(&mut T) -> R) -> R
+    where
+        T: std::any::Any + Send + Sync + 'static,
+    {
+        let mut guard = self
+            .shared_schema
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.get_or_insert_with(|| Box::new(init()));
+        let typed = entry
+            .downcast_mut::<T>()
+            .expect("SharedSlot::shared_schema type mismatch");
+        f(typed)
+    }
+
+    /// Drops the opaque `BtShared.pSchema` slot if present.
+    pub fn clear_shared_schema(&self) {
+        *self
+            .shared_schema
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Monotonic ordering identifier for `btreeLockCarefully` (btmutex.c:105-136).

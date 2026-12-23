@@ -943,8 +943,8 @@ impl Host for CgenHost<'_> {
         // (the rows stay kept until the prepare ends: a module's connect inside this prepare
         // loads the schema it sees from the same read, `Statement::prepare_program_in_session`)
         let kept = self.db_set().slots().get(i_db).and_then(|s| match &self.src {
-            Source::Lent { .. } => s.c_peek_schema_rows_for_load(),
-            Source::Refs { .. } => s.c_peek_schema_rows(),
+            Source::Lent { .. } => s.c_peek_schema_rows_for_load().or_else(|| s.shared_schema_rows()),
+            Source::Refs { .. } => s.c_peek_schema_rows().or_else(|| s.shared_schema_rows()),
         });
         let read = match &self.src {
             Source::Lent { inner, .. } => match kept {
@@ -1497,10 +1497,16 @@ pub(crate) fn nested_prepare_key(
         s.name.hash(&mut h);
         (
             s.btree.is_some(),
-            s.btree.as_ref().is_some_and(|bt| bt.pager().is_readonly()),
+            s.btree.as_ref().is_some_and(|bt| bt.holds_mutex() && bt.pager().is_readonly()),
             s.schema.schema_cookie as i32 + i32::from(ahead == Some(i)),
             s.c_generation,
-            s.btree.as_ref().map_or(4, |bt| (bt.pager().header().schema_format as u8).max(1)),
+            s.btree.as_ref().map_or(4, |bt| {
+                if bt.holds_mutex() {
+                    (bt.pager().header().schema_format as u8).max(1)
+                } else {
+                    4
+                }
+            }),
             s.c_loaded,
         )
             .hash(&mut h);

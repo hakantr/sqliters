@@ -2430,6 +2430,7 @@ impl VdbeHost for WriteHost<'_, '_> {
         }
         if i_cookie == 1 {
             slot.schema.schema_cookie = (val as u32).wrapping_sub(u32::from(p5));
+            slot.publish_cookie_to_shared_schema();
             self.ctx.inner.schema_changed_in_tx = true;
         }
         if i_db == 1 {
@@ -2609,6 +2610,9 @@ impl VdbeHost for WriteHost<'_, '_> {
         self.note_c_schema_change(i_db, &tbl_before, false);
         crate::cgen::c_apply_schema_event(self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::Unlink { opcode, name: name.to_owned() });
         self.ctx.inner.db_set.rebind_all_collations(&self.ctx.inner.collations);
+        if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
+            slot.publish_shared_schema_unlink(opcode, name);
+        }
         self.ctx.inner.schema_generation += 1;
         self.ctx.inner.v1_expire_generation += 1;
         self.ctx.inner.schema_changed_in_tx = true;
@@ -2619,6 +2623,9 @@ impl VdbeHost for WriteHost<'_, '_> {
         let tbl_before = self.ctx.inner.db_set.c_tbl_names();
         crate::vtab_calls::vtab_call_create(self.ctx, DatabaseId(i_db), name)?;
         self.note_c_schema_change(i_db, &tbl_before, false);
+        if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
+            slot.publish_shared_schema_from_btree();
+        }
         Ok(())
     }
 
@@ -2626,6 +2633,9 @@ impl VdbeHost for WriteHost<'_, '_> {
         let tbl_before = self.ctx.inner.db_set.c_tbl_names();
         crate::vtab_calls::vtab_call_destroy(self.ctx, DatabaseId(i_db), name)?;
         self.note_c_schema_change(i_db, &tbl_before, false);
+        if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
+            slot.publish_shared_schema_from_btree();
+        }
         Ok(())
     }
 
@@ -2694,6 +2704,9 @@ impl VdbeHost for WriteHost<'_, '_> {
         crate::cgen::c_apply_schema_event(
             self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::LoadAnalysis(loaded_rows.unwrap_or_default()),
         );
+        if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
+            slot.publish_shared_schema_from_btree();
+        }
         self.ctx.inner.schema_generation = self.ctx.inner.schema_generation.wrapping_add(1);
         self.ctx.inner.v1_expire_generation = self.ctx.inner.v1_expire_generation.wrapping_add(1);
         Ok(())
@@ -2871,6 +2884,9 @@ impl VdbeHost for WriteHost<'_, '_> {
         self.note_c_schema_change(i_db, &tbl_before, true);
         crate::cgen::c_apply_schema_event(self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::Parse(init_rows));
         self.ctx.inner.db_set.rebind_all_collations(&self.ctx.inner.collations);
+        if let Some(slot) = self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)) {
+            slot.publish_shared_schema_from_btree();
+        }
         self.ctx.inner.schema_generation += 1;
         self.ctx.inner.v1_expire_generation += 1;
         self.ctx.inner.schema_changed_in_tx = true;
@@ -3212,21 +3228,33 @@ pub(crate) fn run_module_statement(
     sql: &str,
     params: &[Value],
 ) -> Option<Result<(Vec<Vec<Value>>, u64)>> {
-    // sqlite3_step(): "while( (rc = sqlite3Step(v))==SQLITE_SCHEMA && cnt++ <
-    // SQLITE_MAX_SCHEMA_RETRY ){ ... rc2 = rc = sqlite3Reprepare(v); ... }"
-    for _ in 0..crate::SQLITE_MAX_SCHEMA_RETRY {
-        match run_module_statement_once(ctx, sql, params)? {
-            Err(e) if e.code == ErrorCode::Schema => {
-                // (OP_Transaction found the schema cookie changed: sqlite3ResetOneSchema(db,
-                // iDb); sqlite3Reprepare() prepares the statement on the reloaded schema)
-                if let Err(e) = reload_changed_schemas(ctx) {
-                    return Some(Err(e));
-                }
-            }
-            r => return Some(r),
-        }
+    // prepare.c:695 (`sqlite3LockAndPrepare`): hold all b-tree mutexes while preparing and
+    // executing a nested virtual-table statement (`shared9-1.5..1.7`).
+    let entered = !ctx.inner.db_set.all_btrees_held();
+    if entered {
+        ctx.inner.db_set.enter_btrees();
     }
-    Some(Err(SqliteError::new(ErrorCode::Schema, "database schema has changed")))
+    let out = (|| {
+        // sqlite3_step(): "while( (rc = sqlite3Step(v))==SQLITE_SCHEMA && cnt++ <
+        // SQLITE_MAX_SCHEMA_RETRY ){ ... rc2 = rc = sqlite3Reprepare(v); ... }"
+        for _ in 0..crate::SQLITE_MAX_SCHEMA_RETRY {
+            match run_module_statement_once(ctx, sql, params)? {
+                Err(e) if e.code == ErrorCode::Schema => {
+                    // (OP_Transaction found the schema cookie changed: sqlite3ResetOneSchema(db,
+                    // iDb); sqlite3Reprepare() prepares the statement on the reloaded schema)
+                    if let Err(e) = reload_changed_schemas(ctx) {
+                        return Some(Err(e));
+                    }
+                }
+                r => return Some(r),
+            }
+        }
+        Some(Err(SqliteError::new(ErrorCode::Schema, "database schema has changed")))
+    })();
+    if entered {
+        ctx.inner.db_set.leave_btrees();
+    }
+    out
 }
 
 /// The schemas whose cookie another connection changed are read again (sqlite3ResetOneSchema
@@ -3416,20 +3444,27 @@ pub(crate) fn run_kept_module_statement(
     sql: &str,
     params: &[Value],
 ) -> Option<Result<(Vec<Vec<Value>>, u64)>> {
-    let key = {
-        let ctx = &*ctx;
-        crate::cgen::nested_prepare_key(
-            &crate::cgen::DbState::of_ctx(ctx), &ctx.inner.functions, &ctx.inner.collations, ctx.inner.schema_generation,
-        )
-    };
-    let prog = ctx.inner.db_set.vtab_registry().module_program(sql, key)?;
-    for _ in 0..crate::SQLITE_MAX_SCHEMA_RETRY {
-        match run_module_program(ctx, Arc::clone(&prog), sql, params) {
-            Some(Err(e)) if e.code == ErrorCode::Schema => return None,
-            r => return r,
-        }
+    let entered = !ctx.inner.db_set.all_btrees_held();
+    if entered {
+        ctx.inner.db_set.enter_btrees();
     }
-    None
+    let out = (|| {
+        let key = {
+            let ctx = &*ctx;
+            crate::cgen::nested_prepare_key(
+                &crate::cgen::DbState::of_ctx(ctx), &ctx.inner.functions, &ctx.inner.collations, ctx.inner.schema_generation,
+            )
+        };
+        let prog = ctx.inner.db_set.vtab_registry().module_program(sql, key)?;
+        match run_module_program(ctx, Arc::clone(&prog), sql, params) {
+            Some(Err(e)) if e.code == ErrorCode::Schema => None,
+            r => r,
+        }
+    })();
+    if entered {
+        ctx.inner.db_set.leave_btrees();
+    }
+    out
 }
 
 fn run_module_program(
