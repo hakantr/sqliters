@@ -1755,6 +1755,32 @@ enum PrepInner<'x> {
     Lent(&'x mut ConnectionInner),
 }
 
+/// Prepares a module's validation query (`sqlite3_prepare_v3` + `sqlite3_finalize`, e.g.
+/// `fts3ContentColumns` `5f02040` / `fts5VocabOpenMethod` `7e4e637` / `rtreeInit` `b44d57e`)
+/// with `Source::Lent` so missing virtual tables connect and `xBestIndex` callbacks run on the
+/// connection, while mirroring `prepare_nested` (`db.n_vdbe_exec = 1`, `db.x_auth = false`,
+/// preserved outer `check_schema` and pragma-effect state).
+pub(crate) fn c_prepare_module_check(inner: &mut ConnectionInner, sql: &str) -> PrepareResult {
+    let effects = take_c_pragma_effects();
+    let temp = take_c_temp_opened();
+    let rowest = take_c_rowest_clamped();
+    let quiet = C_QUIET.with(|c| c.replace(true));
+    let pending_check = sqliters_codegen::take_check_schema();
+    let r = c_generator_scope(inner, |mut db| {
+        db.n_vdbe_exec = 1;
+        db.x_auth = false;
+        db.schema_not_loaded = false;
+        sqliters_codegen::prepare_tail(db, sql).0
+    });
+    let _ = sqliters_codegen::take_check_schema();
+    sqliters_codegen::set_check_schema(pending_check);
+    C_QUIET.with(|c| c.set(quiet));
+    C_PRAGMA_EFFECTS.with(|c| *c.borrow_mut() = effects);
+    C_TEMP_OPENED.with(|c| c.set(temp));
+    C_ROWEST.with(|c| *c.borrow_mut() = rowest);
+    r
+}
+
 fn c_prepare_impl(
     inner: PrepInner<'_>,
     sql: &str,

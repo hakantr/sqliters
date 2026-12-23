@@ -586,6 +586,7 @@ fn truncate_segment(
 ) -> Result<()> {
     let mut root: Vec<u8> = Vec::new();
     let mut block: Vec<u8> = Vec::new();
+    let mut i_height = 0i32;
     let mut i_block = 0i64;
     let mut i_new_start = 0i64;
     let mut i_old_start = 0i64;
@@ -601,12 +602,21 @@ fn truncate_segment(
         let a_root = value_blob(&row[4]).unwrap_or_default();
         i_old_start = value_int64(&row[1]);
         truncate_node(&a_root, &mut root, term, &mut i_block)?;
+        let (h, _) = get_varint32(&a_root, 0);
+        i_height = h;
     }
     while i_block != 0 {
         i_new_start = i_block;
         let a_block = p.read_block(ctx, i_block)?;
         truncate_node(&a_block, &mut block, term, &mut i_block)?;
+        // fts3_write.c:4771 (trunk f2fdd38): each descent must strictly decrease b-tree height
+        // by 1; otherwise a corrupt segment b-tree could loop forever.
+        let (i_new, _) = get_varint32(&a_block, 0);
+        if i_new != i_height - 1 {
+            return Err(corrupt());
+        }
         write_segment(p, ctx, i_new_start, &block)?;
+        i_height = i_new;
     }
     if i_new_start != 0 {
         p.exec(

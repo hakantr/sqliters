@@ -254,7 +254,7 @@ fn msr_cancel(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize) -> Res
         let (b_desc_idx, b_desc) = (lock(&st).b_desc_idx, csr.b_desc);
         let ev = Eval { b_desc, b_desc_idx };
         loop {
-            ev.next_row(&mut csr.tree, e);
+            ev.next_row(&mut csr.tree, e)?;
             if csr.tree.nodes[e].b_eof {
                 return Err(corrupt());
             }
@@ -269,7 +269,7 @@ fn msr_cancel(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize) -> Res
 /// The range of the column list that starts at `start` of `buf`, with its terminator.
 fn column_list_range(buf: &[u8], start: usize) -> std::ops::Range<usize> {
     let mut p = start;
-    columnlist_copy(None, buf, &mut p);
+    let _ = columnlist_copy(None, 0, buf, &mut p);
     start.min(buf.len())..(p + 1).min(buf.len())
 }
 
@@ -332,7 +332,7 @@ fn eval_phrase_poslist(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usiz
             let b_eof_save = csr.tree.nodes[p_run].b_eof;
             eval_restart(csr, ctx, Some(p_run))?;
             while !csr.tree.nodes[p_run].b_eof {
-                ev.next_row(&mut csr.tree, p_run);
+                ev.next_row(&mut csr.tree, p_run)?;
                 if !b_eof_save && csr.tree.nodes[p_run].i_docid == i_docid {
                     break;
                 }
@@ -343,7 +343,7 @@ fn eval_phrase_poslist(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usiz
         }
         if b_tree_eof {
             while !csr.tree.nodes[p_run].b_eof {
-                ev.next_row(&mut csr.tree, p_run);
+                ev.next_row(&mut csr.tree, p_run)?;
             }
         }
         let mut b_match = true;
@@ -404,7 +404,7 @@ fn eval_phrase_poslist(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usiz
         i_this = v;
     }
     while i_this < i_col as i32 {
-        columnlist_copy(None, buf, &mut p);
+        let _ = columnlist_copy(None, 0, buf, &mut p);
         if b(buf, p) == 0x00 {
             return Ok(None);
         }
@@ -512,7 +512,7 @@ fn eval_gather_stats(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize)
     let _root = csr.tree.root.unwrap();
     while !is_eof {
         loop {
-            ev.next_row(&mut csr.tree, p_root);
+            ev.next_row(&mut csr.tree, p_root)?;
             is_eof = csr.tree.nodes[p_root].b_eof;
             csr.require_seek = true;
             csr.i_prev_id = csr.tree.nodes[p_root].i_docid;
@@ -534,7 +534,7 @@ fn eval_gather_stats(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize)
     } else {
         eval_restart(csr, ctx, Some(p_root))?;
         loop {
-            ev.next_row(&mut csr.tree, p_root);
+            ev.next_row(&mut csr.tree, p_root)?;
             if csr.tree.nodes[p_root].b_eof {
                 return Err(corrupt());
             }

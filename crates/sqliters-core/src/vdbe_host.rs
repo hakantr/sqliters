@@ -3240,15 +3240,7 @@ pub(crate) fn module_statement_prepare_check(ctx: &mut ExecContext<'_>, sql: &st
     ctx.inner.c_read_pending_schema_rows()?;
     let flags = crate::cgen::module_prep_flags();
     let _prep_flags = (flags != 0).then(|| crate::cgen::PrepFlagsScope::enter(flags));
-    let (res, _) = crate::cgen::prepare_nested(
-        &crate::cgen::DbState::of_ctx(ctx),
-        &ctx.inner.functions,
-        &ctx.inner.collations,
-        sql,
-        true,
-        None,
-    );
-    match res {
+    match crate::cgen::c_prepare_module_check(ctx.inner, sql) {
         PrepareResult::Error { code, message, .. } => Err(SqliteError::with_extended(code, message)),
         _ => Ok(()),
     }

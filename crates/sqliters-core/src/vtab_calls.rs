@@ -104,18 +104,26 @@ pub(crate) fn eval_rtreecheck(
     };
     ctx.ensure_read_db(db_id, true)?;
     crate::vtab::vtab_flush_shadow_all(ctx)?;
-    let column_count = |ctx: &mut ExecContext<'_>, name: &str| -> Option<i64> {
+    let column_count = |ctx: &mut ExecContext<'_>, name: &str, allow_vtab: bool| -> Option<i64> {
         use sqliters_codegen::mainapi::SchemaTableKind;
         let info = crate::cgen::c_find_table(ctx.inner, db_id, name)?;
         if info.kind == SchemaTableKind::Ordinary {
             return Some(info.n_col as i64);
         }
         if info.kind == SchemaTableKind::Virtual {
+            if !allow_vtab {
+                return None;
+            }
             let (_, _, declared, _) =
                 crate::vtab::ensure_vtab_connected_unheld(ctx, db_id, name, false).ok()??;
             return Some(declared.visible_columns().len() as i64);
         }
         if info.kind == SchemaTableKind::View {
+            let _flags = (!allow_vtab).then(|| {
+                crate::cgen::ModulePrepFlagsScope::enter(
+                    sqliters_codegen::consts::SQLITE_PREPARE_NO_VTAB as u32,
+                )
+            });
             let q = format!(
                 "SELECT * FROM {}.{} LIMIT 1",
                 quote_shadow_ident(&db_name),
@@ -126,8 +134,15 @@ pub(crate) fn eval_rtreecheck(
         }
         None
     };
-    let n_aux = column_count(ctx, &format!("{tbl_name}_rowid")).map_or(0, |n| n - 2);
-    let Some(n_col) = column_count(ctx, &tbl_name) else {
+    // rtree.c:4286 (trunk b44d57e): shadow table %_rowid must not be a virtual table.
+    let rowid_name = format!("{tbl_name}_rowid");
+    if crate::cgen::c_find_table(ctx.inner, db_id, &rowid_name)
+        .is_some_and(|info| info.kind == sqliters_codegen::mainapi::SchemaTableKind::Virtual)
+    {
+        return Err(logic_error());
+    }
+    let n_aux = column_count(ctx, &rowid_name, false).map_or(0, |n| n - 2);
+    let Some(n_col) = column_count(ctx, &tbl_name, true) else {
         return Err(logic_error());
     };
     let n_dim = (n_col - 1 - n_aux) / 2;
@@ -157,13 +172,19 @@ pub(crate) fn eval_rtreecheck(
         .first()
         .and_then(|r| r.get(1))
         .is_some_and(|v| matches!(v, Value::Integer(_)));
-    let report = sqliters_ext::run_rtreecheck(
-        |sql, p| query_internal_vtab_sql(ctx, sql, p),
-        &db_name,
-        &tbl_name,
-        n_dim as usize,
-        is_int,
-    )
+    let report = {
+        // rtree.c:3991 (trunk b44d57e): shadow-table queries run with SQLITE_PREPARE_NO_VTAB.
+        let _no_vtab = crate::cgen::ModulePrepFlagsScope::enter(
+            sqliters_codegen::consts::SQLITE_PREPARE_NO_VTAB as u32,
+        );
+        sqliters_ext::run_rtreecheck(
+            |sql, p| query_internal_vtab_sql(ctx, sql, p),
+            &db_name,
+            &tbl_name,
+            n_dim as usize,
+            is_int,
+        )
+    }
     .map_err(|e| {
         if e.code == ErrorCode::Error {
             logic_error()

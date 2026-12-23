@@ -1462,6 +1462,70 @@ impl Recover {
     ///
     /// If the recovery handle uses SQL callbacks, then callbacks containing the associated
     /// "CREATE TABLE" and "CREATE INDEX" statements are made.
+    /// `recoverCreateObject()` (sqlite3recover.c:1237, trunk b6aa64b): execute a recovered
+    /// CREATE statement against `out` and invoke `cb` only if it actually added an entry to
+    /// `sqlite_schema` (reporting the stored SQL rather than the raw input).
+    fn recover_create_object(
+        &mut self,
+        out: &Connection,
+        z_sql: Option<&str>,
+        b_table: bool,
+        i_root: i64,
+        cb: &mut dyn FnMut(&str) -> i32,
+    ) {
+        let mut i_max = 0i64;
+        let p_stmt = self.recover_prepare(out, "SELECT max(rowid) FROM sqlite_schema");
+        if let Some(mut st) = p_stmt {
+            if let Ok(StepResult::Row(r)) = st.step() {
+                i_max = col_i64(r.values(), 0);
+            }
+            self.recover_finalize(Some(st));
+        }
+        if self.err_code() != SQLITE_OK {
+            return;
+        }
+
+        let (rc, _, e) = Self::recover_one_stmt(out, z_sql);
+        if rc != SQLITE_OK {
+            if rc != SQLITE_ERROR
+                && let Some(e) = e
+            {
+                self.recover_db_error(&e);
+            }
+            return;
+        }
+
+        let q = format!(
+            "SELECT type, name, sql FROM sqlite_schema WHERE rowid>{i_max} AND sql IS NOT NULL ORDER BY rowid LIMIT 1"
+        );
+        let p_stmt = self.recover_prepare(out, &q);
+        if let Some(mut st) = p_stmt {
+            if let Ok(StepResult::Row(r)) = st.step() {
+                let vals = r.values();
+                let z_type = col_text(vals, 0);
+                let z_name = col_text(vals, 1);
+                let z_new = col_text(vals, 2);
+                match (z_type, z_name, z_new) {
+                    (Some(z_type), Some(z_name), Some(z_new)) => {
+                        let is_virt = z_new
+                            .get(..14)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("CREATE VIRTUAL"));
+                        if !is_virt {
+                            self.recover_sql_callback(cb, &z_new);
+                            if b_table && z_type.eq_ignore_ascii_case("table") {
+                                self.recover_add_table(&z_name, i_root);
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = self.recover_error(SQLITE_NOMEM, None);
+                    }
+                }
+            }
+            self.recover_finalize(Some(st));
+        }
+    }
+
     ///
     /// Additionally, records are added to the sqlite_schema table of the output database for
     /// any VIRTUAL tables. The CREATE VIRTUAL TABLE records are written directly to
@@ -1476,13 +1540,6 @@ impl Recover {
             )
         });
 
-        let mut p_tblname = out.as_ref().and_then(|out| {
-            self.recover_prepare(
-                out,
-                "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY rowid DESC LIMIT 1",
-            )
-        });
-
         if let Some(mut p_select) = p_select {
             let _ = p_select.bind(1, Value::Integer(i64::from(self.b_slow_indexes)));
             while let Ok(StepResult::Row(row)) = p_select.step() {
@@ -1492,52 +1549,29 @@ impl Recover {
                 let b_virtual = col_int(&row, 2);
                 let z_name = col_text(&row, 3);
                 let z_sql = col_text(&row, 4);
-                let mut z_sql_use: String = z_sql.clone().unwrap_or_default();
+                let out_ref = out.as_ref().expect("output");
 
                 if b_virtual != 0 {
-                    z_sql_use = format!(
+                    let z_insert = format!(
                         "INSERT INTO sqlite_schema VALUES('table', {}, {}, 0, {})",
                         qlit(z_name.as_deref()),
                         qlit(z_name.as_deref()),
                         qlit(z_sql.as_deref())
                     );
-                }
-                let have_sql = b_virtual != 0 || z_sql.is_some();
-                let (rc, n_tail, e) = Self::recover_one_stmt(out.as_ref().expect("output"), have_sql.then_some(z_sql_use.as_str()));
-                if rc == SQLITE_OK {
-                    let mut to_report = z_sql_use.clone();
-                    if n_tail < z_sql_use.len() && z_sql_use.len() - n_tail > 0 {
-                        // (zTail[0]!=0)
-                        let mut n = n_tail;
-                        let bytes = z_sql_use.as_bytes();
-                        // sqlite3recover.c:1288/1354 (trunk 40ef503): the byte is compared as
-                        // unsigned char, so UTF-8 continuation bytes (>=0x80) are never trimmed.
-                        // `u8` is unsigned here.
-                        while n > 0 && (bytes[n - 1] == b';' || bytes[n - 1] <= b' ') {
-                            n -= 1;
-                        }
-                        to_report = String::from_utf8_lossy(&bytes[..n]).into_owned();
+                    let (rc, _, e) = Self::recover_one_stmt(out_ref, Some(&z_insert));
+                    if rc == SQLITE_OK {
+                        self.recover_sql_callback(cb, &z_insert);
+                    } else if rc != SQLITE_ERROR
+                        && let Some(e) = e
+                    {
+                        self.recover_db_error(&e);
                     }
-                    self.recover_sql_callback(cb, &to_report);
-                    if b_table != 0 && b_virtual == 0 {
-                        if let Some(st) = p_tblname.as_mut() {
-                            if let Ok(StepResult::Row(r)) = st.step()
-                                && let Some(z_tbl) = col_text(r.values(), 0)
-                            {
-                                self.recover_add_table(&z_tbl, i_root);
-                            }
-                            self.recover_reset(st);
-                        }
-                    }
-                } else if rc != SQLITE_ERROR
-                    && let Some(e) = e
-                {
-                    self.recover_db_error(&e);
+                } else {
+                    self.recover_create_object(out_ref, z_sql.as_deref(), b_table != 0, i_root, cb);
                 }
             }
             self.recover_finalize(Some(p_select));
         }
-        self.recover_finalize(p_tblname.take());
 
         self.err_code()
     }
@@ -1563,32 +1597,11 @@ impl Recover {
         });
 
         if let Some(mut p_select) = p_select {
+            let out_ref = out.as_ref().expect("output");
             while let Ok(StepResult::Row(row)) = p_select.step() {
                 let row = row.into_values();
                 let z_sql = col_text(&row, 1);
-                let (rc, n_tail, e) = Self::recover_one_stmt(out.as_ref().expect("output"), z_sql.as_deref());
-                if rc == SQLITE_OK {
-                    let mut to_report = z_sql.clone().unwrap_or_default();
-                    if let Some(z) = &z_sql
-                        && n_tail < z.len()
-                    {
-                        // Omit any extraneous text that follows the first SQL statement
-                        let mut n = n_tail;
-                        let bytes = z.as_bytes();
-                        // sqlite3recover.c:1288/1354 (trunk 40ef503): the byte is compared as
-                        // unsigned char, so UTF-8 continuation bytes (>=0x80) are never trimmed.
-                        // `u8` is unsigned here.
-                        while n > 0 && (bytes[n - 1] == b';' || bytes[n - 1] <= b' ') {
-                            n -= 1;
-                        }
-                        to_report = String::from_utf8_lossy(&bytes[..n]).into_owned();
-                    }
-                    self.recover_sql_callback(cb, &to_report);
-                } else if rc != SQLITE_ERROR
-                    && let Some(e) = e
-                {
-                    self.recover_db_error(&e);
-                }
+                self.recover_create_object(out_ref, z_sql.as_deref(), false, 0, cb);
             }
             self.recover_finalize(Some(p_select));
         }

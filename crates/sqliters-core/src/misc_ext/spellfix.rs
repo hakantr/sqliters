@@ -1098,16 +1098,20 @@ fn utf8_read(z: &[u8]) -> (i32, usize) {
     if z.is_empty() {
         return (0, 0);
     }
-    let mut c = i32::from(z[0]);
+    // spellfix.c:1290-1306 (trunk 913cbd4): accumulate in u32 and clamp malformed >0x10ffff.
+    let mut c = u32::from(z[0]);
     let mut i = 1;
     if c >= 0xc0 {
-        c = i32::from(TRANS1[(c - 0xc0) as usize]);
+        c = u32::from(TRANS1[(c - 0xc0) as usize]);
         while i < z.len() && z[i] & 0xc0 == 0x80 {
-            c = (c << 6) + i32::from(0x3f & z[i]);
+            c = c.wrapping_shl(6).wrapping_add(u32::from(0x3f & z[i]));
             i += 1;
         }
+        if c > 0x10ffff {
+            c = 0xfffd;
+        }
     }
-    (c, i)
+    (c as i32, i)
 }
 
 /// `utf8Charlen(zIn, nIn)`: the number of characters in the utf-8 string.

@@ -1077,7 +1077,13 @@ impl Rtree {
     /// The `%_rowid` row of `rowid` read with `zReadAuxSql` (prepared with flags 0 and stepped
     /// once: rtreeColumn rtree.c:1829-1840, geopolyUpdate geopoly.c:1659).
     fn read_aux_row(&self, ctx: &mut dyn VTabHostContext, rowid: i64) -> Result<Option<Vec<Value>>> {
-        ctx.query_sql_first_row_flags(&self.read_aux_sql, &[Value::Integer(rowid)], 0)
+        // rtree.c:1831 & geopoly.c:1577,1659 (trunk b44d57e): shadow tables must not be virtual.
+        const SQLITE_PREPARE_NO_VTAB: u32 = 0x04;
+        ctx.query_sql_first_row_flags(
+            &self.read_aux_sql,
+            &[Value::Integer(rowid)],
+            SQLITE_PREPARE_NO_VTAB,
+        )
     }
 
     fn rowid_write(
@@ -1299,6 +1305,14 @@ impl Rtree {
         cell: &RtreeCell,
         i_height: i32,
     ) -> Result<()> {
+        // rtree.c:2649 (trunk d49f9d6): splitting the root makes the tree one level deeper;
+        // do not let it reach RTREE_MAX_DEPTH.
+        if self.nodes[node].i_node == 1 && self.depth >= RTREE_MAX_DEPTH as i32 - 1 {
+            return Err(SqliteError::with_extended(
+                SQLITE_CORRUPT_VTAB,
+                "database disk image is malformed",
+            ));
+        }
         let mut n_cell = ncell(&self.nodes[node].data);
         // A copy of pCell and of all cells of the node; then the node is zeroed.
         let mut a_cell = [RtreeCell::zero(); RTREE_MAXCELLS + 1];
@@ -2688,9 +2702,12 @@ impl RTreeTable {
             }
             sz.max(0) as usize
         } else {
-            let rows = ctx.query_sql(
+            // rtree.c:3638 (trunk b44d57e): shadow tables must not be virtual tables.
+            const SQLITE_PREPARE_NO_VTAB: u32 = 0x04;
+            let rows = ctx.query_sql_flags(
                 &format!("SELECT length(data) FROM {q_db}.{q_node} WHERE nodeno = 1"),
                 &[],
+                SQLITE_PREPARE_NO_VTAB,
             )?;
             let sz = rows
                 .first()
@@ -2840,9 +2857,13 @@ fn rtree_query_stat1(
     if !has_stat1 {
         return Ok(RTREE_DEFAULT_ROWEST);
     }
-    let rows = ctx.query_sql(
+    // rtree.c:3442 (trunk b44d57e): prepare sqlite_stat1 under SQLITE_PREPARE_FROM_DDL (0x20)
+    // so a virtual/view sqlite_stat1 obeys the same rules as the schema.
+    const SQLITE_PREPARE_FROM_DDL: u32 = 0x20;
+    let rows = ctx.query_sql_flags(
         &format!("SELECT stat FROM {q_db}.sqlite_stat1 WHERE tbl = ?1"),
         &[Value::Text(format!("{table_name}_rowid"))],
+        SQLITE_PREPARE_FROM_DDL,
     )?;
     let n_row = rows.first().and_then(|r| r.first()).map_or(RTREE_MIN_ROWEST, value_to_i64);
     Ok(n_row.max(RTREE_MIN_ROWEST))
@@ -2869,7 +2890,15 @@ impl VirtualTable for RTreeTable {
         // the port cannot re-enter yet - docs/ACIK_MADDELER.md C-01: a tree whose first row
         // cannot be read leaves bInt 0 in C.)
         let is_int = coord_int;
-        let report = run_rtreecheck(|sql, p| ctx.query_sql(sql, p), &db, &name, n_dim, is_int)?;
+        // rtree.c:3991 (trunk b44d57e): rtreeCheck shadow-table queries disallow virtual tables.
+        const SQLITE_PREPARE_NO_VTAB: u32 = 0x04;
+        let report = run_rtreecheck(
+            |sql, p| ctx.query_sql_flags(sql, p, SQLITE_PREPARE_NO_VTAB),
+            &db,
+            &name,
+            n_dim,
+            is_int,
+        )?;
         Ok((report != "ok").then(|| format!("In RTree {db}.{name}:\n{report}")))
     }
 

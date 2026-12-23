@@ -78,8 +78,15 @@ fn truncate_int(i: i64) -> i32 {
 fn bytes_of(v: &Value) -> Vec<u8> {
     match v {
         Value::Null => Vec::new(),
-        Value::Blob(b) => b.clone(),
+        Value::Blob(b) | Value::RawText(b) => b.clone(),
         o => o.to_text_lossy().into_bytes(),
+    }
+}
+
+fn raw_text_val(b: Vec<u8>) -> Value {
+    match String::from_utf8(b) {
+        Ok(s) => Value::Text(s),
+        Err(e) => Value::RawText(e.into_bytes()),
     }
 }
 
@@ -488,7 +495,7 @@ impl AmatchCursor {
                 fmt_w(schema)
             ),
         };
-        let mut params = vec![Value::Text(String::from_utf8_lossy(z).into_owned())];
+        let mut params = vec![raw_text_val(z.to_vec())];
         if st.z_vocab_lang.as_deref().is_some_and(|l| !l.is_empty()) {
             params.push(Value::Integer(i64::from(self.i_lang)));
         }
@@ -567,6 +574,10 @@ impl AmatchCursor {
                     break;
                 }
                 let last = z_next.len() - 1;
+                // amatch.c:1270 (trunk 99c8387): 0xff has no successor; wrapping would loop.
+                if z_next[last] == 0xff {
+                    break;
+                }
                 z_next[last] = z_next[last].wrapping_add(1);
             }
             if st.r_del > 0 {
@@ -683,7 +694,7 @@ impl VirtualCursor for AmatchCursor {
             }
         };
         Ok(match i {
-            AMATCH_COL_WORD => Value::Text(String::from_utf8_lossy(&word).into_owned()),
+            AMATCH_COL_WORD => raw_text_val(word),
             AMATCH_COL_DISTANCE => Value::Integer(i64::from(dist)),
             AMATCH_COL_LANGUAGE => Value::Integer(i64::from(self.i_lang)),
             AMATCH_COL_NWORD => Value::Integer(i64::from(self.n_word)),

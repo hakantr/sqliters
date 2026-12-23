@@ -118,7 +118,7 @@ fn term_select(
 }
 
 /// `fts3EvalPhraseMergeToken` (fts3.c:2650)
-fn eval_phrase_merge_token(desc_idx: bool, p: &mut Phrase, i_token: i32, list: Option<Vec<u8>>) {
+fn eval_phrase_merge_token(desc_idx: bool, p: &mut Phrase, i_token: i32, list: Option<Vec<u8>>) -> Result<()> {
     match list {
         None => p.doclist.a_all = None,
         Some(list) => {
@@ -137,7 +137,7 @@ fn eval_phrase_merge_token(desc_idx: bool, p: &mut Phrase, i_token: i32, list: O
                     left = list;
                     n_diff = p.i_doclist_token - i_token;
                 }
-                doclist_phrase_merge(desc_idx, n_diff, &left, &mut right);
+                doclist_phrase_merge(desc_idx, n_diff, &left, &mut right).map_err(|()| corrupt())?;
                 p.doclist.a_all = Some(right);
             }
         }
@@ -145,6 +145,7 @@ fn eval_phrase_merge_token(desc_idx: bool, p: &mut Phrase, i_token: i32, list: O
     if i_token > p.i_doclist_token {
         p.i_doclist_token = i_token;
     }
+    Ok(())
 }
 
 /// `fts3EvalPhraseLoad` (fts3.c:4442) for the phrase of node `idx`: the tokens that still have a
@@ -165,7 +166,7 @@ fn eval_phrase_load(
         };
         let this = term_select(tab, ctx, csr, &tok, i_col)?;
         let desc_idx = tab.b_desc_idx;
-        eval_phrase_merge_token(desc_idx, tree.nodes[idx].phrase.as_mut().unwrap(), i_token as i32, this);
+        eval_phrase_merge_token(desc_idx, tree.nodes[idx].phrase.as_mut().unwrap(), i_token as i32, this)?;
     }
     Ok(())
 }
@@ -429,7 +430,7 @@ fn eval_select_deferred(
                 let tok = tree.nodes[node].phrase.as_ref().unwrap().tokens[i_token].clone();
                 let list = term_select(tab, ctx, csr, &tok, i_col)?;
                 let desc_idx = tab.b_desc_idx;
-                eval_phrase_merge_token(desc_idx, tree.nodes[node].phrase.as_mut().unwrap(), i_token as i32, list);
+                eval_phrase_merge_token(desc_idx, tree.nodes[node].phrase.as_mut().unwrap(), i_token as i32, list)?;
                 let all = tree.nodes[node].phrase.as_ref().unwrap().doclist.a_all.as_deref().unwrap_or(&[]);
                 let n_count = doclist_count_docids(all);
                 if ii == 0 || n_count < n_min_est {
@@ -582,7 +583,7 @@ impl Eval {
     }
 
     /// `fts3EvalIncrPhraseNext` (fts3.c:4865). Returns `bEof`.
-    fn incr_phrase_next(&self, p: &mut Phrase) -> bool {
+    fn incr_phrase_next(&self, p: &mut Phrase) -> Result<bool> {
         let n_token = p.tokens.len();
         let mut b_eof = false;
         if n_token == 1 {
@@ -599,7 +600,7 @@ impl Eval {
                     b_eof = true;
                 }
             }
-            return b_eof;
+            return Ok(b_eof);
         }
         let mut a: Vec<TokenDoclist> = vec![TokenDoclist::default(); n_token];
         while !b_eof {
@@ -646,7 +647,18 @@ impl Eval {
                         let (mut p1, mut p2) = (0usize, 0usize);
                         let mut out = Vec::new();
                         let right = a_doclist.clone();
-                        let res = poslist_phrase_merge(&mut out, n_dist, false, true, &a[i].list, &mut p1, &right, &mut p2);
+                        let res = poslist_phrase_merge(
+                            &mut out,
+                            n_byte + 1,
+                            n_dist,
+                            false,
+                            true,
+                            &a[i].list,
+                            &mut p1,
+                            &right,
+                            &mut p2,
+                        )
+                        .map_err(|()| corrupt())?;
                         if !res {
                             break;
                         }
@@ -668,11 +680,11 @@ impl Eval {
                 }
             }
         }
-        b_eof
+        Ok(b_eof)
     }
 
     /// `fts3EvalPhraseNext` (fts3.c:4963). Returns `bEof`.
-    fn phrase_next(&self, p: &mut Phrase) -> bool {
+    fn phrase_next(&self, p: &mut Phrase) -> Result<bool> {
         let desc_differs = self.b_desc != self.b_desc_idx;
         if p.b_incr {
             self.incr_phrase_next(p)
@@ -689,12 +701,12 @@ impl Eval {
                 p.poslist = all[s.min(all.len())..e].to_vec();
                 p.doclist.n_list = n_list as usize;
             }
-            eof
+            Ok(eof)
         } else {
             let mut dl = std::mem::take(&mut p.doclist);
             let eof = self.dl_phrase_next(&mut dl, &mut p.poslist);
             p.doclist = dl;
-            eof
+            Ok(eof)
         }
     }
 
@@ -718,8 +730,14 @@ impl Eval {
         }
     }
 
-    /// `fts3EvalNearTrim` (fts3.c:3311). `poslist` is `*paPoslist`, `n_token` is `*pnToken`.
-    fn near_trim(n_near: i32, poslist: &mut Vec<u8>, n_token: &mut i32, phrase: &mut Phrase) -> bool {
+    /// `fts3EvalNearTrim` (fts3.c:5509, trunk d829805).
+    fn near_trim(
+        n_near: i32,
+        max_tmp: usize,
+        poslist: &mut Vec<u8>,
+        n_token: &mut i32,
+        phrase: &mut Phrase,
+    ) -> Result<bool> {
         let n_param1 = n_near + phrase.tokens.len() as i32;
         let n_param2 = n_near + *n_token;
         let mut out: Vec<u8> = Vec::new();
@@ -727,17 +745,18 @@ impl Eval {
         let mut p2 = 0usize;
         let pl = std::mem::take(poslist);
         let old_n_list = phrase.doclist.n_list;
-        let (res, merged) = poslist_near_merge(&mut out, n_param1, n_param2, &pl, &mut p1, &phrase.poslist, &mut p2);
-        if res && !merged {
-            // fts3PoslistMerge returned FTS_CORRUPT_VTAB (ignored by fts3PoslistNearMerge) before
-            // "*pp = p": pOut did not move, so nNew = -1 and nList stays, but the bytes it had
-            // written went over the phrase's own list (fts3.c:5383, in-place output)
-            let n = out.len().min(phrase.poslist.len());
-            phrase.poslist[..n].copy_from_slice(&out[..n]);
-            Self::poke_phrase_list(phrase, &out[..n]);
-            *poslist = phrase.poslist.clone();
-            *n_token = phrase.tokens.len() as i32;
-        } else if res {
+        let res = poslist_near_merge(
+            &mut out,
+            max_tmp,
+            n_param1,
+            n_param2,
+            &pl,
+            &mut p1,
+            &phrase.poslist,
+            &mut p2,
+        )
+        .map_err(|()| corrupt())?;
+        if res {
             // nNew = (pOut - pList) - 1 where the output starts at the phrase's own list
             let n_new = out.len().saturating_sub(1);
             out.truncate(n_new);
@@ -752,13 +771,13 @@ impl Eval {
         } else {
             *poslist = pl;
         }
-        res
+        Ok(res)
     }
 
     /// `fts3EvalNextRow` (fts3.c:3342)
-    pub(crate) fn next_row(&self, t: &mut ExprTree, e: usize) {
+    pub(crate) fn next_row(&self, t: &mut ExprTree, e: usize) -> Result<()> {
         if t.nodes[e].b_eof {
-            return;
+            return Ok(());
         }
         t.nodes[e].b_start = true;
         match t.nodes[e].e_type {
@@ -767,25 +786,25 @@ impl Eval {
                 let r = t.nodes[e].right.unwrap();
                 if t.nodes[l].b_deferred {
                     // LHS is entirely deferred: assume it matches every row.
-                    self.next_row(t, r);
+                    self.next_row(t, r)?;
                     t.nodes[e].i_docid = t.nodes[r].i_docid;
                     t.nodes[e].b_eof = t.nodes[r].b_eof;
                 } else if t.nodes[r].b_deferred {
-                    self.next_row(t, l);
+                    self.next_row(t, l)?;
                     t.nodes[e].i_docid = t.nodes[l].i_docid;
                     t.nodes[e].b_eof = t.nodes[l].b_eof;
                 } else {
-                self.next_row(t, l);
-                self.next_row(t, r);
+                self.next_row(t, l)?;
+                self.next_row(t, r)?;
                 while !t.nodes[l].b_eof && !t.nodes[r].b_eof {
                     let diff = docid_cmp(self.b_desc, t.nodes[l].i_docid, t.nodes[r].i_docid);
                     if diff == 0 {
                         break;
                     }
                     if diff < 0 {
-                        self.next_row(t, l);
+                        self.next_row(t, l)?;
                     } else {
-                        self.next_row(t, r);
+                        self.next_row(t, r)?;
                     }
                 }
                 t.nodes[e].i_docid = t.nodes[l].i_docid;
@@ -796,7 +815,7 @@ impl Eval {
                             if let Some(p) = t.nodes[r].phrase.as_mut() {
                                 p.poslist.iter_mut().for_each(|x| *x = 0);
                             }
-                            self.next_row(t, r);
+                            self.next_row(t, r)?;
                         }
                     }
                     if t.nodes[l].phrase.as_ref().is_some_and(|p| p.doclist.a_all.is_some()) {
@@ -804,7 +823,7 @@ impl Eval {
                             if let Some(p) = t.nodes[l].phrase.as_mut() {
                                 p.poslist.iter_mut().for_each(|x| *x = 0);
                             }
-                            self.next_row(t, l);
+                            self.next_row(t, l)?;
                         }
                     }
                     t.nodes[r].b_eof = true;
@@ -817,12 +836,12 @@ impl Eval {
                 let r = t.nodes[e].right.unwrap();
                 let mut cmp = docid_cmp(self.b_desc, t.nodes[l].i_docid, t.nodes[r].i_docid);
                 if t.nodes[r].b_eof || (!t.nodes[l].b_eof && cmp < 0) {
-                    self.next_row(t, l);
+                    self.next_row(t, l)?;
                 } else if t.nodes[l].b_eof || cmp > 0 {
-                    self.next_row(t, r);
+                    self.next_row(t, r)?;
                 } else {
-                    self.next_row(t, l);
-                    self.next_row(t, r);
+                    self.next_row(t, l)?;
+                    self.next_row(t, r)?;
                 }
                 t.nodes[e].b_eof = t.nodes[l].b_eof && t.nodes[r].b_eof;
                 cmp = docid_cmp(self.b_desc, t.nodes[l].i_docid, t.nodes[r].i_docid);
@@ -836,12 +855,12 @@ impl Eval {
                 let l = t.nodes[e].left.unwrap();
                 let r = t.nodes[e].right.unwrap();
                 if !t.nodes[r].b_start {
-                    self.next_row(t, r);
+                    self.next_row(t, r)?;
                 }
-                self.next_row(t, l);
+                self.next_row(t, l)?;
                 if !t.nodes[l].b_eof {
                     while !t.nodes[r].b_eof && docid_cmp(self.b_desc, t.nodes[l].i_docid, t.nodes[r].i_docid) > 0 {
-                        self.next_row(t, r);
+                        self.next_row(t, r)?;
                     }
                 }
                 t.nodes[e].i_docid = t.nodes[l].i_docid;
@@ -850,28 +869,40 @@ impl Eval {
             _ => {
                 let mut p = t.nodes[e].phrase.take().unwrap();
                 Self::invalidate_poslist(&mut p);
-                let eof = self.phrase_next(&mut p);
+                let eof = self.phrase_next(&mut p)?;
                 p.has_list = !eof;
                 t.nodes[e].b_eof = eof;
                 t.nodes[e].i_docid = p.doclist.i_docid;
                 t.nodes[e].phrase = Some(p);
             }
         }
+        Ok(())
     }
 
-    /// `fts3EvalNearTest` (fts3.c:3452)
-    fn near_test(&self, t: &mut ExprTree, e: usize) -> bool {
+    /// `fts3EvalNearTest` (fts3.c:5755, trunk d829805)
+    fn near_test(&self, t: &mut ExprTree, e: usize) -> Result<bool> {
         let mut res = true;
         let is_near_root = t.nodes[e].e_type == FTSQUERY_NEAR
             && t.nodes[e].parent.is_none_or(|p| t.nodes[p].e_type != FTSQUERY_NEAR);
         if !is_near_root {
-            return true;
+            return Ok(true);
         }
-        // p = the leftmost phrase
+        // Compute nTmp (maximum poslist size across all phrases in the NEAR chain)
+        let mut n_tmp = 0usize;
         let mut p = e;
         while let Some(l) = t.nodes[p].left {
+            let r = t.nodes[p].right.unwrap();
+            let sz = t.nodes[r].phrase.as_ref().map_or(0, |ph| ph.doclist.n_list);
+            if sz > n_tmp {
+                n_tmp = sz;
+            }
             p = l;
         }
+        let sz = t.nodes[p].phrase.as_ref().map_or(0, |ph| ph.doclist.n_list);
+        if sz > n_tmp {
+            n_tmp = sz;
+        }
+        let max_tmp = n_tmp * 2 + FTS3_VARINT_MAX;
         let mut aposlist = t.nodes[p].phrase.as_ref().unwrap().poslist.clone();
         let mut n_token = t.nodes[p].phrase.as_ref().unwrap().tokens.len() as i32;
         let mut q = t.nodes[p].parent;
@@ -883,8 +914,9 @@ impl Eval {
             let n_near = t.nodes[qi].n_near;
             let rr = t.nodes[qi].right.unwrap();
             let mut phrase = t.nodes[rr].phrase.take().unwrap();
-            res = Self::near_trim(n_near, &mut aposlist, &mut n_token, &mut phrase);
+            let r = Self::near_trim(n_near, max_tmp, &mut aposlist, &mut n_token, &mut phrase);
             t.nodes[rr].phrase = Some(phrase);
+            res = r?;
             q = t.nodes[qi].parent;
         }
         let er = t.nodes[e].right.unwrap();
@@ -899,17 +931,16 @@ impl Eval {
             let n_near = t.nodes[par].n_near;
             let node_with_phrase = if t.nodes[pi].e_type == FTSQUERY_NEAR { t.nodes[pi].right.unwrap() } else { pi };
             let mut phrase = t.nodes[node_with_phrase].phrase.take().unwrap();
-            res = Self::near_trim(n_near, &mut aposlist, &mut n_token, &mut phrase);
+            let r = Self::near_trim(n_near, max_tmp, &mut aposlist, &mut n_token, &mut phrase);
             t.nodes[node_with_phrase].phrase = Some(phrase);
+            res = r?;
             p = t.nodes[pi].left;
         }
-        res
+        Ok(res)
     }
 
-    /// `fts3EvalDeferredPhrase` (fts3.c:4473): update the current position list of the phrase of
-    /// node `e` to include only the positions that are really instances of the phrase once the
-    /// deferred tokens are considered.
-    fn deferred_phrase(t: &mut ExprTree, e: usize, i_prev_id: i64) {
+    /// `fts3EvalDeferredPhrase` (fts3.c:4574, trunk d829805)
+    fn deferred_phrase(t: &mut ExprTree, e: usize, i_prev_id: i64) -> Result<()> {
         let n_tok = t.nodes[e].phrase.as_ref().unwrap().tokens.len();
         let mut aposlist: Option<Vec<u8>> = None;
         let mut i_prev: i32 = -1;
@@ -922,17 +953,27 @@ impl Eval {
             });
             let Some(list) = list else {
                 Self::invalidate_poslist(t.nodes[e].phrase.as_mut().unwrap());
-                return;
+                return Ok(());
             };
             match aposlist.take() {
                 None => aposlist = Some(list),
                 Some(prev) => {
                     let mut out = Vec::new();
                     let (mut p1, mut p2) = (0usize, 0usize);
-                    poslist_phrase_merge(&mut out, i_token as i32 - i_prev, false, true, &prev, &mut p1, &list, &mut p2);
-                    if out.is_empty() {
+                    let r = poslist_phrase_merge(
+                        &mut out,
+                        list.len(),
+                        i_token as i32 - i_prev,
+                        false,
+                        true,
+                        &prev,
+                        &mut p1,
+                        &list,
+                        &mut p2,
+                    );
+                    if r.is_err() || out.is_empty() {
                         Self::invalidate_poslist(t.nodes[e].phrase.as_mut().unwrap());
-                        return;
+                        return r.map(|_| ()).map_err(|()| corrupt());
                     }
                     aposlist = Some(out);
                 }
@@ -949,6 +990,7 @@ impl Eval {
                 ph.doclist.i_docid = i_prev_id;
                 ph.has_list = true;
             } else {
+                let n_alloc = ph.doclist.n_list + apos.len() + 2;
                 let (a1, a2, dist) = if n_max_undeferred > i_prev {
                     (apos, ph.poslist.clone(), n_max_undeferred - i_prev)
                 } else {
@@ -956,7 +998,9 @@ impl Eval {
                 };
                 let mut out = Vec::new();
                 let (mut p1, mut p2) = (0usize, 0usize);
-                if poslist_phrase_merge(&mut out, dist, false, true, &a1, &mut p1, &a2, &mut p2) {
+                let ok = poslist_phrase_merge(&mut out, n_alloc, dist, false, true, &a1, &mut p1, &a2, &mut p2)
+                    .map_err(|()| corrupt())?;
+                if ok {
                     ph.doclist.n_list = out.len();
                     ph.poslist = out;
                     ph.has_list = true;
@@ -965,17 +1009,18 @@ impl Eval {
                 }
             }
         }
+        Ok(())
     }
 
-    /// `fts3EvalTestExpr` (fts3.c:3495) without deferred tokens.
-    pub(crate) fn test_expr(&self, t: &mut ExprTree, e: usize, i_prev_id: i64) -> bool {
+    /// `fts3EvalTestExpr` (fts3.c:5754, trunk b9551f9 & d829805).
+    pub(crate) fn test_expr(&self, t: &mut ExprTree, e: usize, i_prev_id: i64) -> Result<bool> {
         match t.nodes[e].e_type {
             FTSQUERY_NEAR | FTSQUERY_AND => {
                 let l = t.nodes[e].left.unwrap();
                 let r = t.nodes[e].right.unwrap();
-                let hit = self.test_expr(t, l, i_prev_id)
-                    && self.test_expr(t, r, i_prev_id)
-                    && self.near_test(t, e);
+                let hit = self.test_expr(t, l, i_prev_id)?
+                    && self.test_expr(t, r, i_prev_id)?
+                    && self.near_test(t, e)?;
                 if !hit
                     && t.nodes[e].e_type == FTSQUERY_NEAR
                     && t.nodes[e].parent.is_none_or(|p| t.nodes[p].e_type != FTSQUERY_NEAR)
@@ -996,38 +1041,40 @@ impl Eval {
                         }
                     }
                 }
-                hit
+                Ok(hit)
             }
             FTSQUERY_OR => {
                 let l = t.nodes[e].left.unwrap();
                 let r = t.nodes[e].right.unwrap();
-                let h1 = self.test_expr(t, l, i_prev_id);
-                let h2 = self.test_expr(t, r, i_prev_id);
-                h1 || h2
+                let h1 = self.test_expr(t, l, i_prev_id)?;
+                let h2 = self.test_expr(t, r, i_prev_id)?;
+                Ok(h1 || h2)
             }
             FTSQUERY_NOT => {
                 let l = t.nodes[e].left.unwrap();
                 let r = t.nodes[e].right.unwrap();
-                self.test_expr(t, l, i_prev_id) && !self.test_expr(t, r, i_prev_id)
+                Ok(self.test_expr(t, l, i_prev_id)? && !self.test_expr(t, r, i_prev_id)?)
             }
             _ => {
+                // fts3.c:5757 (trunk b9551f9): require !b_eof before matching i_docid.
                 if !t.deferred.is_empty()
                     && (t.nodes[e].b_deferred
-                        || (t.nodes[e].i_docid == i_prev_id
+                        || (!t.nodes[e].b_eof
+                            && t.nodes[e].i_docid == i_prev_id
                             && t.nodes[e].phrase.as_ref().is_some_and(|p| p.has_list)))
                 {
                     // fts3EvalDeferredPhrase
                     if t.nodes[e].b_deferred {
                         Self::invalidate_poslist(t.nodes[e].phrase.as_mut().unwrap());
                     }
-                    Self::deferred_phrase(t, e, i_prev_id);
+                    Self::deferred_phrase(t, e, i_prev_id)?;
                     t.nodes[e].i_docid = i_prev_id;
-                    return t.nodes[e].phrase.as_ref().unwrap().has_list;
+                    return Ok(t.nodes[e].phrase.as_ref().unwrap().has_list);
                 }
                 let n = &t.nodes[e];
-                !n.b_eof
+                Ok(!n.b_eof
                     && n.i_docid == i_prev_id
-                    && n.phrase.as_ref().is_some_and(|p| p.doclist.n_list > 0 && p.has_list)
+                    && n.phrase.as_ref().is_some_and(|p| p.doclist.n_list > 0 && p.has_list))
             }
         }
     }
