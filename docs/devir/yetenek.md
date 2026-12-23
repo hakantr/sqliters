@@ -880,3 +880,51 @@ Koordinatör Tur 10 yönergesindeki tüm maddeler (`sqlite3expert.c`/`sqlite3exp
   - Tcl: `eqp` (64/64), `schema5` (7/7), `trigger1` (93/93), `trigger9` (28/28), `vtab1` (222/222), `vtabA` (18/18) — toplam **6/6 dosya, 432/432 PASS**.
   - Rust CLI parite süitleri: `cli_c_parity_5h` (12/12), `cli_c_parity_5j` (76/76), `cli_shell_parity` (4/4), `cli_trunk_denetim` (5/5) — toplam **97/97 PASS**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya (`testdir/`, `/tmp/sq10*`) ve bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 20 (Koordinatör Tur 11 — 9 Workspace Test Kapanışı + Saf `std` `ext/misc/zipfile.c` Portu, 2026-12-23)
+
+Koordinatör Tur 11 yönergesindeki **Görev 11A** (Y-01 dışındaki kalan 9 `cargo test --workspace` hatasının tamamı) ve **Görev 11B** (`sqlite/ext/misc/zipfile.c` saf güvenli `std` Rust portu + RFC 1951 deflate/inflate + IEEE CRC-32 + `fsdir` `fileio` birleştirmesi + CLI & Tcl test bağlaması) tamamlandı ve canlı referans C trunk (`27b37bc52ecc262e032936c5eb5971df212b84cd`, `3.56.0`) ile birebir doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `ca2595bc..f21751eb`, baz `main` = `70d018ae`):**
+1. `ca2595bc` — **Görev 11A.1 & 11A.3 (`date2`, `index6`, `with1` trunk üretimi + gate sayıları):**
+   - `tools/generate_sqlite_test_wrappers.py`: `date2.test` (29), `index6.test` (96) ve `with1.test` (117) `SCAN_RULES` ve `WAL_TEST_SPECS` listelerine eklendi; `tests/sqlite_test/{date2,index6,with1}.rs` ve `tests/sqlite_test_manifest.json` (346 girdi: 134 etkin, 212 ignored; `--check` %100 eşleşik) yeniden üretildi.
+   - `tests/phase6_driver_backup_blob_gate.rs`: yükseltilen süit alt test sayıları canlı C trunk `27b37bc5` ile hizalandı (`tempdb2`: 7→12, `view`: 122→128, `walbig`: 1→4).
+   - `tests/phase5_window_analyze_planner_gate.rs`, `tests/phase6_driver_backup_blob_gate.rs`, `tests/phase7_vtab_json_fts5_rtree_gate.rs`: manifest etkin süit sayıları (`131 → 134`, Faz 3 etkin `15 → 18`) güncellendi.
+   - **Doğrulama:** `sqlite_test_suite -- date2 index6 with1` (**3/3 PASS**), `phase5_gate` (**PASS**), `phase6_driver_backup_blob_gate` (**4/4 PASS**), `phase7_gate_1` (**PASS**).
+2. `07102599` — **Görev 11A.2, 11A.4, 11A.5 (`libversion` doctest, T-06 UTF-16be BLOB DEFAULT, Y-02 `COLLATE BINARY` `integrity_check`):**
+   - `src/lib.rs:94`: `libversion` belge yorumu ve doctest `"3.55.0"`/`3_054_001` → `"3.56.0"`/`3_056_000` güncellendi. **Doğrulama:** `cargo test --doc` (**2/2 PASS**).
+   - `tests/phase2_ast_runtime_subtype.rs:1789` (T-06): `integrity_check_distinguishes_blob_defaults_from_stored_values` testi C trunk `ef3e33c` (DEFAULT BLOB dönüşümü DB kodlamasını UTF-16be kullanır) + `baa479b` (`ALTER TABLE ADD COLUMN CHECK` mevcut satırları tarar) davranışına hizalandı: UTF-16be'de `x'0032'` geçerli (`ok`), `x'32'` (`PRAGMA ignore_check_constraints=ON` ile eklenen) `CHECK constraint failed in t` verir (canlı C `sqlite3_ext` ve Rust `sqliters` birebir aynı). **Doğrulama:** **PASS**.
+   - `crates/sqliters-core/src/lib.rs:15958` (Y-02): `assert_main_check_pragma_lifecycle` C `build.c:5857` (`sqlite3KeyInfoOfIndex`: örtük `zColl == sqlite3StrBINARY` iken `aColl[i] = NULL`, kullanıcı `"BINARY"` karşılaştırıcısı 0 kez çağrılır; açık `COLLATE BINARY` iken `sqlite3LocateCollSeq` çağrılır) davranışına hizalandı: indeksler `CREATE INDEX ix ON t(x COLLATE BINARY); CREATE INDEX iy ON t(y COLLATE BINARY DESC);` yapıldı. **Doğrulama:** tüm 7 `main_check_pragma_*` / `main_integrity_check_*` / `main_quick_check_*` birim testi (**7/7 PASS**).
+3. `5cd7e159` — **Görev 11B.1 (`ext/misc/zipfile.c` + RFC 1951 deflate/inflate + IEEE CRC-32, `ext-zipfile` feature):**
+   - `crates/sqliters-core/src/misc_ext/deflate.rs`: `unsafe` ve harici crate olmadan saf `std` IEEE CRC-32 (`0xEDB88320`), RFC 1951 ham inflate (blok 0/1/2, `Z_OK=0`/`Z_DATA_ERROR=-3`/`Z_BUF_ERROR=-5` kodları ile `zipfile2-4.1` `inflate() failed (0)` uyumu), RFC 1951 ham deflate (LZ77 kayan pencere + `<= 64` bayt hızlı yolu + Stored / Fixed Huffman / uzunluk sınırlı Dynamic Huffman en küçük blok seçimi), `membudget` entegrasyonu ve 3 birim testi (`misc_ext::deflate::tests` **3/3 PASS**).
+   - `crates/sqliters-core/src/misc_ext/zipfile.rs`: `sqlite/ext/misc/zipfile.c` saf Rust portu (`ZipfileModule` eponymous + `DIRECTONLY` + `WITHOUT ROWID`, `ZipfileTable` `xFindFunction` ile `zipfile_cds`, `COMMIT`/`ROLLBACK` ve `UPDATE OR REPLACE` komşu girdi silmeleri boyunca güvenli `entry_id` tabanlı `ZipfileCursor`, 2/4/5 argümanlı `zipfile(...)` toplam fonksiyonu `ZipfileAggregate`, `register_zipfile`, `membudget` muhasebesi).
+   - `Cargo.toml`, `crates/sqliters-core/Cargo.toml`, `crates/sqliters-core/src/misc_ext/mod.rs`: `ext-zipfile` feature eklendi.
+   - `crates/sqliters-core/src/vdbe_host.rs:2106`: `vtab_column_skips_nochange` içine `"zipfile" => i_col == 3 || i_col == 4` eklendi (`zipfile.c:1104-1110`).
+4. `d1f0b0e3` — **Görev 11B.2 (`fsdir` çekirdek `fileio` birleştirmesi + bug `7faad02e`):**
+   - `crates/sqliters-core/src/misc_ext/fileio.rs` & `crates/sqliters-cli/src/fsdir.rs`: `FsDirModule` çekirdek `fileio`'ya taşındı (`load_static_extension db fileio` C `ext/misc/fileio.c` gibi `fsdir` de kaydeder; CLI re-export korundu).
+   - `sqliters_vfs::rebase_relative` (`host_path`) ile iş parçacığına özgü çalışma dizini desteği ve C `fileio.c:969-1037` bug `7faad02e21dced4d` (`LEVEL` kısıtı asla omit edilmez; float/int/NULL/TEXT/BLOB `mxLvl` mantığı, `zipfile2-10.*`) port edildi.
+5. `f21751eb` — **Görev 11B.3 (CLI & Tcl `ext-zipfile` bağlaması + 3 Tcl koşucu düzeltmesi):**
+   - `crates/sqliters-cli/{Cargo.toml,src/main.rs}`: `ext-zipfile` etkinleştirildi, `!self.b_safe_mode` iken `register_zipfile` kaydedildi (`removeUnsafeFeatures` zaten `"zipfile"` modülünü ve `("zipfile", -1)` toplam fonksiyonunu maskeler).
+   - `crates/sqliters-tcltest/{Cargo.toml,src/harness.rs}`: `ext-zipfile` etkinleştirildi ve `cmd_load_static_extension` içine `"zipfile"` eklendi (`test1.c:8756`).
+   - `crates/sqliters-tcltest/src/interp.rs`: (a) `cmd_read` `-translation binary` kanalda `last_result_is_bytearray = true` ayarlar (`readfile` -> BLOB); (b) `cmd_regexp` `-line` anahtarını işler (`zipfile.test` `::UNZIP` algılaması); (c) `cmd_glob` `fs::read_dir` `PermissionDenied` hatalarını yutmaz (`zipfile2-10.100..105`).
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme & Clippy:** `cargo check -j 4 --workspace --all-targets`: 0 hata; yeni ve değiştirilen tüm dosyalarda (`deflate.rs`, `zipfile.rs`, `fileio.rs`, `fsdir.rs`, `interp.rs`, `main.rs`, `harness.rs`, test dosyaları) **0 derleyici ve 0 Clippy uyarısı**; `sqliters`, `tclsuite`, `testfixture` güncel.
+- **Görev 11A (9/9 non-Y-01 workspace test kapanışı):**
+  - `date2` / `index6` / `with1` (`sqlite_test_suite`): **3/3 PASS** (`generate_sqlite_test_wrappers.py --check` %100 eşleşik)
+  - `cargo test --doc` (`src/lib.rs:94` `libversion`): **2/2 PASS**
+  - `phase5_window_analyze_planner_gate` (`phase5_gate`), `phase6_driver_backup_blob_gate` (**4/4 PASS**), `phase7_vtab_json_fts5_rtree_gate` (`phase7_gate_1`)
+  - `phase2_ast_runtime_subtype::integrity_check_distinguishes_blob_defaults_from_stored_values` (T-06): **PASS**
+  - `sqliters-core` `main_integrity_check_*` / `main_check_pragma_*` / `main_quick_check_*` (Y-02): **7/7 PASS**
+- **Görev 11B (`zipfile` & CLI/Tcl parite):**
+  - `TZ=UTC target/debug/tclsuite sqlite/test/zipfile.test`: **157/157 PASS (0 hata) = C `157/157`** (22 gerçek `/usr/bin/unzip` birlikte çalışabilirlik testi dâhil; yerel `Europe/Istanbul` saat diliminde hem C hem Rust yalnızca `zipfile-6.0`'da Türkiye'nin 2016 UTC+2→+3 yaz saati kayması nedeniyle 3600 sn fark verir, `TZ=UTC` altında ikisi de 157/157 geçer).
+  - `target/debug/tclsuite sqlite/test/zipfile2.test`: **88/88 PASS (0 hata) = C `88/88`**.
+  - `target/debug/tclsuite sqlite/test/zipfilefault.test`: **247/247 PASS (0 hata)**.
+  - `target/debug/tclsuite -v sqlite/test/shell2.test`: **`shell2-4.20` ve `shell2-4.21` PASS** (toplam 45/47; kalan 2 alt test yalnızca `fts3` 4.4/4.5).
+  - `tools/c-ref/run-sql.sh rs tur11`: `sqlite/test/zipfile3.sql` **`ok` (`3 tests run with 0 errors`)**; toplam **29/30 `.sql` `ok`** (yalnız `btree01.sql` 12/2 kaldı).
+  - Rust CLI parite süitleri: `cli_c_parity_5h` (12/12), `cli_c_parity_5j` (76/76), `cli_shell_parity` (4/4), `cli_trunk_denetim` (5/5) — toplam **97/97 PASS**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya (`testdir/`) ve bu oturuma ait arka plan süreci yok.
