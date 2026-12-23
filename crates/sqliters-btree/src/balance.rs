@@ -287,6 +287,11 @@ pub(crate) fn compute_free_space(
     };
     let i_cell_first = hdr + 8 + child_ptr + 2 * n_cell;
     let i_cell_last = usable - 4;
+    // btreeComputeFreeSpace (btree.c:2146; trunk 3c9c9ae): cell content area must not
+    // overlap the header or cell pointer array unless fault-sim 422 bypasses the check.
+    if top < i_cell_first && sqliters_types::test_diagnostics::fault_sim(422) == 0 {
+        return Err(corrupt("cell content area overlaps header or cell pointer array"));
+    }
     let mut pc = be16(hdr + 1);
     let mut n_free = usize::from(d[hdr + 7]) + top;
     if pc > 0 {
@@ -302,7 +307,7 @@ pub(crate) fn compute_free_space(
             let h = &d[pc..pc + 4];
             next = usize::from(u16::from_be_bytes([h[0], h[1]]));
             size = usize::from(u16::from_be_bytes([h[2], h[3]]));
-            if size < 4 {
+            if size < 4 && sqliters_types::test_diagnostics::fault_sim(422) == 0 {
                 return Err(corrupt("freeblock smaller than 4 bytes"));
             }
             n_free += size;
@@ -1052,9 +1057,10 @@ impl NonRoot {
                 }
                 n_cell -= n_tail;
             }
-            // (trunk fbb1eee) "pData = &aData[get2byteNotZero(&aData[hdr+5])];"
+            // (trunk fbb1eee, 3c9c9ae) "pData = &aData[get2byteNotZero(&aData[hdr+5])];"
+            // "if( pData<pBegin || pData>pPg->aDataEnd ) goto editpage_fail;"
             let mut p_data = get2_not_zero(&self.bufs[pg], 5);
-            if p_data < p_begin || p_data > self.bufs[pg].len() {
+            if p_data < p_begin || p_data > self.usable {
                 break 'edit false;
             }
             if i_new < i_old {
