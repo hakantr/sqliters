@@ -11004,8 +11004,22 @@ impl Statement {
         let _rec_guard = PrepareRecursionGuard(&shared.recursion);
         let _prep_flags = cgen::PrepFlagsScope::enter(prep);
         let mut result = Self::prepare_in_session_scoped(shared, inner, sql, mode);
-        if let Ok(stmt) = &mut result {
-            stmt.prep_flags = prep;
+        match &mut result {
+            Ok(stmt) => {
+                stmt.prep_flags = prep;
+            }
+            Err(e)
+                if e.code == ErrorCode::NoMem
+                    && shared.in_vfs_callback.load(Ordering::SeqCst) =>
+            {
+                // malloc.c:836-841 (`sqlite3OomFault`) & wal.c:2397: an OOM during a nested
+                // `sqlite3_prepare` inside an active VFS callback (e.g. `walvfs-3.2` `xWrite`
+                // during `PRAGMA wal_checkpoint`) leaves `db->mallocFailed = 1` and sets
+                // `isInterrupted = 1` until `nVdbeExec == 0`.
+                shared.malloc_failed.store(true, Ordering::SeqCst);
+                inner.active_interrupt_flag.store(true, Ordering::SeqCst);
+            }
+            Err(_) => {}
         }
         result
     }
