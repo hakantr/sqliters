@@ -1505,3 +1505,50 @@ fn column_used_mask_emits_op_columns_used() {
     let rows = conn.query("SELECT c0, c3 FROM t1", &[]).unwrap().rows;
     assert_eq!(rows[0].values, vec![Value::Integer(10), Value::Integer(40)]);
 }
+
+#[cfg(feature = "column-metadata")]
+#[test]
+fn column_metadata_origin_and_vtab_support() {
+    use sqliters_types::Value;
+    let conn = crate::Connection::open_in_memory().unwrap();
+    let opts: Vec<String> = conn
+        .query("PRAGMA compile_options", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|mut r| match r.values.pop() {
+            Some(Value::Text(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(opts.iter().any(|s| s == "ENABLE_COLUMN_METADATA"));
+
+    conn.execute_batch(
+        "CREATE TABLE t1(a INT, b TEXT);
+         CREATE VIEW v1 AS SELECT a AS x, b AS y, a+1 AS z FROM t1;",
+    )
+    .unwrap();
+    let stmt = conn.prepare("SELECT x, y, z, rowid FROM (SELECT a AS x, b AS y, a+1 AS z, rowid FROM t1)").unwrap();
+    assert_eq!(stmt.column_database_name(0).as_deref(), Some("main"));
+    assert_eq!(stmt.column_table_name(0).as_deref(), Some("t1"));
+    assert_eq!(stmt.column_origin_name(0).as_deref(), Some("a"));
+    assert_eq!(stmt.column_decltype(0).as_deref(), Some("INT"));
+    assert_eq!(stmt.column_database_name(2), None);
+    assert_eq!(stmt.column_table_name(2), None);
+    assert_eq!(stmt.column_origin_name(2), None);
+    assert_eq!(stmt.column_database_name(3).as_deref(), Some("main"));
+    assert_eq!(stmt.column_table_name(3).as_deref(), Some("t1"));
+    assert_eq!(stmt.column_origin_name(3).as_deref(), Some("rowid"));
+
+    // Virtual table support (both Statement origin metadata and table_column_metadata)
+    #[cfg(feature = "fts5")]
+    {
+        conn.execute_batch("CREATE VIRTUAL TABLE vt USING fts5(title, body);").unwrap();
+        let m = conn.table_column_metadata(Some("main"), "vt", Some("title")).unwrap();
+        assert_eq!(m.collation, "BINARY");
+        let vstmt = conn.prepare("SELECT title AS t, body FROM vt").unwrap();
+        assert_eq!(vstmt.column_database_name(0).as_deref(), Some("main"));
+        assert_eq!(vstmt.column_table_name(0).as_deref(), Some("vt"));
+        assert_eq!(vstmt.column_origin_name(0).as_deref(), Some("title"));
+    }
+}

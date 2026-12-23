@@ -2625,6 +2625,16 @@ pub fn display_stats(p: &mut ShellState, mut stmt: Option<&mut sqliters::Stateme
             // (a NULL decltype prints as "(null)", as sqlite3_snprintf's %s does)
             let decl = stmt.column_decltype(i).unwrap_or_else(|| "(null)".to_owned());
             p.outs(&format!("{:<36} {decl}\n", format!("Column {i} declared type:")));
+            #[cfg(feature = "column-metadata")]
+            {
+                // shell.c.in:3899-3907
+                let db_name = stmt.column_database_name(i).unwrap_or_else(|| "(null)".to_owned());
+                p.outs(&format!("{:<36} {db_name}\n", format!("Column {i} database name:")));
+                let tbl_name = stmt.column_table_name(i).unwrap_or_else(|| "(null)".to_owned());
+                p.outs(&format!("{:<36} {tbl_name}\n", format!("Column {i} table name:")));
+                let orig_name = stmt.column_origin_name(i).unwrap_or_else(|| "(null)".to_owned());
+                p.outs(&format!("{:<36} {orig_name}\n", format!("Column {i} origin name:")));
+            }
         }
     }
     if let Some(stmt) = stmt.as_deref_mut()

@@ -505,6 +505,18 @@ pub(crate) fn column_decltypes(prog: &Program) -> Vec<Option<String>> {
         .collect()
 }
 
+/// Column metadata string from `a_col_name[col_idx + slot * n_res_alloc]`
+/// (`vdbeapi.c:1675-1717`: `COLNAME_DATABASE`, `COLNAME_TABLE`, `COLNAME_COLUMN`).
+#[cfg(feature = "column-metadata")]
+pub(crate) fn column_meta_slot(prog: &Program, col_idx: usize, slot: usize) -> Option<String> {
+    let n = usize::from(prog.n_res_column);
+    if col_idx >= n {
+        return None;
+    }
+    let alloc = usize::from(prog.n_res_alloc);
+    prog.a_col_name.get(col_idx + slot * alloc).cloned().flatten()
+}
+
 /// The connection as the machine sees it for one `sqlite3_step`.
 /// The tables whose row estimate C's live table objects raised while an alter.c function
 /// parsed a CREATE INDEX (`sqlite3DefaultRowEst()`): see `DbSlot::c_rowest_tables`.

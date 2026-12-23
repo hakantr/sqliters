@@ -326,8 +326,11 @@ pub const COLNAME_DECLTYPE: usize = 1;
 pub const COLNAME_DATABASE: usize = 2;
 pub const COLNAME_TABLE: usize = 3;
 pub const COLNAME_COLUMN: usize = 4;
-/// Number of `COLNAME_*` slots kept per result column (`SQLITE_ENABLE_COLUMN_METADATA` is off
-/// in the reference build, so only NAME and DECLTYPE are stored).
+/// Number of `COLNAME_*` slots kept per result column (5 with `SQLITE_ENABLE_COLUMN_METADATA`,
+/// 2 without: NAME and DECLTYPE).
+#[cfg(feature = "column-metadata")]
+pub const COLNAME_N: usize = 5;
+#[cfg(not(feature = "column-metadata"))]
 pub const COLNAME_N: usize = 2;
 
 /// `VList`: the names of the SQL parameters (`sqlite3VListAdd` / `sqlite3VListNumToName` /

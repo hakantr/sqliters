@@ -45,6 +45,16 @@ pub fn sqlite3_table_column_metadata(
     if tab.is_null() || p.tab(tab).is_view() {
         return Err(TableColumnMetadataError::NoSuchTableColumn);
     }
+    if z_column_name.is_some() && p.tab(tab).is_virtual() && p.tab(tab).a_col.is_empty() {
+        // Populate virtual table columns via xConnect/sqlite3_declare_vtab
+        let rc = crate::vtab::sqlite3_vtab_call_connect(&mut p, tab);
+        if rc != SQLITE_OK {
+            if let Some(m) = p.z_err_msg.take() {
+                return Err(TableColumnMetadataError::Init(m));
+            }
+            return Err(TableColumnMetadataError::NoSuchTableColumn);
+        }
+    }
     let mut i_col: i32 = 0;
     let mut col: Option<Column> = None;
     if let Some(zc) = z_column_name {

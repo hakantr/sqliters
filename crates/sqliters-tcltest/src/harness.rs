@@ -350,6 +350,12 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_column_text16", "sqlite3_column_text16"),
     ("sqlite3_column_name16", "sqlite3_column_name16"),
     ("sqlite3_column_decltype16", "sqlite3_column_decltype16"),
+    #[cfg(feature = "column-metadata")]
+    ("sqlite3_column_database_name16", "sqlite3_column_database_name16"),
+    #[cfg(feature = "column-metadata")]
+    ("sqlite3_column_table_name16", "sqlite3_column_table_name16"),
+    #[cfg(feature = "column-metadata")]
+    ("sqlite3_column_origin_name16", "sqlite3_column_origin_name16"),
     ("sqlite3_column_bytes16", "sqlite3_column_bytes16"),
     ("sqlite3_get_autocommit", "sqlite3_get_autocommit"),
     ("sqlite3_txn_state", "sqlite3_txn_state"),
@@ -434,6 +440,12 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_column_count", "sqlite3_column_count"),
     ("sqlite3_column_name", "sqlite3_column_name"),
     ("sqlite3_column_decltype", "sqlite3_column_decltype"),
+    #[cfg(feature = "column-metadata")]
+    ("sqlite3_column_database_name", "sqlite3_column_database_name"),
+    #[cfg(feature = "column-metadata")]
+    ("sqlite3_column_table_name", "sqlite3_column_table_name"),
+    #[cfg(feature = "column-metadata")]
+    ("sqlite3_column_origin_name", "sqlite3_column_origin_name"),
     ("sqlite3_column_type", "sqlite3_column_type"),
     ("sqlite3_column_text", "sqlite3_column_text"),
     ("sqlite3_column_int", "sqlite3_column_int"),
@@ -738,7 +750,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("casesensitivelike", false),
     ("cast", true),
     ("check", true),
-    ("columnmetadata", false),
+    ("columnmetadata", cfg!(feature = "column-metadata")),
     ("compileoption_diags", true),
     ("complete", true),
     ("compound", true),
@@ -3625,6 +3637,12 @@ fn dispatch_host_builtin(
             | "sqlite3_column_blob"
             | "sqlite3_column_name"
             | "sqlite3_column_decltype"
+            | "sqlite3_column_database_name"
+            | "sqlite3_column_table_name"
+            | "sqlite3_column_origin_name"
+            | "sqlite3_column_database_name16"
+            | "sqlite3_column_table_name16"
+            | "sqlite3_column_origin_name16"
             | "sqlite3_reset"
             | "sqlite3_finalize"
     ) {
@@ -3839,7 +3857,11 @@ fn dispatch_host_builtin(
             }
             .to_string()
         }),
-        "sqlite3_column_name16" | "sqlite3_column_decltype16" => {
+        "sqlite3_column_name16"
+        | "sqlite3_column_decltype16"
+        | "sqlite3_column_database_name16"
+        | "sqlite3_column_table_name16"
+        | "sqlite3_column_origin_name16" => {
             let text = if builtin == "sqlite3_column_name16" {
                 let name = cmd_col_name(host, args)?;
                 let in_range = args.len() == 2 && parse_tcl_int(args[1].trim()).is_some_and(|c| {
@@ -3856,15 +3878,21 @@ fn dispatch_host_builtin(
                 in_range.then_some(name)
             } else {
                 if args.len() != 2 {
-                    return Err(TclControl::Error(
-                        "wrong # args: should be \"sqlite3_column_decltype16 STMT column\"".to_string(),
-                    ));
+                    return Err(TclControl::Error(format!(
+                        "wrong # args: should be \"{builtin} STMT column\""
+                    )));
                 }
                 let col = parse_tcl_int(args[1].trim()).unwrap_or(-1);
                 let h = host.borrow();
                 let st = h.lock_stmts();
                 match st.get(args[0].as_str()) {
-                    Some(StmtSlot::Present(rec)) if col >= 0 => rec.stmt.column_decltype(col as usize),
+                    Some(StmtSlot::Present(rec)) if col >= 0 => match builtin {
+                        "sqlite3_column_decltype16" => rec.stmt.column_decltype(col as usize),
+                        "sqlite3_column_database_name16" => rec.stmt.column_database_name(col as usize),
+                        "sqlite3_column_table_name16" => rec.stmt.column_table_name(col as usize),
+                        "sqlite3_column_origin_name16" => rec.stmt.column_origin_name(col as usize),
+                        _ => None,
+                    },
                     _ => None,
                 }
             };
@@ -4925,7 +4953,13 @@ fn dispatch_host_builtin(
         "sqlite3_column_count" => cmd_col_count(host, false, args),
         "sqlite3_data_count" => cmd_col_count(host, true, args),
         "sqlite3_column_name" => cmd_col_name(host, args),
-        "sqlite3_column_decltype" => cmd_col_decltype(host, args),
+        "sqlite3_column_decltype" => cmd_col_meta_str(host, args, "sqlite3_column_decltype", |s, i| s.column_decltype(i)),
+        #[cfg(feature = "column-metadata")]
+        "sqlite3_column_database_name" => cmd_col_meta_str(host, args, "sqlite3_column_database_name", |s, i| s.column_database_name(i)),
+        #[cfg(feature = "column-metadata")]
+        "sqlite3_column_table_name" => cmd_col_meta_str(host, args, "sqlite3_column_table_name", |s, i| s.column_table_name(i)),
+        #[cfg(feature = "column-metadata")]
+        "sqlite3_column_origin_name" => cmd_col_meta_str(host, args, "sqlite3_column_origin_name", |s, i| s.column_origin_name(i)),
         "sqlite3_column_type" => cmd_col_type(host, args),
         "sqlite3_column_text" => cmd_col_text(host, args),
         "sqlite3_column_int" => cmd_col_int(host, false, args),
@@ -10939,11 +10973,16 @@ fn cmd_col_name(host: &SharedHost, args: &[String]) -> TclResult<String> {
     Ok(name)
 }
 
-fn cmd_col_decltype(host: &SharedHost, args: &[String]) -> TclResult<String> {
+fn cmd_col_meta_str(
+    host: &SharedHost,
+    args: &[String],
+    cmd: &str,
+    getter: fn(&Statement, usize) -> Option<String>,
+) -> TclResult<String> {
     if args.len() != 2 {
-        return Err(TclControl::Error(
-            "wrong # args: should be \"sqlite3_column_decltype STMT column\"".to_string(),
-        ));
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{cmd} STMT column\""
+        )));
     }
     let id = args[0].as_str();
     let col = parse_tcl_int(args[1].trim())
@@ -10954,12 +10993,12 @@ fn cmd_col_decltype(host: &SharedHost, args: &[String]) -> TclResult<String> {
     let col_idx = col as usize;
     let h = host.borrow();
     let st = h.lock_stmts();
-    let decl = match st.get(id) {
-        Some(StmtSlot::Present(rec)) => rec.stmt.column_decltype(col_idx),
+    let val = match st.get(id) {
+        Some(StmtSlot::Present(rec)) => getter(&rec.stmt, col_idx),
         _ => None,
     }
     .unwrap_or_default();
-    Ok(decl)
+    Ok(val)
 }
 
 fn with_current_col_value<F, R>(host: &SharedHost, args: &[String], cmd: &str, f: F) -> TclResult<R>

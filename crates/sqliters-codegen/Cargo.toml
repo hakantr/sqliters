@@ -35,6 +35,8 @@ qpsg = ["sqliters-types/qpsg"]
 costmult = ["sqliters-types/costmult"]
 # SQLITE_ENABLE_COLUMN_USED_MASK (where.c/expr.c OP_ColumnsUsed, off by default)
 column-used-mask = ["sqliters-vdbe/column-used-mask", "sqliters-types/column-used-mask"]
+# SQLITE_ENABLE_COLUMN_METADATA (select.c columnType origin db/table/column, off by default)
+column-metadata = ["sqliters-vdbe/column-metadata", "sqliters-types/column-metadata"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

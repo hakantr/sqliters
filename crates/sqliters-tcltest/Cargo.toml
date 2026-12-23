@@ -34,6 +34,8 @@ qpsg = ["sqliters-core/qpsg", "sqliters-types/qpsg"]
 costmult = ["sqliters-core/costmult", "sqliters-types/costmult"]
 # SQLITE_ENABLE_COLUMN_USED_MASK (off by default)
 column-used-mask = ["sqliters-core/column-used-mask", "sqliters-types/column-used-mask"]
+# SQLITE_ENABLE_COLUMN_METADATA (off by default)
+column-metadata = ["sqliters-core/column-metadata", "sqliters-types/column-metadata"]
 
 [[bin]]
 name = "testfixture"

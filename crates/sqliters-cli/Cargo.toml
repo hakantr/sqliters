@@ -63,6 +63,8 @@ qpsg = ["sqliters/qpsg"]
 costmult = ["sqliters/costmult"]
 # SQLITE_ENABLE_COLUMN_USED_MASK (off by default)
 column-used-mask = ["sqliters/column-used-mask"]
+# SQLITE_ENABLE_COLUMN_METADATA (off by default)
+column-metadata = ["sqliters/column-metadata"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

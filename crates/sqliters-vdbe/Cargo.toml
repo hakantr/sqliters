@@ -17,6 +17,8 @@ cursor-hints = ["sqliters-types/cursor-hints"]
 null-trim = ["sqliters-types/null-trim"]
 # SQLITE_ENABLE_COLUMN_USED_MASK (vdbe.c OP_ColumnsUsed cursor maskUsed, off by default)
 column-used-mask = ["sqliters-types/column-used-mask"]
+# SQLITE_ENABLE_COLUMN_METADATA (COLNAME_DATABASE/TABLE/COLUMN slots, off by default)
+column-metadata = ["sqliters-types/column-metadata"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }
