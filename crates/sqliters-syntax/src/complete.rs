@@ -36,7 +36,7 @@ pub fn is_complete(sql: &str) -> bool {
                 i += 1;
                 TK_SEMI
             }
-            b' ' | b'\r' | b'\t' | b'\n' | b'\x0c' => {
+            b' ' | b'\r' | b'\t' | b'\n' | 0x0b | b'\x0c' => {
                 i += 1;
                 TK_WS
             }
@@ -98,6 +98,42 @@ pub fn is_complete(sql: &str) -> bool {
                     return false;
                 }
                 TK_OTHER
+            }
+            // complete.c:262-292 (trunk d26214a): variables including Tcl-style $a(...) and ::
+            b'$' | b'@' | b':' | b'#' => {
+                let mut k = 1usize;
+                let mut n_id = 0usize;
+                while i + k < bytes.len() {
+                    let b = bytes[i + k];
+                    if is_id_char(b) {
+                        n_id += 1;
+                        k += 1;
+                    } else if b == b'(' && n_id > 0 {
+                        // Quotes, brackets and semicolons inside "$x(...)" are not special
+                        k += 1;
+                        while i + k < bytes.len()
+                            && !matches!(bytes[i + k], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+                            && bytes[i + k] != b')'
+                        {
+                            k += 1;
+                        }
+                        if i + k < bytes.len() && bytes[i + k] == b')' {
+                            k += 1;
+                        }
+                        break;
+                    } else if b == b':' && i + k + 1 < bytes.len() && bytes[i + k + 1] == b':' {
+                        k += 2;
+                    } else {
+                        break;
+                    }
+                }
+                i += k;
+                TK_OTHER
+            }
+            // complete.c:307 (trunk d26214a): UTF-8 BOM is whitespace
+            0xef if i + 2 < bytes.len() && bytes[i + 1] == 0xbb && bytes[i + 2] == 0xbf => {
+                i += 3;
+                TK_WS
             }
             c if is_id_char(c) => {
                 let start = i;
@@ -172,7 +208,7 @@ pub fn first_statement_end_offset(sql: &str) -> usize {
                 i += 1;
                 TK_SEMI
             }
-            b' ' | b'\r' | b'\t' | b'\n' | b'\x0c' => {
+            b' ' | b'\r' | b'\t' | b'\n' | 0x0b | b'\x0c' => {
                 i += 1;
                 TK_WS
             }
@@ -232,6 +268,42 @@ pub fn first_statement_end_offset(sql: &str) -> usize {
                     return sql.len();
                 }
                 TK_OTHER
+            }
+            // complete.c:262-292 (trunk d26214a): variables including Tcl-style $a(...) and ::
+            b'$' | b'@' | b':' | b'#' => {
+                let mut k = 1usize;
+                let mut n_id = 0usize;
+                while i + k < bytes.len() {
+                    let b = bytes[i + k];
+                    if is_id_char(b) {
+                        n_id += 1;
+                        k += 1;
+                    } else if b == b'(' && n_id > 0 {
+                        // Quotes, brackets and semicolons inside "$x(...)" are not special
+                        k += 1;
+                        while i + k < bytes.len()
+                            && !matches!(bytes[i + k], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+                            && bytes[i + k] != b')'
+                        {
+                            k += 1;
+                        }
+                        if i + k < bytes.len() && bytes[i + k] == b')' {
+                            k += 1;
+                        }
+                        break;
+                    } else if b == b':' && i + k + 1 < bytes.len() && bytes[i + k + 1] == b':' {
+                        k += 2;
+                    } else {
+                        break;
+                    }
+                }
+                i += k;
+                TK_OTHER
+            }
+            // complete.c:307 (trunk d26214a): UTF-8 BOM is whitespace
+            0xef if i + 2 < bytes.len() && bytes[i + 1] == 0xbb && bytes[i + 2] == 0xbf => {
+                i += 3;
+                TK_WS
             }
             c if is_id_char(c) => {
                 let start = i;
