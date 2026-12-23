@@ -762,3 +762,38 @@ Koordinatör Tur 7 yönergesindeki **Görev 7A**, **Görev 7B**, **Görev 7C** v
 - **Derleme & Clippy:** `cargo check -j 4 --workspace --all-targets`: 0 hata; değiştirilen tüm dosyalarda 0 derleyici ve **0 Clippy uyarısı**.
 - **Tcl & CLI (`27b37bc5`):** `shell7` **909/909**, `vacuum01.clitest` **3/3**, `shellB` **5/5**, `vacuum*` (7 dosya) **3475/3475**, `interrupt` **3098/3098 (C eşit)**, `interrupt2` **27/27 (C eşit)**, `thread001` **51/51 (C eşit)**, `thread002` **14/14 (C eşit)**, `thread005` **502/502 (C eşit)**, `thread1` **23/23 (C eşit)**, `thread2` **17/17 (C eşit)**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya / `__pycache__` / `testdir` ve bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 17 (Koordinatör Tur 8 — `btreeLockCarefully` & `lockMask`, `shared_err` 6550/6550, Ham Bayt `TEXT`, 2026-12-23)
+
+Koordinatör Tur 8 yönergesindeki **Görev 8A**, **Görev 8B** ve **Görev 8C** tamamlandı; her biri canlı referans C trunk (`27b37bc52ecc262e032936c5eb5971df212b84cd`, `3.56.0`) ile doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `622cfe34..HEAD`):**
+1. `622cfe34` — **Görev 8A (`btreeLockCarefully` & `sqlite3VdbeEnter` `lockMask`):**
+   - `crates/sqliters-btree/src/lib.rs`: C `btmutex.c:90-136` (`btreeLockCarefully`) tam port edildi (`Btree::enter_carefully`, `enter_all`, `enter_selected`, `SharedSlot::id`); ters sırada kilit isteyen iki iş parçacığında AB-BA kilitlenmesini engelleyen birim testi (`shared_slot_tests::enter_carefully_prevents_abba_deadlock`, 50 yineleme) eklendi.
+   - `crates/sqliters-core/src/attach.rs:183`: `ATTACH` içindeki çıplak `new_bt.enter()` yerine `ctx.inner.db_set.enter_new_btree(&mut new_bt)` (`btreeLockCarefully`) kullanıldı; `DualConnSession` her iki bağlantının paylaşımlı btree'lerini tek artan `SharedSlot::id` sıralamasıyla (ortak slotta kendini kilitlemeden) kilitleyecek şekilde düzeltildi.
+   - `crates/sqliters-core/src/lib.rs`, `db_set.rs`, `txn.rs`, `exec_ctx.rs`, `vdbe_host.rs`: C `vdbeaux.c:2125-2160` (`sqlite3VdbeEnter`/`sqlite3VdbeLeave`) port edildi — `Statement::step_inner` artık yalnızca deyimin `prog.btree_mask` kümesindeki btree'leri girer; `reprepare`/`abort`/`ScopedScalarSession`/çoklu-DB `commit_all_databases` yolları gerektiğinde `with_all_btrees` (`btreeLockCarefully`) ile güvenli şekilde yükseltir.
+   - `crates/sqliters-tcltest/src/{harness.rs,interp.rs}`: `cmd_lappend` için `lappend_in_place` (sonuç atıldığında $O(N^2)$ metin kopyasını kaldırır), `cmd_step` gereksiz `column_names` klon temizliği ve `import_shared_db_ptrs`'ın deyim tutamaçlarında (`stmt_serial`) genel `shared_ptrs` kilidini almaması eklendi.
+   - **`thread002.test` süre analizi (koordinatöre önemli not):**
+     - `gdb` ve `/proc/<pid>/stat` örneklemesiyle doğrulandı: `thread002.test` kilitlenmiyor (tüm iş parçacıkları sürekli ilerliyor, art arda **3/3 koşu `14/14 PASS`, `secs=92, 88, 88`**).
+     - `TIMEOUT=25`'in dolma nedeni kilitlenme değil, `target/debug/tclsuite` (`Cargo.toml` gereği `sqliters-core`/`sqliters-vdbe`/`sqliters-btree` `opt-level = 0`) çalışma hızı: 10×500 satırlık `SELECT * FROM aux1.t1` C `-O2` + bytecode Tcl'de `17 ms` sürerken debug `tclsuite`'de `195 ms` (`step` `90 ms` + string-eval `TclInterp` `105 ms`) sürer. Okuma kilidinin ~11× uzun tutulması 10 iş parçacığında `SQLITE_LOCKED` -> `after 200` bekleme sayısını ~4× artırır (C ~10s, debug `tclsuite` ~88s; `run-one.sh` varsayılanı `TIMEOUT=1500`).
+   - **Doğrulama:** `thread002` **3/3 ardışık 14/14 PASS** (88s/88s/92s), `thread001` **51/51 PASS**, `thread005` **502/502 PASS**, `thread1` **23/23 PASS**, `thread2` **17/17 PASS**, `shared` **210/210**, `shared2` **12/12**, `shared3` **15/15**, `shared6` **39/39**, `sharedlock` **12/12**, `backup` **873/873**, `sqliters-btree::shared_slot_tests` **2/2 PASS**.
+2. `7c7a2f1b` — **Görev 8B (`shared_err.test` 6550/6550 PASS):**
+   - `shared_err-9.transient.{0,3}`: `Pager::set_pragma_page_size` (`crates/sqliters-pager/src/lib.rs:3817`) C `sqlite3PagerSetPagesize` (`pager.c:3912-3926`) gibi yeni `pTmpSpace` bütçesini (`Self::charge_pager_tmp(size)?`) sayfa boyutunu/önbelleği değiştirmeden **önce** ayırıp `Result<()>` döner; `PrepareEffect::PageSize` (`crates/sqliters-core/src/lib.rs:9880`, `pragma.c:1165`) ve `ensure_temp_open` (`db_set.rs:2182`) `SQLITE_NOMEM`'i üst katmana iletir.
+   - `shared_err-12.{transient.{1,2},persistent.0}`: `invoke_db_delete_hook` (`crates/sqliters-tcltest/src/harness.rs:3045`) üzerine yazılan Tcl veritabanı komutunun `Arc<Connection>` kopyasını `shared_ptrs`'tan da çıkarır (kilidin dışında düşürür); böylece `shared_err-11`'deki eski `db` bağlantısı `SHARED_CACHE_LIST`'te sızıp `forcedelete test.db` sonrasında `shared_err-12`'ye bayat `BtShared` taşımaz.
+   - **Doğrulama:** `shared_err.test` **6550/6550 PASS (0 hata)**.
+3. `212b63de` — **Görev 8C (Ham bayt / geçersiz UTF-8 `TEXT` ve SQL metin sabitleri):**
+   - `crates/sqliters-vdbe/src/vdbe.rs:7916` (`OP_Function`): `out.to_value()` + `encode_into` (UTF-16 tekil vekilleri `U+FFFD`'ye çeviren kayıplı yol) yerine `out.change_encoding(encoding as u8)` (`vdbe.c` `sqlite3VdbeChangeEncoding` -> `utf::translate_bytes`) çağrıldı -> `tkt-3fe897352e.test` **4/4 PASS** (`EDA080`/`EDBFBF`).
+   - `crates/sqliters-vdbe/src/func_c.rs` & `crates/sqliters-types/src/record.rs`: `HEX`/`OCTET_LENGTH`/`value_text(Blob)` ve UTF-16 kayıt kodlaması `Value::RawText` için `utf::translate_bytes` / `read_utf8_c` kullanır.
+   - `crates/sqliters-codegen/src/{lib.rs,sqliteint.rs,tokenize.rs,parse.rs,util.rs,build_tab.rs,ddl.rs}` & `crates/sqliters-core/src/{cgen.rs,lib.rs}`: `Parse::z_sql_raw`, `align_utf8_bytes` (1:1 bayt hizalı UTF-8 ayna; geçersiz baytlar `CC_ID` uyumlu `'_'`), `sqlite3_dequote_bytes`, `prepare_tail_bytes` ve `Connection::prepare_bytes` eklendi (`build_tab.rs`/`ddl.rs` iç içe şema derlemelerinde `z_sql_raw` kaydedilip temizlenir).
+   - `crates/sqliters-tcltest/src/harness.rs`: `sqlite3_exec`/`sqlite3_exec_hex` geçersiz UTF-8 içeren ham SQL baytlarını `prepare_bytes` ile yürütür; `sqlite3_bind_text` (`test1.c:4229` `Tcl_GetByteArrayFromObj`) ham baytları `Value::RawText` olarak bağlar; `value_to_tcl_str` `Value::RawText`'i Tcl 8.6 `Tcl_UtfToUniChar` kuralıyla çözer.
+   - **Doğrulama:** `tkt-3fe897352e` **4/4 PASS**, `badutf2` **49/49 PASS**, `badutf` **36/36 PASS**, `enc` **116/116**, `enc2` **89/89**, `enc3` **15/15**, `bind` **118/118**, `func` **15039/15039**, `func2..5` **394/394**, `cast` **136/136**, `printf` **1436/1436**, `sqliters-vdbe` `utf::tests` + `func_c::tests` **4/4 PASS**.
+   - **CLI `misc004.sql`:** Testcase `1200..1223` (ve diğer 201 testcase) **PASS**; kalan 5 hata yalnızca `sqliters-cli`'de kayıtlı olmayan `percentile()` (testcase `2000..2004`, ham bayt/UTF-8 ile ilgisiz).
+   - **Kalan parser kapsamı notu (`vtab2-5.3`):** `vtab2-5.2` artık **PASS** (`vtab2` 17/18); yalnızca `vtab2-5.3` (UTF-16 veritabanında geçersiz UTF-8 *tablo tanıtıcısı* `%C8`/`%C9` için `Table::z_name` & `sqlite_master` DDL kaydı) açık kaldı (dize sabitleri tam ham bayt, şema tanıtıcıları hâlâ `String`).
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme & Clippy:** `cargo check -j 4 --workspace --all-targets`: 0 hata; değiştirilen tüm satırlarda **0 Clippy uyarısı**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya / `__pycache__` / `/tmp/t002*` ve bu oturuma ait arka plan süreci yok.
