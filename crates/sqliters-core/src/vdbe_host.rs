@@ -3889,7 +3889,16 @@ pub(crate) fn step(
         inner.db_set.set_corrupt_rdonly(true);
     }
     let row = match res {
-        Ok(true) => Ok(Some(vm.result_row().iter().map(module_row_value).collect())),
+        Ok(true) => match vm.result_row().iter().map(Mem::try_to_module_value).collect::<Result<Vec<_>>>() {
+            Ok(vals) => Ok(Some(vals)),
+            Err(e) => {
+                if vm.not_halted {
+                    let mut host = MachineHost::new(inner);
+                    vm.halt(&mut host);
+                }
+                Err(e)
+            }
+        },
         Ok(false) => Ok(None),
         Err(e) => {
             if let Some(path) = std::env::var_os("SQLITERS_VDBE_ERRLOG") {
