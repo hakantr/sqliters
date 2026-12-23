@@ -2133,7 +2133,7 @@ fn init_parse(p: &mut Parse, text: &str) -> bool {
 /// `eParseMode = PARSE_MODE_DECLARE_VTAB` and `db->init.busy` cleared, on a parse object of
 /// its own (here: the state of `p` that the parse touches is saved and restored). Returns the
 /// table the statement built (`sParse.pNewTable`), or None if the parse failed.
-pub fn declare_vtab_parse(p: &mut Parse, text: &str) -> Option<TableId> {
+pub fn declare_vtab_parse(p: &mut Parse, text: &str) -> Result<TableId, Option<(i32, String)>> {
     let saved_sql = std::mem::replace(&mut p.z_sql, text.to_owned());
     let saved_sql_raw = p.z_sql_raw.take();
     let saved_tail = p.z_tail;
@@ -2178,7 +2178,19 @@ pub fn declare_vtab_parse(p: &mut Parse, text: &str) -> Option<TableId> {
     p.i_pk_sort_order = 0;
     crate::tokenize::sqlite3_run_parser(p);
     let failed = p.z_err_msg.is_some() || p.n_err != 0 || p.unsupported.is_some();
-    let new = if failed { None } else { Some(p.p_new_table).filter(|t| t.nn()) };
+    let new = if failed {
+        if p.rc == SQLITE_ERROR_MISSING_COLLSEQ
+            && let Some(msg) = p.z_err_msg.clone()
+        {
+            Err(Some((p.rc, msg)))
+        } else {
+            Err(None)
+        }
+    } else if p.p_new_table.nn() {
+        Ok(p.p_new_table)
+    } else {
+        Err(None)
+    };
     p.p_new_table = saved_new;
     p.a_nc.truncate(saved_nc);
     p.z_sql = saved_sql;
