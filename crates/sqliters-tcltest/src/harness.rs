@@ -16361,6 +16361,74 @@ fn cmd_api_close(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
 
 /// test1.c `test_prepare16` / `test_prepare16_v2`: `DB SQL BYTES ?TAILVAR?` with SQL a UTF-16
 /// byte array; the tail is the rest of that byte array.
+/// `sqlite3Utf16ByteLen` (utf.c:547-591; trunk b0bd984):
+/// `raw` is a UTF-16 byte slice of even length (native endian unless preceded by a BOM).
+/// Returns the number of bytes of `raw` that translate into the first `n_utf8` UTF-8 bytes
+/// (with invalid unpaired surrogates decoded to 3-byte U+FFFD, matching `String::from_utf16_lossy`).
+fn sqlite3_utf16_byte_len(raw: &[u8], n_utf8: usize) -> usize {
+    let n_byte = raw.len() & !1;
+    let mut i = 0usize;
+    let mut n = 0usize;
+    let mut i_hi = if cfg!(target_endian = "big") { 0usize } else { 1usize };
+    if n_byte > 1 {
+        if raw[0] == 0xFE && raw[1] == 0xFF {
+            i_hi = 0;
+            i = 2;
+        } else if raw[0] == 0xFF && raw[1] == 0xFE {
+            i_hi = 1;
+            i = 2;
+        }
+    }
+    while n < n_utf8 && i + 1 < n_byte {
+        let c = ((raw[i + i_hi] as u32) << 8) | (raw[i + 1 - i_hi] as u32);
+        i += 2;
+        if c < 0x80 {
+            n += 1;
+        } else if c < 0x800 {
+            n += 2;
+        } else if !(0xd800..0xe000).contains(&c) || i + 1 >= n_byte {
+            n += 3;
+        } else {
+            let c2 = ((raw[i + i_hi] as u32) << 8) | (raw[i + 1 - i_hi] as u32);
+            if c >= 0xdc00 || !(0xdc00..0xe000).contains(&c2) {
+                n += 3;
+            } else {
+                i += 2;
+                n += 4;
+            }
+        }
+    }
+    i
+}
+
+/// `sqlite3Utf16to8` (utf.c:517-535; trunk b0bd984): handles leading BOM and NUL termination.
+fn utf16_bytes_to_utf8(raw: &[u8], n_bytes: Option<usize>) -> (String, usize) {
+    let limit = n_bytes.map_or(raw.len(), |n| n.min(raw.len())) & !1;
+    let mut i = 0usize;
+    let mut i_hi = if cfg!(target_endian = "big") { 0usize } else { 1usize };
+    if limit > 1 {
+        if raw[0] == 0xFE && raw[1] == 0xFF {
+            i_hi = 0;
+            i = 2;
+        } else if raw[0] == 0xFF && raw[1] == 0xFE {
+            i_hi = 1;
+            i = 2;
+        }
+    }
+    let mut units = Vec::with_capacity((limit - i) / 2);
+    let mut end = limit;
+    while i + 1 < limit {
+        let u = ((raw[i + i_hi] as u16) << 8) | (raw[i + 1 - i_hi] as u16);
+        if u == 0 {
+            end = i;
+            break;
+        }
+        units.push(u);
+        i += 2;
+    }
+    (String::from_utf16_lossy(&units), end)
+}
+
 fn cmd_prepare16(
     host: &SharedHost,
     interp: &mut TclInterp,
@@ -16376,7 +16444,29 @@ fn cmd_prepare16(
     let n_bytes = parse_tcl_int(args[2].trim())
         .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[2])))?;
     let raw: Vec<u8> = args[1].chars().map(|c| (c as u32 & 0xff) as u8).collect();
-    let sql = utf16_arg_text(&args[1], (n_bytes >= 0).then_some(n_bytes as usize));
+    let (sql, raw_end) = utf16_bytes_to_utf8(&raw, (n_bytes >= 0).then_some(n_bytes as usize));
+    // prepare.c:1098, utf.c:521 (trunk b0bd984): if UTF-16 input exceeds SQLITE_LIMIT_LENGTH,
+    // sqlite3Utf16to8 returns NULL without mallocFailed -> SQLITE_TOOBIG "statement too long".
+    let db_info = {
+        let h = host.borrow();
+        h.resolve_db_id(&args[0]).and_then(|id| match h.dbs.get(&id) {
+            Some(DbSlot::Present(db)) => Some((id, db.conn.limit(0, -1))),
+            _ => None,
+        })
+    };
+    if let Some((db_id, length_limit)) = db_info {
+        let check_len = if n_bytes >= 0 { (n_bytes as usize).min(raw.len()) } else { raw_end };
+        if check_len > length_limit.max(0) as usize {
+            let msg = "statement too long".to_string();
+            let rc = host.borrow_mut().set_db_error(
+                db_id,
+                ErrorCode::TooBig as i32,
+                ErrorCode::TooBig as i32,
+                msg.clone(),
+            );
+            return Err(TclControl::Error(format!("({rc}) {msg}")));
+        }
+    }
     const TAIL: &str = "::__sqliters_prepare16_tail";
     let mut inner_args = vec![args[0].clone(), sql.clone(), "-1".to_string()];
     if args.len() == 4 {
@@ -16387,11 +16477,11 @@ fn cmd_prepare16(
         let tail8 = interp.get_var(TAIL).unwrap_or_default();
         let _ = interp.unset_var(TAIL, true);
         if res.is_ok() {
-            // sqlite3Prepare16(): the tail points into the UTF-16 text after the characters
-            // the statement used
-            let used = sql.len().saturating_sub(tail8.len());
-            let used_units = sql[..floor_utf8_boundary(&sql, used)].encode_utf16().count();
-            let tail: String = raw.iter().skip(used_units * 2).map(|&b| char::from(b)).collect();
+            // prepare.c:1107, utf.c:547 (trunk b0bd984): compute UTF-16 tail offset matching
+            // BOM and invalid surrogates via sqlite3Utf16ByteLen.
+            let used_utf8 = sql.len().saturating_sub(tail8.len());
+            let used_u16 = sqlite3_utf16_byte_len(&raw[..raw_end], used_utf8);
+            let tail: String = raw.iter().skip(used_u16).map(|&b| char::from(b)).collect();
             interp.set_var(tail_var, tail).map_err(TclControl::Error)?;
         }
     }
