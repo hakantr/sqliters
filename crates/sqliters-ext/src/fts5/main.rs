@@ -802,6 +802,14 @@ impl CsrCore {
         idx_str: Option<&str>,
         ap_val: &[Value],
     ) -> Result<()> {
+        // fts5_main.c:1513 (trunk ef6e3ba): guard against recursively defined external content
+        // tables even after cached statements are prepared.
+        if self.cfg.is_locked() {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "recursively defined fts5 content table",
+            ));
+        }
         // fts5CheckTokenizeError(pTab) (fts5_main.c:1499)
         if self.lock_state().b_tokenize_error {
             return Err(SqliteError::new(ErrorCode::Error, "fts5 tokenizer error"));
@@ -919,7 +927,10 @@ impl CsrCore {
             self.expr = ExprHold::Own(Box::new(e));
             self.cursor_parse_rank(p_rank)?;
             if b_order_by_rank {
+                // fts5_main.c:1671 (trunk 7e4e637): require the rank function to be an
+                // auxiliary function before running the sorter statement.
                 self.e_plan = FTS5_PLAN_SORTED_MATCH;
+                self.find_rank_function(ctx)?;
                 self.cursor_first_sorted(ctx, b_desc)
             } else {
                 self.e_plan = FTS5_PLAN_MATCH;
@@ -1088,9 +1099,9 @@ impl CsrCore {
             }
             Ok(Value::Null)
         } else if i_col == n_col {
-            // User is requesting the value of the special column with the same name as
-            // the table. Return the cursor integer id number.
-            Ok(Value::Integer(self.i_csr_id))
+            // fts5_main.c:3144 (trunk 028c36f): SQL sees NULL; the cursor pointer is
+            // supplied through VirtualCursor::column_pointer("fts5cursor").
+            Ok(Value::Null)
         } else if i_col == n_col + 1 {
             // The value of the "rank" column.
             if self.e_plan == FTS5_PLAN_SOURCE {
@@ -2102,54 +2113,62 @@ impl Fts5AuxRegistry {
         self.lock().test_aux.insert(name.clone(), Arc::new(TestAuxiliary { name, callback }));
     }
 
-    /// `fts5CursorFromCsrid(pGlobal, sqlite3_value_int64(argv[0]))`: the cursor the first
-    /// argument of an auxiliary function names, or `None` ("no such cursor").
-    pub fn resolve(&self, arg0: &Value) -> Option<Fts5AuxTarget> {
-        let id = arg0.to_integer_lossy();
-        let g = self.lock();
-        if id > 0 && (id & FTS5_SNAP_FLAG) != 0 {
-            let serial = ((id >> 32) & 0x3FFF_FFFF) as u32;
-            let row = (id & 0xFFFF_FFFF) as usize;
-            let (s, set) = g.snaps[(serial as usize) % FTS5_AUX_RING_SLOTS].as_ref()?;
-            if *s != serial || row == 0 || row > set.rows.len() {
-                return None;
+    /// `fts5ApiCallback` (fts5_main.c:3014, trunk 028c36f & ba0c2b9): resolves the
+    /// `"fts5cursor"` pointer argument of an auxiliary function, or `None` ("no such cursor").
+    pub fn resolve(&self, arg0_ptr: Option<&sqliters_types::RuntimePointer>) -> Option<Fts5AuxTarget> {
+        let ptr = arg0_ptr?.downcast_ref::<Fts5CursorPtr>(FTS5_CURSOR_PTR)?;
+        match ptr {
+            Fts5CursorPtr::Snap(id) => {
+                let id = *id;
+                let g = self.lock();
+                if id > 0 && (id & FTS5_SNAP_FLAG) != 0 {
+                    let serial = ((id >> 32) & 0x3FFF_FFFF) as u32;
+                    let row = (id & 0xFFFF_FFFF) as usize;
+                    let (s, set) = g.snaps[(serial as usize) % FTS5_AUX_RING_SLOTS].as_ref()?;
+                    if *s != serial || row == 0 || row > set.rows.len() {
+                        return None;
+                    }
+                    let set = Arc::clone(set);
+                    drop(g);
+                    let (db_name, table_name) = {
+                        let c = set.core.lock().unwrap_or_else(|e| e.into_inner());
+                        (c.db_name.clone(), c.tbl_name.clone())
+                    };
+                    return Some(Fts5AuxTarget {
+                        core: Arc::clone(&set.core),
+                        snap: Some((set, row - 1)),
+                        db_name,
+                        table_name,
+                    });
+                }
+                None
             }
-            let set = Arc::clone(set);
-            drop(g);
-            let (db_name, table_name) = {
-                let c = set.core.lock().unwrap_or_else(|e| e.into_inner());
-                (c.db_name.clone(), c.tbl_name.clone())
-            };
-            return Some(Fts5AuxTarget {
-                core: Arc::clone(&set.core),
-                snap: Some((set, row - 1)),
-                db_name,
-                table_name,
-            });
+            Fts5CursorPtr::Live(core) => {
+                let (db_name, table_name, e_plan, eof) = {
+                    let c = core.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        c.db_name.clone(),
+                        c.tbl_name.clone(),
+                        c.e_plan,
+                        c.flag_test(FTS5CSR_EOF),
+                    )
+                };
+                if e_plan == 0 || e_plan == FTS5_PLAN_SPECIAL || eof {
+                    return None;
+                }
+                Some(Fts5AuxTarget {
+                    core: Arc::clone(core),
+                    snap: None,
+                    db_name,
+                    table_name,
+                })
+            }
         }
-        let core = g.cursors.iter().find(|(i, _)| *i == id).map(|(_, c)| Arc::clone(c))?;
-        drop(g);
-        let (db_name, table_name, e_plan) = {
-            let c = core.lock().unwrap_or_else(|e| e.into_inner());
-            (c.db_name.clone(), c.tbl_name.clone(), c.e_plan)
-        };
-        if e_plan == 0 || e_plan == FTS5_PLAN_SPECIAL {
-            return None;
-        }
-        Some(Fts5AuxTarget {
-            core,
-            snap: None,
-            db_name,
-            table_name,
-        })
     }
 
-    /// The error of `fts5ApiCallback` for a first argument that names no cursor.
-    pub fn no_such_cursor(arg0: &Value) -> SqliteError {
-        SqliteError::new(
-            ErrorCode::Error,
-            format!("no such cursor: {}", arg0.to_integer_lossy()),
-        )
+    /// The error of `fts5ApiCallback` (fts5_main.c:3039, trunk 028c36f).
+    pub fn no_such_cursor() -> SqliteError {
+        SqliteError::new(ErrorCode::Error, "no such cursor")
     }
 
     /// `fts5ApiCallback` -> `fts5ApiInvoke`: runs auxiliary function `func` with the
@@ -2188,11 +2207,22 @@ impl Fts5AuxRegistry {
 // The cursor object the host holds
 // ---------------------------------------------------------------------------------------
 
+/// Pointer tag used with `sqlite3_result_pointer`/`sqlite3_value_pointer` (fts5_main.c:189,
+/// trunk 028c36f).
+const FTS5_CURSOR_PTR: &str = "fts5cursor";
+
+/// Payload carried inside `"fts5cursor"` [`sqliters_types::RuntimePointer`] values.
+enum Fts5CursorPtr {
+    Live(Arc<Mutex<CsrCore>>),
+    Snap(i64),
+}
+
 #[derive(Debug)]
 struct Fts5CursorRow {
     rowid: i64,
     cols: Vec<Value>,
     tbl: Value,
+    tbl_ptr: Option<sqliters_types::RuntimePointer>,
     rank: Value,
 }
 
@@ -2293,20 +2323,26 @@ impl Fts5Cursor {
             } else {
                 Value::Null
             };
-            let tbl = if special {
-                core.column(ctx, n_col)?
+            let (tbl, tbl_ptr) = if special {
+                (core.column(ctx, n_col)?, None)
             } else if let Some(snap) = snap {
                 snaps.push(snap);
-                Value::Integer(
-                    FTS5_SNAP_FLAG | (i64::from(serial) << 32) | (snaps.len() as i64),
+                let snap_id = FTS5_SNAP_FLAG | (i64::from(serial) << 32) | (snaps.len() as i64);
+                (
+                    Value::Null,
+                    Some(sqliters_types::RuntimePointer::new(
+                        FTS5_CURSOR_PTR,
+                        Fts5CursorPtr::Snap(snap_id),
+                    )),
                 )
             } else {
-                Value::Null
+                (Value::Null, None)
             };
             self.rows.push(Fts5CursorRow {
                 rowid,
                 cols,
                 tbl,
+                tbl_ptr,
                 rank,
             });
             core.next(ctx)?;
@@ -2496,6 +2532,23 @@ impl VirtualCursor for Fts5Cursor {
         }
         let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
         core.column(ctx, col_idx)
+    }
+
+    fn column_pointer(&self, col_idx: usize) -> Option<sqliters_types::RuntimePointer> {
+        if col_idx != self.cfg.columns.len() {
+            return None;
+        }
+        if self.lazy {
+            let core = self.lock_core();
+            if core.e_plan == FTS5_PLAN_SPECIAL {
+                return None;
+            }
+            return Some(sqliters_types::RuntimePointer::new(
+                FTS5_CURSOR_PTR,
+                Fts5CursorPtr::Live(Arc::clone(&self.core)),
+            ));
+        }
+        self.rows.get(self.pos).and_then(|r| r.tbl_ptr.clone())
     }
 
     fn rowid(&self) -> Result<i64> {

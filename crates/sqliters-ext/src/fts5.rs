@@ -589,6 +589,7 @@ impl Fts5Config {
             }
         }
 
+        let has_content_rowid = b.content_rowid.is_some();
         let tokenizer = TokenizerSpec::new(b.tokenize_args.unwrap_or_default(), usage != Fts5ConfigUse::Diagnostic);
         let content_mode = match b.content {
             None => ContentMode::Normal,
@@ -601,6 +602,14 @@ impl Fts5Config {
         let unindexed_content = content_mode == ContentMode::Contentless
             && b.contentless_unindexed
             && b.unindexed.iter().any(|&u| u);
+
+        // fts5_config.c:709 (trunk f9cbbaf): content_rowid=... is only allowed for tables that
+        // do not store their own content in the %_content table.
+        if has_content_rowid && (content_mode == ContentMode::Normal || unindexed_content) {
+            return Err(cfg_err(
+                "content_rowid=... requires an external content table",
+            ));
+        }
 
         Ok(Self {
             columns: b.columns,
@@ -1918,10 +1927,12 @@ impl VirtualTableModule for Fts5Module {
         let state = Arc::new(Mutex::new(state));
         self.aux_registry.register_table(&state, &cfg_arc);
         Ok(Box::new(Fts5Table {
+            db_name: ctx.db_name().to_owned(),
             cfg_arc,
             cfg,
             aux_registry: Arc::clone(&self.aux_registry),
             state,
+            lookup_prepared: AtomicBool::new(false),
         }))
     }
 
@@ -1950,10 +1961,12 @@ impl VirtualTableModule for Fts5Module {
         let state = Arc::new(Mutex::new(state));
         self.aux_registry.register_table(&state, &cfg_arc);
         Ok(Box::new(Fts5Table {
+            db_name: ctx.db_name().to_owned(),
             cfg_arc,
             cfg,
             aux_registry: Arc::clone(&self.aux_registry),
             state,
+            lookup_prepared: AtomicBool::new(false),
         }))
     }
 }
@@ -1973,11 +1986,14 @@ fn constructor_error(e: SqliteError, tbl_name: &str) -> SqliteError {
 
 #[derive(Debug)]
 struct Fts5Table {
+    db_name: String,
     cfg: Fts5Config,
     /// The configuration as the cursors share it.
     cfg_arc: Arc<Fts5Config>,
     aux_registry: Arc<Fts5AuxRegistry>,
     state: Arc<Mutex<Fts5SharedState>>,
+    /// True once `FTS5_STMT_LOOKUP` has been prepared (fts5_main.c:651, trunk ef6e3ba).
+    lookup_prepared: AtomicBool,
 }
 
 // `FTS5_BI_ORDER_*`: the bits of the idxNum C reports.
@@ -2863,6 +2879,46 @@ impl VirtualTable for Fts5Table {
         self.best_index(info)?;
         info.need_to_free_idx_str = true;
         Ok(())
+    }
+
+    fn best_index_lent(
+        &self,
+        info: &mut VTabIndexInfo,
+        calls: &mut dyn sqliters_types::VTabIndexInfoCalls,
+        sql: &mut dyn sqliters_types::LentSql,
+    ) -> Result<()> {
+        if self.cfg.is_locked() {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "recursively defined fts5 content table",
+            ));
+        }
+        // fts5_main.c:651 (trunk ef6e3ba): if this is an external content table, prepare
+        // FTS5_STMT_LOOKUP now if not yet prepared so recursively defined content tables
+        // are detected before any statement is cached.
+        if matches!(self.cfg.content_mode, ContentMode::External { .. })
+            && !self.lookup_prepared.load(Ordering::Relaxed)
+        {
+            let tbl_name = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.shadows.table_name.clone()
+            };
+            if let Some(lookup_sql) = self.cfg.lookup_sql(&self.db_name, &tbl_name) {
+                let _lock = self.cfg.lock_guard();
+                let stmt = sql.prepare_stmt(&lookup_sql, true, 0)?;
+                let _ = sql.finalize_stmt(stmt);
+                self.lookup_prepared.store(true, Ordering::Relaxed);
+            }
+        }
+        self.best_index_calls(info, calls)
+    }
+
+    fn reentrant_best_index_error(&self) -> Option<&'static str> {
+        if matches!(self.cfg.content_mode, ContentMode::External { .. }) {
+            Some("recursively defined fts5 content table")
+        } else {
+            None
+        }
     }
 
     /// `fts5BestIndexMethod` (see [`Self::best_index_calls`]).

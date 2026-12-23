@@ -1520,8 +1520,7 @@ impl WriteHost<'_, '_> {
     }
 
     fn fts5_aux(&mut self, name: &str, args: &[RuntimeValue]) -> Result<RuntimeValue> {
-        let vals: Vec<Value> = args.iter().map(|a| a.value.clone()).collect();
-        crate::vtab_calls::call_fts5_aux(self.ctx, name, &vals).map(RuntimeValue::plain)
+        crate::vtab_calls::call_fts5_aux(self.ctx, name, args).map(RuntimeValue::plain)
     }
 
     /// The database of the connected virtual table a `P4_VTAB` operand names.

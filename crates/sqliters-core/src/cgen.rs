@@ -439,15 +439,19 @@ impl<'a> CgenHost<'a> {
         let taken = {
             let mut guard = inner.borrow_mut();
             let reg = guard.db_set.vtab_registry_mut();
-            let caps = match reg.get_connected(db, tab).map(|e| &e.state) {
-                Some(crate::vtab::VTabInstanceState::Available(vt)) => Some((vt.has_scalar_overloads(), vt.has_rename())),
-                _ => None,
+            let (caps, reentrant_err) = match reg.get_connected(db, tab).map(|e| &e.state) {
+                Some(crate::vtab::VTabInstanceState::Available(vt)) => (
+                    Some((vt.has_scalar_overloads(), vt.has_rename())),
+                    vt.reentrant_best_index_error(),
+                ),
+                _ => (None, None),
             };
             let taken = reg.checkout_vtab_instance(db, tab);
             if taken.is_ok()
                 && let Some(entry) = reg.get_connected_mut(db, tab)
             {
                 entry.busy_caps = caps;
+                entry.busy_best_index_err = reentrant_err;
             }
             taken
         };
@@ -460,6 +464,7 @@ impl<'a> CgenHost<'a> {
             reg.restore_vtab(db, tab, vt);
             if let Some(entry) = reg.get_connected_mut(db, tab) {
                 entry.busy_caps = None;
+                entry.busy_best_index_err = None;
             }
         }
         out
@@ -480,6 +485,9 @@ impl<'a> CgenHost<'a> {
         let reg = ds.vtab_registry();
         let Some(entry) = reg.get_connected(db, tab) else { return Err(SqliteError::new(ErrorCode::Error, "no such table")) };
         let crate::vtab::VTabInstanceState::Available(vt) = &entry.state else {
+            if let Some(msg) = entry.busy_best_index_err {
+                return Err(SqliteError::new(ErrorCode::Error, msg));
+            }
             return Err(SqliteError::new(ErrorCode::Locked, "virtual table is locked"));
         };
         vt.best_index_calls(v, calls)
@@ -1107,7 +1115,13 @@ impl Host for CgenHost<'_> {
     }
 
     fn vtab_best_index(&self, vtab_id: u64, info: &mut IndexInfo, hidden: &mut dyn IndexInfoHidden) -> (i32, Option<String>) {
-        let found = self.vtabs.borrow().iter().find(|(i, _, _)| *i == vtab_id).map(|(_, d, t)| (d.clone(), t.clone()));
+        let found = self
+            .vtabs
+            .borrow()
+            .iter()
+            .find(|(i, _, _)| *i == vtab_id)
+            .map(|(_, d, t)| (d.clone(), t.clone()))
+            .or_else(|| self.db_set().vtab_registry().find_name_by_p4_id(vtab_id));
         let Some((db, tab)) = found else { return (1, None) };
         {
             let ds = self.db_set();
@@ -1120,6 +1134,9 @@ impl Host for CgenHost<'_> {
                 // rejects it at step time with "unsafe use of a virtual table".
                 if ds.n_no_vtab_exec > 0 {
                     return (0, None);
+                }
+                if let Some(msg) = entry.busy_best_index_err {
+                    return (1, Some(msg.to_owned()));
                 }
                 return (1, None);
             }
@@ -1171,7 +1188,13 @@ impl Host for CgenHost<'_> {
         n_arg: i32,
         name: &str,
     ) -> sqliters_types::Result<(i32, Option<VTabScalarFunction>)> {
-        let found = self.vtabs.borrow().iter().find(|(i, _, _)| *i == vtab_id).map(|(_, d, t)| (d.clone(), t.clone()));
+        let found = self
+            .vtabs
+            .borrow()
+            .iter()
+            .find(|(i, _, _)| *i == vtab_id)
+            .map(|(_, d, t)| (d.clone(), t.clone()))
+            .or_else(|| self.db_set().vtab_registry().find_name_by_p4_id(vtab_id));
         let Some((db, tab)) = found else { return Ok((0, None)) };
         // (the module's xFindFunction, vtab.c:1241: it may run SQL on the connection)
         if let Ok(arity) = usize::try_from(n_arg) {

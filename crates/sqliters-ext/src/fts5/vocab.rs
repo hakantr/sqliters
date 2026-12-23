@@ -99,16 +99,25 @@ impl Fts5VocabCursor {
             ));
         }
         let tbl_sq = quote_single(&self.target_tbl);
-        let sql = format!(
-            "SELECT t.{tbl_sq} FROM {}.{tbl_sq} AS t WHERE t.{tbl_sq} MATCH '*id'",
-            quote_single(&db)
-        );
         let no_such = || {
             SqliteError::new(
                 ErrorCode::Error,
                 format!("no such fts5 table: {db}.{}", self.target_tbl),
             )
         };
+        // fts5_vocab.c:388 (trunk 7e4e637): the table name comes from the schema, so first
+        // verify that the schema is allowed to read it under SQLITE_PREPARE_FROM_DDL (0x20).
+        const SQLITE_PREPARE_FROM_DDL: u32 = 0x20;
+        let check_sql = format!("SELECT 1 FROM {}.{tbl_sq}", quote_single(&db));
+        match ctx.prepare_check_flags(&check_sql, SQLITE_PREPARE_FROM_DDL) {
+            Ok(()) => {}
+            Err(e) if e.code == ErrorCode::Error => return Err(no_such()),
+            Err(e) => return Err(e),
+        }
+        let sql = format!(
+            "SELECT t.{tbl_sq} FROM {}.{tbl_sq} AS t WHERE t.{tbl_sq} MATCH '*id'",
+            quote_single(&db)
+        );
         let probe = {
             self.busy.store(true, Ordering::Relaxed);
             let _guard = BusyGuard(&self.busy);
@@ -135,9 +144,6 @@ impl Fts5VocabCursor {
         let Some(entry) = entry else {
             return Err(no_such());
         };
-        // sqlite3Fts5FlushToDisk
-        self.aux_registry.trip_cursors(&entry.0);
-        ctx.flush_vtab_pending(Some(&db), &self.target_tbl)?;
         let n_col = entry.1.columns.len();
         self.a_cnt = vec![0; n_col];
         self.a_doc = vec![0; n_col];
@@ -373,6 +379,14 @@ impl Fts5VocabCursor {
         let mut p_ge: Option<&Value> = None;
         let mut p_le: Option<&Value> = None;
         self.reset_cursor();
+        // fts5_vocab.c:707 (trunk e11b675): flush pending terms on every xFilter (not only
+        // xOpen), so join queries that modify the underlying FTS5 table between scans stay valid.
+        let db = self
+            .target_db
+            .clone()
+            .unwrap_or_else(|| ctx.db_name().to_owned());
+        self.aux_registry.trip_cursors(&state);
+        ctx.flush_vtab_pending(Some(&db), &self.target_tbl)?;
         fn text_only(v: Option<&Value>) -> Option<&Value> {
             v.filter(|v| matches!(v, Value::Text(_)))
         }

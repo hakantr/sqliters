@@ -40,9 +40,13 @@ pub(crate) fn vtab_cursor_key(db_name: &str, table_name: &str) -> u64 {
     h | 2
 }
 
-/// `fts5ApiCallback`: runs auxiliary function `name` of FTS5 on the cursor its first
-/// argument names.
-pub(crate) fn call_fts5_aux(ctx: &mut ExecContext<'_>, name: &str, args: &[Value]) -> Result<Value> {
+/// `fts5ApiCallback` (fts5_main.c:3014, trunk 028c36f): runs auxiliary function `name` of
+/// FTS5 on the cursor whose `"fts5cursor"` pointer is passed as the first argument.
+pub(crate) fn call_fts5_aux(
+    ctx: &mut ExecContext<'_>,
+    name: &str,
+    args: &[RuntimeValue],
+) -> Result<Value> {
     let aux = ctx.inner.db_set.vtab_registry().fts5_aux_registry();
     let Some(first) = args.first() else {
         return Err(SqliteError::new(
@@ -50,11 +54,12 @@ pub(crate) fn call_fts5_aux(ctx: &mut ExecContext<'_>, name: &str, args: &[Value
             format!("unable to use function {name} in the requested context"),
         ));
     };
-    let Some(target) = aux.resolve(first) else {
-        return Err(sqliters_ext::Fts5AuxRegistry::no_such_cursor(first));
+    let Some(target) = aux.resolve(first.pointer()) else {
+        return Err(sqliters_ext::Fts5AuxRegistry::no_such_cursor());
     };
+    let rest: Vec<Value> = args[1..].iter().map(|a| a.value.clone()).collect();
     let mut host = crate::vtab::CoreVTabHostContext::new(ctx, &target.db_name, &target.table_name);
-    aux.invoke(&mut host, &target, name, &args[1..])
+    aux.invoke(&mut host, &target, name, &rest)
 }
 
 
@@ -297,6 +302,7 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
             instance_id: 0,
             busy_addr: 0,
             busy_caps: None,
+            busy_best_index_err: None,
             p4_id: 0,
             stmt_refs: 0,
             unlock_pending: false,
