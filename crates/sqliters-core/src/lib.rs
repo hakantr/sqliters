@@ -7992,6 +7992,26 @@ impl Connection {
         }
     }
 
+    /// Queries (`enabled == None`) or sets `SQLITE_DBCONFIG_TRIGGER_EQP`: the
+    /// `SQLITE_TriggerEQP` bit of `db->flags` (off by default, `main.c:1010`, `vdbeaux.c:2493`).
+    pub fn db_config_trigger_eqp(&self, enabled: Option<bool>) -> bool {
+        let bit = sqliters_codegen::consts::SQLITE_TriggerEQP;
+        let Ok(mut session) = self.shared.enter() else {
+            return false;
+        };
+        let inner = session.inner_mut();
+        if inner.ensure_usable().is_err() {
+            return false;
+        }
+        let cur = inner.db_set.c_flags_toggled() & bit != 0;
+        if let Some(enabled) = enabled
+            && enabled != cur
+        {
+            inner.db_set.set_c_flag_toggled(bit, enabled);
+        }
+        inner.db_set.c_flags_toggled() & bit != 0
+    }
+
     /// Queries (`enabled == None`) or sets `SQLITE_DBCONFIG_ENABLE_QPSG`: the
     /// `SQLITE_EnableQPSG` bit of `db->flags` (off by default). A change expires the
     /// connection's prepared statements (`sqlite3ExpirePreparedStatements`).
@@ -9063,13 +9083,17 @@ thread_local! {
 /// is held in the database encoding and `sqlite3VdbeDisplayP4()` hands out `pMem->z` as a C
 /// string: the bytes of the UTF-16 text up to the first zero byte (`"xyzzy"` lists as `x` in
 /// UTF-16le, as an empty string in UTF-16be).
-pub(crate) fn c_list_rows(prog: &sqliters_vdbe::vdbeaux::Program, enc: TextEncoding) -> Vec<Vec<Value>> {
+pub(crate) fn c_list_rows(
+    prog: &sqliters_vdbe::vdbeaux::Program,
+    enc: TextEncoding,
+    trigger_eqp: bool,
+) -> Vec<Vec<Value>> {
     let explain = prog.explain.max(1);
-    let mut rows = prog.list(explain);
+    let mut rows = prog.list_with_trigger_eqp(explain, trigger_eqp);
     if explain != 1 || enc == TextEncoding::Utf8 {
         return rows;
     }
-    for ((_, op), row) in prog.list_ops(explain).iter().zip(rows.iter_mut()) {
+    for ((_, op), row) in prog.list_ops_with_trigger_eqp(explain, trigger_eqp).iter().zip(rows.iter_mut()) {
         if let sqliters_vdbe::vdbeaux::P4::Mem(Value::Text(s)) = &op.p4 {
             let mut z: Vec<u8> = Vec::with_capacity(s.len() * 2);
             for u in s.encode_utf16() {
@@ -13234,9 +13258,12 @@ impl Statement {
                     &mut expire_self_only,
                     |ctx| {
                         if let Some(prog) = &self.c_explain {
+                            let trig_eqp = ctx.inner.db_set.c_flags_toggled()
+                                & sqliters_codegen::consts::SQLITE_TriggerEQP
+                                != 0;
                             Ok(QueryOutput {
                                 column_names: explain_column_names(prog.explain),
-                                rows: c_list_rows(prog, ctx.encoding()),
+                                rows: c_list_rows(prog, ctx.encoding(), trig_eqp),
                             })
                         } else if let Some(out) = &self.c_prepared_pragma {
                             *ctx.expire_self_only = true;
@@ -13590,10 +13617,15 @@ impl Statement {
                 // `EXPLAIN <stmt>` of a statement C's code generator (the port) supports: the
                 // rows are C's listing.
                 let exec_res = match &self.c_explain {
-                    Some(prog) => Ok(ReadStart::Materialized(crate::exec_ctx::QueryOutput {
-                        column_names: explain_column_names(prog.explain),
-                        rows: c_list_rows(prog, inner.effective_encoding()),
-                    })),
+                    Some(prog) => {
+                        let trig_eqp = inner.db_set.c_flags_toggled()
+                            & sqliters_codegen::consts::SQLITE_TriggerEQP
+                            != 0;
+                        Ok(ReadStart::Materialized(crate::exec_ctx::QueryOutput {
+                            column_names: explain_column_names(prog.explain),
+                            rows: c_list_rows(prog, inner.effective_encoding(), trig_eqp),
+                        }))
+                    }
                     None => exec_res,
                 };
                 inner.runtime.stmt_timestamp_ms = prev_ts;

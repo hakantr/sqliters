@@ -601,12 +601,26 @@ pub fn is_stmt_scanstatus(db_flags: u64) -> bool {
     sqliters_types::stmt_scanstatus_enabled() && (db_flags & crate::consts::SQLITE_StmtScanStatus) != 0
 }
 
+/// `sqlite3ParseToplevel(pParse)->explain` (`wherecode.c:125, 253`).
+#[inline]
+pub fn toplevel_explain(p: &Parse) -> u8 {
+    p.sub_parse_stack.first().map_or(p.explain, |s| s.explain)
+}
+
 /// The condition `#if !defined(SQLITE_DEBUG) if( pParse->explain==2 || IS_STMT_SCANSTATUS(db) )`
-/// that vdbeaux.c:518 and wherecode.c:124/252 put in front of the code that adds an OP_Explain:
+/// that vdbeaux.c:514 puts in front of the code that adds an OP_Explain:
 /// always true in a SQLITE_DEBUG build.
 #[inline]
 pub fn explain_opcodes_wanted(p: &Parse) -> bool {
     sqliters_types::debug_enabled() || p.explain == 2 || is_stmt_scanstatus(p.db.flags)
+}
+
+/// The condition `#if !defined(SQLITE_DEBUG) if( sqlite3ParseToplevel(pParse)->explain==2 || IS_STMT_SCANSTATUS(db) )`
+/// that wherecode.c:125 and wherecode.c:253 put in front of OP_Explain for table scans (including
+/// scans inside trigger sub-programs when `EXPLAIN QUERY PLAN` runs with `SQLITE_TriggerEQP`).
+#[inline]
+pub fn explain_opcodes_wanted_toplevel(p: &Parse) -> bool {
+    sqliters_types::debug_enabled() || toplevel_explain(p) == 2 || is_stmt_scanstatus(p.db.flags)
 }
 
 /// `sqlite3VdbeExplain(pParse, bPush, zFmt, ...)` (vdbeaux.c): add a new OP_Explain opcode.

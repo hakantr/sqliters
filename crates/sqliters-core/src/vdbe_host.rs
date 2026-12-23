@@ -3360,7 +3360,10 @@ fn run_module_statement_once(
             // (a module that steps an `EXPLAIN <sql>` statement it prepared - ext/misc/explain.c:
             // sqlite3_step() on it is sqlite3VdbeList(), one row per instruction)
             if prog.explain != 0 {
-                return Some(Ok((crate::c_list_rows(&prog, ctx.encoding()), 0)));
+                let trig_eqp = ctx.inner.db_set.c_flags_toggled()
+                    & sqliters_codegen::consts::SQLITE_TriggerEQP
+                    != 0;
+                return Some(Ok((crate::c_list_rows(&prog, ctx.encoding(), trig_eqp), 0)));
             }
             // (SAVEPOINT / RELEASE / ROLLBACK TO code no sqlite3BeginWriteOperation, but their
             // opcodes change the connection's transaction state: the write machine runs them)

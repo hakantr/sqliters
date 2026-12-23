@@ -1253,7 +1253,7 @@ pub struct SubParseState {
     n_height: i32,
     n_nest_sel: i32,
     addr_explain: i32,
-    explain: u8,
+    pub(crate) explain: u8,
     explain_dummy: i32,
     within_rj_subrtn: u8,
     m_subrtn_sig: u8,

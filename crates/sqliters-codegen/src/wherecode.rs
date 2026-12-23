@@ -156,8 +156,8 @@ fn explain_index_range(p: &Parse, s: &mut String, l: &WhereLoop) {
 /// sets the P4 value of an existing OP_Explain opcode to text describing the loop in pLevel.
 /// If the OP_Explain opcode already has a P4 value, it is freed before it is overwritten.
 pub fn sqlite3_where_add_explain_text(p: &mut Parse, w: &WhereInfo, addr: i32, tab_list: SrcListId, i_level: usize, wctrl_flags: u16) {
-    // (wherecode.c:124: `#if !defined(SQLITE_DEBUG) if( explain==2 || IS_STMT_SCANSTATUS(db) )`)
-    if !crate::build::explain_opcodes_wanted(p) {
+    // (wherecode.c:125: `#if !defined(SQLITE_DEBUG) if( sqlite3ParseToplevel(pParse)->explain==2 || IS_STMT_SCANSTATUS(db) )`)
+    if !crate::build::explain_opcodes_wanted_toplevel(p) {
         return;
     }
     let level = &w.a[i_level];
@@ -235,8 +235,8 @@ pub fn sqlite3_where_add_explain_text(p: &mut Parse, w: &WhereInfo, addr: i32, t
 /// OP_Explain is coded, zero is returned.
 pub fn sqlite3_where_explain_one_scan(p: &mut Parse, w: &WhereInfo, tab_list: SrcListId, i_level: usize, wctrl_flags: u16) -> i32 {
     let mut ret = 0;
-    // (wherecode.c:252: `#if !defined(SQLITE_DEBUG) if( explain==2 || IS_STMT_SCANSTATUS(db) )`)
-    if crate::build::explain_opcodes_wanted(p) {
+    // (wherecode.c:253: `#if !defined(SQLITE_DEBUG) if( sqlite3ParseToplevel(pParse)->explain==2 || IS_STMT_SCANSTATUS(db) )`)
+    if crate::build::explain_opcodes_wanted_toplevel(p) {
         let l = &w.loops[w.a[i_level].p_w_loop];
         if (l.ws_flags & WHERE_MULTI_OR as u32) == 0 && (wctrl_flags as i32 & WHERE_OR_SUBCLAUSE) == 0 {
             let addr = p.v.current_addr();
