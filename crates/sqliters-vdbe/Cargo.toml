@@ -13,6 +13,8 @@ workspace = true
 test-diagnostics = []
 # SQLITE_ENABLE_CURSOR_HINTS (P4::Expr + OP_CursorHint, off by default)
 cursor-hints = ["sqliters-types/cursor-hints"]
+# SQLITE_ENABLE_NULL_TRIM (vdbe.c OP_MakeRecord trailing NULL trimming, off by default)
+null-trim = ["sqliters-types/null-trim"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

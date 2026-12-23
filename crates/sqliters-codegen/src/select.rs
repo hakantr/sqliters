@@ -2479,6 +2479,7 @@ fn select_inner_loop(
             // SRT_Table and a non-zero iSDParm2 parameter means that this is an "UPDATE ...
             // FROM" on a virtual table or view. In this case set the p5 parameter of the
             // OP_MakeRecord to OPFLAG_NOCHNG_MAGIC.
+            #[cfg(not(feature = "null-trim"))]
             if sqliters_types::debug_enabled() && e_dest == SRT_Table && dest.i_sd_parm2 != 0 {
                 p.v.change_p5(OPFLAG_NOCHNG_MAGIC as u16);
             }

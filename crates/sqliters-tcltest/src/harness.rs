@@ -798,7 +798,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("mutex", true),
     ("mutex_noop", false),
     ("normalize", cfg!(feature = "normalize")),
-    ("null_trim", false),
+    ("null_trim", cfg!(feature = "null-trim")),
     ("offset_sql_func", cfg!(feature = "offset-sql-func")),
     ("or_opt", true),
     ("ordered_set_aggregates", cfg!(feature = "ordered-set-aggregates")),

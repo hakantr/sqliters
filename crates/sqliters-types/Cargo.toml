@@ -51,6 +51,8 @@ update-delete-limit = []
 normalize = []
 # SQLITE_ENABLE_CURSOR_HINTS (wherecode.c/where.c/vdbeaux.c/vdbe.c OP_CursorHint, off by default)
 cursor-hints = []
+# SQLITE_ENABLE_NULL_TRIM (insert.c sqlite3SetMakeRecordP5 / vdbe.c OP_MakeRecord, off by default)
+null-trim = []
 
 [lints]
 workspace = true

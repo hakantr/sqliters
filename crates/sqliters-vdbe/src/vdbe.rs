@@ -5557,6 +5557,9 @@ impl Vdbe {
                 }
 
                 OP_MakeRecord => {
+                    #[cfg(feature = "null-trim")]
+                    let mut n_field = op.p2 as usize;
+                    #[cfg(not(feature = "null-trim"))]
                     let n_field = op.p2 as usize;
                     let d0 = op.p1 as usize;
                     // Apply the requested affinity to all inputs
@@ -5571,6 +5574,16 @@ impl Vdbe {
                                 rec.flags |= MEM_INT_REAL;
                                 rec.flags &= !MEM_INT;
                             }
+                        }
+                    }
+                    // vdbe.c:3707-3718: trim trailing NULLs past P5 when SQLITE_ENABLE_NULL_TRIM
+                    #[cfg(feature = "null-trim")]
+                    if op.p5 != 0 {
+                        let min_fields = op.p5 as usize;
+                        while n_field > min_fields
+                            && self.a_mem[d0 + n_field - 1].flags & MEM_NULL != 0
+                        {
+                            n_field -= 1;
                         }
                     }
                     // C cells reaching record serialization carry database encoding.

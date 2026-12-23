@@ -1279,3 +1279,66 @@ fn table_column_metadata_missing_message_under_length_limit() {
     let e = conn.table_column_metadata(None, "t", Some(&long)).unwrap_err();
     assert_eq!(e.message, "SQL logic error");
 }
+
+#[cfg(feature = "null-trim")]
+#[test]
+fn null_trim_trims_trailing_nulls_and_respects_defaults() {
+    use sqliters_types::Value;
+    let conn = crate::Connection::open_in_memory().unwrap();
+    let opts: Vec<String> = conn
+        .query("PRAGMA compile_options", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|mut r| match r.values.pop() {
+            Some(Value::Text(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(opts.iter().any(|s| s == "ENABLE_NULL_TRIM"));
+
+    conn.execute_batch(
+        "CREATE TABLE t1(a, b, c, d, e);
+         INSERT INTO t1 VALUES(1, NULL, NULL, NULL, NULL);
+         CREATE TABLE t2(a, b DEFAULT 7, c, d);
+         INSERT INTO t2 VALUES(1, NULL, NULL, NULL);
+         CREATE TABLE t3(k PRIMARY KEY, v1, v2, v3) WITHOUT ROWID;
+         INSERT INTO t3 VALUES('x', NULL, NULL, NULL);",
+    )
+    .unwrap();
+    // Verify P5 on OP_MakeRecord via EXPLAIN:
+    // t1: no defaults / no PK -> P5 = 1
+    let p5_t1: Vec<i64> = conn
+        .query("EXPLAIN INSERT INTO t1 VALUES(2, NULL, NULL, NULL, NULL)", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter(|r| matches!(r.values.get(1), Some(Value::Text(op)) if op == "MakeRecord"))
+        .filter_map(|r| match r.values.get(6) {
+            Some(Value::Integer(n)) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(p5_t1, vec![1]);
+    // t2: column index 1 has DEFAULT 7 -> P5 = 2 (cannot trim col 1)
+    let p5_t2: Vec<i64> = conn
+        .query("EXPLAIN INSERT INTO t2 VALUES(2, NULL, NULL, NULL)", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter(|r| matches!(r.values.get(1), Some(Value::Text(op)) if op == "MakeRecord"))
+        .filter_map(|r| match r.values.get(6) {
+            Some(Value::Integer(n)) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(p5_t2, vec![2]);
+
+    // Verify reads return NULL (not DEFAULT 7!) for explicitly inserted NULL in t2
+    let r1 = conn.query("SELECT a, b, c, d, e FROM t1", &[]).unwrap().rows;
+    assert_eq!(r1[0].values, vec![Value::Integer(1), Value::Null, Value::Null, Value::Null, Value::Null]);
+    let r2 = conn.query("SELECT a, b, c, d FROM t2", &[]).unwrap().rows;
+    assert_eq!(r2[0].values, vec![Value::Integer(1), Value::Null, Value::Null, Value::Null]);
+    let r3 = conn.query("SELECT k, v1, v2, v3 FROM t3", &[]).unwrap().rows;
+    assert_eq!(r3[0].values, vec![Value::Text("x".into()), Value::Null, Value::Null, Value::Null]);
+}

@@ -55,6 +55,8 @@ update-delete-limit = ["sqliters/update-delete-limit"]
 normalize = ["sqliters/normalize"]
 # SQLITE_ENABLE_CURSOR_HINTS (off by default)
 cursor-hints = ["sqliters/cursor-hints"]
+# SQLITE_ENABLE_NULL_TRIM (off by default)
+null-trim = ["sqliters/null-trim"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER
