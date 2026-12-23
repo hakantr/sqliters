@@ -692,6 +692,18 @@ macro_rules! host_common {
             self.dbs().index_searches.pop();
         }
 
+        fn enter_vdbe_exec(&mut self) {
+            self.dbs().recursion.enter_vdbe_exec();
+        }
+
+        fn leave_vdbe_exec(&mut self) {
+            self.dbs().recursion.leave_vdbe_exec();
+        }
+
+        fn check_recursion_init(&mut self) -> Result<()> {
+            self.dbs().recursion.check_exec_init()
+        }
+
         fn index_search_rollback_conflict(&mut self) -> Result<()> {
             if self.dbs().index_searches.is_empty() {
                 return Ok(());
@@ -839,6 +851,9 @@ macro_rules! host_common {
             if self.dbs().temp_store().is_memory() {
                 let opts = PagerOpenOptions {
                     lock_geometry: Some(self.dbs().lock_geometry()),
+                    // sqlite3BtreeOpen: a new transient database takes SQLITE_DEFAULT_PAGE_SIZE
+                    // (btree.c:2640-2660), the same default an attached database gets.
+                    default_page_size: self.dbs().attach_page_size(),
                     db_kind: Some(DatabaseKind::PrivateTemporary),
                     temp_in_memory: true,
                     ..PagerOpenOptions::default()
@@ -851,6 +866,9 @@ macro_rules! host_common {
             }
             let opts = PagerOpenOptions {
                 lock_geometry: Some(self.dbs().lock_geometry()),
+                // sqlite3BtreeOpen: a new transient database takes SQLITE_DEFAULT_PAGE_SIZE
+                // (btree.c:2640-2660), the same default an attached database gets.
+                default_page_size: self.dbs().attach_page_size(),
                 ..PagerOpenOptions::default()
             };
             let mut index = Btree::open_transient_index(Arc::clone(self.dbs().disk_vfs()), opts)?;
@@ -993,6 +1011,14 @@ macro_rules! host_common {
         fn journal_mode_name(&mut self, i_db: usize) -> &'static str {
             self.btree(i_db).map_or("delete", |bt| bt.pager().journal_mode().as_str())
         }
+
+        fn enter_no_vtab_exec(&mut self) {
+            self.dbs().n_no_vtab_exec += 1;
+        }
+
+        fn leave_no_vtab_exec(&mut self) {
+            self.dbs().n_no_vtab_exec = self.dbs().n_no_vtab_exec.saturating_sub(1);
+        }
     };
 }
 
@@ -1026,6 +1052,14 @@ impl VdbeHost for MachineHost<'_> {
         Some(self.inner.db_set.c_expire_stamp(btree_mask))
     }
 
+    fn c_writer_expire_stamp(&self) -> Option<u64> {
+        Some(self.inner.db_set.c_writer_expire_seq())
+    }
+
+    fn vtab_in_sync(&self) -> bool {
+        self.inner.db_set.vtab_in_sync()
+    }
+
     /// `sqlite3ExpirePreparedStatements(db, iCode)` (OP_Expire with P1 0)
     fn expire_prepared_statements(&mut self, advisory: bool) {
         if advisory {
@@ -1037,6 +1071,9 @@ impl VdbeHost for MachineHost<'_> {
 
     fn query_only(&self) -> bool {
         self.inner.db_set.c_query_only()
+    }
+    fn no_vtab_exec(&self) -> bool {
+        self.inner.db_set.n_no_vtab_exec > 0
     }
     fn binary_sorter_worker_threads(&mut self) -> i32 {
         self.dbs().worker_threads_limit
@@ -1227,6 +1264,13 @@ impl WriteHost<'_, '_> {
     }
 
     fn parse_schema_reload(&mut self, i_db: usize, p5: u16) -> Result<()> {
+        // vdbe.c:7476 (trunk ddce6cc): "if( db->nSchemaLock ) goto abort_due_to_schema_busy;"
+        if self.ctx.inner.db_set.vtab_registry().is_constructing() {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "cannot change the schema while another statement is being prepared",
+            ));
+        }
         let (db_name, mx_page) = {
             let slot = self
                 .ctx
@@ -1725,6 +1769,15 @@ impl VdbeHost for WriteHost<'_, '_> {
         self.meta_and_generation(i_db)
     }
 
+    fn open_vtab_stmt_savepoint(&mut self) -> Result<()> {
+        if let Some(sp_slot) = self.ctx.stmt_tx.stmt_sp_slot
+            && self.ctx.inner.db_set.vtab_registry().has_any_in_tx()
+        {
+            crate::vtab_calls::vtab_savepoint_before_stmt(self.ctx, sp_slot)?;
+        }
+        Ok(())
+    }
+
     fn schema_mismatch(&mut self, i_db: usize, i_meta: u32) {
         self.ctx.inner.db_set.c_op_transaction_schema_mismatch(i_db, i_meta);
     }
@@ -1831,12 +1884,13 @@ impl VdbeHost for WriteHost<'_, '_> {
     fn vtab_rename(&mut self, vt: &P4Vtab, new_name: &str) -> Result<()> {
         let db = self.vtab_db(vt)?;
         let ctx = &mut *self.ctx;
-        ctx.inner.db_set.vtab_registry_mut().rename_connected(&db, &vt.name, new_name);
-        let mut table = ctx.inner.db_set.vtab_registry_mut().checkout_vtab_instance(&db, new_name)?;
+        // vdbe.c:9029 (trunk ddce6cc): keep the instance checked out (nRef++) under its current
+        // name while xRename runs so a recursive DROP TABLE of the same table fails with LOCKED.
+        let mut table = ctx.inner.db_set.vtab_registry_mut().checkout_vtab_instance(&db, &vt.name)?;
         let was_legacy = ctx.inner.legacy_alter_table;
         ctx.inner.legacy_alter_table = true;
         let r = {
-            let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db, new_name);
+            let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db, &vt.name);
             crate::vtab::catch_callback_panic("virtual table rename", || {
                 table.rename(&mut host_ctx, new_name)
             })
@@ -1844,9 +1898,9 @@ impl VdbeHost for WriteHost<'_, '_> {
         if !was_legacy {
             ctx.inner.legacy_alter_table = false;
         }
-        ctx.inner.db_set.vtab_registry_mut().restore_vtab(&db, new_name, table);
-        if r.is_err() {
-            ctx.inner.db_set.vtab_registry_mut().rename_connected(&db, new_name, &vt.name);
+        ctx.inner.db_set.vtab_registry_mut().restore_vtab(&db, &vt.name, table);
+        if r.is_ok() {
+            ctx.inner.db_set.vtab_registry_mut().rename_connected(&db, &vt.name, new_name);
         }
         r
     }
@@ -1900,7 +1954,10 @@ impl VdbeHost for WriteHost<'_, '_> {
         // (the program holds the instance its `P4_VTAB` operand names)
         reg.note_stmt_ref_p4(vt.id);
         let table = reg.checkout_vtab_by_p4(&db, &vt.name, vt.id)?;
-        let r = crate::vtab::catch_callback_panic("vtab xOpen", || table.open());
+        let r = {
+            let mut host_ctx = crate::vtab::CoreVTabHostContext::new(self.ctx, &db, &vt.name);
+            crate::vtab::catch_callback_panic("vtab xOpen", || table.open_ctx(&mut host_ctx))
+        };
         self.ctx.inner.db_set.vtab_registry_mut().restore_vtab(&db, &vt.name, table);
         let mut cur = r?;
         // (the machine asks for any column, row by row, as OP_VColumn / OP_VNext do)
@@ -1975,6 +2032,21 @@ impl VdbeHost for WriteHost<'_, '_> {
         crate::vtab::catch_callback_panic("vtab xNext", || cur.next_ctx(&mut host_ctx))
     }
 
+    fn vtab_eof(&mut self, vt: &P4Vtab, cur: &mut dyn sqliters_types::VirtualCursor) -> bool {
+        let Ok(db) = self.vtab_db(vt) else {
+            return cur.eof();
+        };
+        let mut host_ctx = crate::vtab::CoreVTabHostContext::new(self.ctx, &db, &vt.name);
+        cur.eof_ctx(&mut host_ctx)
+    }
+
+    fn vtab_close(&mut self, vt: &P4Vtab, cur: &mut dyn sqliters_types::VirtualCursor) {
+        if let Ok(db) = self.vtab_db(vt) {
+            let mut host_ctx = crate::vtab::CoreVTabHostContext::new(self.ctx, &db, &vt.name);
+            let _ = crate::vtab::catch_callback_panic("vtab xClose", || cur.close_ctx(&mut host_ctx));
+        }
+    }
+
     fn vtab_scalar_call(&mut self, callback: &sqliters_types::VTabScalarFunction, args: &[RuntimeValue]) -> Result<RuntimeValue> {
         match callback.host_target() {
             Some((db, table)) => {
@@ -2004,6 +2076,14 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn c_expire_stamp(&self, btree_mask: u32) -> Option<u64> {
         Some(self.ctx.inner.db_set.c_expire_stamp(btree_mask))
+    }
+
+    fn c_writer_expire_stamp(&self) -> Option<u64> {
+        Some(self.ctx.inner.db_set.c_writer_expire_seq())
+    }
+
+    fn vtab_in_sync(&self) -> bool {
+        self.ctx.inner.db_set.vtab_in_sync()
     }
 
     fn has_update_hook(&self) -> bool {
@@ -2047,6 +2127,9 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn query_only(&self) -> bool {
         self.ctx.inner.db_set.c_query_only()
+    }
+    fn no_vtab_exec(&self) -> bool {
+        self.ctx.inner.db_set.n_no_vtab_exec > 0
     }
     fn corrupt_rdonly(&self) -> bool {
         self.ctx.inner.db_set.corrupt_rdonly()
@@ -2339,28 +2422,18 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn attach(&mut self, z_file: &str, z_name: &str) -> Result<()> {
+        // attach.c:213-220: the slot is bound, then "rc = sqlite3Init(db, &zErrDyn)" (attach.c:271)
         crate::attach::attach_func(self.ctx, z_file, z_name)?;
-        // attach.c:226-240: "rc = sqlite3Init(db, &zErrDyn)" runs sqlite3InitOne()'s sqlite3_exec()
-        // of the schema table of the new database (prepare.c:392) as a program of its own: its
-        // steps count for sqlite_interrupt_count (vdbe.c:1025) and an interrupt fails the load
-        // (only for a private temporary file, which takes no file locks: attach_func() read any
-        // other file with the legacy loader already, and a second read adds the lock and read
-        // calls C does not make: sysfault-2.x, nl5; docs/tasarim/schema-tek.md 16)
-        if !z_file.is_empty() {
-            return Ok(());
-        }
-        let z_sql = self.schema_select_sql(z_name, None)?;
-        let res = self.read_schema_table(&z_sql);
-        // prepare.c:360-368, 410-417: "if( openedTransaction ) sqlite3BtreeCommit(pDb->pBt)"
-        if let Some(id) = self.ctx.inner.db_set.find_db_id(z_name)
-            && let Some(bt) = self.ctx.inner.db_set.slot_mut(id).and_then(|s| s.btree.as_mut())
-        {
-            let _ = bt.end_read_if_unused();
-        }
-        if let Err(e) = res {
-            let _ = crate::attach::detach_func(self.ctx, z_name);
+        if let Err(e) = self.init_attached_schema(z_name) {
+            // attach.c:276-290: "sqlite3BtreeClose(db->aDb[iDb].pBt); ... sqlite3ResetAllSchemasOfConnection(db);
+            // db->nDb = iDb;" the entry is removed again
+            if let Some(id) = self.ctx.inner.db_set.find_db_id(z_name) {
+                let _ = self.ctx.inner.db_set.detach_slot(id);
+            }
+            self.ctx.inner.db_set.c_reset_all_schemas();
             return Err(e);
         }
+        crate::attach::attach_loaded(self.ctx);
         Ok(())
     }
 
@@ -2385,6 +2458,13 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn vacuum(&mut self, i_db: usize, into: Option<Value>) -> Result<()> {
+        // vdbe.c:8509 (trunk ddce6cc): "if( db->pParse ) goto abort_due_to_schema_busy;"
+        if self.ctx.inner.db_set.c_parse_active() {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "cannot change the schema while another statement is being prepared",
+            ));
+        }
         match self.run_vacuum(i_db, into) {
             Ok(()) => Ok(()),
             Err(VacuumFail::Clean(e)) => Err(e),
@@ -2730,6 +2810,28 @@ impl VdbeHost for WriteHost<'_, '_> {
             self.ctx.inner.db_set.c_clear_all_schemas();
             return Err(e);
         }
+        // hash.c:266 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on tblHash/idxHash/trigHash.
+        let mx_hash = sqliters_types::mx_hash() as usize;
+        if mx_hash != u32::MAX as usize
+            && let Some(slot) = self.ctx.inner.db_set.slot(DatabaseId(i_db))
+        {
+            let n_tbl = 1
+                + slot.schema.tables.len()
+                + slot.schema.views.len()
+                + slot.schema.virtual_tables.len();
+            let n_idx = slot.schema.indexes.len();
+            let n_trig = slot.schema.triggers.len();
+            let exceeded = init_rows.iter().any(|r| match r.ty.as_str() {
+                "table" | "view" => n_tbl > mx_hash,
+                "index" => n_idx > mx_hash,
+                "trigger" => n_trig > mx_hash,
+                _ => false,
+            });
+            if exceeded {
+                self.ctx.inner.db_set.c_reset_all_schemas();
+                return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+            }
+        }
         self.note_c_schema_change(i_db, &tbl_before, true);
         crate::cgen::c_apply_schema_event(self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::Parse(init_rows));
         self.ctx.inner.db_set.rebind_all_collations(&self.ctx.inner.collations);
@@ -2933,13 +3035,11 @@ fn begin_write_vm_inner(
     // `Vdbe.usesStmtJournal` (C: `isMultiWrite && mayAbort`): without it C opens no
     // statement transaction.
     sqliters_types::dtrace!("TR|stmt|usj|v={}", u8::from(prog.uses_stmt_journal));
-    if let Some(sp_slot) = ctx.stmt_tx.stmt_sp_slot {
+    if let Some(_sp_slot) = ctx.stmt_tx.stmt_sp_slot {
         if prog.uses_stmt_journal {
             sqliters_types::dtrace!("TR|stmt|journal|open");
-            // OP_Transaction: "rc = sqlite3VtabSavepoint(db, SAVEPOINT_BEGIN, p->iStatement-1)"
-            if ctx.inner.db_set.vtab_registry().has_any_in_tx() {
-                crate::vtab_calls::vtab_savepoint_before_stmt(ctx, sp_slot)?;
-            }
+            // OP_Transaction (vdbe.c:4427) invokes open_vtab_stmt_savepoint() after checking the
+            // schema cookie so a recursive DDL in xSavepoint does not cause a false SQLITE_SCHEMA.
         } else {
             ctx.stmt_tx.stmt_sp_slot = None;
             ctx.stmt_tx.no_stmt_journal = true;
@@ -3483,6 +3583,19 @@ fn finish_write_vm(
         // next sqlite3_step() of the statement prepares it again
         *host.ctx.expire_self_only = true;
     }
+    // vdbeaux.c:3451-3459 (trunk a82bb00): isSpecialError for sqlite3VdbeHalt.
+    let is_special_error = |e: &SqliteError| {
+        matches!(
+            e.code,
+            ErrorCode::NoMem
+                | ErrorCode::IoErr
+                | ErrorCode::Interrupt
+                | ErrorCode::Full
+                | ErrorCode::TooBig
+        ) || (e.code == ErrorCode::Corrupt
+            && !vm.prog.read_only
+            && e.extended_code != sqliters_types::extended::SQLITE_CORRUPT_VTAB)
+    };
     // sqlite3VdbeHalt: "if( p->rc==SQLITE_OK || (p->errorAction==OE_Fail && !isSpecialError) )
     //   (void)sqlite3VdbeCheckFkImmediate(p);" (rc = SQLITE_CONSTRAINT_FOREIGNKEY, OE_Abort)
     let r = match r {
@@ -3490,7 +3603,7 @@ fn finish_write_vm(
         Err(e)
             if vm.n_fk_constraint != 0
                 && e.conflict_effect == sqliters_types::ConflictResolutionEffect::Fail
-                && !matches!(e.code, ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full | ErrorCode::TooBig) =>
+                && !is_special_error(&e) =>
         {
             Err(sqliters_vdbe::vdbe::fk_error())
         }
@@ -3526,7 +3639,7 @@ fn finish_write_vm(
         if vm.prog.change_cnt_on
             && let Err(e) = &r
             && e.conflict_effect == sqliters_types::ConflictResolutionEffect::Fail
-            && !matches!(e.code, ErrorCode::NoMem | ErrorCode::IoErr | ErrorCode::Interrupt | ErrorCode::Full | ErrorCode::TooBig)
+            && !is_special_error(e)
         {
             let n = vm.n_change;
             host.set_changes(n);
@@ -3854,4 +3967,63 @@ pub(crate) fn nested_trace_end(ctx: &mut ExecContext<'_>, t: NestedTrace, sql: &
 /// A column of a module's own statement as the module reads it (`sqlite3_column_value`).
 fn module_row_value(m: &Mem) -> Value {
     m.to_module_value()
+}
+
+impl WriteHost<'_, '_> {
+    /// `sqlite3InitOne()` of the database ATTACH bound (prepare.c:300-420): a read transaction
+    /// (prepare.c:360-368), the check of the text encoding (prepare.c:327-345), the schema table
+    /// read by a program of its own (prepare.c:392, its steps count for `sqlite_interrupt_count`,
+    /// vdbe.c:1025) and the commit of the read transaction (prepare.c:410-417).
+    fn init_attached_schema(&mut self, z_name: &str) -> Result<()> {
+        let Some(id) = self.ctx.inner.db_set.find_db_id(z_name) else { return Ok(()) };
+        let opened = self.ctx.inner.db_set.slot(id).and_then(|s| s.btree.as_ref())
+            .is_some_and(|b| b.transaction_state() == TransactionState::Open);
+        let res = self.init_attached_schema_in_tx(id, z_name);
+        if opened
+            && let Some(bt) = self.ctx.inner.db_set.slot_mut(id).and_then(|s| s.btree.as_mut())
+        {
+            let _ = bt.end_read_if_unused();
+        }
+        res
+    }
+
+    fn init_attached_schema_in_tx(&mut self, id: DatabaseId, z_name: &str) -> Result<()> {
+        let expected_enc = self.ctx.inner.connection_encoding;
+        {
+            let inner = &mut *self.ctx.inner;
+            let self_policy = &mut inner.busy_policy;
+            let bt = inner.db_set.slot_mut(id).and_then(|s| s.btree.as_mut())
+                .ok_or_else(|| SqliteError::new(ErrorCode::Internal, "attached database has no b-tree"))?;
+            if bt.transaction_state() == TransactionState::Open {
+                self_policy.retry_btree(bt, |b| b.begin_read())?;
+            }
+            if bt.pager().page_count() > 0 {
+                if bt.encoding() != expected_enc {
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        "attached databases must use the same text encoding as main database",
+                    ));
+                }
+            } else {
+                bt.pager_mut().set_encoding(expected_enc)?;
+            }
+        }
+        // (prepare.c:392: the program of the schema table; its rows are the callback's, here
+        // the catalogue the core keeps is built from the b-tree's rows of the same transaction)
+        let z_sql = self.schema_select_sql(z_name, None)?;
+        self.read_schema_table(&z_sql)?;
+        let bt = self.ctx.inner.db_set.slot_mut(id).and_then(|s| s.btree.as_mut())
+            .ok_or_else(|| SqliteError::new(ErrorCode::Internal, "attached database has no b-tree"))?;
+        let (rows, raw) = crate::db_set::DbSlot::read_schema_rows(bt)?;
+        let (stat, stat_raw) = crate::db_set::DbSlot::read_stat1_rows(bt, &rows);
+        let load = crate::db_set::LoadRows { rows, stat, raw, stat_raw };
+        let mut schema = crate::schema::Schema::load_with_rows(bt, Some(z_name), &load)?;
+        schema.rebind_collations(&self.ctx.inner.collations);
+        if let Some(slot) = self.ctx.inner.db_set.slot_mut(id) {
+            slot.schema = schema;
+            slot.c_store_schema_rows(load);
+        }
+        Ok(())
+    }
+
 }

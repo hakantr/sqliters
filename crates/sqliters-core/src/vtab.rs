@@ -414,6 +414,13 @@ impl VTabRegistry {
         Arc::clone(&self.fts5_aux)
     }
 
+    /// `hash.c:266`, `vtab.c:68` (trunk `195a22d`): whether `db->aModule` can accept `name`
+    /// under `SQLITE_TESTCTRL_MXHASH`.
+    pub(crate) fn can_insert_module(&self, name: &str) -> bool {
+        self.modules.contains_key(&name.to_ascii_lowercase())
+            || self.modules.len() < sqliters_types::mx_hash() as usize
+    }
+
     /// Registers a virtual table module on the connection.
     pub fn register_module(&mut self, module: Arc<dyn VirtualTableModule>) {
         let name = module.name().to_owned();
@@ -497,6 +504,11 @@ impl VTabRegistry {
     /// Leaves `db->pVtabCtx` (`db->pVtabCtx = sCtx.pPrior`).
     pub(crate) fn end_construct(&mut self) {
         self.constructing.pop();
+    }
+
+    #[inline]
+    pub(crate) fn is_constructing(&self) -> bool {
+        !self.constructing.is_empty()
     }
 
     pub fn get_module(&self, name: &str) -> Option<Arc<dyn VirtualTableModule>> {
@@ -771,6 +783,108 @@ impl VTabRegistry {
         }
     }
 
+    /// Clears `unlock_pending` on retired entries and returns all retired entries that are now
+    /// ready to be disconnected with host context (`sqlite3VtabUnlockList`, trunk d574594).
+    pub fn take_unlocked_for_disconnect(&mut self) -> Vec<ConnectedVTabEntry> {
+        for entry in &mut self.retired {
+            entry.unlock_pending = false;
+        }
+        self.take_reapable_retired()
+    }
+
+    /// Extracts all retired entries that nothing holds (`stmt_refs == 0 && !unlock_pending &&
+    /// !in_tx && Available`) so the caller can invoke `disconnect_ctx` with a live connection.
+    pub fn take_reapable_retired(&mut self) -> Vec<ConnectedVTabEntry> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.retired.len() {
+            let e = &self.retired[i];
+            if e.stmt_refs == 0
+                && !e.unlock_pending
+                && !e.in_tx
+                && matches!(e.state, VTabInstanceState::Available(_))
+            {
+                out.push(self.retired.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// `disconnectAllVtab` phase 1 (main.c:1248-1260, vtab.c:278-293; trunk d574594):
+    /// moves all non-eponymous connected virtual tables to `retired` (like `db->pDisconnect`)
+    /// without invoking `xDisconnect` yet, so the schema walk finishes before any `xDisconnect`
+    /// callback can run SQL that mutates the schema.
+    pub fn retire_all_non_eponymous_for_close(&mut self) {
+        let mut removed = Vec::new();
+        self.connected.retain(|_, bucket| {
+            let mut i = 0;
+            while i < bucket.len() {
+                if !bucket[i].is_eponymous {
+                    let mut entry = bucket.swap_remove(i);
+                    entry.unlock_pending = false;
+                    removed.push(entry);
+                } else {
+                    i += 1;
+                }
+            }
+            !bucket.is_empty()
+        });
+        self.retired.extend(removed);
+        for entry in &mut self.retired {
+            entry.unlock_pending = false;
+        }
+    }
+
+    /// `disconnectAllVtab` phase 2 (main.c:1261-1270; trunk d574594):
+    /// takes all eponymous virtual tables after non-eponymous `xDisconnect` callbacks have run.
+    pub fn take_all_eponymous_for_close(&mut self) -> Vec<ConnectedVTabEntry> {
+        let mut removed = Vec::new();
+        self.connected.retain(|_, bucket| {
+            let mut i = 0;
+            while i < bucket.len() {
+                if bucket[i].is_eponymous {
+                    removed.push(bucket.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            !bucket.is_empty()
+        });
+        removed
+    }
+
+    /// Retires non-eponymous tables in `db_names` (`None` = all schemas), deferring `xDisconnect`
+    /// by keeping `unlock_pending = true` when `defer_disconnect` is true (build.c:696; trunk 416d42e).
+    pub fn retire_schemas_with_defer(&mut self, db_names: Option<&[String]>, defer_disconnect: bool) {
+        if !self.connected.is_empty() {
+            let in_scope = |db: &str| {
+                db_names.is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(db)))
+            };
+            let mut removed = Vec::new();
+            self.connected.retain(|_, bucket| {
+                let mut i = 0;
+                while i < bucket.len() {
+                    if !bucket[i].is_eponymous && in_scope(&bucket[i].db_name) {
+                        let mut entry = bucket.swap_remove(i);
+                        entry.unlock_pending = defer_disconnect;
+                        removed.push(entry);
+                    } else {
+                        i += 1;
+                    }
+                }
+                !bucket.is_empty()
+            });
+            self.retired.extend(removed);
+        }
+        if !defer_disconnect {
+            for entry in &mut self.retired {
+                entry.unlock_pending = false;
+            }
+        }
+    }
+
     /// The entry of instance `id`, current or retired.
     fn entry_by_id_mut(&mut self, id: u64) -> Option<&mut ConnectedVTabEntry> {
         if let Some(pos) = self.retired.iter().position(|e| e.instance_id == id) {
@@ -795,6 +909,7 @@ impl VTabRegistry {
         match prev {
             VTabInstanceState::Available(vt) => {
                 entry.busy_addr = vt_box_addr(&vt);
+                entry.busy_caps = Some((vt.has_scalar_overloads(), vt.has_rename()));
                 Ok(vt)
             }
             VTabInstanceState::Busy => Err(SqliteError::new(
@@ -808,6 +923,7 @@ impl VTabRegistry {
     pub fn restore_vtab_by_id(&mut self, id: u64, vt: Box<dyn VirtualTable>) {
         if let Some(entry) = self.entry_by_id_mut(id) {
             entry.state = VTabInstanceState::Available(vt);
+            entry.busy_caps = None;
         }
         self.reap_retired();
     }
@@ -1001,6 +1117,7 @@ impl VTabRegistry {
         match prev {
             VTabInstanceState::Available(vt) => {
                 entry.busy_addr = vt_box_addr(&vt);
+                entry.busy_caps = Some((vt.has_scalar_overloads(), vt.has_rename()));
                 Ok(vt)
             }
             VTabInstanceState::Busy => Err(SqliteError::new(
@@ -1029,6 +1146,7 @@ impl VTabRegistry {
         }
         if let Some(entry) = self.get_connected_mut(db_name, table_name) {
             entry.state = VTabInstanceState::Available(vt);
+            entry.busy_caps = None;
         }
     }
 
@@ -2112,27 +2230,33 @@ pub fn vtab_perform_update_with_nochange(
 /// (retired instances included: `db->aVTrans` still holds them).
 pub fn vtab_sync_all(ctx: &mut ExecContext<'_>) -> Result<()> {
     let active = ctx.inner.db_set.vtab_registry().active_tx_instances();
-    for (id, db_name, table_name) in active {
-        let mut vt = ctx
-            .inner.db_set
-            .vtab_registry_mut()
-            .checkout_vtab_by_id(id, &table_name)?;
-        let res = {
-            let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
-            host_ctx.syncing = true;
-            let result = catch_callback_panic("vtab xSync", || vt.sync(&mut host_ctx));
-            result.and_then(|()| host_ctx.sync_error.map_or(Ok(()), Err))
-        };
-        ctx.inner.db_set.vtab_registry_mut().restore_vtab_by_id(id, vt);
-        res?;
-    }
-    Ok(())
+    ctx.inner.db_set.vtab_in_sync_enter();
+    let res = (|| {
+        for (id, db_name, table_name) in active {
+            let mut vt = ctx
+                .inner.db_set
+                .vtab_registry_mut()
+                .checkout_vtab_by_id(id, &table_name)?;
+            let res = {
+                let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
+                host_ctx.syncing = true;
+                let result = catch_callback_panic("vtab xSync", || vt.sync(&mut host_ctx));
+                result.and_then(|()| host_ctx.sync_error.map_or(Ok(()), Err))
+            };
+            ctx.inner.db_set.vtab_registry_mut().restore_vtab_by_id(id, vt);
+            res?;
+        }
+        Ok(())
+    })();
+    ctx.inner.db_set.vtab_in_sync_leave();
+    res
 }
 
 /// Invokes `VirtualTable::commit` on all virtual tables participating in the current transaction.
 pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
     let active = ctx.inner.db_set.vtab_registry().active_tx_instances();
     let mut first_err: Option<SqliteError> = None;
+    ctx.inner.db_set.vtab_in_sync_enter();
     for (id, db_name, table_name) in active {
         let Ok(mut vt) = ctx
             .inner.db_set
@@ -2154,6 +2278,7 @@ pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
             first_err = Some(e);
         }
     }
+    ctx.inner.db_set.vtab_in_sync_leave();
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
@@ -2163,6 +2288,7 @@ pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
 /// Invokes `VirtualTable::rollback` on all virtual tables participating in the current transaction.
 pub fn vtab_rollback_all(ctx: &mut ExecContext<'_>) {
     let active = ctx.inner.db_set.vtab_registry().active_tx_instances();
+    ctx.inner.db_set.vtab_in_sync_enter();
     for (id, db_name, table_name) in active {
         let Ok(mut vt) = ctx
             .inner.db_set
@@ -2179,6 +2305,7 @@ pub fn vtab_rollback_all(ctx: &mut ExecContext<'_>) {
         registry.restore_vtab_by_id(id, vt);
         registry.leave_tx_by_id(id);
     }
+    ctx.inner.db_set.vtab_in_sync_leave();
 }
 
 /// vtab.c `sqlite3VtabSavepoint`: the result code of xSavepoint / xRelease / xRollbackTo is all

@@ -57,7 +57,7 @@ pub const DBCFG_DEFAULTS: [i32; 21] = [
     1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-const A_LIMIT: [&str; 16] = [
+const A_LIMIT: [&str; 17] = [
     "length",
     "sql_length",
     "column",
@@ -74,8 +74,9 @@ const A_LIMIT: [&str; 16] = [
     "schema",
     "trigger_steps",
     "ctes", // (trunk dac1b8d)
+    "recursion", // (trunk 0fe0bc3)
 ];
-pub const LIMIT_DEFAULTS: [i32; 16] = [
+pub const LIMIT_DEFAULTS: [i32; 17] = [
     1_000_000_000,
     1_000_000_000,
     2000,
@@ -92,6 +93,7 @@ pub const LIMIT_DEFAULTS: [i32; 16] = [
     10_000_000,
     65000,
     50000,
+    1000,
 ];
 
 /// `optionMatch()`.
@@ -744,7 +746,7 @@ fn show_help(p: &mut ShellState, z_pattern: Option<&str>) -> usize {
     let mut n = 0usize;
     let pat: String = match z_pattern {
         None => "[a-z]".to_owned(),
-        Some("-a" | "-all" | "--all") => ".".to_owned(),
+        Some("-a" | "-all" | "--all" | "*") => ".".to_owned(),
         Some("0") => {
             let mut show = false;
             for h in AZ_HELP {
@@ -762,18 +764,33 @@ fn show_help(p: &mut ShellState, z_pattern: Option<&str>) -> usize {
         }
         Some(x) => x.to_owned(),
     };
-    let z_pat = format!(".{}*", pat.strip_prefix('.').unwrap_or(&pat));
+    // Seek documented commands for which zPattern is an exact prefix: first the whole command
+    // word (".PATTERN *"), then any prefix (shell.c.in showHelp, trunk 51bbafa).
+    let bare = pat.strip_prefix('.').unwrap_or(&pat);
+    let mut z_pat = format!(".{bare} *");
     let mut z_hit: Option<&str> = None;
     let mut j = 0usize;
-    for (i, h) in AZ_HELP.iter().enumerate() {
-        if glob(&z_pat, h) {
-            if let Some(hit) = z_hit {
-                p.outs(&format!("{hit}\n"));
+    let mut k = 0;
+    loop {
+        for (i, h) in AZ_HELP.iter().enumerate() {
+            if glob(&z_pat, h) {
+                if let Some(hit) = z_hit {
+                    p.outs(&format!("{hit}\n"));
+                }
+                z_hit = Some(h);
+                j = i + 1;
+                n += 1;
+                if k == 0 {
+                    z_pat = format!(".{bare}*");
+                    break;
+                }
             }
-            z_hit = Some(h);
-            j = i + 1;
-            n += 1;
         }
+        k += 1;
+        if !(n == 0 && k < 2) {
+            break;
+        }
+        z_pat = format!(".{bare}*");
     }
     if n > 0 {
         let hit = z_hit.unwrap_or("");
@@ -2063,7 +2080,7 @@ use sqliters::core::misc_ext::optname::{optimization_mask, optimization_name};
 /// shell has the optimizations control; the others are reported as not supported.
 fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
     // (name, unSafe, usage); the control codes of C are not needed here
-    const A_CTRL: [(&str, bool, &str); 20] = [
+    const A_CTRL: [(&str, bool, &str); 21] = [
         ("always", true, "BOOLEAN"),
         ("assert", true, "BOOLEAN"),
         ("bitvec_test", true, "SIZE INT-ARRAY"),
@@ -2076,6 +2093,7 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
         ("internal_functions", false, ""),
         ("json_selfcheck", false, "BOOLEAN"),
         ("localtime_fault", false, "BOOLEAN"),
+        ("mxhash", true, "MAX"),
         ("never_corrupt", true, "BOOLEAN"),
         ("optimizations", false, "DISABLE-MASK ..."),
         ("pending_byte", true, "OFFSET  "),
@@ -2145,6 +2163,16 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
         let rc2 = p.db().test_control_fp_digits(n_in);
         p.outs(&format!("{rc2}\n"));
         return 0;
+    }
+    if name == "mxhash" {
+        // shell.c.in:13767 (trunk 195a22d): SQLITE_TESTCTRL_MXHASH
+        if n_arg == 3 {
+            let opt = crate::integer_value(&az[2]) as u32;
+            sqliters::types::set_mx_hash(opt);
+            return 0;
+        }
+        p.outs(&format!("Usage: .testctrl {name} {usage}\n"));
+        return 1;
     }
     if name == "extra_schema_checks" {
         // shell.c.in:13365 lists it, but the switch has no case for
@@ -2395,6 +2423,14 @@ pub fn display_stats(p: &mut ShellState, mut stmt: Option<&mut sqliters::Stateme
             p.outs(&format!("Schema Heap Usage:                   {i_cur} bytes\n"));
             let (i_cur, _) = status(p, 3, b_reset);
             p.outs(&format!("Statement Heap/Lookaside Usage:      {i_cur} bytes\n"));
+            // shell.c.in:3841-3849 (trunk 0fe0bc3)
+            let i_limit = p.db().limit(16, -1);
+            if i_limit > 0 {
+                let (_, i_hiwtr) = status(p, 14, b_reset);
+                p.outs(&format!(
+                    "Maximum Recursion Depth:             {i_hiwtr} (limit {i_limit})\n"
+                ));
+            }
         }
     }
     if let Some(stmt) = stmt.as_deref_mut()
@@ -5507,7 +5543,7 @@ fn dbconfig_access(p: &mut ShellState, ii: usize, set: Option<i32>) -> i32 {
 fn limit_access(p: &mut ShellState, i: usize, set: Option<i32>) -> i32 {
     // shell.c's aLimit[]: display order, with each name's SQLITE_LIMIT_* code. `.limit` calls
     // sqlite3_limit() on the connection (which caps and clamps the value) and reads it back.
-    const LIMIT_CODE: [i32; 16] = [0, 1, 2, 3, 12, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15];
+    const LIMIT_CODE: [i32; 17] = [0, 1, 2, 3, 12, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16];
     let code = LIMIT_CODE[i];
     let db = p.db();
     if let Some(v) = set {

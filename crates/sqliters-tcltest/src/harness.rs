@@ -1232,9 +1232,11 @@ impl HarnessVfsFile {
         // rc = seekAndRead(pFile, 24, oldCntr, 4); SimulateIOErrorBenign(0);" - a counted
         // operation whose failure is ignored and not a hard hit
         if self.in_normal_write.load(Ordering::Acquire) && offset <= 24 && offset + buf.len() as u64 >= 27 {
+            // seekAndRead(pFile, 24, oldCntr, 4): the read happens (osPread64), then the
+            // simulated error replaces its result
+            let mut old_counter = [0u8; 4];
+            let _ = self.inner.read_at(&mut old_counter, 24);
             let _ = self.counters.check_io_fault(extended::SQLITE_IOERR_READ, false);
-            #[cfg(unix)]
-            sqliters_vfs::debug_counter_read_syscall();
         }
         // unixWrite (os_unix.c:3703-3711): the write is done first; then
         // "SimulateIOError(( wrote=(-1), amt=1 )); SimulateDiskfullError(( wrote=0, amt=1 ))"
@@ -1270,13 +1272,15 @@ impl HarnessVfsFile {
         // unixSync (os_unix.c:3929-3934): "SimulateDiskfullError( return SQLITE_FULL )" comes
         // before the fsync, "SimulateIOError( rc=1 )" after it
         self.counters.check_diskfull()?;
-        self.inner.sync(flags)?;
+        self.inner.sync_file_only(flags)?;
         // full_fsync (os_unix.c:3804-3805) counts, then unixSync's SimulateIOError
         self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
         if matches!(flags, SyncFlags::Full | SyncFlags::FullDataOnly) {
             self.counters.fullsync_count.fetch_add(1, Ordering::Relaxed);
         }
         self.counters.check_io_fault(extended::SQLITE_IOERR_FSYNC, true)?;
+        // (os_unix.c:3961-3978: the directory is opened and synced only after that check)
+        self.inner.sync_dir_if_pending()?;
         if self.pending_dir_sync.swap(false, Ordering::AcqRel) {
             self.counters.sync_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -1302,8 +1306,11 @@ impl VfsFile for HarnessVfsFile {
             TestVfsEvent::Read.call(script, &[&name, &self.file_id])?;
             test_vfs_ioerr_fault(script, TestVfsEvent::Read, ErrorCode::IoErr as i32)?;
         }
+        // os_unix.c seekAndRead: "got = osPread(id->h, pBuf, cnt, offset); SimulateIOError(
+        // got = -1 );": the read is done first, the simulated error replaces its result
+        let read = self.inner.read_at(buf, offset);
         self.counters.check_io_fault(extended::SQLITE_IOERR_READ, true)?;
-        self.inner.read_at(buf, offset)
+        read
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> sqliters_types::Result<()> {
@@ -1447,6 +1454,21 @@ impl VfsFile for HarnessVfsFile {
     }
 
     fn notify_commit_phase_two(&self) -> sqliters_types::Result<()> {
+        // test_vfs.c:558 (e43167d): SQLITE_FCNTL_COMMIT_PHASETWO -> "COMMIT_PHASETWO"
+        if let Some(script) = &self.script {
+            let name = self
+                .pragma_path
+                .as_deref()
+                .map(Path::to_string_lossy)
+                .unwrap_or_default();
+            if TestVfsEvent::FileControl
+                .call(script, &[&name, "COMMIT_PHASETWO"])?
+                .as_deref()
+                == Some("SQLITE_OMIT")
+            {
+                return Ok(());
+            }
+        }
         self.inner.notify_commit_phase_two()
     }
 
@@ -3400,6 +3422,31 @@ fn dispatch_host_builtin(
             args,
         ),
         "sqlite3_column_text16" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"sqlite3_column_text16 STMT column\"".to_string(),
+                ));
+            }
+            let col = parse_tcl_int(args[1].trim())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[1])))?;
+            if args[0].is_empty() || col < 0 {
+                return Ok(String::new());
+            }
+            let live = {
+                let h = host.borrow();
+                match h.stmts.get(args[0].as_str()) {
+                    Some(StmtSlot::Present(rec)) if rec.current_row.is_some() => {
+                        rec.stmt.column_text16_terminated(col as usize)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(opt_bytes) = live {
+                return Ok(opt_bytes.map_or_else(String::new, |bytes| {
+                    interp.last_result_is_bytearray = true;
+                    bytes.into_iter().map(char::from).collect()
+                }));
+            }
             let text = with_current_col_value(host, args, "sqlite3_column_text16", |v| match v {
                 None | Some(Value::Null) => None,
                 Some(Value::Blob(b)) => Some(String::from_utf8_lossy(b).into_owned()),
@@ -5035,6 +5082,19 @@ fn dispatch_host_builtin(
                 };
                 let (_, connection, _) = resolve_db_conn_and_cmd_name(host, &args[1])?;
                 return Ok(connection.test_control_fp_digits(n_in).to_string());
+            }
+            if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_MXHASH") {
+                // test1.c:8233 (trunk 195a22d): "sqlite3_test_control SQLITE_TESTCTRL_MXHASH VAL"
+                let [_, value] = args else {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"sqlite3_test_control SQLITE_TESTCTRL_MXHASH 0|1|2\""
+                            .to_owned(),
+                    ));
+                };
+                let val = parse_tcl_int(value.trim())
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{value}\"")))?;
+                sqliters_types::set_mx_hash((val as u64 & 0xffff_ffff) as u32);
+                return Ok(String::new());
             }
             if args.first().is_none_or(|op| op != "SQLITE_TESTCTRL_LOCALTIME_FAULT") {
                 return Ok("0".to_string());
@@ -9308,7 +9368,8 @@ fn cmd_sqlite3_limit(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclR
         "SQLITE_LIMIT_TRIGGER_STEPS" => 14,
         "SQLITE_LIMIT_TOOSMALL" => -1,
         "SQLITE_LIMIT_CTES" => 15,
-        "SQLITE_LIMIT_TOOBIG" => 16,
+        "SQLITE_LIMIT_RECURSION" => 16,
+        "SQLITE_LIMIT_TOOBIG" => 17,
         _ => {
             return Err(TclControl::Error(format!("unknown limit type: {limit_name}")));
         }
@@ -13731,6 +13792,7 @@ fn cmd_load_static_extension(
             "regexp" => sqliters_core::misc_ext::regexp::register_regexp(&conn),
             "totype" => sqliters_core::misc_ext::totype::register_totype(&conn),
             "basexx" | "base64" | "base85" => sqliters_core::misc_ext::basexx::register_basexx(&conn),
+            "vtablog" => conn.register_module(Arc::new(crate::vtab_helpers::VtabLogModule)),
             other => {
                 return Err(TclControl::Error(format!(
                     "unsupported static extension: {other}"
@@ -13922,6 +13984,14 @@ fn cmd_db_status(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclR
             .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
         // (sqlite3_db_status reports an int)
         return Ok(format!("0 {} 0", current as i32));
+    }
+    if op == "RECURSION" || number == Some(14) {
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, db)?;
+        let reset = parse_tcl_bool(reset).map_err(TclControl::Error)?;
+        let (cur, hi) = conn
+            .db_status64(14, reset)
+            .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
+        return Ok(format!("0 {} {}", cur as i32, hi as i32));
     }
     if op == "CACHE_USED_SHARED" || number == Some(11) {
         // test1.c test_db_status: `[list SQLITE_OK cur hi]`
@@ -15940,6 +16010,7 @@ pub fn link_config_vars(interp: &mut TclInterp) {
         ("SQLITE_MAX_WORKER_THREADS", "8"),
         ("SQLITE_MAX_SCHEMA", "10000000"),
         ("SQLITE_MAX_TRIGGER_STEPS", "65000"),
+        ("SQLITE_MAX_RECURSION", "1000"),
         ("SQLITE_MAX_ATTACHED", "10"),
         ("SQLITE_MAX_PAGE_SIZE", "65536"),
         ("SQLITE_DEFAULT_PAGE_SIZE", "1024"),
@@ -16305,6 +16376,74 @@ fn cmd_api_close(host: &SharedHost, interp: &mut TclInterp, cmd: &str, args: &[S
 
 /// test1.c `test_prepare16` / `test_prepare16_v2`: `DB SQL BYTES ?TAILVAR?` with SQL a UTF-16
 /// byte array; the tail is the rest of that byte array.
+/// `sqlite3Utf16ByteLen` (utf.c:547-591; trunk b0bd984):
+/// `raw` is a UTF-16 byte slice of even length (native endian unless preceded by a BOM).
+/// Returns the number of bytes of `raw` that translate into the first `n_utf8` UTF-8 bytes
+/// (with invalid unpaired surrogates decoded to 3-byte U+FFFD, matching `String::from_utf16_lossy`).
+fn sqlite3_utf16_byte_len(raw: &[u8], n_utf8: usize) -> usize {
+    let n_byte = raw.len() & !1;
+    let mut i = 0usize;
+    let mut n = 0usize;
+    let mut i_hi = if cfg!(target_endian = "big") { 0usize } else { 1usize };
+    if n_byte > 1 {
+        if raw[0] == 0xFE && raw[1] == 0xFF {
+            i_hi = 0;
+            i = 2;
+        } else if raw[0] == 0xFF && raw[1] == 0xFE {
+            i_hi = 1;
+            i = 2;
+        }
+    }
+    while n < n_utf8 && i + 1 < n_byte {
+        let c = ((raw[i + i_hi] as u32) << 8) | (raw[i + 1 - i_hi] as u32);
+        i += 2;
+        if c < 0x80 {
+            n += 1;
+        } else if c < 0x800 {
+            n += 2;
+        } else if !(0xd800..0xe000).contains(&c) || i + 1 >= n_byte {
+            n += 3;
+        } else {
+            let c2 = ((raw[i + i_hi] as u32) << 8) | (raw[i + 1 - i_hi] as u32);
+            if c >= 0xdc00 || !(0xdc00..0xe000).contains(&c2) {
+                n += 3;
+            } else {
+                i += 2;
+                n += 4;
+            }
+        }
+    }
+    i
+}
+
+/// `sqlite3Utf16to8` (utf.c:517-535; trunk b0bd984): handles leading BOM and NUL termination.
+fn utf16_bytes_to_utf8(raw: &[u8], n_bytes: Option<usize>) -> (String, usize) {
+    let limit = n_bytes.map_or(raw.len(), |n| n.min(raw.len())) & !1;
+    let mut i = 0usize;
+    let mut i_hi = if cfg!(target_endian = "big") { 0usize } else { 1usize };
+    if limit > 1 {
+        if raw[0] == 0xFE && raw[1] == 0xFF {
+            i_hi = 0;
+            i = 2;
+        } else if raw[0] == 0xFF && raw[1] == 0xFE {
+            i_hi = 1;
+            i = 2;
+        }
+    }
+    let mut units = Vec::with_capacity((limit - i) / 2);
+    let mut end = limit;
+    while i + 1 < limit {
+        let u = ((raw[i + i_hi] as u16) << 8) | (raw[i + 1 - i_hi] as u16);
+        if u == 0 {
+            end = i;
+            break;
+        }
+        units.push(u);
+        i += 2;
+    }
+    (String::from_utf16_lossy(&units), end)
+}
+
 fn cmd_prepare16(
     host: &SharedHost,
     interp: &mut TclInterp,
@@ -16320,7 +16459,29 @@ fn cmd_prepare16(
     let n_bytes = parse_tcl_int(args[2].trim())
         .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[2])))?;
     let raw: Vec<u8> = args[1].chars().map(|c| (c as u32 & 0xff) as u8).collect();
-    let sql = utf16_arg_text(&args[1], (n_bytes >= 0).then_some(n_bytes as usize));
+    let (sql, raw_end) = utf16_bytes_to_utf8(&raw, (n_bytes >= 0).then_some(n_bytes as usize));
+    // prepare.c:1098, utf.c:521 (trunk b0bd984): if UTF-16 input exceeds SQLITE_LIMIT_LENGTH,
+    // sqlite3Utf16to8 returns NULL without mallocFailed -> SQLITE_TOOBIG "statement too long".
+    let db_info = {
+        let h = host.borrow();
+        h.resolve_db_id(&args[0]).and_then(|id| match h.dbs.get(&id) {
+            Some(DbSlot::Present(db)) => Some((id, db.conn.limit(0, -1))),
+            _ => None,
+        })
+    };
+    if let Some((db_id, length_limit)) = db_info {
+        let check_len = if n_bytes >= 0 { (n_bytes as usize).min(raw.len()) } else { raw_end };
+        if check_len > length_limit.max(0) as usize {
+            let msg = "statement too long".to_string();
+            let rc = host.borrow_mut().set_db_error(
+                db_id,
+                ErrorCode::TooBig as i32,
+                ErrorCode::TooBig as i32,
+                msg.clone(),
+            );
+            return Err(TclControl::Error(format!("({rc}) {msg}")));
+        }
+    }
     const TAIL: &str = "::__sqliters_prepare16_tail";
     let mut inner_args = vec![args[0].clone(), sql.clone(), "-1".to_string()];
     if args.len() == 4 {
@@ -16331,11 +16492,11 @@ fn cmd_prepare16(
         let tail8 = interp.get_var(TAIL).unwrap_or_default();
         let _ = interp.unset_var(TAIL, true);
         if res.is_ok() {
-            // sqlite3Prepare16(): the tail points into the UTF-16 text after the characters
-            // the statement used
-            let used = sql.len().saturating_sub(tail8.len());
-            let used_units = sql[..floor_utf8_boundary(&sql, used)].encode_utf16().count();
-            let tail: String = raw.iter().skip(used_units * 2).map(|&b| char::from(b)).collect();
+            // prepare.c:1107, utf.c:547 (trunk b0bd984): compute UTF-16 tail offset matching
+            // BOM and invalid surrogates via sqlite3Utf16ByteLen.
+            let used_utf8 = sql.len().saturating_sub(tail8.len());
+            let used_u16 = sqlite3_utf16_byte_len(&raw[..raw_end], used_utf8);
+            let tail: String = raw.iter().skip(used_u16).map(|&b| char::from(b)).collect();
             interp.set_var(tail_var, tail).map_err(TclControl::Error)?;
         }
     }

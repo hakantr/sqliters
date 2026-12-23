@@ -575,6 +575,12 @@ pub trait ScopedScalarSql {
         self.run_statement(sql, false)
     }
 
+    /// [`Self::run_one`] with `sqlite3_prepare_v3()` `prep_flags`.
+    fn run_one_flags(&mut self, sql: &str, prep_flags: u32) -> Result<ScopedQuery> {
+        let _ = prep_flags;
+        self.run_statement(sql, false)
+    }
+
     /// `sqlite3_prepare()`/`_v2()`/`_v3()` on the connection (`flags`: `SQLITE_PREPARE_*`); the
     /// statement outlives the callback and is stepped and finalized like any other.
     fn prepare_stmt(&mut self, _sql: &str, _mode: PrepareMode, _flags: u32) -> Result<Statement> {
@@ -756,10 +762,26 @@ impl ScopedScalarSession<'_> {
     /// Prepare the first statement of `sql`, step it (to its end, or once with `first_only`) and
     /// finalize it. `readonly_only`: a statement that is not read-only is prepared, not run.
     fn run_statement_limit(&mut self, sql: &str, readonly_only: bool, first_only: bool) -> Result<ScopedQuery> {
+        self.run_statement_limit_flags(sql, readonly_only, first_only, 0)
+    }
+
+    fn run_statement_limit_flags(
+        &mut self,
+        sql: &str,
+        readonly_only: bool,
+        first_only: bool,
+        prep_flags: u32,
+    ) -> Result<ScopedQuery> {
         let parsed = parse_one_for_prepare(sql).map(|(parsed, _)| parsed);
         let inner = &mut *self.inner;
         inner.ensure_usable()?;
-        let mut stmt = match Statement::prepare_in_session(self.shared, inner, sql, PrepareMode::V2) {
+        let mut stmt = match Statement::prepare_in_session_flags(
+            self.shared,
+            inner,
+            sql,
+            PrepareMode::V2,
+            prep_flags as u8,
+        ) {
             Ok(stmt) => stmt,
             // (the error of the prepare carries its `pzTail`: where C's parser stopped)
             Err(e) => return Err(e),
@@ -901,6 +923,10 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
         self.run_statement_limit(sql, readonly_only, false)
     }
 
+    fn run_one_flags(&mut self, sql: &str, prep_flags: u32) -> Result<ScopedQuery> {
+        self.run_statement_limit_flags(sql, false, false, prep_flags)
+    }
+
     fn execute_one(
         &mut self,
         sql: &str,
@@ -973,7 +999,7 @@ pub(crate) fn call_scoped_collation_in_session(
     b: &[u8],
 ) -> Result<i32> {
     inner.publish(shared);
-    let (sa, sb) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+    let (sa, sb) = (sqliters_types::value::c_utf8_text(a), sqliters_types::value::c_utf8_text(b));
     callback(Some(&mut ScopedScalarSession { shared, inner }), &sa, &sb).map(|order| order as i32)
 }
 
@@ -1906,6 +1932,8 @@ pub(crate) struct ConnectionShared {
     pub(crate) mirror_error_offset: std::sync::atomic::AtomicI64,
     /// `db->nVdbeExec`: statements of the connection inside a step right now.
     pub(crate) steps_active: AtomicUsize,
+    /// `db->nVdbeExec` / `db->nPrepare` / `db->mxRecursion` / `SQLITE_LIMIT_RECURSION` (trunk 0fe0bc3).
+    pub(crate) recursion: Arc<db_set::RecursionState>,
     /// `sqlite3_collation_needed()`: called with the name of a collation sequence a statement
     /// needs that is not defined; it may define it.
     pub(crate) collation_needed: std::sync::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
@@ -2667,6 +2695,9 @@ impl ConnectionInner {
 
     /// [`Self::prepare_collation_change`] for the function of one encoding.
     fn prepare_collation_change_for(&mut self, name: &str, enc: TextEncoding) -> Result<()> {
+        if !self.collations.can_insert_entry(name) {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         if self.collations.has_comparator_for_encoding(name, enc) {
             if !self.activity.leases.is_empty() {
                 return Err(SqliteError::new(ErrorCode::Busy,
@@ -3009,7 +3040,7 @@ impl ConnectionInner {
         // then TEMP. This also determines which schema error is reported first.
         for idx in std::iter::once(0).chain((1..slot_cnt).rev()) {
             let inst_id = self.db_set.slots()[idx].schema_instance_id;
-            let already_loaded = self.db_set.slots()[idx].schema.loaded;
+            let already_loaded = self.db_set.slots()[idx].c_loaded && self.db_set.slots()[idx].schema.loaded;
             // prepare.c:325–330 -> callback.c:181–188: initializing main's
             // recorded encoding expires pending statements even if the encoding
             // stays UTF-8. Statements already running keep their current program.
@@ -3056,7 +3087,7 @@ impl ConnectionInner {
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
                 let prev_cookie = slot.schema.schema_cookie;
-                let prev_loaded = slot.schema.loaded;
+                let prev_loaded = slot.c_loaded && slot.schema.loaded;
                 let load_res = match check {
                     Err(e) => Err(e),
                     Ok(()) => slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref()),
@@ -3096,6 +3127,10 @@ impl ConnectionInner {
                 if callback_ran {
                     self.db_set.c_set_encoding_fixed();
                 }
+                if load_res.is_err() {
+                    // (prepare.c initone_error_out: a schema whose load failed stays unloaded)
+                    self.db_set.slots_mut()[idx].c_clear_schema();
+                }
                 load_res?;
                 end_res?;
                 if cookie_changed {
@@ -3112,7 +3147,7 @@ impl ConnectionInner {
                 let slot_name = slot.name.clone();
                 let bt = slot.btree.as_mut().unwrap();
                 let prev_cookie = slot.schema.schema_cookie;
-                let prev_loaded = slot.schema.loaded;
+                let prev_loaded = slot.c_loaded && slot.schema.loaded;
                 let load_res = match check {
                     Err(e) => Err(e),
                     Ok(()) => slot.schema.ensure_fresh_with_rows(bt, &slot_name, pre.as_ref()),
@@ -3136,6 +3171,9 @@ impl ConnectionInner {
                         ErrorCode::Error,
                         "attached databases must use the same text encoding as main database",
                     ));
+                }
+                if load_res.is_err() {
+                    self.db_set.slots_mut()[idx].c_clear_schema();
                 }
                 load_res?;
                 let slot = &mut self.db_set.slots_mut()[idx];
@@ -3194,6 +3232,14 @@ impl ConnectionInner {
         if slot.c_loaded {
             return Ok(());
         }
+        // prepare.c:392-415: sqlite3InitOne() runs sqlite3_exec("SELECT*FROM sqlite_schema ..."),
+        // which consumes one recursion level in sqlite3LockAndPrepare() (trunk 0fe0bc3).
+        // If that exceeds SQLITE_LIMIT_RECURSION, sqlite3InitOne() returns SQLITE_ERROR without
+        // marking the schema corrupt or loaded (sqllimits1-20.20..21).
+        if self.db_set.recursion.enter_prepare().is_err() {
+            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+        }
+        self.db_set.recursion.leave_prepare();
         let mx_page = bt.pager().page_count();
         let kept = self.db_set.slots()[idx].c_take_schema_rows();
         let Some(rows) = (match kept { Some(r) => Some(r), None => self.c_read_schema_rows(idx, false)? }) else { return Ok(()) };
@@ -3724,6 +3770,57 @@ impl ConnectionInner {
         }
     }
 
+    /// Invokes `xDisconnect` (`disconnect_ctx`) on retired virtual tables with a live host
+    /// context so `xDisconnect` may execute recursive SQL (main.c:1257-1260, vtab.c:278-293;
+    /// trunk d574594).
+    pub(crate) fn disconnect_vtab_entries(
+        &mut self,
+        shared: &ConnectionShared,
+        entries: Vec<crate::vtab::ConnectedVTabEntry>,
+    ) {
+        for mut entry in entries {
+            let db_name = entry.db_name.clone();
+            let table_name = entry.table_name.clone();
+            if let crate::vtab::VTabInstanceState::Available(ref mut vt) = entry.state {
+                self.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
+                    let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db_name, &table_name);
+                    let _ = crate::vtab::catch_callback_panic("vtab xDisconnect", || {
+                        vt.disconnect_ctx(&mut host_ctx)
+                    });
+                });
+            }
+        }
+    }
+
+    /// `sqlite3VtabUnlockList` (prepare.c:812, build.c:696; trunk d574594/416d42e):
+    /// unlocks pending retired vtabs and runs `xDisconnect` with host context until drained.
+    pub(crate) fn unlock_and_reap_vtabs(&mut self, shared: &ConnectionShared) {
+        loop {
+            let entries = self.db_set.vtab_registry_mut().take_unlocked_for_disconnect();
+            if entries.is_empty() {
+                break;
+            }
+            self.disconnect_vtab_entries(shared, entries);
+        }
+    }
+
+    /// `disconnectAllVtab(db)` (main.c:1243-1272; trunk d574594):
+    /// retires all non-eponymous vtabs first, runs their `xDisconnect` callbacks (which may
+    /// execute SQL using eponymous tables or changing the schema), then disconnects eponymous
+    /// virtual tables.
+    pub(crate) fn disconnect_all_vtabs(&mut self, shared: &ConnectionShared) {
+        loop {
+            self.db_set.vtab_registry_mut().retire_all_non_eponymous_for_close();
+            let entries = self.db_set.vtab_registry_mut().take_unlocked_for_disconnect();
+            if entries.is_empty() {
+                break;
+            }
+            self.disconnect_vtab_entries(shared, entries);
+        }
+        let epo = self.db_set.vtab_registry_mut().take_all_eponymous_for_close();
+        self.disconnect_vtab_entries(shared, epo);
+    }
+
     fn with_default_exec_ctx<T>(
         &mut self,
         shared: &ConnectionShared,
@@ -3881,13 +3978,18 @@ impl ConnectionInner {
             self.schema_changed_in_tx = false;
             // main.c:1548-1550 sqlite3RollbackAll: "if( schemaChange ){
             // sqlite3ExpirePreparedStatements(db, 0); sqlite3ResetAllSchemasOfConnection(db); }";
-            // the statements that run on (vdbe.c:4584 OP_OpenRead) then abort with ABORT_ROLLBACK
-            self.db_set.c_expire_all();
+            // c_reset_all_schemas() also retires virtual tables with unlock_pending=true (build.c:696,
+            // trunk 416d42e) so xDisconnect runs at the next prepare when nVdbeActive==0.
+            self.db_set.c_reset_all_schemas();
             self.restore_schemas_snapshot(&snap.schemas_before);
             self.db_set.rebind_all_collations(&self.collations);
             let _ = self.db_set.reconcile_temp_triggers();
             self.schema_generation += 1;
             self.v1_expire_generation += 1;
+        } else if self.db_set.recursion.n_vdbe_exec() > 0 {
+            // main.c:1555 (trunk ddce6cc): an outer statement is still inside sqlite3VdbeExec();
+            // expire running writers so they fail with SQLITE_ABORT_ROLLBACK at OP_OpenRead/Write.
+            self.db_set.c_expire_running_writers();
         }
         self.publish(shared);
         if let Err(hk_err) = self.call_rollback_hook_halting(shared, halting) {
@@ -3928,11 +4030,13 @@ impl ConnectionInner {
             return sim_err;
         }
 
-        // vdbeaux.c `sqlite3VdbeHalt`, "special errors": SQLITE_IOERR and SQLITE_INTERRUPT of a
-        // write statement roll the whole transaction back; SQLITE_NOMEM, SQLITE_FULL and (trunk
-        // 6eaef90) SQLITE_TOOBIG roll back the statement when it has a statement journal
-        // (`p->usesStmtJournal`), else the whole transaction. Every other error keeps its action (ABORT unless a constraint or
-        // RAISE said FAIL / ROLLBACK); an ABORT without a statement journal rolls nothing back.
+        // vdbeaux.c `sqlite3VdbeHalt` (trunk a82bb00), "special errors": SQLITE_IOERR and
+        // SQLITE_INTERRUPT of a write statement roll the whole transaction back; SQLITE_NOMEM,
+        // SQLITE_FULL, SQLITE_TOOBIG (trunk 6eaef90), and SQLITE_CORRUPT other than
+        // SQLITE_CORRUPT_VTAB (trunk a82bb00) roll back the statement when it has a statement
+        // journal (`p->usesStmtJournal`), else the whole transaction. Every other error keeps its
+        // action (ABORT unless a constraint or RAISE said FAIL / ROLLBACK); an ABORT without a
+        // statement journal rolls nothing back.
         let has_stmt_journal = snap.stmt_sp_slot.is_some_and(|sp| sp != ELIDED_STMT_SP)
             && (!self.is_autocommit() || summary.other_writers > 0);
         let effective_effect = match err.code {
@@ -3944,7 +4048,23 @@ impl ConnectionInner {
                     ConflictResolutionEffect::Rollback
                 }
             }
+            ErrorCode::Corrupt if err.extended_code != extended::SQLITE_CORRUPT_VTAB => {
+                if has_stmt_journal {
+                    ConflictResolutionEffect::Abort
+                } else {
+                    ConflictResolutionEffect::Rollback
+                }
+            }
             _ => err.conflict_effect,
+        };
+        // vdbeaux.c:3542 (trunk ddce6cc): while a virtual table xSync, xCommit, or xRollback
+        // method is ending the transaction, downgrade OR ROLLBACK to statement-only rollback.
+        let effective_effect = if self.db_set.vtab_in_sync()
+            && matches!(effective_effect, ConflictResolutionEffect::Rollback)
+        {
+            ConflictResolutionEffect::Abort
+        } else {
+            effective_effect
         };
 
         #[allow(unexpected_cfgs)]
@@ -4985,6 +5105,7 @@ impl Connection {
             panic_on_next_pending_drop: false,
         };
 
+        let recursion = Arc::clone(&inner.db_set.recursion);
         let shared = Arc::new_cyclic(|weak_self| ConnectionShared {
             weak_self: weak_self.clone(),
             conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
@@ -5012,6 +5133,7 @@ impl Connection {
             mirror_length_limit: std::sync::atomic::AtomicI32::new(SQLITE_MAX_LENGTH as i32),
             mirror_error_offset: std::sync::atomic::AtomicI64::new(-1),
             steps_active: AtomicUsize::new(0),
+            recursion,
             collation_needed: std::sync::Mutex::new(None),
             mirror_binding_settings: AtomicU64::new(inner.binding_settings().packed()),
             pending_drops: Mutex::new(Vec::new()),
@@ -5065,6 +5187,10 @@ impl Connection {
         if inner.trace_v2_mask() & TRACE_CLOSE != 0 {
             let _ = inner.call_trace_v2(TraceV2Event::Close { db: shared.conn_id });
         }
+
+        // main.c:1310: disconnectAllVtab(db) runs while the connection is still live so
+        // xDisconnect callbacks may run recursive SQL (trunk d574594).
+        inner.disconnect_all_vtabs(&self.shared);
 
         // `connectionIsBusy()` (`main.c`): an unfinalized statement, or a database of this
         // connection that is the SOURCE of an unfinished backup (`sqlite3BtreeIsInBackup`), makes
@@ -5854,8 +5980,10 @@ impl Connection {
         const CACHE_USED_SHARED: i32 = 11;
         const CACHE_SPILL: i32 = 12;
         const TEMPBUF_SPILL: i32 = 13;
+        const RECURSION: i32 = 14;
         match op {
             LOOKASIDE_USED | SCHEMA_USED | STMT_USED | LOOKASIDE_HIT..=LOOKASIDE_MISS_FULL => Ok((0, 0)),
+            RECURSION => Ok(self.shared.recursion.db_status(reset)),
             CACHE_USED | CACHE_USED_SHARED => {
                 let session = self.shared.enter()?;
                 let inner = session.inner();
@@ -6598,6 +6726,7 @@ impl Connection {
             7 => as_i32(self.set_attached_limit(req)),
             10 => as_i32(self.set_trigger_depth_limit(req)),
             14 => as_i32(self.set_trigger_steps_limit(req)),
+            16 => self.shared.recursion.get_or_set_limit(new_limit),
             _ => {
                 let Ok(mut session) = self.shared.enter() else { return -1 };
                 let inner = session.inner_mut();
@@ -7033,12 +7162,22 @@ impl Connection {
     ) -> Result<()> {
         // A copied value carries its existing subtype without adding either flag to the
         // SQLite function definition used by the compiler and PRAGMA function_list.
+        // vdbeapi.c:671-674 (trunk 64d79a5): sqlite3_result_value() does not duplicate
+        // pointer values (clears MEM_Term|MEM_Subtype on a pointer NULL).
         self.register_scalar_callback(
             name,
             Self::checked_function_arity(name, num_args)?,
             FunctionFlags::NONE,
             FunctionFlags::SUBTYPE | FunctionFlags::RESULT_SUBTYPE,
-            Arc::new(func),
+            Arc::new(move |args: &[RuntimeValue]| {
+                func(args).map(|rv| {
+                    if rv.pointer().is_some() {
+                        RuntimeValue::null()
+                    } else {
+                        rv
+                    }
+                })
+            }),
             None,
         )
     }
@@ -7144,6 +7283,9 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        if !inner.functions.can_insert_name(name) {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         let replacing = cgen::registration_replaces_definition(&inner.functions, name, arity);
         inner.prepare_function_change(replacing)?;
         register(&mut inner.functions);
@@ -7175,6 +7317,9 @@ impl Connection {
         let key = (name.to_ascii_uppercase(), arity);
         let mut slots = inner.enc_scalar_slots.get(&key).cloned().unwrap_or_default();
         let fresh = slots.iter().all(Option::is_none);
+        if func.is_some() && !inner.functions.can_insert_name(name) {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         let replacing = encodings.iter().any(|&enc| {
             let i = execution_context::encoding_slot(enc);
             slots[i].is_some()
@@ -7277,6 +7422,9 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        if !inner.functions.can_insert_name(name) {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         let replacing = cgen::registration_replaces_definition(&inner.functions, name, arity);
         inner.prepare_function_change(replacing)?;
         inner.functions.register_window_aggregate(
@@ -7478,6 +7626,9 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        if !inner.db_set.vtab_registry().can_insert_module(module.name()) {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         inner.db_set.vtab_registry_mut().register_module(module);
         inner.schema_generation += 1;
         inner.v1_expire_generation += 1;
@@ -10039,6 +10190,20 @@ impl Statement {
         Err(SqliteError::misuse("statement journal diagnostics unavailable for this statement"))
     }
 
+    /// `sqlite3_column_text16()` for a live VM result row (`vdbeapi.c:1244`, trunk `fcd110a`):
+    /// returns `Some(Some(bytes))` with native UTF-16 bytes through the even-aligned 16-bit NUL
+    /// terminator, `Some(None)` if the column is NULL, or `None` if no live VM row is active.
+    #[doc(hidden)]
+    pub fn column_text16_terminated(&self, col_idx: usize) -> Option<Option<Vec<u8>>> {
+        let vm = match &self.lifecycle {
+            StatementLifecycle::Running(RunningExec::Machine { vm, .. }) => vm.as_ref(),
+            StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) => state.vm.as_ref(),
+            _ => return None,
+        };
+        let row = vm.result_row();
+        Some(row.get(col_idx).and_then(|m| m.to_utf16_native_terminated()))
+    }
+
     /// `sqlite3_stmt_status(pStmt, op, resetFlg)` for the available execution counters.
     #[doc(hidden)]
     pub fn machine_stmt_status(&mut self, op: usize, reset: bool) -> u32 {
@@ -10477,7 +10642,7 @@ impl Statement {
         Self::prepare_in_session_flags(shared, inner, sql, mode, prep)
     }
 
-    /// sqlite3LockAndPrepare() with `prepFlags` (prepare.c:871-896).
+    /// sqlite3LockAndPrepare() with `prepFlags` (prepare.c:871-939; recursion check trunk 0fe0bc3).
     fn prepare_in_session_flags(
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
@@ -10485,6 +10650,17 @@ impl Statement {
         mode: PrepareMode,
         prep: u8,
     ) -> Result<Self> {
+        if let Err(err) = shared.recursion.enter_prepare() {
+            inner.record_c_prepare_error(Some(&err));
+            return Err(err);
+        }
+        struct PrepareRecursionGuard<'a>(&'a db_set::RecursionState);
+        impl Drop for PrepareRecursionGuard<'_> {
+            fn drop(&mut self) {
+                self.0.leave_prepare();
+            }
+        }
+        let _rec_guard = PrepareRecursionGuard(&shared.recursion);
         let _prep_flags = cgen::PrepFlagsScope::enter(prep);
         let mut result = Self::prepare_in_session_scoped(shared, inner, sql, mode);
         if let Ok(stmt) = &mut result {
@@ -10519,7 +10695,7 @@ impl Statement {
         inner.authorizer.clear_panic();
         // (sqlite3Prepare: sqlite3VtabUnlockList) The virtual tables the new program uses
         // (its `P4_VTAB` operands) are noted for it.
-        inner.db_set.vtab_registry_mut().unlock_pending();
+        inner.unlock_and_reap_vtabs(shared);
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
         // (C connects a virtual table the generator meets as it codes the statement -
@@ -10582,6 +10758,8 @@ impl Statement {
         let mut rejected_explain_use: Option<cgen::SelectSchemaUse> = None;
         // C's schema-load state (DB_SchemaLoaded) when this prepare starts
         let c_unloaded = inner.db_set.c_any_schema_unloaded();
+        // (a database with a b-tree whose schema is not loaded: the load of the catalogue is due)
+        let c_unloaded_bt = inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.c_loaded);
         inner.db_set.c_note_encoding_fixed();
         inner.db_set.set_c_prepare_unloaded(c_unloaded);
         let _ = cgen::take_c_temp_opened();
@@ -10755,7 +10933,7 @@ impl Statement {
         let c_prepare_failed = select_schema_use
             .as_ref()
             .is_some_and(|u| matches!(&*u.prepared.borrow(), Some(sqliters_codegen::PrepareResult::Error { .. })));
-        if needs_schema && !c_prepare_failed && inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded)
+        if needs_schema && !c_prepare_failed && c_unloaded_bt
         {
             let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
         }
@@ -11798,7 +11976,11 @@ impl Statement {
     }
 
     fn reprepare_in_open_tx_logged(&mut self, inner: &mut ConnectionInner) -> Result<()> {
-        inner.db_set.vtab_registry_mut().unlock_pending();
+        if let Some(shared) = inner.shared_weak.upgrade() {
+            inner.unlock_and_reap_vtabs(&shared);
+        } else {
+            inner.db_set.vtab_registry_mut().unlock_pending();
+        }
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
         let _prep_flags = cgen::PrepFlagsScope::enter(self.prep_flags);
@@ -11871,7 +12053,7 @@ impl Statement {
             if needs_schema || select_schema_use.is_none() {
                 inner.refresh_open_tx_schemas()?;
             }
-            if needs_schema && inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.schema.loaded) {
+            if needs_schema && inner.db_set.slots().iter().any(|s| s.btree.is_some() && !s.c_loaded) {
                 let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
             }
             if parsed_stmt.as_ref().is_some_and(creates_temp_table) {
@@ -13703,14 +13885,24 @@ impl Statement {
 
 
             RunningExec::MaterializedNoLock { rows, explain } => {
-                // sqlite3VdbeList: "if( AtomicLoad(&db->u1.isInterrupted) ){ p->rc =
-                // SQLITE_INTERRUPT; rc = SQLITE_ERROR; sqlite3VdbeError(p, ...); }"
-                if let Some(prog) = explain.clone()
-                    && let Err(e) = inner.check_any_interrupted()
-                {
-                    let _ = inner.finish_explain(hid, &prog, shared);
-                    self.lifecycle = StatementLifecycle::Halted { last_error: Some(e.clone()) };
-                    return Err(e);
+                // sqlite3VdbeList (vdbeaux.c:2508-2518; trunk 1e167bc):
+                // check interrupt and p->expired==1 so a paused EXPLAIN never returns P4
+                // pointers from a reset schema.
+                if let Some(prog) = explain.clone() {
+                    if let Err(e) = inner.check_any_interrupted() {
+                        let _ = inner.finish_explain(hid, &prog, shared);
+                        self.lifecycle = StatementLifecycle::Halted { last_error: Some(e.clone()) };
+                        return Err(e);
+                    }
+                    let expired = self.expired
+                        || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
+                        || self.compiled_c_expire_using != inner.db_set.c_expire_using_stamp(prog.btree_mask);
+                    if expired {
+                        let e = SqliteError::new(ErrorCode::Schema, "database schema has changed");
+                        let _ = inner.finish_explain(hid, &prog, shared);
+                        self.lifecycle = StatementLifecycle::Halted { last_error: Some(e.clone()) };
+                        return Err(e);
+                    }
                 }
                 if let Some(vals) = rows.next() {
                     Ok(StepResult::Row(Row::new(vals)))

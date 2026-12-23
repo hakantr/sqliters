@@ -892,25 +892,14 @@ impl Schema {
         let mut auto_index_names: HashSet<String> = HashSet::new();
         let mut explicit_index_pos: HashMap<String, usize> = HashMap::new();
 
-        // sqlite3InitOne (trunk fdae0f5): the schema of a read-only database is read with
-        // "SELECT*FROM\"%w\".%s %sORDER BY rowid" and "WHERE type<>'trigger'": triggers are
-        // never parsed there, so a row of type 'trigger' (or one with no type, which the
-        // comparison leaves out too) is skipped.
-        let skip_triggers = btree.pager().is_readonly();
+        // prepare.c:135,404 (trunk 5291906, 8a88ac7): on a read-only database, skip only trigger
+        // rows whose SQL starts with "CREATE TRIGGER " so corrupt sqlite_schema rows are caught.
+        let is_readonly = btree.pager().is_readonly();
         for (rowid, payload) in raw_rows {
             // sqlite3InitCallback (prepare.c:104): "db->mDbFlags |= DBFLAG_EncodingFixed" on
             // entry, whatever becomes of the row
             INIT_CALLBACK_RAN.with(|c| c.set(true));
             let cols = decode_record_with_encoding(&payload, enc)?;
-            if skip_triggers
-                && match cols.first() {
-                    None | Some(Value::Null) => true,
-                    Some(Value::Text(t)) => t == "trigger",
-                    _ => false,
-                }
-            {
-                continue;
-            }
             // (a row with no type is not selected by the WHERE clause of OP_ParseSchema)
             if where_selects && matches!(cols.first(), None | Some(Value::Null)) {
                 continue;
@@ -951,6 +940,12 @@ impl Schema {
                 }
                 t
             });
+            if is_readonly
+                && obj_type.eq_ignore_ascii_case("trigger")
+                && sql_opt.as_deref().is_some_and(|s| s.len() >= 15 && s.as_bytes()[..15].eq_ignore_ascii_case(b"CREATE TRIGGER "))
+            {
+                continue;
+            }
             // sqlite3GetUInt32(argv[3]): decimal digits only
             let root_valid = match &cols[3] {
                 Value::Integer(i) => u32::try_from(*i).is_ok(),

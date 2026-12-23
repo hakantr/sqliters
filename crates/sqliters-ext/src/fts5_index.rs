@@ -1619,9 +1619,11 @@ impl Fts5Index {
         self.stmts.prepare(IDX_STMT_WRITER, ctx, &self.sql_data_write)?;
         self.write_gen = self.write_gen.wrapping_add(1);
         // sqlite3_bind_int64(pWriter, 1, iRowid); sqlite3_bind_blob(pWriter, 2, pData, nData)
-        ctx.execute_sql_counted(
+        // fts5_index.c:951: shadow-table statements use SQLITE_PREPARE_NO_VTAB (0x04)
+        ctx.execute_sql_counted_flags(
             &self.sql_data_write,
             &[Value::Integer(i_rowid), Value::Blob(data.to_vec())],
+            0x04,
         )
         .map_err(rc_only)?;
         Ok(())
@@ -1637,9 +1639,10 @@ impl Fts5Index {
         sqliters_types::dtrace!("TR|f5|d|tbl=data k1={} k2={}", i_first, i_last);
         self.stmts.prepare(IDX_STMT_DELETER, ctx, &self.sql_data_delete)?;
         self.write_gen = self.write_gen.wrapping_add(1);
-        ctx.execute_sql_counted(
+        ctx.execute_sql_counted_flags(
             &self.sql_data_delete,
             &[Value::Integer(i_first), Value::Integer(i_last)],
+            0x04,
         )
         .map_err(rc_only)?;
         Ok(())
@@ -1662,7 +1665,11 @@ impl Fts5Index {
         }
         sqliters_types::dtrace!("TR|f5|d|tbl=idx segid={}", i_segid);
         self.stmts.prepare(IDX_STMT_IDX_DELETER, ctx, &self.sql_idx_delete)?;
-        ctx.execute_sql_counted(&self.sql_idx_delete, &[Value::Integer(i64::from(i_segid))])
+        ctx.execute_sql_counted_flags(
+            &self.sql_idx_delete,
+            &[Value::Integer(i64::from(i_segid))],
+            0x04,
+        )
             .map_err(rc_only)?;
         Ok(())
     }
@@ -1886,7 +1893,7 @@ impl Fts5Index {
             self.stmts.prepare(IDX_STMT_IDX_SELECT, ctx, &self.sql_idx_select)?;
             if !sqliters_types::FTS5_MAY_BE_CORRUPT.load(std::sync::atomic::Ordering::Relaxed) {
                 let args = [Value::Integer(i64::from(i_segid)), Value::Blob(vec![0xff, 0xff])];
-                ctx.query_sql_first_row_flags(&self.sql_idx_select, &args, 0)?;
+                ctx.query_sql_first_row_flags(&self.sql_idx_select, &args, 0x04)?;
             }
         }
         Ok(i_segid)
@@ -2671,7 +2678,7 @@ impl Fts5Index {
         self.stmts.prepare(IDX_STMT_IDX_SELECT, ctx, &self.sql_idx_select)?;
         let args = [Value::Integer(i64::from(i_segid)), Value::Blob(term.to_vec())];
         // "if( p->rc==SQLITE_OK && SQLITE_ROW==sqlite3_step(pIdxSelect) )": one step, then reset
-        let row = ctx.query_sql_first_row_flags(&self.sql_idx_select, &args, 0).map_err(rc_only)?;
+        let row = ctx.query_sql_first_row_flags(&self.sql_idx_select, &args, 0x04).map_err(rc_only)?;
         Ok(row.as_ref().and_then(|r| r.first()).map(Value::to_integer_lossy))
     }
 
@@ -3143,13 +3150,14 @@ impl Fts5Index {
             w.btterm.len(),
             pgno_val
         );
-        ctx.execute_sql_counted(
+        ctx.execute_sql_counted_flags(
             &self.sql_idx_insert,
             &[
                 Value::Integer(i64::from(w.i_segid)),
                 Value::Blob(w.btterm.clone()),
                 Value::Integer(pgno_val),
             ],
+            0x04,
         )
         .map_err(rc_only)?;
         w.i_bt_page = 0;
@@ -3848,12 +3856,13 @@ impl Fts5Index {
         if i_pgno != 1 {
             sqliters_types::dtrace!("TR|f5|d|tbl=idx segid={} pgno={}", i_segid, i_pgno);
             self.stmts.prepare(IDX_STMT_DELETE_FROM_IDX, ctx, &self.sql_idx_secure_delete)?;
-            ctx.execute_sql_counted(
+            ctx.execute_sql_counted_flags(
                 &self.sql_idx_secure_delete,
                 &[
                     Value::Integer(i64::from(i_segid)),
                     Value::Integer(i64::from(i_pgno)),
                 ],
+                0x04,
             )
             .map_err(rc_only)?;
         }
@@ -3949,13 +3958,14 @@ impl Fts5Index {
         debug_assert!(i_pgno != 1);
         sqliters_types::dtrace!("TR|f5|u|tbl=idx segid={} pgno={}", i_segid, i_pgno);
         self.stmts.prepare(IDX_STMT_IDX_KEY_UPDATE, ctx, &self.sql_idx_key_update)?;
-        ctx.execute_sql_counted(
+        ctx.execute_sql_counted_flags(
             &self.sql_idx_key_update,
             &[
                 Value::Blob(key.to_vec()),
                 Value::Integer(i64::from(i_segid)),
                 Value::Integer(i64::from(i_pgno)),
             ],
+            0x04,
         )
         .map_err(rc_only)?;
         Ok(())
@@ -3971,9 +3981,10 @@ impl Fts5Index {
     ) -> Result<()> {
         sqliters_types::dtrace!("TR|f5|u|tbl=idx-dlidx segid={} pgno={}", i_segid, i_pgno);
         self.stmts.prepare(IDX_STMT_IDX_CLEAR_DLIDX, ctx, &self.sql_idx_clear_dlidx)?;
-        ctx.execute_sql_counted(
+        ctx.execute_sql_counted_flags(
             &self.sql_idx_clear_dlidx,
             &[Value::Integer(i64::from(i_segid)), Value::Integer(i64::from(i_pgno))],
+            0x04,
         )
         .map_err(rc_only)?;
         Ok(())
@@ -4399,7 +4410,7 @@ impl Fts5Index {
         if self.config.i_version != FTS5_CURRENT_VERSION_SECUREDELETE {
             // (a statement of its own, prepared and finalized here)
             prepare_internal_stmt(ctx, &self.sql_config_version)?;
-            ctx.execute_sql_counted(&self.sql_config_version, &[])
+            ctx.execute_sql_counted_flags(&self.sql_config_version, &[], 0x04)
                 .map_err(rc_only)?;
             sqliters_types::dtrace!("TR|f5|w|tbl=config k=version v=5");
             self.config.i_cookie = self.config.i_cookie.wrapping_add(1);

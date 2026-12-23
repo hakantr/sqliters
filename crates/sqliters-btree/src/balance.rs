@@ -262,6 +262,18 @@ pub(crate) fn parse_cell(k: &PgKind, usable: u32, d: &[u8], pc: usize) -> Result
     }
 }
 
+#[inline]
+fn fault_sim_422() -> bool {
+    #[cfg(feature = "test-diagnostics")]
+    {
+        sqliters_types::test_diagnostics::fault_sim(422) != 0
+    }
+    #[cfg(not(feature = "test-diagnostics"))]
+    {
+        false
+    }
+}
+
 /// `btreeComputeFreeSpace`: the free bytes of a page (gap, freeblocks and fragments).
 ///
 /// C keeps this number in `MemPage.nFree` and updates it on every change; this engine has no
@@ -287,6 +299,11 @@ pub(crate) fn compute_free_space(
     };
     let i_cell_first = hdr + 8 + child_ptr + 2 * n_cell;
     let i_cell_last = usable - 4;
+    // btreeComputeFreeSpace (btree.c:2146; trunk 3c9c9ae): cell content area must not
+    // overlap the header or cell pointer array unless fault-sim 422 bypasses the check.
+    if top < i_cell_first && !fault_sim_422() {
+        return Err(corrupt("cell content area overlaps header or cell pointer array"));
+    }
     let mut pc = be16(hdr + 1);
     let mut n_free = usize::from(d[hdr + 7]) + top;
     if pc > 0 {
@@ -302,7 +319,7 @@ pub(crate) fn compute_free_space(
             let h = &d[pc..pc + 4];
             next = usize::from(u16::from_be_bytes([h[0], h[1]]));
             size = usize::from(u16::from_be_bytes([h[2], h[3]]));
-            if size < 4 {
+            if size < 4 && !fault_sim_422() {
                 return Err(corrupt("freeblock smaller than 4 bytes"));
             }
             n_free += size;
@@ -972,6 +989,11 @@ impl NonRoot {
                 let sz = usize::from(self.sz[i]);
                 let i_ofst = off;
                 let i_after = i_ofst + sz;
+                // pageFreeArray (btree.c:7879; trunk 94a8a87): check bounds before merging
+                // into an earlier freed range.
+                if i_after > usable {
+                    return 0;
+                }
                 let mut j = 0;
                 while j < n_free {
                     if a_ofst[j] == i_after {
@@ -999,9 +1021,6 @@ impl NonRoot {
                     }
                     a_ofst[n_free] = i_ofst;
                     a_after[n_free] = i_after;
-                    if i_after > usable {
-                        return 0;
-                    }
                     n_free += 1;
                 }
                 n_ret += 1;
@@ -1050,9 +1069,10 @@ impl NonRoot {
                 }
                 n_cell -= n_tail;
             }
-            // (trunk fbb1eee) "pData = &aData[get2byteNotZero(&aData[hdr+5])];"
+            // (trunk fbb1eee, 3c9c9ae) "pData = &aData[get2byteNotZero(&aData[hdr+5])];"
+            // "if( pData<pBegin || pData>pPg->aDataEnd ) goto editpage_fail;"
             let mut p_data = get2_not_zero(&self.bufs[pg], 5);
-            if p_data < p_begin || p_data > self.bufs[pg].len() {
+            if p_data < p_begin || p_data > self.usable {
                 break 'edit false;
             }
             if i_new < i_old {
@@ -1469,6 +1489,15 @@ impl BtShared {
     #[cold]
     #[inline(never)]
     pub(crate) fn balance(&mut self, cur: &mut BalCursor) -> Result<()> {
+        let res = self.balance_loop(cur);
+        // balance (btree.c:9343; trunk ccb8b1e): discard any overflow cells left on error.
+        if res.is_err() {
+            cur.ovfl.clear();
+        }
+        res
+    }
+
+    fn balance_loop(&mut self, cur: &mut BalCursor) -> Result<()> {
         let usable = self.pager.usable_size() as usize;
         if cur.vc != usize::MAX {
             // (callers: `pCur->eState = CURSOR_INVALID` after `balance()`)
@@ -1533,9 +1562,27 @@ impl BtShared {
             let i_idx = usize::from(cur.ai[cur.i_page - 1]);
             self.pager.write_page(parent)?;
             let page_ovfl = cur.take_ovfl(cur.i_page);
+            let page_size = self.pager.page_size() as usize;
             let par_ncell = {
                 let d = self.pager.read_page(parent)?;
-                get2(d, hdr_of(parent) + 3)
+                let (pkind, par_ncell, _) = page_state(d, parent, usable)?;
+                if cur.ovfl_n(cur.i_page - 1) == 0 {
+                    // balance (btree.c:9271-9289; trunk 2148d75): make sure cell iIdx of the
+                    // parent still points to pPage before calling balance_nonroot().
+                    if i_idx > par_ncell {
+                        return Err(corrupt("parent cell index out of range in balance"));
+                    }
+                    let hdr = hdr_of(parent);
+                    let p_child = if i_idx == par_ncell {
+                        hdr + 8
+                    } else {
+                        get2(d, hdr + 8 + pkind.child_ptr + 2 * i_idx) & (page_size - 1)
+                    };
+                    if p_child + 4 > usable || get4(d, p_child) != pgno {
+                        return Err(corrupt("parent cell does not point to child in balance"));
+                    }
+                }
+                par_ncell
             };
             let par_out = if kind.int_key_leaf
                 && page_ovfl.n == 1
@@ -1710,6 +1757,10 @@ impl BtShared {
                 get2(d, par_base + 2 * (i + nx_div - par_novfl)) & (page_size - 1)
             }
         };
+        // balance_nonroot (btree.c:8410; trunk cd338e8)
+        if p_right + 4 > usable {
+            return Err(corrupt("right child pointer extends past usable page"));
+        }
         let mut pgno = get4(self.pager.read_page(parent)?, p_right);
 
         let mut old_pgno = [0 as Pgno; NB];
@@ -1767,6 +1818,10 @@ impl BtShared {
                 }
                 let d = self.pager.write_page(parent)?;
                 let off = get2(d, par_base + 2 * ci) & (page_size - 1);
+                // balance_nonroot (btree.c:8441; trunk cd338e8)
+                if off + 4 > usable {
+                    return Err(corrupt("divider cell pointer extends past usable page"));
+                }
                 pgno = get4(d, off);
                 let sz = cell_size(&pkind, usable as u32, d, off);
                 if off + sz > usable {

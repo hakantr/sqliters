@@ -422,7 +422,15 @@ fn subst_expr(p: &mut Parse, x: &mut SubstContext, e: ExprId) -> ExprId {
             let nat = sqlite3_expr_coll_seq(p, new);
             let c_expr = p.l(x.p_c_list).a[i_column].p_expr;
             let coll = sqlite3_expr_coll_seq(p, c_expr);
-            if !crate::whereexpr::coll_ptr_eq(&nat, &coll) || (p.e(new).op != TK_COLUMN && p.e(new).op != TK_COLLATE) {
+            // select.c:4118 (trunk 6983525, 1a469a8): also wrap a VIRTUAL column that may carry
+            // a subtype in a soft-collate so the subtype is cleared as if materialized in a subquery.
+            let clear_vcol_subtype = p.e(new).op == TK_COLUMN
+                && p.e(e).has(EP_SubtArg)
+                && crate::exprcode::sqlite3_expr_can_return_subtype(p, new);
+            if !crate::whereexpr::coll_ptr_eq(&nat, &coll)
+                || (p.e(new).op != TK_COLUMN && p.e(new).op != TK_COLLATE)
+                || clear_vcol_subtype
+            {
                 let name = coll.as_ref().map_or("BINARY".to_owned(), |c| c.name.clone());
                 new = sqlite3_expr_add_collate_string(p, new, &name);
             }

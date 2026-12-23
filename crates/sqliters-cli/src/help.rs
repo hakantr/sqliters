@@ -30,6 +30,9 @@ pub(crate) const AZ_HELP: &[&str] = &[
     "   OBJECTS is a LIKE pattern for tables, indexes, triggers or views to dump",
     "   Additional LIKE patterns can be given in subsequent arguments",
     ".echo on|off             Turn command echo on or off",
+    ".else                    Invert the sense of the previous \".if\"",
+    ".elseif EXPR             Change the condition of previous \".if\" to EXPR",
+    ".endif                   End of an \".if\"",
     ".eqp on|off|full|...     Enable or disable automatic EXPLAIN QUERY PLAN",
     "   Other Modes:",
     "      trigger               Like \"full\" but also show trigger bytecode",
@@ -44,6 +47,7 @@ pub(crate) const AZ_HELP: &[&str] = &[
     ".fullschema ?--indent?   Show schema and the content of sqlite_stat tables",
     ".headers on|off          Turn display of headers on or off",
     ".help ?-all? ?PATTERN?   Show help text for PATTERN",
+    ".if EXPR                 Process subsubsquent lines if EXPR is true",
     ".import FILE TABLE       Import data from FILE into TABLE",
     ".imposter INDEX TABLE    Create imposter table TABLE on index INDEX",
     ".indexes ?PATTERN?       Show names of indexes matching PATTERN",
@@ -160,6 +164,20 @@ pub(crate) const AZ_HELP: &[&str] = &[
 ];
 
 pub(crate) const A_USAGE: &[(&str, &str)] = &[
+    (
+        ".clone",
+        concat!(
+            "USAGE: .clone FILE\n",
+            "\n",
+            "The original purpose of the \".clone\" command (when it was first introduced\n",
+            "in 2014) was to try to recover content for a corrupt database file and\n",
+            "write the recovered content into a new database named FILE.  However,\n",
+            "the command has always been experimental and undocumented.  Today, it\n",
+            "does nothing more than make a copy of the main database into a new\n",
+            "database named by its only argument, FILE.  No repair attempts are\n",
+            "made.  The command is retained for legacy only.\n",
+        ),
+    ),
     (
         ".import",
         concat!(
@@ -418,17 +436,51 @@ pub(crate) const A_USAGE: &[(&str, &str)] = &[
         ),
     ),
     (
-        ".clone",
+        ".if",
         concat!(
-            "USAGE: .clone FILE\n",
+            "USAGE: .if SQL-EXPRESSION\n",
             "\n",
-            "The original purpose of the \".clone\" command (when it was first introduced\n",
-            "in 2014) was to try to recover content for a corrupt database file and\n",
-            "write the recovered content into a new database named FILE.  However,\n",
-            "the command has always been experimental and undocumented.  Today, it\n",
-            "does nothing more than make a copy of the main database into a new\n",
-            "database named by its only argument, FILE.  No repair attempts are\n",
-            "made.  The command is retained for legacy only.\n",
+            "The argument can be any SQL expression, including a subquery in\n",
+            "parentheses.  If the expression evalutes to true (if it is non-zero\n",
+            "when converted into an number) then subsequent statements are\n",
+            "evaluated.  If SQL-EXPRESSION evalutes to false or NULL or raises\n",
+            "an error, then subsequent statements are skipped, up until the first\n",
+            "matching .elseif, .else, or .endif.\n",
+            "\n",
+            "Maximum nested depth is limited.  An error is raised if .if statements\n",
+            "are nested to deep.\n",
+            "\n",
+            "Every .if must be followed by a matching .endif, or an error is raised.\n",
+        ),
+    ),
+    (
+        ".else",
+        concat!(
+            "USAGE: .else\n",
+            "\n",
+            "Invert the sense of the inner-most .if.  Start processing if the prior\n",
+            ".if and all subsequent .elseif lines were all false.  Stop processing\n",
+            "if the prior .if or any .elseif was true.  Logically equivalent to\n",
+            "\".elseif TRUE\".  Only one .else is allowed per .if.\n",
+        ),
+    ),
+    (
+        ".elseif",
+        concat!(
+            "USAGE: .elseif SQL-EXPRESSION\n",
+            "\n",
+            "Change the condition of the innermost .if to SQL-EXPRESSION.  If the\n",
+            "innermost .if was false, then begin processing text if SQL-EXPRESSION\n",
+            "is true.  If the prior .if or .elseif at the same level was true,\n",
+            "then do stop processing subsequent statements.\n",
+        ),
+    ),
+    (
+        ".endif",
+        concat!(
+            "USAGE: .endif\n",
+            "\n",
+            "Terminate an .if statement.\n",
         ),
     ),
     (

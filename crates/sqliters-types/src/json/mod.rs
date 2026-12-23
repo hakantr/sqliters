@@ -379,8 +379,17 @@ pub(crate) fn unescape_one_char(z: &[u8], n: u32) -> (u32, u32) {
             if n < 6 {
                 return (JSON_INVALID_CHAR, n);
             }
+            // json.c:3112 (trunk a1b1732): \u escape must be followed by 4 hex digits
+            if !json_is4hex(&z[2..]) {
+                return (JSON_INVALID_CHAR, 6);
+            }
             let v = json_hex_to_int4(&z[2..]);
-            if (v & 0xfc00) == 0xd800 && n >= 12 && zget(z, 6) == b'\\' && zget(z, 7) == b'u' {
+            if (v & 0xfc00) == 0xd800
+                && n >= 12
+                && zget(z, 6) == b'\\'
+                && zget(z, 7) == b'u'
+                && json_is4hex(&z[8..])
+            {
                 let vlo = json_hex_to_int4(&z[8..]);
                 if (vlo & 0xfc00) == 0xdc00 {
                     return (((v & 0x3ff) << 10) + (vlo & 0x3ff) + 0x10000, 12);
@@ -402,6 +411,10 @@ pub(crate) fn unescape_one_char(z: &[u8], n: u32) -> (u32, u32) {
         b'x' => {
             if n < 4 {
                 return (JSON_INVALID_CHAR, n);
+            }
+            // json.c:3156 (trunk 0b2dd11): \x escape must be followed by two hex digits
+            if !json_is2hex(&z[2..]) {
+                return (JSON_INVALID_CHAR, 4);
             }
             ((json_hex_to_int(zget(z, 2)) << 4) | json_hex_to_int(zget(z, 3)), 4)
         }
@@ -2404,7 +2417,8 @@ pub fn translate_blob_to_text(p: &mut JsonParse<'_>, i: u32, out: &mut JsonStrin
                     b'\'' => out.append_char(b'\''),
                     b'v' => out.append_raw_nz(b"\\u000b"),
                     b'x' => {
-                        if sz2 < 4 {
+                        // json.c:2685 (trunk 0b2dd11): reject \x unless followed by two hex digits
+                        if sz2 < 4 || !json_is2hex(&all[zi + 2..zi + 4]) {
                             out.e_err |= JSTRING_MALFORMED;
                             sz2 = 2;
                         } else {
@@ -2930,8 +2944,16 @@ pub fn merge_patch(
     if x != JSONB_OBJECT {
         // Algorithm line 02
         let (n, sz) = p_patch.payload_size(i_patch);
+        // json.c:4653 (trunk a1b1732)
+        if n == 0 {
+            return JSON_MERGE_BADPATCH;
+        }
         let sz_patch = n + sz;
         let (n, sz) = p_target.payload_size(i_target);
+        // json.c:4657 (trunk a1b1732)
+        if n == 0 {
+            return JSON_MERGE_BADTARGET;
+        }
         let sz_target = n + sz;
         let patch_bytes = p_patch.slice(i_patch, sz_patch).to_vec();
         p_target.blob_edit(i_target, sz_target, Some(&patch_bytes), sz_patch);

@@ -155,6 +155,7 @@ pub fn sqlite3_update(
     let mut n_pk: i32 = 0; // Number of components of the PRIMARY KEY
     let mut b_replace = false; // True if REPLACE conflict resolution might happen
     let mut b_finish_seek = true; // The OP_FinishSeek opcode is needed
+    let saved_n_query_loop = p.n_query_loop; // Restored before return (update.c:354, trunk 453b6df)
     let mut reg_row_count = 0; // A count of rows changed
     let mut reg_old = 0; // Content of OLD.* table in triggers
     let mut reg_key = 0; // composite PRIMARY KEY value
@@ -547,9 +548,13 @@ pub fn sqlite3_update(
 
     if upsert.is_null() {
         if n_change_from == 0 && e_one_pass != ONEPASS_MULTI {
+            // update.c:822-829 (trunk 453b6df): preserve Parse.nQueryLoop from the first
+            // loop body so sub-selects coded in the second pass plan accordingly.
+            let n_loop = p.n_query_loop;
             if let Some(w) = w_info.take() {
                 crate::where_::sqlite3_where_end(p, w);
             }
+            p.n_query_loop = n_loop;
         }
 
         if !is_view {
@@ -872,6 +877,7 @@ pub fn sqlite3_update(
     if let Some(saved) = auth_ctx.take() {
         crate::auth::sqlite3_auth_context_pop(p, saved);
     }
+    p.n_query_loop = saved_n_query_loop;
 }
 
 /// `updateVirtualTable(pParse, pSrc, pTab, pChanges, pRowid, aXRef, pWhere, onError)`:
@@ -887,7 +893,9 @@ fn update_virtual_table(
     where_: ExprId,
     on_error: i32,
 ) {
-    let vt = crate::vtab::sqlite3_get_vtable(p, tab).map(|v| v.id).unwrap_or(0);
+    let (vt, module_name) = crate::vtab::sqlite3_get_vtable(p, tab)
+        .map(|v| (v.id, v.module_name.clone()))
+        .unwrap_or_default();
     let n_col = p.tab(tab).n_col() as i32;
     let n_arg = 2 + n_col; // Number of arguments to VUpdate
     let i_csr = p.src(src).a[0].i_cursor; // Cursor used for virtual table scan
@@ -1011,7 +1019,7 @@ fn update_virtual_table(
     }
     crate::vtab::sqlite3_vtab_make_writable(p, tab);
     let name = p.tab(tab).z_name.clone();
-    p.v.add_op4(OP_VUpdate, 0, n_arg, reg_arg, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name })));
+    p.v.add_op4(OP_VUpdate, 0, n_arg, reg_arg, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name, module_name })));
     p.v.change_p5(if on_error == OE_Default { OE_Abort } else { on_error } as u16);
     sqlite3_may_abort(p);
 

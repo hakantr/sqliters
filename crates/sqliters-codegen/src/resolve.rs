@@ -741,7 +741,14 @@ fn lookup_name(p: &mut Parse, z_db: Option<String>, z_tab: Option<String>, right
             if fj_match.nn() {
                 for k in 0..p.l(fj_match).a.len() {
                     let fe = p.l(fj_match).a[k].p_expr;
-                    crate::auth::sqlite3_auth_read(p, fe, i_db, src_list);
+                    // resolve.c:876 (trunk b95bb0a): use each term's own table schema rather
+                    // than the last match's schema so authorization is not skipped for a table
+                    // joined with a subquery/CTE.
+                    let fe_db = {
+                        let t = p.e(fe).y_tab;
+                        if t.nn() { p.tab(t).i_db } else { -1 }
+                    };
+                    crate::auth::sqlite3_auth_read(p, fe, fe_db, src_list);
                 }
             } else if p.e(e).op == TK_COLUMN as u8 || p.e(e).op == TK_TRIGGER as u8 {
                 crate::auth::sqlite3_auth_read(p, e, i_db, src_list);

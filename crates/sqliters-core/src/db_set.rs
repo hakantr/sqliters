@@ -254,20 +254,12 @@ impl DbSlot {
         use sqliters_types::Value;
         let enc = bt.encoding();
         let writable_schema = bt.writable_schema();
-        let skip_triggers = bt.pager().is_readonly();
+        // prepare.c:404 (trunk 5291906): read all rows on read-only DBs too; sqlite3InitCallback
+        // skips only trigger rows whose SQL starts with "CREATE TRIGGER ".
         let raw = crate::schema::scan_table_incremental(bt, 1)?;
         let mut rows = Vec::with_capacity(raw.len());
         for (_, payload) in &raw {
             let cols = sqliters_types::record::decode_record_with_encoding(payload, enc)?;
-            if skip_triggers
-                && match cols.first() {
-                    None | Some(Value::Null) => true,
-                    Some(Value::Text(t)) => t == "trigger",
-                    _ => false,
-                }
-            {
-                continue;
-            }
             // (prepare.c:114 argv[3]==0: corruptSchema(), reported by the load that gates the
             // schema; with PRAGMA writable_schema the row is left out)
             let root_null = cols.get(3).is_none_or(|v| matches!(v, Value::Null));
@@ -517,6 +509,11 @@ pub struct OpenBlobState {
     pub cursor: Option<sqliters_btree::btcursor::BcParked>,
     /// `Incrblob.iOffset`: where the value starts in the payload of the row.
     pub col_offset: usize,
+    /// `c_expire_seq` when the blob was opened (`v->expired == 1` check in `vdbeblob.c:514`,
+    /// trunk 1e167bc).
+    pub compiled_c_expire_seq: u64,
+    /// `c_expire_using_stamp` of the blob's database when opened (`vdbeblob.c:514`).
+    pub compiled_c_expire_using: u64,
 }
 
 impl std::fmt::Debug for DbSlot {
@@ -612,12 +609,18 @@ pub struct DatabaseSet {
     /// COMPOUND_SELECT, VDBE_OP, LIKE_PATTERN_LENGTH, VARIABLE_NUMBER, PARSER_DEPTH and
     /// SCHEMA. The others have their own fields.
     pub(crate) c_limits: [i32; SQLITE_N_LIMIT],
+    /// `db->nVdbeExec`, `db->nPrepare`, `db->mxRecursion`, and `db->aLimit[SQLITE_LIMIT_RECURSION]`
+    /// (trunk 0fe0bc3).
+    pub(crate) recursion: Arc<RecursionState>,
     /// `PRAGMA cell_size_check` (`SQLITE_CellSizeCk` in `sqlite3.flags`), applied to every
     /// database of the connection, including ones opened later.
     cell_size_check: bool,
     /// The boolean `db->flags` pragmas that only C's code generator reads (see
     /// [`DatabaseSet::c_flag`]): bits whose value differs from C's default.
     c_flags_toggled: u64,
+    /// `db->nNoVtabExec`: number of nested `Vdbe::exec` calls running a
+    /// `SQLITE_PREPARE_NO_VTAB` statement (sqliteInt.h:1771, vdbeapi.c:941; trunk f600b79).
+    pub(crate) n_no_vtab_exec: usize,
     /// `PRAGMA case_sensitive_like` (`sqlite3RegisterLikeFunctions`)
     c_case_sensitive_like: bool,
     c_prepare_unloaded: bool,
@@ -643,6 +646,12 @@ pub struct DatabaseSet {
     /// machine that is running then fails with SQLITE_ABORT_ROLLBACK at its next
     /// `OP_OpenRead`.
     c_expire_seq: u64,
+    /// Number of times `sqlite3ExpireRunningStatements` ran on rollback while `nVdbeExec > 1`
+    /// (main.c:1555, vdbeaux.c:5441; trunk ddce6cc): expires only running writers.
+    c_writer_expire_seq: u64,
+    /// `db->pVtabSync != 0` nesting depth (`sqlite3VtabInSync`, trunk ddce6cc): true while
+    /// virtual table `xSync`, `xCommit`, or `xRollback` callbacks are running.
+    vtab_in_sync_depth: usize,
     /// The b-trees (database, root page) an index search is positioned in while a collating
     /// function runs SQL: a nested statement may read them but not write them (U6).
     pub(crate) index_searches: Vec<(usize, u32)>,
@@ -803,8 +812,10 @@ impl DatabaseSet {
             worker_threads_limit: 0,
             sorter_spill: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             c_limits: SQLITE_LIMIT_DEFAULTS,
+            recursion: Arc::new(RecursionState::new()),
             cell_size_check: false,
             c_flags_toggled: 0,
+            n_no_vtab_exec: 0,
             c_case_sensitive_like: false,
             c_prepare_unloaded: false,
             c_cookie_ahead: None,
@@ -816,6 +827,8 @@ impl DatabaseSet {
             c_encoding_fixed: false,
             c_parse_depth: 0,
             c_expire_seq: 0,
+            c_writer_expire_seq: 0,
+            vtab_in_sync_depth: 0,
             index_searches: Vec::new(),
             c_expire_using: [0; 32],
             c_reset_wanted: 0,
@@ -1320,6 +1333,31 @@ impl DatabaseSet {
         self.c_expire_seq
     }
 
+    /// `sqlite3ExpireRunningStatements(db)` (main.c:1555, vdbeaux.c:5441; trunk ddce6cc).
+    pub fn c_expire_running_writers(&mut self) {
+        self.c_writer_expire_seq += 1;
+    }
+
+    pub const fn c_writer_expire_seq(&self) -> u64 {
+        self.c_writer_expire_seq
+    }
+
+    /// `sqlite3VtabInSync(db)` (vdbe.c:4041, vdbeaux.c:3542; trunk ddce6cc).
+    #[inline]
+    pub const fn vtab_in_sync(&self) -> bool {
+        self.vtab_in_sync_depth > 0
+    }
+
+    #[inline]
+    pub fn vtab_in_sync_enter(&mut self) {
+        self.vtab_in_sync_depth += 1;
+    }
+
+    #[inline]
+    pub fn vtab_in_sync_leave(&mut self) {
+        self.vtab_in_sync_depth = self.vtab_in_sync_depth.saturating_sub(1);
+    }
+
     pub(crate) fn c_note_explicit_ddl_rollback(&mut self) {
         self.c_ddl_rollback_expire_seq = Some(self.c_expire_seq);
     }
@@ -1597,13 +1635,23 @@ impl DatabaseSet {
         self.c_clear_all_schemas();
     }
 
-    /// build.c:652–673: clearing schemas alone does not expire active VDBEs.
+    /// build.c:652–696: clearing schemas alone does not expire active VDBEs.
+    /// - trunk 75f3783 (build.c:693): if a virtual table constructor holds the schema lock,
+    ///   record `DB_ResetWanted` (`bPendingSchemaReset`) so the reset is retried later.
+    /// - trunk 416d42e (build.c:696): defer `xDisconnect` (`unlock_pending = true`) while a
+    ///   statement may be active; `unlock_and_reap_vtabs` runs it at the next prepare/close.
     pub fn c_clear_all_schemas(&mut self) {
         self.c_cookie_ahead = None;
-        for slot in &mut self.slots {
-            slot.c_clear_schema();
+        if self.vtab_registry.is_constructing() {
+            for i in 0..self.slots.len() {
+                self.c_note_reset_wanted(i);
+            }
+        } else {
+            for slot in &mut self.slots {
+                slot.c_clear_schema();
+            }
         }
-        self.vtab_registry.retire_schemas(None);
+        self.vtab_registry.retire_schemas_with_defer(None, true);
     }
 
     /// `sqlite3SchemaClear` of database `i_db` and of temp (`sqlite3ResetOneSchema`, and
@@ -1687,6 +1735,14 @@ impl DatabaseSet {
             btree.reset_schema_cache_initialization();
             btree.init_schema_cache_size();
             self.temp_schema_cache_size = btree.schema_cache_size();
+        }
+        // prepare.c:277-281: sqlite3InitOne(db, 1) marks the empty TEMP schema
+        // DB_SchemaLoaded when pBt==0 (or a fresh empty TEMP Btree was just opened
+        // before sqlite3ReadSchema, e.g. PRAGMA temp.* or sqlite3OpenTempDatabase).
+        if !temp.schema.loaded
+            && temp.btree.as_ref().is_none_or(|bt| bt.pager().page_count() == 0)
+        {
+            temp.schema.loaded = true;
         }
         let rev = self.c_flags_toggled & 0x1000 != 0;
         // sqlite3InitOne(iDb==0): a main database in file format 4 or later clears
@@ -2039,6 +2095,12 @@ impl DatabaseSet {
             let mut bt = bt;
             bt.pager_mut().set_reset_database(self.reset_database);
             self.slots[1].btree = Some(bt);
+            // prepare.c:277-281, build.c:5482-5509: if sqlite3InitOne(db, 1) already
+            // set DB_SchemaLoaded while pBt==0, opening the fresh empty TEMP Btree
+            // keeps the empty TEMP schema loaded.
+            if self.slots[1].c_loaded {
+                self.slots[1].schema.loaded = true;
+            }
             self.apply_subj_in_memory();
         }
         Ok(&mut self.slots[1])
@@ -3060,18 +3122,126 @@ fn c_stat_names(slot: &DbSlot) -> std::collections::HashSet<String> {
 }
 
 /// `SQLITE_N_LIMIT`
-pub(crate) const SQLITE_N_LIMIT: usize = 16;
+pub(crate) const SQLITE_N_LIMIT: usize = 17;
 /// The default `db->aLimit[]` of the reference build (`aHardLimit[]` of main.c, with
 /// SQLITE_DEFAULT_WORKER_THREADS 0).
 pub(crate) const SQLITE_LIMIT_DEFAULTS: [i32; SQLITE_N_LIMIT] = [
     1_000_000_000, 1_000_000_000, 2000, 1000, 500, 250_000_000, 1000, 10, 50_000, 32_766, 1000, 0,
-    2500, 10_000_000, 65_000, 50_000,
+    2500, 10_000_000, 65_000, 50_000, 1000,
 ];
 /// `aHardLimit[]` of main.c.
 pub(crate) const SQLITE_LIMIT_HARD: [i32; SQLITE_N_LIMIT] = [
     1_000_000_000, 1_000_000_000, 2000, 1000, 500, 250_000_000, 1000, 10, 50_000, 32_766, 1000, 8,
-    2500, 10_000_000, 65_000, 50_000,
+    2500, 10_000_000, 65_000, 50_000, 1000,
 ];
+
+/// `db->nVdbeExec`, `db->nPrepare`, `db->mxRecursion`, and `db->aLimit[SQLITE_LIMIT_RECURSION]`
+/// (sqliteInt.h, prepare.c:907-937, vdbe.c:9436-9451, main.c:3121-3130, status.c:408-419; trunk 0fe0bc3).
+///
+/// Stored behind `Arc` on both [`DatabaseSet`] and `ConnectionShared` so `sqlite3_limit` and
+/// `sqlite3_db_status` for recursion can be called reentrantly from inside SQL UDFs without
+/// re-entering the connection lock.
+#[derive(Debug)]
+pub(crate) struct RecursionState {
+    n_vdbe_exec: AtomicI32,
+    n_prepare: AtomicI32,
+    mx_recursion: AtomicI32,
+    limit: AtomicI32,
+}
+
+impl RecursionState {
+    pub(crate) fn new() -> Self {
+        Self {
+            n_vdbe_exec: AtomicI32::new(0),
+            n_prepare: AtomicI32::new(0),
+            mx_recursion: AtomicI32::new(0),
+            limit: AtomicI32::new(sqliters_codegen::consts::SQLITE_MAX_RECURSION),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn depth(&self) -> i32 {
+        self.n_vdbe_exec.load(Ordering::Relaxed) + self.n_prepare.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn n_vdbe_exec(&self) -> i32 {
+        self.n_vdbe_exec.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn limit(&self) -> i32 {
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    /// `sqlite3LockAndPrepare()` recursion check (prepare.c:907-922).
+    pub(crate) fn enter_prepare(&self) -> Result<()> {
+        let n_prep = self.n_prepare.fetch_add(1, Ordering::Relaxed) + 1;
+        let depth = self.n_vdbe_exec.load(Ordering::Relaxed) + n_prep;
+        if depth > self.mx_recursion.load(Ordering::Relaxed) {
+            if depth > self.limit.load(Ordering::Relaxed) {
+                self.n_prepare.fetch_sub(1, Ordering::Relaxed);
+                return Err(SqliteError::new(ErrorCode::Error, "recursion limit exceeded"));
+            }
+            self.mx_recursion.store(depth, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn leave_prepare(&self) {
+        self.n_prepare.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn enter_vdbe_exec(&self) {
+        self.n_vdbe_exec.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn leave_vdbe_exec(&self) {
+        self.n_vdbe_exec.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// `OP_Init` recursion check (vdbe.c:9436-9451).
+    pub(crate) fn check_exec_init(&self) -> Result<()> {
+        let depth = self.depth();
+        if depth > self.mx_recursion.load(Ordering::Relaxed) {
+            if depth > self.limit.load(Ordering::Relaxed) {
+                return Err(SqliteError::new(ErrorCode::Error, "recursion limit exceeded"));
+            }
+            self.mx_recursion.store(depth, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// `sqlite3_limit(db, SQLITE_LIMIT_RECURSION, new_limit)` (main.c:3114-3131).
+    pub(crate) fn get_or_set_limit(&self, new_limit: i32) -> i32 {
+        let old = self.limit.load(Ordering::Relaxed);
+        if new_limit >= 0 {
+            let mut v = new_limit.min(sqliters_codegen::consts::SQLITE_MAX_RECURSION);
+            let cur = self.depth();
+            if v < cur {
+                v = cur;
+            }
+            if self.mx_recursion.load(Ordering::Relaxed) > v {
+                self.mx_recursion.store(v, Ordering::Relaxed);
+            }
+            self.limit.store(v, Ordering::Relaxed);
+        }
+        old
+    }
+
+    /// `sqlite3_db_status64(db, SQLITE_DBSTATUS_RECURSION, ...)` (status.c:408-419).
+    pub(crate) fn db_status(&self, reset: bool) -> (i64, i64) {
+        let cur = self.depth();
+        let hi = self.mx_recursion.load(Ordering::Relaxed);
+        if reset {
+            self.mx_recursion.store(cur, Ordering::Relaxed);
+        }
+        (i64::from(cur), i64::from(hi))
+    }
+}
 
 /// The connection state `sqlite3RunVacuum` (vacuum.c) overrides while it runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

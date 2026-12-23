@@ -184,7 +184,9 @@ pub fn sqlite3_vtab_begin_parse(
     module_name: &Token,
     if_not_exists: bool,
 ) {
-    crate::build_tab::sqlite3_start_table(p, name1, name2, false, false, true, if_not_exists);
+    // vtab.c:402 (trunk 66d1cb3): pass module_name to sqlite3_start_table so SQLITE_CREATE_VTABLE
+    // authorization is checked there (SQLITE_IGNORE becomes a silent no-op).
+    crate::build_tab::sqlite3_start_table(p, name1, name2, false, false, Some(module_name), if_not_exists);
     let tab = p.p_new_table;
     if tab.is_null() {
         return;
@@ -199,23 +201,6 @@ pub fn sqlite3_vtab_begin_parse(
     // pParse->sNameToken.n = &pModuleName->z[pModuleName->n] - pParse->sNameToken.z
     if p.s_name_token.z != Token::NO_Z && module_name.z != Token::NO_Z {
         p.s_name_token.n = module_name.z + module_name.n - p.s_name_token.z;
-    }
-    // "Creating a virtual table invokes the authorization callback twice. The first
-    // invocation, to obtain permission to INSERT a row into the sqlite_schema table, has
-    // already been made by sqlite3StartTable(). The second call, to obtain permission to
-    // create the table, is made now." (the result is not looked at: an error ends the parse)
-    if !p.tab(tab).vtab_args.is_empty() {
-        let i_db = p.tab(tab).i_db;
-        let z_name = p.tab(tab).z_name.clone();
-        let z_mod = p.tab(tab).vtab_args[0].clone();
-        let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
-        crate::auth::sqlite3_auth_check(
-            p,
-            crate::auth::SQLITE_CREATE_VTABLE,
-            Some(&z_name),
-            z_mod.as_deref(),
-            Some(&z_db),
-        );
     }
 }
 
@@ -289,6 +274,13 @@ pub fn sqlite3_vtab_finish_parse(p: &mut Parse, _end: Option<&Token>) {
         sqlite3_mark_all_shadow_tables_of(p, tab);
         let i_db = p.tab(tab).i_db as usize;
         let key = p.tab(tab).z_name.to_ascii_lowercase();
+        // hash.c:266, vtab.c:510 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on tblHash.
+        if !p.a_schema[i_db].tbl_hash.contains_key(&key)
+            && p.a_schema[i_db].tbl_hash.len() >= sqliters_types::mx_hash() as usize
+        {
+            p.oom_fault();
+            return;
+        }
         p.a_schema[i_db].tbl_hash.insert(key, tab);
         let zn = p.tab(tab).z_name.clone();
         p.a_schema[i_db].tbl_order.insert(&zn, tab);

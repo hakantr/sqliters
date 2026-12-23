@@ -393,6 +393,14 @@ pub trait VdbeHost {
     fn c_expire_stamp(&self, _btree_mask: u32) -> Option<u64> {
         None
     }
+    /// `sqlite3ExpireRunningStatements` stamp for write statements (main.c:1555; trunk ddce6cc).
+    fn c_writer_expire_stamp(&self) -> Option<u64> {
+        None
+    }
+    /// `sqlite3VtabInSync(db)` (vdbe.c:4041; trunk ddce6cc).
+    fn vtab_in_sync(&self) -> bool {
+        false
+    }
     /// `db->xUpdateCallback!=0`
     fn has_update_hook(&self) -> bool {
         false
@@ -458,6 +466,12 @@ pub trait VdbeHost {
     fn vtab_next(&mut self, _vt: &P4Vtab, _cur: &mut dyn sqliters_types::VirtualCursor) -> Result<()> {
         Err(internal("virtual tables are not reachable from this statement"))
     }
+    /// `pModule->xEof(pVCur)`
+    fn vtab_eof(&mut self, _vt: &P4Vtab, cur: &mut dyn sqliters_types::VirtualCursor) -> bool {
+        cur.eof()
+    }
+    /// `pModule->xClose(pVCur)`
+    fn vtab_close(&mut self, _vt: &P4Vtab, _cur: &mut dyn sqliters_types::VirtualCursor) {}
     /// The module's `xColumn` returns without a result for column `i_col` when
     /// `sqlite3_vtab_nochange()` is true (fts5: a column that is not hidden; geopoly: column
     /// 0): the register keeps `MEM_Null|MEM_Zero`. Other modules (rtree) ignore the flag.
@@ -504,6 +518,22 @@ pub trait VdbeHost {
     }
     fn corrupt_rdonly(&self) -> bool {
         false
+    }
+    /// `db->nNoVtabExec++` (vdbeapi.c:941; trunk f600b79)
+    fn enter_no_vtab_exec(&mut self) {}
+    /// `db->nNoVtabExec--` (vdbeapi.c:945; trunk f600b79)
+    fn leave_no_vtab_exec(&mut self) {}
+    /// `db->nNoVtabExec > 0` (vdbe.c:8656, 8732; trunk f600b79)
+    fn no_vtab_exec(&self) -> bool {
+        false
+    }
+    /// `db->nVdbeExec++` (vdbeapi.c:940; trunk 0fe0bc3)
+    fn enter_vdbe_exec(&mut self) {}
+    /// `db->nVdbeExec--` (vdbeapi.c:946; trunk 0fe0bc3)
+    fn leave_vdbe_exec(&mut self) {}
+    /// `OP_Init` recursion limit check (`vdbe.c:9436-9451`; trunk 0fe0bc3)
+    fn check_recursion_init(&mut self) -> Result<()> {
+        Ok(())
     }
     // --- `OP_AutoCommit`, `OP_Savepoint`: the transaction state of the connection ---
     /// `db->autoCommit`
@@ -633,6 +663,11 @@ pub trait VdbeHost {
     /// `OP_Transaction`'s cookie check failed: "if( db->aDb[pOp->p1].pSchema->schema_cookie!=iMeta ){
     /// sqlite3ResetOneSchema(db, pOp->p1); }" (vdbe.c, before `p->expired = 1; rc = SQLITE_SCHEMA`).
     fn schema_mismatch(&mut self, _i_db: usize, _i_meta: u32) {}
+    /// `OP_Transaction` (vdbe.c:4427): opens the statement savepoint on virtual tables after the
+    /// schema cookie check succeeds.
+    fn open_vtab_stmt_savepoint(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// `OP_JournalMode` with `p3 == -1` (`PAGER_JOURNALMODE_QUERY`): current journal mode name.
     fn journal_mode_name(&mut self, _i_db: usize) -> &'static str {
         "delete"
@@ -915,7 +950,7 @@ impl WinCtx {
                 };
                 // sqlite3_value_numeric_type(apArg[1]): a TEXT argument gets numeric affinity in place
                 if a1.value_type() == 3 {
-                    a1.apply_numeric_affinity(false);
+                    a1.apply_numeric_affinity(0);
                 }
                 let i_val = match a1.value_type() {
                     1 => a1.int_value(),
@@ -1148,6 +1183,8 @@ pub struct Vdbe {
     /// that code: `sqlite3_step` treats both alike once `p->rc` is SQLITE_SCHEMA, the Rust
     /// caller needs the origin only to know that the schema was reset by the opcode.
     schema_mismatch: bool,
+    /// Whether `open_vtab_stmt_savepoint` has run for this execution (`p->iStatement != 0`).
+    vtab_stmt_sp_opened: bool,
     /// Scratch buffers
     scratch: Vec<u8>,
     u_temp: Vec<u32>,
@@ -1167,6 +1204,10 @@ pub struct Vdbe {
     /// `rewind` ran: the first `exec` records the host's expiry stamp in `expire_stamp`.
     expire_stamp_unset: bool,
     expire_stamp: u64,
+    writer_expire_stamp: u64,
+    /// `Vdbe.enc` (`vdbeInt.h:522`, `vdbeapi.c:896`, trunk `4d0c238`): text encoding captured
+    /// when the statement starts running (`VDBE_RUN_STATE`).
+    pub enc: TextEncoding,
     /// Executed instructions (`nVmStep`)
     pub n_vm_step: u64,
     /// `nVmStep`, `nProgressLimit` and `db->nProgressOps` of the running `sqlite3VdbeExec` call
@@ -2838,6 +2879,68 @@ fn index_moveto<H: VdbeHost>(
     res
 }
 
+/// `sqlite3BtreeTransferRow(pDest, pSrc, iKey)` (btree.c:9814-9899): the payload of the row
+/// `src` is on goes to `rec` and, when it does not stay on one page of the destination, to the
+/// cell and the overflow pages of the destination. The source's reads and the destination's
+/// page allocations alternate as in C.
+#[allow(clippy::too_many_arguments)]
+fn transfer_row<H: VdbeHost>(
+    host: &mut H,
+    ephem: &mut [Option<EphemBt>],
+    src_at: (Option<usize>, i8),
+    dst_at: (Option<usize>, i8),
+    src: &mut BtCursor,
+    dest_is_table: bool,
+    key: i64,
+    rec: &mut Vec<u8>,
+) -> Result<()> {
+    rec.clear();
+    let mut st = btree_in(ephem, host, src_at.0, src_at.1)?.bc_transfer_src_begin(src)?;
+    let mut td = btree_in(ephem, host, dst_at.0, dst_at.1)?.bc_transfer_dest_begin(
+        dest_is_table,
+        key,
+        st.n_payload,
+        st.n_local,
+    )?;
+    let mut res: Result<()> = Ok(());
+    let mut chunk = Vec::new();
+    if let Some(td) = td.as_mut() {
+        loop {
+            chunk.clear();
+            chunk.resize(td.chunk_len(), 0);
+            let step = btree_in(ephem, host, src_at.0, src_at.1)
+                .and_then(|bt| bt.bc_transfer_src_read(&mut st, &mut chunk));
+            if let Err(e) = step {
+                res = Err(e);
+                break;
+            }
+            rec.extend_from_slice(&chunk);
+            match btree_in(ephem, host, dst_at.0, dst_at.1).and_then(|bt| bt.bc_transfer_dest_store(td, &chunk)) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+    } else {
+        // "memcpy(aOut, aIn, nIn)": the payload stays on the page
+        rec.resize(st.n_payload as usize, 0);
+        res = btree_in(ephem, host, src_at.0, src_at.1).and_then(|bt| bt.bc_transfer_src_read(&mut st, rec));
+    }
+    // releasePage(pPageOut); sqlite3PagerUnref(pPageIn);
+    if let Some(td) = td {
+        if let Ok(bt) = btree_in(ephem, host, dst_at.0, dst_at.1) {
+            bt.bc_transfer_dest_finish(td, res.is_ok());
+        }
+    }
+    if let Ok(bt) = btree_in(ephem, host, src_at.0, src_at.1) {
+        bt.bc_transfer_src_finish(&mut st);
+    }
+    res
+}
+
 /// `vdbeIsMatchingIndexKey(pCur, bInt, mask, p, &res)`: `Ok(res)`, 0 for a match.
 fn vdbe_is_matching_index_key<H: VdbeHost>(
     host: &mut H,
@@ -3127,6 +3230,7 @@ impl Vdbe {
             rt_ready: false,
             sort_callback_error,
             schema_mismatch: false,
+            vtab_stmt_sp_opened: false,
             scratch: Vec::new(),
             u_temp: Vec::new(),
             min_write_file_format: mwf,
@@ -3136,6 +3240,8 @@ impl Vdbe {
             expire_seq: 0,
             expire_stamp_unset: true,
             expire_stamp: 0,
+            writer_expire_stamp: 0,
+            enc: TextEncoding::Utf8,
             n_vm_step: 0,
             call_steps: 0,
             n_change: 0,
@@ -3377,6 +3483,9 @@ impl Vdbe {
 
     /// `sqlite3VdbeFreeCursorNN(p, pCx)`
     fn free_cursor_nn<H: VdbeHost>(&mut self, host: &mut H, mut pc: Box<VdbeCursor>) {
+        if let Some(mut vc) = pc.vcur.take() {
+            host.vtab_close(&vc.vt, vc.cur.as_mut());
+        }
         if pc.e_cur_type == CURTYPE_BTREE {
             if let Some(id) = pc.parked.take()
                 && let Some(bt) = host.btree(pc.i_db as usize)
@@ -3713,6 +3822,7 @@ impl Vdbe {
         self.expired = false;
         self.expired_on_reset = false;
         self.expire_stamp_unset = true;
+        self.vtab_stmt_sp_opened = false;
         self.n_change = 0;
         // sqlite3VdbeRewind: "p->nFkConstraint = 0"
         self.n_fk_constraint = 0;
@@ -3813,10 +3923,19 @@ impl Vdbe {
         if let Some(stamp) = host.c_expire_stamp(self.prog.btree_mask) {
             self.expire_stamp = stamp;
         }
+        if let Some(stamp) = host.c_writer_expire_stamp() {
+            self.writer_expire_stamp = stamp;
+        }
     }
 
     fn is_expired<H: VdbeHost>(&mut self, host: &H) -> bool {
         if !self.expired && host.c_expire_stamp(self.prog.btree_mask).is_some_and(|stamp| stamp != self.expire_stamp) {
+            self.expired = true;
+        }
+        if !self.expired
+            && !self.prog.read_only
+            && host.c_writer_expire_stamp().is_some_and(|stamp| stamp != self.writer_expire_stamp)
+        {
             self.expired = true;
         }
         self.expired
@@ -3850,8 +3969,13 @@ impl Vdbe {
         if self.expire_stamp_unset {
             // the statement starts: expiries of the connection from now on expire it
             self.expire_stamp_unset = false;
+            // vdbeapi.c:896 (trunk 4d0c238): p->enc = ENC(db) when the statement starts
+            self.enc = host.text_encoding();
             if let Some(stamp) = host.c_expire_stamp(self.prog.btree_mask) {
                 self.expire_stamp = stamp;
+            }
+            if let Some(stamp) = host.c_writer_expire_stamp() {
+                self.writer_expire_stamp = stamp;
             }
         }
         self.not_halted = false;
@@ -3870,7 +3994,18 @@ impl Vdbe {
         } else {
             u64::MAX
         };
+        // vdbeapi.c:939-946 (trunk 0fe0bc3, f600b79): track active VdbeExec and NO_VTAB depth.
+        const SQLITE_PREPARE_NO_VTAB: u8 = 0x04;
+        let no_vtab = (self.prog.prep_flags & SQLITE_PREPARE_NO_VTAB) != 0;
+        host.enter_vdbe_exec();
+        if no_vtab {
+            host.enter_no_vtab_exec();
+        }
         let mut r = self.exec_inner(host);
+        if no_vtab {
+            host.leave_no_vtab_exec();
+        }
+        host.leave_vdbe_exec();
         // no_mem: "sqlite3OomFault(db); sqlite3VdbeError(p, "out of memory"); rc = SQLITE_NOMEM_BKPT;"
         // (vdbe.c:9716; also `sqlite3_result_error_nomem`, vdbeapi.c:736: every NOMEM of the
         // statement's own allocations)
@@ -3933,6 +4068,8 @@ impl Vdbe {
         let mut i_compare: i32 = 0;
         let mut col_cache_ctr: u32 = 0;
         let limit_length = host.limit_length();
+        // vdbe.c:925 (trunk 4d0c238): u8 encoding = p->enc;
+        let stmt_enc = self.enc;
         #[cfg(sqliters_dtrace)]
         let mut tr_prev: Option<usize> = None;
 
@@ -4227,7 +4364,7 @@ impl Vdbe {
                     }
                     let limit_literal = false;
                     let is_blob = op.p3 > 0 && self.a_mem[op.p3 as usize].i == i64::from(op.p5);
-                    let encoding = host.text_encoding();
+                    let encoding = stmt_enc;
                     let m = &mut self.a_mem[op.p2 as usize];
                     m.z.clear();
                     if !rewritten && op.opcode == OP_String8 && encoding != sqliters_types::TextEncoding::Utf8 {
@@ -4271,7 +4408,7 @@ impl Vdbe {
                 }
 
                 OP_Blob => {
-                    let encoding = host.text_encoding() as u8;
+                    let encoding = stmt_enc as u8;
                     let m = &mut self.a_mem[op.p2 as usize];
                     match &op.p4 {
                         P4::Dynamic(z) => {
@@ -4291,7 +4428,7 @@ impl Vdbe {
                             m.expand_blob();
                         }
                     }
-                    m.enc = host.text_encoding() as u8;
+                    m.enc = encoding;
                     crate::functions::note_max_blobsize(&self.a_mem[op.p2 as usize]);
                 }
 
@@ -4375,7 +4512,7 @@ impl Vdbe {
                 OP_Concat => {
                     let (p1, p2, p3) = (op.p1 as usize, op.p2 as usize, op.p3 as usize);
                     let flags1 = self.a_mem[p1].flags;
-                    let encoding = host.text_encoding();
+                    let encoding = stmt_enc;
                     if (flags1 | self.a_mem[p2].flags) & MEM_NULL != 0 {
                         self.a_mem[p3].set_null();
                     } else {
@@ -4595,7 +4732,7 @@ impl Vdbe {
                 OP_Cast => {
                     let m = &mut self.a_mem[op.p1 as usize];
                     m.expand_blob();
-                    m.cast_with_encoding(op.p2 as u8, host.text_encoding() as u8);
+                    m.cast_with_encoding(op.p2 as u8, stmt_enc as u8);
                     crate::functions::note_max_blobsize(&self.a_mem[op.p1 as usize]);
                 }
 
@@ -4664,11 +4801,11 @@ impl Vdbe {
                         if affinity >= SQLITE_AFF_NUMERIC {
                             if (flags1 | flags3) & MEM_STR != 0 {
                                 if flags1 & (MEM_INT | MEM_INT_REAL | MEM_REAL | MEM_STR) == MEM_STR {
-                                    self.a_mem[p1].apply_numeric_affinity(false);
+                                    self.a_mem[p1].apply_numeric_affinity(0);
                                     flags3 = self.a_mem[p3].flags;
                                 }
                                 if flags3 & (MEM_INT | MEM_INT_REAL | MEM_REAL | MEM_STR) == MEM_STR {
-                                    self.a_mem[p3].apply_numeric_affinity(false);
+                                    self.a_mem[p3].apply_numeric_affinity(0);
                                 }
                             }
                         } else if affinity == SQLITE_AFF_TEXT && (flags1 | flags3) & MEM_STR != 0 {
@@ -4885,7 +5022,7 @@ impl Vdbe {
                         self.a_mem[budget].set_int64(errors_left - (report.messages.len() as i64 - 1));
                         let message = report.messages.join("\n");
                         self.a_mem[budget + 1].set_str(message.as_bytes());
-                        self.a_mem[budget + 1].change_encoding(host.text_encoding() as u8);
+                        self.a_mem[budget + 1].change_encoding(stmt_enc as u8);
                     }
                     check_int!();
                     crate::functions::note_max_blobsize(&self.a_mem[(op.p1 + 1) as usize]);
@@ -4973,7 +5110,7 @@ impl Vdbe {
                     let mut ci = op.p1 as usize;
                     let mut p2 = op.p2 as u32;
                     let p3 = op.p3 as usize;
-                    let encoding = host.text_encoding() as u8;
+                    let encoding = stmt_enc as u8;
                     'col: loop {
                         // op_column_restart:
                         let pc_ = csr!(ci);
@@ -5141,6 +5278,8 @@ impl Vdbe {
                                 if len as i64 > i64::from(limit_length) {
                                     return Err(too_big());
                                 }
+                                // vdbe.c:3370-3385 (trunk fcd110a): allocate len+3 so odd-length
+                                // UTF-16 text from a malformed db has a 16-bit NUL at even offset.
                                 dest.z.clear();
                                 dest.z.extend_from_slice(&pc_.a_row[off..off + len]);
                                 dest.enc = encoding;
@@ -5374,7 +5513,7 @@ impl Vdbe {
                     }
                     // C cells reaching record serialization carry database encoding.
                     for cell in &mut self.a_mem[d0..d0 + n_field] {
-                        cell.change_encoding(host.text_encoding() as u8);
+                        cell.change_encoding(stmt_enc as u8);
                     }
                     // Loop through the elements that will make up the record to figure out
                     // how much space is required for the new record.
@@ -5538,9 +5677,22 @@ impl Vdbe {
                         self.schema_mismatch = true;
                         return Err(SqliteError::new(ErrorCode::Schema, "database schema has changed"));
                     }
+                    // vdbe.c:4427: open virtual table statement savepoint AFTER schema cookie check.
+                    if op.p2 != 0 && self.prog.uses_stmt_journal && !self.vtab_stmt_sp_opened {
+                        self.vtab_stmt_sp_opened = true;
+                        host.open_vtab_stmt_savepoint()?;
+                    }
                 }
 
                 OP_Savepoint => {
+                    // vdbe.c:4041 (trunk ddce6cc): a virtual table xSync, xCommit, or xRollback
+                    // method may not start or end a savepoint, since the transaction is ending.
+                    if host.vtab_in_sync() {
+                        return Err(SqliteError::new(
+                            ErrorCode::Locked,
+                            "cannot use savepoints while a virtual table transaction is ending",
+                        ));
+                    }
                     let p1 = op.p1;
                     let z_name = p4_text(&op.p4).map(|z| String::from_utf8_lossy(z).into_owned()).unwrap_or_default();
                     if p1 == SAVEPOINT_BEGIN {
@@ -5899,7 +6051,7 @@ impl Vdbe {
                     };
                     let out = &mut self.a_mem[op.p2 as usize];
                     out.set_str(mode.as_bytes());
-                    out.change_encoding(host.text_encoding() as u8);
+                    out.change_encoding(stmt_enc as u8);
                 }
 
                 OP_ReopenIdx | OP_OpenRead | OP_OpenWrite => {
@@ -6025,7 +6177,10 @@ impl Vdbe {
                                 let root = bt.create_index()?;
                                 (root, false, key_sort_orders(k))
                             }
-                            None => (bt.create_table()?, true, Vec::new()),
+                            // vdbe.c OP_OpenEphemeral: "If a transient table is required, just use
+                            // the automatically created table with root-page 1 (an
+                            // BLOB_INTKEY table)": pCx->pgnoRoot = SCHEMA_ROOT.
+                            None => (1, true, Vec::new()),
                         };
                         let cur = bt.bc_cursor(root, true, key_info.is_some())?;
                         let x = match self.ephem.iter().position(Option::is_none) {
@@ -6125,7 +6280,7 @@ impl Vdbe {
                         let in3 = &mut self.a_mem[op.p3 as usize];
                         let flags3 = in3.flags;
                         if flags3 & (MEM_INT | MEM_REAL | MEM_INT_REAL | MEM_STR) == MEM_STR {
-                            in3.apply_numeric_affinity(false);
+                            in3.apply_numeric_affinity(0);
                         }
                         let i_key = in3.int_value(); // Get the integer key value
                         let new_type = in3.flags; // Record the type after applying numeric affinity
@@ -6363,7 +6518,7 @@ impl Vdbe {
                         // prepared statement.
                         let mut x = in3.clone();
                         if x.flags & MEM_STR != 0 {
-                            x.apply_numeric_affinity(true);
+                            x.apply_numeric_affinity(INTAFF_FROMTEXT);
                         }
                         if x.flags & MEM_INT != 0 {
                             i_key = x.i;
@@ -6491,7 +6646,7 @@ impl Vdbe {
                             let i_db = c.i_db as usize;
                             let n_field = c.n_field;
                             let pu = self.make_preupdate(PREUPDATE_INSERT, t, n_key, op.p2 as usize, -1, n_field, Vec::new())
-                                .with_encoding(host.text_encoding());
+                                .with_encoding(stmt_enc);
                             host.preupdate_hook(i_db, &t.name, &pu)?;
                         }
                         if !host.has_update_hook() || t.no_cols {
@@ -6548,23 +6703,44 @@ impl Vdbe {
                 }
 
                 OP_RowCell => {
-                    // rc = sqlite3BtreeTransferRow(pDest->uc.pCursor, pSrc->uc.pCursor, iKey): the
-                    // payload of the source cell (local part and overflow chain). The cell of the
-                    // destination is built by the OP_Insert / OP_IdxInsert with OPFLAG_PREFORMAT
-                    // that follows; its overflow pages are allocated as sqlite3BtreeTransferRow
-                    // allocates them (`nearby` 0), before that insert changes any page.
+                    // rc = sqlite3BtreeTransferRow(pDest->uc.pCursor, pSrc->uc.pCursor, iKey):
+                    // the cell of the destination is built here, its overflow pages allocated
+                    // between the reads of the source's; the OP_Insert / OP_IdxInsert with
+                    // OPFLAG_PREFORMAT that follows stores it.
+                    let key = if op.p3 != 0 { self.a_mem[op.p3 as usize].i } else { 0 };
+                    let dest_is_table = csr!(op.p1).is_table;
+                    let (dst_btx, dst_db) = {
+                        let d = csr!(op.p1);
+                        (d.btx, d.i_db)
+                    };
                     let src = csr!(op.p2);
-                    let bt = btree_of!(src);
                     if !src.cur.is_valid() {
                         return Err(corrupt());
                     }
-                    let n = bt.bc_payload_size(&mut src.cur)? as usize;
-                    self.preformat_cell.clear();
-                    self.preformat_cell.resize(n, 0);
-                    bt.bc_transfer_payload(&mut src.cur, &mut self.preformat_cell)?;
+                    let (src_btx, src_db) = (src.btx, src.i_db);
+                    let mut rec = std::mem::take(&mut self.preformat_cell);
+                    let res = transfer_row(
+                        host,
+                        &mut self.ephem,
+                        (src_btx, src_db),
+                        (dst_btx, dst_db),
+                        &mut src.cur,
+                        dest_is_table,
+                        key,
+                        &mut rec,
+                    );
+                    self.preformat_cell = rec;
+                    res?;
                 }
 
                 OP_VOpen => {
+                    // vdbe.c:8732 (trunk f600b79)
+                    if host.no_vtab_exec() {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            "unsafe use of a virtual table",
+                        ));
+                    }
                     let P4::Vtab(vt) = &op.p4 else {
                         return Err(internal("OP_VOpen without P4_VTAB"));
                     };
@@ -6665,7 +6841,7 @@ impl Vdbe {
                     }
                     vc.cur.set_arg_pointers(&pointers);
                     host.vtab_filter_in(&vc.vt, vc.cur.as_mut(), i_query, idx_str.as_deref(), &args, &in_lists)?;
-                    let res = vc.cur.eof();
+                    let res = host.vtab_eof(&vc.vt, vc.cur.as_mut());
                     c.null_row = false;
                     if res {
                         jump!(op.p2);
@@ -6722,12 +6898,19 @@ impl Vdbe {
                         return Err(internal("OP_VNext on a cursor that is not a virtual-table cursor"));
                     };
                     host.vtab_next(&vc.vt, vc.cur.as_mut())?;
-                    if !vc.cur.eof() {
+                    if !host.vtab_eof(&vc.vt, vc.cur.as_mut()) {
                         jump!(op.p2);
                     }
                 }
 
                 OP_VBegin => {
+                    // vdbe.c:8656 (trunk f600b79)
+                    if host.no_vtab_exec() {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            "unsafe use of a virtual table",
+                        ));
+                    }
                     // rc = sqlite3VtabBegin(db, pVTab); sqlite3VtabImportErrmsg(p, pVTab->pVtab)
                     // (sqlite3VtabBegin(db, 0) - CREATE VIRTUAL TABLE - is SQLITE_OK unless a
                     // module's xSync runs, which no statement of this connection can do here)
@@ -6817,7 +7000,7 @@ impl Vdbe {
                             n_field,
                             rec,
                         )
-                        .with_encoding(host.text_encoding());
+                        .with_encoding(stmt_enc);
                         host.preupdate_hook(i_db, &t.name, &pu)?;
                     }
                     if op.p2 as u16 & OPFLAG_ISNOOP != 0 {
@@ -7487,10 +7670,10 @@ impl Vdbe {
                         self.a_mem[reg].set_flags(MEM_AGG);
                         // sqlite3_aggregate_context(): "sqlite3VdbeMemClearAndResize(pMem, nByte)"
                         // (at least 32 bytes: sqlite3VdbeMemGrow); the sizes of the built-in
-                        // contexts: CountCtx 8, SumCtx 40, a Mem for min()/max().
+                        // contexts: CountCtx 8, SumCtx 48, a Mem for min()/max().
                         let n_byte = match &self.a_agg[reg] {
                             Some(AggCtx::MinMax { .. }) => 56,
-                            Some(AggCtx::Host(_)) if matches!(func.name.to_ascii_lowercase().as_str(), "sum" | "total" | "avg") => 40,
+                            Some(AggCtx::Host(_)) if matches!(func.name.to_ascii_lowercase().as_str(), "sum" | "total" | "avg") => 48,
                             _ => 32,
                         };
                         let m = &mut self.a_mem[reg];
@@ -7580,7 +7763,7 @@ impl Vdbe {
                         None => Mem::null(),
                     };
                     // OP_AggFinal and OP_AggValue expose text in the database encoding.
-                    rv.change_encoding(host.text_encoding() as u8);
+                    rv.change_encoding(stmt_enc as u8);
                     if rv.too_big(limit_length) {
                         return Err(too_big());
                     }
@@ -7664,7 +7847,7 @@ impl Vdbe {
                         out = m;
                     } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
                         && let Some(value) = crate::func_c::eval_text_register(
-                            &func.name, &self.a_mem[p2..p2 + argc], host.text_encoding(), limit_length,
+                            &func.name, &self.a_mem[p2..p2 + argc], stmt_enc, limit_length,
                         )
                     {
                         out = value.map_err(|e| vdbe_error_s(e, limit_length))?;
@@ -7686,7 +7869,7 @@ impl Vdbe {
                     // vdbeapi.c:sqlite3_result_text/value stores text in pCtx->enc; OP_Function:
                     // "if( pOut->flags & (MEM_Str|MEM_Blob) ) sqlite3VdbeChangeEncoding(pOut,
                     // encoding)" (a blob only takes the encoding)
-                    let encoding = host.text_encoding();
+                    let encoding = stmt_enc;
                     if out.flags & (MEM_STR | MEM_BLOB) == MEM_BLOB {
                         out.enc = encoding as u8;
                     }
@@ -7779,6 +7962,9 @@ impl Vdbe {
                     }
                     if op.opcode == OP_Init {
                         if self.frames.is_empty() {
+                            // vdbe.c:9436-9451 (trunk 0fe0bc3): check SQLITE_LIMIT_RECURSION once
+                            // when the statement starts.
+                            host.check_recursion_init()?;
                             self.init_p1 += 1;
                         } else {
                             // (the OP_Init of a sub-program counts in its own aOp[0].p1, which

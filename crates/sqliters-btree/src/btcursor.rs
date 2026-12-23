@@ -20,6 +20,21 @@ use sqliters_types::{Pgno, Result, SqliteError};
 
 use crate::BtShared;
 
+/// The source side of `sqlite3BtreeTransferRow`: where the next payload byte comes from
+/// (`aIn`/`nIn`/`ovflIn`/`pPageIn`).
+pub struct TransferSrc {
+    /// `pSrc->info.nPayload`.
+    pub n_payload: u32,
+    /// `pSrc->info.nLocal`.
+    pub n_local: u32,
+    page: Pgno,
+    source: PageSource,
+    off: usize,
+    n_in: usize,
+    ovfl_in: Pgno,
+    held: Option<(Pgno, PageSource)>,
+}
+
 /// `BTCURSOR_MAX_DEPTH`
 pub const BTCURSOR_MAX_DEPTH: usize = 20;
 
@@ -877,7 +892,7 @@ impl BtShared {
                     }
                     // SQLITE_DIRECT_OVERFLOW_READ: (1) read (2) offset==0 (3,4,5) the pager
                     // allows it (6) at least 4 bytes have already been written to the buffer.
-                    let direct = !write && !self.transfer_read && offset == 0 && out >= 4 && self.pager.direct_overflow_read_ok(next_page);
+                    let direct = !write && offset == 0 && out >= 4 && self.pager.direct_overflow_read_ok(next_page);
                     if write {
                         // copyPayload eOp==1: sqlite3PagerGet without PAGER_GET_READONLY, then
                         // sqlite3PagerWrite; the link is read before the data is stored
@@ -939,13 +954,89 @@ impl BtShared {
         self.bc_access_payload(cur, offset, buf)
     }
 
-    /// The source half of `sqlite3BtreeTransferRow` (btree.c:9814-9899): the whole payload of
-    /// the row `cur` is on, its overflow pages fetched through the page cache one at a time.
-    pub fn bc_transfer_payload(&mut self, cur: &mut BtCursor, buf: &mut [u8]) -> Result<()> {
-        self.transfer_read = true;
-        let res = self.bc_access_payload(cur, 0, buf);
-        self.transfer_read = false;
-        res
+    /// The source half of `sqlite3BtreeTransferRow` (btree.c:9814-9899), start: `getCellInfo(pSrc)`
+    /// and the checks that the local part (and the overflow pointer) lie on the page. The
+    /// driver then alternates [`Self::bc_transfer_src_read`] on this b-tree with the
+    /// destination half on the destination's.
+    pub fn bc_transfer_src_begin(&mut self, cur: &mut BtCursor) -> Result<TransferSrc> {
+        let m = *cur.pg();
+        if cur.ix >= m.n_cell {
+            return Err(corrupt());
+        }
+        self.bc_get_cell_info(cur)?;
+        let usable = self.pager.usable_size();
+        let info = cur.info;
+        // "if( aIn+nIn>pSrc->pPage->aDataEnd ) return SQLITE_CORRUPT_PAGE(pSrc->pPage)"
+        if info.payload > usable - u32::from(info.n_local) {
+            return Err(corrupt());
+        }
+        let mut ovfl_in = 0;
+        if info.n_payload > u32::from(info.n_local) {
+            // sqlite3BtreeTransferRow (btree.c:9918; trunk bc35c61):
+            // "if( aIn+nIn+4>pSrc->pPage->aDataEnd
+            //  || (nRem-nIn)/(pSrc->pBt->usableSize-4)>=btreePagecount(pSrc->pBt) )"
+            if info.payload + u32::from(info.n_local) + 4 > usable
+                || (info.n_payload - u32::from(info.n_local)) / (usable - 4)
+                    >= self.pager.page_count()
+            {
+                return Err(corrupt());
+            }
+            let d = self.pager.pinned_page(m.pgno, m.source)?;
+            ovfl_in = get4(d, (info.payload + u32::from(info.n_local)) as usize);
+        }
+        Ok(TransferSrc {
+            n_payload: info.n_payload,
+            n_local: u32::from(info.n_local),
+            page: m.pgno,
+            source: m.source,
+            off: info.payload as usize,
+            n_in: info.n_local as usize,
+            ovfl_in,
+            held: None,
+        })
+    }
+
+    /// The inner `do{ .. }while( rc==SQLITE_OK && nOut>0 )` of `sqlite3BtreeTransferRow`:
+    /// `out.len()` bytes of the payload, taken from the local part and then from the overflow
+    /// pages, each fetched read-only (`PAGER_GET_READONLY`) after the previous one is released.
+    pub fn bc_transfer_src_read(&mut self, st: &mut TransferSrc, out: &mut [u8]) -> Result<()> {
+        let mut done = 0usize;
+        while done < out.len() {
+            if st.n_in > 0 {
+                let n = (out.len() - done).min(st.n_in);
+                let d = self.pager.pinned_page(st.page, st.source)?;
+                if st.off + n > d.len() {
+                    return Err(corrupt());
+                }
+                out[done..done + n].copy_from_slice(&d[st.off..st.off + n]);
+                st.off += n;
+                st.n_in -= n;
+                done += n;
+            }
+            if done < out.len() {
+                // sqlite3PagerUnref(pPageIn); pPageIn = 0;
+                self.bc_transfer_src_finish(st);
+                // rc = sqlite3PagerGet(pSrcPager, ovflIn, &pPageIn, PAGER_GET_READONLY);
+                let source = self.pager.pin_readonly_page(st.ovfl_in)?;
+                st.held = Some((st.ovfl_in, source));
+                let usable = self.pager.usable_size() as usize;
+                let d = self.pager.pinned_page(st.ovfl_in, source)?;
+                let next = get4(d, 0);
+                st.page = st.ovfl_in;
+                st.source = source;
+                st.ovfl_in = next;
+                st.off = 4;
+                st.n_in = usable - 4;
+            }
+        }
+        Ok(())
+    }
+
+    /// `sqlite3PagerUnref(pPageIn)`: the overflow page the source half holds, if any.
+    pub fn bc_transfer_src_finish(&mut self, st: &mut TransferSrc) {
+        if let Some((pgno, source)) = st.held.take() {
+            self.pager.unpin_page(pgno, source);
+        }
     }
 
     /// `sqlite3BtreePutData(pCsr, offset, amt, z)` (btree.c:11579): overwrites `data.len()`
@@ -1887,7 +1978,8 @@ impl BtShared {
         Ok(cur.e_state != CURSOR_VALID)
     }
 
-    /// `sqlite3BtreeRowCountEst`
+    /// `sqlite3BtreeRowCountEst` (btree.c:6352-6368; trunk b615d93): compute product as
+    /// `f64` and convert via `sqlite3RealToI64` so it cannot overflow `i64`.
     pub fn bc_row_count_est(&self, cur: &BtCursor) -> i64 {
         if cur.e_state != CURSOR_VALID {
             return 0;
@@ -1895,11 +1987,15 @@ impl BtShared {
         if !cur.pg().leaf {
             return -1;
         }
-        let mut n = i64::from(cur.pg().n_cell);
+        let mut n = f64::from(cur.pg().n_cell);
         for i in 0..cur.i_page as usize {
-            n *= i64::from(cur.ap[i].n_cell) + 1;
+            n *= f64::from(cur.ap[i].n_cell) + 1.0;
         }
-        n
+        if n > 9223372036854774784.0 {
+            i64::MAX
+        } else {
+            n as i64
+        }
     }
 
     /// True when a cursor in `CURSOR_REQUIRESEEK` carries an index key.
@@ -2193,6 +2289,9 @@ impl BtShared {
     /// `sqlite3BtreeTransferRow` copied (its overflow pages are allocated with `nearby` 0).
     pub fn bc_set_preformat(&mut self, on: bool) {
         self.preformat = on;
+        if !on {
+            self.transfer_cell = None;
+        }
     }
 
     /// `sqlite3BtreeDelete(pCur, flags)`: the entry the cursor is on. An index cursor in

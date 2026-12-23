@@ -504,7 +504,7 @@ pub struct ShellState {
     /// by `.dbconfig`; index = position in the `.dbconfig` list).
     pub dbcfg_shadow: [i32; 21],
     /// Shell-side copies of `sqlite3_limit` values the core has no setting for.
-    pub limits: [i32; 16],
+    pub limits: [i32; 17],
     #[cfg(unix)]
     pub fsdir_max_length: std::sync::Arc<std::sync::atomic::AtomicI32>,
     pub exit_code: Option<i32>,
@@ -1429,7 +1429,7 @@ pub fn sqlite3_incomplete(z: &[u8]) -> i64 {
             while i < n
                 && !matches!(
                     z[i],
-                    b';' | b'/' | b'-' | b'[' | b'`' | b'"' | b'\'' | b'(' | b')'
+                    b';' | b'/' | b'-' | b'[' | b'`' | b'"' | b'\'' | b'(' | b')' | b'$' | b'@' | b':' | b'#'
                 )
             {
                 i += 1;
@@ -1441,7 +1441,7 @@ pub fn sqlite3_incomplete(z: &[u8]) -> i64 {
         let token: usize;
         match z[i] {
             b';' => token = 0,
-            b' ' | b'\r' | b'\t' | b'\n' | 0x0c => token = 1,
+            b' ' | b'\r' | b'\t' | b'\n' | 0x0b | 0x0c => token = 1,
             b'/' => {
                 if i + 1 >= n || z[i + 1] != b'*' {
                     token = 2;
@@ -1494,6 +1494,33 @@ pub fn sqlite3_incomplete(z: &[u8]) -> i64 {
                 }
                 token = 2;
             }
+            // complete.c:262-292 (trunk d26214a): Tcl-style variables ($a(...), ::)
+            b'$' | b'@' | b':' | b'#' => {
+                let mut k = 1usize;
+                let mut n_id = 0usize;
+                while i + k < n {
+                    let b = z[i + k];
+                    if id_char(b) {
+                        n_id += 1;
+                        k += 1;
+                    } else if b == b'(' && n_id > 0 {
+                        k += 1;
+                        while i + k < n && !is_space(z[i + k]) && z[i + k] != b')' {
+                            k += 1;
+                        }
+                        if i + k < n && z[i + k] == b')' {
+                            k += 1;
+                        }
+                        break;
+                    } else if b == b':' && i + k + 1 < n && z[i + k + 1] == b':' {
+                        k += 2;
+                    } else {
+                        break;
+                    }
+                }
+                i += k - 1;
+                token = 2;
+            }
             b'(' => {
                 n_paren += 1;
                 token = 2;
@@ -1503,7 +1530,11 @@ pub fn sqlite3_incomplete(z: &[u8]) -> i64 {
                 token = 2;
             }
             c => {
-                if id_char(c) {
+                // complete.c:307 (trunk d26214a): UTF-8 BOM is white space
+                if c == 0xef && i + 2 < n && z[i + 1] == 0xbb && z[i + 2] == 0xbf {
+                    i += 2;
+                    token = 1;
+                } else if id_char(c) {
                     let mut n_id = 1usize;
                     while i + n_id < n && id_char(z[i + n_id]) {
                         n_id += 1;

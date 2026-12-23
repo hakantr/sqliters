@@ -689,6 +689,14 @@ impl FunctionRegistry {
         name.len() <= 255 && !name.as_bytes().contains(&0)
     }
 
+    /// `hash.c:266` (trunk `195a22d`): whether `db->aFunc` can accept `name` under
+    /// `SQLITE_TESTCTRL_MXHASH`.
+    pub(crate) fn can_insert_name(&self, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        self.c_function_hash.find(&key).is_some()
+            || self.c_function_hash.len() < sqliters_types::mx_hash() as usize
+    }
+
     fn note_c_function_definition(&mut self, name: &str, arity: Option<usize>) {
         if !Self::c_function_name_is_representable(name) {
             return;
@@ -920,6 +928,11 @@ impl CollationRegistry {
     /// `sqlite3FindCollSeq(db, enc, name, 0)!=0`: `aCollSeq` has an entry of that name.
     pub(crate) fn has_entry(&self, name: &str) -> bool {
         self.c_entries.iter().any(|n| n.eq_ignore_ascii_case(name))
+    }
+    /// `hash.c:266` (trunk `195a22d`): whether `db->aCollSeq` can accept `name` under
+    /// `SQLITE_TESTCTRL_MXHASH`.
+    pub(crate) fn can_insert_entry(&self, name: &str) -> bool {
+        self.has_entry(name) || self.c_entries.len() < sqliters_types::mx_hash() as usize
     }
     pub(crate) fn note_entry(&mut self, name: &str) -> String {
         if let Some(first) = self.c_entries.iter().find(|n| n.eq_ignore_ascii_case(name)) {

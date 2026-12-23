@@ -201,7 +201,9 @@ impl VirtualTable for DbpageTable {
             }
         };
         let geometry = ctx.db_page_geometry(i_db)?;
-        let Some((sz_page, _, _)) = geometry.filter(|_| (1..=4_294_967_294).contains(&pgno64)) else {
+        let Some((sz_page, _, _)) =
+            geometry.filter(|_| (1..=i64::from(sqliters_types::SQLITE_MAX_PGNO)).contains(&pgno64))
+        else {
             return Err(self.fail("bad page number"));
         };
         let mut pgno = pgno64 as u32;

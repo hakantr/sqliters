@@ -10,7 +10,7 @@ license.workspace = true
 workspace = true
 
 [features]
-test-diagnostics = ["sqliters-ext/test-diagnostics", "sqliters-codegen/test-diagnostics"]
+test-diagnostics = ["sqliters-ext/test-diagnostics", "sqliters-codegen/test-diagnostics", "sqliters-btree/test-diagnostics"]
 # SQLITE_ENABLE_DBPAGE_VTAB: sqlite_dbpage is built into every connection
 dbpage-vtab = ["sqliters-types/dbpage-vtab"]
 fts3 = ["sqliters-types/fts3"]

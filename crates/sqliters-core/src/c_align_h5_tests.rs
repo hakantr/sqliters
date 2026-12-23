@@ -1475,11 +1475,10 @@ fn corruption_inside_a_transaction_makes_the_connection_refuse_writes() {
             "INSERT INTO ft(rowid, a, b) VALUES(10, 'q', 'r');",
             "SELECT count(*) FROM ft_docsize;",
         ],
-        "1\n2\n3\n2\n3\n0|23|0\n4\n",
+        // Post-a82bb00 C (trunk 27b37bc5): a write statement returning SQLITE_CORRUPT rolls back
+        // the transaction immediately, so subsequent statements run in autocommit mode.
+        "1\n2\n3\n3\n3\n0|23|0\n4\n",
         &[
-            "database disk image is malformed",
-            "database disk image is malformed",
-            "database disk image is malformed",
             "database disk image is malformed",
             "database disk image is malformed",
             "database disk image is malformed",

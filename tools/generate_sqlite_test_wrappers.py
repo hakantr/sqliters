@@ -1043,6 +1043,18 @@ WAL_TEST_SPECS: dict[str, dict[str, Any]] = {
         "external_dependencies": [],
         "ignore_reason": "added in SQLite trunk after 3.54.1; tracked by tools/c-ref until it matches C",
     },
+    "sqlite/ext/fts5/test/fts5corruptD.test": {
+        "status": "ignored",
+        "required_capabilities": ["fts5"],
+        "external_dependencies": [],
+        "ignore_reason": "added in SQLite trunk after 3.54.1; tracked by tools/c-ref until it matches C",
+    },
+    "sqlite/test/vtabrecurse.test": {
+        "status": "ignored",
+        "required_capabilities": ["vtab"],
+        "external_dependencies": [],
+        "ignore_reason": "added in SQLite trunk after 3.54.1; tracked by tools/c-ref until it matches C",
+    },
     "sqlite/ext/fts5/test/fts5error.test": {
         "status": "ignored",
         "required_capabilities": ["fts5"],

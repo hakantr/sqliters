@@ -423,6 +423,20 @@ pub trait VfsFile: Send + Sync {
     /// Flushes OS buffers to persistent storage (`xSync`).
     fn sync(&self, flags: SyncFlags) -> Result<()>;
 
+    /// The file part of [`Self::sync`] (`full_fsync`): unixSync checks its result (and the test
+    /// fixture's `SimulateIOError( rc=1 )`) before it syncs the directory (os_unix.c:3929-3975).
+    #[doc(hidden)]
+    fn sync_file_only(&self, flags: SyncFlags) -> Result<()> {
+        self.sync(flags)
+    }
+
+    /// The directory part of [`Self::sync`]: the one-shot `UNIXFILE_DIRSYNC` sync of the parent
+    /// directory (os_unix.c:3961-3978). A no-op where [`Self::sync_file_only`] did everything.
+    #[doc(hidden)]
+    fn sync_dir_if_pending(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns the current file size in bytes (`xFileSize`).
     fn file_size(&self) -> Result<u64>;
 
@@ -1173,6 +1187,8 @@ struct MemEntry {
     shm_node: Mutex<Option<Arc<MemShmNode>>>,
     /// `MemStore.szMax` (0: no limit): memdbEnlarge() refuses to grow past it.
     size_max: std::sync::atomic::AtomicU64,
+    /// `SQLITE_DESERIALIZE_RESIZEABLE` (`memdb.c:522`): `memdbFetch()` returns NULL while set.
+    resizeable: std::sync::atomic::AtomicBool,
 }
 
 impl MemEntry {
@@ -1182,6 +1198,7 @@ impl MemEntry {
             lock: Mutex::new(MemLockState::default()),
             shm_node: Mutex::new(None),
             size_max: std::sync::atomic::AtomicU64::new(0),
+            resizeable: std::sync::atomic::AtomicBool::new(true),
         }
     }
 }
@@ -1471,6 +1488,38 @@ impl VfsFile for MemFile {
     fn supports_wal_shm(&self) -> bool {
         !self.sqlite_memdb
     }
+
+    fn supports_fetch(&self) -> bool {
+        self.sqlite_memdb
+    }
+
+    /// `memdbFetch()` (`memdb.c:513-530`, trunk `cef6400`): only non-resizeable memdb stores
+    /// allow direct page fetch, and at least 256 bytes must remain after the returned page so a
+    /// corrupt final page cannot overread past the end of a deserialized buffer.
+    fn fetch(&self, offset: u64, amount: usize) -> Result<Option<FetchPage>> {
+        self.ensure_open()?;
+        if !self.sqlite_memdb
+            || self.entry.resizeable.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(None);
+        }
+        const N_EOF_BUFFER: u64 = 256;
+        let guard = self
+            .entry
+            .data
+            .read()
+            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned memdb lock"))?;
+        let end = offset.checked_add(amount as u64);
+        let needed = end.and_then(|e| e.checked_add(N_EOF_BUFFER));
+        match (end, needed) {
+            (Some(end), Some(needed)) if needed <= guard.len() as u64 => {
+                let start = offset as usize;
+                let end = end as usize;
+                Ok(Some(FetchPage::new(guard[start..end].to_vec(), Box::new(()))))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 /// In-memory VFS supporting anonymous (`None` / `":memory:"`) and named files (e.g. journals & WAL).
@@ -1561,6 +1610,17 @@ impl MemoryVfs {
         }
         entry.size_max.store(limit.max(0) as u64, std::sync::atomic::Ordering::Relaxed);
         Some(limit)
+    }
+
+    /// Sets whether the store at `path` has `SQLITE_DESERIALIZE_RESIZEABLE` (`memdb.c:522`).
+    pub fn set_resizeable(&self, path: &Path, resizeable: bool) {
+        if let Ok(files) = self.files.read()
+            && let Some(entry) = files.get(path)
+        {
+            entry
+                .resizeable
+                .store(resizeable, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// A `vfs=memdb` database. A slash-prefixed name shares storage only while a
@@ -3148,6 +3208,11 @@ impl VfsFile for OsFile {
     }
 
     fn sync(&self, flags: SyncFlags) -> Result<()> {
+        self.sync_file_only(flags)?;
+        self.sync_dir_if_pending()
+    }
+
+    fn sync_file_only(&self, flags: SyncFlags) -> Result<()> {
         let file = self.file_ref()?;
         #[cfg(unix)]
         {
@@ -3167,6 +3232,10 @@ impl VfsFile for OsFile {
                 SqliteError::with_extended(extended::SQLITE_IOERR_FSYNC, ErrorCode::IoErr.as_str())
             })?;
         }
+        Ok(())
+    }
+
+    fn sync_dir_if_pending(&self) -> Result<()> {
         if self.pending_dir_sync.swap(false, AtomicOrdering::SeqCst)
             && let Some(ref p) = self.path
             && let Some(parent) = p.parent()
@@ -4541,6 +4610,8 @@ impl Vfs for OsVfs {
     }
 
     fn open(&self, path: Option<&Path>, flags: OpenFlags) -> Result<Box<dyn VfsFile>> {
+        #[cfg(unix)]
+        prng::unix_open_pid_check();
         if flags.contains(OpenFlags::AUTOPROXY) {
             return Err(SqliteError::new(
                 ErrorCode::CantOpen,

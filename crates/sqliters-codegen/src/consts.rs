@@ -464,6 +464,7 @@ pub const SQLITE_LIMIT_SCHEMA: i32 = 13;
 pub const SQLITE_LIMIT_TRIGGER_STEPS: i32 = 14;
 /// (trunk dac1b8d)
 pub const SQLITE_LIMIT_CTES: i32 = 15;
+pub const SQLITE_LIMIT_RECURSION: i32 = 16;
 pub const SQLITE_PREPARE_PERSISTENT: i32 = 1;
 pub const SQLITE_PREPARE_NORMALIZE: i32 = 2;
 pub const SQLITE_PREPARE_NO_VTAB: i32 = 4;
@@ -508,6 +509,7 @@ pub const SQLITE_MAX_LIKE_PATTERN_LENGTH: i32 = 0xc350;
 pub const SQLITE_MAX_TRIGGER_DEPTH: i32 = 0x3e8;
 pub const SQLITE_MAX_SCHEMA: i32 = 0x989680;
 pub const SQLITE_MAX_TRIGGER_STEPS: i32 = 0xfde8;
+pub const SQLITE_MAX_RECURSION: i32 = 1000;
 pub const WHERE_COLUMN_EQ: i32 = 1;
 pub const WHERE_COLUMN_RANGE: i32 = 2;
 pub const WHERE_COLUMN_IN: i32 = 4;

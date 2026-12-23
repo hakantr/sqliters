@@ -89,6 +89,10 @@ pub(crate) fn rollback_all_databases_trip(
         let _ = ctx.inner.db_set.reconcile_temp_triggers();
         ctx.inner.schema_generation += 1;
         ctx.inner.v1_expire_generation += 1;
+    } else if ctx.inner.db_set.recursion.n_vdbe_exec() > 1 {
+        // main.c:1555 (trunk ddce6cc): outer statements still inside sqlite3VdbeExec that
+        // might write must not continue using the rolled-back transaction.
+        ctx.inner.db_set.c_expire_running_writers();
     }
     // Without DBFLAG_SchemaChange (main.c:1534) sqlite3RollbackAll keeps the schema as it is,
     // even one that was loaded inside the transaction after PRAGMA writable_schema=RESET.
@@ -137,7 +141,10 @@ fn rollback_failed_commit(ctx: &mut ExecContext<'_>) -> Result<()> {
     ctx.inner.explicit_tx = false;
     ctx.inner.implicit_savepoint_tx = false;
     ctx.inner.in_user_btree_tx = false;
-    let _ = rollback_all_databases(ctx, true);
+    // vdbeaux.c:3554 (sqlite3VdbeHalt after vdbeCommit failure, trunk b99c7b6):
+    // sqlite3RollbackAll(db, SQLITE_OK) saves active read cursors instead of tripping them
+    // with SQLITE_ABORT_ROLLBACK.
+    let _ = rollback_all_databases_trip(ctx, true, 0);
     ctx.inner.schema_changed_in_tx = false;
     ctx.inner.savepoints.clear();
     ctx.inner.rollback_count += 1;

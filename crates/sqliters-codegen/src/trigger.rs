@@ -194,7 +194,15 @@ pub fn sqlite3_add_returning(p: &mut Parse, list: ExprListId) {
     // (build.c:1555 names it "sqlite_returning_%p": one name per Parse, so that a statement
     // prepared inside this one, from a virtual table's xBestIndex, neither replaces nor removes
     // this one's entry; the arena index of the trigger is unique while both exist)
-    p.a_schema[1].trig_hash.insert(&format!("sqlite_returning_{}", trig.ix()), trig);
+    let rname = format!("sqlite_returning_{}", trig.ix());
+    // hash.c:266, build.c:1595 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on trigHash.
+    if p.a_schema[1].trig_hash.find(&rname).is_none()
+        && p.a_schema[1].trig_hash.len() >= sqliters_types::mx_hash() as usize
+    {
+        p.oom_fault();
+        return;
+    }
+    p.a_schema[1].trig_hash.insert(&rname, trig);
 }
 
 /// `isAsteriskTerm(pParse, pTerm)`: return true if the pExpr term from the RETURNING clause
@@ -314,6 +322,59 @@ fn sqlite3_process_returning_subqueries(p: &mut Parse, e_list: ExprListId, tab: 
 /// `codeReturningTrigger(pParse, pTrigger, pTab, regIn)`: generate code for the RETURNING
 /// trigger. Unlike other triggers that invoke a subprogram, the RETURNING trigger is coded
 /// inline.
+/// `returningFindIgnored` (trigger.c, trunk 2426908): collect columns of cursor `w.i2`
+/// that the authorizer replaced with `TK_NULL` (`SQLITE_IGNORE`).
+fn returning_find_ignored(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
+    let x = p.e(e);
+    if x.op == TK_NULL
+        && !x.has(EP_TokenOnly | EP_Reduced)
+        && x.i_table == w.i2
+        && x.use_y_tab()
+        && x.y_tab.nn()
+    {
+        let idx = (x.i_column as i32 + 1) as usize;
+        if let Some(slot) = w.v_int.get_mut(idx) {
+            *slot = 1;
+            w.e_code = 1;
+        }
+    }
+    WRC_Continue
+}
+
+/// `returningNullIgnored` (trigger.c, trunk 2426908): change `TK_REGISTER` (`op2 == TK_COLUMN`)
+/// references to authorizer-ignored columns into `TK_NULL`.
+fn returning_null_ignored(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
+    let x = p.e(e);
+    if x.op == TK_REGISTER && x.op2 == TK_COLUMN && x.use_y_tab() && x.y_tab.nn() {
+        let idx = (x.i_column as i32 + 1) as usize;
+        if w.v_int.get(idx).copied().unwrap_or(0) != 0 {
+            p.em(e).op = TK_NULL;
+        }
+    }
+    WRC_Continue
+}
+
+/// `returningApplyIgnore` (trigger.c, trunk 2426908): for each column of `tab` for which the
+/// authorizer returned `SQLITE_IGNORE` in `resolved`, replace references in `new_list` with NULL.
+fn returning_apply_ignore(p: &mut Parse, tab: TableId, resolved: ExprListId, i_cur: i32, new_list: ExprListId) {
+    if !p.db.x_auth {
+        return;
+    }
+    let n_col = p.tab(tab).n_col() as usize;
+    let mut w = Walker {
+        x_expr_callback: Some(returning_find_ignored),
+        x_select_callback: Some(crate::walker::sqlite3_select_walk_noop),
+        i2: i_cur,
+        v_int: vec![0; n_col + 1],
+        ..Walker::default()
+    };
+    crate::walker::sqlite3_walk_expr_list(p, &mut w, resolved);
+    if w.e_code != 0 {
+        w.x_expr_callback = Some(returning_null_ignored);
+        crate::walker::sqlite3_walk_expr_list(p, &mut w, new_list);
+    }
+}
+
 fn code_returning_trigger(p: &mut Parse, trigger: TriggerId, tab: TableId, reg_in: i32) {
     if !p.b_returning {
         // This RETURNING trigger must be for a different statement as this statement
@@ -349,6 +410,9 @@ fn code_returning_trigger(p: &mut Parse, trigger: TriggerId, tab: TableId, reg_i
         if sqlite3_resolve_expr_list_names(p, nc, new) == SQLITE_OK {
             let n_col = p.l(new).n_expr();
             let reg = p.n_mem + 1;
+            let resolved_el = p.s(sel).p_e_list;
+            let i_cur = p.src(from).a[0].i_cursor;
+            returning_apply_ignore(p, tab, resolved_el, i_cur, new);
             sqlite3_process_returning_subqueries(p, new, tab);
             p.n_mem += n_col + 2;
             r.i_ret_reg = reg;
@@ -525,6 +589,9 @@ impl<T: Copy> CHash<T> {
     }
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+    pub fn len(&self) -> usize {
+        self.count
     }
     /// The keys in iteration order.
     pub fn keys(&self) -> Vec<String> {
@@ -1000,6 +1067,13 @@ pub fn sqlite3_finish_trigger(p: &mut Parse, step_list: Vec<TriggerStep>, all: &
     let table = trig.table.clone();
     let tab_schema = trig.i_tab_schema;
     let id = p.new_trigger(trig);
+    // hash.c:266, trigger.c:439 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on trigHash.
+    if p.a_schema[i_db as usize].trig_hash.find(&z_name).is_none()
+        && p.a_schema[i_db as usize].trig_hash.len() >= sqliters_types::mx_hash() as usize
+    {
+        p.oom_fault();
+        return;
+    }
     p.a_schema[i_db as usize].trig_hash.insert(&z_name, id);
     if same_schema {
         let key = table.to_ascii_lowercase();
@@ -1165,6 +1239,8 @@ pub struct SubParseState {
     i_range_reg: i32,
     p_const_expr: ExprListId,
     ok_const_factor: bool,
+    b_clr_subtype: bool,
+    n_query_loop: LogEst,
     col_names_set: bool,
     p_trigger_tab: TableId,
     e_trigger_op: u8,
@@ -1207,6 +1283,8 @@ fn swap_sub_parse(p: &mut Parse, s: &mut SubParseState) {
     std::mem::swap(&mut p.i_range_reg, &mut s.i_range_reg);
     std::mem::swap(&mut p.p_const_expr, &mut s.p_const_expr);
     std::mem::swap(&mut p.ok_const_factor, &mut s.ok_const_factor);
+    std::mem::swap(&mut p.b_clr_subtype, &mut s.b_clr_subtype);
+    std::mem::swap(&mut p.n_query_loop, &mut s.n_query_loop);
     std::mem::swap(&mut p.col_names_set, &mut s.col_names_set);
     std::mem::swap(&mut p.p_trigger_tab, &mut s.p_trigger_tab);
     std::mem::swap(&mut p.e_trigger_op, &mut s.e_trigger_op);

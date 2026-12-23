@@ -8,7 +8,7 @@ pub const SQLITE_VERSION: &str = "3.56.0";
 pub const SQLITE_VERSION_NUMBER: u32 = 3_056_000;
 
 /// Canonical Fossil check-in identifier from `sqlite/manifest.uuid`.
-pub const SQLITE_SOURCE_ID: &str = "2026-12-09 21:06:16 ffdcaad7d395ee019eb31d378165a9c68eef66a898decf5587cf79186911618e (sqliters)";
+pub const SQLITE_SOURCE_ID: &str = "2026-12-23 08:58:10 cd9619ac7cdd5400b99998df38fb42a110eacd5603b60474df07273ab2504bfe (sqliters)";
 
 /// 16-byte magic header at offset 0 of every SQLite 3 database file.
 pub const SQLITE_FILE_HEADER: &[u8; 16] = b"SQLite format 3\0";
@@ -51,6 +51,25 @@ pub const SQLITE_DEFAULT_PAGE_SIZE: u32 = 4_096;
 
 /// Maximum SQLite page size in bytes (`SQLITE_MAX_PAGE_SIZE`).
 pub const SQLITE_MAX_PAGE_SIZE: u32 = 65_536;
+
+/// Largest valid page number (`SQLITE_MAX_PGNO` in `sqliteInt.h:1722`; trunk `0294463`).
+/// Unlike `SQLITE_MAX_PAGE_COUNT`, this is a hard limit that cannot be raised.
+pub const SQLITE_MAX_PGNO: u32 = 0xffff_fffe;
+
+static MX_HASH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Maximum entries allowed in a symbol hash table (`sqlite3Config.mxHash`, `global.c:299`,
+/// `hash.c:266`; trunk `195a22d`). Defaults to `u32::MAX`.
+#[inline]
+pub fn mx_hash() -> u32 {
+    MX_HASH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets `sqlite3Config.mxHash` (`SQLITE_TESTCTRL_MXHASH`, `main.c:4385`; trunk `195a22d`).
+#[inline]
+pub fn set_mx_hash(n: u32) {
+    MX_HASH.store(n, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Maximum page count (`SQLITE_MAX_PAGE_COUNT`).
 pub const SQLITE_MAX_PAGE_COUNT: u32 = 0xffff_fffe;

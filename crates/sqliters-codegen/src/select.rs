@@ -599,6 +599,20 @@ pub(crate) fn unset_join_expr(p: &mut Parse, mut e: ExprId, i_table: i32, nullab
 /// also attached to the right entry.
 ///
 /// This routine returns the number of errors encountered.
+/// `joinColumnExpr` (select.c:537-546; trunk 1f7aae0): create a `TK_COLUMN` expression for
+/// column `i_col` of `src[i_src]` in a USING/NATURAL JOIN constraint, mark it used, and invoke
+/// the authorizer so denied columns cannot be probed via join matching.
+fn join_column_expr(p: &mut Parse, src: SrcListId, i_src: usize, i_col: i32) -> ExprId {
+    let e = sqlite3_create_column_expr(p, src, i_src, i_col);
+    sqlite3_src_item_column_used(p, src, i_src, i_col);
+    if e.nn() && p.db.x_auth {
+        let tab = p.e(e).y_tab;
+        let i_db = if tab.nn() { p.tab(tab).i_db } else { -1 };
+        crate::auth::sqlite3_auth_read(p, e, i_db, src);
+    }
+    e
+}
+
 fn sqlite3_process_join(p: &mut Parse, sel: SelectId) -> i32 {
     let src = p.s(sel).p_src;
     let n_src = p.src(src).a.len();
@@ -659,8 +673,7 @@ fn sqlite3_process_join(p: &mut Parse, sel: SelectId) -> i32 {
                     p.error_msgf("cannot join using column %s - column not present in both tables", &pf![z_name]);
                     return 1;
                 }
-                let mut e1 = sqlite3_create_column_expr(p, src, i_left, i_left_col); // Reference to the column on the LEFT of the join
-                sqlite3_src_item_column_used(p, src, i_left, i_left_col);
+                let mut e1 = join_column_expr(p, src, i_left, i_left_col); // Reference to the column on the LEFT of the join
                 if (p.src(src).a[0].jointype as i32 & JT_LTORJ) != 0 && p.n_err == 0 {
                     // This branch runs if the query contains one or more RIGHT or FULL JOINs.
                     // If only a single table on the left side of this join contains the
@@ -685,8 +698,7 @@ fn sqlite3_process_join(p: &mut Parse, sel: SelectId) -> i32 {
                             break;
                         }
                         func_args = sqlite3_expr_list_append(p, func_args, e1);
-                        e1 = sqlite3_create_column_expr(p, src, i_left, i_left_col);
-                        sqlite3_src_item_column_used(p, src, i_left, i_left_col);
+                        e1 = join_column_expr(p, src, i_left, i_left_col);
                     }
                     if func_args.nn() {
                         func_args = sqlite3_expr_list_append(p, func_args, e1);
@@ -698,8 +710,7 @@ fn sqlite3_process_join(p: &mut Parse, sel: SelectId) -> i32 {
                 } else if (p.src(src).a[i + 1].jointype as i32 & JT_LEFT) != 0 && p.n_err == 0 {
                     p.em(e1).flags |= EP_CanBeNull;
                 }
-                let e2 = sqlite3_create_column_expr(p, src, i + 1, i_right_col); // Reference to the column on the RIGHT of the join
-                sqlite3_src_item_column_used(p, src, i + 1, i_right_col);
+                let e2 = join_column_expr(p, src, i + 1, i_right_col); // Reference to the column on the RIGHT of the join
                 let eq = sqlite3_p_expr(p, TK_EQ, e1, e2); // Equality constraint. pE1 == pE2
                 if eq.nn() {
                     let t = p.e(e2).i_table;
@@ -932,7 +943,10 @@ fn resolve_from_term_to_cte(p: &mut Parse, w: &mut Walker, src: SrcListId, i_fro
 
     p.a_with[with.ix()].a[i_cte].z_cte_err = Some("circular reference: %s");
     let saved_with = p.p_with; // Initial value of pParse->pWith
+    let saved_auth_ctx = p.z_auth_context.clone();
     p.p_with = with;
+    // select.c:6232 (trunk 1f7aae0): set zAuthContext to CTE name during expansion
+    p.z_auth_context = p.src(src).a[i_from].z_name.clone();
     if p.s(sel).sel_flags & SF_Recursive != 0 {
         if p.has_compound {
             // (trunk 2b69ca7) Convert compounds with COLLATE on ORDER BY into subqueries. This
@@ -951,10 +965,12 @@ fn resolve_from_term_to_cte(p: &mut Parse, w: &mut Walker, src: SrcListId, i_fro
         p.sm(rec_term).p_with = WithId::NULL;
         if rc != 0 {
             p.p_with = saved_with;
+            p.z_auth_context = saved_auth_ctx;
             return 2;
         }
     } else if select_expander_walk(p, w, sel) != 0 {
         p.p_with = saved_with;
+        p.z_auth_context = saved_auth_ctx;
         return 2;
     }
     p.p_with = with;
@@ -969,6 +985,7 @@ fn resolve_from_term_to_cte(p: &mut Parse, w: &mut Walker, src: SrcListId, i_fro
         if e_list.nn() && p.l(e_list).n_expr() != p.l(cte.p_cols).n_expr() {
             p.error_msgf("table %s has %s values for %s columns", &pf![cte.z_name, p.l(e_list).n_expr(), p.l(cte.p_cols).n_expr()]);
             p.p_with = saved_with;
+            p.z_auth_context = saved_auth_ctx;
             return 2;
         }
         e_list = cte.p_cols;
@@ -986,6 +1003,7 @@ fn resolve_from_term_to_cte(p: &mut Parse, w: &mut Walker, src: SrcListId, i_fro
     }
     p.a_with[with.ix()].a[i_cte].z_cte_err = None;
     p.p_with = saved_with;
+    p.z_auth_context = saved_auth_ctx;
     1 // Success
 }
 
@@ -1175,8 +1193,12 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                     if p.src(tab_list).a[i].is_subquery {
                         let sub = p.src(tab_list).a[i].p_subq.as_ref().expect("subquery").p_select;
                         let has_compound = p.has_compound;
+                        let saved_auth_ctx = p.z_auth_context.clone();
                         p.has_compound = true;
+                        // select.c:6534 (trunk 1f7aae0): set zAuthContext to view name during expansion
+                        p.z_auth_context = Some(p.tab(tab).z_name.clone());
                         select_expander_walk(p, w, sub);
+                        p.z_auth_context = saved_auth_ctx;
                         p.has_compound = has_compound;
                     }
                     w.e_code = e_code_orig;
@@ -1558,7 +1580,13 @@ pub fn sqlite3_columns_from_expr_list(p: &mut Parse, e_list: ExprListId) -> Vec<
         if b_no_expand {
             col.col_flags |= COLFLAG_NOEXPAND as u16;
         }
-        ht.insert(z_name.to_ascii_lowercase(), i);
+        let key = z_name.to_ascii_lowercase();
+        // hash.c:266, select.c:2457 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on column ht.
+        if !ht.contains_key(&key) && ht.len() >= sqliters_types::mx_hash() as usize {
+            p.oom_fault();
+            break;
+        }
+        ht.insert(key, i);
         a_col.push(col);
         i += 1;
     }

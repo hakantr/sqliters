@@ -60,8 +60,8 @@ pub type Bitmask = u64;
 
 /// `BMS`: the number of bits in a Bitmask
 pub const BMS: i32 = 64;
-/// `SQLITE_N_LIMIT`: `SQLITE_LIMIT_CTES+1`
-pub const SQLITE_N_LIMIT: i32 = SQLITE_LIMIT_CTES + 1;
+/// `SQLITE_N_LIMIT`: `SQLITE_LIMIT_RECURSION+1` (trunk 0fe0bc3)
+pub const SQLITE_N_LIMIT: i32 = SQLITE_LIMIT_RECURSION + 1;
 
 /// `EP_Propagate`: the properties that automatically propagate upward into parent nodes.
 pub const EP_Propagate: u32 = EP_Collate | EP_Subquery | EP_HasFunc;
@@ -1560,6 +1560,9 @@ pub struct Db<'a> {
     /// `db->mDbFlags & DBFLAG_EncodingFixed`: some `sqlite_schema` row was read by this
     /// connection. While clear, `cmd ::= select` calls sqlite3ReadSchema() itself.
     pub encoding_fixed: bool,
+    /// `db->nVdbeActive`: number of statements currently running or paused between rows
+    /// (pragma.c:2327; trunk 340a9fa).
+    pub n_vdbe_active: u32,
     /// `PRAGMA case_sensitive_like = x` was run on the connection: like() was re-registered
     /// (`sqlite3RegisterLikeFunctions`)
     pub case_sensitive_like: bool,
@@ -1594,6 +1597,7 @@ impl<'a> Db<'a> {
         a_limit[SQLITE_LIMIT_SCHEMA as usize] = 10_000_000;
         a_limit[SQLITE_LIMIT_TRIGGER_STEPS as usize] = 65000;
         a_limit[SQLITE_LIMIT_CTES as usize] = 50000; // SQLITE_MAX_CTES
+        a_limit[SQLITE_LIMIT_RECURSION as usize] = 1000; // SQLITE_MAX_RECURSION (trunk 0fe0bc3)
         Db {
             err_byte_offset: -1,
             n_vdbe_exec: 0,
@@ -1616,6 +1620,7 @@ impl<'a> Db<'a> {
             ],
             schema_not_loaded: false,
             encoding_fixed: false,
+            n_vdbe_active: 0,
             case_sensitive_like: false,
             x_auth: false,
             n_analysis_limit: 0,
@@ -1685,6 +1690,8 @@ pub struct Parse<'a> {
     pub b_has_with: bool,
     /// OK to factor out constants
     pub ok_const_factor: bool,
+    /// Clear subtypes of new row values. See iSelfTab (sqliteInt.h:4018, trunk 6aa7b4d).
+    pub b_clr_subtype: bool,
     /// Causes schema cookie check after an error
     pub check_schema: bool,
     /// Size of the temporary register block
@@ -1970,6 +1977,7 @@ impl<'a> Parse<'a> {
             col_names_set: false,
             b_has_with: false,
             ok_const_factor: false,
+            b_clr_subtype: false,
             check_schema: false,
             n_range_reg: 0,
             i_range_reg: 0,
@@ -2380,7 +2388,11 @@ impl<'a> Parse<'a> {
         // (prepare.c:331-345: a load that adopted the file's text encoding made its objects under
         // it: the objects are C's schema of that encoding, not of the one the prepare began with)
         let key = self.schema_cache_key();
-        if self.a_schema.len() != self.db.a_db.len() || self.a_schema.iter().any(|s| !s.loaded) {
+        // (a database this run never loaded is one C loaded elsewhere or has not loaded yet,
+        // e.g. the one ATTACH loaded in sqlite3Init, attach.c:271: the loaded ones keep their
+        // objects, sqlite3ResetAllSchemasOfConnection() is the only thing that drops them,
+        // attach.c:276-290. A load that failed leaves a partial state: not kept.)
+        if self.a_schema.len() != self.db.a_db.len() || self.init_read_err || self.a_schema.iter().any(|s| !s.loaded && s.at.is_some()) {
             return;
         }
         // (sqlite3DeleteReturning, a cleanup of the parse: the RETURNING trigger leaves the
@@ -2513,6 +2525,13 @@ impl<'a> Parse<'a> {
     /// "SQL logic error"). `tok_ofs` is the byte offset recorded by a `%T`/`%#T` conversion.
     pub fn error_msgf(&mut self, fmt: &str, args: &[Value]) {
         self.error_msgf_ofs(fmt, args, -1);
+    }
+
+    /// `sqlite3OomFault(db)` on the current parse (trunk `195a22d`, `hash.c:266`).
+    pub fn oom_fault(&mut self) {
+        self.rc = SQLITE_NOMEM;
+        self.n_err += 1;
+        self.z_err_msg = Some("out of memory".to_owned());
     }
     pub fn error_msgf_tok(&mut self, fmt: &str, args: &[Value], t: &Token) {
         let ofs = if t.z != Token::NO_Z && t.n != 0 && (t.z as usize) < self.z_sql.len() { t.z as i32 } else { -1 };

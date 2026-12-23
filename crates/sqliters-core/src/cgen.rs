@@ -910,6 +910,24 @@ impl Host for CgenHost<'_> {
     }
 
     fn schema_rows(&self, i_db: usize) -> Result<Vec<SchemaRow>, sqliters_codegen::build_tab::SchemaReadError> {
+        // prepare.c:392-415: sqlite3InitOne() runs sqlite3_exec("SELECT*FROM ... ORDER BY rowid"),
+        // which consumes one recursion level in sqlite3LockAndPrepare() (trunk 0fe0bc3).
+        // Count this only when C's schema is actually being loaded (!slot.c_loaded), not when
+        // codegen repopulates its in-memory SchemaCache for an already-loaded schema.
+        let is_unloaded = self.db_set().slots().get(i_db).is_some_and(|s| s.btree.is_some() && !s.c_loaded);
+        if is_unloaded {
+            if self.db_set().recursion.enter_prepare().is_err() {
+                let err = SqliteError::new(ErrorCode::Error, "SQL logic error");
+                if let Source::Lent { inner, .. } = &self.src {
+                    inner.borrow_mut().c_schema_read_err.get_or_insert(err.clone());
+                }
+                return Err(sqliters_codegen::build_tab::SchemaReadError {
+                    code: err.extended_code,
+                    message: err.message,
+                });
+            }
+            self.db_set().recursion.leave_prepare();
+        }
         // prepare.c:392-404: "SELECT*FROM\"%w\".%s ORDER BY rowid" run with sqlite3_exec() on the
         // connection: a prepare that is lent the connection reads the schema table itself; one
         // that only sees it takes the rows read at the point where C loads the schema
@@ -1071,7 +1089,7 @@ impl Host for CgenHost<'_> {
             }
             None => return None,
         };
-        let has_integrity = ["fts3", "fts4", "fts5", "rtree", "rtree_i32"]
+        let has_integrity = ["fts3", "fts4", "fts5", "rtree", "rtree_i32", "vtablog"]
             .iter()
             .any(|m| reg_name.eq_ignore_ascii_case(m));
         Some(VtabModule {
@@ -1096,6 +1114,13 @@ impl Host for CgenHost<'_> {
             let reg = ds.vtab_registry();
             let Some(entry) = reg.get_connected(&db, &tab) else { return (1, None) };
             if !matches!(entry.state, crate::vtab::VTabInstanceState::Available(_)) {
+                // vdbe.c:8732 (trunk f600b79): if a SQLITE_PREPARE_NO_VTAB statement is
+                // running while this virtual table is checked out (e.g. FTS5 shadow-table
+                // trigger re-entering the same table), let planning finish so OP_VOpen
+                // rejects it at step time with "unsafe use of a virtual table".
+                if ds.n_no_vtab_exec > 0 {
+                    return (0, None);
+                }
                 return (1, None);
             }
         }
@@ -1428,6 +1453,7 @@ pub(crate) fn nested_prepare_key(
     let mut h = KeyHasher(0);
     schema_generation.hash(&mut h);
     module_prep_flags().hash(&mut h);
+    prep_flags().hash(&mut h);
     ds.c_expire_seq().hash(&mut h);
     functions.function_generation().hash(&mut h);
     functions.test_internal_functions.hash(&mut h);
@@ -1935,6 +1961,7 @@ pub(crate) fn prepare_nested_pragma_program_with(
     db.x_preupdate_callback = ctx.inner.mutation_pipeline.has_preupdate_hook();
     db.case_sensitive_like = ctx.inner.db_set.c_case_sensitive_like();
     db.encoding_fixed = ctx.inner.db_set.c_encoding_fixed();
+    db.n_vdbe_active = ctx.inner.activity.leases.len() as u32;
     db.a_db = database_infos(&ctx.inner.db_set);
     let pending_check = sqliters_codegen::take_check_schema();
     let result = sqliters_codegen::prepare(db, sql);
@@ -1969,6 +1996,8 @@ pub(crate) struct DbState<'s> {
     pub length_limit: i32,
     /// `db->nSqlExec`
     pub n_sql_exec: u8,
+    /// `db->nVdbeActive`
+    pub n_vdbe_active: u32,
     /// `db->xProgress`, `db->nProgressOps`
     pub progress: Option<&'s crate::execution_context::ProgressTracker>,
 }
@@ -1990,6 +2019,7 @@ impl<'s> DbState<'s> {
             authorizer: Some(&inner.authorizer),
             length_limit: inner.runtime.effective_length_limit(),
             n_sql_exec: 0,
+            n_vdbe_active: inner.activity.leases.len() as u32,
             progress: Some(&inner.progress),
         }
     }
@@ -2010,6 +2040,7 @@ impl<'s> DbState<'s> {
             authorizer: Some(&ctx.inner.authorizer),
             length_limit: ctx.inner.runtime.effective_length_limit(),
             n_sql_exec: ctx.stmt_tx.n_sql_exec,
+            n_vdbe_active: ctx.inner.activity.leases.len() as u32,
             progress: Some(&ctx.inner.progress),
         }
     }
@@ -2126,6 +2157,7 @@ fn make_db_from<'a>(st: &DbState<'_>, host: &'a CgenHost<'_>) -> Db<'a> {
     db.case_sensitive_like = st.db_set.c_case_sensitive_like();
     db.schema_not_loaded = st.db_set.c_prepare_unloaded();
     db.encoding_fixed = st.db_set.c_encoding_fixed();
+    db.n_vdbe_active = st.n_vdbe_active;
     db.a_db = database_infos(st.db_set);
     db
 }
@@ -2269,7 +2301,7 @@ pub(crate) fn is_explain(sql: &str) -> bool {
 fn fill_c_limits(db: &mut Db<'_>, db_set: &crate::db_set::DatabaseSet, length_limit: i32) {
     use sqliters_codegen::consts::{
         SQLITE_LIMIT_COMPOUND_SELECT, SQLITE_LIMIT_CTES, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_LIKE_PATTERN_LENGTH,
-        SQLITE_LIMIT_PARSER_DEPTH, SQLITE_LIMIT_SCHEMA, SQLITE_LIMIT_SQL_LENGTH,
+        SQLITE_LIMIT_PARSER_DEPTH, SQLITE_LIMIT_RECURSION, SQLITE_LIMIT_SCHEMA, SQLITE_LIMIT_SQL_LENGTH,
         SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LIMIT_VDBE_OP,
     };
     for id in [
@@ -2285,5 +2317,6 @@ fn fill_c_limits(db: &mut Db<'_>, db_set: &crate::db_set::DatabaseSet, length_li
         db.a_limit[id as usize] = db_set.c_limits[id as usize];
     }
     db.a_limit[SQLITE_LIMIT_LENGTH as usize] = length_limit;
+    db.a_limit[SQLITE_LIMIT_RECURSION as usize] = db_set.recursion.limit();
 }
 

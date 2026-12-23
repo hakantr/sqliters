@@ -881,10 +881,12 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
 
             // Generate code to check constraints and generate index keys and do the insertion.
             if p.tab(tab).is_virtual() {
-                let vt = crate::vtab::sqlite3_get_vtable(p, tab).map(|v| v.id).unwrap_or(0);
+                let (vt, module_name) = crate::vtab::sqlite3_get_vtable(p, tab)
+                    .map(|v| (v.id, v.module_name.clone()))
+                    .unwrap_or_default();
                 crate::vtab::sqlite3_vtab_make_writable(p, tab);
                 let name = p.tab(tab).z_name.clone();
-                p.v.add_op4(OP_VUpdate, 1, n_col + 2, reg_ins, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name })));
+                p.v.add_op4(OP_VUpdate, 1, n_col + 2, reg_ins, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name, module_name })));
                 p.v.change_p5(if on_error == OE_Default { OE_Abort } else { on_error } as u16);
                 sqlite3_may_abort(p);
             } else {
@@ -1735,6 +1737,10 @@ fn xfer_compatible_index(p: &Parse, dest: IndexId, src: IndexId) -> bool {
     if d.on_error != s.on_error {
         return false; // Different conflict resolution strategies
     }
+    // insert.c:3036 (trunk e51167d): primary key index must match primary key index
+    if d.is_primary_key() != s.is_primary_key() {
+        return false;
+    }
     // insert.c:3033 (trunk fd27955): compare all nColumn columns, not only the key columns.
     for i in 0..s.n_column as usize {
         if s.ai_column[i] != d.ai_column[i] {
@@ -1972,7 +1978,9 @@ fn xfer_optimization(p: &mut Parse, dest: TableId, select: SelectId, mut on_erro
     if (p.db.flags & SQLITE_CountRows) != 0 {
         return false; // xfer opt does not play well with PRAGMA count_changes
     }
-    if p.db.x_auth {
+    // insert.c:3366 (trunk 31a283a): skip source-table authorizer check during VACUUM so
+    // VACUUM copies all columns intact rather than falling back to NULLing IGNOREd columns.
+    if p.db.x_auth && (p.db.m_db_flags & DBFLAG_Vacuum as u32) == 0 {
         let i_db = p.tab(src).i_db;
         if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_SELECT, None, None, None) != SQLITE_OK {
             return false;

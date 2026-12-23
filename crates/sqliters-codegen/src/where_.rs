@@ -2485,9 +2485,10 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
                     if p.tab(tab).has_rowid() || w.p_select.nn() {
                         b.p_new.ws_flags = (WHERE_IDX_ONLY | WHERE_INDEXED) as u32;
                     }
-                } else if m == (1u64 << 63)
-                    || (p.idx(probe).b_has_expr && !p.idx(probe).b_has_v_col)
-                    || p_part_wc.is_some()
+                // where.c:4384 (trunk 6983525): never treat an index with a virtual column
+                // as covering when checking high columns / expr / partial index.
+                } else if !p.idx(probe).b_has_v_col
+                    && (m == (1u64 << 63) || p.idx(probe).b_has_expr || p_part_wc.is_some())
                 {
                     let is_cov = where_is_covering_index(p, w, probe, src.i_cursor, p_part_wc);
                     if is_cov != 0 {
@@ -4877,18 +4878,19 @@ fn where_add_indexed_expr(p: &mut Parse, idx: IndexId, i_idx_cur: i32, tab_list:
     }
 }
 
-/// `whereReverseScanOrder(pWInfo)`: set the reverse-scan order mask to one for all tables in
-/// the query with the exception of MATERIALIZED common table expressions that have their own
-/// internal ORDER BY clauses.
+/// `whereReverseScanOrder(pWInfo)` (where.c:6942, trunk bb8de29): set the reverse-scan order
+/// mask to one for all tables in the query except subqueries marked SF_OrderByReqd, such as
+/// the subquery that sqlite3WindowRewrite() creates to sort rows for window functions. The
+/// order of rows from those subqueries must be preserved.
 ///
 /// This implements the PRAGMA reverse_unordered_selects=ON setting. (Also
 /// SQLITE_DBCONFIG_REVERSE_SCANORDER).
 fn where_reverse_scan_order(p: &Parse, w: &mut WhereInfo) {
     for ii in 0..p.src(w.p_tab_list).a.len() {
         let it = &p.src(w.p_tab_list).a[ii];
-        let keep = it.is_cte && p.a_cte_use[it.p_cte_use as usize - 1].e_m10d == M10d_Yes as u8 && it.is_subquery && {
+        let keep = it.is_subquery && {
             let sub = it.p_subq.as_ref().expect("subquery").p_select;
-            p.s(sub).p_order_by.nn()
+            p.s(sub).sel_flags & SF_OrderByReqd != 0
         };
         if !keep {
             w.rev_mask |= 1u64 << ii;
@@ -5259,7 +5261,7 @@ pub fn sqlite3_where_begin(
             // Do nothing
         } else if (l_ws_flags & WHERE_VIRTUALTABLE as u32) != 0 {
             let vt = crate::vtab::sqlite3_get_vtable(p, tab).cloned().unwrap_or_default();
-            p.v.add_op4(OP_VOpen, i_cursor, 0, 0, P4::Vtab(Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt.id, name: p.tab(tab).z_name.clone() })));
+            p.v.add_op4(OP_VOpen, i_cursor, 0, 0, P4::Vtab(Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt.id, name: p.tab(tab).z_name.clone(), module_name: vt.module_name })));
         } else if p.tab(tab).is_virtual() {
             // noop
         } else if ((l_ws_flags & WHERE_IDX_ONLY as u32) == 0 && (wctrl_flags as i32 & WHERE_OR_SUBCLAUSE) == 0)
@@ -5709,7 +5711,8 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) {
                     let mut x = p2;
                     if !p.tab(tab).has_rowid() {
                         let pk = sqlite3_primary_key_index(p, tab);
-                        x = p.idx(pk).ai_column[x as usize] as i32;
+                        // where.c:8112 (trunk 195a22d, 3c2769d): guard against out-of-range p2
+                        x = p.idx(pk).ai_column.get(x as usize).copied().map_or(0, i32::from);
                     } else {
                         x = sqlite3_storage_column_to_table(p.tab(tab), x);
                     }

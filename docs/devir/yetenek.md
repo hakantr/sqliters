@@ -400,3 +400,176 @@ Baslangic 6c17c314 (trunk-denetim), referans C 01d2ef3c. (Bu bolum calisirken gu
 - Kalan (karar/yapi gerekir): mutex1/mutex2 (C mutex.c katmani sayaclari: sqlite3_mutex_methods yok), tkt2565 (test_pcache.c alternatif pcache: sqlite3_config_alt_pcache yok). Sayac uydurulmadi.
 - Bellek-sayi (sapmalar.tsv'ye koordinator): fts3rnd, swarmvtabfault, unionvtabfault, dbpagefault.
 - Bilinen: xClose'ta kapanan kaynagin openclose(1) cagrisi ertelenir (pending_close).
+
+# Tur 10 (Koordinatör Tur 1 — R99 Birleştirme, K14 Gerileme Düzeltmesi ve Trunk Paket 1, 2026-12-23)
+
+Taban `yetenek` `70a25d91` (k14), hedef referans C trunk `27b37bc52ecc262e032936c5eb5971df212b84cd` (3.56.0, fossil `cd9619ac7cdd5400b99998df38fb42a110eacd5603b60474df07273ab2504bfe`, 2026-12-23 08:58:10).
+
+## 1. Zemin Birleştirme, Kaynak Kimliği ve K14 Gerilemeleri
+
+- **`45c11943`**: `trunk-denetim` (`9e8562ff`, R99: F2.18 `01d2ef3c..28836e0` + PRNG düzeltmesi) `--no-ff` ile çakışmasız birleştirildi.
+- **`db076035`**: `SQLITE_SOURCE_ID` (`crates/sqliters-types/src/limits.rs:11`) ve `FTS5_SOURCE_ID` (`crates/sqliters-ext/src/fts5.rs:39-40`) `2026-12-23 08:58:10 cd9619ac...` olarak güncellendi.
+- **`95e9089c` (K14 gerilemeleri — `bestindexC` ve `fts3prefix` tek kök neden):**
+  - **Kök neden:** C `sqlite3InitOne()` (`prepare.c:277-281`) `iDb == 1` (`temp`) için `pDb->pBt == 0` iken boş `TEMP` şeması üstünde `DB_SchemaLoaded` bayrağını kurar; sonradan `sqlite3OpenTempDatabase()` (`build.c:5482-5509`) yeni boş `TEMP` B-tree'sini açtığında `DB_SchemaLoaded` kalkmaz ve `TEMP` şeması yeniden okunmaz. `paylasim` `e27f1608` hazırlama denetimini `!s.schema.loaded`'dan `!s.c_loaded`'a (`c_unloaded_bt`) çevirince `c_mark_schemas_loaded()` `slots[1].c_loaded = true` kurarken `slots[1].schema.loaded = false` kaldı; `ensure_temp_open()` (`cgen.rs:851` veya `lib.rs:10756`) yeni `TEMP` B-tree'sini açtığında da `schema.loaded` `false` bırakıldı. Ardından `CREATE TEMP TABLE ... AS SELECT * FROM <vtab>` yürürken sanal tablonun (`tcl` / `fts4term`) `xFilter` içinde başlattığı iç sorgu `refresh_open_tx_schemas()` (`lib.rs:3301`) veya `run_module_statement_once()` (`vdbe_host.rs:3162`) üzerinden `!temp.schema.loaded` görüp yarım `temp.sqlite_schema` tablosunu okumaya çalıştı (`bestindexC-1.1`: `malformed database schema (?)`, `fts3prefix-1.5`: `database disk image is malformed`).
+  - **Düzeltme (`crates/sqliters-core/src/db_set.rs`):** `c_mark_schemas_loaded()` içinde `TEMP` için `btree.is_none_or(|bt| bt.pager().page_count() == 0)` iken `temp.schema.loaded = true` eşitlendi; `ensure_temp_open()` yeni boş `TEMP` B-tree'sini bağlarken `self.slots[1].c_loaded` kuruluysa `self.slots[1].schema.loaded = true` korundu.
+  - **Doğrulama (hepsi PASS):** `bestindexC` 54/54, `fts3prefix` 40/40, `fts3prefix2` 4/4, `enc` 116/116, `attach` 112/112, `attach2` 70/70, `schema3` 44/44, `corrupt2` 30/30, `temptable` 62/62, `alter2` 46/46, `dbstatus2` 32/32, `e_uri` 82/82, `lock` 64/64, `shared` 210/210.
+
+## 2. Upstream Trunk Paket 1 Karar Tablosu (13 Madde / 14 C Commit)
+
+| # | C commit | Durum | Rust dosya:satır & commit | Doğrulanan test (`27b37bc5`) |
+|---|---|---|---|---|
+| 1 | `0b2dd11` (`src/json.c`) | Port edildi | `crates/sqliters-types/src/json/mod.rs:402-411,2406-2416` (`240a54a2`) | `jsonb01.test` 45/45 PASS |
+| 2 | `a1b1732` (`src/json.c`) | Kısmen vardı, kalanı port edildi (`blob_make_editable` `u64` ve `validity_check` `contains` zaten vardı; `\u` `json_is4hex` ve `merge_patch` `n==0` eklendi) | `crates/sqliters-types/src/json/mod.rs:373-395,2926-2939` (`ffa0d2dc`) | `json01.sql` 23/23 PASS |
+| 3 | `3cfcc53` (`src/json.c`) | Port'ta vardı (`JsonEachCursor::filter` JSONB'yi `Bytes::Owned(b.clone())`, metni `Bytes::Owned(...)` olarak kopyalar) | `crates/sqliters-types/src/json/each.rs:373-402` | `misc006.sql` 200–240: 5/5 PASS |
+| 4 | `002a9ab` (`src/vdbe.c`, `vdbeInt.h`, `vdbemem.c`) | Port edildi (`INTAFF_FROMTEXT`, `INTAFF_KEEPNEGZERO`; yalnız REAL affinity `-0.0` işaretini korur) | `crates/sqliters-vdbe/src/vdbemem.rs:254-258,507-532,610-632,658-675`, `crates/sqliters-vdbe/src/vdbe.rs:918,4729-4733,6193,6431` (`92117891`) | `negzero.sql` 8/8 PASS |
+| 5 | `64d79a5` (`src/vdbeapi.c`) | Port edildi (`register_test_result_value_function` pointer döndürülmesini engeller; `test_eval` zaten `Value` döndürdüğü için pointer taşımaz) | `crates/sqliters-core/src/lib.rs:7041-7059` (`27263527`) | `ext/rtree/rtreeE.test` 218/218 PASS |
+| 6 | `a82bb00` (`src/vdbeaux.c`) | Port edildi (`abort_write_statement_inner` ve `finish_write_vm` `isSpecialError` içine yazma deyimi `SQLITE_CORRUPT != SQLITE_CORRUPT_VTAB` eklendi) | `crates/sqliters-core/src/lib.rs:3938-3962`, `crates/sqliters-core/src/vdbe_host.rs:3482-3535` (`a91e5e2e`) | `corruptC.test` 99676/99676 PASS, `corruptL.test` 65/65 PASS, `misc007.sql` 200–212: 6/6 PASS |
+| 7 | `cef6400` (`src/memdb.c`) | Port edildi (`MemEntry::resizeable`, `MemFile::supports_fetch`/`fetch` 256-bayt EOF koruması, `Pager::load_deserialized_image` `set_resizeable` + `fix_mmap_limit`) | `crates/sqliters-vfs/src/lib.rs:1185-1205,1485-1528,1605-1616`, `crates/sqliters-pager/src/lib.rs:1377-1396` (`c76f9308`) | `memdb1.test` 62/62 PASS |
+| 8 | `a08e08a` & `ae13b2c` (`src/func.c`) | Port edildi (`eval_text_register` BLOB argüman ve ayırıcıyı UTF-16'da uzunluk ölçmeden önce UTF-8'e çevirir; `eval` uzunluk sınırı bağlandı) | `crates/sqliters-vdbe/src/func_c.rs:431-467,1223-1228` (`0dd8d9de`, `9f450404`) | `func9.test` 17/17 PASS, `misc007.sql` 1700–1710: 2/2 PASS |
+| 9 | `2a027e2` (`src/vdbesort.c`) | Port'ta vardı (`VdbeSorter` `typeMask` tek-bayt kestirmesi kullanmaz, kayıt başlığını tam varint çözerek karşılaştırır) | `crates/sqliters-vdbe/src/vdbesort.rs:1177,1417-1426` | `sort5.test` 41/41 PASS |
+| 10 | `fcd110a` (`src/vdbe.c`, `vdbemem.c`) | Port edildi (`cast_with_encoding` tek baytı düşürüp `MEM_TERM` temizler; `Mem::to_utf16_native_terminated` + `Statement::column_text16_terminated` 3 sıfır baytla çift ofsette 16-bit NUL sağlar) | `crates/sqliters-vdbe/src/vdbemem.rs:584-594,770-797`, `crates/sqliters-vdbe/src/vdbe.rs:5206-5212`, `crates/sqliters-core/src/lib.rs:10068-10081`, `crates/sqliters-tcltest/src/harness.rs:3409-3441` (`44b65170`) | `enc3.test` 15/15 PASS |
+| 11 | `4d0c238` (`src/vdbe.c`, `vdbeInt.h`, `vdbeapi.c`) | Port edildi (`Vdbe.enc` çalışma başlangıcında `host.text_encoding()` ile yakalanır ve `exec_inner` boyunca kullanılır) | `crates/sqliters-vdbe/src/vdbe.rs:1170-1174,3209,3915-3921,4003-4005` ve `exec_inner` (`9a23cc3d`) | `enc4.test` 1117/1118 (`enc4-6.1`/`6.2` PASS; tek kalan `enc4-5.1` başka paketteki `340a9fa` `pragma.c` eşlik commit'i) |
+| 12 | `c6a90bf` (`src/vdbeInt.h`) & `a080e2a` (`src/vdbemem.c`) | Port edildi (`set_type_flag` `MEM_FROM_BIND` temizler; `cast_with_encoding` başında `MEM_FROM_BIND` temizler) | `crates/sqliters-vdbe/src/vdbemem.rs:493-501,563-568`, `tests/trunk_denetim.rs:426-449` (`7197b229`, `5bb44b3a`) | `fts3atoken.test` 27/27 PASS, `trunk_denetim::cast_clears_from_bind_for_fts3_tokenizer` PASS |
+
+## 3. Doğrulama Özeti
+
+- **Derleme ve Clippy:**
+  - `cargo check --workspace --all-targets`: 0 hata; değiştirilen tüm crate'lerde 0 uyarı.
+  - `cargo clippy` (değiştirilen tüm crate ve dosyalarda): düzenlenen satırlarda 0 hata, 0 uyarı (`tests/trunk_denetim.rs` dahil tamamen temiz; çalışma alanının dokunulmayan eski dosyalarında Rust 1.100.1 stil lintleri mevcut).
+- **Birim ve entegrasyon testleri:**
+  - `cargo test -p sqliters-types --lib`: 18/18 ok
+  - `cargo test -p sqliters-vdbe --lib`: 15/15 ok
+  - `cargo test -p sqliters-vfs --lib`: 17/17 ok
+  - `cargo test --test trunk_denetim`: 22/22 ok
+- **Tcl (`tclsuite`, `27b37bc5` referans testleri):** `jsonb01` 45/45, `rtreeE` 218/218, `corruptC` 99676/99676, `corruptL` 65/65, `memdb1` 62/62, `func9` 17/17, `sort5` 41/41, `enc3` 15/15, `fts3atoken` 27/27, `enc4` 1117/1118 (`enc4-6.1`/`6.2` PASS, yalnız `enc4-5.1` → `340a9fa`). K14 seti: `bestindexC` 54/54, `fts3prefix` 40/40, `fts3prefix2` 4/4, `enc` 116/116, `attach` 112/112, `attach2` 70/70, `schema3` 44/44, `corrupt2` 30/30, `temptable` 62/62, `alter2` 46/46, `dbstatus2` 32/32, `e_uri` 82/82, `lock` 64/64, `shared` 210/210.
+- **CLI (`sqliters`, `27b37bc5` `.sql` betikleri):** `json01.sql` 23/23, `negzero.sql` 8/8, `misc006.sql` (200–240) 5/5, `misc007.sql` (200–212) 6/6, `misc007.sql` (1700–1710) 2/2.
+- **Not:** `enc4-5.1` için `340a9fa` (`src/pragma.c:2327`, `db->nVdbeActive==0`) Paket 1 kapsamında olmadığı için bu turda değiştirilmedi; sonraki pakette alınabilir.
+
+# Tur 11 (Koordinatör Tur 2 — Manifest/Wrapper Yenileme, B-Tree/Pager/OS Sertleştirme ve NO_VTAB/P4_VTAB/MXHASH, 2026-12-23)
+
+Taban `yetenek` `4e4c98bb`, hedef referans C trunk `27b37bc52ecc262e032936c5eb5971df212b84cd` (3.56.0).
+
+## 1. Görev 2A — Manifest ve Test Sarmalayıcıları
+
+- **`5143f81e`**: `tools/generate_sqlite_test_wrappers.py` içine yeni `sqlite/ext/fts5/test/fts5corruptD.test` ve `sqlite/test/vtabrecurse.test` tanımları eklendi; `tests/sqlite_test_manifest.json`, `tests/sqlite_test_suite.rs`, `tests/sqlite_test/fts5_ext_fts5corruptD.rs` ve `tests/sqlite_test/vtabrecurse.rs` üretildi.
+- `python3 tools/generate_sqlite_test_wrappers.py --check`: **343 sarmalayıcı** (131 etkin, 212 ignore), %100 senkron.
+
+## 2. Görev 2B ve 2C — 20 C Commit Karar Tablosu
+
+| # | C commit | Durum | Rust dosya:satır & commit | Test kanıtı (`27b37bc5`) |
+|---|---|---|---|---|
+| 1 | `5c0e980` (`btree.c:10125`) | Port'ta vardı (`BTCF_VALID_NKEY \| BTCF_VALID_OVFL \| BTCF_AT_LAST` `CURSOR_SKIPNEXT` öncesinde temizlenir) | `crates/sqliters-btree/src/btcursor.rs:2363` | `delete4.test` 48/48 PASS |
+| 2 | `cd338e8` (`btree.c:8410, 8441`) | Port edildi (`p_right + 4 > usable` ve `off + 4 > usable` sınır denetimi) | `crates/sqliters-btree/src/balance.rs:1716,1776` (`4392963e`) | `misc006.sql` 100–110 PASS, `sqliters-btree` 23/23 PASS |
+| 3 | `59a1f0f` (`btree.c:8965, 9315`, `pcache1.c:520`) | Port'ta vardı (`OvflCells.space` dinamik `Vec<u8>`, sabit `pageSize` tampon taşması yok) | `crates/sqliters-btree/src/balance.rs:647` | `misc004.sql` 201/201 PASS (`59a1f0f` senaryoları dahil; yalnız CLI'da olmayan `percentile()` 2000–2004 atlanır) |
+| 4 | `94a8a87` (`btree.c:7879`) | Port edildi (`page_free_array`: `if i_after > usable { return 0; }` birleştirme döngüsünden önceye alındı) | `crates/sqliters-btree/src/balance.rs:975-979` (`60abdf88`) | `misc004.sql` 201/201 PASS |
+| 5 | `ccb8b1e` (`btree.c:9343`) | Port edildi (`balance()` hata döndüğünde `cur.ovfl.clear()`; zaten kalıcı `MemPage.nOverflow` yok) | `crates/sqliters-btree/src/balance.rs:1473-1481` (`6a3804b1`) | `sqliters-btree` 23/23 PASS (not: `misc007.sql` 100'deki iç `DELETE` sonrası dış yazma imleci `ABORT_ROLLBACK` farkı ayrı `vtabrecurse` 6.x paketine aittir, `ccb8b1e` UAF'si oluşmaz) |
+| 6 | `2148d75` (`btree.c:9271-9289`) | Port edildi (`balance()` içinde `cur.ovfl_n(i_page - 1) == 0` iken üst hücre `i_idx`'in hâlâ `pgno`'yu gösterdiği doğrulanır) | `crates/sqliters-btree/src/balance.rs:1545-1565` (`adf31f48`) | `misc007.sql` 800–820: 3/3 PASS |
+| 7 | `3c9c9ae` (`btree.c:2146, 7968, 8240`) | Port edildi (`compute_free_space`: `top < i_cell_first && !fault_sim_422()`, `edit_page`: `p_data > self.usable`; `copyNodeContent` `i_data > usable` zaten vardı; `fault_sim(422)` `test-diagnostics` altına alındı) | `crates/sqliters-btree/src/balance.rs:265-320,1065-1070`, `crates/sqliters-btree/Cargo.toml`, `crates/sqliters-core/Cargo.toml` (`5ab6904c`, `2d837402`) | `misc007.sql` 1000 PASS; `btree01.sql` 100–500, 800 PASS (not: `btree01.sql` 600'de Rust önbellekli `MemPage.nFree` tutmadığı için bozuk serbest blok zincirini `INSERT 12` aşamasında daha erken yakalar) |
+| 8 | `d735a86` (`btree.c:4543-4562`) | Port'ta vardı (`begin_read_under_shared_lock` başlık sayfa sayısını `file_pages` ile sınırlar; `rollback_inner` ve `rollback_to_subsavepoint` bu sınırlandırılmış `tx_orig_page_count`/`orig_page_count`'u geri yükler) | `crates/sqliters-pager/src/lib.rs:4245-4265,7159-7162,7683-7685` | `corruptL.test` 65/65 PASS (`21.1`, `21.2` dahil) |
+| 9 | `0294463` (`sqliteInt.h`, `btree.c:3445`, `pager.c:1683`, `wal.c:1056`, `dbpage.c:404`, `pragma.c:687`) | Port edildi (`SQLITE_MAX_PGNO = 0xffff_fffe`; `wal_decode_frame`, `read_hot_section_header`, `playback_live_sections`, `read_savepoint_main_records`, `begin_read_under_shared_lock` WAL/non-WAL, `dbpage`, `pragma`) | `crates/sqliters-types/src/limits.rs:55-58`, `crates/sqliters-pager/src/wal.rs:297-302`, `crates/sqliters-pager/src/lib.rs:4139,4196,4238-4246,4398-4410,8468-8472,8625-8629,8662-8668`, `crates/sqliters-core/src/dbpage.rs:204`, `crates/sqliters-codegen/src/pragma.rs:256` (`47d8112f`) | `corruptN.test` 42/42 PASS (`9.1`/`9.2` 2 TiB sparse `0xFFFFFFFE`/`0xFFFFFFFF` dahil), `misc007.sql` 1300–1340: 6/6 PASS |
+| 10 | `b99c7b6` (`btree.c:4318`, `vdbeaux.c:3554`) | Port edildi (`commit_phase_one_internal` içinde `auto_vacuum_commit()` hatasında yapılan `rollback_with_trip` kaldırıldı; `rollback_failed_commit` `SQLITE_OK` (0) trip kodu kullanır) | `crates/sqliters-btree/src/lib.rs:1430-1449`, `crates/sqliters-core/src/txn.rs:138-145` (`79b83f6e`) | `misc007.sql` 1400–1410: 2/2 PASS, `sqliters-btree` 23/23 PASS |
+| 11 | `02256fd` (`pager.c:1644, 1727, 2906, 2956, 3057`) | Port'ta vardı (`replay_hot_journal_sections` yerel `page_size` ve tampon kullanır; `self.header.page_size` hata durumunda bile bozulmaz) | `crates/sqliters-pager/src/lib.rs:8255-8375` | `pagerfault3.test` 100/100 PASS (`pagerfault3-2` dahil), `misc007.sql` 1500–1540: 5/5 PASS |
+| 12 | `2f7172e` (`btree.c:10124`) | Port edildi (`delete_index_interior_cell`: `if off + sz > usable` denetimi eklendi) | `crates/sqliters-btree/src/lib.rs:5526-5534` (`92da8b23`) | `btree01.sql` 900 PASS |
+| 13 | `15644ae` (`btree.c:7502`) | Port'ta güvenli (Rust'ta panikleyen `assert!` yok; `balance.rs:1224` `i > *n_cell` için güvenli `SQLITE_CORRUPT` döner) | `crates/sqliters-btree/src/balance.rs:1224` | `sqliters-btree` 23/23 PASS (not: `btree01.sql` 1000 bozuk paylaşımlı sayfada C'nin hasarı sürdürmesi yerine `SQLITE_CORRUPT` döner, çökme/panik yok) |
+| 14 | `bc35c61` (`btree.c:9918`) | Port edildi (`bc_transfer_src_begin`: `(n_payload - n_local) / (usable - 4) >= page_count` denetimi) | `crates/sqliters-btree/src/btcursor.rs:974-984` (`5c90d3a2`) | `btree01.sql` 1100 PASS |
+| 15 | `b615d93` (`btree.c:6352-6368`) | Port edildi (`bc_row_count_est`: çarpım `f64` üzerinden hesaplanıp `i64::MAX`'a sınırlandırılır) | `crates/sqliters-btree/src/btcursor.rs:1981-1998` (`e3a94b4d`) | `btree01.sql` 1200 PASS |
+| 16 | `cf4fce1` (`os_unix.c:1008`) | Port'ta vardı (`ftruncate_fd` 64-bit `i64` kullanır, 2 GiB atlama kuralı yok) | `crates/sqliters-vfs/src/sys/unix.rs:553` | `sqliters-vfs` 64-bit `ftruncate` doğrulandı |
+| 17 | `f600b79` (`sqliteInt.h:1771`, `vdbe.c:8656, 8732`, `vdbeapi.c:939-945`, `tryeval.c:96`) | Port edildi (`DatabaseSet.n_no_vtab_exec`, `Vdbe::exec` `SQLITE_PREPARE_NO_VTAB` sayacı, `OP_VBegin`/`OP_VOpen` `"unsafe use of a virtual table"`, `tryeval('NOVTAB', ...)`, FTS5 gölge tablo yazmalarında `PREPARE_NO_VTAB`, checkout sırasında `busy_caps` + `NO_VTAB` planlama yolu) | `crates/sqliters-vdbe/src/vdbe.rs:505-516,3942-3950,6656-6664,6820-6828`, `crates/sqliters-core/src/{db_set.rs,vdbe_host.rs,cgen.rs,lib.rs,vtab.rs,misc_ext/tryeval.rs}`, `crates/sqliters-ext/src/fts5_index.rs` (`aeb97211`, `eb4c0834`) | `misc007.sql` 300–403: 11/11 PASS, `vtabrecurse.test` 9.1–9.5: 5/5 PASS (not: `vtabrecurse.test` 1–8 `vtablog` statik eklentisi gerektirir), `prepare_v3_flags` 3/3 PASS |
+| 18 | `b3b5265` (`vdbeaux.c:2017-2019`) | Port edildi (`P4Vtab.module_name` eklendi; `sqlite3_vdbe_display_p4_bytes` `vtab:<module_name>` yazar; `vtab_tests.rs` güncellendi) | `crates/sqliters-vdbe/src/vdbeaux.rs:165-171,1194`, `crates/sqliters-codegen/src/{alter,build,delete,insert,update,where_,vtab_tests}.rs` (`bddf2aba`) | `misc006.sql` 700 (`bytecode()` → `VOpen\|vtab:json_each`) PASS, `sqliters-codegen` 48/48 PASS (`explain_equals_c` 346/346 + `vtab_tests` 9/9) |
+| 19 | `195a22d` (`hash.c:266`, `global.c:299`, `main.c:4385`, `test1.c:8178,8233`, `shell.c.in:13592,13767`, `build.c`, `select.c`, `trigger.c`, `vtab.c`) | Port edildi (`mx_hash`/`set_mx_hash`, `SQLITE_TESTCTRL_MXHASH` Tcl/CLI, `tblHash`/`idxHash`/`trigHash`/`fkeyHash`/subquery sütun `ht`/`aFunc`/`aCollSeq`/`aModule` sınırları ve `SQLITE_NOMEM` yayılımı) | `crates/sqliters-types/src/limits.rs:60-72`, `crates/sqliters-codegen/src/{sqliteint,trigger,build_tab,vtab,select}.rs`, `crates/sqliters-core/src/{execution_context,vtab,lib,vdbe_host}.rs`, `crates/sqliters-tcltest/src/harness.rs:5071`, `crates/sqliters-cli/src/dotcmd.rs:2095,2165` (`1e125b58`) | `mxhash.test` 25/25 PASS |
+| 20 | `3c2769d` (`where.c:8112`) | Port edildi (`where_.rs` `WITHOUT ROWID` PK sütun dizinlemesinde güvenli `ai_column.get(...)`) | `crates/sqliters-codegen/src/where_.rs:5711-5715` (`1e125b58`) | `sqliters-codegen` 48/48 PASS |
+
+## 3. Doğrulama Özeti
+
+- **Derleme ve Clippy:** `tclsuite` ve `sqliters` temiz derlendi; düzenlenen tüm dosyalarda Clippy 0 hata, 0 uyarı.
+- **Rust testleri:**
+  - `cargo test -p sqliters-btree --lib`: 23/23 ok
+  - `cargo test -p sqliters-pager --lib`: 38/38 ok
+  - `cargo test -p sqliters-vdbe --lib`: 15/15 ok
+  - `cargo test -p sqliters-codegen --features sqliters-types/math-functions,sqliters-types/fts5,sqliters-types/rtree --lib`: 48/48 ok (`explain_equals_c` 346/346 + `vtab_tests` 9/9)
+  - `cargo test --test prepare_v3_flags`: 3/3 ok
+  - `cargo test --features fts3 --test trunk_denetim`: 22/22 ok
+- **Tcl (`tclsuite`, `27b37bc5`):** `mxhash.test` 25/25, `delete4.test` 48/48, `corruptL.test` 65/65, `corruptN.test` 42/42, `pagerfault3.test` 100/100, `vtabrecurse.test` 9.1–9.5 5/5 (1–8 `vtablog` gerektirir).
+- **CLI (`sqliters --unsafe-testing`, `27b37bc5`):** `misc004.sql` 201/201 (yalnız `percentile()` 2000–2004 hariç), `misc006.sql` 100–110 & 700 PASS, `misc007.sql` 300–403 (11/11), 800–820 (3/3), 1000 (1/1), 1300–1340 (6/6), 1400–1410 (2/2), 1500–1540 (5/5) PASS; `btree01.sql` 100–500, 800, 900, 1100, 1200 PASS (600 & 1000 yukarıda belgelendi).
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli, başka değişiklik veya geçici dosya yok.
+
+
+# Tur 12 (Koordinatör Tur 3 — Kalan Upstream Trunk 28836e0..27b37bc5 Tamamlama, 2026-12-23)
+
+Taban `yetenek` `15a184e1` (Tur 2 sonu), hedef referans C trunk `27b37bc52ecc262e032936c5eb5971df212b84cd` (3.56.0).
+Commit aralığı: `e3ef236a..2415ed43` (11 kod commit'i + bu devir notu).
+
+## 1. Görev 3A — Workspace Test Düzeltmeleri
+
+- **`e3ef236a`**:
+  - `tests/trunk_denetim.rs`: `fts3` özelliği gerekmeden çalışan `cast_clears_from_bind_for_scalar_udf` eklendi; `cast_clears_from_bind_for_fts3_tokenizer` `#[cfg(feature = "fts3")]` kapısı arkasına alındı (`cargo test --test trunk_denetim`: **22/22 PASS**).
+  - `crates/sqliters-core/src/c_align_h5_tests.rs:1455`: `corruption_inside_a_transaction_makes_the_connection_refuse_writes` beklentisi `a82bb00` sonrası C `27b37bc5` davranışıyla (yazma deyimi `SQLITE_CORRUPT != SQLITE_CORRUPT_VTAB` sonrası `SQLITE_ERROR` / işlem geri alınır) hizalandı (**1/1 PASS**).
+
+## 2. Görev 3B — `0fe0bc3` (`SQLITE_MAX_RECURSION`, `SQLITE_LIMIT_RECURSION`, `SQLITE_DBSTATUS_RECURSION`)
+
+- **`26a99700`**:
+  - `crates/sqliters-types/src/compile_options.rs`: `MAX_RECURSION=100` (derleme seçeneği listesi).
+  - `crates/sqliters-codegen/src/consts.rs`, `sqliteint.rs`: `SQLITE_LIMIT_RECURSION = 16`, `SQLITE_DBSTATUS_RECURSION = 14`, `SQLITE_MAX_RECURSION = 100`.
+  - `crates/sqliters-core/src/db_set.rs`, `vdbe_host.rs`, `cgen.rs`, `lib.rs`: `Arc<RecursionState>` (`AtomicI32` ile yeniden-girişli `limit(16)` ve `db_status64(14)` erişimi); `Vdbe::exec` (`vdbe.rs`) giriş/çıkışta özyineleme derinliği sayacı + `"too many levels of recursion"` hatası; `CgenHost::schema_rows` (`cgen.rs`) `!slot.c_loaded` için 1 özyineleme katmanı sayar (`prepare.c:392` `sqlite3InitOne`).
+  - `crates/sqliters-tcltest/src/harness.rs`: `SQLITE_LIMIT_RECURSION` ve `SQLITE_DBSTATUS_RECURSION` Tcl bağlantıları.
+  - `crates/sqliters-cli/src/dotcmd.rs`, `main.rs`: `.limit recursion` ve `.stats` `Maximum Recursion Depth:` çıktısı.
+  - **Doğrulama:** `sqllimits1.test` **3151/3151 PASS**, `ctime.test` **79/79 PASS**, CLI `.limit recursion` ve `.stats` C referans ikilisiyle (`target/sqlite-ref/sqlite3`) bayt bayt eşleşti.
+
+## 3. Görev 3C — Yeniden-Girişli Sanal Tablo, Şema Sıfırlama, `PRAGMA encoding` ve `vtablog` (7 C Commit)
+
+| # | C commit | Durum | Rust dosya:satır & commit | Test kanıtı (`27b37bc5`) |
+|---|---|---|---|---|
+| 1 | `340a9fa` (`pragma.c:2327`) | Port edildi (`!p.db.encoding_fixed && p.db.n_vdbe_active == 0` denetimi; etkin deyim varken `PRAGMA encoding` değişimi yok sayılır) | `crates/sqliters-codegen/src/{sqliteint.rs,pragma.rs}`, `crates/sqliters-core/src/cgen.rs` (`d8f5f821`) | `enc4.test` **1118/1118 PASS** |
+| 2 | `d574594` (`vtab.c`, `vdbeaux.c`, `ext/misc/vtablog.c`) | Port edildi (`open_ctx`/`disconnect_ctx`/`eof_ctx`/`close_ctx`, `free_cursor_nn` içinde `vtab_close`, `disconnect_all_vtabs`/`unlock_and_reap_vtabs`, `vtablog` güvenli Rust portu) | `crates/sqliters-types/src/vtab_api.rs`, `crates/sqliters-vdbe/src/vdbe.rs`, `crates/sqliters-core/src/{vdbe_host.rs,vtab.rs,lib.rs}`, `crates/sqliters-tcltest/src/{vtab_helpers.rs,harness.rs}` (`8a02e298`) | `schemareset.test` 6.0–6.5 PASS, `vtab4.test` **18/18 PASS**, `schemafault.test` **21/21 PASS** |
+| 3 | `1e167bc` (`vdbeblob.c:514`, `vdbeaux.c:2512`) | Port edildi (`OpenBlobState` `compiled_c_expire_seq`/`compiled_c_expire_using` ile preupdate öncesi `SQLITE_ABORT`; duraklatılmış `EXPLAIN` için `RunningExec::MaterializedNoLock` süre dolumu denetimi) | `crates/sqliters-core/src/{db_set.rs,blob.rs,lib.rs}` (`bcfed45d`) | `schemareset.test` **51/51 PASS** |
+| 4 | `ddce6cc` (`attach.c`, `vacuum.c`, `vtab.c`, `vdbe.c`) | Port edildi (`c_parse_active` ile `ATTACH`/`DETACH`/`VACUUM` koruması, `vtab_in_sync_depth` ile `xSync`/`xCommit`/`xRollback` içinde `OP_Savepoint` engeli ve `OR ROLLBACK` -> `Abort` düşürmesi) | `crates/sqliters-core/src/{attach.rs,db_set.rs,vdbe_host.rs,vtab.rs,lib.rs}`, `crates/sqliters-vdbe/src/vdbe.rs` (`16ae66b4`) | `vtabrecurse.test` **68/68 PASS** |
+| 5 | `6e5523c` (`vtab.c`, `alter.c`, `vdbe.c`) | Port edildi (`vtab_rename` `xRename` sırasında eski adı checkout'ta tutar; `c_find_table` kilitli sanal tablo mesajı `"database table is locked"`; `open_vtab_stmt_savepoint` `OP_Transaction`'da şema çerez denetimi sonrasına taşındı; `has_integrity` içine `"vtablog"`) | `crates/sqliters-core/src/{vdbe_host.rs,vtab_calls.rs,cgen.rs}`, `crates/sqliters-vdbe/src/vdbe.rs` (`16ae66b4`) | `vtabrecurse.test` **68/68 PASS**, `alter.test` **122/122 PASS**, `vtab_alter.test` **13/13 PASS**, `vtab1.test` **222/222 PASS** |
+| 6 | `416d42e` (`main.c`, `vdbeaux.c`, `vtab.c`) | Port edildi (`c_writer_expire_seq` + `writer_expire_stamp` + `c_expire_running_writers`; `abort_roll_back_all` iç geri alma sonrası çalışan dış yazıcıları düşürür ve `schema_changed` üzerinde `c_reset_all_schemas` çağırır) | `crates/sqliters-core/src/{db_set.rs,txn.rs,lib.rs}`, `crates/sqliters-vdbe/src/vdbe.rs` (`16ae66b4`) | `vtabrecurse.test` **68/68 PASS**, `schemareset.test` **51/51 PASS** |
+| 7 | `75f3783` (`build.c`, `vtab.c`) | Port edildi (`c_clear_all_schemas` ertelenmiş `unlock_pending=true` + `is_constructing` `DB_ResetWanted` yönetimi; `parse_schema_reload` sırasında güvenli yeniden yükleme) | `crates/sqliters-core/src/{db_set.rs,vdbe_host.rs}` (`16ae66b4`) | `vtabrecurse.test` **68/68 PASS**, `schemafault.test` **21/21 PASS** |
+
+## 4. Görev 3D — Pencere, Planlayıcı, Alt Tür, UTF-16 `prepare16` ve `sqlite3_complete` (14 C Commit)
+
+| # | C commit | Durum | Rust dosya:satır & commit | Test kanıtı (`27b37bc5`) |
+|---|---|---|---|---|
+| 1 | `23f753e` (`window.c`) | Port edildi (pencere alt-seçiminde alt tür taşıma + `window_sub_column`) | `crates/sqliters-codegen/src/window.rs` (`d2b16fdf`) | `window1.test` **395/395 PASS** |
+| 2 | `68e3758` (`window.c`, `parse.y`) | Port edildi (ileri referanslı `WINDOW` zincirleme; `sqlite3_window_chain` çözümlemesi ertelendi + `"recursive window chain"`) | `crates/sqliters-codegen/src/{parse.rs,window.rs}` (`d2b16fdf`) | `window1.test` **395/395 PASS** |
+| 3 | `8ddcf3b` (`window.c`) | Port edildi (`window_sub_column` ve pencere zinciri doğrulaması) | `crates/sqliters-codegen/src/window.rs` (`d2b16fdf`) | `window1.test` **395/395 PASS** |
+| 4 | `3dd3417` (`expr.c`, `window.c`, `parse.y`) | Port edildi (`TK_SUBTYPE = 187`, `expr_node_can_return_subtype` ve `sqlite3_expr_code_target` `OP_GetSubtype`/`OP_SetSubtype` üretimi) | `crates/sqliters-codegen/src/{tk.rs,exprcode.rs,window.rs}` (`d2b16fdf`) | `window1.test` **395/395 PASS**, `sqlite_test_suite -- window1` PASS |
+| 5 | `453b6df` (`expr.c`) | Port edildi (`sqlite3_expr_text_may_be_numeric` `TK_IF_NULL_ROW` düğümlerini atlar) | `crates/sqliters-codegen/src/expr.rs` (`26e0dba9`) | `autoindex6.test` **12/12 PASS** |
+| 6 | `e51167d` (`insert.c`) | Port edildi (`xfer_compatible_index` `is_primary_key()` eşliği) | `crates/sqliters-codegen/src/insert.rs` (`26e0dba9`) | `insert4.test` **107/107 PASS** |
+| 7 | `aaf3117` (`build.c`) | Port edildi (`sqlite3_open_temp_database` `explain != 0` iken izin verir) | `crates/sqliters-codegen/src/build.rs` (`26e0dba9`) | `EXPLAIN PRAGMA temp.integrity_check;` C CLI ile birebir eşleşti |
+| 8 | `7956863` (`expr.c`) | Port edildi (`sqlite3_expr_code_in` `aff >= SQLITE_AFF_TEXT` için `r_lhs` kopyalar) | `crates/sqliters-codegen/src/exprcode.rs` (`26e0dba9`) | `join8.test` **108/108 PASS**, `indexexpr1.test` **144/144 PASS** |
+| 9 | `b0bd984` (`prepare.c`) | Port edildi (`sqlite3_utf16_byte_len`, `utf16_bytes_to_utf8` BOM/bozuk vekil kuyruk ofseti, `SQLITE_LIMIT_LENGTH` -> `SQLITE_TOOBIG "statement too long"`) | `crates/sqliters-tcltest/src/harness.rs` (`de310721`) | `capi3-2.10..2.17` PASS (250/256; kalan 6 önceden var olan `capi3-10-*` `memdebug_fail 1`) |
+| 10 | `d26214a` (`complete.c`, `shell.c.in`) | Port edildi (`is_complete`, `first_statement_end_offset`, `sqlite3_incomplete`: `\v`, UTF-8 BOM `EF BB BF`, Tcl değişkenleri `$a(...)`/`::`) | `crates/sqliters-syntax/src/complete.rs`, `crates/sqliters-cli/src/main.rs` (`a76a2832`) | `main.test` **104/104 PASS**, `complete_sql.sql` 470 PASS, `shell2-1.4.7b` PASS, `sqliters-syntax --lib` **12/12 PASS** |
+| 11 | `6aa7b4d` (`expr.c`, `select.c`, `where.c`) | Port edildi (`b_clr_subtype`, `VIRTUAL` sütun alt tür denetimi + `p_idx_epr` atlama, `subst_expr` yumuşak harmanlama, `!p.idx(probe).b_has_v_col`) | `crates/sqliters-codegen/src/{sqliteint.rs,exprcode.rs,flatten.rs,where_.rs}` (`26e0dba9`) | `subtype1.test` **33/33 PASS**, `gencol1.test` **182/182 PASS**, `indexexpr1.test` **144/144 PASS** |
+| 12 | `6983525` (`expr.c`) | Port edildi (`find_or_create_agg_info_column` `EP_SubtArg` yayılımı) | `crates/sqliters-codegen/src/expr.rs` (`26e0dba9`) | `subtype1.test` **33/33 PASS** |
+| 13 | `1a469a8` (`update.c`) | Port edildi (iki geçişli `UPDATE` içinde `n_query_loop` ve `SubParseState.n_query_loop`) | `crates/sqliters-codegen/src/{update.rs,trigger.rs}` (`26e0dba9`) | `returning1.test` **98/98 PASS**, `sqliters-codegen` **48/48 PASS** |
+| 14 | `2426908` (`trigger.c`) | Port edildi (`returning_apply_ignore` `ON CONFLICT IGNORE` / `RETURNING` eşliği) | `crates/sqliters-codegen/src/trigger.rs` (`26e0dba9`) | `returning1.test` **98/98 PASS** |
+
+## 5. Görev 3E — Sertleştirme, VACUUM, Authorizer (8 Madde) + 9 C-Özel Commit Denetimi
+
+| # | C commit | Durum | Rust dosya:satır & commit | Test kanıtı (`27b37bc5`) |
+|---|---|---|---|---|
+| 1 | `5291906` & `8a88ac7` (`prepare.c`, `build.c`) | Port edildi (salt-okunur DB'de yalnız SQL `"CREATE TRIGGER "` ile başlıyorsa tetikleyici satırı atlanır) | `crates/sqliters-core/src/{db_set.rs,schema.rs}`, `crates/sqliters-codegen/src/build_tab.rs` (`b494f14c`) | `auth.test` **396/396**, `vacuum2.test` **40/40** |
+| 2 | `cff504a` (`build.c`) | Port edildi (`sqlite3_create_index` `init_busy` durumunda da `sqlite_schema`/`sqlite_temp_schema` indekslemesini reddeder) | `crates/sqliters-codegen/src/build_tab.rs` (`b494f14c`) | `auth.test` **396/396**, `sqliters-codegen` **48/48** |
+| 3 | `07d717b` & `077dcbf` (`vacuum.c`) | Port edildi (`vacuum` DB kapanmadan önce `vtab_rollback_all`; `vacuum_exec_sql_once` ön-ek listesi `"CREATE TABLE "`/`"CREATE INDEX "`/`"CREATE UNIQUE INDEX "`/`"INSERT INTO "` + `fault_sim(601)` olarak daraltıldı) | `crates/sqliters-core/src/vdbe_host/vacuum.rs` (`b494f14c`) | `vacuum2.test` **40/40 PASS** |
+| 4 | `002622a` (`expr.c`) | Port edildi (`analyze_aggregate` hata durumunda `a_col[i_agg].p_c_expr = ExprId::NULL` temizler) | `crates/sqliters-codegen/src/expr.rs` (`b494f14c`) | `sqliters-codegen` **48/48 PASS** |
+| 5 | `b95bb0a` (`resolve.c`) | Port edildi (`FULL JOIN USING` `fj_match` döngüsünde her terimin kendi `p.tab(t).i_db` değeri `sqlite3_auth_read`'e iletilir) | `crates/sqliters-codegen/src/resolve.rs` (`b494f14c`) | `auth.test` **396/396 PASS**, `auth3.test` **28/28 PASS** |
+| 6 | `1f7aae0` (`select.c`) | Port edildi (`join_column_expr` `USING`/`NATURAL JOIN` sütunlarını `sqlite3_auth_read` ile yetkilendirir; görünüm/CTE genişletmesinde `p.z_auth_context` kurulur) | `crates/sqliters-codegen/src/select.rs` (`b494f14c`) | `auth.test` **396/396 PASS** (`auth-9.19` dahil), `auth2.test` **19/19 PASS** |
+| 7 | `31a283a` (`insert.c`) | Port edildi (`DBFLAG_Vacuum` iken `xfer_optimization` kaynak tablo authorizer denetimini atlar) | `crates/sqliters-codegen/src/insert.rs` (`b494f14c`) | `vacuum2.test` **40/40 PASS**, `auth.test` **396/396 PASS** |
+| 8 | `50453c0` & `66d1cb3` (`alter.c`, `build.c`, `vtab.c`) | Port edildi (`alter_find_col` `SQLITE_ALTER_TABLE` `SQLITE_IGNORE` dönüşünde sessiz `None`; `sqlite3_start_table` `SQLITE_CREATE_VTABLE` `SQLITE_IGNORE` sessiz no-op) | `crates/sqliters-codegen/src/{alter.rs,build_tab.rs,parse.rs,vtab.rs}` (`b494f14c`) | `alterauth.test` **32/32 PASS**, `vtab3.test` **24/24 PASS** |
+| 9 | `e43167d` (`src/test_vfs.c`, `test/pager1.test`) | Port edildi (`HarnessVfsFile::notify_commit_phase_two` `TestVfsEvent::FileControl` ile `"COMMIT_PHASETWO"` çağırır; pager tarafındaki `eState<=PAGER_READER` koruması zaten mevcuttu) | `crates/sqliters-tcltest/src/harness.rs:1456-1472` (`2415ed43`) | `pager1.test` **1378/1378 PASS** (`pager1-45.1..45.6` dahil) |
+| 10 | `627e962`, `80108e7`, `c6a8d20`, `a826a62`, `77ede97`, `fdf99f4`, `aa57340`, `57f9488` | Geçerli değil (C-özel: MSVC `INFINITY`/`signbit` uyarıları, `sqlite.h.in` belge yorumu, C-özel mikro-iyileştirme/Faz 7, C `Parse.nErr`/kanıt makroları, `ALWAYS()`, C OOM ilklendirilmemiş değişken) | — | Denetlendi, Rust portu etkilemiyor |
+
+## 6. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme:** `cargo check --workspace --all-targets`: 0 hata; düzenlenen tüm crate ve test dosyalarında 0 derleyici uyarısı.
+- **Rust testleri:**
+  - `cargo test -p sqliters-codegen --features sqliters-types/math-functions,sqliters-types/fts5,sqliters-types/rtree --lib`: **48/48 ok** (`explain_equals_c` + `vtab_tests`)
+  - `cargo test -p sqliters-syntax --lib`: **12/12 ok**
+  - `cargo test --test trunk_denetim`: **22/22 ok**
+  - `cargo test -p sqliters-core --features fts5 --lib corruption_inside_a_transaction_makes_the_connection_refuse_writes`: **1/1 ok**
+  - `cargo test --test sqlite_test_suite -- window1`: **1/1 ok**
+- **Tcl (`tclsuite`, `27b37bc5`):** `sqllimits1` 3151/3151, `ctime` 79/79, `enc4` 1118/1118, `vtab4` 18/18, `schemafault` 21/21, `schemareset` 51/51, `vtabrecurse` 68/68, `alter` 122/122, `vtab_alter` 13/13, `vtab1` 222/222, `window1` 395/395, `autoindex6` 12/12, `insert4` 107/107, `subtype1` 33/33, `gencol1` 182/182, `indexexpr1` 144/144, `join8` 108/108, `returning1` 98/98, `main` 104/104, `auth` 396/396, `auth2` 19/19, `auth3` 28/28, `alterauth` 32/32, `vtab3` 24/24, `vacuum2` 40/40, `pager1` 1378/1378, `capi3` 250/256 (`capi3-2.10..2.17` PASS; kalan 6 önceden var olan `capi3-10-*`).
+- **CLI (`sqliters`, `27b37bc5`):** `.limit recursion` & `.stats` C ile birebir; `EXPLAIN PRAGMA temp.integrity_check;` C ile birebir; `complete_sql.sql` 470 PASS; `shell2-1.4.7b` PASS.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici `zz_*` dosyası yok; çalışan arka plan süreci yok.

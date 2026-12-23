@@ -1216,9 +1216,10 @@ impl YyParser {
                 m!(-4).id = m!(-1).id;
             }
             318 => {
-                // windowdefn_list ::= windowdefn_list COMMA windowdefn
+                // windowdefn_list ::= windowdefn_list COMMA windowdefn (trunk 3dd3417:
+                // sqlite3WindowChain runs later in sqlite3WindowUpdate so WINDOW definitions
+                // may refer to windows declared later in the list).
                 let (y, z) = (WindowId(m!(-2).id), WindowId(m!(0).id));
-                crate::window::sqlite3_window_chain(p, z, y);
                 p.wm(z).p_next_win = y;
                 m!(-2).id = z.0;
             }
@@ -1330,7 +1331,7 @@ impl YyParser {
                 // create_table ::= createkw temp TABLE ifnotexists nm dbnm
                 let (n1, n2, temp, noerr) = (m!(-1).tok, m!(0).tok, m!(-4).i, m!(-2).i);
                 {
-                    crate::build_tab::sqlite3_start_table(p, &n1, &n2, temp != 0, false, false, noerr != 0);
+                    crate::build_tab::sqlite3_start_table(p, &n1, &n2, temp != 0, false, None, noerr != 0);
                 }
             }
             14 => {} // createkw ::= CREATE   (disableLookaside)

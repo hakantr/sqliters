@@ -72,8 +72,8 @@ impl CollRt {
             name: cc.name.to_string(),
             is_binary: false,
             cmp: Arc::new(move |a: &[u8], b: &[u8]| {
-                let sa = String::from_utf8_lossy(a);
-                let sb = String::from_utf8_lossy(b);
+                let sa = sqliters_types::value::c_utf8_text(a);
+                let sb = sqliters_types::value::c_utf8_text(b);
                 match f(&sa, &sb) {
                     Ok(std::cmp::Ordering::Less) => -1,
                     Ok(std::cmp::Ordering::Greater) => 1,
@@ -224,6 +224,10 @@ impl Clone for Mem {
         }
     }
 }
+
+/// Flags for `Mem::integer_affinity` (`vdbeInt.h`, trunk `002a9ab`).
+pub const INTAFF_FROMTEXT: u8 = 0x01;
+pub const INTAFF_KEEPNEGZERO: u8 = 0x02;
 
 impl Mem {
     /// The `sqlite3VdbeMemGrow()` / `sqlite3VdbeMemClearAndResize()` charge: the budget share
@@ -488,35 +492,33 @@ impl Mem {
         self.real_value() != 0.0
     }
 
-    /// `MemSetTypeFlag(p, f)`
+    /// `MemSetTypeFlag(p, f)` (`vdbeInt.h:364`, trunk `c6a90bf`): clears type, zero, and
+    /// `MEM_FromBind` flags before setting `f`.
     #[inline]
     pub fn set_type_flag(&mut self, f: u16) {
         self.pointer = None;
         // MemSetTypeFlag changes the type while retaining the previous allocation.
-        self.flags = (self.flags & !(MEM_TYPE_MASK | MEM_ZERO)) | f;
+        self.flags = (self.flags & !(MEM_TYPE_MASK | MEM_ZERO | MEM_FROM_BIND)) | f;
     }
 
-    /// `sqlite3VdbeIntegerAffinity(pMem, bFromText)`: the MEM is already a MEM_Real or
-    /// MEM_IntReal. Try to make it a MEM_Int if we can: only if the REAL has no fractional part
-    /// and the value can be exactly expressed as a signed 64-bit integer.
+    /// `sqlite3VdbeIntegerAffinity(pMem, eFlags)` (`vdbemem.c:830`, trunk `002a9ab`): the MEM is
+    /// already a MEM_Real or MEM_IntReal. Try to make it a MEM_Int if we can: only if the REAL
+    /// has no fractional part and the value can be exactly expressed as a signed 64-bit integer.
     ///
-    /// `from_text` is true if the MEM was originally text. Then -9223372036854775808.0 is not
-    /// converted: text with that value would already have become an integer, so the original
-    /// text was some nearby value with the same IEEE 754 representation. A value that started
-    /// out as REAL may become -9223372036854775808.
-    pub fn integer_affinity(&mut self, from_text: bool) {
+    /// If `INTAFF_FROMTEXT` is set, the MEM was originally text, so -9223372036854775808.0 is not
+    /// converted. If `INTAFF_KEEPNEGZERO` is set (REAL affinity only), -0.0 stays a REAL.
+    pub fn integer_affinity(&mut self, e_flags: u8) {
         if self.flags & MEM_INT_REAL != 0 {
             self.set_type_flag(MEM_INT);
         } else {
             let ix = sqlite3_real_to_i64(self.r);
-            // Only mark the value as an integer if (1) the round-trip conversion real->int->real
-            // is a no-op, and (2) the integer is not the largest (nor, for text, the smallest)
-            // possible.
-            // (3) "(ix || !signbit(pMem->u.r))": -0.0 stays a REAL
+            // (1) round-trip real->int->real is a no-op,
+            // (2) integer is neither LARGEST_INT64 nor (from text) SMALLEST_INT64,
+            // (3) KEEPNEGZERO leaves -0.0 as REAL; other affinities convert -0.0 to 0.
             if self.r == ix as f64
                 && ix < LARGEST_INT64
-                && (!from_text || ix > SMALLEST_INT64)
-                && (ix != 0 || !self.r.is_sign_negative())
+                && ((e_flags & INTAFF_FROMTEXT) == 0 || ix > SMALLEST_INT64)
+                && (ix != 0 || (e_flags & INTAFF_KEEPNEGZERO) == 0 || !self.r.is_sign_negative())
             {
                 self.i = ix;
                 self.set_type_flag(MEM_INT);
@@ -561,6 +563,8 @@ impl Mem {
     }
 
     pub fn cast_with_encoding(&mut self, aff: u8, encoding: u8) {
+        // vdbemem.c:956 (trunk a080e2a): a CAST result is not a bound parameter
+        self.flags &= !MEM_FROM_BIND;
         if self.flags & MEM_NULL != 0 {
             return;
         }
@@ -582,8 +586,11 @@ impl Mem {
                 self.flags |= (self.flags & MEM_BLOB) >> 3;
                 self.apply_affinity_with_encoding(SQLITE_AFF_TEXT, encoding);
                 self.flags &= !(MEM_INT | MEM_REAL | MEM_INT_REAL | MEM_BLOB | MEM_ZERO);
-                if encoding != 1 {
-                    self.z.truncate(self.z.len() & !1);
+                if encoding != 1 && (self.z.len() & 1) != 0 {
+                    // vdbemem.c:988-992 (trunk fcd110a): drop the final byte of an odd-length
+                    // UTF-16 string; the string is no longer known to be zero-terminated.
+                    self.z.pop();
+                    self.flags &= !MEM_TERM;
                 }
                 self.change_encoding(encoding);
                 self.flags |= MEM_TERM;
@@ -603,8 +610,8 @@ impl Mem {
         rc == 0
     }
 
-    /// `applyNumericAffinity(pRec, bTryForInt)` (vdbe.c)
-    pub fn apply_numeric_affinity(&mut self, b_try_for_int: bool) {
+    /// `applyNumericAffinity(pRec, bTryForInt)` (vdbe.c:356, trunk `002a9ab`)
+    pub fn apply_numeric_affinity(&mut self, b_try_for_int: u8) {
         let (r_value, rc) = self.real_value_rc();
         if rc <= 0 {
             return;
@@ -618,8 +625,8 @@ impl Mem {
         } else {
             self.r = r_value;
             self.flags |= MEM_REAL;
-            if b_try_for_int {
-                self.integer_affinity(true);
+            if b_try_for_int != 0 {
+                self.integer_affinity(b_try_for_int);
             }
         }
         // TEXT->NUMERIC is many->one.  Hence, it is important to invalidate the string
@@ -657,12 +664,14 @@ impl Mem {
     pub fn apply_affinity_with_encoding(&mut self, affinity: u8, encoding: u8) {
         if affinity >= SQLITE_AFF_NUMERIC {
             if self.flags & MEM_INT == 0 {
+                // vdbe.c:410 (trunk 002a9ab): only REAL affinity preserves the sign of -0.0
+                let e_flags = if affinity == SQLITE_AFF_REAL { INTAFF_KEEPNEGZERO } else { 0 };
                 if self.flags & (MEM_REAL | MEM_INT_REAL) == 0 {
                     if self.flags & MEM_STR != 0 {
-                        self.apply_numeric_affinity(true);
+                        self.apply_numeric_affinity(INTAFF_FROMTEXT | e_flags);
                     }
                 } else if affinity <= SQLITE_AFF_REAL {
-                    self.integer_affinity(false);
+                    self.integer_affinity(e_flags);
                 }
             }
         } else if affinity == SQLITE_AFF_TEXT {
@@ -762,6 +771,34 @@ impl Mem {
                 }
             }
         }
+    }
+
+    /// `sqlite3_column_text16()` bytes in native UTF-16 up to and including the first
+    /// even-aligned 16-bit zero terminator (`vdbe.c:3370-3385`, `vdbemem.c:988-994`,
+    /// `test1.c:6022-6028`, trunk `fcd110a`). Returns `None` for NULL.
+    pub fn to_utf16_native_terminated(&self) -> Option<Vec<u8>> {
+        if self.flags & MEM_NULL != 0 {
+            return None;
+        }
+        let native = if cfg!(target_endian = "little") { 2u8 } else { 3u8 };
+        let mut m = self.clone();
+        if m.flags & (MEM_STR | MEM_BLOB) == 0 {
+            m.stringify(false);
+        } else if m.flags & MEM_STR == 0 {
+            m.expand_blob_unbudgeted();
+            m.flags |= MEM_STR;
+        }
+        m.change_encoding(native);
+        // vdbe.c:3382-3385 (trunk fcd110a): three zero bytes guarantee a 16-bit NUL
+        // terminator at an even offset even when an odd-length UTF-16 string comes from
+        // a malformed database.
+        m.z.extend_from_slice(&[0, 0, 0]);
+        let mut n = 0usize;
+        while m.z[n] != 0 || m.z[n + 1] != 0 {
+            n += 2;
+        }
+        m.z.truncate(n + 2);
+        Some(m.z)
     }
 
     /// The value as a virtual-table module gets it (`sqlite3_value` of xUpdate/xFilter, a column of

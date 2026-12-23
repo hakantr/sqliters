@@ -127,7 +127,8 @@ pub use cursor::{
     BTCURSOR_MAX_DEPTH, BtreeCursorState, CursorId, CursorKind, CursorPagePos, CursorStack,
     SavedCursorKey, SkipNext,
 };
-pub use insert::AppendCursor;
+pub use insert::{AppendCursor, TransferDest};
+pub use btcursor::TransferSrc;
 pub use integrity::IntegrityReport;
 pub use page::{
     BtreePageType, IndexInteriorCell, IndexLeafCell, ParsedPage, PayloadBounds, RawIndexCell,
@@ -256,10 +257,8 @@ pub struct BtShared {
     /// The insert being run stores a cell prepared by `sqlite3BtreeTransferRow`
     /// (`BTREE_PREFORMAT`): its overflow pages are allocated with `nearby = 0`.
     preformat: bool,
-    /// `sqlite3BtreeTransferRow` is reading the source row: its overflow pages come from the
-    /// page cache (`sqlite3PagerGet(.., PAGER_GET_READONLY)`, btree.c:9893), never the direct
-    /// read of `accessPayload` (btree.c:5296).
-    transfer_read: bool,
+    /// The cell `sqlite3BtreeTransferRow` left in `pBt->pTmpSpace` for the insert that follows.
+    transfer_cell: Option<insert::TransferCell>,
     /// `BtreePayload.nZero` of the insert being run (`sqlite3BtreeInsert`): the payload is
     /// the data followed by this many zero bytes, which no caller buffer holds.
     pay_zero: usize,
@@ -1117,7 +1116,7 @@ impl BtShared {
             in_place_rows: Vec::new(),
             in_place_serial: 0,
             preformat: false,
-            transfer_read: false,
+            transfer_cell: None,
             pay_zero: 0,
             has_content: None,
         }
@@ -1429,23 +1428,19 @@ impl BtShared {
     fn commit_phase_one_internal(
         &mut self,
         super_journal: Option<&str>,
-        retain_read_on_av_err: bool,
         failed_vacuum_write: Option<&mut bool>,
     ) -> Result<()> {
         // (`sqlite3VdbeHalt`: the cursors of the statement are closed before it commits.)
         self.vc_close_all();
+        // sqlite3BtreeCommitPhaseOne / autoVacuumCommit (btree.c:4318, 4350-4355; trunk b99c7b6):
+        // do NOT roll back the pager inside autoVacuumCommit() on error; leave cleanup to the
+        // caller so active read cursors are not invalidated prematurely.
         if self.pager.transaction_state() == TransactionState::Write
             && !self.pager.is_commit_phase_one_done()
             && !self.pager.has_staged_raw_copy()
             && self.is_auto_vacuum()
-            && let Err(e) = self.auto_vacuum_commit()
         {
-            let _ = self.rollback_with_trip(
-                extended::SQLITE_ABORT_ROLLBACK,
-                false,
-                retain_read_on_av_err,
-            );
-            return Err(e);
+            self.auto_vacuum_commit()?;
         }
         if let Some(failed) = failed_vacuum_write {
             self.pager.commit_phase_one_for_vacuum(failed)
@@ -1455,10 +1450,9 @@ impl BtShared {
     }
 
     /// Executes Phase 1 of a two-phase commit (`sqlite3BtreeCommitPhaseOne` in `btree.c:4343-4364`),
-    /// running [`Self::auto_vacuum_commit`] first when `auto_vacuum` is active and rolling back with
-    /// cursor trip if `auto_vacuum_commit` fails.
+    /// running [`Self::auto_vacuum_commit`] first when `auto_vacuum` is active.
     pub fn commit_phase_one(&mut self, super_journal: Option<&str>) -> Result<()> {
-        self.commit_phase_one_internal(super_journal, false, None)
+        self.commit_phase_one_internal(super_journal, None)
     }
 
     /// Executes Phase 2 of a two-phase commit (`sqlite3BtreeCommitPhaseTwo` in `btree.c:4432-4459`).
@@ -1472,13 +1466,13 @@ impl BtShared {
     /// Commits the active write transaction, running [`Self::commit_phase_one`] followed by
     /// [`Self::commit_phase_two`].
     pub fn commit_retaining_read(&mut self, retain_read: bool) -> Result<()> {
-        self.commit_phase_one_internal(None, retain_read, None)?;
+        self.commit_phase_one_internal(None, None)?;
         self.commit_phase_two(retain_read, false)
     }
 
     pub fn commit_for_vacuum(&mut self) -> (Result<()>, VacuumCommitFailure) {
         let mut failed_main_write = false;
-        if let Err(error) = self.commit_phase_one_internal(None, false, Some(&mut failed_main_write)) {
+        if let Err(error) = self.commit_phase_one_internal(None, Some(&mut failed_main_write)) {
             let failure = if failed_main_write {
                 VacuumCommitFailure::MainWrite
             } else {
@@ -2461,27 +2455,45 @@ impl BtShared {
         }
 
         let pgno_move = self.allocate_btree_page(AllocMode::Exact(pgno_root))?;
-        // (auto-vacuum: the references of `btreeCreateTable` around `relocatePage` are not
-        // modelled; the allocated page is given back at once)
-        self.unpin(pgno_move);
+        // `pRoot`: the page object that `zeroPage` below makes the new root, and the reference
+        // `btreeCreateTable` holds on it until the end.
+        let mut held_root = pgno_move;
         if pgno_move != pgno_root {
             self.save_cursors_for_mutation(None, None)?;
-            let (e_type, ptr_page) = self.ptrmap_get(pgno_root)?;
-            if matches!(e_type, PtrmapType::RootPage | PtrmapType::FreePage) {
-                return Err(crate::corrupt_bkpt(format!(
-                    "unexpected ptrmap type {e_type:?} at new root target {pgno_root}"
-                )));
+            // releasePage(pPageMove)
+            self.unpin(pgno_move);
+            self.pin(pgno_root)?;
+            let mut held = pgno_root;
+            let r = (|| -> Result<()> {
+                let (e_type, ptr_page) = self.ptrmap_get(pgno_root)?;
+                if matches!(e_type, PtrmapType::RootPage | PtrmapType::FreePage) {
+                    return Err(crate::corrupt_bkpt(format!(
+                        "unexpected ptrmap type {e_type:?} at new root target {pgno_root}"
+                    )));
+                }
+                self.relocate_page(&mut held, e_type, ptr_page, pgno_move, false)
+            })();
+            // releasePage(pRoot): the reference is on `held` (`pgnoMove` once moved)
+            self.unpin(held);
+            r?;
+            // `btreeGetPage(pBt, pgnoRoot, &pRoot, 0)`: the page object went to `pgnoMove`
+            // (`sqlite3PagerMovepage`), the root page is read from the file now.
+            self.pin(pgno_root)?;
+            held_root = pgno_root;
+            if let Err(e) = self.pager.write_page(pgno_root) {
+                self.unpin(held_root);
+                return Err(e);
             }
-            self.relocate_page(pgno_root, e_type, ptr_page, pgno_move, false)?;
-            // `btreeCreateTable`: the page object went to `pgnoMove` (`sqlite3PagerMovepage`)
-            // and `btreeGetPage(pgnoRoot)` reads the page again — from the file. `zeroPage`
-            // below rewrites only the header, so the rest of the new root is that image.
-            self.pager.restore_stored_image(pgno_root)?;
         }
 
-        self.zero_root_page(pgno_root, flags)?;
-        self.ptrmap_put(pgno_root, PtrmapType::RootPage, 0)?;
-        self.pager.header_mut()?.largest_root_btree_page = pgno_root;
+        let r = (|| -> Result<()> {
+            self.ptrmap_put(pgno_root, PtrmapType::RootPage, 0)?;
+            self.pager.header_mut()?.largest_root_btree_page = pgno_root;
+            self.zero_root_page(pgno_root, flags)
+        })();
+        // sqlite3PagerUnref(pRoot->pDbPage)
+        self.unpin(held_root);
+        r?;
         Ok(pgno_root)
     }
 
@@ -2743,8 +2755,11 @@ impl BtShared {
             return Ok(None);
         }
 
+        // `btreeGetPage(pBt, (Pgno)iTable, &pPage, 0)`
+        self.pin(root_pgno)?;
         let max_root = self.pager.header().largest_root_btree_page;
         if root_pgno > max_root {
+            self.unpin(root_pgno);
             return Err(crate::corrupt_bkpt(format!(
                 "dropped root page {root_pgno} exceeds largest_root_btree_page ({max_root})"
             )));
@@ -2758,21 +2773,37 @@ impl BtShared {
         }
 
         if root_pgno < max_root {
+            // releasePage(pPage)
+            self.unpin(root_pgno);
             self.save_cursors_for_mutation(Some(max_root), None)?;
-            self.relocate_page(max_root, PtrmapType::RootPage, 0, root_pgno, false)?;
+            // `btreeGetPage(pBt, maxRootPgno, &pMove, 0)`, `relocatePage(.. pMove, ..)`,
+            // `releasePage(pMove)`: the reference moves with the page to `iTable`.
+            self.pin(max_root)?;
+            let mut held = max_root;
+            let r = self.relocate_page(&mut held, PtrmapType::RootPage, 0, root_pgno, false);
+            self.unpin(held);
+            r?;
             self.remap_open_cursor_roots(max_root, root_pgno);
-            // `btreeDropTable`: the page object went to `iTable` (`sqlite3PagerMovepage`) and
-            // `btreeGetPage(pBt, maxRootPgno)` reads the old number again, from the file,
-            // before `freePage2` (btree.c btreeDropTable).
-            self.pager.restore_stored_image(max_root)?;
-            self.free_page(max_root)?;
+            // `btreeGetPage(pBt, maxRootPgno, &pMove, 0)`: the page object went to `iTable`
+            // (`sqlite3PagerMovepage`), the old number is read from the file; then
+            // `sqlite3PagerWrite`, `freePage(pMove)`, `releasePage(pMove)`.
+            self.pin(max_root)?;
+            let r = self
+                .pager
+                .write_page(max_root)
+                .map(|_| ())
+                .and_then(|()| self.free_page_held(max_root));
+            self.unpin(max_root);
+            r?;
             self.pager.header_mut()?.largest_root_btree_page = new_max;
             Ok(Some(RootPageMove {
                 from: max_root,
                 to: root_pgno,
             }))
         } else {
-            self.free_page(root_pgno)?;
+            let r = self.free_page_held(root_pgno);
+            self.unpin(root_pgno);
+            r?;
             self.pager.header_mut()?.largest_root_btree_page = new_max;
             Ok(None)
         }
@@ -3520,6 +3551,9 @@ impl BtShared {
             (kind, n_cell, n_free, off, info, ovfl)
         };
         let _ = off;
+        // btree.c:10037 "rc = sqlite3PagerWrite(pPage->pDbPage);" comes before
+        // "BTREE_CLEAR_CELL(rc, pPage, pCell, info);" (which frees the overflow pages)
+        self.pager.write_page(pgno)?;
         if info.n_local != info.n_payload {
             let ovfl_page_size = usable as u32 - 4;
             let n_ovfl = (info.n_payload - info.n_local).div_ceil(ovfl_page_size);
@@ -5443,7 +5477,9 @@ impl BtShared {
         }
         let leaf = cur.page();
 
-        // Make the page writable, free the overflow pages of the entry, drop the cell.
+        // Make the page writable, free the overflow pages of the entry, drop the cell
+        // (btree.c:10037: the page is written before the cell is cleared).
+        self.pager.write_page(page)?;
         if info.n_local != info.n_payload {
             let ovfl_page_size = usable as u32 - 4;
             let n_ovfl = (info.n_payload - info.n_local).div_ceil(ovfl_page_size);
@@ -5483,12 +5519,13 @@ impl BtShared {
                 return Err(crate::corrupt_bkpt("leaf cell offset out of range"));
             }
             let sz = balance::cell_size(&lkind, usable as u32, d, off);
+            // sqlite3BtreeDelete (btree.c:10124; trunk 2f7172e): cell must not extend past usable page end.
+            if off + sz > usable {
+                return Err(crate::corrupt_bkpt("leaf cell extends past end of page"));
+            }
             // `insertCell(pPage, iCellIdx, pCell-4, nCell+4-(pCell[0]==2), pTmp, n)`: a leaf
             // cell reported with the 4-byte minimum really has 3 bytes when its payload is 2.
             let ins = sz + 4 - usize::from(d[off] == 2);
-            if off + ins - 4 > d.len() {
-                return Err(crate::corrupt_bkpt("leaf cell extends past end of page"));
-            }
             cellbuf.extend_from_slice(&[0, 0, 0, 0]);
             cellbuf.extend_from_slice(&d[off..off + ins - 4]);
             sz

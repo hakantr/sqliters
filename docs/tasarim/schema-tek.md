@@ -336,3 +336,38 @@ Denendi, kapanmadı: dört `ReadSchema` yerinde `slot.schema.loaded` yerine `slo
 - OP_Transaction SQLITE_SCHEMA: `changeCntOn=0` (vdbe.c:4392-4395) => `changes()` korunur.
 - C'nin testfixture'ı SQLITE_DEBUG: `OP_Goto` P5 fazladan `OP_ReleaseReg` adımı (vdbe.c:1125-1135) `sqlite_interrupt_count`u etkiler. gdb ile adım izi: `sqlite3.c:99103` kesme noktası (`target/koord/r93/gdb2`).
 - Eski katalog metriği 165 (değişmedi). `c_loaded` aynasını `schema.loaded` okuyucularının yerine koymak (4 yer) alter2/corrupt2/dbstatus2/e_uri/lock/schema3/shared/temptable'ı düşürdü; iki bayrağın kurulduğu anlar eşitlenmeden denenmemeli.
+
+## 17. 45. tur (R96)
+
+### ATTACH şema yüklemesi (Y-72)
+| C karar noktası | Port |
+|---|---|
+| attach.c:213-220 yuva bağlanır (`db->nDb++`), sonra `sqlite3Init` (attach.c:271) | `attach_func` yalnız dosyayı açar ve yuvayı `Schema::default()` ile bağlar; yükleme `WriteHost::init_attached_schema` |
+| prepare.c:360-368 `sqlite3BtreeBeginTrans` (`openedTransaction`) | `retry_btree(begin_read)` |
+| prepare.c:327-345 kodlama denetimi | okuma işleminden sonra, SELECT'ten önce (`attached databases must use the same text encoding...`) |
+| prepare.c:392 `sqlite3_exec` şema SELECT'i ayrı program | `read_schema_table` (adımları `sqlite_interrupt_count`a girer); eski katalog aynı okuma işleminde b-tree satırlarından kurulur |
+| prepare.c:410-417 `sqlite3BtreeCommit` | `end_read_if_unused` |
+| attach.c:276-290 hata: kapat, `sqlite3ResetAllSchemasOfConnection`, `nDb=iDb` | `detach_slot` + `c_reset_all_schemas` |
+Silinen: `attach_func`'ın eski okuması ve `z_file.is_empty()` ayrımı. adlı dosya için nl3/nl5 C ile aynı, nl7 14 = k13, sysfault 1380 = C, interrupt 3099, attach* = C, ioerr.test k13 ile aynı.
+
+Açık: ioerr-5'te C 43, port 47 G/Ç işlemi (CREATE TABLE ATTACH'tan sonraki ilk deyimde C 5, port 9). Fazla 4 işlem (kilit/oku/kilit aç döngüsü) CREATE hazırlığında `CgenHost::schema_rows(i_db=0)`ın ana şemayı yeniden okumasından: üreteç şema önbelleği (`adopt_schema_cache`) o hazırlıkta bulunamıyor (`take_schema_cache` None), ATTACH çalıştıktan sonraki ilk hazırlıkta. ATTACH'tan önce SELECT yapılınca aynı. k13'te de böyle (ATTACH'a bağlı değil, nDb değişince önbellek kaybı). Sonraki adım: önbelleğin nerede düştüğünü bul (`keep_schema_cache` çağrıları).
+
+### enc-11.2
+Kök: UTF-16 için kayıtlı harmanlama, UTF-8 değerle çağrılınca C değeri UTF-16'ya çevirir (vdbeCompareMemString -> sqlite3VdbeMemTranslate, READ_UTF8: taşkın dizi bitlerinin verdiği karakter). Port `String::from_utf8_lossy` kullanıyor, geçersiz UTF-8 U+FFFD olarak gidiyordu. `c_utf8_text` (types/value.rs) üç girişte (vdbemem.rs from_custom, lib.rs call_scoped_collation_in_session, decode_bytes). Uyarı: C'de aynı harmanlamanın UTF-8 kaydı varsa baytlar çevrilmeden gider; port `&str` aldığı için orada yaklaşık.
+
+### Eski katalog: `c_loaded` / `schema.loaded`
+Kök (R93'ün 8 dosyası): iki bayrak farklı anlarda kuruluyor. (1) `c_mark_schemas_loaded` hazırlığın başında, eski yükleyiciden önce çağrılıyor (lib.rs "c_reads_schema" bloğu); (2) eski katalog çerez değişince yerinde tazeleniyor (`refresh_open_tx_schemas`, `ensure_fresh_in_tx_for_schema`), C şeması değil; (3) yükleme hatasında (`unsupported file format`) C şeması yüklenmemiş kalmalı (prepare.c initone_error_out), port `c_loaded`ı işaretli bırakıyordu.
+Yapılan: `ensure_schemas_loaded_for_prepare` `already_loaded`/`prev_loaded` = `c_loaded && schema.loaded` (ikisi birden); hata yolunda `c_clear_schema`; ReadSchema "yüklü mü" denetimleri (lib.rs, module_blob.rs) `c_loaded`; denetim hazırlık başında alınır (`c_unloaded_bt`, işaretlemeden önce). R93'ün düşen 8 dosyası = k12. `WriteHost` modül deyimi (`run_module_statement_once`) hâlâ `schema.loaded`: `c_loaded` yapınca rtreeconnect (cargo) kırılıyor (iç içe vtab connect). `replace_schema`da `c_clear_schema` denendi: group65 (cargo) kırıldı, geri alındı.
+Okuyucular silinmedi: bayrak okuyucuları yalnız C bayrağına çevrilemedi (AND hâlinde); metrik 165 -> 162.
+
+## 18. 46. tur (R98)
+
+### ATTACH sonrası şema önbelleği kaybı (Y-72, ioerr-5)
+| C karar noktası | Port |
+|---|---|
+| attach.c:271 `sqlite3Init` ATTACH'ta yeni yuvanın şemasını yükler; main'in şeması sıfırlanmaz | ATTACH sonrası ilk hazırlıkta üretecin `a_schema[2]`si yüklenmemiş (şema satırları çekirdekte, yük yok) |
+| attach.c:276-290 yalnız hata yolunda `sqlite3ResetAllSchemasOfConnection` | `Parse::release_schema_cache` `any(!loaded)` ile önbelleğin tamamını (main dahil) düşürüyordu |
+Kök: ATTACH'tan sonra şemaya ihtiyaç duymayan ilk hazırlık (SELECT 'x' gibi) yeni yuvayı yüklemeden bitiyor, `release_schema_cache` hepsini bırakıyor; sonraki CREATE main'i yeniden okuyor (+4 G/Ç). Düzeltme: yüklenmemiş ve hiç dokunulmamış (`at == None`) yuva önbelleği düşürmez; yarım kalmış yük (`init_read_err`, `at` dolu) düşürür. ioerr-5: C 219 ad, port 235 -> 219. ioerr.test C ile fark 24 -> 0.
+
+### Bayrak çifti (denendi, kapanmadı)
+`ensure_schemas_loaded_for_prepare`'in üç `c_loaded && schema.loaded` denetimi ve `run_module_statement_once` `c_loaded`a çevrildi: cargo'da 13 yeni ad düştü (taban 59): rtree_ext_rtreeconnect (sqliteint.rs adopt `a_tab[id.ix()]` sınır dışı: iç içe vtab connect'te lent önbelleğin a_tab'ı kısa), vtab6, v6b_schema_init_order (2), v6b_codegen_snapshot (OP_Transaction P2 cookie), group64_strict_without_rowid (2), schema_cookie_and_generation_follow_c, deferred_flag..., eliminated_subquery..., scalar_prepare..., temp_schema_is_checked..., values_coroutine.... Birim testler `schema.loaded`ı tek başına kurar; C bayrağı kurulmadan yüklü sayılıyor. Geri alındı. Sonraki adım: önce rtreeconnect kökü (iç içe connect'te `c_loaded` iken lent önbellek yok -> a_tab uyumsuz), sonra testlerin kurulumları `c_loaded`a çevrilir.
