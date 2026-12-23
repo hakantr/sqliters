@@ -13777,6 +13777,7 @@ fn cmd_load_static_extension(
             "regexp" => sqliters_core::misc_ext::regexp::register_regexp(&conn),
             "totype" => sqliters_core::misc_ext::totype::register_totype(&conn),
             "basexx" | "base64" | "base85" => sqliters_core::misc_ext::basexx::register_basexx(&conn),
+            "vtablog" => conn.register_module(Arc::new(crate::vtab_helpers::VtabLogModule)),
             other => {
                 return Err(TclControl::Error(format!(
                     "unsupported static extension: {other}"

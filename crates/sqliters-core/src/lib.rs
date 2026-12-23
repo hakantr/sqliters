@@ -3770,6 +3770,57 @@ impl ConnectionInner {
         }
     }
 
+    /// Invokes `xDisconnect` (`disconnect_ctx`) on retired virtual tables with a live host
+    /// context so `xDisconnect` may execute recursive SQL (main.c:1257-1260, vtab.c:278-293;
+    /// trunk d574594).
+    pub(crate) fn disconnect_vtab_entries(
+        &mut self,
+        shared: &ConnectionShared,
+        entries: Vec<crate::vtab::ConnectedVTabEntry>,
+    ) {
+        for mut entry in entries {
+            let db_name = entry.db_name.clone();
+            let table_name = entry.table_name.clone();
+            if let crate::vtab::VTabInstanceState::Available(ref mut vt) = entry.state {
+                self.with_default_exec_ctx(shared, ActivitySummary::default(), |ctx| {
+                    let mut host_ctx = crate::vtab::CoreVTabHostContext::new(ctx, &db_name, &table_name);
+                    let _ = crate::vtab::catch_callback_panic("vtab xDisconnect", || {
+                        vt.disconnect_ctx(&mut host_ctx)
+                    });
+                });
+            }
+        }
+    }
+
+    /// `sqlite3VtabUnlockList` (prepare.c:812, build.c:696; trunk d574594/416d42e):
+    /// unlocks pending retired vtabs and runs `xDisconnect` with host context until drained.
+    pub(crate) fn unlock_and_reap_vtabs(&mut self, shared: &ConnectionShared) {
+        loop {
+            let entries = self.db_set.vtab_registry_mut().take_unlocked_for_disconnect();
+            if entries.is_empty() {
+                break;
+            }
+            self.disconnect_vtab_entries(shared, entries);
+        }
+    }
+
+    /// `disconnectAllVtab(db)` (main.c:1243-1272; trunk d574594):
+    /// retires all non-eponymous vtabs first, runs their `xDisconnect` callbacks (which may
+    /// execute SQL using eponymous tables or changing the schema), then disconnects eponymous
+    /// virtual tables.
+    pub(crate) fn disconnect_all_vtabs(&mut self, shared: &ConnectionShared) {
+        loop {
+            self.db_set.vtab_registry_mut().retire_all_non_eponymous_for_close();
+            let entries = self.db_set.vtab_registry_mut().take_unlocked_for_disconnect();
+            if entries.is_empty() {
+                break;
+            }
+            self.disconnect_vtab_entries(shared, entries);
+        }
+        let epo = self.db_set.vtab_registry_mut().take_all_eponymous_for_close();
+        self.disconnect_vtab_entries(shared, epo);
+    }
+
     fn with_default_exec_ctx<T>(
         &mut self,
         shared: &ConnectionShared,
@@ -5122,6 +5173,10 @@ impl Connection {
         if inner.trace_v2_mask() & TRACE_CLOSE != 0 {
             let _ = inner.call_trace_v2(TraceV2Event::Close { db: shared.conn_id });
         }
+
+        // main.c:1310: disconnectAllVtab(db) runs while the connection is still live so
+        // xDisconnect callbacks may run recursive SQL (trunk d574594).
+        inner.disconnect_all_vtabs(&self.shared);
 
         // `connectionIsBusy()` (`main.c`): an unfinalized statement, or a database of this
         // connection that is the SOURCE of an unfinished backup (`sqlite3BtreeIsInBackup`), makes
@@ -10626,7 +10681,7 @@ impl Statement {
         inner.authorizer.clear_panic();
         // (sqlite3Prepare: sqlite3VtabUnlockList) The virtual tables the new program uses
         // (its `P4_VTAB` operands) are noted for it.
-        inner.db_set.vtab_registry_mut().unlock_pending();
+        inner.unlock_and_reap_vtabs(shared);
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
         // (C connects a virtual table the generator meets as it codes the statement -
@@ -11907,7 +11962,11 @@ impl Statement {
     }
 
     fn reprepare_in_open_tx_logged(&mut self, inner: &mut ConnectionInner) -> Result<()> {
-        inner.db_set.vtab_registry_mut().unlock_pending();
+        if let Some(shared) = inner.shared_weak.upgrade() {
+            inner.unlock_and_reap_vtabs(&shared);
+        } else {
+            inner.db_set.vtab_registry_mut().unlock_pending();
+        }
         let (program, prev_stmt) = inner.db_set.vtab_registry_mut().begin_program();
         let _vtab_errors = cgen::VtabConnectErrorsScope::enter();
         let _prep_flags = cgen::PrepFlagsScope::enter(self.prep_flags);

@@ -778,6 +778,108 @@ impl VTabRegistry {
         }
     }
 
+    /// Clears `unlock_pending` on retired entries and returns all retired entries that are now
+    /// ready to be disconnected with host context (`sqlite3VtabUnlockList`, trunk d574594).
+    pub fn take_unlocked_for_disconnect(&mut self) -> Vec<ConnectedVTabEntry> {
+        for entry in &mut self.retired {
+            entry.unlock_pending = false;
+        }
+        self.take_reapable_retired()
+    }
+
+    /// Extracts all retired entries that nothing holds (`stmt_refs == 0 && !unlock_pending &&
+    /// !in_tx && Available`) so the caller can invoke `disconnect_ctx` with a live connection.
+    pub fn take_reapable_retired(&mut self) -> Vec<ConnectedVTabEntry> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.retired.len() {
+            let e = &self.retired[i];
+            if e.stmt_refs == 0
+                && !e.unlock_pending
+                && !e.in_tx
+                && matches!(e.state, VTabInstanceState::Available(_))
+            {
+                out.push(self.retired.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// `disconnectAllVtab` phase 1 (main.c:1248-1260, vtab.c:278-293; trunk d574594):
+    /// moves all non-eponymous connected virtual tables to `retired` (like `db->pDisconnect`)
+    /// without invoking `xDisconnect` yet, so the schema walk finishes before any `xDisconnect`
+    /// callback can run SQL that mutates the schema.
+    pub fn retire_all_non_eponymous_for_close(&mut self) {
+        let mut removed = Vec::new();
+        self.connected.retain(|_, bucket| {
+            let mut i = 0;
+            while i < bucket.len() {
+                if !bucket[i].is_eponymous {
+                    let mut entry = bucket.swap_remove(i);
+                    entry.unlock_pending = false;
+                    removed.push(entry);
+                } else {
+                    i += 1;
+                }
+            }
+            !bucket.is_empty()
+        });
+        self.retired.extend(removed);
+        for entry in &mut self.retired {
+            entry.unlock_pending = false;
+        }
+    }
+
+    /// `disconnectAllVtab` phase 2 (main.c:1261-1270; trunk d574594):
+    /// takes all eponymous virtual tables after non-eponymous `xDisconnect` callbacks have run.
+    pub fn take_all_eponymous_for_close(&mut self) -> Vec<ConnectedVTabEntry> {
+        let mut removed = Vec::new();
+        self.connected.retain(|_, bucket| {
+            let mut i = 0;
+            while i < bucket.len() {
+                if bucket[i].is_eponymous {
+                    removed.push(bucket.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            !bucket.is_empty()
+        });
+        removed
+    }
+
+    /// Retires non-eponymous tables in `db_names` (`None` = all schemas), deferring `xDisconnect`
+    /// by keeping `unlock_pending = true` when `defer_disconnect` is true (build.c:696; trunk 416d42e).
+    pub fn retire_schemas_with_defer(&mut self, db_names: Option<&[String]>, defer_disconnect: bool) {
+        if !self.connected.is_empty() {
+            let in_scope = |db: &str| {
+                db_names.is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(db)))
+            };
+            let mut removed = Vec::new();
+            self.connected.retain(|_, bucket| {
+                let mut i = 0;
+                while i < bucket.len() {
+                    if !bucket[i].is_eponymous && in_scope(&bucket[i].db_name) {
+                        let mut entry = bucket.swap_remove(i);
+                        entry.unlock_pending = defer_disconnect;
+                        removed.push(entry);
+                    } else {
+                        i += 1;
+                    }
+                }
+                !bucket.is_empty()
+            });
+            self.retired.extend(removed);
+        }
+        if !defer_disconnect {
+            for entry in &mut self.retired {
+                entry.unlock_pending = false;
+            }
+        }
+    }
+
     /// The entry of instance `id`, current or retired.
     fn entry_by_id_mut(&mut self, id: u64) -> Option<&mut ConnectedVTabEntry> {
         if let Some(pos) = self.retired.iter().position(|e| e.instance_id == id) {

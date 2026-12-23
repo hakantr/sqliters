@@ -715,6 +715,11 @@ pub trait VirtualTable: Send + Sync {
     /// Opens a new cursor over this virtual table (`xOpen`).
     fn open(&self) -> Result<Box<dyn VirtualCursor>>;
 
+    /// [`Self::open`] with access to the host connection (e.g. a module whose `xOpen` runs SQL).
+    fn open_ctx(&self, _ctx: &mut dyn VTabHostContext) -> Result<Box<dyn VirtualCursor>> {
+        self.open()
+    }
+
     /// Performs an `INSERT`, `UPDATE`, or `DELETE` operation (`xUpdate`).
     /// Returns `Ok(Some(rowid))` when inserting a row into a rowid virtual table.
     fn update(
@@ -782,6 +787,12 @@ pub trait VirtualTable: Send + Sync {
     /// Disconnects the in-memory virtual table instance (`xDisconnect`).
     fn disconnect(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    /// [`Self::disconnect`] with access to the host connection (trunk d574594: `xDisconnect` may
+    /// invoke recursive SQL on the connection).
+    fn disconnect_ctx(&mut self, _ctx: &mut dyn VTabHostContext) -> Result<()> {
+        self.disconnect()
     }
 
     /// `xIntegrity` (run by `PRAGMA integrity_check` / `quick_check` for a connected table):
@@ -893,6 +904,16 @@ pub trait VirtualCursor: Send + Sync {
 
     /// Returns true when the cursor has no current row (`xEof`).
     fn eof(&self) -> bool;
+
+    /// [`Self::eof`] with access to the host connection.
+    fn eof_ctx(&mut self, _ctx: &mut dyn VTabHostContext) -> bool {
+        self.eof()
+    }
+
+    /// Closes the cursor (`xClose`) with access to the host connection.
+    fn close_ctx(&mut self, _ctx: &mut dyn VTabHostContext) -> Result<()> {
+        Ok(())
+    }
 
     /// Returns the value of column `col_idx` for the current row (`xColumn`).
     fn column(&self, col_idx: usize) -> Result<Value>;

@@ -1929,7 +1929,10 @@ impl VdbeHost for WriteHost<'_, '_> {
         // (the program holds the instance its `P4_VTAB` operand names)
         reg.note_stmt_ref_p4(vt.id);
         let table = reg.checkout_vtab_by_p4(&db, &vt.name, vt.id)?;
-        let r = crate::vtab::catch_callback_panic("vtab xOpen", || table.open());
+        let r = {
+            let mut host_ctx = crate::vtab::CoreVTabHostContext::new(self.ctx, &db, &vt.name);
+            crate::vtab::catch_callback_panic("vtab xOpen", || table.open_ctx(&mut host_ctx))
+        };
         self.ctx.inner.db_set.vtab_registry_mut().restore_vtab(&db, &vt.name, table);
         let mut cur = r?;
         // (the machine asks for any column, row by row, as OP_VColumn / OP_VNext do)
@@ -2002,6 +2005,21 @@ impl VdbeHost for WriteHost<'_, '_> {
         let db = self.vtab_db(vt)?;
         let mut host_ctx = crate::vtab::CoreVTabHostContext::new(self.ctx, &db, &vt.name);
         crate::vtab::catch_callback_panic("vtab xNext", || cur.next_ctx(&mut host_ctx))
+    }
+
+    fn vtab_eof(&mut self, vt: &P4Vtab, cur: &mut dyn sqliters_types::VirtualCursor) -> bool {
+        let Ok(db) = self.vtab_db(vt) else {
+            return cur.eof();
+        };
+        let mut host_ctx = crate::vtab::CoreVTabHostContext::new(self.ctx, &db, &vt.name);
+        cur.eof_ctx(&mut host_ctx)
+    }
+
+    fn vtab_close(&mut self, vt: &P4Vtab, cur: &mut dyn sqliters_types::VirtualCursor) {
+        if let Ok(db) = self.vtab_db(vt) {
+            let mut host_ctx = crate::vtab::CoreVTabHostContext::new(self.ctx, &db, &vt.name);
+            let _ = crate::vtab::catch_callback_panic("vtab xClose", || cur.close_ctx(&mut host_ctx));
+        }
     }
 
     fn vtab_scalar_call(&mut self, callback: &sqliters_types::VTabScalarFunction, args: &[RuntimeValue]) -> Result<RuntimeValue> {

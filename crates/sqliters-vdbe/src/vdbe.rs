@@ -458,6 +458,12 @@ pub trait VdbeHost {
     fn vtab_next(&mut self, _vt: &P4Vtab, _cur: &mut dyn sqliters_types::VirtualCursor) -> Result<()> {
         Err(internal("virtual tables are not reachable from this statement"))
     }
+    /// `pModule->xEof(pVCur)`
+    fn vtab_eof(&mut self, _vt: &P4Vtab, cur: &mut dyn sqliters_types::VirtualCursor) -> bool {
+        cur.eof()
+    }
+    /// `pModule->xClose(pVCur)`
+    fn vtab_close(&mut self, _vt: &P4Vtab, _cur: &mut dyn sqliters_types::VirtualCursor) {}
     /// The module's `xColumn` returns without a result for column `i_col` when
     /// `sqlite3_vtab_nochange()` is true (fts5: a column that is not hidden; geopoly: column
     /// 0): the register keeps `MEM_Null|MEM_Zero`. Other modules (rtree) ignore the flag.
@@ -3459,6 +3465,9 @@ impl Vdbe {
 
     /// `sqlite3VdbeFreeCursorNN(p, pCx)`
     fn free_cursor_nn<H: VdbeHost>(&mut self, host: &mut H, mut pc: Box<VdbeCursor>) {
+        if let Some(mut vc) = pc.vcur.take() {
+            host.vtab_close(&vc.vt, vc.cur.as_mut());
+        }
         if pc.e_cur_type == CURTYPE_BTREE {
             if let Some(id) = pc.parked.take()
                 && let Some(bt) = host.btree(pc.i_db as usize)
@@ -6788,7 +6797,7 @@ impl Vdbe {
                     }
                     vc.cur.set_arg_pointers(&pointers);
                     host.vtab_filter_in(&vc.vt, vc.cur.as_mut(), i_query, idx_str.as_deref(), &args, &in_lists)?;
-                    let res = vc.cur.eof();
+                    let res = host.vtab_eof(&vc.vt, vc.cur.as_mut());
                     c.null_row = false;
                     if res {
                         jump!(op.p2);
@@ -6845,7 +6854,7 @@ impl Vdbe {
                         return Err(internal("OP_VNext on a cursor that is not a virtual-table cursor"));
                     };
                     host.vtab_next(&vc.vt, vc.cur.as_mut())?;
-                    if !vc.cur.eof() {
+                    if !host.vtab_eof(&vc.vt, vc.cur.as_mut()) {
                         jump!(op.p2);
                     }
                 }

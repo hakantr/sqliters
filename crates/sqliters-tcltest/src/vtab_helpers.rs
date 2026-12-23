@@ -2595,3 +2595,535 @@ impl VirtualCursor for EchoTestCursor {
             .map_or(0, Value::to_integer_lossy))
     }
 }
+
+// ============================================================================
+// `vtablog` (`sqlite/ext/misc/vtablog.c`)
+// ============================================================================
+
+const VTABLOG_MAX_ROWS: i64 = 100_000;
+const VTABLOG_XCREATE: usize = 0;
+const VTABLOG_XCONNECT: usize = 1;
+const VTABLOG_XBESTINDEX: usize = 2;
+const VTABLOG_XDISCONNECT: usize = 3;
+const VTABLOG_XDESTROY: usize = 4;
+const VTABLOG_XOPEN: usize = 5;
+const VTABLOG_XCLOSE: usize = 6;
+const VTABLOG_XFILTER: usize = 7;
+const VTABLOG_XNEXT: usize = 8;
+const VTABLOG_XEOF: usize = 9;
+const VTABLOG_XCOLUMN: usize = 10;
+const VTABLOG_XROWID: usize = 11;
+const VTABLOG_XUPDATE: usize = 12;
+const VTABLOG_XBEGIN: usize = 13;
+const VTABLOG_XSYNC: usize = 14;
+const VTABLOG_XCOMMIT: usize = 15;
+const VTABLOG_XROLLBACK: usize = 16;
+const VTABLOG_XFINDFUNCTION: usize = 17;
+const VTABLOG_XRENAME: usize = 18;
+const VTABLOG_XSAVEPOINT: usize = 19;
+const VTABLOG_XRELEASE: usize = 20;
+const VTABLOG_XROLLBACKTO: usize = 21;
+const VTABLOG_XINTEGRITY: usize = 22;
+const VTABLOG_NMETHOD: usize = 23;
+
+const VTABLOG_METHOD_NAMES: [&str; VTABLOG_NMETHOD] = [
+    "xCreate",     "xConnect",     "xBestIndex",    "xDisconnect",
+    "xDestroy",    "xOpen",        "xClose",        "xFilter",
+    "xNext",       "xEof",         "xColumn",       "xRowid",
+    "xUpdate",     "xBegin",       "xSync",         "xCommit",
+    "xRollback",   "xFindFunction","xRename",       "xSavepoint",
+    "xRelease",    "xRollbackTo",  "xIntegrity",
+];
+
+fn vtablog_parameter<'a>(tag: &str, arg: &'a str) -> Option<&'a str> {
+    let s = arg.trim_start();
+    if s.len() < tag.len() || !s[..tag.len()].eq_ignore_ascii_case(tag) {
+        return None;
+    }
+    let rest = s[tag.len()..].trim_start();
+    let val = rest.strip_prefix('=')?;
+    Some(val.trim_start())
+}
+
+fn vtablog_dequote(raw: &str) -> String {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || (bytes[0] != b'\'' && bytes[0] != b'"') || bytes[bytes.len() - 1] != bytes[0] {
+        return s.to_owned();
+    }
+    let q = bytes[0] as char;
+    let inner = &s[1..s.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == q && chars.peek() == Some(&q) {
+            chars.next();
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn vtablog_string_parameter(
+    param: &str,
+    arg: &str,
+    out: &mut Option<String>,
+) -> Result<bool> {
+    let Some(val) = vtablog_parameter(param, arg) else {
+        return Ok(false);
+    };
+    if out.is_some() {
+        return Err(SqliteError::new(
+            ErrorCode::Error,
+            format!("more than one '{param}' parameter"),
+        ));
+    }
+    *out = Some(vtablog_dequote(val));
+    Ok(true)
+}
+
+fn vtablog_quote_value(out: &mut String, v: &Value) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Integer(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Value::Real(r) => {
+            let _ = write!(out, "{}", format_sqlite_real(*r));
+        }
+        Value::Blob(b) => {
+            out.push('"');
+            for byte in b {
+                let _ = write!(out, "{byte:02x}");
+            }
+            out.push('"');
+        }
+        Value::Text(s) => {
+            out.push('"');
+            for b in s.bytes() {
+                if b >= b' ' && b != b'\\' && b != b'"' {
+                    out.push(b as char);
+                } else {
+                    let _ = write!(out, "\\u{b:04x}");
+                }
+            }
+            out.push('"');
+        }
+        Value::RawText(b) => {
+            out.push('"');
+            for &byte in b {
+                if byte >= b' ' && byte != b'\\' && byte != b'"' {
+                    out.push(byte as char);
+                } else {
+                    let _ = write!(out, "\\u{byte:04x}");
+                }
+            }
+            out.push('"');
+        }
+    }
+}
+
+fn vtablog_do_log_lent(
+    sql_conn: &mut dyn sqliters_types::LentSql,
+    cmd: Option<&str>,
+    tab_name: &str,
+    api_name: &str,
+    content: Option<&str>,
+    relay_err: bool,
+) -> Result<()> {
+    let Some(cmd) = cmd else {
+        return Ok(());
+    };
+    let trimmed_content = content.map(|c| c.trim_end().to_owned());
+    let res = sql_conn.execute_one(cmd, false, &mut |name| {
+        match name {
+            "$table" | "table" => Some(Value::Text(tab_name.to_owned())),
+            "$api" | "api" => Some(Value::Text(api_name.to_owned())),
+            "$content" | "content" => trimmed_content.as_ref().map(|s| Value::Text(s.clone())),
+            _ => None,
+        }
+    });
+    match res {
+        Ok(_) => Ok(()),
+        Err(e) if relay_err => Err(e),
+        Err(_) => Ok(()),
+    }
+}
+
+fn vtablog_do_log_ctx(
+    ctx: &mut dyn VTabHostContext,
+    cmd: Option<&str>,
+    tab_name: &str,
+    api_name: &str,
+    content: Option<&str>,
+    relay_err: bool,
+) -> Result<()> {
+    let Some(cmd) = cmd else {
+        return Ok(());
+    };
+    let mut result: Result<()> = Ok(());
+    ctx.with_lent_sql(&mut |sql_conn| {
+        result = vtablog_do_log_lent(sql_conn, Some(cmd), tab_name, api_name, content, relay_err);
+    });
+    result
+}
+
+struct VtabLogState {
+    name: std::sync::Mutex<String>,
+    command: Option<String>,
+    method_cmds: [Option<String>; VTABLOG_NMETHOD],
+    n_row: i64,
+    n_cursor: AtomicUsize,
+    relay_err: bool,
+}
+
+impl VtabLogState {
+    fn cmd(&self, method: usize) -> Option<&str> {
+        self.method_cmds[method].as_deref().or(self.command.as_deref())
+    }
+
+    fn tab_name(&self) -> String {
+        self.name.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn log_ctx(&self, ctx: &mut dyn VTabHostContext, method: usize, content: Option<&str>) -> Result<()> {
+        let cmd = self.cmd(method);
+        let tab = self.tab_name();
+        vtablog_do_log_ctx(ctx, cmd, &tab, VTABLOG_METHOD_NAMES[method], content, self.relay_err && cmd.is_some())
+    }
+}
+
+/// Port of `sqlite/ext/misc/vtablog.c` for testing recursive SQL in virtual table methods.
+pub struct VtabLogModule;
+
+struct VtabLogTable {
+    state: Arc<VtabLogState>,
+}
+
+struct VtabLogCursor {
+    state: Arc<VtabLogState>,
+    cursor_id: usize,
+    rowid: i64,
+}
+
+impl VtabLogModule {
+    fn connect_create(
+        ctx: &mut dyn VTabHostContext,
+        args: &[String],
+        is_create: bool,
+    ) -> Result<Box<dyn VirtualTable>> {
+        let mut schema: Option<String> = None;
+        let mut nrow_str: Option<String> = None;
+        let mut command: Option<String> = None;
+        let mut relay_str: Option<String> = None;
+        let mut method_cmds: [Option<String>; VTABLOG_NMETHOD] = std::array::from_fn(|_| None);
+        let api_idx = if is_create { VTABLOG_XCREATE } else { VTABLOG_XCONNECT };
+        let tab_name = ctx.table_name().to_owned();
+
+        let mut content = format!("{{argc:{},\n argv:[", args.len() + 3);
+        let _ = write!(content, "  \"vtablog\",\n  \"{}\",\n  \"{}\",\n", ctx.db_name(), tab_name);
+        for a in args {
+            let _ = write!(content, "  \"{a}\",\n");
+        }
+        content.push(']');
+
+        for a in args {
+            let mut matched = vtablog_string_parameter("schema", a, &mut schema)?;
+            if !matched {
+                matched = vtablog_string_parameter("rows", a, &mut nrow_str)?;
+            }
+            if !matched {
+                matched = vtablog_string_parameter("command", a, &mut command)?;
+            }
+            if !matched {
+                matched = vtablog_string_parameter("relay_errors", a, &mut relay_str)?;
+            }
+            for j in 0..VTABLOG_NMETHOD {
+                if !matched {
+                    matched = vtablog_string_parameter(VTABLOG_METHOD_NAMES[j], a, &mut method_cmds[j])?;
+                }
+            }
+        }
+        let relay_err = relay_str.as_deref().is_some_and(|s| s.trim().parse::<i64>().unwrap_or(0) != 0);
+        let schema_sql = schema.unwrap_or_else(|| "CREATE TABLE x(a,b);".to_owned());
+        let _ = write!(content, ",schema:\"{schema_sql}\"");
+        let n_row = nrow_str
+            .as_deref()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(10)
+            .min(VTABLOG_MAX_ROWS);
+
+        let decl_res = ctx.declare_vtab(&schema_sql);
+        let _ = write!(content, ",nrow:{n_row},relay_errors:{}}} ", i32::from(relay_err));
+        let cmd = method_cmds[api_idx].as_deref().or(command.as_deref());
+        if decl_res.is_ok() && relay_err && cmd.is_some() {
+            vtablog_do_log_ctx(ctx, cmd, &tab_name, VTABLOG_METHOD_NAMES[api_idx], Some(&content), true)?;
+        } else {
+            let _ = vtablog_do_log_ctx(ctx, cmd, &tab_name, VTABLOG_METHOD_NAMES[api_idx], Some(&content), false);
+            decl_res?;
+        }
+        Ok(Box::new(VtabLogTable {
+            state: Arc::new(VtabLogState {
+                name: std::sync::Mutex::new(tab_name),
+                command,
+                method_cmds,
+                n_row,
+                n_cursor: AtomicUsize::new(0),
+                relay_err,
+            }),
+        }))
+    }
+}
+
+impl VirtualTableModule for VtabLogModule {
+    fn name(&self) -> &str {
+        "vtablog"
+    }
+
+    fn create(&self, ctx: &mut dyn VTabHostContext, args: &[String]) -> Result<Box<dyn VirtualTable>> {
+        Self::connect_create(ctx, args, true)
+    }
+
+    fn connect(&self, ctx: &mut dyn VTabHostContext, args: &[String]) -> Result<Box<dyn VirtualTable>> {
+        Self::connect_create(ctx, args, false)
+    }
+
+    fn shadow_table_suffixes(&self) -> &[&str] {
+        &["shadow"]
+    }
+}
+
+impl VirtualTable for VtabLogTable {
+    fn has_scalar_overloads(&self) -> bool {
+        self.state.cmd(VTABLOG_XFINDFUNCTION).is_some()
+    }
+
+    fn find_function_lent(
+        &self,
+        name: &str,
+        n_arg: usize,
+        sql: &mut dyn sqliters_types::LentSql,
+    ) -> Option<VTabScalarFunction> {
+        let content = format!("{{nArg:{n_arg}, zName:\"{name}\"}}");
+        let tab = self.state.tab_name();
+        let _ = vtablog_do_log_lent(sql, self.state.cmd(VTABLOG_XFINDFUNCTION), &tab, "xFindMethod", Some(&content), false);
+        None
+    }
+
+    fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
+        info.estimated_cost = 500.0;
+        info.estimated_rows = 500;
+        Ok(())
+    }
+
+    fn best_index_lent(
+        &self,
+        info: &mut VTabIndexInfo,
+        _calls: &mut dyn VTabIndexInfoCalls,
+        sql: &mut dyn sqliters_types::LentSql,
+    ) -> Result<()> {
+        info.estimated_cost = 500.0;
+        info.estimated_rows = 500;
+        let cmd = self.state.cmd(VTABLOG_XBESTINDEX);
+        if cmd.is_some() {
+            let content = format!("{{nConstraint:{}, nOrderBy:{}}}", info.constraints.len(), info.order_by.len());
+            let tab = self.state.tab_name();
+            vtablog_do_log_lent(sql, cmd, &tab, "xBestIndex", Some(&content), self.state.relay_err)?;
+        }
+        Ok(())
+    }
+
+    fn open(&self) -> Result<Box<dyn VirtualCursor>> {
+        let id = self.state.n_cursor.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(Box::new(VtabLogCursor {
+            state: Arc::clone(&self.state),
+            cursor_id: id,
+            rowid: 0,
+        }))
+    }
+
+    fn open_ctx(&self, ctx: &mut dyn VTabHostContext) -> Result<Box<dyn VirtualCursor>> {
+        let id = self.state.n_cursor.fetch_add(1, Ordering::Relaxed) + 1;
+        let content = format!("{{cursor={id}}}");
+        self.state.log_ctx(ctx, VTABLOG_XOPEN, Some(&content))?;
+        Ok(Box::new(VtabLogCursor {
+            state: Arc::clone(&self.state),
+            cursor_id: id,
+            rowid: 0,
+        }))
+    }
+
+    fn update(&mut self, ctx: &mut dyn VTabHostContext, op: VTabUpdateOperation) -> Result<Option<i64>> {
+        let mut content = String::from("{argv:[");
+        match &op {
+            VTabUpdateOperation::Delete { old_rowid } => {
+                let _ = write!(content, "{old_rowid}");
+            }
+            VTabUpdateOperation::Insert { new_rowid, values } => {
+                if let Some(r) = new_rowid {
+                    let _ = write!(content, "{r},");
+                }
+                for v in values {
+                    vtablog_quote_value(&mut content, v);
+                    content.push(',');
+                }
+            }
+            VTabUpdateOperation::Update { old_rowid, new_rowid, values } => {
+                let _ = write!(content, "{old_rowid},{new_rowid},");
+                for v in values {
+                    vtablog_quote_value(&mut content, v);
+                    content.push(',');
+                }
+            }
+        }
+        content.push_str("]}");
+        self.state.log_ctx(ctx, VTABLOG_XUPDATE, Some(&content))?;
+        Ok(None)
+    }
+
+    fn begin(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        self.state.log_ctx(ctx, VTABLOG_XBEGIN, None)
+    }
+
+    fn sync(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        self.state.log_ctx(ctx, VTABLOG_XSYNC, None)
+    }
+
+    fn commit(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        self.state.log_ctx(ctx, VTABLOG_XCOMMIT, None)
+    }
+
+    fn rollback(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        self.state.log_ctx(ctx, VTABLOG_XROLLBACK, None)
+    }
+
+    fn savepoint(&mut self, ctx: &mut dyn VTabHostContext, idx: usize) -> Result<()> {
+        let content = format!("{{N:{idx}}}");
+        self.state.log_ctx(ctx, VTABLOG_XSAVEPOINT, Some(&content))
+    }
+
+    fn release(&mut self, ctx: &mut dyn VTabHostContext, idx: usize) -> Result<()> {
+        let content = format!("{{N:{idx}}}");
+        self.state.log_ctx(ctx, VTABLOG_XRELEASE, Some(&content))
+    }
+
+    fn rollback_to(&mut self, ctx: &mut dyn VTabHostContext, idx: usize) -> Result<()> {
+        let content = format!("{{N:{idx}}}");
+        self.state.log_ctx(ctx, VTABLOG_XROLLBACKTO, Some(&content))
+    }
+
+    fn has_rename(&self) -> bool {
+        true
+    }
+
+    fn rename(&mut self, ctx: &mut dyn VTabHostContext, new_name: &str) -> Result<()> {
+        let content = format!("{{zNew:\"{new_name}\"}}");
+        self.state.log_ctx(ctx, VTABLOG_XRENAME, Some(&content))?;
+        *self.state.name.lock().unwrap_or_else(|e| e.into_inner()) = new_name.to_owned();
+        Ok(())
+    }
+
+    fn destroy(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        self.state.log_ctx(ctx, VTABLOG_XDESTROY, None)
+    }
+
+    fn disconnect_ctx(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        // vtablogDisconnect always ignores errors (ext/misc/vtablog.c:471)
+        let cmd = self.state.cmd(VTABLOG_XDISCONNECT);
+        let tab = self.state.tab_name();
+        let _ = vtablog_do_log_ctx(ctx, cmd, &tab, "xDisconnect", None, false);
+        Ok(())
+    }
+
+    fn integrity(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        schema: &str,
+        table: &str,
+        is_quick: bool,
+    ) -> Result<Option<String>> {
+        let content = format!("{{zSchema:\"{schema}\", zTabName:\"{table}\", mFlags={}}}", i32::from(is_quick));
+        self.state.log_ctx(ctx, VTABLOG_XINTEGRITY, Some(&content))?;
+        Ok(None)
+    }
+}
+
+impl VirtualCursor for VtabLogCursor {
+    fn filter(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        idx_num: i32,
+        idx_str: Option<&str>,
+        args: &[Value],
+    ) -> Result<()> {
+        let mut content = format!("{{cursor:{}, idxNum:{idx_num}, idxStr:\"{}\", argv=[", self.cursor_id, idx_str.unwrap_or(""));
+        for a in args {
+            vtablog_quote_value(&mut content, a);
+            content.push(',');
+        }
+        content.push_str("]}");
+        self.rowid = 0;
+        self.state.log_ctx(ctx, VTABLOG_XFILTER, Some(&content))
+    }
+
+    fn next(&mut self) -> Result<()> {
+        self.rowid += 1;
+        Ok(())
+    }
+
+    fn next_ctx(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        let content = format!("{{cursor={},old_rowid:{},new_rowid:{}}}", self.cursor_id, self.rowid, self.rowid + 1);
+        self.rowid += 1;
+        self.state.log_ctx(ctx, VTABLOG_XNEXT, Some(&content))
+    }
+
+    fn eof(&self) -> bool {
+        self.rowid >= self.state.n_row
+    }
+
+    fn eof_ctx(&mut self, ctx: &mut dyn VTabHostContext) -> bool {
+        let eof = self.rowid >= self.state.n_row;
+        let cmd = self.state.cmd(VTABLOG_XEOF);
+        if cmd.is_some() {
+            let content = format!("{{cursor:{}, eof:{}}}", self.cursor_id, i32::from(eof));
+            let tab = self.state.tab_name();
+            let _ = vtablog_do_log_ctx(ctx, cmd, &tab, "xEof", Some(&content), false);
+        }
+        eof
+    }
+
+    fn close_ctx(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        let content = format!("{{cursor={}}}", self.cursor_id);
+        self.state.log_ctx(ctx, VTABLOG_XCLOSE, Some(&content))
+    }
+
+    fn column(&self, col_idx: usize) -> Result<Value> {
+        let val = if col_idx < 26 {
+            format!("{}{}", (b'a' + col_idx as u8) as char, self.rowid)
+        } else {
+            format!("{{{col_idx}}}{}", self.rowid)
+        };
+        Ok(Value::Text(val))
+    }
+
+    fn column_ctx(&mut self, ctx: &mut dyn VTabHostContext, col_idx: usize) -> Result<Value> {
+        let val = if col_idx < 26 {
+            format!("{}{}", (b'a' + col_idx as u8) as char, self.rowid)
+        } else {
+            format!("{{{col_idx}}}{}", self.rowid)
+        };
+        let content = format!("{{cursor:{}, i:{col_idx}, val:\"{val}\"}}", self.cursor_id);
+        self.state.log_ctx(ctx, VTABLOG_XCOLUMN, Some(&content))?;
+        Ok(Value::Text(val))
+    }
+
+    fn rowid(&self) -> Result<i64> {
+        Ok(self.rowid)
+    }
+
+    fn rowid_ctx(&mut self, ctx: &mut dyn VTabHostContext) -> Result<i64> {
+        let content = format!("{{cursor:{}, rowid:{}}}", self.cursor_id, self.rowid);
+        self.state.log_ctx(ctx, VTABLOG_XROWID, Some(&content))?;
+        Ok(self.rowid)
+    }
+}
