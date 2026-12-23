@@ -5896,6 +5896,11 @@ fn meta_command_body(
                     p.e_trace_type = crate::SHELL_TRACE_EXPANDED;
                 } else if option_match(z, "plain") {
                     p.e_trace_type = crate::SHELL_TRACE_PLAIN;
+                } else if cfg!(feature = "normalize") && option_match(z, "normalized") {
+                    #[cfg(feature = "normalize")]
+                    {
+                        p.e_trace_type = crate::SHELL_TRACE_NORMALIZED;
+                    }
                 } else if option_match(z, "profile") {
                     m_type |= sqliters::core::TRACE_PROFILE;
                 } else if option_match(z, "row") {

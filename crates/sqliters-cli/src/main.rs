@@ -421,9 +421,11 @@ impl TraceOut {
     }
 }
 
-/// `SHELL_TRACE_PLAIN` / `SHELL_TRACE_EXPANDED` (`p->eTraceType`).
+/// `SHELL_TRACE_PLAIN` / `SHELL_TRACE_EXPANDED` / `SHELL_TRACE_NORMALIZED` (`p->eTraceType`).
 pub const SHELL_TRACE_PLAIN: u8 = 0;
 pub const SHELL_TRACE_EXPANDED: u8 = 1;
+#[cfg(feature = "normalize")]
+pub const SHELL_TRACE_NORMALIZED: u8 = 2;
 
 /// `sql_trace_callback()`: the `sqlite3_trace_v2` callback of `.trace`.
 pub fn sql_trace_callback(out: &TraceOut, e_trace_type: u8, ev: sqliters::core::TraceV2Event<'_>) {
@@ -439,6 +441,8 @@ pub fn sql_trace_callback(out: &TraceOut, e_trace_type: u8, ev: sqliters::core::
     let z_sql = match px {
         Some(x) if x.starts_with('-') => x,
         _ if e_trace_type == SHELL_TRACE_EXPANDED => text.expanded,
+        #[cfg(feature = "normalize")]
+        _ if e_trace_type == SHELL_TRACE_NORMALIZED => text.normalized,
         _ => text.sql,
     };
     let z_sql = z_sql.trim_end_matches(';');

@@ -1908,7 +1908,13 @@ fn xfer_optimization(p: &mut Parse, dest: TableId, select: SelectId, mut on_erro
     for i in 0..p.tab(dest).a_col.len() {
         let dc = p.tab(dest).a_col[i].clone();
         let sc = p.tab(src).a_col[i].clone();
-        // (SQLITE_ENABLE_HIDDEN_COLUMNS is not part of the build)
+        // insert.c:3249 (`SQLITE_ENABLE_HIDDEN_COLUMNS`)
+        #[cfg(feature = "hidden-columns")]
+        if (p.db.m_db_flags & DBFLAG_Vacuum as u32) == 0
+            && ((dc.col_flags | sc.col_flags) & COLFLAG_HIDDEN as u16) != 0
+        {
+            return false; // Neither table may have __hidden__ columns
+        }
         // Even if tables t1 and t2 have identical schemas, if they contain generated
         // columns, then this statement is semantically incorrect:
         //

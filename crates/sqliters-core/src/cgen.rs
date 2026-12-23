@@ -2255,10 +2255,16 @@ pub(crate) fn database_infos(db_set: &crate::db_set::DatabaseSet) -> Vec<DbInfo>
         .map(|(i, s)| DbInfo {
             z_db_s_name: s.name.clone(),
             has_bt: s.btree.is_some(),
-            // btree.c:2684-2690: in a SQLITE_DEBUG build every persistent database is marked
-            // sharable (shared cache itself is not implemented)
+            // btree.c:2634, 2684-2691 (`sqlite3BtreeOpen`):
+            // `if( isTempDb==0 && (isMemdb==0 || (vfsFlags&SQLITE_OPEN_URI)!=0) )`
+            // marks `p->sharable = 1` for shared-cache handles, and also in `SQLITE_DEBUG` builds.
             sharable: s.btree.as_ref().is_some_and(|bt| {
-                bt.sharable() || (sqliters_types::debug_enabled() && !bt.pager().is_pager_memdb())
+                bt.sharable()
+                    || (sqliters_types::debug_enabled()
+                        && i != 1
+                        && !matches!(bt.pager().db_kind(), sqliters_types::DatabaseKind::PrivateTemporary)
+                        && (!matches!(bt.pager().db_kind(), sqliters_types::DatabaseKind::Memory)
+                            || s.opened_with_uri))
             }),
             read_only: s.btree.as_ref().is_some_and(|bt| bt.pager().is_readonly()),
             schema_cookie: s.schema.schema_cookie as i32 + i32::from(ahead == Some(i)),

@@ -119,6 +119,81 @@ pub fn sqlite3_materialize_view(p: &mut Parse, view: TableId, where_: ExprId, or
     sqlite3_select(p, sel, &mut dest);
 }
 
+/// `sqlite3LimitWhere(pParse, pSrc, pWhere, pOrderBy, pLimit, zStmtType)` (`delete.c:182-278`,
+/// `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`): rewrite `WHERE ... ORDER BY ... LIMIT ...` on a
+/// non-view DELETE or UPDATE into `WHERE rowid/pk IN (SELECT rowid/pk FROM ... ORDER BY ... LIMIT ...)`.
+#[cfg(feature = "update-delete-limit")]
+pub fn sqlite3_limit_where(
+    p: &mut Parse,
+    src: SrcListId,
+    where_: ExprId,
+    order_by: ExprListId,
+    limit: ExprId,
+    stmt_type: &str,
+) -> ExprId {
+    if order_by.nn() && limit.is_null() {
+        p.error_msgf("ORDER BY without LIMIT on %s", &pf![stmt_type]);
+        return ExprId::NULL;
+    }
+    if limit.is_null() {
+        return where_;
+    }
+
+    let tab = p.src(src).a[0].p_s_tab;
+    let (lhs, e_list) = if p.tab(tab).has_rowid() {
+        let lhs = sqlite3_p_expr(p, TK_ROW, ExprId::NULL, ExprId::NULL);
+        let r = sqlite3_p_expr(p, TK_ROW, ExprId::NULL, ExprId::NULL);
+        let el = sqlite3_expr_list_append(p, ExprListId::NULL, r);
+        (lhs, el)
+    } else {
+        let pk = sqlite3_primary_key_index(p, tab);
+        let n_key = p.idx(pk).n_key_col as usize;
+        if n_key == 1 {
+            let i_col = p.idx(pk).ai_column[0] as usize;
+            let z_name = p.tab(tab).a_col[i_col].z_cn_name.clone();
+            let lhs = sqlite3_expr_alloc_str(p, TK_ID, Some(&z_name), 0);
+            let rhs = sqlite3_expr_alloc_str(p, TK_ID, Some(&z_name), 0);
+            let el = sqlite3_expr_list_append(p, ExprListId::NULL, rhs);
+            (lhs, el)
+        } else {
+            let mut el = ExprListId::NULL;
+            let ai_cols = p.idx(pk).ai_column.clone();
+            for &c in ai_cols.iter().take(n_key) {
+                let z_name = p.tab(tab).a_col[c as usize].z_cn_name.clone();
+                let col_e = sqlite3_expr_alloc_str(p, TK_ID, Some(&z_name), 0);
+                el = sqlite3_expr_list_append(p, el, col_e);
+            }
+            let lhs = sqlite3_p_expr(p, TK_VECTOR, ExprId::NULL, ExprId::NULL);
+            if lhs.nn() {
+                let dup = sqlite3_expr_list_dup(p, el, 0);
+                p.em(lhs).x = dup.0;
+            }
+            (lhs, el)
+        }
+    };
+
+    // Duplicate the FROM clause as it is needed by both the DELETE/UPDATE tree and SELECT subtree.
+    p.srcm(src).a[0].p_s_tab = TableId::NULL;
+    let select_src = sqlite3_src_list_dup(p, src, 0);
+    p.srcm(src).a[0].p_s_tab = tab;
+    if p.src(src).a[0].is_indexed_by {
+        let item = &mut p.srcm(src).a[0];
+        item.p_ib_index = IndexId::NULL;
+        item.is_indexed_by = false;
+        item.z_indexed_by = None;
+    } else if p.src(src).a[0].is_cte {
+        let cte_use = p.src(src).a[0].p_cte_use;
+        if cte_use > 0 {
+            p.a_cte_use[(cte_use - 1) as usize].n_use += 1;
+        }
+    }
+
+    let sel = sqlite3_select_new(p, e_list, select_src, where_, ExprListId::NULL, ExprId::NULL, order_by, 0, limit);
+    let in_clause = sqlite3_p_expr(p, TK_IN, lhs, ExprId::NULL);
+    sqlite3_p_expr_add_select(p, in_clause, sel);
+    in_clause
+}
+
 /// `sqlite3DeleteFrom(pParse, pTabList, pWhere, pOrderBy, pLimit)`: generate code for a
 /// DELETE FROM statement.
 ///
@@ -128,7 +203,10 @@ pub fn sqlite3_materialize_view(p: &mut Parse, view: TableId, where_: ExprId, or
 ///                  pTabList              pWhere
 /// ```
 pub fn sqlite3_delete_from(p: &mut Parse, tab_list: SrcListId, where_: ExprId, order_by: ExprListId, limit: ExprId) {
+    #[cfg(not(feature = "update-delete-limit"))]
     let _ = (order_by, limit);
+    #[cfg(feature = "update-delete-limit")]
+    let (mut where_, mut order_by, mut limit) = (where_, order_by, limit);
 
     if p.n_err != 0 {
         return;
@@ -151,8 +229,13 @@ pub fn sqlite3_delete_from(p: &mut Parse, tab_list: SrcListId, where_: ExprId, o
     let is_view = p.tab(tab).is_view();
     let b_complex = !trigger.is_empty() || crate::fkey::sqlite3_fk_required(p, tab, None, false) != 0;
 
-    // (sqlite3LimitWhere: SQLITE_ENABLE_UPDATE_DELETE_LIMIT is not part of the reference
-    // build; the DELETE grammar has no ORDER BY / LIMIT)
+    // delete.c:372 (`SQLITE_ENABLE_UPDATE_DELETE_LIMIT`)
+    #[cfg(feature = "update-delete-limit")]
+    if !is_view {
+        where_ = sqlite3_limit_where(p, tab_list, where_, order_by, limit, "DELETE");
+        order_by = ExprListId::NULL;
+        limit = ExprId::NULL;
+    }
 
     // If pTab is really a view, make sure it has been initialized.
     if sqlite3_view_get_column_names(p, tab) != 0 {
@@ -186,7 +269,23 @@ pub fn sqlite3_delete_from(p: &mut Parse, tab_list: SrcListId, where_: ExprId, o
     } else {
         None
     };
-    delete_from_body(p, tab, tab_list, where_, &trigger, is_view, b_complex, i_db, i_tab_cur, rcauth);
+    #[cfg(feature = "update-delete-limit")]
+    delete_from_body(p, tab, tab_list, where_, order_by, limit, &trigger, is_view, b_complex, i_db, i_tab_cur, rcauth);
+    #[cfg(not(feature = "update-delete-limit"))]
+    delete_from_body(
+        p,
+        tab,
+        tab_list,
+        where_,
+        ExprListId::NULL,
+        ExprId::NULL,
+        &trigger,
+        is_view,
+        b_complex,
+        i_db,
+        i_tab_cur,
+        rcauth,
+    );
     if let Some(saved) = auth_ctx {
         crate::auth::sqlite3_auth_context_pop(p, saved);
     }
@@ -200,6 +299,8 @@ fn delete_from_body(
     tab: TableId,
     tab_list: SrcListId,
     where_: ExprId,
+    order_by: ExprListId,
+    limit: ExprId,
     trigger: &[TriggerId],
     is_view: bool,
     mut b_complex: bool,
@@ -229,7 +330,7 @@ fn delete_from_body(
 
     // If we are trying to delete from a view, realize that view into an ephemeral table.
     if is_view {
-        sqlite3_materialize_view(p, tab, where_, ExprListId::NULL, ExprId::NULL, i_tab_cur);
+        sqlite3_materialize_view(p, tab, where_, order_by, limit, i_tab_cur);
         i_data_cur = i_tab_cur;
         i_idx_cur = i_tab_cur;
     }

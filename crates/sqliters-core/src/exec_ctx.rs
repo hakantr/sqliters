@@ -239,8 +239,8 @@ pub struct StmtTxTracker {
     pub top_level_sql: Option<String>,
     /// The number standing for the running statement's `sqlite3_stmt*` in trace_v2 events.
     pub trace_stmt_id: u64,
-    /// `sqlite3_sql()` and `sqlite3_expanded_sql()` of the running statement for trace_v2 events.
-    pub trace_stmt_text: Option<(String, String)>,
+    /// `sqlite3_sql()` and `sqlite3_expanded_sql()` (and `sqlite3_normalized_sql()` under `normalize`) of the running statement for trace_v2 events.
+    pub trace_stmt_text: Option<(String, String, String)>,
     /// Parent tables whose `SQLITE_READ` returned `SQLITE_IGNORE` during compile-time FK check (`fkey.c:984-985`).
     pub ignored_fk_parent_tables: Vec<(DatabaseId, String)>,
     /// `OP_Expire 0, 1`: advisory expiration requested for all prepared statements on the connection.

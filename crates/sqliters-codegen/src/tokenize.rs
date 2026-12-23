@@ -529,6 +529,113 @@ pub fn sqlite3_run_parser(p: &mut Parse) -> i32 {
     n_err
 }
 
+/// `addSpaceSeparator(pStr)` (`tokenize.c:775`, `SQLITE_ENABLE_NORMALIZE`):
+/// insert a single space if the current output ends with an identifier character.
+#[cfg(feature = "normalize")]
+fn add_space_separator(out: &mut String) {
+    if out.as_bytes().last().is_some_and(|&b| id_char(b)) {
+        out.push(' ');
+    }
+}
+
+/// `sqlite3Normalize(pVdbe, zSql)` (`tokenize.c:786-902`, `SQLITE_ENABLE_NORMALIZE`):
+/// compute the normalized SQL string for a prepared statement (`sqlite3_normalized_sql`).
+#[cfg(feature = "normalize")]
+pub fn sqlite3_normalize(z_sql: &str, dblquote_strs: &[String]) -> String {
+    let z = z_sql.as_bytes();
+    let mut out = String::with_capacity(z.len() + 1);
+    let mut i: usize = 0;
+    let mut token_type: i32 = -1;
+    let mut prev_type: i32 = 0;
+    let mut n_paren: i32 = 0;
+    let mut i_start_in: usize = 0;
+    let mut n_paren_at_in: i32 = 0;
+
+    while i < z.len() && z[i] != 0 {
+        if token_type != TK_SPACE as i32 {
+            prev_type = token_type;
+        }
+        let (n, tt) = sqlite3_get_token(&z[i..]);
+        if n == 0 {
+            break;
+        }
+        token_type = tt as i32;
+        match tt {
+            TK_COMMENT | TK_SPACE => {}
+            TK_NULL if prev_type == TK_IS as i32 || prev_type == TK_NOT as i32 => {
+                out.push_str(" NULL");
+            }
+            TK_NULL | TK_STRING | TK_INTEGER | TK_FLOAT | TK_VARIABLE | TK_BLOB => {
+                out.push('?');
+            }
+            TK_LP => {
+                n_paren += 1;
+                if prev_type == TK_IN as i32 {
+                    i_start_in = out.len();
+                    n_paren_at_in = n_paren;
+                }
+                out.push('(');
+            }
+            TK_RP => {
+                if i_start_in > 0 && n_paren == n_paren_at_in {
+                    out.truncate(i_start_in + 1);
+                    out.push_str("?,?,?");
+                    i_start_in = 0;
+                }
+                n_paren -= 1;
+                out.push(')');
+            }
+            TK_ID => {
+                i_start_in = 0;
+                let j = out.len();
+                if crate::util::is_quote(z[i]) {
+                    let z_id = crate::util::sqlite3_dequote(&z_sql[i..i + n]);
+                    if z[i] == b'"' && dblquote_strs.iter().any(|s| s == &z_id) {
+                        out.push('?');
+                        i += n;
+                        continue;
+                    }
+                    let (tn, et) = sqlite3_get_token(z_id.as_bytes());
+                    if tn == z_id.len() && et == TK_ID {
+                        add_space_separator(&mut out);
+                        out.push_str(&z_id);
+                    } else {
+                        out.push('"');
+                        for ch in z_id.chars() {
+                            if ch == '"' {
+                                out.push('"');
+                            }
+                            out.push(ch);
+                        }
+                        out.push('"');
+                    }
+                } else {
+                    add_space_separator(&mut out);
+                    out.push_str(&z_sql[i..i + n]);
+                }
+                // tokenize.c:876: lowercase bytes j..out.len()
+                let tail = out[j..].to_ascii_lowercase();
+                out.replace_range(j.., &tail);
+            }
+            _ => {
+                if tt == TK_SELECT {
+                    i_start_in = 0;
+                }
+                if id_char(z[i]) {
+                    add_space_separator(&mut out);
+                }
+                let upper = z_sql[i..i + n].to_ascii_uppercase();
+                out.push_str(&upper);
+            }
+        }
+        i += n;
+    }
+    if token_type != TK_SEMI as i32 {
+        out.push(';');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

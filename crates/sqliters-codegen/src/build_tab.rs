@@ -468,7 +468,6 @@ pub fn sqlite3_add_column(p: &mut Parse, mut s_name: Token, mut s_type: Token) {
         return;
     }
     let mut col = Column { z_cn_name: z, z_cn_name_raw: z_raw, ..Column::default() };
-    // (sqlite3ColumnPropertiesFromName: SQLITE_ENABLE_HIDDEN_COLUMNS is not compiled)
 
     if s_type.n == 0 {
         // If there is no type specified, columns have the default affinity 'BLOB' with a
@@ -485,9 +484,28 @@ pub fn sqlite3_add_column(p: &mut Parse, mut s_name: Token, mut s_type: Token) {
         col.col_flags |= COLFLAG_HASTYPE as u16;
     }
     let t = p.tabm(tab);
+    #[cfg(feature = "hidden-columns")]
+    sqlite3_column_properties_from_name(Some(t), &mut col);
     t.a_col.push(col);
     t.n_nv_col += 1;
     p.cr_constraint_name = Token::EMPTY;
+}
+
+/// `sqlite3ColumnPropertiesFromName(pTab, pCol)` (`build.c:1520-1527`,
+/// `SQLITE_ENABLE_HIDDEN_COLUMNS`): mark `__hidden__*` columns with `COLFLAG_HIDDEN`
+/// and set `TF_HasHidden` / `TF_OOOHidden` on the owning table.
+#[cfg(feature = "hidden-columns")]
+pub fn sqlite3_column_properties_from_name(tab: Option<&mut Table>, col: &mut Column) {
+    if col.z_cn_name.len() >= 10 && col.z_cn_name[..10].eq_ignore_ascii_case("__hidden__") {
+        col.col_flags |= COLFLAG_HIDDEN as u16;
+        if let Some(t) = tab {
+            t.tab_flags |= TF_HasHidden;
+        }
+    } else if let Some(t) = tab
+        && t.a_col.last().is_some_and(|prev| (prev.col_flags & COLFLAG_HIDDEN as u16) != 0)
+    {
+        t.tab_flags |= TF_OOOHidden;
+    }
 }
 
 /// `sqlite3AddNotNull(pParse, onError)`: this routine is called by the parser while in the

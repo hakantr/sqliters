@@ -12,6 +12,8 @@ workspace = true
 [features]
 # SQLITE_ENABLE_ORDERED_SET_AGGREGATES (parse.y WITHIN GROUP, off by default)
 ordered-set-aggregates = []
+# SQLITE_ENABLE_UPDATE_DELETE_LIMIT (UPDATE/DELETE ORDER BY ... LIMIT ..., off by default)
+update-delete-limit = []
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

@@ -374,6 +374,9 @@ pub struct Vdbe {
     pub coroutine_ended: bool,
     /// `nOpAlloc`: the size `growOpArray()` gave the op array (see [`set_op_limit`]).
     pub n_op_alloc: i64,
+    /// `pDblStr` (`vdbeInt.h:535`, `SQLITE_ENABLE_NORMALIZE`): double-quoted identifiers
+    /// resolved as string literals during compilation.
+    pub dblquote_strs: Vec<String>,
 }
 
 /// `1024/sizeof(Op)`: the first size of the op array. `sizeof(Op)` is 32 in the reference
@@ -440,6 +443,12 @@ impl Vdbe {
     /// is added by the caller, `sqlite3GetVdbe`, to keep this type free of `Parse`.)
     pub fn new() -> Vdbe {
         Vdbe { min_write_file_format: 255, ..Vdbe::default() }
+    }
+
+    /// `sqlite3VdbeAddDblquoteStr(db, p, z)` (`vdbeaux.c:79`, `SQLITE_ENABLE_NORMALIZE`):
+    /// record a double-quoted identifier that was resolved as a string literal.
+    pub fn add_dblquote_str(&mut self, z: &str) {
+        self.dblquote_strs.push(z.to_owned());
     }
 
     /// `p->nOp`
@@ -879,6 +888,7 @@ impl Vdbe {
             },
             prep_flags: self.prep_flags,
             change_cnt_on: self.change_cnt_on,
+            dblquote_strs: self.dblquote_strs,
             #[cfg(feature = "test-diagnostics")]
             window_input_sorters: self.window_input_sorters,
         }
@@ -974,6 +984,9 @@ pub struct Program {
     pub var_rep: Vec<u8>,
     /// `prepFlags`
     pub prep_flags: u8,
+    /// `pDblStr` (`vdbeInt.h:535`, `SQLITE_ENABLE_NORMALIZE`): double-quoted identifiers
+    /// resolved as string literals during compilation.
+    pub dblquote_strs: Vec<String>,
 }
 
 /// Names of the result columns of `EXPLAIN` (`sqlite3VdbeSetColName` calls in

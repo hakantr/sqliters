@@ -59,9 +59,35 @@ fn expr_row_column(p: &mut Parse, i_col: i32) -> ExprId {
 /// stored in the ephemeral table iEph (SRT_Upfrom, or SRT_Table for a view / virtual
 /// table).
 #[allow(clippy::too_many_arguments)]
-fn update_from_select(p: &mut Parse, i_eph: i32, pk: IndexId, changes: ExprListId, tab_list: SrcListId, where_: ExprId) {
+fn update_from_select(
+    p: &mut Parse,
+    i_eph: i32,
+    pk: IndexId,
+    changes: ExprListId,
+    tab_list: SrcListId,
+    where_: ExprId,
+    order_by: ExprListId,
+    limit: ExprId,
+) {
     let tab = p.src(tab_list).a[0].p_s_tab;
     let mut list = ExprListId::NULL;
+    #[cfg(feature = "update-delete-limit")]
+    let mut grp = ExprListId::NULL;
+    #[cfg(not(feature = "update-delete-limit"))]
+    let grp = ExprListId::NULL;
+    #[cfg(feature = "update-delete-limit")]
+    let (order_by2, limit2) = {
+        if order_by.nn() && limit.is_null() {
+            p.error_msg("ORDER BY without LIMIT on UPDATE");
+            return;
+        }
+        (sqlite3_expr_list_dup(p, order_by, 0), sqlite3_expr_dup(p, limit, 0))
+    };
+    #[cfg(not(feature = "update-delete-limit"))]
+    let (order_by2, limit2) = {
+        let _ = (order_by, limit);
+        (ExprListId::NULL, ExprId::NULL)
+    };
     let src = sqlite3_src_list_dup(p, tab_list, 0);
     let where2 = sqlite3_expr_dup(p, where_, 0);
     if src.nn() {
@@ -77,6 +103,11 @@ fn update_from_select(p: &mut Parse, i_eph: i32, pk: IndexId, changes: ExprListI
         for i in 0..p.idx(pk).n_key_col as usize {
             let c = p.idx(pk).ai_column[i] as i32;
             let new = expr_row_column(p, c);
+            #[cfg(feature = "update-delete-limit")]
+            if limit.nn() {
+                let dup = sqlite3_expr_dup(p, new, 0);
+                grp = sqlite3_expr_list_append(p, grp, dup);
+            }
             list = sqlite3_expr_list_append(p, list, new);
         }
         e_dest = if p.tab(tab).is_virtual() { SRT_Table } else { SRT_Upfrom };
@@ -90,6 +121,11 @@ fn update_from_select(p: &mut Parse, i_eph: i32, pk: IndexId, changes: ExprListI
         e_dest = if p.tab(tab).is_virtual() { SRT_Table } else { SRT_Upfrom };
         let e = sqlite3_p_expr(p, TK_ROW, ExprId::NULL, ExprId::NULL);
         list = sqlite3_expr_list_append(p, ExprListId::NULL, e);
+        #[cfg(feature = "update-delete-limit")]
+        if limit.nn() {
+            let gr = sqlite3_p_expr(p, TK_ROW, ExprId::NULL, ExprId::NULL);
+            grp = sqlite3_expr_list_append(p, ExprListId::NULL, gr);
+        }
     }
     if changes.nn() {
         for i in 0..p.l(changes).a.len() {
@@ -103,11 +139,11 @@ fn update_from_select(p: &mut Parse, i_eph: i32, pk: IndexId, changes: ExprListI
         list,
         src,
         where2,
-        ExprListId::NULL,
+        grp,
         ExprId::NULL,
-        ExprListId::NULL,
+        order_by2,
         SF_UFSrcCheck | SF_IncludeHidden | SF_UpdateFrom,
-        ExprId::NULL,
+        limit2,
     );
     if sel.nn() {
         p.sm(sel).sel_flags |= SF_OrderByReqd;
@@ -138,7 +174,10 @@ pub fn sqlite3_update(
     limit: ExprId,
     upsert: UpsertId,
 ) {
+    #[cfg(not(feature = "update-delete-limit"))]
     let _ = (order_by, limit);
+    #[cfg(feature = "update-delete-limit")]
+    let (mut where_, mut order_by, mut limit) = (where_, order_by, limit);
     let mut addr_top = 0; // VDBE instruction address of the start of the loop
     let mut w_info: Option<crate::whereint::WhereInfo> = None; // Information about the WHERE clause
     let mut chng_pk = false; // PRIMARY KEY changed in a WITHOUT ROWID table
@@ -183,6 +222,14 @@ pub fn sqlite3_update(
     // change-list. Otherwise, set it to 0. There cannot be a FROM clause if this is a
     // virtual table or an UPSERT.
     let n_change_from = if p.src(tab_list).n_src() > 1 { p.l(changes).n_expr() } else { 0 };
+
+    // update.c:411 (`SQLITE_ENABLE_UPDATE_DELETE_LIMIT`)
+    #[cfg(feature = "update-delete-limit")]
+    if !is_view && n_change_from == 0 {
+        where_ = crate::delete::sqlite3_limit_where(p, tab_list, where_, order_by, limit, "UPDATE");
+        order_by = ExprListId::NULL;
+        limit = ExprId::NULL;
+    }
 
     if sqlite3_view_get_column_names(p, tab) != 0 {
         return;
@@ -403,6 +450,13 @@ pub fn sqlite3_update(
 
     // If we are trying to update a view, realize that view into an ephemeral table.
     if n_change_from == 0 && is_view {
+        #[cfg(feature = "update-delete-limit")]
+        {
+            sqlite3_materialize_view(p, tab, where_, order_by, limit, i_data_cur);
+            order_by = ExprListId::NULL;
+            limit = ExprId::NULL;
+        }
+        #[cfg(not(feature = "update-delete-limit"))]
         sqlite3_materialize_view(p, tab, where_, ExprListId::NULL, ExprId::NULL, i_data_cur);
     }
 
@@ -454,7 +508,10 @@ pub fn sqlite3_update(
                 }
             }
             if n_change_from != 0 {
-                update_from_select(p, i_eph, pk, changes, tab_list, where_);
+                #[cfg(feature = "update-delete-limit")]
+                update_from_select(p, i_eph, pk, changes, tab_list, where_, order_by, limit);
+                #[cfg(not(feature = "update-delete-limit"))]
+                update_from_select(p, i_eph, pk, changes, tab_list, where_, ExprListId::NULL, ExprId::NULL);
                 if is_view {
                     i_data_cur = i_eph;
                 }
@@ -940,7 +997,7 @@ fn update_virtual_table(
                 list = sqlite3_expr_list_append(p, list, re);
             }
         }
-        update_from_select(p, ephem_tab, pk, list, src, where_);
+        update_from_select(p, ephem_tab, pk, list, src, where_, ExprListId::NULL, ExprId::NULL);
         e_one_pass = ONEPASS_OFF;
     } else {
         p.n_mem += 1;

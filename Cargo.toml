@@ -67,6 +67,14 @@ sandbox-function = ["sqliters-core/sandbox-function"]
 unknown-sql-function = ["sqliters-core/unknown-sql-function"]
 # SQLITE_ENABLE_ORDERED_SET_AGGREGATES
 ordered-set-aggregates = ["sqliters-core/ordered-set-aggregates"]
+# SQLITE_ENABLE_HIDDEN_COLUMNS
+hidden-columns = ["sqliters-core/hidden-columns"]
+# SQLITE_ENABLE_OFFSET_SQL_FUNC
+offset-sql-func = ["sqliters-core/offset-sql-func"]
+# SQLITE_ENABLE_UPDATE_DELETE_LIMIT
+update-delete-limit = ["sqliters-core/update-delete-limit"]
+# SQLITE_ENABLE_NORMALIZE
+normalize = ["sqliters-core/normalize"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

@@ -1408,7 +1408,17 @@ fn expr_code_inline_function(p: &mut Parse, farg: ExprListId, i_func_id: i64, mu
             }
         }
         INLINEFUNC_sqlite_offset => {
-            // sqlite_offset() is not compiled into the reference build.
+            // expr.c:5032 (`SQLITE_ENABLE_OFFSET_SQL_FUNC`)
+            #[cfg(feature = "offset-sql-func")]
+            {
+                let arg = p.l(farg).a[0].p_expr;
+                if p.e(arg).op == TK_COLUMN && p.e(arg).i_table >= 0 {
+                    p.v.add_op3(OP_Offset, p.e(arg).i_table, i32::from(p.e(arg).i_column), target);
+                } else {
+                    p.v.add_op2(OP_Null, 0, target);
+                }
+            }
+            #[cfg(not(feature = "offset-sql-func"))]
             p.not_supported("internal in-line test function");
         }
         _ => {

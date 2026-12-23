@@ -1402,6 +1402,8 @@ pub const TRACE_CLOSE: u32 = 0x08;
 pub struct TraceStmtText<'a> {
     pub sql: &'a str,
     pub expanded: &'a str,
+    #[cfg(feature = "normalize")]
+    pub normalized: &'a str,
 }
 
 /// One `sqlite3_trace_v2` event. Statements and the connection are identified by numbers

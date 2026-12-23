@@ -5264,7 +5264,7 @@ impl Connection {
         } else {
             TempStoreMode::Default
         };
-        let db_set = DatabaseSet::new(
+        let mut db_set = DatabaseSet::new(
             btree,
             Schema::default(),
             disk_vfs,
@@ -5274,6 +5274,7 @@ impl Connection {
             main_enable_8_3_names,
             Arc::clone(&interrupt_flag),
         );
+        db_set.slots_mut()[0].opened_with_uri = open_options.uri;
 
         let fts5_aux = db_set.vtab_registry().fts5_aux_registry();
         let mut functions = FunctionRegistry::default();
@@ -11774,7 +11775,14 @@ impl Statement {
         let _ = inner.call_profile_hook(&self.raw_sql, nanos);
         if inner.trace_v2_mask() & TRACE_PROFILE != 0 {
             let expanded = self.trace_expanded_sql();
-            let text = execution_context::TraceStmtText { sql: &self.raw_sql, expanded: &expanded };
+            #[cfg(feature = "normalize")]
+            let normalized = self.normalized_sql().unwrap_or_default();
+            let text = execution_context::TraceStmtText {
+                sql: &self.raw_sql,
+                expanded: &expanded,
+                #[cfg(feature = "normalize")]
+                normalized: &normalized,
+            };
             let _ = inner.call_trace_v2(TraceV2Event::Profile { stmt: self.handle_id.map_or(0, |h| h.0), nanos, text });
         }
     }
@@ -11799,6 +11807,15 @@ impl Statement {
     /// a literal of its bound value (sqlite3VdbeExpandSql).
     pub fn expanded_sql(&self) -> Option<String> {
         expand_sql_z(&self.raw_sql, &self.params, &self.param_zero, &self.named_params, false, self.connection_length_limit())
+    }
+
+    /// `sqlite3_normalized_sql(pStmt)` (`vdbeapi.c:2307`, `tokenize.c:786`,
+    /// `SQLITE_ENABLE_NORMALIZE`): return the normalized SQL string for this prepared statement.
+    #[cfg(feature = "normalize")]
+    pub fn normalized_sql(&self) -> Option<String> {
+        let prog = self.compiled_program();
+        let dbl = prog.as_deref().map_or(&[][..], |p| p.dblquote_strs.as_slice());
+        Some(sqliters_codegen::tokenize::sqlite3_normalize(&self.raw_sql, dbl))
     }
 
     /// `db->aLimit[SQLITE_LIMIT_LENGTH]` of the statement's connection: the largest string an
@@ -12857,7 +12874,14 @@ impl Statement {
         if matches!(result, Ok(StepResult::Row(_))) {
             if inner.trace_v2_mask() & TRACE_ROW != 0 {
                 let expanded = self.trace_expanded_sql();
-                let text = execution_context::TraceStmtText { sql: &self.raw_sql, expanded: &expanded };
+                #[cfg(feature = "normalize")]
+                let normalized = self.normalized_sql().unwrap_or_default();
+                let text = execution_context::TraceStmtText {
+                    sql: &self.raw_sql,
+                    expanded: &expanded,
+                    #[cfg(feature = "normalize")]
+                    normalized: &normalized,
+                };
                 let _ = inner.call_trace_v2(TraceV2Event::Row { stmt: self.handle_id.map_or(0, |h| h.0), text });
             }
         } else {
@@ -13082,7 +13106,14 @@ impl Statement {
                 let stmt_id = self.trace_stmt_id();
                 if inner.trace_v2_mask() & TRACE_STMT != 0 {
                     let expanded = self.trace_expanded_sql();
-                    let text = execution_context::TraceStmtText { sql: &self.raw_sql, expanded: &expanded };
+                    #[cfg(feature = "normalize")]
+                    let normalized = self.normalized_sql().unwrap_or_default();
+                    let text = execution_context::TraceStmtText {
+                        sql: &self.raw_sql,
+                        expanded: &expanded,
+                        #[cfg(feature = "normalize")]
+                        normalized: &normalized,
+                    };
                     let _ = inner.call_trace_v2(TraceV2Event::Stmt { stmt: stmt_id, sql: &self.raw_sql, text });
                 }
             }
@@ -13827,10 +13858,13 @@ impl Statement {
                     stmt_sp_slot,
                     top_level_sql,
                     trace_stmt_id: self.trace_stmt_id(),
-                    trace_stmt_text: inner
-                        .trace_v2
-                        .is_some()
-                        .then(|| (self.raw_sql.clone(), self.trace_expanded_sql().into_owned())),
+                    trace_stmt_text: inner.trace_v2.is_some().then(|| {
+                        #[cfg(feature = "normalize")]
+                        let norm = self.normalized_sql().unwrap_or_default();
+                        #[cfg(not(feature = "normalize"))]
+                        let norm = String::new();
+                        (self.raw_sql.clone(), self.trace_expanded_sql().into_owned(), norm)
+                    }),
                     ignored_fk_parent_tables: self.ignored_fk_parent_tables.clone(),
                     ..StmtTxTracker::default()
                 };

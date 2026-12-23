@@ -1580,6 +1580,8 @@ pub fn sqlite3_columns_from_expr_list(p: &mut Parse, e_list: ExprListId) -> Vec<
         if b_no_expand {
             col.col_flags |= COLFLAG_NOEXPAND as u16;
         }
+        #[cfg(feature = "hidden-columns")]
+        crate::build_tab::sqlite3_column_properties_from_name(None, &mut col);
         let key = z_name.to_ascii_lowercase();
         // hash.c:266, select.c:2457 (trunk 195a22d): enforce SQLITE_TESTCTRL_MXHASH on column ht.
         if !ht.contains_key(&key) && ht.len() >= sqliters_types::mx_hash() as usize {
