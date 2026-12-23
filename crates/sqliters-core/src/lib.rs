@@ -5533,6 +5533,17 @@ impl Connection {
         }
     }
 
+    /// `sqlite3_open16()` (`main.c:3827-3829`): sets `SCHEMA_ENC(db) = ENC(db) = enc`
+    /// when `DB_SchemaLoaded` is not yet set on main, without executing a `PRAGMA` statement.
+    pub fn set_initial_encoding(&self, enc: TextEncoding) {
+        if let Ok(mut session) = self.shared.enter() {
+            let inner = session.inner_mut();
+            if !inner.db_set.slots()[0].c_loaded {
+                inner.set_prepared_connection_encoding(enc);
+            }
+        }
+    }
+
     /// `sqlite3_collation_needed()` / `_16()`: `callback` runs with the name of each collation
     /// sequence a statement being prepared needs and the connection does not define (it may
     /// define it with [`Connection::create_collation`]); `None` removes it.
@@ -8986,6 +8997,10 @@ pub struct Statement {
     c_var_rep: Vec<u8>,
     expired: bool,
     c_v1_expired_before_run: bool,
+    /// `vdbeapi.c:1453` (`columnMallocFailure`): a `sqlite3_column_*` encoding conversion hit
+    /// OOM (`p->rc = SQLITE_NOMEM`), so the next `step`/`reset`/`finalize` reports `NOMEM`
+    /// (`SQLITE_ERROR` on V1 `step`, `SQLITE_NOMEM` on `reset`/`finalize`).
+    c_column_malloc_failed: bool,
     /// `Vdbe.prepFlags`: the `SQLITE_PREPARE_*` flags the statement was prepared with (also used
     /// when it is prepared again, sqlite3Reprepare: prepare.c:926-934).
     prep_flags: u8,
@@ -10432,14 +10447,24 @@ impl Statement {
     /// returns `Some(Some(bytes))` with native UTF-16 bytes through the even-aligned 16-bit NUL
     /// terminator, `Some(None)` if the column is NULL, or `None` if no live VM row is active.
     #[doc(hidden)]
-    pub fn column_text16_terminated(&self, col_idx: usize) -> Option<Option<Vec<u8>>> {
+    pub fn column_text16_terminated(&mut self, col_idx: usize) -> Option<Option<Vec<u8>>> {
         let vm = match &self.lifecycle {
             StatementLifecycle::Running(RunningExec::Machine { vm, .. }) => vm.as_ref(),
             StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) => state.vm.as_ref(),
             _ => return None,
         };
         let row = vm.result_row();
-        Some(row.get(col_idx).and_then(|m| m.to_utf16_native_terminated()))
+        let Some(m) = row.get(col_idx) else {
+            return Some(None);
+        };
+        match m.to_utf16_native_terminated() {
+            Ok(bytes) => Some(bytes),
+            Err(_) => {
+                // vdbeapi.c:1453 (`columnMallocFailure`): `p->rc = SQLITE_NOMEM` and return NULL.
+                self.c_column_malloc_failed = true;
+                Some(None)
+            }
+        }
     }
 
     /// `sqlite3_stmt_status(pStmt, op, resetFlg)` for the available execution counters.
@@ -11519,6 +11544,7 @@ impl Statement {
             c_var_rep,
             expired: false,
             c_v1_expired_before_run: false,
+            c_column_malloc_failed: false,
             prep_flags: 0,
             c_nested_write_diagnostic: false,
             c_nested_extended_codes: true,
@@ -12167,9 +12193,10 @@ impl Statement {
             let mut session = shared.enter()?;
             self.invoke_profile_callback(session.inner_mut());
         }
-        if (matches!(self.lifecycle, StatementLifecycle::Ready)
-            || (self.category != Some(StmtCategory::Read)
-                && matches!(self.lifecycle, StatementLifecycle::Halted { last_error: None })))
+        if !self.c_column_malloc_failed
+            && (matches!(self.lifecycle, StatementLifecycle::Ready)
+                || (self.category != Some(StmtCategory::Read)
+                    && matches!(self.lifecycle, StatementLifecycle::Halted { last_error: None })))
             && self.can_fast_bind()
         {
             self.lifecycle = StatementLifecycle::Ready;
@@ -12192,6 +12219,7 @@ impl Statement {
         };
         // (sqlite3VdbeRewind: pc = -1) whether the statement ran an instruction, `p->pc>=0`
         let unstarted = std::mem::take(&mut self.c_v1_expired_before_run);
+        let col_oom = std::mem::take(&mut self.c_column_malloc_failed);
         if let StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) = &self.lifecycle {
             self.write_vm_counters = state.vm.a_counter;
         }
@@ -12226,6 +12254,11 @@ impl Statement {
             }
             StatementLifecycle::Running(run) => inner.finish_running_exec(hid, run, shared),
         };
+        let result = if col_oom {
+            Err(SqliteError::new(ErrorCode::NoMem, "out of memory"))
+        } else {
+            result
+        };
         Self::transfer_c_cleanup_diagnostic(inner, ran && !unstarted, &result);
         self.c_nested_write_diagnostic = false;
         self.sync_live_stmt(inner);
@@ -12252,6 +12285,7 @@ impl Statement {
         };
         let prev = std::mem::replace(&mut self.lifecycle, StatementLifecycle::Ready);
         let ran = !matches!(prev, StatementLifecycle::Ready);
+        let col_oom = std::mem::take(&mut self.c_column_malloc_failed);
         let res = match prev {
             StatementLifecycle::Ready => Ok(()),
             StatementLifecycle::Halted { last_error } => match last_error {
@@ -12262,6 +12296,11 @@ impl Statement {
                 None => Ok(()),
             },
             StatementLifecycle::Running(run) => inner.finish_running_exec(hid, run, shared),
+        };
+        let res = if col_oom {
+            Err(SqliteError::new(ErrorCode::NoMem, "out of memory"))
+        } else {
+            res
         };
         inner.open_handles.remove(&hid);
         inner.remove_live_stmt(hid);
@@ -12874,6 +12913,22 @@ impl Statement {
         let Some(hid) = self.handle_id else {
             return Err(SqliteError::misuse("statement already finalized"));
         };
+
+        // vdbeapi.c:838-850 (`sqlite3Step`): if `columnMallocFailure` set `p->rc = SQLITE_NOMEM`
+        // during a prior `sqlite3_column_*` call on the current row, halt immediately with NOMEM
+        // (V1 `step` translates this to `SQLITE_ERROR` while retaining `SQLITE_NOMEM` for
+        // `reset`/`finalize`, matching `malloc4-1.0.5..6`).
+        if std::mem::take(&mut self.c_column_malloc_failed) {
+            let prev = std::mem::replace(&mut self.lifecycle, StatementLifecycle::Ready);
+            if let StatementLifecycle::Running(run) = prev {
+                let _ = inner.finish_running_exec(hid, run, shared);
+            }
+            let nomem = SqliteError::new(ErrorCode::NoMem, "out of memory");
+            self.lifecycle = StatementLifecycle::Halted {
+                last_error: Some(nomem.clone()),
+            };
+            return Err(nomem);
+        }
 
         // Autoreset a completed execution while retaining its bindings.
         if let StatementLifecycle::Halted { last_error } = &self.lifecycle {

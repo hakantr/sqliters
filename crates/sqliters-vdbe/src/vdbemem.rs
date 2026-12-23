@@ -408,18 +408,25 @@ impl Mem {
 
     /// sqlite3VdbeChangeEncoding, for a text cell only.
     pub fn change_encoding(&mut self, encoding: u8) {
+        let _ = self.try_change_encoding(encoding);
+    }
+
+    /// Fallible `sqlite3VdbeChangeEncoding` (`vdbemem.c:218`, `utf.c:308`): returns `false` on
+    /// OOM when allocating the transcoded buffer (`columnMallocFailure`, `vdbeapi.c:1453`).
+    pub fn try_change_encoding(&mut self, encoding: u8) -> bool {
         // "if( !(pMem->flags&MEM_Str) ){ pMem->enc = desiredEnc; return SQLITE_OK; }"
         if self.flags & MEM_STR == 0 {
             self.enc = encoding;
-            return;
+            return true;
         }
         if self.enc != encoding {
             self.z = crate::utf::translate_bytes(&self.z, self.enc, encoding);
             self.enc = encoding;
             self.flags |= MEM_TERM;
             self.owned_text = None;
-            self.account();
+            return self.account();
         }
+        true
     }
 
     /// `sqlite3VdbeIntValue`
@@ -776,9 +783,9 @@ impl Mem {
     /// `sqlite3_column_text16()` bytes in native UTF-16 up to and including the first
     /// even-aligned 16-bit zero terminator (`vdbe.c:3370-3385`, `vdbemem.c:988-994`,
     /// `test1.c:6022-6028`, trunk `fcd110a`). Returns `None` for NULL.
-    pub fn to_utf16_native_terminated(&self) -> Option<Vec<u8>> {
+    pub fn to_utf16_native_terminated(&self) -> sqliters_types::Result<Option<Vec<u8>>> {
         if self.flags & MEM_NULL != 0 {
-            return None;
+            return Ok(None);
         }
         let native = if cfg!(target_endian = "little") { 2u8 } else { 3u8 };
         let mut m = self.clone();
@@ -788,7 +795,13 @@ impl Mem {
             m.expand_blob_unbudgeted();
             m.flags |= MEM_STR;
         }
-        m.change_encoding(native);
+        if !m.try_change_encoding(native) {
+            let _ = sqliters_types::membudget::take_malloc_failed();
+            return Err(sqliters_types::SqliteError::new(
+                sqliters_types::ErrorCode::NoMem,
+                "out of memory",
+            ));
+        }
         // vdbe.c:3382-3385 (trunk fcd110a): three zero bytes guarantee a 16-bit NUL
         // terminator at an even offset even when an odd-length UTF-16 string comes from
         // a malformed database.
@@ -798,7 +811,7 @@ impl Mem {
             n += 2;
         }
         m.z.truncate(n + 2);
-        Some(m.z)
+        Ok(Some(m.z))
     }
 
     /// The value as a virtual-table module gets it (`sqlite3_value` of xUpdate/xFilter, a column of

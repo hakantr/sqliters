@@ -3660,8 +3660,8 @@ fn dispatch_host_builtin(
                 return Ok(String::new());
             }
             let live = {
-                let h = host.borrow();
-                match h.stmts.get(args[0].as_str()) {
+                let mut h = host.borrow_mut();
+                match h.stmts.get_mut(args[0].as_str()) {
                     Some(StmtSlot::Present(rec)) if rec.current_row.is_some() => {
                         rec.stmt.column_text16_terminated(col as usize)
                     }
@@ -16813,8 +16813,14 @@ fn api_open_impl(
     // (testfixture is built with SQLITE_ENABLE_PERCENTILE)
     let _ = conn.register_percentile_functions();
     if utf16 && failure.is_none() {
-        // sqlite3_open16(): a new database is UTF-16 in the native byte order
-        let _ = conn.execute_batch("PRAGMA encoding='UTF-16le'");
+        // main.c:3827-3829 (`sqlite3_open16`): a new database defaults to native UTF-16
+        // directly on the handle, without running a PRAGMA statement.
+        let native = if cfg!(target_endian = "little") {
+            sqliters_types::TextEncoding::Utf16Le
+        } else {
+            sqliters_types::TextEncoding::Utf16Be
+        };
+        conn.set_initial_encoding(native);
     }
     let cmd_name = {
         let h = host.borrow();
