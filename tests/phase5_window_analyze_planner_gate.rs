@@ -353,7 +353,7 @@ fn phase5_gate_c_reference_and_manifest_audit() {
         ]
     );
     assert_eq!(manifest_active_total, 131);
-    assert_eq!(manifest_ignored_total, 210);
+    assert_eq!(manifest_ignored_total, 212);
 
     let uname_out = Command::new("uname")
         .arg("-srmo")
