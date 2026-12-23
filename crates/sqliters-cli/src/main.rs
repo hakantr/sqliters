@@ -124,6 +124,22 @@ pub const SHFLG_VERBOSE: u32 = 0x0000_0800;
 /// `SHFLG_SchemaUnsafe` (shell.c.in:568, trunk 9598b32): schema lines may start with ".".
 pub const SHFLG_SCHEMA_UNSAFE: u32 = 0x0000_1000;
 
+/// Bits in `ProgressState::flg_progress` (`shell.c.in:541-547`).
+pub const SHELL_PROGRESS_QUIET: u32 = 0x01;
+pub const SHELL_PROGRESS_RESET: u32 = 0x02;
+pub const SHELL_PROGRESS_ONCE: u32 = 0x04;
+pub const SHELL_PROGRESS_TMOUT: u32 = 0x08;
+
+/// Shared state for `.progress` (`shell.c.in:434, 445-447`).
+#[derive(Default)]
+pub struct ProgressState {
+    pub n_progress: u32,
+    pub mx_progress: u32,
+    pub flg_progress: u32,
+    pub tm_progress: f64,
+    pub start_time: Option<std::time::Instant>,
+}
+
 pub const MODE_ASCII: u8 = 0;
 pub const MODE_COLUMN: u8 = 3;
 pub const MODE_CSV: u8 = 5;
@@ -513,6 +529,8 @@ pub struct ShellState {
     pub log_out: std::sync::Arc<std::sync::Mutex<Option<TraceOut>>>,
     /// `p->out` for the SQL functions that write to it (see [`OutSink`])
     pub out_sink: std::sync::Arc<std::sync::Mutex<OutSink>>,
+    /// State for `.progress` (`shell.c.in:434, 445-447`).
+    pub progress_state: std::sync::Arc<std::sync::Mutex<ProgressState>>,
     /// What safeModeAuth() objected to while the current statement was prepared.
     pub safe_mode_violation: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// `nTestRun` / `nTestErr`: the `.check` commands run and failed.
@@ -2309,6 +2327,16 @@ pub fn run_one_sql_line(
             &sql_cow
         }
     };
+    {
+        // shell.c.in:14456 & 2316: reset per-statement progress count and record timeout start.
+        let mut ps = p.progress_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ps.flg_progress & SHELL_PROGRESS_RESET != 0 {
+            ps.n_progress = 0;
+        }
+        if ps.flg_progress & SHELL_PROGRESS_TMOUT != 0 {
+            ps.start_time = Some(std::time::Instant::now());
+        }
+    }
     let timer = p.enable_timer != 0 && !p.b_test_parse;
     let (t0, cpu0) = if timer {
         (Some(std::time::Instant::now()), cpu_times())
@@ -2871,6 +2899,7 @@ fn shell_main(argv: &[String]) -> i32 {
         safe_mode_violation: std::sync::Arc::default(),
         log_out: std::sync::Arc::default(),
         out_sink: std::sync::Arc::new(std::sync::Mutex::new(OutSink::Null)),
+        progress_state: std::sync::Arc::new(std::sync::Mutex::new(ProgressState::default())),
         n_test_run: 0,
         n_test_err: 0,
         z_testcase: String::new(),

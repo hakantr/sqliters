@@ -5221,7 +5221,124 @@ fn meta_command_body(
         s.push('\n');
         p.outs(&s);
     } else if c == b'p' && n >= 3 && pfx(a0, "progress") {
-        return unsupported(p, "progress");
+        // shell.c.in:12424-12480 (`do_meta_command` `.progress`)
+        let mut nn: i32 = 0;
+        let mut flg: u32 = 0;
+        let mut mx: u32 = 0;
+        let mut tm: f64 = 0.0;
+        let mut i = 1;
+        while i < n_arg {
+            let arg = az[i].as_str();
+            if let Some(rest) = arg.strip_prefix('-') {
+                let z = rest.strip_prefix('-').unwrap_or(rest);
+                if z == "quiet" || z == "q" {
+                    flg |= crate::SHELL_PROGRESS_QUIET;
+                    i += 1;
+                    continue;
+                }
+                if z == "reset" {
+                    flg |= crate::SHELL_PROGRESS_RESET;
+                    i += 1;
+                    continue;
+                }
+                if z == "once" {
+                    flg |= crate::SHELL_PROGRESS_ONCE;
+                    i += 1;
+                    continue;
+                }
+                if z == "timeout" {
+                    if i + 1 >= n_arg {
+                        p.dot_cmd_error(i, Some("missing argument"), None);
+                        return 1;
+                    }
+                    i += 1;
+                    tm = az[i].trim().parse::<f64>().unwrap_or(0.0);
+                    if tm > 0.0 {
+                        flg = crate::SHELL_PROGRESS_QUIET | crate::SHELL_PROGRESS_TMOUT;
+                        if nn == 0 {
+                            nn = 100;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                if z == "limit" {
+                    if i + 1 >= n_arg {
+                        ceprintln!("Error: missing argument on --limit");
+                        return 1;
+                    }
+                    i += 1;
+                    mx = integer_value(&az[i]) as i32 as u32;
+                    i += 1;
+                    continue;
+                }
+                ceprintln!("Error: unknown option: \"{arg}\"");
+                return 1;
+            } else {
+                nn = integer_value(arg) as i32;
+                i += 1;
+            }
+        }
+        {
+            let mut ps = p.progress_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            ps.flg_progress = flg;
+            ps.mx_progress = mx;
+            ps.n_progress = 0;
+            ps.tm_progress = tm;
+            ps.start_time = None;
+        }
+        if !p.open_db(false) {
+            return 1;
+        }
+        if nn > 0 {
+            let ps_arc = std::sync::Arc::clone(&p.progress_state);
+            let out_arc = std::sync::Arc::clone(&p.out_sink);
+            let _ = p.db().progress_handler(
+                nn,
+                Some(Box::new(move || {
+                    // shell.c.in:3520-3545 (`progress_handler`)
+                    let mut ps = ps_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ps.n_progress = ps.n_progress.wrapping_add(1);
+                    if (ps.flg_progress & crate::SHELL_PROGRESS_TMOUT) != 0
+                        && let Some(t0) = ps.start_time
+                    {
+                        let elapsed = t0.elapsed().as_secs_f64();
+                        if elapsed >= ps.tm_progress {
+                            let msg = format!("Progress timeout after {elapsed:.6} seconds\n");
+                            out_arc
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .write(msg.as_bytes());
+                            return true;
+                        }
+                    }
+                    if ps.mx_progress > 0 && ps.n_progress >= ps.mx_progress {
+                        let msg = format!("Progress limit reached ({})\n", ps.n_progress);
+                        out_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .write(msg.as_bytes());
+                        if (ps.flg_progress & crate::SHELL_PROGRESS_RESET) != 0 {
+                            ps.n_progress = 0;
+                        }
+                        if (ps.flg_progress & crate::SHELL_PROGRESS_ONCE) != 0 {
+                            ps.mx_progress = 0;
+                        }
+                        return true;
+                    }
+                    if (ps.flg_progress & crate::SHELL_PROGRESS_QUIET) == 0 {
+                        let msg = format!("Progress {}\n", ps.n_progress);
+                        out_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .write(msg.as_bytes());
+                    }
+                    false
+                })),
+            );
+        } else {
+            let _ = p.db().progress_handler(0, None);
+        }
     } else if c == b'p' && pfx(a0, "prompt") {
         let mut cnt = 0usize;
         let mut no_opt = false;
