@@ -1096,6 +1096,13 @@ impl Host for CgenHost<'_> {
             let reg = ds.vtab_registry();
             let Some(entry) = reg.get_connected(&db, &tab) else { return (1, None) };
             if !matches!(entry.state, crate::vtab::VTabInstanceState::Available(_)) {
+                // vdbe.c:8732 (trunk f600b79): if a SQLITE_PREPARE_NO_VTAB statement is
+                // running while this virtual table is checked out (e.g. FTS5 shadow-table
+                // trigger re-entering the same table), let planning finish so OP_VOpen
+                // rejects it at step time with "unsafe use of a virtual table".
+                if ds.n_no_vtab_exec > 0 {
+                    return (0, None);
+                }
                 return (1, None);
             }
         }

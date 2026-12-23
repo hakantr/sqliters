@@ -802,6 +802,7 @@ impl VTabRegistry {
         match prev {
             VTabInstanceState::Available(vt) => {
                 entry.busy_addr = vt_box_addr(&vt);
+                entry.busy_caps = Some((vt.has_scalar_overloads(), vt.has_rename()));
                 Ok(vt)
             }
             VTabInstanceState::Busy => Err(SqliteError::new(
@@ -815,6 +816,7 @@ impl VTabRegistry {
     pub fn restore_vtab_by_id(&mut self, id: u64, vt: Box<dyn VirtualTable>) {
         if let Some(entry) = self.entry_by_id_mut(id) {
             entry.state = VTabInstanceState::Available(vt);
+            entry.busy_caps = None;
         }
         self.reap_retired();
     }
@@ -1008,6 +1010,7 @@ impl VTabRegistry {
         match prev {
             VTabInstanceState::Available(vt) => {
                 entry.busy_addr = vt_box_addr(&vt);
+                entry.busy_caps = Some((vt.has_scalar_overloads(), vt.has_rename()));
                 Ok(vt)
             }
             VTabInstanceState::Busy => Err(SqliteError::new(
@@ -1036,6 +1039,7 @@ impl VTabRegistry {
         }
         if let Some(entry) = self.get_connected_mut(db_name, table_name) {
             entry.state = VTabInstanceState::Available(vt);
+            entry.busy_caps = None;
         }
     }
 
