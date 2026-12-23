@@ -727,3 +727,38 @@ Koordinatör Tur 6 yönergesindeki **Görev 6A** (2 gerçek C karar hatası), **
   - `sqliters-pager --lib`: **38/38 PASS**
 - **Tcl (`run-one.sh` / `report.py`, `27b37bc5`):** `tkt2565` **30/30 (eşit)**, `memleak`/`soak`/`qrf04`/`alias`/`win32*` (9 dosya, tümü C ile `no-result` **eşit**), `8_3_names`/`analyze3` (`empty` **eşit**), `vtabrecurse` **68/68**, `fts5misc` **299/299**, `fts5content` **123/123**, `fts5savepoint` **12/12**, `savepoint` **139/139**, `schemareset` **51/51**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici `zz_*` / `testdir` / `__pycache__` yok; bu oturuma ait çalışan arka plan süreci yok.
+
+
+---
+
+# Tur 16 (Koordinatör Tur 7 — `phase7_gate_2`, `shell7`/`shellB`, Thread Ailesi, `interrupt` & `fts3defer`, 2026-12-23)
+
+Koordinatör Tur 7 yönergesindeki **Görev 7A**, **Görev 7B**, **Görev 7C** ve **Görev 7D** tamamlandı; her biri canlı referans C trunk (`27b37bc52ecc262e032936c5eb5971df212b84cd`, `3.56.0`) ile doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `cb9eecd6..HEAD`):**
+1. `cb9eecd6` — **Görev 7A:** `tests/phase7_vtab_json_fts5_rtree_gate.rs` içindeki `phase7_gate_2` alt test sayıları canlı C `27b37bc5` ile güncellendi (`json101`: 281->295, `jsonb01`: 40->45, `fts5limits`: 7->20). Not: `phase7_gate_2` listesinde `vtab2` de bulunduğu ve `fts3=1` olduğundan `vtab2` artık `vtab2-5.3`'ü çalıştırıp Tur 5'te belgelenen yapısal UTF-8 `&str` / ham `&[u8]` farkına takılır (17/18); diğer 3 kapı testi (`phase7_gate_1`, `phase7_gate_3`, `phase7_gate_4`) **PASS**'tır.
+2. `cb2e3b15` — **Görev 7B.1 (`shell7.test`):** `load_static_extension` (`crates/sqliters-tcltest/src/harness.rs`) içine `"diskused" => register_diskused` bağlandı; `crates/sqliters-core/src/misc_ext/diskused.rs:328` (`ext/misc/diskused.c:474`) ilk `pragma_database_list` sorgusundan dönen SQL/OOM hatasını `"no such database"` diye yutmak yerine `fail!()` ile üst katmana iletecek şekilde düzeltildi. `shell7.test` **909/909 PASS** (0 hata; C düz CLI'daki 3 `dbstat` hatası Rust'ta yok, toplam farkı `shell7-3-oom-*` `bellek-sayi`).
+3. `89f51620` — **Görev 7B.2 (`shellB.test` / `vacuum01.clitest`):**
+   - `crates/sqliters-cli/src/dotcmd.rs`: `.testctrl fault_install` (`shell.c.in:8663-8699, 13950-14027`) tam port edildi.
+   - `crates/sqliters-core/src/vdbe_host/vacuum.rs`: `fault_sim(601)` (`vacuum.c:58`) üzerindeki `#[cfg(feature = "test-diagnostics")]` kısıtı kaldırıldı.
+   - `crates/sqliters-core/src/lib.rs`: `VACUUM` (`vacuum.c:218`) `SQLITE_WriteSchema` (ancak `SQLITE_NoSchemaError` olmadan) etkin iken, `c_check_schema_load` C bayraklarıyla geçtikten sonra ikincil `Schema::ensure_fresh_with_rows` yüklemesine `writable_schema=true` iletilir. `vacuum01.clitest` **3/3**, `shellB.test` **5/5**, `vacuum2.test` **40/40** (tüm 7 `vacuum*.test` **3475/3475 PASS**).
+4. `bdb41d05` — **Görev 7D.1 (`interrupt.test`):** `crates/sqliters-btree/src/lib.rs:2565` (`clear_database_page_pinned`) içindeki gereksiz `self.check_interrupted()?` kaldırıldı (C `clearDatabasePage`, `btree.c:10385` `isInterrupted` denetlemez). Bu düzeltme hem `interrupt-1.2`'deki fazla 1 yinelemeyi (21->20, -2 alt test) kaldırdı hem de PRNG sırasını C ile eşitleyip `interrupt-4`'ü 2186->2187 (+1 alt test) yaptı: `interrupt.test` **3098/3098 (C ile EŞİT)**, `interrupt2.test` **27/27 (C ile EŞİT)**.
+5. `f30a76ae` — **Görev 7C.1 (`thread001`, `thread002`, `thread005`):**
+   - `sqliters-tcltest` bağlantı tutamaçları (ve `Changegroup::db`) `Rc<Connection>` -> `Arc<Connection>` yapıldı; ebeveyn ve `sqlthread spawn` işçileri arasında paylaşımlı `SharedDbPtrs` tablosu ve `dispatch_host_builtin` girişinde otomatik `ptr:0x...` içeri aktarma eklendi.
+   - `enter_db_mutex` / `leave_db_mutex` (`test_mutex.c:425-465`) yeniden girilebilir (`ReentrantDbMutex`) per-DB kilidiyle eklendi.
+   - `sqlthread open` (50ms tekrar deneyen `xBusy` ile, `test_thread.c:255-285`), `sqlthread id` (`test_thread.c:300-310`) ve `sqlthread parent` eklendi.
+   - Doğrulama: `thread001.test` **51/51**, `thread002.test` **14/14**, `thread005.test` **502/502** (tümü C ile **EŞİT**).
+6. `7a29ba87` — **Görev 7C.2 (`thread1`, `thread2`):** `sqlite/src/test4.c` içindeki tüm 15 komut (`thread_create`, `thread_wait`, `thread_halt`, `thread_argc`, `thread_argv`, `thread_colname`, `thread_result`, `thread_error`, `thread_compile`, `thread_step`, `thread_finalize`, `thread_swap`, `thread_db_get`, `thread_db_put`, `thread_stmt_get`) güvenli Rust'ta `crates/sqliters-tcltest/src/test4.rs` olarak port edildi (`Drop`'ta otomatik `halt_all`). Doğrulama: `thread1.test` **23/23 (C ile EŞİT)**, `thread2.test` **17/17 (C ile EŞİT)**.
+
+## 1. Görev 7D.2 — `sqlite/test/fts3defer.test` Teşhisi (`686` vs C `1760`)
+
+- `fts3defer.test` içindeki `dmt_modes` `{0 1 2}` -> `0` (yalnızca malloc-dışı alt testler) yapılarak C ve Rust koşuldu:
+  - **Malloc-dışı alt testler (`dmt_modes=0`):** C = **198/198** (`0 errors out of 199 tests`), Rust = **198/198** (**birebir eşit**, eksik yetenek/komut veya atlanan işlevsel test **yok**).
+  - **OOM faultsim alt testleri (`dmt_modes={1,2}` -> `fts3defer-2.3.5.{1,2}.{1..6}.{transient,persistent}.100000.*`):** C = **1562** (`1760 - 198`), Rust = **488** (`686 - 198`; Tur 5 `Vdbe`/`Program` `MemGuard` bütçelemesiyle `662`'den `686`'ya çıkmıştır).
+- **Sonuç:** Aradaki 1074 (önceki tabanda 1098) alt test farkı **%100 `do_malloc_test` / `bellek-sayi`** (FTS3 ertelenmiş belirteç yükleme yolundaki C `malloc` nokta sayısı farkı) kaynaklıdır; `sapmalar.tsv` koordinatör tarafından işlenmek üzere değiştirilmedi.
+
+## 2. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme & Clippy:** `cargo check -j 4 --workspace --all-targets`: 0 hata; değiştirilen tüm dosyalarda 0 derleyici ve **0 Clippy uyarısı**.
+- **Tcl & CLI (`27b37bc5`):** `shell7` **909/909**, `vacuum01.clitest` **3/3**, `shellB` **5/5**, `vacuum*` (7 dosya) **3475/3475**, `interrupt` **3098/3098 (C eşit)**, `interrupt2` **27/27 (C eşit)**, `thread001` **51/51 (C eşit)**, `thread002` **14/14 (C eşit)**, `thread005` **502/502 (C eşit)**, `thread1` **23/23 (C eşit)**, `thread2` **17/17 (C eşit)**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya / `__pycache__` / `testdir` ve bu oturuma ait arka plan süreci yok.
