@@ -1710,6 +1710,10 @@ impl BtShared {
                 get2(d, par_base + 2 * (i + nx_div - par_novfl)) & (page_size - 1)
             }
         };
+        // balance_nonroot (btree.c:8410; trunk cd338e8)
+        if p_right + 4 > usable {
+            return Err(corrupt("right child pointer extends past usable page"));
+        }
         let mut pgno = get4(self.pager.read_page(parent)?, p_right);
 
         let mut old_pgno = [0 as Pgno; NB];
@@ -1767,6 +1771,10 @@ impl BtShared {
                 }
                 let d = self.pager.write_page(parent)?;
                 let off = get2(d, par_base + 2 * ci) & (page_size - 1);
+                // balance_nonroot (btree.c:8441; trunk cd338e8)
+                if off + 4 > usable {
+                    return Err(corrupt("divider cell pointer extends past usable page"));
+                }
                 pgno = get4(d, off);
                 let sz = cell_size(&pkind, usable as u32, d, off);
                 if off + sz > usable {
