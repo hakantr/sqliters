@@ -158,6 +158,42 @@ pub(crate) fn fetch_range(
     Ok(Some(RangeLease { lease: Lease(Arc::clone(shared)), offset: offset as usize, len: amount }))
 }
 
+/// `unixRead` (`sqlite/src/os_unix.c:3553-3568`): serve as much of `[offset, offset + buf.len())`
+/// as lies within the active memory mapping (`pMapRegion` / `mmapSize`), returning the number of
+/// leading bytes filled. When all bytes are filled, `seekAndRead` is skipped.
+pub(crate) fn read_mapped(
+    shared: &Mutex<FetchState>,
+    buf: &mut [u8],
+    offset: u64,
+) -> Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let state = lock(shared)?;
+    if offset >= state.usable_len {
+        return Ok(0);
+    }
+    let Some(mapping) = state.mapping.as_ref() else {
+        return Ok(0);
+    };
+    let avail = (state.usable_len - offset) as usize;
+    let n_copy = buf.len().min(avail);
+    mapping.copy_into(offset as usize, &mut buf[..n_copy]);
+    Ok(n_copy)
+}
+
+/// True when `[offset, offset + len)` lies entirely inside the active memory mapping, matching
+/// `os_unix.c:3556-3559` (`unixRead` returning `SQLITE_OK` before `seekAndRead`).
+pub(crate) fn is_fully_mapped(shared: &Mutex<FetchState>, offset: u64, len: usize) -> bool {
+    let Ok(state) = shared.lock() else {
+        return false;
+    };
+    state.mapping.is_some()
+        && offset
+            .checked_add(len as u64)
+            .is_some_and(|end| end <= state.usable_len)
+}
+
 pub(crate) fn set_chunk_size(shared: &Mutex<FetchState>, size: u32) -> Result<()> {
     lock(shared)?.chunk_size = u64::from(size);
     Ok(())

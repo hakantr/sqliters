@@ -999,3 +999,78 @@ Koordinatör Tur 13 yönergesindeki **Görev 13A** (`SQLITE_SOURCE_ID` / `FTS5_S
 
 - **Derleme & Clippy:** Değiştirilen tüm dosyalarda **0 derleyici hatası ve 0 Clippy uyarısı**; varsayılan `target/debug/sqliters` ve `target/debug/tclsuite` ikilileri güncel.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; `testdir/` ve geçici dosyalar temizlendi; bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 23 (Koordinatör Tur 14 — `fts3fault` Non-OOM G/Ç Eşliği, `dbpagefault` & `sortfault` Non-OOM Eşliği + `unixRead` mmap, `try_close()` `SharedDbDiag`, 2026-12-23)
+
+Koordinatör Tur 14 yönergesindeki **Görev 14A** (`fts3fault.test` non-OOM `636/636 = C`), **Görev 14B** (`dbpagefault.test` non-OOM `92/92 = C`, `sortfault.test` non-OOM `6374/6374 = C`) ve ek nottaki **`phase1_tcl_handle_lifecycle`** `try_close()` `SharedDbDiag` düzeltmesi tamamlandı ve canlı referans C trunk (`d277650deb2b3b29f8d8cfdce2469a29a240849e`) ile doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `2d31959f..038c0167`, baz `main` = `08cc39a9`):**
+1. `2d31959f` — **Görev 14A (`fts3fault.test` non-OOM `636/636 = C`, `0` fark):**
+   - Kök neden: `crates/sqliters-ext/src/fts3/eval.rs:276` (`msr_ovfl` -> C `sqlite3Fts3MsrOvfl`, `sqlite/ext/fts3/fts3_write.c:1584, 1605`) belirteçlerin taşma sayfası maliyetini hesaplarken `tab.read_block(ctx, jj)?.len()` çağırarak 50.000 tekrarlı `'c'` belirtecinin tüm 49 taşma sayfasını diskten okuyordu; oysa C `sqlite3Fts3ReadBlock(p, jj, 0, &nBlob, 0)` (`fts3_write.c:1219-1269`) `paBlob == NULL` ile yalnız `sqlite3_blob_bytes()` okuyup `sqlite3_blob_read()` çağırmaz.
+   - `crates/sqliters-ext/src/fts3/table.rs`: `Fts3Table::read_block_len` (`ctx.blob_open` / `ctx.blob_reopen` / `ctx.blob_bytes`, payload okumasız) eklendi; `eval.rs` `msr_ovfl` bu yöntemi kullanacak ve çıkışta blob tutamacını kapatacak şekilde güncellendi.
+   - `tools/c-ref/sapmalar.tsv`: `sqlite/test/fts3fault.test` (`bellek-sayi ... Y-68 geçici`) eklendi.
+   - **Doğrulama:** `fts3fault.test` **C `20582/0` (non-OOM `636`), R `1828/0` (non-OOM `636`) -> `nonOOM_diff C=0 R=0`**; FTS3 regresyonları (`fts3defer` 686/0, `fts3defer2` 48/0, `fts3defer3` 7/0, `fts3matchinfo` 147/0, `fts3matchinfo2` 1/0, `fts3fault2` 1607/0, `fts3conf` 104/0) tümü PASS; `sqliters-ext --lib` **10/10 PASS**.
+2. `c7c19353` — **Görev 14B (`dbpagefault.test` `92/92 = C`, `sortfault.test` `6374/6374 = C`, `0` fark):**
+   - `dbpagefault.test`: canlı C `testfixture` ile karşılaştırmada zaten **92/92 non-OOM alt testi %100 eşit** (`C 888/0`, `R 148/0`, `nonOOM_diff C=0 R=0`).
+   - `sortfault.test`: ilk karşılaştırmada yalnız `sortfault-1.{2,3,4}-ioerr-*` (+297 / +297 / +417 fazla I/O) farkı vardı; 3 parçalı kök neden C kaynak satırlarıyla hizalandı:
+     1. `crates/sqliters-tcltest/src/harness.rs`: `sqlite3_test_control SQLITE_TESTCTRL_SORTER_MMAP DB LIMIT` (`sqlite/src/test1.c:8257-8268`) `connection.set_sorter_mmap_limit(val)` çağrısına bağlandı; `HarnessVfsFile::inner` `Arc<dyn VfsFile>` yapılarak `supports_sorter_range` / `set_sorter_chunk_size` / `fetch_sorter_range` / `fetch_worker_sorter_range` (`sqlite/src/test_vfs.c:1071-1084` `tvfsFetch`) alt dosyaya iletildi.
+     2. `crates/sqliters-vfs/src/{fetch.rs,lib.rs}`: C `unixRead` (`sqlite/src/os_unix.c:3553-3568`) belleğe eşli aralık okuma hızlı yolu (`fetch::read_mapped`, `fetch::is_fully_mapped`, `VfsFile::read_is_fully_mapped`) port edildi; `OsFile::read_at` aktif `pMapRegion` (`usable_len`) içindeki önek baytlarını `pread64` çağırmadan `ReadMapping::copy_into` (atomik yükleme, yeni `unsafe` yok) ile doldurur.
+     3. `crates/sqliters-tcltest/src/harness.rs`: `HarnessVfsFile::read_at` tamamı belleğe eşli okumalarda `seekAndRead` (`SimulateIOError`) çalışmadığından (`os_unix.c:3556-3559`) `check_io_fault(SQLITE_IOERR_READ)` atlar (`TestVfsEvent::Read` script geri çağrısı aynen korunur).
+   - `tools/c-ref/sapmalar.tsv`: `sqlite/test/dbpagefault.test` ve `sqlite/test/sortfault.test` (`bellek-sayi ... Y-68 geçici`, toplam 128 kayıt) eklendi.
+   - **Doğrulama:**
+     - `TN=1/2/4` G/Ç sayımı: C `834 / 537 / 417` == Rust `834 / 537 / 417`.
+     - `sortfault.test`: **C `33874/0` (non-OOM `6374`), R `14551/0` (non-OOM `6374`) -> `nonOOM_diff C=0 R=0`**.
+     - `dbpagefault.test`: **C `888/0` (non-OOM `92`), R `148/0` (non-OOM `92`) -> `nonOOM_diff C=0 R=0`**.
+     - Regresyonlar: `mmap1` (89/0), `mmap2` (152/0), `mmap3` (8/0), `mmap4` (22/0), `sort` (98/0), `sort2` (10/0), `sort4` (10/0), `sort5` (41/0) — **8/8 dosya 430/430 PASS**; `sqliters-vfs --lib` **17/17 PASS**.
+3. `038c0167` — **Ek not (`phase1_tcl_handle_lifecycle` `try_close()` `SharedDbDiag` eşitlemesi):**
+   - `crates/sqliters-tcltest/src/harness.rs`: `try_close()` `Err(CloseError)` yolunda `SharedDbPtrs.diags` kaydı `error.extended_code & 0xff`, `error.extended_code`, `errmsg` ve `extended_result_codes` ile güncellendi (`Ok(())` yolunda `diags.remove(&db_id)` temizliği eklendi).
+   - **Doğrulama:** `cargo test -j 4 --test phase1_tcl_handle_lifecycle` **10/10 PASS**; `shared8.test` **10/10** + `sharedA.test` **8/8 PASS**.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme & Clippy:** Değiştirilen tüm dosyalarda **0 derleyici hatası ve 0 Clippy uyarısı**; `target/debug/tclsuite` ve `target/debug/sqliters` güncel.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; `testdir/` ve geçici dosyalar temizlendi; bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 24 (Koordinatör Tur 15 — `walfault`, `pagerfault` Non-OOM C Eşliği ve `fts3rnd` Y-68 Kaydı, 2026-12-23)
+
+Koordinatör Tur 15 yönergesindeki **Görev 15A** (`walfault.test`), **Görev 15B.1** (`fts3rnd.test` `Y-68` kaydı) ve **Görev 15B.2** (`pagerfault.test`) tamamlandı; `walfault.test` ve `pagerfault.test` içindeki **tüm gerçek kod kaynaklı non-OOM farkları** C satır referanslarıyla kapatıldı ve yalnızca önceki `-oom-*` yineleme sayısı farkından doğan PRNG (`randomblob`) / `a_string_counter` kayması kaldı.
+
+**Bu turdaki commit'ler (`yetenek`, `ddbccc18..HEAD`, baz `cbc1008e`):**
+1. `ddbccc18` — **Görev 15A (`walfault-13.2` / `13.3` ve `pagerfault-16/17b/17e` `WAL -> Rollback` C eşliği):**
+   - `crates/sqliters-pager/src/lib.rs`:
+     - `set_state_page1`: WAL modunda (`self.wal.is_some()`) `TransactionState::Open`'a dönüşte `self.reader_snapshot_held = false` yapıldı (`sqlite/src/pager.c:1926-1927` `pager_unlock` WAL modunda `exclusiveMode` olsa bile daima `PAGER_OPEN`'a döner).
+     - `change_journal_mode` (`WAL -> Rollback`, `closed_wal`): `self.reader_snapshot_held = false` ayarlandı ve C'de olmayan zorunlu `self.header_loaded = false; self.pcache_reset();` kaldırıldı (`sqlite/src/pager.c:7814-7850` `sqlite3PagerCloseWal` önbelleği sıfırlamaz; izleyen `sqlite3PagerSharedLock` `dbFileVers` okuyup yalnız fark varsa sıfırlar).
+     - `begin_read_under_shared_lock`: `locking_mode == Exclusive` ve `suppress_auto_wal == true` iken de Pass 1 `xAccess <db>-wal` (`pagerOpenWalIfPresent`, `sqlite/src/pager.c:5565`) yürütülür.
+   - **Doğrulama:**
+     - `walfault-13.2` birebir VFS + IO izi: **C `58` olay (`IO=54`) == R `58` olay (`IO=54`), `DIFF_LINES=0`**.
+     - `walfault-13.2` ve `walfault-13.3` non-OOM farkı **0**.
+     - Deterministik anahtarlı (`rb(N)`) `walfault` non-OOM doğrulaması: `walfault-9`, `10`, `13.2`, `13.3`, `14`, `15` **0 fark**.
+     - 7/7 WAL regresyonu PASS (`wal` 580/0, `wal2` 265/0, `wal3` 489/0, `wal4` 36/0, `walfault2` 296/0, `walrofault` 13/0, `walshared` 5/0 — **1684/1684 PASS**); `sqliters-pager --lib` **38/38 PASS**.
+   - **Değiştirilmemiş `walfault.test` kalan non-OOM kayması (`sapmalar.tsv`'ye EKLENMEDİ — koordinatör kararına bırakıldı):**
+     - `C 6366/0 (non=1721)` vs `R 2174/0 (non=1724)`: `C-only`: `walfault-9-ioerr-persistent x6`; `R-only`: `walfault-9-ioerr-transient x6`, `walfault-9-full x1`, `walfault-10-ioerr-persistent x1`, `walfault-14-ioerr-transient x1`.
+     - Kök neden: `walfault-9/10/14` gövdesindeki `randomblob(900)` / `randomblob(1500)` ifadelerinin `PRIMARY KEY`/`INDEX` sütunlarına eklenmesi sırasında, öncesinde koşan `-oom-*` turlarının C'de daha fazla sayıda `sqlite3_randomness` tüketerek PRNG akışını kaydırması (izole normal koşuda `9/10/14` IO/full sayıları C ile **116==116 / 70==70, 8==8 / 2==2, 62==62 / 30==30** birebir eşittir).
+2. `0c49e85e` — **Görev 15B.2 (`pagerfault-2`, `16`, `34` C eşliği):**
+   - `crates/sqliters-pager/src/lib.rs`:
+     - **`pagerfault-2` (`btree.c:3400-3425` `lockBtree`):** Sıcak günlük geri alımı sonrası Page 1 sayfa boyutu değiştiğinde (`1024 -> 4096`) normal kilit modunda `.db` kilidi `LockLevel::NoLock`'a bırakılıp `reader_snapshot_held = false` ile `sqlite3PagerSharedLock` (`begin_read`) yeniden denenir.
+     - **`pagerfault-16` (`vdbe.c:8296-8315`):** `locking_mode = exclusive` + `journal_mode = delete` (`keeps_delete_journal()`) altında `PRAGMA journal_mode = wal` geçişinde zaten açık olan `test.db-journal` kapatılıp yeniden açılmaz (hem `+1 cantopen` hem `+1 full` kapandı).
+     - **`pagerfault-34` (`pager.c:2768-2777` `pager_truncate`):** `dbSize > dbFileSize` olduğunda dosya `xTruncate` ile değil, `current_size + ps <= target_size` iken `size_hint(target_size)` + son sayfaya sıfır sayfa yazımı (`write_at(&zero_page, target_size - ps)`) ile büyütülür.
+   - **Doğrulama:**
+     - İzole `pf2` + `pf16` + `pf34` (`ioerr*`, `cantopen*`, `full*`, `custom`): **C `535/0` == R `535/0`, `C-only=[]`, `R-only=[]`**.
+     - Tam `pagerfault.test`: `C 31097/0 (non=8032)` vs `R 11011/0 (non=8012)` — `2`, `16`, `17b`, `17e`, `34` bölümlerinin tamamı **0 fark**!
+     - 6/6 pager regresyonu + `walfault.test` PASS (`pager1` 1378/0, `pager2` 2003/0, `pagerfault2` 31/0, `pagerfault3` 100/0, `ioerr` 10884/0, `ioerr2` 2619/0, `walfault` 2174/0 — **19,189/19,189 PASS**); `sqliters-pager --lib` **38/38 PASS**.
+   - **Değiştirilmemiş `pagerfault.test` kalan non-OOM kayması (`sapmalar.tsv`'ye EKLENMEDİ — koordinatör kararına bırakıldı):**
+     - `C-only`: `pagerfault-35-custom x11`, `pagerfault-35-full x11`, `pagerfault-36-ioerr-persistent x1`; `R-only`: `pagerfault-5.2-ioerr-transient x1`, `pagerfault-6.1-ioerr-persistent x1`, `pagerfault-6.1-ioerr-transient x1`.
+     - Kök neden: (a) `5.2`/`6.1` izole koşuda **0 fark** (`io=50==50`, `71==71`); değiştirilmemiş dosyada `global a_string_counter` önceki `-oom-*` turlarında C'de ~2000 fazla artarak `UNIQUE` indeks bölünme noktasını kaydırır; (b) `35`/`36` deterministik anahtarla **0 fark** (`pf35`: `io=97==97, full=72==72, events=104==104`); değiştirilmemiş dosyada `randomblob(200)` üzerindeki `-oom-*` PRNG kayması B-tree bölünme sayısını değiştirir.
+3. **`fts3rnd.test` `Y-68` kaydı (`tools/c-ref/sapmalar.tsv`):**
+   - `taban-c` çözümlemesi (`129,480` deterministik + `39,416` saf `DO_MALLOC_TEST=1` = `168,896`, 0 hata) ve tüm 5 `(nodesize, order)` kümesi üzerinde canlı küçültülmüş C/Rust karşılaştırması (`nonOOM=2080/2080`, `nonOOM_diff C=0 R=0`) doğrulandıktan sonra `sqlite/test/fts3rnd.test` (`bellek-sayi ... Y-68 geçici`, toplam 129 kayıt) eklendi.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme & Clippy:** Değiştirilen tüm satırlarda (`crates/sqliters-pager/src/lib.rs`) **0 derleyici hatası ve 0 Clippy uyarısı**; `target/debug/tclsuite` ve `target/debug/sqliters` güncel.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya ve bu oturuma ait arka plan süreci yok.

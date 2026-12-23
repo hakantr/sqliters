@@ -272,20 +272,35 @@ struct TokenAndCost {
     live: bool,
 }
 
-/// `sqlite3Fts3MsrOvfl` (fts3_write.c:1584)
+/// `sqlite3Fts3MsrOvfl` (fts3_write.c:1584): calls `sqlite3Fts3ReadBlock(p, jj, 0, &nBlob, 0)`
+/// so only the blob length is inspected via `sqlite3_blob_bytes()` without reading overflow pages.
 fn msr_ovfl(tab: &mut Fts3Table, ctx: &mut dyn VTabHostContext, msr: &MultiSegReader) -> Result<i32> {
     let pgsz = tab.n_pgsz as i64;
     let mut n_ovfl = 0i64;
-    for seg in &msr.segs {
+    let mut blob = None;
+    let mut res = Ok(());
+    'outer: for seg in &msr.segs {
         if !seg.is_pending() && !seg.root_only {
             for jj in seg.i_start_block..=seg.i_leaf_end_block {
-                let n_blob = tab.read_block(ctx, jj)?.len() as i64;
-                if n_blob + 35 > pgsz {
-                    n_ovfl += (n_blob + 34) / pgsz;
+                match tab.read_block_len(ctx, &mut blob, jj) {
+                    Ok(len) => {
+                        let n_blob = len as i64;
+                        if n_blob + 35 > pgsz {
+                            n_ovfl += (n_blob + 34) / pgsz;
+                        }
+                    }
+                    Err(e) => {
+                        res = Err(e);
+                        break 'outer;
+                    }
                 }
             }
         }
     }
+    if let Some(b) = blob {
+        let _ = ctx.blob_close(b);
+    }
+    res?;
     Ok(n_ovfl as i32)
 }
 

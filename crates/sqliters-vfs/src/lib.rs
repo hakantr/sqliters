@@ -564,6 +564,13 @@ pub trait VfsFile: Send + Sync {
         }
     }
 
+    /// True when `[offset, offset + len)` is entirely covered by an active memory mapping so
+    /// `read_at` returns from the mapping without invoking `seekAndRead` (`os_unix.c:3556-3559`).
+    #[doc(hidden)]
+    fn read_is_fully_mapped(&self, _offset: u64, _len: usize) -> bool {
+        false
+    }
+
     /// `xUnfetch(fd, 0, NULL)`: invalidate the mapping after all leases return.
     fn unfetch_all(&self) -> Result<()> {
         Ok(())
@@ -3156,11 +3163,30 @@ impl VfsFile for OsFile {
         fetch::unfetch_all(&self.fetch_state)?;
         Ok(())
     }
+    fn read_is_fully_mapped(&self, offset: u64, len: usize) -> bool {
+        #[cfg(unix)]
+        {
+            fetch::is_fully_mapped(&self.fetch_state, offset, len)
+        }
+        #[cfg(windows)]
+        {
+            let _ = (offset, len);
+            false
+        }
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         let file = self.file_ref()?;
         #[cfg(unix)]
         {
-            sys::unix::pread_until_eof(file, buf, offset)
+            // os_unix.c:3553-3568 (`unixRead`): serve mapped prefix from pMapRegion before
+            // falling back to seekAndRead (`pread`).
+            let mapped = fetch::read_mapped(&self.fetch_state, buf, offset)?;
+            if mapped == buf.len() {
+                return Ok(mapped);
+            }
+            let tail = sys::unix::pread_until_eof(file, &mut buf[mapped..], offset + mapped as u64)?;
+            Ok(mapped + tail)
         }
         #[cfg(windows)]
         {

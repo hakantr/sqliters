@@ -945,7 +945,7 @@ struct HarnessVfs {
 }
 
 struct HarnessVfsFile {
-    inner: Box<dyn VfsFile>,
+    inner: Arc<dyn VfsFile>,
     counters: Arc<HarnessVfsCounters>,
     pending_dir_sync: AtomicBool,
     /// os_unix.c `unixFile.inNormalWrite` (SQLITE_DEBUG): set by the SHARED -> RESERVED lock
@@ -1319,10 +1319,13 @@ impl VfsFile for HarnessVfsFile {
             TestVfsEvent::Read.call(script, &[&name, &self.file_id])?;
             test_vfs_ioerr_fault(script, TestVfsEvent::Read, ErrorCode::IoErr as i32)?;
         }
-        // os_unix.c seekAndRead: "got = osPread(id->h, pBuf, cnt, offset); SimulateIOError(
-        // got = -1 );": the read is done first, the simulated error replaces its result
+        // os_unix.c:3553-3570 (`unixRead`): if the entire read is served from `pMapRegion`,
+        // `unixRead` returns SQLITE_OK before calling `seekAndRead` (`SimulateIOError`).
+        let fully_mapped = self.inner.read_is_fully_mapped(offset, buf.len());
         let read = self.inner.read_at(buf, offset);
-        self.counters.check_io_fault(extended::SQLITE_IOERR_READ, true)?;
+        if !fully_mapped {
+            self.counters.check_io_fault(extended::SQLITE_IOERR_READ, true)?;
+        }
         read
     }
 
@@ -1411,7 +1414,10 @@ impl VfsFile for HarnessVfsFile {
 
     fn close(&mut self) -> sqliters_types::Result<()> {
         self.fire_close_event();
-        let res = self.inner.close();
+        let res = match Arc::get_mut(&mut self.inner) {
+            Some(inner) => inner.close(),
+            None => Ok(()),
+        };
         self.mark_closed();
         res
     }
@@ -1519,6 +1525,36 @@ impl VfsFile for HarnessVfsFile {
 
     fn fetch_range(&self, offset: u64, amount: usize) -> sqliters_types::Result<Option<sqliters_vfs::FetchRange>> {
         self.inner.fetch_range(offset, amount)
+    }
+
+    // test_vfs.c:1071-1084 (`tvfsFetch`): pass sorter range xFetch and chunk-size hints through
+    // to the wrapped OS file so SQLITE_TESTCTRL_SORTER_MMAP uses mmap reads rather than xRead.
+    fn supports_sorter_range(&self) -> bool {
+        self.inner.supports_sorter_range()
+    }
+
+    fn set_sorter_chunk_size(&self, size: u32) -> sqliters_types::Result<()> {
+        self.inner.set_sorter_chunk_size(size)
+    }
+
+    fn fetch_sorter_range(
+        self: Arc<Self>,
+        offset: u64,
+        amount: usize,
+    ) -> sqliters_types::Result<Option<sqliters_vfs::FetchRange>> {
+        Arc::clone(&self.inner).fetch_sorter_range(offset, amount)
+    }
+
+    fn fetch_worker_sorter_range(
+        self: Arc<Self>,
+        offset: u64,
+        amount: usize,
+    ) -> sqliters_types::Result<Option<sqliters_vfs::FetchRange>> {
+        Arc::clone(&self.inner).fetch_worker_sorter_range(offset, amount)
+    }
+
+    fn read_is_fully_mapped(&self, offset: u64, len: usize) -> bool {
+        self.inner.read_is_fully_mapped(offset, len)
     }
 
     fn unfetch_all(&self) -> sqliters_types::Result<()> {
@@ -1652,7 +1688,7 @@ impl Vfs for HarnessVfs {
                 || flags.contains(OpenFlags::SUPER_JOURNAL)
                 || flags.contains(OpenFlags::WAL));
         Ok(Box::new(HarnessVfsFile {
-            inner: file,
+            inner: Arc::from(file),
             counters: Arc::clone(&self.counters),
             pending_dir_sync: AtomicBool::new(needs_dir_sync),
             in_normal_write: AtomicBool::new(false),
@@ -5527,6 +5563,21 @@ fn dispatch_host_builtin(
                 let (_, connection, _) = resolve_db_conn_and_cmd_name(host, &args[1])?;
                 return Ok(connection.test_control_fp_digits(n_in).to_string());
             }
+            if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_SORTER_MMAP") {
+                // test1.c:8257-8268: "sqlite3_test_control SQLITE_TESTCTRL_SORTER_MMAP DB LIMIT"
+                let [_, db_arg, limit_arg] = args else {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"sqlite3_test_control SQLITE_TESTCTRL_SORTER_MMAP DB LIMIT\""
+                            .to_owned(),
+                    ));
+                };
+                let val = parse_tcl_int(limit_arg.trim())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{limit_arg}\"")))?;
+                let (_, connection, _) = resolve_db_conn_and_cmd_name(host, db_arg)?;
+                let _ = connection.set_sorter_mmap_limit(val);
+                return Ok(String::new());
+            }
             if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_MXHASH") {
                 // test1.c:8233 (trunk 195a22d): "sqlite3_test_control SQLITE_TESTCTRL_MXHASH VAL"
                 let [_, value] = args else {
@@ -7079,8 +7130,12 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
     match conn.try_close() {
         Ok(()) => {
             let mut h = host.borrow_mut();
-            if let Some(ref tok) = ptr_token {
-                h.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner()).mutexes.remove(tok);
+            {
+                let mut sp = h.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref tok) = ptr_token {
+                    sp.mutexes.remove(tok);
+                }
+                sp.diags.remove(&db_id);
             }
             if matches!(h.cmd_table.get(db_name), Some(&HostCmdTarget::Db(id)) if id == db_id) {
                 h.cmd_table.remove(db_name);
@@ -7117,12 +7172,16 @@ fn close_db_handle(host: &SharedHost, db_name: &str, db_id: DbId, tcl_delete: bo
                             h.cmd_table.remove(db_name);
                         }
                         let conn_arc = Arc::new(connection);
-                        if let Some(ref tok) = ptr_token {
-                            h.shared_ptrs
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .ptrs
-                                .insert(tok.clone(), (db_id, Arc::clone(&conn_arc)));
+                        {
+                            let mut sp = h.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref tok) = ptr_token {
+                                sp.ptrs.insert(tok.clone(), (db_id, Arc::clone(&conn_arc)));
+                            }
+                            let d = sp.diags.entry(db_id).or_default();
+                            d.last_errcode = error.extended_code & 0xff;
+                            d.last_extended_errcode = error.extended_code;
+                            d.last_errmsg = Some(errmsg.clone());
+                            d.extended_result_codes = extended_result_codes;
                         }
                         h.dbs.insert(
                             db_id,

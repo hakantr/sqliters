@@ -1967,7 +1967,9 @@ impl Pager {
         self.state = st;
         if st != TransactionState::Open {
             self.reader_snapshot_held = true;
-        } else if self.locking_mode == LockingMode::Normal {
+        } else if self.locking_mode == LockingMode::Normal || self.wal.is_some() {
+            // pager_unlock (pager.c:1926-1927): WAL mode always returns to PAGER_OPEN even under
+            // locking_mode=EXCLUSIVE.
             self.reader_snapshot_held = false;
         }
         if st == TransactionState::Open {
@@ -3241,7 +3243,7 @@ impl Pager {
             }
 
             let saved_mode = self.journal_mode;
-            if !(defer && self.uses_persistent_rollback_journal()) {
+            if !(defer && (self.uses_persistent_rollback_journal() || self.keeps_delete_journal())) {
                 if let Some(mut jfd) = self.journal_file.take() {
                     let _ = jfd.close();
                 }
@@ -3337,8 +3339,10 @@ impl Pager {
             self.journal_mode = tx_rb_mode;
             self.suppress_auto_wal = true;
             if closed_wal {
-                self.header_loaded = false;
-                self.pcache_reset();
+                // sqlite3PagerCloseWal (pager.c:7814-7850) leaves the pager in PAGER_OPEN
+                // without calling pager_reset(); the subsequent sqlite3PagerSharedLock checks
+                // dbFileVers and resets the cache only if the on-disk header differs.
+                self.reader_snapshot_held = false;
             }
 
             let step_res: Result<()> = (|| {
@@ -3985,61 +3989,76 @@ impl Pager {
                 .map_or(LockLevel::NoLock, |f| f.lock_level())
         };
 
-        if let Err(error) = self.lock_db_file(LockLevel::Shared) {
-            if self.vacuum_lock_error.is_some() && self.error_lock_unknown {
-                let _ = self.unlock_db_file(LockLevel::NoLock);
-            }
-            return Err(error);
-        }
-        // Changing locking_mode during prepare does not release the reader
-        // already retained by exclusive mode (C remains PAGER_READER).
-        let retained_reader = self.reader_snapshot_held;
-        let mut snapshot_established = false;
-        if let Err(e) = self.begin_read_under_shared_lock(retained_reader, &mut snapshot_established) {
-            if self.vacuum_lock_error.is_some() && self.error_lock_unknown && self.pager_error.is_none() {
-                let _ = self.unlock_db_file(LockLevel::NoLock);
-                return Err(e);
-            }
-            if self.uses_transaction_end_for_hot_recovery() && self.pager_error.is_some() {
-                // Hot recovery already latched the error. Let pager_unlock's
-                // equivalent release the database lock once.
-                self.end_error_transaction(false);
-                return Err(e);
-            }
-            if !snapshot_established { self.reader_snapshot_held = false; }
-            self.set_state(TransactionState::Open);
-            if snapshot_established {
-                // SharedLock succeeded before lockBtree fetched/validated page
-                // 1. EXCLUSIVE retains even a newly acquired reader here.
-                if let Some(ref mut wal) = self.wal {
-                    let _ = wal.end_read_transaction();
+        loop {
+            if let Err(error) = self.lock_db_file(LockLevel::Shared) {
+                if self.vacuum_lock_error.is_some() && self.error_lock_unknown {
+                    let _ = self.unlock_db_file(LockLevel::NoLock);
                 }
-                // (pager_unlock in WAL mode only ends the read transaction: the database lock
-                // stays, so no other connection can take EXCLUSIVE and delete the WAL file
-                // while this one has it open)
-                if self.locking_mode == LockingMode::Normal && self.wal.is_none() {
-                    if self.uses_persistent_rollback_journal() {
+                return Err(error);
+            }
+            // Changing locking_mode during prepare does not release the reader
+            // already retained by exclusive mode (C remains PAGER_READER).
+            let retained_reader = self.reader_snapshot_held;
+            let mut snapshot_established = false;
+            let mut retry_page_size = false;
+            if let Err(e) = self.begin_read_under_shared_lock(
+                retained_reader,
+                &mut snapshot_established,
+                &mut retry_page_size,
+            ) {
+                if self.vacuum_lock_error.is_some() && self.error_lock_unknown && self.pager_error.is_none() {
+                    let _ = self.unlock_db_file(LockLevel::NoLock);
+                    return Err(e);
+                }
+                if self.uses_transaction_end_for_hot_recovery() && self.pager_error.is_some() {
+                    // Hot recovery already latched the error. Let pager_unlock's
+                    // equivalent release the database lock once.
+                    self.end_error_transaction(false);
+                    return Err(e);
+                }
+                if !snapshot_established { self.reader_snapshot_held = false; }
+                self.set_state(TransactionState::Open);
+                if snapshot_established {
+                    // SharedLock succeeded before lockBtree fetched/validated page
+                    // 1. EXCLUSIVE retains even a newly acquired reader here.
+                    if let Some(ref mut wal) = self.wal {
+                        let _ = wal.end_read_transaction();
+                    }
+                    // (pager_unlock in WAL mode only ends the read transaction: the database lock
+                    // stays, so no other connection can take EXCLUSIVE and delete the WAL file
+                    // while this one has it open)
+                    if self.locking_mode == LockingMode::Normal && self.wal.is_none() {
+                        if self.uses_persistent_rollback_journal() {
+                            let _ = self.close_journal_before_unlock();
+                        }
+                        let _ = self.unlock_db_file(LockLevel::NoLock);
+                    }
+                } else if had_wal_before {
+                    if let Some(ref mut wal) = self.wal {
+                        let _ = wal.end_read_transaction();
+                    }
+                } else {
+                    if let Some(wal) = self.wal.take() {
+                        wal.abort_open();
+                        self.journal_mode = JournalMode::Delete;
+                    }
+                    if self.locking_mode == LockingMode::Normal && self.uses_persistent_rollback_journal() {
                         let _ = self.close_journal_before_unlock();
                     }
-                    let _ = self.unlock_db_file(LockLevel::NoLock);
+                    if self.locking_mode == LockingMode::Normal || prev_lock == LockLevel::NoLock {
+                        let _ = self.unlock_db_file(LockLevel::NoLock);
+                    }
                 }
-            } else if had_wal_before {
-                if let Some(ref mut wal) = self.wal {
-                    let _ = wal.end_read_transaction();
-                }
-            } else {
-                if let Some(wal) = self.wal.take() {
-                    wal.abort_open();
-                    self.journal_mode = JournalMode::Delete;
-                }
-                if self.locking_mode == LockingMode::Normal && self.uses_persistent_rollback_journal() {
-                    let _ = self.close_journal_before_unlock();
-                }
-                if self.locking_mode == LockingMode::Normal || prev_lock == LockLevel::NoLock {
-                    let _ = self.unlock_db_file(LockLevel::NoLock);
-                }
+                return Err(e);
             }
-            return Err(e);
+            if retry_page_size {
+                // btree.c:3400-3425 (`lockBtree`): unref page 1 unlocks back to NO_LOCK /
+                // PAGER_OPEN in normal locking mode before retrying sqlite3PagerSharedLock.
+                self.unlock_db_file(LockLevel::NoLock)?;
+                self.reader_snapshot_held = false;
+                continue;
+            }
+            break;
         }
         self.sql_journal_mode_after_busy = None;
         // lockBtree (btree.c:3322–3323): a failed page 1 acquisition
@@ -4101,7 +4120,12 @@ impl Pager {
         Ok(logical)
     }
 
-    fn begin_read_under_shared_lock(&mut self, retained_reader: bool, snapshot_established: &mut bool) -> Result<()> {
+    fn begin_read_under_shared_lock(
+        &mut self,
+        retained_reader: bool,
+        snapshot_established: &mut bool,
+        retry_page_size: &mut bool,
+    ) -> Result<()> {
         if (self.is_memdb_backing && self.header_loaded && self.wal.is_none())
             || (self.db_kind == DatabaseKind::PrivateTemporary && self.file.is_none())
         {
@@ -4136,18 +4160,25 @@ impl Pager {
         // pager.c:5357 and 5504-5508: pagerOpenWalIfPresent runs only inside the
         // "!pagerUseWal && eState==PAGER_OPEN" block, so a retained (exclusive-mode)
         // PAGER_READER never looks for the -wal file again.
-        if self.wal.is_none() && self.db_kind == DatabaseKind::NamedDisk && discover_wal && !retained_reader {
+        if self.wal.is_none()
+            && self.db_kind == DatabaseKind::NamedDisk
+            && !self.immutable_uri
+            && !retained_reader
+            && (discover_wal || self.locking_mode == LockingMode::Exclusive)
+        {
             let wpath = self.wal_path.clone().expect("NamedDisk has wal_path");
             if self.vfs.exists(&wpath)? {
-                let db_bytes = self.db_file()?.file_size()?;
-                if db_bytes == 0 {
-                    if !self.immutable && !self.readonly {
-                        self.vfs.delete(&wpath, false)?;
+                if discover_wal {
+                    let db_bytes = self.db_file()?.file_size()?;
+                    if db_bytes == 0 {
+                        if !self.immutable && !self.readonly {
+                            self.vfs.delete(&wpath, false)?;
+                        }
+                    } else {
+                        self.open_wal_under_shared_lock()?;
                     }
-                } else {
-                    self.open_wal_under_shared_lock()?;
                 }
-            } else if self.sql_journal_mode_after_busy == Some(JournalMode::Wal) {
+            } else if discover_wal && self.sql_journal_mode_after_busy == Some(JournalMode::Wal) {
                 // pagerOpenWalIfPresent resets WAL mode to DELETE when there is no WAL file.
                 self.journal_mode = JournalMode::Delete;
             }
@@ -4226,16 +4257,25 @@ impl Pager {
                         }
                     };
                     if parsed.page_size != self.header.page_size {
-                        // lockBtree releases the old page, changes the pager's
-                        // size, then fetches page 1 again at the actual size.
-                        let bytes = self.db_file()?.file_size()?;
-                        self.db_size = bytes
-                            .div_ceil(u64::from(parsed.page_size))
-                            .min(u64::from(u32::MAX)) as Pgno;
+                        // lockBtree (btree.c:3400-3425): releases page 1 (which unlocks back to
+                        // NO_LOCK / PAGER_OPEN in normal locking mode), changes page_size, and
+                        // retries sqlite3PagerSharedLock + page 1 fetch at the actual size.
                         self.header.page_size = parsed.page_size;
                         self.header.reserved_bytes = parsed.reserved_bytes;
                         self.bump_data_version();
                         self.pcache_sync_page_size();
+                        if !self.header_probe
+                            && self.locking_mode == LockingMode::Normal
+                            && !self.uses_temp_file_semantics()
+                            && !self.is_memdb_backing
+                        {
+                            *retry_page_size = true;
+                            return Ok(());
+                        }
+                        let bytes = self.db_file()?.file_size()?;
+                        self.db_size = bytes
+                            .div_ceil(u64::from(parsed.page_size))
+                            .min(u64::from(u32::MAX)) as Pgno;
                         continue;
                     }
                     break (bytes, parsed);
@@ -6564,11 +6604,16 @@ impl Pager {
                 if self.page_count > self.db_file_size {
                     let file = self.db_file()?;
                     let current_size = file.file_size()?;
-                    if current_size < target_size {
-                        if target_size - current_size >= ps {
+                    // pager_truncate (pager.c:2768-2777): grow an undersized database file by
+                    // writing a zeroed last page at (newSize - szPage) rather than xTruncate.
+                    if current_size != target_size {
+                        if current_size > target_size {
+                            file.truncate(target_size)?;
+                        } else if current_size + ps <= target_size {
                             let _ = file.size_hint(target_size);
+                            let zero_page = vec![0u8; ps as usize];
+                            file.write_at(&zero_page, target_size - ps)?;
                         }
-                        file.truncate(target_size)?;
                         self.db_file_size = effective_disk_pages;
                     }
                 }
@@ -7345,7 +7390,7 @@ impl Pager {
                 self.unlock_db_file(LockLevel::Shared)?;
             }
             if !self.header_loaded
-                && let Err(e) = self.begin_read_under_shared_lock(true, &mut false)
+                && let Err(e) = self.begin_read_under_shared_lock(true, &mut false, &mut false)
             {
                 if self.locking_mode == LockingMode::Normal {
                     let _ = self.unlock_db_file(LockLevel::NoLock);
