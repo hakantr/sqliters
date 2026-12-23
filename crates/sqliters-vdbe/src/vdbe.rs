@@ -5203,6 +5203,8 @@ impl Vdbe {
                                 if len as i64 > i64::from(limit_length) {
                                     return Err(too_big());
                                 }
+                                // vdbe.c:3370-3385 (trunk fcd110a): allocate len+3 so odd-length
+                                // UTF-16 text from a malformed db has a 16-bit NUL at even offset.
                                 dest.z.clear();
                                 dest.z.extend_from_slice(&pc_.a_row[off..off + len]);
                                 dest.enc = encoding;

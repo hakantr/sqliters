@@ -3407,6 +3407,31 @@ fn dispatch_host_builtin(
             args,
         ),
         "sqlite3_column_text16" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"sqlite3_column_text16 STMT column\"".to_string(),
+                ));
+            }
+            let col = parse_tcl_int(args[1].trim())
+                .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[1])))?;
+            if args[0].is_empty() || col < 0 {
+                return Ok(String::new());
+            }
+            let live = {
+                let h = host.borrow();
+                match h.stmts.get(args[0].as_str()) {
+                    Some(StmtSlot::Present(rec)) if rec.current_row.is_some() => {
+                        rec.stmt.column_text16_terminated(col as usize)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(opt_bytes) = live {
+                return Ok(opt_bytes.map_or_else(String::new, |bytes| {
+                    interp.last_result_is_bytearray = true;
+                    bytes.into_iter().map(char::from).collect()
+                }));
+            }
             let text = with_current_col_value(host, args, "sqlite3_column_text16", |v| match v {
                 None | Some(Value::Null) => None,
                 Some(Value::Blob(b)) => Some(String::from_utf8_lossy(b).into_owned()),

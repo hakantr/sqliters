@@ -583,8 +583,11 @@ impl Mem {
                 self.flags |= (self.flags & MEM_BLOB) >> 3;
                 self.apply_affinity_with_encoding(SQLITE_AFF_TEXT, encoding);
                 self.flags &= !(MEM_INT | MEM_REAL | MEM_INT_REAL | MEM_BLOB | MEM_ZERO);
-                if encoding != 1 {
-                    self.z.truncate(self.z.len() & !1);
+                if encoding != 1 && (self.z.len() & 1) != 0 {
+                    // vdbemem.c:988-992 (trunk fcd110a): drop the final byte of an odd-length
+                    // UTF-16 string; the string is no longer known to be zero-terminated.
+                    self.z.pop();
+                    self.flags &= !MEM_TERM;
                 }
                 self.change_encoding(encoding);
                 self.flags |= MEM_TERM;
@@ -765,6 +768,34 @@ impl Mem {
                 }
             }
         }
+    }
+
+    /// `sqlite3_column_text16()` bytes in native UTF-16 up to and including the first
+    /// even-aligned 16-bit zero terminator (`vdbe.c:3370-3385`, `vdbemem.c:988-994`,
+    /// `test1.c:6022-6028`, trunk `fcd110a`). Returns `None` for NULL.
+    pub fn to_utf16_native_terminated(&self) -> Option<Vec<u8>> {
+        if self.flags & MEM_NULL != 0 {
+            return None;
+        }
+        let native = if cfg!(target_endian = "little") { 2u8 } else { 3u8 };
+        let mut m = self.clone();
+        if m.flags & (MEM_STR | MEM_BLOB) == 0 {
+            m.stringify(false);
+        } else if m.flags & MEM_STR == 0 {
+            m.expand_blob_unbudgeted();
+            m.flags |= MEM_STR;
+        }
+        m.change_encoding(native);
+        // vdbe.c:3382-3385 (trunk fcd110a): three zero bytes guarantee a 16-bit NUL
+        // terminator at an even offset even when an odd-length UTF-16 string comes from
+        // a malformed database.
+        m.z.extend_from_slice(&[0, 0, 0]);
+        let mut n = 0usize;
+        while m.z[n] != 0 || m.z[n + 1] != 0 {
+            n += 2;
+        }
+        m.z.truncate(n + 2);
+        Some(m.z)
     }
 
     /// The value as a virtual-table module gets it (`sqlite3_value` of xUpdate/xFilter, a column of

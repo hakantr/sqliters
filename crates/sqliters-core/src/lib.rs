@@ -10065,6 +10065,20 @@ impl Statement {
         Err(SqliteError::misuse("statement journal diagnostics unavailable for this statement"))
     }
 
+    /// `sqlite3_column_text16()` for a live VM result row (`vdbeapi.c:1244`, trunk `fcd110a`):
+    /// returns `Some(Some(bytes))` with native UTF-16 bytes through the even-aligned 16-bit NUL
+    /// terminator, `Some(None)` if the column is NULL, or `None` if no live VM row is active.
+    #[doc(hidden)]
+    pub fn column_text16_terminated(&self, col_idx: usize) -> Option<Option<Vec<u8>>> {
+        let vm = match &self.lifecycle {
+            StatementLifecycle::Running(RunningExec::Machine { vm, .. }) => vm.as_ref(),
+            StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) => state.vm.as_ref(),
+            _ => return None,
+        };
+        let row = vm.result_row();
+        Some(row.get(col_idx).and_then(|m| m.to_utf16_native_terminated()))
+    }
+
     /// `sqlite3_stmt_status(pStmt, op, resetFlg)` for the available execution counters.
     #[doc(hidden)]
     pub fn machine_stmt_status(&mut self, op: usize, reset: bool) -> u32 {
