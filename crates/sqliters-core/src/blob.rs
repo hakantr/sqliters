@@ -283,6 +283,8 @@ impl Blob {
                 .start_with_instances(hid, true, false, vec![inst_id], Vec::new());
         }
 
+        let compiled_c_expire_seq = inner.db_set.c_expire_seq();
+        let compiled_c_expire_using = inner.db_set.c_expire_using_stamp(1u32.checked_shl(db_id.index() as u32).unwrap_or(0));
         inner.db_set.open_blobs_mut().insert(
             hid.0,
             OpenBlobState {
@@ -304,6 +306,8 @@ impl Blob {
                 write_error: None,
                 cursor: Some(cursor),
                 col_offset,
+                compiled_c_expire_seq,
+                compiled_c_expire_using,
             },
         );
 
@@ -671,6 +675,22 @@ impl Blob {
         // the pre-update hook is passed SQLITE_DELETE, with the open column as iBlobWrite
         // (vdbeblob.c:499).
         if inner.mutation_pipeline.has_preupdate_hook() {
+            // vdbeblob.c:514 (trunk 1e167bc): "if( v->expired==1 ){ rc = SQLITE_ABORT; }"
+            // The schema has been reset, so p->pTab may no longer exist.
+            let db_mask = 1u32.checked_shl(db_id.index() as u32).unwrap_or(0);
+            let stmt_expired = state.compiled_c_expire_seq != inner.db_set.c_expire_seq()
+                || state.compiled_c_expire_using != inner.db_set.c_expire_using_stamp(db_mask);
+            if stmt_expired {
+                let err = SqliteError::new(ErrorCode::Abort, "blob handle has expired");
+                if let Some(st) = inner.db_set.open_blobs_mut().get_mut(&hid.0) {
+                    st.cursor = Some(cursor);
+                    st.expired = true;
+                    st.write_error = Some(err.clone());
+                }
+                self.byte_len = 0;
+                let _ = inner.finish_blob_activity(hid, self.schema_instance_id, self.read_write, &self.shared);
+                return Err(err);
+            }
             let slot = inner.db_set.slot_mut(db_id).unwrap();
             let db_name = slot.name.clone();
             // (pBlob->pTab: the table as the blob was opened on it)

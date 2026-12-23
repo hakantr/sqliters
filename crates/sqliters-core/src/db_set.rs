@@ -517,6 +517,11 @@ pub struct OpenBlobState {
     pub cursor: Option<sqliters_btree::btcursor::BcParked>,
     /// `Incrblob.iOffset`: where the value starts in the payload of the row.
     pub col_offset: usize,
+    /// `c_expire_seq` when the blob was opened (`v->expired == 1` check in `vdbeblob.c:514`,
+    /// trunk 1e167bc).
+    pub compiled_c_expire_seq: u64,
+    /// `c_expire_using_stamp` of the blob's database when opened (`vdbeblob.c:514`).
+    pub compiled_c_expire_using: u64,
 }
 
 impl std::fmt::Debug for DbSlot {

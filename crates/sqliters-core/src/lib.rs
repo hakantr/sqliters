@@ -13871,14 +13871,24 @@ impl Statement {
 
 
             RunningExec::MaterializedNoLock { rows, explain } => {
-                // sqlite3VdbeList: "if( AtomicLoad(&db->u1.isInterrupted) ){ p->rc =
-                // SQLITE_INTERRUPT; rc = SQLITE_ERROR; sqlite3VdbeError(p, ...); }"
-                if let Some(prog) = explain.clone()
-                    && let Err(e) = inner.check_any_interrupted()
-                {
-                    let _ = inner.finish_explain(hid, &prog, shared);
-                    self.lifecycle = StatementLifecycle::Halted { last_error: Some(e.clone()) };
-                    return Err(e);
+                // sqlite3VdbeList (vdbeaux.c:2508-2518; trunk 1e167bc):
+                // check interrupt and p->expired==1 so a paused EXPLAIN never returns P4
+                // pointers from a reset schema.
+                if let Some(prog) = explain.clone() {
+                    if let Err(e) = inner.check_any_interrupted() {
+                        let _ = inner.finish_explain(hid, &prog, shared);
+                        self.lifecycle = StatementLifecycle::Halted { last_error: Some(e.clone()) };
+                        return Err(e);
+                    }
+                    let expired = self.expired
+                        || self.compiled_c_expire_seq != inner.db_set.c_expire_seq()
+                        || self.compiled_c_expire_using != inner.db_set.c_expire_using_stamp(prog.btree_mask);
+                    if expired {
+                        let e = SqliteError::new(ErrorCode::Schema, "database schema has changed");
+                        let _ = inner.finish_explain(hid, &prog, shared);
+                        self.lifecycle = StatementLifecycle::Halted { last_error: Some(e.clone()) };
+                        return Err(e);
+                    }
                 }
                 if let Some(vals) = rows.next() {
                     Ok(StepResult::Row(Row::new(vals)))
