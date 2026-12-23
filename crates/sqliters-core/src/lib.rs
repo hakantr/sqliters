@@ -4451,10 +4451,15 @@ impl ConnectionInner {
                         if let Some(slot) = self.db_set.slot_by_instance_mut(inst)
                             && let Some(ref mut bt) = slot.btree
                         {
-                            let _ = bt.trip_cursors(
-                                extended::SQLITE_ABORT_ROLLBACK,
-                                !stmt_changed_schema,
-                            );
+                            // vdbeaux.c:3328-3352 (`sqlite3VdbeCloseStatement`), btree.c:4678:
+                            // statement rollback saves cursors via sqlite3BtreeSavepoint; only a
+                            // schema change trips all cursors with SQLITE_ABORT_ROLLBACK.
+                            if stmt_changed_schema {
+                                let _ = bt.trip_cursors(
+                                    extended::SQLITE_ABORT_ROLLBACK,
+                                    false,
+                                );
+                            }
                             if sp_slot != ELIDED_STMT_SP
                                 && bt.transaction_state() == TransactionState::Write
                             {
