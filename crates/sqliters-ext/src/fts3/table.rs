@@ -222,6 +222,34 @@ impl Fts3Table {
         Ok(out)
     }
 
+    /// `sqlite3Fts3ReadBlock(p, iBlockid, 0, &nBlob, 0)` (fts3_write.c:1219-1269): return the
+    /// byte length of a `%_segments` block via `sqlite3_blob_bytes()` without reading its
+    /// payload (no overflow-page I/O).
+    pub(crate) fn read_block_len(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        blob_slot: &mut Option<sqliters_types::ModuleBlob>,
+        blockid: i64,
+    ) -> Result<usize> {
+        let rc = match blob_slot {
+            Some(blob) => ctx.blob_reopen(blob, blockid),
+            None => {
+                let seg = format!("{}_segments", self.name);
+                match ctx.blob_open(&seg, "block", blockid, false) {
+                    Ok(blob) => {
+                        *blob_slot = Some(blob);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        if let Err(e) = rc {
+            return Err(if e.code == ErrorCode::Error { corrupt() } else { e });
+        }
+        Ok(ctx.blob_bytes(blob_slot.as_ref().unwrap()))
+    }
+
     // ---- pending terms (fts3_write.c:380-520) ---------------------------------------
 
     /// `fts3PendingListAppend` (fts3_write.c:~345). `list` is `*pp`.
