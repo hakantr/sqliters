@@ -5264,7 +5264,7 @@ impl Connection {
         } else {
             TempStoreMode::Default
         };
-        let db_set = DatabaseSet::new(
+        let mut db_set = DatabaseSet::new(
             btree,
             Schema::default(),
             disk_vfs,
@@ -5274,6 +5274,7 @@ impl Connection {
             main_enable_8_3_names,
             Arc::clone(&interrupt_flag),
         );
+        db_set.slots_mut()[0].opened_with_uri = open_options.uri;
 
         let fts5_aux = db_set.vtab_registry().fts5_aux_registry();
         let mut functions = FunctionRegistry::default();

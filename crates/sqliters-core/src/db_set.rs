@@ -228,6 +228,8 @@ pub struct DbSlot {
     pub(crate) c_stat_load: std::sync::Mutex<Option<StatRows>>,
     /// Whether URI `8_3_names=1` short super-journal/sidecar naming is enabled on this slot.
     pub enable_8_3_names: bool,
+    /// Whether this database handle was opened with `SQLITE_OPEN_URI` (`btree.c:2634`).
+    pub opened_with_uri: bool,
     /// Number of active [`crate::backup::Backup`] handles using this slot as source or destination.
     pub active_backups: usize,
     /// Leaf dirty-page/restart trackers registered by active [`crate::backup::Backup`] handles reading this slot.
@@ -1138,6 +1140,7 @@ impl DatabaseSet {
                 c_schema_rows_used: Default::default(),
                 c_stat_load: Default::default(),
                 enable_8_3_names: main_enable_8_3_names,
+                opened_with_uri: false,
                 active_backups: 0,
                 backup_trackers: Vec::new(),
                 shared_schema_version: 0,
@@ -1164,6 +1167,7 @@ impl DatabaseSet {
                 c_schema_rows_used: Default::default(),
                 c_stat_load: Default::default(),
                 enable_8_3_names: false,
+                opened_with_uri: false,
                 active_backups: 0,
                 backup_trackers: Vec::new(),
                 shared_schema_version: 0,
@@ -3058,6 +3062,7 @@ impl DatabaseSet {
                 c_schema_rows_used: Default::default(),
                 c_stat_load: Default::default(),
             enable_8_3_names,
+            opened_with_uri: false,
             active_backups: 0,
             backup_trackers: Vec::new(),
             shared_schema_version: 0,

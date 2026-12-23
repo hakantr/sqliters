@@ -198,7 +198,9 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
     // (attach.c:271), which `Host::attach` runs as a program of its own (prepare.c:392).
     let attached = ctx.inner.db_set
         .attach_slot(z_name, new_bt, Schema::default(), parsed.enable_8_3_names)?;
-    let _ = attached;
+    if let Some(slot) = ctx.inner.db_set.slots_mut().get_mut(attached.0) {
+        slot.opened_with_uri = ctx.uri_enabled;
+    }
     Ok(())
 }
 
