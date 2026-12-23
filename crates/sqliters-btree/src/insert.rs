@@ -459,11 +459,10 @@ impl BtShared {
         let hdr = hdr_of(pgno);
         let sz = cell.size;
         let ptr0 = hdr + 8 + k.child_ptr;
-        if i > n_cell {
-            return Err(corrupt("insertCell index out of range"));
-        }
-        // Read-only part: does the cell fit, and where would `allocateSpace` look?
-        let (gap_only, n_free) = {
+        // Read-only part: get or compute `pPage->nFree` (btree.c:9716 `if( pPage->nFree<0 )
+        // btreeComputeFreeSpace(pPage)`).
+        let cached_free = known_free.or_else(|| self.pager.page_n_free(pgno));
+        let (gap_only, n_free, fits) = {
             let d = self.pager.read_page(pgno)?;
             if d.len() < usable || ptr0 + 2 * n_cell + 2 > d.len() {
                 return Err(corrupt("b-tree page buffer too small"));
@@ -474,39 +473,37 @@ impl BtShared {
                 top = 65_536;
             }
             let has_freeblock = d[hdr + 1] != 0 || d[hdr + 2] != 0;
-            if !has_freeblock && gap + 2 + sz <= top && top <= usable {
-                // The gap alone takes the cell, so `sz+2 <= nFree`; `allocateSpace` only
-                // needs `nFree` when it has to defragment. C computes `nFree` of the page
-                // before it inserts (sqlite3BtreeInsert: `if( pPage->nFree<0 )
-                // btreeComputeFreeSpace()`) and fails on a corrupt page; with no freeblock
-                // the only check left is `nFree>usableSize` (the `nFree<iCellFirst` check
-                // holds because the cell fits in the gap).
-                if usize::from(d[hdr + 7]) + top > usable {
-                    return Err(corrupt("free space of page out of range"));
-                }
-                (true, 0)
-            } else {
-                // `pPage->nFree` is kept across dropCell/insertCell in C, never recomputed from
-                // the bytes of a page the same insert has just changed (`known_free`).
-                let n_free = match known_free {
-                    Some(n) => n,
-                    None => compute_free_space(d, hdr, k.child_ptr, n_cell, usable)?,
-                };
-                if sz as i32 + 2 > n_free {
-                    if self.dtrace_persistent() {
-                        sqliters_types::dtrace!(
-                            "TR|ins|slot|ctx={} pg={} i={} sz={} o=overflow",
-                            self.tr_ctx(),
-                            pgno,
-                            i,
-                            sz
-                        );
+            let n_free = match cached_free {
+                Some(n) => n,
+                None if !has_freeblock && gap + 2 + sz <= top && top <= usable => {
+                    if usize::from(d[hdr + 7]) + top > usable {
+                        return Err(corrupt("free space of page out of range"));
                     }
-                    return Ok(false);
+                    (usize::from(d[hdr + 7]) + top - gap) as i32
                 }
-                (false, n_free)
+                None => compute_free_space(d, hdr, k.child_ptr, n_cell, usable)?,
+            };
+            if sz as i32 + 2 > n_free {
+                (false, n_free, false)
+            } else {
+                let gap_only = !has_freeblock && gap + 2 + sz <= top && top <= usable;
+                (gap_only, n_free, true)
             }
         };
+        if !fits {
+            // Keep the computed nFree cached on overflow just as C does (btree.c:9716).
+            self.pager.set_page_n_free(pgno, n_free);
+            if self.dtrace_persistent() {
+                sqliters_types::dtrace!(
+                    "TR|ins|slot|ctx={} pg={} i={} sz={} o=overflow",
+                    self.tr_ctx(),
+                    pgno,
+                    i,
+                    sz
+                );
+            }
+            return Ok(false);
+        }
         let mut tmp = std::mem::take(&mut self.bal_tmp);
         let res = (|| -> Result<(usize, u8)> {
             let d = self.pager.write_page(pgno)?;
@@ -525,14 +522,25 @@ impl BtShared {
                 return Err(corrupt("allocateSpace returned a slot past page end"));
             }
             cell.write(&mut d[off..off + sz]);
+            // insertCellFast (btree.c:7502, 7543-7548; trunk 15644ae):
+            // On a corrupt database where two trees share a page, `i` may exceed `n_cell`.
+            // C asserts `i <= nCell+nOverflow || CORRUPT_DB` and only shifts existing pointers
+            // when `i < n_cell`.
             let ins = ptr0 + 2 * i;
-            d.copy_within(ins..ptr0 + 2 * n_cell, ins + 2);
+            if ins + 2 > usable {
+                return Err(corrupt("insertCell index out of range"));
+            }
+            if i < n_cell {
+                d.copy_within(ins..ptr0 + 2 * n_cell, ins + 2);
+            }
             put2(d, ins, off);
             put2(d, hdr + 3, n_cell + 1);
             Ok((off, how))
         })();
         self.bal_tmp = tmp;
         let (_off, _how) = res?;
+        // insertCellFast (btree.c:7542): pPage->nFree -= (u16)(2 + sz)
+        self.pager.set_page_n_free(pgno, n_free - (2 + sz as i32));
         if self.dtrace_persistent() {
             sqliters_types::dtrace!(
                 "TR|ins|slot|ctx={} pg={} i={} sz={} o={} off={}",
@@ -857,8 +865,7 @@ impl BtShared {
             let secure = self.zero_freed_cells();
             // sqlite3BtreeInsert: "if( pPage->nFree<0 ) btreeComputeFreeSpace(pPage)" before
             // the page changes; dropCell then keeps pPage->nFree up to date.
-            let pre = compute_free_space(self.pager.read_page(pgno)?, hdr, k.child_ptr, n_cell, usable)?;
-            let mut nf = pre;
+            let mut nf = self.page_n_free_or_compute(pgno, k.child_ptr, n_cell, usable)?;
             let d = self.pager.write_page(pgno)?;
             drop_cell(
                 d,
@@ -871,6 +878,7 @@ impl BtShared {
                 info.n_size,
                 secure,
             )?;
+            self.pager.set_page_n_free(pgno, nf);
             n_free_after_drop = nf;
         }
         if self.page_insert_cell(pgno, k, n_cell, idx, &cell, Some(n_free_after_drop))? {
@@ -1015,6 +1023,12 @@ impl BtShared {
                 put2(d, ins, off);
                 put2(d, hdr + 3, n_cell + 1);
                 put2(d, hdr + 5, off);
+                let frag = usize::from(d[hdr + 7]);
+                let nf = match self.pager.page_n_free(leaf) {
+                    Some(prev) => prev - (2 + sz_local as i32),
+                    None => (frag + off - (ptr0 + 2 * (n_cell + 1))) as i32,
+                };
+                self.pager.set_page_n_free(leaf, nf);
                 if self.dtrace_persistent() {
                     sqliters_types::dtrace!(
                         "TR|ins|cell|root={} pg={} idx={} o=new sz={}",
@@ -1147,6 +1161,12 @@ impl BtShared {
         put2(d, ins, off);
         put2(d, hdr + 3, n_cell + 1);
         put2(d, hdr + 5, off);
+        let frag = usize::from(d[hdr + 7]);
+        let nf = match self.pager.page_n_free(leaf) {
+            Some(prev) => prev - (2 + sz as i32),
+            None => (frag + off - (ptr0 + 2 * (n_cell + 1))) as i32,
+        };
+        self.pager.set_page_n_free(leaf, nf);
         {
             // the write cursor is on the new cell
             let vc = self.vc_open(root_pgno, crate::pins::VC_WRITE);
@@ -1732,6 +1752,12 @@ impl BtShared {
             put2(d, ins, off);
             put2(d, hdr + 3, n_cell + 1);
             put2(d, hdr + 5, off);
+            let frag = usize::from(d[hdr + 7]);
+            let nf = match self.pager.page_n_free(pgno) {
+                Some(prev) => prev - (2 + sz_local as i32),
+                None => (frag + off - (ptr0 + 2 * (n_cell + 1))) as i32,
+            };
+            self.pager.set_page_n_free(pgno, nf);
             if self.dtrace_persistent() {
                 sqliters_types::dtrace!(
                     "TR|ins|cell|root={} pg={} idx={} o=new sz={}",
@@ -2002,6 +2028,12 @@ impl BtShared {
                 put2(d, hdr + 8 + 2 * n_cell, off);
                 put2(d, hdr + 3, n_cell + 1);
                 put2(d, hdr + 5, off);
+                let frag = usize::from(d[hdr + 7]);
+                let nf = match self.pager.page_n_free(pgno) {
+                    Some(prev) => prev - (2 + sz as i32),
+                    None => (frag + off - (hdr + 8 + 2 * (n_cell + 1))) as i32,
+                };
+                self.pager.set_page_n_free(pgno, nf);
                 if self.dtrace_persistent() {
                     sqliters_types::dtrace!(
                         "TR|ins|cell|root={} pg={} idx={} o=new sz={}",
