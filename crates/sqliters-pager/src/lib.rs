@@ -1967,7 +1967,9 @@ impl Pager {
         self.state = st;
         if st != TransactionState::Open {
             self.reader_snapshot_held = true;
-        } else if self.locking_mode == LockingMode::Normal {
+        } else if self.locking_mode == LockingMode::Normal || self.wal.is_some() {
+            // pager_unlock (pager.c:1926-1927): WAL mode always returns to PAGER_OPEN even under
+            // locking_mode=EXCLUSIVE.
             self.reader_snapshot_held = false;
         }
         if st == TransactionState::Open {
@@ -3337,8 +3339,10 @@ impl Pager {
             self.journal_mode = tx_rb_mode;
             self.suppress_auto_wal = true;
             if closed_wal {
-                self.header_loaded = false;
-                self.pcache_reset();
+                // sqlite3PagerCloseWal (pager.c:7814-7850) leaves the pager in PAGER_OPEN
+                // without calling pager_reset(); the subsequent sqlite3PagerSharedLock checks
+                // dbFileVers and resets the cache only if the on-disk header differs.
+                self.reader_snapshot_held = false;
             }
 
             let step_res: Result<()> = (|| {
@@ -4136,18 +4140,25 @@ impl Pager {
         // pager.c:5357 and 5504-5508: pagerOpenWalIfPresent runs only inside the
         // "!pagerUseWal && eState==PAGER_OPEN" block, so a retained (exclusive-mode)
         // PAGER_READER never looks for the -wal file again.
-        if self.wal.is_none() && self.db_kind == DatabaseKind::NamedDisk && discover_wal && !retained_reader {
+        if self.wal.is_none()
+            && self.db_kind == DatabaseKind::NamedDisk
+            && !self.immutable_uri
+            && !retained_reader
+            && (discover_wal || self.locking_mode == LockingMode::Exclusive)
+        {
             let wpath = self.wal_path.clone().expect("NamedDisk has wal_path");
             if self.vfs.exists(&wpath)? {
-                let db_bytes = self.db_file()?.file_size()?;
-                if db_bytes == 0 {
-                    if !self.immutable && !self.readonly {
-                        self.vfs.delete(&wpath, false)?;
+                if discover_wal {
+                    let db_bytes = self.db_file()?.file_size()?;
+                    if db_bytes == 0 {
+                        if !self.immutable && !self.readonly {
+                            self.vfs.delete(&wpath, false)?;
+                        }
+                    } else {
+                        self.open_wal_under_shared_lock()?;
                     }
-                } else {
-                    self.open_wal_under_shared_lock()?;
                 }
-            } else if self.sql_journal_mode_after_busy == Some(JournalMode::Wal) {
+            } else if discover_wal && self.sql_journal_mode_after_busy == Some(JournalMode::Wal) {
                 // pagerOpenWalIfPresent resets WAL mode to DELETE when there is no WAL file.
                 self.journal_mode = JournalMode::Delete;
             }
