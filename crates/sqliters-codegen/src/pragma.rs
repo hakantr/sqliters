@@ -256,7 +256,7 @@ fn dec_or_hex(z: &str) -> Option<i64> {
 pub fn max_page_count_request(value: &str) -> u32 {
     dec_or_hex(value)
         .unwrap_or(0)
-        .clamp(0, i64::from(SQLITE_MAX_PAGE_COUNT)) as u32
+        .clamp(0, i64::from(sqliters_types::SQLITE_MAX_PGNO)) as u32
 }
 
 /// Matches a journal mode by its SQLite pragma prefix and returns its opcode value and name.

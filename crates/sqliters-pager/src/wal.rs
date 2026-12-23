@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sqliters_types::{
-    ErrorCode, Pgno, Result, SqliteError, decode_wal_header_page_size, encode_wal_header_page_size,
-    extended,
+    ErrorCode, Pgno, Result, SQLITE_MAX_PGNO, SqliteError, decode_wal_header_page_size,
+    encode_wal_header_page_size, extended,
 };
 use sqliters_vfs::{
     CheckpointMode, IOCAP_POWERSAFE_OVERWRITE, IOCAP_SEQUENTIAL, OpenFlags, OwnedWalReadGuard,
@@ -293,11 +293,13 @@ pub fn wal_decode_frame(
     if [s0, s1] != expected_salt {
         return Ok(None);
     }
+    // walDecodeFrame (wal.c:1056; trunk 0294463): pgno in 1..=SQLITE_MAX_PGNO,
+    // nTruncate in 0..=SQLITE_MAX_PGNO.
     let pgno = u32::from_be_bytes([frame_hdr[0], frame_hdr[1], frame_hdr[2], frame_hdr[3]]);
-    if pgno == 0 {
+    let n_truncate = u32::from_be_bytes([frame_hdr[4], frame_hdr[5], frame_hdr[6], frame_hdr[7]]);
+    if pgno == 0 || pgno > SQLITE_MAX_PGNO || n_truncate > SQLITE_MAX_PGNO {
         return Ok(None);
     }
-    let n_truncate = u32::from_be_bytes([frame_hdr[4], frame_hdr[5], frame_hdr[6], frame_hdr[7]]);
 
     let endian = cksum_endian(big_end_cksum);
     let mid = wal_checksum_with_endian(endian, &frame_hdr[0..8], Some(prev_cksum))?;

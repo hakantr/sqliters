@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 
 use sqliters_types::{
     Bitvec, DatabaseKind, ErrorCode, LockGeometry, Pgno, Result, SQLITE_DEFAULT_PAGE_SIZE,
-    SQLITE_VERSION_NUMBER, SqliteError, TextEncoding, decode_db_header_page_size, extended,
+    SQLITE_MAX_PGNO, SQLITE_VERSION_NUMBER, SqliteError, TextEncoding, decode_db_header_page_size,
+    extended,
 };
 use sqliters_vfs::{
     FetchPage, IOCAP_SAFE_APPEND, IOCAP_SEQUENTIAL, LockLevel, MemoryVfs, OpenFlags, OsVfs,
@@ -4136,7 +4137,9 @@ impl Pager {
                 // An EXCLUSIVE reader keeps SharedLock's existing Pager.dbSize.
                 u64::from(self.db_size) * u64::from(self.header.page_size)
             } else { self.db_file()?.file_size()? };
-            self.db_size = file_len.div_ceil(u64::from(self.header.page_size)) as Pgno;
+            self.db_size = file_len
+                .div_ceil(u64::from(self.header.page_size))
+                .min(u64::from(u32::MAX)) as Pgno;
             self.raise_mx_pgno(self.db_size); // pagerPagecount, pager.c:3391
             self.has_held_shared_lock = true;
             self.reader_snapshot_held = true;
@@ -4193,7 +4196,9 @@ impl Pager {
                         // lockBtree releases the old page, changes the pager's
                         // size, then fetches page 1 again at the actual size.
                         let bytes = self.db_file()?.file_size()?;
-                        self.db_size = bytes.div_ceil(u64::from(parsed.page_size)) as Pgno;
+                        self.db_size = bytes
+                            .div_ceil(u64::from(parsed.page_size))
+                            .min(u64::from(u32::MAX)) as Pgno;
                         self.header.page_size = parsed.page_size;
                         self.header.reserved_bytes = parsed.reserved_bytes;
                         self.bump_data_version();
@@ -4232,7 +4237,14 @@ impl Pager {
                     self.open_wal_under_shared_lock()?;
                 } else {
                     let ps = u64::from(disk_hdr.page_size);
-                    let file_pages = file_len.div_ceil(ps) as Pgno;
+                    let file_pages_u64 = file_len.div_ceil(ps);
+                    // lockBtree (btree.c:3445; trunk 0294463): reject databases exceeding SQLITE_MAX_PGNO.
+                    if file_pages_u64 > u64::from(SQLITE_MAX_PGNO) {
+                        return Err(SqliteError::corrupt_bkpt(
+                            "database file exceeds SQLITE_MAX_PGNO",
+                        ));
+                    }
+                    let file_pages = file_pages_u64 as Pgno;
 
                     // Per btree.c:3330 & 3435-3442: if header page count is 0 or change_counter != version_valid_for
                     // (e.g. modified by pre-3.7.0 SQLite), fall back to physical file size in pages;
@@ -4332,7 +4344,9 @@ impl Pager {
         // measured when the WAL snapshot has no database size
         let file_len = if wal_pages == 0 { self.db_file()?.file_size()? } else { 0 };
         if wal_pages == 0 {
-            self.db_size = file_len.div_ceil(u64::from(self.header.page_size)) as Pgno;
+            self.db_size = file_len
+                .div_ceil(u64::from(self.header.page_size))
+                .min(u64::from(u32::MAX)) as Pgno;
             self.raise_mx_pgno(self.db_size); // pagerPagecount, pager.c:3391
         }
         self.reader_snapshot_held = true;
@@ -4383,11 +4397,18 @@ impl Pager {
             self.readonly = true;
         }
 
-        let extent = if wal_pages > 0 {
-            wal_pages
+        let extent_u64 = if wal_pages > 0 {
+            u64::from(wal_pages)
         } else {
-            file_len.div_ceil(u64::from(snap_hdr.page_size)) as Pgno
+            file_len.div_ceil(u64::from(snap_hdr.page_size))
         };
+        // lockBtree (btree.c:3445; trunk 0294463): reject databases exceeding SQLITE_MAX_PGNO.
+        if extent_u64 > u64::from(SQLITE_MAX_PGNO) {
+            return Err(SqliteError::corrupt_bkpt(
+                "database file exceeds SQLITE_MAX_PGNO",
+            ));
+        }
+        let extent = extent_u64 as Pgno;
         let effective_pages = Self::wal_logical_page_count(&snap_hdr, extent, self.writable_schema)?;
         snap_hdr.database_size_pages = effective_pages;
 
@@ -8444,9 +8465,12 @@ impl Pager {
             }
             let n_rec_raw = Self::read_hot_header_word(jfd, off + 8)?;
             let cksum_init = Self::read_hot_header_word(jfd, off + 12)?;
-            // readJournalHdr (pager.c:1677-1679): the third field read is the database size
-            // at the start of the transaction (`pDbSize`).
-            let _db_size = Self::read_hot_header_word(jfd, off + 16)?;
+            // readJournalHdr (pager.c:1677-1685; trunk 0294463): the third field read is the
+            // database size at the start of the transaction (`pDbSize`).
+            let db_size = Self::read_hot_header_word(jfd, off + 16)?;
+            if db_size > SQLITE_MAX_PGNO {
+                return Ok(());
+            }
             if off == 0 {
                 // "if( pPager->journalOff==0 )": the sector size and the page size of the
                 // first header (pager.c:1689-1690, read in this order)
@@ -8600,7 +8624,10 @@ impl Pager {
             // database size are read too; the sector size and the page size of the first header
             // are read and checked
             let _cksum_init = Self::read_hot_header_word(jfd, off + 12)?;
-            let _db_size = Self::read_hot_header_word(jfd, off + 16)?;
+            let db_size = Self::read_hot_header_word(jfd, off + 16)?;
+            if db_size > SQLITE_MAX_PGNO {
+                break;
+            }
             if off == 0 {
                 let sector = Self::read_hot_header_word(jfd, 20)?;
                 let page_size = Self::read_hot_header_word(jfd, 24)?;
@@ -8633,10 +8660,17 @@ impl Pager {
         if magic != JOURNAL_MAGIC {
             return Ok(None);
         }
+        let record_count = Self::read_hot_header_word(journal, offset + 8)?;
+        let checksum_seed = Self::read_hot_header_word(journal, offset + 12)?;
+        let original_pages = Self::read_hot_header_word(journal, offset + 16)?;
+        // readJournalHdr (pager.c:1683; trunk 0294463): dbSize > SQLITE_MAX_PGNO is SQLITE_DONE.
+        if original_pages > SQLITE_MAX_PGNO {
+            return Ok(None);
+        }
         Ok(Some(HotJournalSection {
-            record_count: Self::read_hot_header_word(journal, offset + 8)?,
-            checksum_seed: Self::read_hot_header_word(journal, offset + 12)?,
-            original_pages: Self::read_hot_header_word(journal, offset + 16)?,
+            record_count,
+            checksum_seed,
+            original_pages,
         }))
     }
 

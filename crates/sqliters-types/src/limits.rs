@@ -52,6 +52,10 @@ pub const SQLITE_DEFAULT_PAGE_SIZE: u32 = 4_096;
 /// Maximum SQLite page size in bytes (`SQLITE_MAX_PAGE_SIZE`).
 pub const SQLITE_MAX_PAGE_SIZE: u32 = 65_536;
 
+/// Largest valid page number (`SQLITE_MAX_PGNO` in `sqliteInt.h:1722`; trunk `0294463`).
+/// Unlike `SQLITE_MAX_PAGE_COUNT`, this is a hard limit that cannot be raised.
+pub const SQLITE_MAX_PGNO: u32 = 0xffff_fffe;
+
 /// Maximum page count (`SQLITE_MAX_PAGE_COUNT`).
 pub const SQLITE_MAX_PAGE_COUNT: u32 = 0xffff_fffe;
 
