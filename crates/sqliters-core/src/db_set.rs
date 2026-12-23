@@ -121,6 +121,30 @@ pub(crate) struct LoadRows {
     pub stat_raw: Option<(u32, Vec<Vec<u8>>)>,
 }
 
+/// History of `Schema.tblHash` mutations (initial names in rowid order, then `(inserted, name)` log).
+pub(crate) type TblHashLog = (Vec<String>, Vec<(bool, String)>);
+
+/// Shared in-memory schema state stored in [`sqliters_btree::SharedSlot`] (`BtShared.pSchema`
+/// in `sqlite/src/btreeInt.h:448` / `sqlite3BtreeSchema`, `btree.c:11586`).
+///
+/// Only sharable b-trees (`slot.btree.as_ref().and_then(|bt| bt.shared_slot())`) use this;
+/// `TEMP` (slot 1) is never sharable. The state stays alive as long as `BtShared.nRef > 0`
+/// (`removeFromSharingList`, `btree.c:2866-2900`) and is dropped automatically when the last
+/// connection sharing the cache closes.
+#[derive(Default)]
+pub(crate) struct SharedSchemaState {
+    pub schema: Schema,
+    pub c_loaded: bool,
+    pub c_generation: i32,
+    pub c_clear_seq: u64,
+    pub version: u64,
+    pub rows: Option<LoadRows>,
+    pub c_stat_reverse: bool,
+    pub c_tbl_hash: Option<TblHashLog>,
+    pub c_rowest_clamped: bool,
+    pub c_rowest_tables: std::collections::HashSet<String>,
+}
+
 
 /// Single entry in [`DatabaseSet`] (`struct Db` in `sqlite/src/sqliteInt.h`).
 pub struct DbSlot {
@@ -208,6 +232,8 @@ pub struct DbSlot {
     pub active_backups: usize,
     /// Leaf dirty-page/restart trackers registered by active [`crate::backup::Backup`] handles reading this slot.
     pub backup_trackers: Vec<Arc<std::sync::Mutex<sqliters_btree::BackupTracker>>>,
+    /// Last [`SharedSchemaState::version`] synchronized into this slot (for sharable b-trees).
+    pub(crate) shared_schema_version: u64,
 }
 
 impl DbSlot {
@@ -228,6 +254,37 @@ impl DbSlot {
 
     pub(crate) fn c_clear_schema(&mut self) {
         self.note_c_schema_reset();
+        let was_local_loaded = self.c_loaded;
+        if let Some(shared_slot) = self.btree.as_ref().and_then(|bt| bt.shared_slot()).cloned() {
+            let new_ver = shared_slot.with_shared_schema(SharedSchemaState::default, |st| {
+                let was_loaded = was_local_loaded || st.c_loaded;
+                if was_loaded {
+                    st.c_generation = st.c_generation.max(self.c_generation) + 1;
+                    self.c_generation = st.c_generation;
+                }
+                st.c_loaded = false;
+                st.schema = Schema::default();
+                st.rows = None;
+                st.c_clear_seq = st.c_clear_seq.max(self.c_clear_seq) + 1;
+                st.c_tbl_hash = None;
+                st.c_rowest_clamped = false;
+                st.c_rowest_tables.clear();
+                st.version += 1;
+                st.version
+            });
+            self.shared_schema_version = new_ver;
+            self.c_loaded = false;
+            self.c_stat_dirty = false;
+            self.c_stat_seen.clear();
+            self.c_stat_stale.clear();
+            self.c_incremental.clear();
+            self.c_tbl_hash = None;
+            self.c_rowest_clamped = false;
+            self.c_rowest_tables.clear();
+            self.c_maybe_reanalyze.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            *self.c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            return;
+        }
         if !self.c_loaded {
             return;
         }
@@ -241,6 +298,186 @@ impl DbSlot {
         self.c_rowest_clamped = false;
         self.c_rowest_tables.clear();
         self.c_maybe_reanalyze.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
+    /// Pulls shared-cache in-memory schema state (`BtShared.pSchema`, `sqlite3BtreeSchema`)
+    /// into this slot whenever another connection sharing the same `SharedSlot` loaded,
+    /// modified, or cleared the schema. Must be called while `self.btree` holds its mutex.
+    pub(crate) fn sync_from_shared_schema(&mut self) {
+        let Some(shared_slot) = self.btree.as_ref().and_then(|bt| bt.shared_slot()).cloned() else {
+            return;
+        };
+        let pulled = shared_slot.with_shared_schema(SharedSchemaState::default, |st| {
+            if st.version == self.shared_schema_version {
+                return None;
+            }
+            Some((
+                st.version,
+                st.schema.clone(),
+                st.c_loaded,
+                st.c_generation,
+                st.c_clear_seq,
+                st.rows.clone(),
+                st.c_stat_reverse,
+                st.c_tbl_hash.clone(),
+                st.c_rowest_clamped,
+                st.c_rowest_tables.clone(),
+            ))
+        });
+        let Some((
+            version,
+            schema,
+            c_loaded,
+            c_generation,
+            c_clear_seq,
+            rows,
+            c_stat_reverse,
+            c_tbl_hash,
+            c_rowest_clamped,
+            c_rowest_tables,
+        )) = pulled
+        else {
+            return;
+        };
+        self.schema = schema;
+        self.c_loaded = c_loaded;
+        self.c_generation = c_generation;
+        // Bump `c_clear_seq` so this connection's local codegen `SchemaCache` rebuilds from
+        // the shared in-memory schema (`rows`) on next prepare.
+        self.c_clear_seq = self.c_clear_seq.max(c_clear_seq) + 1;
+        self.c_stat_reverse = c_stat_reverse;
+        self.c_tbl_hash = c_tbl_hash;
+        self.c_rowest_clamped = c_rowest_clamped;
+        self.c_rowest_tables = c_rowest_tables;
+        self.shared_schema_version = version;
+        if c_loaded {
+            if let Some(rows) = rows {
+                self.c_store_schema_rows(rows);
+            }
+        } else {
+            *self.c_schema_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    /// Publishes this slot's loaded/updated in-memory schema into `SharedSlot::shared_schema`
+    /// (`BtShared.pSchema`) so other connections sharing the cache observe it without reloading
+    /// from disk (`shared8.test`).
+    pub(crate) fn publish_to_shared_schema(&mut self, rows: Option<LoadRows>) {
+        let Some(shared_slot) = self.btree.as_ref().and_then(|bt| bt.shared_slot()).cloned() else {
+            return;
+        };
+        let rows = rows.or_else(|| self.c_peek_schema_rows());
+        let new_ver = shared_slot.with_shared_schema(SharedSchemaState::default, |st| {
+            st.schema = self.schema.clone();
+            st.c_loaded = self.c_loaded;
+            st.c_generation = self.c_generation;
+            st.c_clear_seq = st.c_clear_seq.max(self.c_clear_seq);
+            if let Some(r) = rows {
+                st.rows = Some(r);
+            }
+            st.c_stat_reverse = self.c_stat_reverse;
+            st.c_tbl_hash = self.c_tbl_hash.clone();
+            st.c_rowest_clamped = self.c_rowest_clamped;
+            st.c_rowest_tables = self.c_rowest_tables.clone();
+            st.version += 1;
+            st.version
+        });
+        self.shared_schema_version = new_ver;
+    }
+
+    /// Reads current `sqlite_master` + `sqlite_stat1` rows from an active b-tree transaction
+    /// and publishes the updated schema into `SharedSlot::shared_schema`.
+    pub(crate) fn publish_shared_schema_from_btree(&mut self) {
+        if self.btree.as_ref().and_then(|bt| bt.shared_slot()).is_none() {
+            return;
+        }
+        let rows = if let Some(bt) = self.btree.as_mut()
+            && bt.holds_mutex()
+        {
+            if let Ok((mut srows, raw)) = Self::read_schema_rows(bt) {
+                let (stat, stat_raw) = Self::read_stat1_rows(bt, &srows);
+                for t in self.schema.tables.iter().filter(|t| t.imposter != 0) {
+                    srows.push(sqliters_codegen::build_tab::SchemaRow {
+                        ty: "table".into(),
+                        name: t.name.clone(),
+                        tbl_name: t.name.clone(),
+                        rootpage: t.root_pgno,
+                        sql: Some(t.raw_sql.clone()),
+                        ..Default::default()
+                    });
+                }
+                Some(LoadRows {
+                    rows: srows,
+                    stat,
+                    raw,
+                    stat_raw,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.publish_to_shared_schema(rows);
+    }
+
+    /// Updates `SharedSlot::shared_schema` after `OP_DropTable` / `OP_DropIndex` /
+    /// `OP_DropTrigger` unlinks an object from `self.schema` without re-reading disk.
+    pub(crate) fn publish_shared_schema_unlink(&mut self, opcode: u8, name: &str) {
+        let Some(shared_slot) = self.btree.as_ref().and_then(|bt| bt.shared_slot()).cloned() else {
+            return;
+        };
+        let is = |n: &str| n.eq_ignore_ascii_case(name);
+        let new_ver = shared_slot.with_shared_schema(SharedSchemaState::default, |st| {
+            st.schema = self.schema.clone();
+            st.c_loaded = self.c_loaded;
+            st.c_generation = self.c_generation;
+            st.c_clear_seq = st.c_clear_seq.max(self.c_clear_seq);
+            st.c_tbl_hash = self.c_tbl_hash.clone();
+            st.c_rowest_clamped = self.c_rowest_clamped;
+            st.c_rowest_tables = self.c_rowest_tables.clone();
+            if let Some(ref mut lr) = st.rows {
+                if opcode == sqliters_vdbe::opcodes::OP_DropTable {
+                    lr.rows.retain(|r| {
+                        !(is(&r.name) && matches!(r.ty.as_str(), "table" | "view"))
+                            && !(r.ty == "index" && is(&r.tbl_name))
+                    });
+                    lr.stat.retain(|r| !is(&r.0));
+                } else if opcode == sqliters_vdbe::opcodes::OP_DropIndex {
+                    lr.rows.retain(|r| !(r.ty == "index" && is(&r.name)));
+                    lr.stat.retain(|r| r.1.as_deref().is_none_or(|i| !is(i)));
+                } else {
+                    lr.rows.retain(|r| !(r.ty == "trigger" && is(&r.name)));
+                }
+            }
+            st.version += 1;
+            st.version
+        });
+        self.shared_schema_version = new_ver;
+    }
+
+    /// Keeps `SharedSchemaState.schema.schema_cookie` in sync after `OP_SetCookie(1, ...)`.
+    pub(crate) fn publish_cookie_to_shared_schema(&mut self) {
+        let Some(shared_slot) = self.btree.as_ref().and_then(|bt| bt.shared_slot()).cloned() else {
+            return;
+        };
+        let cookie = self.schema.schema_cookie;
+        let new_ver = shared_slot.with_shared_schema(SharedSchemaState::default, |st| {
+            st.schema.schema_cookie = cookie;
+            st.version += 1;
+            st.version
+        });
+        self.shared_schema_version = new_ver;
+    }
+
+    /// Returns the in-memory `LoadRows` kept on `SharedSlot::shared_schema` when this slot is
+    /// sharable and loaded (`shared8.test`: codegen populates its local `SchemaCache` without
+    /// re-reading a wiped disk `sqlite_master`).
+    pub(crate) fn shared_schema_rows(&self) -> Option<LoadRows> {
+        let shared_slot = self.btree.as_ref().and_then(|bt| bt.shared_slot())?;
+        shared_slot.with_shared_schema(SharedSchemaState::default, |st| {
+            st.c_loaded.then(|| st.rows.clone()).flatten()
+        })
     }
 
     /// `sqlite3InitOne()` (prepare.c:392-402): the rows of `SELECT*FROM"%w".sqlite_master ORDER BY
@@ -374,7 +611,17 @@ impl DbSlot {
     fn c_rows_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.c_clear_seq, self.schema_instance_id.0, self.btree.as_ref().map(|bt| bt.pager().header().schema_cookie)).hash(&mut h);
+        let cookie = self
+            .btree
+            .as_ref()
+            .map(|bt| {
+                if bt.holds_mutex() {
+                    bt.pager().header().schema_cookie
+                } else {
+                    self.schema.schema_cookie
+                }
+            });
+        (self.c_clear_seq, self.schema_instance_id.0, cookie).hash(&mut h);
         h.finish()
     }
 
@@ -693,6 +940,11 @@ impl DatabaseSet {
             .collect();
         if !handles.is_empty() {
             Btree::enter_all(&mut handles);
+            for slot in self.slots_mut() {
+                if slot.btree.as_ref().is_some_and(|bt| bt.sharable() && bt.holds_mutex()) {
+                    slot.sync_from_shared_schema();
+                }
+            }
         }
     }
 
@@ -724,10 +976,12 @@ impl DatabaseSet {
                 i != target && s.btree.as_ref().is_some_and(|bt| bt.sharable() && bt.holds_mutex())
             });
             if !any_other_locked {
-                if let Some(bt) = self.slots.get_mut(target).and_then(|s| s.btree.as_mut())
+                if let Some(slot) = self.slots.get_mut(target)
+                    && let Some(bt) = slot.btree.as_mut()
                     && bt.sharable()
                 {
                     bt.enter();
+                    slot.sync_from_shared_schema();
                 }
                 return;
             }
@@ -747,6 +1001,15 @@ impl DatabaseSet {
             .collect();
         if handles.iter().any(|(_, want)| *want) {
             Btree::enter_selected(&mut handles);
+            for (i, slot) in self.slots_mut().iter_mut().enumerate() {
+                if i != 1
+                    && i < 32
+                    && (effective & (1u32 << i)) != 0
+                    && slot.btree.as_ref().is_some_and(|bt| bt.sharable() && bt.holds_mutex())
+                {
+                    slot.sync_from_shared_schema();
+                }
+            }
         }
     }
 
@@ -838,6 +1101,7 @@ impl DatabaseSet {
                 enable_8_3_names: main_enable_8_3_names,
                 active_backups: 0,
                 backup_trackers: Vec::new(),
+                shared_schema_version: 0,
             },
             DbSlot {
                 name: "temp".to_owned(),
@@ -863,6 +1127,7 @@ impl DatabaseSet {
                 enable_8_3_names: false,
                 active_backups: 0,
                 backup_trackers: Vec::new(),
+                shared_schema_version: 0,
             },
         ];
         let mut set = Self {
@@ -1791,6 +2056,7 @@ impl DatabaseSet {
             slot.c_tbl_hash = None;
             slot.c_rowest_clamped = false;
             slot.c_rowest_tables.clear();
+            slot.publish_shared_schema_from_btree();
         }
     }
 
@@ -1814,6 +2080,7 @@ impl DatabaseSet {
                 slot.c_tbl_hash = None;
                 slot.c_rowest_clamped = false;
                 slot.c_rowest_tables.clear();
+                slot.publish_shared_schema_from_btree();
             }
             if i_db == 1 {
                 break;
@@ -1848,11 +2115,27 @@ impl DatabaseSet {
             self.set_legacy_file_format(false);
         }
         for slot in &mut self.slots {
-            if !slot.c_loaded {
+            let was_loaded = slot.c_loaded;
+            if !was_loaded {
                 // sqlite3InitOne() -> sqlite3AnalysisLoad()
                 slot.c_stat_reverse = rev;
             }
             slot.c_loaded = true;
+            if !was_loaded
+                && slot.schema.loaded
+                && let Some(shared_slot) = slot.btree.as_ref().and_then(|bt| bt.shared_slot())
+            {
+                let already_shared_loaded = shared_slot
+                    .with_shared_schema(SharedSchemaState::default, |st| st.c_loaded);
+                if !already_shared_loaded {
+                    let cached = slot.c_peek_schema_rows();
+                    if cached.is_some() {
+                        slot.publish_to_shared_schema(cached);
+                    } else if slot.btree.as_ref().is_some_and(|bt| bt.holds_mutex()) {
+                        slot.publish_shared_schema_from_btree();
+                    }
+                }
+            }
         }
     }
 
@@ -2738,7 +3021,13 @@ impl DatabaseSet {
             enable_8_3_names,
             active_backups: 0,
             backup_trackers: Vec::new(),
+            shared_schema_version: 0,
         });
+        if let Some(slot) = self.slots.last_mut()
+            && slot.btree.as_ref().is_some_and(|bt| bt.sharable() && bt.holds_mutex())
+        {
+            slot.sync_from_shared_schema();
+        }
         self.apply_subj_in_memory();
         Ok(db_id)
     }

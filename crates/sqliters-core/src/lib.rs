@@ -2583,16 +2583,23 @@ impl Drop for ConnectionShared {
         }
         if !matches!(inner.state, ConnectionState::Closed) {
             let mut notify_rollback = !inner.is_autocommit();
+            let mut any_in_tx = false;
+            let schema_changed = inner.schema_changed_in_tx;
             for slot in inner.db_set.slots_mut().iter_mut().rev() {
                 if let Some(ref mut bt) = slot.btree {
                     bt.close_all_cursors();
                     let state = bt.transaction_state();
                     if state != TransactionState::Open {
                         notify_rollback |= state == TransactionState::Write;
+                        any_in_tx = true;
                         let _ =
                             bt.rollback_with_trip(extended::SQLITE_ABORT_ROLLBACK, false, false);
                     }
                 }
+            }
+            if schema_changed && any_in_tx {
+                inner.db_set.c_clear_all_schemas();
+                inner.schema_changed_in_tx = false;
             }
             if notify_rollback {
                 let _ = inner.call_rollback_hook(None);
@@ -3754,9 +3761,7 @@ impl ConnectionInner {
                             .is_some_and(|s| s.btree.is_some());
                     if need_sweep && summary.other_readers == 0 && summary.other_writers == 0 {
                         let need_all = self.db_set.slots().iter().any(|s| {
-                            s.btree.as_ref().is_some_and(|bt| {
-                                !bt.holds_mutex() && bt.transaction_state() == TransactionState::Read
-                            })
+                            s.btree.as_ref().is_some_and(|bt| !bt.holds_mutex())
                         });
                         if need_all {
                             self.with_all_btrees(|this| {
@@ -3811,6 +3816,7 @@ impl ConnectionInner {
                     if summary.other_writers == 0 && summary.other_readers == 0 {
                         for slot in self.db_set.slots_mut() {
                             if let Some(ref mut bt) = slot.btree
+                                && bt.holds_mutex()
                                 && bt.transaction_state() == TransactionState::Write
                                 && let Err(e) = bt.spill_if_over_cache_size()
                             {
@@ -5425,6 +5431,7 @@ impl Connection {
         inner.state = ConnectionState::Closing;
         let mut notify_rollback = !inner.is_autocommit();
         let mut any_in_tx = false;
+        let schema_changed = inner.schema_changed_in_tx;
         for slot in inner.db_set.slots_mut().iter_mut().rev() {
             if let Some(ref mut bt) = slot.btree {
                 bt.close_all_cursors();
@@ -5434,6 +5441,13 @@ impl Connection {
                     let _ = bt.rollback_with_trip(extended::SQLITE_ABORT_ROLLBACK, false, false);
                 }
             }
+        }
+        // main.c:1330 (`sqlite3Close` -> `sqlite3RollbackAll` -> `sqlite3ResetAllSchemasOfConnection`):
+        // rolling back a schema-changing transaction on close must clear the shared-cache schema
+        // before releasing the b-tree mutexes (`sharedA-1.2`).
+        if schema_changed && any_in_tx {
+            inner.db_set.c_clear_all_schemas();
+            inner.schema_changed_in_tx = false;
         }
         if any_in_tx || !inner.db_set.vtab_registry().active_tx_vtabs().is_empty() {
             inner.with_default_exec_ctx(&self.shared, ActivitySummary::default(), |ctx| {

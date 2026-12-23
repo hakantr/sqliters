@@ -928,3 +928,32 @@ Koordinatör Tur 11 yönergesindeki **Görev 11A** (Y-01 dışındaki kalan 9 `c
   - `tools/c-ref/run-sql.sh rs tur11`: `sqlite/test/zipfile3.sql` **`ok` (`3 tests run with 0 errors`)**; toplam **29/30 `.sql` `ok`** (yalnız `btree01.sql` 12/2 kaldı).
   - Rust CLI parite süitleri: `cli_c_parity_5h` (12/12), `cli_c_parity_5j` (76/76), `cli_shell_parity` (4/4), `cli_trunk_denetim` (5/5) — toplam **97/97 PASS**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya (`testdir/`) ve bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 21 (Koordinatör Tur 12 — `btree01.sql` 12/0 + Paylaşımlı Önbellek `BtShared.pSchema` & `shared8`/`sharedA` + Faz 3 Gate, 2026-12-23)
+
+Koordinatör Tur 12 yönergesindeki **Görev 12A** (`btree01.sql` testcase 600 & 1000 -> tüm CLI `.sql` betikleri **30/30 `ok`**), **Görev 12B** (`BtShared.pSchema` bellek-içi şema paylaşımı + `sqlite3RollbackAll` koşulsuz b-tree kilidi + `sqlthread` `$::STMT`/tanı paylaşımı -> `shared8.test` **10/10 = C**, `sharedA.test` **8/8 = C**) ve ek nottaki **Faz 3 manifest gate güncellemesi** (`tests/phase3_view_upsert_dropcol_cte.rs` -> Y-01 dışı workspace hatası **0**) tamamlandı ve canlı referans C trunk (`27b37bc52ecc262e032936c5eb5971df212b84cd`, `3.56.0`) ile birebir doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `47823b7b..d2113711`, baz `main` = `7562e41e`):**
+1. `47823b7b` — **Görev 12A (`btree01.sql` testcase 600 & 1000, tüm CLI `.sql` betikleri `ok`):**
+   - `crates/sqliters-pager/src/{pcache.rs,lib.rs}`: `CachedPage.mem_n_free: i32` (`MemPage.nFree` / `sqlite3PagerGetExtra(pDbPage)`, varsayılan `-1`) eklendi; sayfa yükleme/geri dönüşüm (`pcache1_fetch_stage2`), `cache_put`, `write_raw_page`, `pager_get(no_content)`, rollback ve subsavepoint geri alımında `-1`'e sıfırlanıyor. `Pager::{page_n_free, set_page_n_free, reset_all_page_n_free}` dışa açıldı.
+   - `crates/sqliters-btree/src/{balance.rs,insert.rs,btcursor.rs,lib.rs}`:
+     - **Testcase 600 (`btree.c:2125-2207, 7713-7716, 7965-7968`, commit `3c9c9ae`):** `BtShared::{page_state_cached, page_n_free_or_compute}` ile `MemPage.nFree` önbellek yaşam döngüsü C ile birebir hizalandı (`page_insert_cell`, 4 gap hızlı ekleme yolu, `replace_cell`, `bc_delete`, `delete_leaf_cell_general`, `delete_index_interior_cell`, `insert_cell`, `balance_loop`, `balance_deeper`, `balance_quick`, `balance_nonroot`, `zero_root_page`, `clear_tree_counting`, `free_page2`, rollback/subsavepoint).
+     - **Testcase 1000 (`btree.c:7502, 7543-7548`, commit `15644ae`):** `balance.rs:insert_cell` ve `insert.rs:page_insert_cell` içindeki `if i > n_cell` erken `SQLITE_CORRUPT` dönüşü C `insertCellFast` ile hizalandı (`ins + 2 <= usable` güvenlik sınırıyla yalnızca `i < n_cell` iken `copy_within`).
+   - **Doğrulama:** `target/debug/sqliters sqlite/test/btree01.sql` (**`12 tests run with 0 errors`** = C), `tools/c-ref/run-sql.sh rs tur12a` (**30/30 `.sql` `ok`, 0 hata**), `sqliters-btree` (**24/24 PASS**), `sqliters-pager` (**38/38 PASS**), Tcl regresyonları (`corrupt*`, `btree01`, `btree02`, `pager1`, `savepoint`, `savepoint2`, `vacuum`, `autovacuum`: **15,264+ alt test, 0 hata**).
+2. `1fa07488` — **Görev 12B (Paylaşımlı önbellek `BtShared.pSchema` + `sqlite3RollbackAll` kilit kapsamı + `sqlthread` `$::STMT` paylaşımı):**
+   - `crates/sqliters-btree/src/lib.rs`: `SharedSlot` üzerine `shared_schema: Mutex<Option<Box<dyn Any + Send + Sync>>>` (`BtShared.pSchema`, `btreeInt.h:448`, `sqlite3BtreeSchema`, `btree.c:11586-11596`) ve `with_shared_schema`/`clear_shared_schema` eklendi; son bağlantı kapanıp `remove_from_sharing_list` `SharedSlot`'u düşürünce otomatik temizlenir (`btree.c:2866-2900, 3001-3004`).
+   - `crates/sqliters-core/src/{db_set.rs,cgen.rs,vdbe_host.rs,lib.rs}`: `SharedSchemaState` (`schema`, `c_loaded`, `c_generation`, `c_clear_seq`, `version`, `rows`, istatistik/tbl_hash bayrakları) eklendi; `enter_btrees`/`enter_btrees_mask`/`attach` sırasında eşitleniyor, `c_mark_schemas_loaded` / `OP_ParseSchema` / `OP_Drop*` / `OP_SetCookie(1)` / `load_analysis` / `vtab_create` / `vtab_destroy` / `c_reparse_*` sonrasında yayınlanıyor, `c_clear_schema` ve şema değiştiren işlemle kapanan `try_close`/`ConnectionShared::drop` (`main.c:1330`) üzerinde sıfırlanıyor. `Host::schema_rows` yüklü paylaşımlı yuvadan diskteki silinmiş `sqlite_master`'a dönmeden bellek-içi satırları verir (`shared8.test`).
+   - `crates/sqliters-core/src/{txn.rs,vdbe_host.rs,lib.rs}`: `rollback_all_databases_trip` (`main.c:1522-1558`) ve `commit_all_databases` (`vdbeaux.c:2850`) ile `run_module_statement`/`run_kept_module_statement` (`prepare.c:695`, `shared9-1.5..1.7`) koşulsuz/tam b-tree kilit kapsamına alındı; `finish_activity` ve `nested_prepare_key` içindeki kilitsiz `Btree` erişimleri korundu.
+   - `crates/sqliters-tcltest/src/harness.rs`: `SharedDbPtrs` içine süreç genelinde paylaşılan `stmts` (`Arc<Mutex<HashMap<String, StmtSlot>>>`), `next_stmt_id` (`Arc<AtomicU64>`) ve bağlantı hata durumu (`SharedDbDiag`: `last_errcode`, `last_extended_errcode`, `last_errmsg`, `extended_result_codes`) eklendi (`sharedA-2.4`); işçi çıkışında yalnızca işçinin yerel bağlantılarına ait deyimler sonlandırılıyor.
+   - **Doğrulama:** `shared8.test` (**10/10 PASS = C**), `sharedA.test` (**8/8 PASS = C**), `shared9.test` (**19/19 PASS = C**), tam regresyon seti (`shared` 210/210, `shared2` 12/12, `shared3` 15/15, `shared4` 16/16, `shared6` 39/39, `shared7` 4/4, `sharedB` 101/101, `sharedlock` 12/12, `thread001` 51/51, `thread002` 14/14, `thread005` 502/502, `schemareset` 51/51 — toplam **15/15 dosya, 1064/1064 PASS**), `sqliters-btree --lib` (**24/24 PASS**), `sqliters-core --features fts5,rtree --lib` (**345/345 PASS**).
+3. `d2113711` — **Faz 3 Gate Manifest Güncellemesi (Y-01 dışı kalan son 1 workspace testi):**
+   - `tests/phase3_view_upsert_dropcol_cte.rs:329-360`: `date2.test`, `index6.test`, `with1.test` için `p3_total: 18 -> 21`, `p3_active: 15 -> 18` ve `p3_active_ids` güncellendi.
+   - **Doğrulama:** `cargo test -j 4 --test phase3_view_upsert_dropcol_cte` (**3/3 PASS**).
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Derleme & Clippy:** Değiştirilen tüm dosya ve satırlarda **0 derleyici hatası ve 0 Clippy uyarısı**; `sqliters` ve `tclsuite` ikilileri güncel.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici dosya (`testdir/`, `/tmp/sq12*`, `cov-20261218.db`) ve bu oturuma ait arka plan süreci yok.

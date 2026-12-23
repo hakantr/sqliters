@@ -328,10 +328,10 @@ fn phase3_gate_c_reference_and_manifest_audit() {
 
     p3_active_ids.sort();
     assert_eq!(
-        p3_total, 18,
-        "expected 18 Phase 3 wrappers (view*, upsert*, upfrom*, alterdropcol*, withM)"
+        p3_total, 21,
+        "expected 21 Phase 3 wrappers (view*, upsert*, upfrom*, alterdropcol*, date2, index6, with1, withM)"
     );
-    assert_eq!(p3_active, 15, "expected 15 active Phase 3 manifest suites");
+    assert_eq!(p3_active, 18, "expected 18 active Phase 3 manifest suites");
     assert_eq!(
         p3_ignored, 3,
         "expected 3 ignored Phase 3 manifest suites (upsertfault, upfromfault, alterdropcol3 from trunk)"
@@ -341,6 +341,8 @@ fn phase3_gate_c_reference_and_manifest_audit() {
         vec![
             "sqlite/test/alterdropcol.test",
             "sqlite/test/alterdropcol2.test",
+            "sqlite/test/date2.test",
+            "sqlite/test/index6.test",
             "sqlite/test/upfrom1.test",
             "sqlite/test/upfrom2.test",
             "sqlite/test/upfrom3.test",
@@ -353,6 +355,7 @@ fn phase3_gate_c_reference_and_manifest_audit() {
             "sqlite/test/view.test",
             "sqlite/test/view2.test",
             "sqlite/test/view3.test",
+            "sqlite/test/with1.test",
             "sqlite/test/withM.test",
         ]
     );

@@ -1889,6 +1889,31 @@ impl Pager {
         self.pcache_epoch
     }
 
+    /// Returns the cached `MemPage.nFree` of `pgno` if the page is in cache and `nFree >= 0`
+    /// (`btree.c:2135, 2299`).
+    #[inline]
+    pub fn page_n_free(&self, pgno: Pgno) -> Option<i32> {
+        let slot = self.cache.slot_of(pgno)?;
+        let nf = self.cache.entries[slot as usize].mem_n_free;
+        (nf >= 0).then_some(nf)
+    }
+
+    /// Updates the cached `MemPage.nFree` of `pgno` when it is in cache (pass `-1` to mark
+    /// uncomputed, matching `pPage->nFree = -1`).
+    #[inline]
+    pub fn set_page_n_free(&mut self, pgno: Pgno, n_free: i32) {
+        if let Some(slot) = self.cache.slot_of(pgno) {
+            self.cache.entries[slot as usize].mem_n_free = n_free;
+        }
+    }
+
+    /// Invalidates cached `MemPage.nFree` on all cached pages (`pageReinit` on rollback /
+    /// savepoint rollback).
+    #[inline]
+    pub fn reset_all_page_n_free(&mut self) {
+        self.cache.clear_all_mem_n_free();
+    }
+
     fn release_mapped_pages(&mut self) {
         if !self.mapped_pages.is_empty() {
             self.mapped_pages.clear();
@@ -2201,6 +2226,7 @@ impl Pager {
                 return Ok(slot);
             }
             self.pager_get_no_content(pgno);
+            self.cache.entries[slot as usize].mem_n_free = -1;
             self.cache.entry_data_mut(slot).fill(0);
             return Ok(slot);
         }
@@ -2848,6 +2874,7 @@ impl Pager {
         self.cache.shadow.forget(pgno);
         self.cache.fetch_finish(slot);
         self.cache.entries[slot as usize].data = data;
+        self.cache.entries[slot as usize].mem_n_free = -1;
         if dirty {
             self.cache.make_dirty(slot);
             *self.cache.flags_mut(slot) |= PGHDR_WRITEABLE;
@@ -5313,6 +5340,7 @@ impl Pager {
         let slot = self.mark_page_writable(pgno)?;
         let Some(data) = data else { return Ok(()) };
         let n = data.len().min(self.cache.entry_data(slot).len());
+        self.cache.entries[slot as usize].mem_n_free = -1;
         self.cache.entry_data_mut(slot)[..n].copy_from_slice(&data[..n]);
         if pgno == 1 {
             self.adopt_raw_page1();
@@ -7787,6 +7815,7 @@ impl Pager {
                 slot = Some(s);
             }
             if let Some(s) = slot {
+                self.cache.entries[s as usize].mem_n_free = -1;
                 let d = self.cache.entry_data_mut(s);
                 if d.len() == img.len() {
                     d.copy_from_slice(img);

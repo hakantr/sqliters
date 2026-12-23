@@ -1779,12 +1779,38 @@ impl ReentrantDbMutex {
     }
 }
 
-/// Process-shared `ptr:0x...` database handle registry across `sqlthread spawn` workers.
-#[derive(Default)]
+/// Per-connection diagnostic status shared across `sqlthread spawn` workers (matching C's
+/// `db->errCode` / `db->pErr` on `sqlite3*`).
+#[derive(Default, Clone)]
+pub(crate) struct SharedDbDiag {
+    pub(crate) last_errcode: i32,
+    pub(crate) last_extended_errcode: i32,
+    pub(crate) last_errmsg: Option<String>,
+    pub(crate) extended_result_codes: bool,
+}
+
+/// Process-shared `ptr:0x...` database and prepared-statement handle registry across
+/// `sqlthread spawn` workers.
 pub(crate) struct SharedDbPtrs {
     next_id: u64,
     ptrs: HashMap<String, (DbId, Arc<Connection>)>,
     mutexes: HashMap<String, Arc<ReentrantDbMutex>>,
+    diags: HashMap<DbId, SharedDbDiag>,
+    stmts: Arc<std::sync::Mutex<HashMap<String, StmtSlot>>>,
+    next_stmt_id: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Default for SharedDbPtrs {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            ptrs: HashMap::new(),
+            mutexes: HashMap::new(),
+            diags: HashMap::new(),
+            stmts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_stmt_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        }
+    }
 }
 
 pub struct SqliteTestHost {
@@ -1795,8 +1821,9 @@ pub struct SqliteTestHost {
     ptr_to_db: HashMap<String, DbId>,
     shared_ptrs: Arc<std::sync::Mutex<SharedDbPtrs>>,
     next_db_id: u64,
-    stmts: HashMap<String, StmtSlot>,
-    next_stmt_id: u64,
+    shared_stmts: Arc<std::sync::Mutex<HashMap<String, StmtSlot>>>,
+    next_stmt_id: Arc<std::sync::atomic::AtomicU64>,
+    is_worker: bool,
     incrblobs: HashMap<String, TclIncrblobChannel>,
     next_incrblob_id: u64,
     backups: HashMap<u64, TclBackupHandle>,
@@ -2236,6 +2263,10 @@ impl SqliteTestHost {
             max_pathname: 512,
         });
 
+        let (shared_stmts, next_stmt_id) = {
+            let sp = shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+            (Arc::clone(&sp.stmts), Arc::clone(&sp.next_stmt_id))
+        };
         let host = Rc::new(RefCell::new(Self {
             fault_sim_script: None,
             cmd_table,
@@ -2243,8 +2274,9 @@ impl SqliteTestHost {
             ptr_to_db: HashMap::new(),
             shared_ptrs,
             next_db_id: 1,
-            stmts: HashMap::new(),
-            next_stmt_id: 1,
+            shared_stmts,
+            next_stmt_id,
+            is_worker: !seed_vfs,
             incrblobs: HashMap::new(),
             next_incrblob_id: 1,
             backups: HashMap::new(),
@@ -2300,8 +2332,17 @@ impl SqliteTestHost {
         self.dbs.len()
     }
 
+    fn lock_stmts(&self) -> std::sync::MutexGuard<'_, HashMap<String, StmtSlot>> {
+        self.shared_stmts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn alloc_stmt_id(&self) -> String {
+        let serial = self.next_stmt_id.fetch_add(1, Ordering::SeqCst);
+        stmt_ptr_token(serial)
+    }
+
     pub fn open_stmt_count(&self) -> usize {
-        self.stmts.len()
+        self.lock_stmts().len()
     }
 
     pub fn default_page_size(&self) -> u32 {
@@ -2446,9 +2487,8 @@ impl SqliteTestHost {
 
     pub(crate) fn register_raw_stmt(&mut self, stmt: Statement) -> String {
         let col_names = stmt.column_names().to_vec();
-        let id = stmt_ptr_token(self.next_stmt_id);
-        self.next_stmt_id += 1;
-        self.stmts.insert(
+        let id = self.alloc_stmt_id();
+        self.lock_stmts().insert(
             id.clone(),
             StmtSlot::Present(Box::new(PreparedStmtRecord {
                 stmt,
@@ -2547,18 +2587,48 @@ impl SqliteTestHost {
         match self.dbs.get(&db_id) {
             Some(DbSlot::Present(h)) if h.extended_result_codes => extended_code,
             Some(DbSlot::Present(_)) => extended_code & 0xff,
-            _ => code,
+            _ => {
+                let sp = self.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                match sp.diags.get(&db_id) {
+                    Some(d) if d.extended_result_codes => extended_code,
+                    Some(_) => extended_code & 0xff,
+                    None => code,
+                }
+            }
         }
     }
 
-    fn db_error_message(&self, db_id: DbId) -> &str {
+    fn db_error_message(&self, db_id: DbId) -> String {
+        let sp = self.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = sp.diags.get(&db_id) {
+            return d
+                .last_errmsg
+                .as_deref()
+                .filter(|_| d.last_extended_errcode != 0)
+                .unwrap_or_else(|| ErrorCode::from_raw_primary(d.last_extended_errcode).as_str())
+                .to_owned();
+        }
+        drop(sp);
         match self.dbs.get(&db_id) {
             Some(DbSlot::Present(db)) => db
                 .last_errmsg
                 .as_deref()
                 .filter(|_| db.last_extended_errcode != 0)
-                .unwrap_or_else(|| ErrorCode::from_raw_primary(db.last_extended_errcode).as_str()),
-            _ => ErrorCode::Ok.as_str(),
+                .unwrap_or_else(|| ErrorCode::from_raw_primary(db.last_extended_errcode).as_str())
+                .to_owned(),
+            _ => ErrorCode::Ok.as_str().to_owned(),
+        }
+    }
+
+    fn db_last_codes(&self, db_id: DbId) -> Option<(i32, i32)> {
+        let sp = self.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = sp.diags.get(&db_id) {
+            return Some((d.last_errcode, d.last_extended_errcode));
+        }
+        drop(sp);
+        match self.dbs.get(&db_id) {
+            Some(DbSlot::Present(db)) => Some((db.last_errcode, db.last_extended_errcode)),
+            _ => None,
         }
     }
 
@@ -2567,8 +2637,13 @@ impl SqliteTestHost {
         if let Some(DbSlot::Present(h)) = self.dbs.get_mut(&db_id) {
             h.last_errcode = extended_code & 0xff;
             h.last_extended_errcode = extended_code;
-            h.last_errmsg = Some(msg);
+            h.last_errmsg = Some(msg.clone());
         }
+        let mut sp = self.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+        let d = sp.diags.entry(db_id).or_default();
+        d.last_errcode = extended_code & 0xff;
+        d.last_extended_errcode = extended_code;
+        d.last_errmsg = Some(msg);
         effective
     }
 
@@ -2577,6 +2652,10 @@ impl SqliteTestHost {
             h.last_errcode = status_code;
             h.last_extended_errcode = status_code;
         }
+        let mut sp = self.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+        let d = sp.diags.entry(db_id).or_default();
+        d.last_errcode = status_code;
+        d.last_extended_errcode = status_code;
     }
 
     fn clear_db_error(&mut self, db_id: DbId) {
@@ -2585,6 +2664,11 @@ impl SqliteTestHost {
             h.last_extended_errcode = 0;
             h.last_errmsg = None;
         }
+        let mut sp = self.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+        let d = sp.diags.entry(db_id).or_default();
+        d.last_errcode = 0;
+        d.last_extended_errcode = 0;
+        d.last_errmsg = None;
     }
 
 
@@ -2729,10 +2813,21 @@ pub fn close_all_host_connections(host: &SharedHost) {
     let stmts: Vec<Statement> = {
         let mut h = host.borrow_mut();
         h.incrblobs.clear();
-        let keys: Vec<String> = h.stmts.keys().cloned().collect();
+        let mut st = h.lock_stmts();
+        let keys: Vec<String> = st
+            .iter()
+            .filter(|(_, slot)| {
+                if !h.is_worker {
+                    true
+                } else {
+                    matches!(slot, StmtSlot::Present(rec) if h.dbs.contains_key(&rec.owner_db_id))
+                }
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
         let mut out = Vec::new();
         for k in keys {
-            if let Some(StmtSlot::Present(rec)) = h.stmts.remove(&k) {
+            if let Some(StmtSlot::Present(rec)) = st.remove(&k) {
                 out.push(rec.stmt);
             }
         }
@@ -3579,7 +3674,7 @@ fn dispatch_host_builtin(
             };
             // (db->pVdbe: the most recently prepared statement first)
             let mut ids: Vec<u64> = h
-                .stmts
+                .lock_stmts()
                 .iter()
                 .filter(|(_, slot)| matches!(slot, StmtSlot::Present(rec) if rec.owner_db_id == db_id))
                 .filter_map(|(k, _)| stmt_serial(k))
@@ -3597,7 +3692,7 @@ fn dispatch_host_builtin(
                 return Err(TclControl::Error("wrong # args: should be \"sqlite3_expired <STMT>\"".to_owned()));
             }
             let h = host.borrow();
-            let expired = match h.stmts.get(args[0].as_str()) {
+            let expired = match h.lock_stmts().get(args[0].as_str()) {
                 Some(StmtSlot::Present(rec)) => rec.stmt.c_expired(),
                 _ => true,
             };
@@ -3643,8 +3738,7 @@ fn dispatch_host_builtin(
             } else {
                 let h = host.borrow();
                 h.resolve_db_id(dbn)
-                    .map_or(ErrorCode::Ok.as_str(), |id| h.db_error_message(id))
-                    .to_owned()
+                    .map_or_else(|| ErrorCode::Ok.as_str().to_owned(), |id| h.db_error_message(id))
             };
             interp.last_result_is_bytearray = true;
             Ok(utf16_bytearray(&message, false))
@@ -3672,8 +3766,9 @@ fn dispatch_host_builtin(
                 return Ok(String::new());
             }
             let live = {
-                let mut h = host.borrow_mut();
-                match h.stmts.get_mut(args[0].as_str()) {
+                let h = host.borrow();
+                let mut st = h.lock_stmts();
+                match st.get_mut(args[0].as_str()) {
                     Some(StmtSlot::Present(rec)) if rec.current_row.is_some() => {
                         rec.stmt.column_text16_terminated(col as usize)
                     }
@@ -3710,7 +3805,8 @@ fn dispatch_host_builtin(
                 let in_range = args.len() == 2 && parse_tcl_int(args[1].trim()).is_some_and(|c| {
                     c >= 0 && {
                         let h = host.borrow();
-                        match h.stmts.get(args[0].as_str()) {
+                        let st = h.lock_stmts();
+                        match st.get(args[0].as_str()) {
                             Some(StmtSlot::Present(rec)) => (c as usize) < rec.stmt.column_names().len(),
                             Some(StmtSlot::CheckedOut { column_names, .. }) => (c as usize) < column_names.len(),
                             None => false,
@@ -3726,7 +3822,8 @@ fn dispatch_host_builtin(
                 }
                 let col = parse_tcl_int(args[1].trim()).unwrap_or(-1);
                 let h = host.borrow();
-                match h.stmts.get(args[0].as_str()) {
+                let st = h.lock_stmts();
+                match st.get(args[0].as_str()) {
                     Some(StmtSlot::Present(rec)) if col >= 0 => rec.stmt.column_decltype(col as usize),
                     _ => None,
                 }
@@ -4328,10 +4425,7 @@ fn dispatch_host_builtin(
             let code = {
                 let h = host.borrow();
                 h.resolve_db_id(dbn)
-                    .and_then(|id| match h.dbs.get(&id) {
-                        Some(DbSlot::Present(db)) => Some(h.db_result_code(id, db.last_errcode, db.last_extended_errcode)),
-                        _ => None,
-                    })
+                    .and_then(|id| h.db_last_codes(id).map(|(c, ec)| h.db_result_code(id, c, ec)))
                     .unwrap_or(0)
             };
             Ok(sqlite_err_name(code).to_string())
@@ -4341,10 +4435,7 @@ fn dispatch_host_builtin(
             let code = {
                 let h = host.borrow();
                 h.resolve_db_id(dbn)
-                    .and_then(|id| match h.dbs.get(&id) {
-                        Some(DbSlot::Present(db)) => Some(db.last_extended_errcode),
-                        _ => None,
-                    })
+                    .and_then(|id| h.db_last_codes(id).map(|(_, ec)| ec))
                     .unwrap_or(0)
             };
             Ok(sqlite_err_name(code).to_string())
@@ -4364,6 +4455,10 @@ fn dispatch_host_builtin(
             if let Some(DbSlot::Present(db)) = h.dbs.get_mut(&db_id) {
                 db.extended_result_codes = onoff;
                 db.conn.set_extended_result_codes(onoff);
+            }
+            {
+                let mut sp = h.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+                sp.diags.entry(db_id).or_default().extended_result_codes = onoff;
             }
             Ok(String::new())
         }
@@ -4503,8 +4598,8 @@ fn dispatch_host_builtin(
             }
             let h = host.borrow();
             let message = h.resolve_db_id(dbn)
-                .map_or(ErrorCode::Ok.as_str(), |id| h.db_error_message(id));
-            Ok(message.to_owned())
+                .map_or_else(|| ErrorCode::Ok.as_str().to_owned(), |id| h.db_error_message(id));
+            Ok(message)
         }
         "sqlite3_changes" => {
             let dbn = args.first().map_or("db", String::as_str);
@@ -4806,7 +4901,8 @@ fn dispatch_host_builtin(
                 return Err(TclControl::Error(format!("wrong # args: should be \"{invoked_name} STMT\"")));
             };
             let h = host.borrow();
-            match h.stmts.get(id.as_str()) {
+            let st = h.lock_stmts();
+            match st.get(id.as_str()) {
                 Some(StmtSlot::Present(rec)) => Ok(rec.stmt.expanded_sql().unwrap_or_default()),
                 _ => Ok(String::new()),
             }
@@ -4841,8 +4937,9 @@ fn dispatch_host_builtin(
                     None => return Err(TclControl::Error(format!("expected boolean value but got \"{reset}\""))),
                 },
             };
-            let mut h = host.borrow_mut();
-            match h.stmts.get_mut(id.as_str()) {
+            let h = host.borrow();
+            let mut st = h.lock_stmts();
+            match st.get_mut(id.as_str()) {
                 Some(StmtSlot::Present(rec)) => Ok(rec.stmt.stmt_status(op, reset).to_string()),
                 _ => Err(TclControl::Error(format!("no such statement: {id}"))),
             }
@@ -10401,9 +10498,8 @@ fn cmd_prepare_flags(
             let stmt_id = {
                 let mut h = host.borrow_mut();
                 h.clear_db_error(db_id);
-                let id = stmt_ptr_token(h.next_stmt_id);
-                h.next_stmt_id += 1;
-                h.stmts.insert(
+                let id = h.alloc_stmt_id();
+                h.lock_stmts().insert(
                     id.clone(),
                     StmtSlot::Present(Box::new(PreparedStmtRecord {
                         stmt,
@@ -10465,8 +10561,9 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String], scope: O
     }
 
     let mut rec = {
-        let mut h = host.borrow_mut();
-        let Some(slot) = h.stmts.get_mut(id) else {
+        let h = host.borrow();
+        let mut st = h.lock_stmts();
+        let Some(slot) = st.get_mut(id) else {
             return Ok("SQLITE_MISUSE".to_string());
         };
         let StmtSlot::Present(ref mut cur) = *slot else {
@@ -10548,8 +10645,9 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String], scope: O
         }
     };
 
-    let mut h = host.borrow_mut();
-    if let Some(slot) = h.stmts.get_mut(id) {
+    let h = host.borrow();
+    let mut st = h.lock_stmts();
+    if let Some(slot) = st.get_mut(id) {
         if let StmtSlot::CheckedOut { column_names } = slot {
             if column_names.as_slice() == rec.stmt.column_names() {
                 rec.column_names = std::mem::take(column_names);
@@ -10561,6 +10659,7 @@ fn cmd_step(host: &SharedHost, interp: &mut TclInterp, args: &[String], scope: O
         }
         *slot = StmtSlot::Present(rec);
     }
+    drop(st);
     drop(h);
     Ok(ret_code_name)
 }
@@ -10630,8 +10729,9 @@ fn cmd_stmt_reset(host: &SharedHost, interp: &mut TclInterp, args: &[String], sc
     }
 
     let mut rec = {
-        let mut h = host.borrow_mut();
-        let Some(slot) = h.stmts.get_mut(id) else {
+        let h = host.borrow();
+        let mut st = h.lock_stmts();
+        let Some(slot) = st.get_mut(id) else {
             return Ok("SQLITE_MISUSE".to_string());
         };
         let StmtSlot::Present(ref cur) = *slot else {
@@ -10661,9 +10761,10 @@ fn cmd_stmt_reset(host: &SharedHost, interp: &mut TclInterp, args: &[String], sc
     };
     let ret_name = cleanup_statement_result(host, owner_db_id, transfer, reset_res);
 
-    let mut h = host.borrow_mut();
-    if h.stmts.contains_key(id) {
-        h.stmts.insert(id.to_string(), StmtSlot::Present(rec));
+    let h = host.borrow();
+    let mut st = h.lock_stmts();
+    if st.contains_key(id) {
+        st.insert(id.to_string(), StmtSlot::Present(rec));
     }
     Ok(ret_name.to_owned())
 }
@@ -10687,11 +10788,12 @@ fn cmd_stmt_finalize(
     }
 
     let rec = {
-        let mut h = host.borrow_mut();
-        match h.stmts.remove(id) {
+        let h = host.borrow();
+        let mut st = h.lock_stmts();
+        match st.remove(id) {
             Some(StmtSlot::Present(owned)) => owned,
             Some(other @ StmtSlot::CheckedOut { .. }) => {
-                h.stmts.insert(id.to_string(), other);
+                st.insert(id.to_string(), other);
                 return Ok("SQLITE_MISUSE".to_string());
             }
             None => return Ok("SQLITE_MISUSE".to_string()),
@@ -10716,7 +10818,8 @@ fn cmd_col_count(host: &SharedHost, data_count_only: bool, args: &[String]) -> T
         return Ok("0".to_string());
     }
     let h = host.borrow();
-    let cnt = match h.stmts.get(id) {
+    let st = h.lock_stmts();
+    let cnt = match st.get(id) {
         Some(StmtSlot::Present(rec)) => {
             if data_count_only {
                 rec.current_row.as_ref().map_or(0, Row::len)
@@ -10750,7 +10853,8 @@ fn cmd_col_name(host: &SharedHost, args: &[String]) -> TclResult<String> {
     }
     let col_idx = col as usize;
     let h = host.borrow();
-    let name = match h.stmts.get(id) {
+    let st = h.lock_stmts();
+    let name = match st.get(id) {
         Some(StmtSlot::Present(rec)) => rec.stmt.column_names().get(col_idx).cloned(),
         Some(StmtSlot::CheckedOut { column_names, .. }) => column_names.get(col_idx).cloned(),
         None => None,
@@ -10773,7 +10877,8 @@ fn cmd_col_decltype(host: &SharedHost, args: &[String]) -> TclResult<String> {
     }
     let col_idx = col as usize;
     let h = host.borrow();
-    let decl = match h.stmts.get(id) {
+    let st = h.lock_stmts();
+    let decl = match st.get(id) {
         Some(StmtSlot::Present(rec)) => rec.stmt.column_decltype(col_idx),
         _ => None,
     }
@@ -10798,7 +10903,8 @@ where
     }
     let col_idx = col as usize;
     let h = host.borrow();
-    let val_opt = match h.stmts.get(id) {
+    let st = h.lock_stmts();
+    let val_opt = match st.get(id) {
         Some(StmtSlot::Present(rec)) => rec.current_row.as_ref().and_then(|r| r.get(col_idx)),
         _ => None,
     };
@@ -10882,7 +10988,8 @@ fn cmd_stmt_sql(host: &SharedHost, args: &[String]) -> TclResult<String> {
         return Ok(String::new());
     }
     let h = host.borrow();
-    let sql = match h.stmts.get(id) {
+    let st = h.lock_stmts();
+    let sql = match st.get(id) {
         Some(StmtSlot::Present(rec)) => rec.stmt.sql().to_string(),
         _ => String::new(),
     };
@@ -10900,7 +11007,8 @@ fn cmd_stmt_busy(host: &SharedHost, args: &[String]) -> TclResult<String> {
         return Ok("0".to_string());
     }
     let h = host.borrow();
-    let busy = match h.stmts.get(id) {
+    let st = h.lock_stmts();
+    let busy = match st.get(id) {
         Some(StmtSlot::Present(rec)) => rec.stmt.is_busy(),
         Some(StmtSlot::CheckedOut { .. }) => true,
         None => false,
@@ -10919,7 +11027,8 @@ fn cmd_stmt_readonly_isexplain(host: &SharedHost, name: &str, args: &[String]) -
         return Ok(if readonly { "1" } else { "0" }.to_string());
     }
     let h = host.borrow();
-    let Some(StmtSlot::Present(rec)) = h.stmts.get(id.as_str()) else {
+    let st = h.lock_stmts();
+    let Some(StmtSlot::Present(rec)) = st.get(id.as_str()) else {
         return Err(TclControl::Error(format!("no such statement: {id}")));
     };
     Ok(if readonly {
@@ -10937,8 +11046,9 @@ fn cmd_stmt_explain(host: &SharedHost, name: &str, args: &[String]) -> TclResult
     let mode = parse_tcl_int(mode.trim())
         .and_then(|n| i32::try_from(n).ok())
         .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{mode}\"")))?;
-    let mut h = host.borrow_mut();
-    let Some(StmtSlot::Present(rec)) = h.stmts.get_mut(id.as_str()) else {
+    let h = host.borrow();
+    let mut st = h.lock_stmts();
+    let Some(StmtSlot::Present(rec)) = st.get_mut(id.as_str()) else {
         return Err(TclControl::Error(format!("no such statement: {id}")));
     };
     Ok(rec.stmt.c_stmt_explain(mode).to_string())
@@ -10951,7 +11061,8 @@ fn cmd_uses_stmt_journal(host: &SharedHost, args: &[String]) -> TclResult<String
         ));
     };
     let host = host.borrow();
-    let Some(StmtSlot::Present(record)) = host.stmts.get(id) else {
+    let st = host.lock_stmts();
+    let Some(StmtSlot::Present(record)) = st.get(id) else {
         return Err(TclControl::Error("invalid statement handle".to_string()));
     };
     let uses = record.stmt.uses_stmt_journal_for_testing()
@@ -11086,8 +11197,9 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
     };
 
     let mut rec = {
-        let mut h = host.borrow_mut();
-        let Some(slot) = h.stmts.get_mut(id) else {
+        let h = host.borrow();
+        let mut st = h.lock_stmts();
+        let Some(slot) = st.get_mut(id) else {
             return Ok("SQLITE_MISUSE".to_string());
         };
         let StmtSlot::Present(ref cur) = *slot else {
@@ -11138,9 +11250,10 @@ fn cmd_bind_scalar(host: &SharedHost, kind: &str, args: &[String]) -> TclResult<
         }
     };
 
-    let mut h = host.borrow_mut();
-    if h.stmts.contains_key(id) {
-        h.stmts.insert(id.to_string(), StmtSlot::Present(rec));
+    let h = host.borrow();
+    let mut st = h.lock_stmts();
+    if st.contains_key(id) {
+        st.insert(id.to_string(), StmtSlot::Present(rec));
     }
     ret
 }
@@ -11154,8 +11267,9 @@ fn bind_pointer_to_stmt(
     ptr: sqliters_types::RuntimePointer,
 ) -> TclResult<Result<(), SqliteError>> {
     let mut rec = {
-        let mut h = host.borrow_mut();
-        let Some(slot) = h.stmts.get_mut(id) else {
+        let h = host.borrow();
+        let mut st = h.lock_stmts();
+        let Some(slot) = st.get_mut(id) else {
             return Err(TclControl::Error(format!("invalid statement handle: {id}")));
         };
         let StmtSlot::Present(ref cur) = *slot else {
@@ -11178,7 +11292,7 @@ fn bind_pointer_to_stmt(
             host.borrow_mut().set_db_error(owner, e.code as i32, e.extended_code, msg);
         }
     }
-    host.borrow_mut().stmts.insert(id.to_string(), StmtSlot::Present(rec));
+    host.borrow().lock_stmts().insert(id.to_string(), StmtSlot::Present(rec));
     Ok(res)
 }
 
@@ -11422,7 +11536,7 @@ fn cmd_bind_value_from_select(host: &SharedHost, args: &[String]) -> TclResult<S
             "wrong # args: should be \"sqlite3_bind_value_from_select STMT N SELECT\"".to_owned(),
         ));
     };
-    let owner = match host.borrow().stmts.get(id.as_str()) {
+    let owner = match host.borrow().lock_stmts().get(id.as_str()) {
         Some(StmtSlot::Present(rec)) => rec.owner_db_id,
         _ => return Err(TclControl::Error(format!("invalid statement handle: {id}"))),
     };
@@ -11450,7 +11564,7 @@ fn cmd_bind_value_from_select(host: &SharedHost, args: &[String]) -> TclResult<S
     drop(stmt2);
     if let Some(value) = value
         && idx > 0
-        && let Some(StmtSlot::Present(rec)) = host.borrow_mut().stmts.get_mut(id.as_str())
+        && let Some(StmtSlot::Present(rec)) = host.borrow().lock_stmts().get_mut(id.as_str())
     {
         let _ = rec.stmt.bind(idx as usize, value);
     }
@@ -11466,7 +11580,7 @@ fn cmd_bind_value_from_preupdate(host: &SharedHost, args: &[String]) -> TclResul
             "wrong # args: should be \"sqlite3_bind_value_from_preupdate STMT N NEW|OLD IDX\"".to_owned(),
         ));
     };
-    if !matches!(host.borrow().stmts.get(id.as_str()), Some(StmtSlot::Present(_))) {
+    if !matches!(host.borrow().lock_stmts().get(id.as_str()), Some(StmtSlot::Present(_))) {
         return Err(TclControl::Error(format!("invalid statement handle: {id}")));
     }
     let idx = parse_tcl_int(n.trim())
@@ -11487,7 +11601,7 @@ fn cmd_bind_value_from_preupdate(host: &SharedHost, args: &[String]) -> TclResul
         _ => Value::Null,
     };
     if idx > 0
-        && let Some(StmtSlot::Present(rec)) = host.borrow_mut().stmts.get_mut(id.as_str())
+        && let Some(StmtSlot::Present(rec)) = host.borrow().lock_stmts().get_mut(id.as_str())
     {
         let _ = rec.stmt.bind(idx as usize, value);
     }
@@ -11502,7 +11616,8 @@ fn cmd_bind_param_count(host: &SharedHost, args: &[String]) -> TclResult<String>
     }
     let id = args[0].as_str();
     let h = host.borrow();
-    let cnt = match h.stmts.get(id) {
+    let st = h.lock_stmts();
+    let cnt = match st.get(id) {
         Some(StmtSlot::Present(rec)) => rec.stmt.parameter_count(),
         _ => 0,
     };
@@ -11522,7 +11637,8 @@ fn cmd_bind_param_name(host: &SharedHost, args: &[String]) -> TclResult<String> 
     }
     let target = idx as usize;
     let h = host.borrow();
-    let found = match h.stmts.get(id) {
+    let st = h.lock_stmts();
+    let found = match st.get(id) {
         Some(StmtSlot::Present(rec)) => c_param_vlist(rec.stmt.sql())
             .into_iter()
             .find(|(_, v)| *v == target)
@@ -11576,7 +11692,8 @@ fn cmd_bind_param_index(host: &SharedHost, args: &[String]) -> TclResult<String>
     let id = args[0].as_str();
     let name = args[1].as_str();
     let h = host.borrow();
-    let idx = match h.stmts.get(id) {
+    let st = h.lock_stmts();
+    let idx = match st.get(id) {
         Some(StmtSlot::Present(rec)) => c_param_vlist(rec.stmt.sql())
             .into_iter()
             .find(|(k, _)| k == name)
@@ -11593,17 +11710,18 @@ fn cmd_transfer_bindings(host: &SharedHost, args: &[String]) -> TclResult<String
             "wrong # args: should be \"sqlite3_transfer_bindings FROM-STMT TO-STMT\"".to_string(),
         ));
     };
-    let mut h = host.borrow_mut();
-    let present = |h: &SqliteTestHost, id: &str| matches!(h.stmts.get(id), Some(StmtSlot::Present(_)));
-    if !present(&h, from_id) || !present(&h, to_id) || from_id == to_id {
+    let h = host.borrow();
+    let mut st = h.lock_stmts();
+    let present = |st: &HashMap<String, StmtSlot>, id: &str| matches!(st.get(id), Some(StmtSlot::Present(_)));
+    if !present(&st, from_id) || !present(&st, to_id) || from_id == to_id {
         return Err(TclControl::Error("bad statement handle".to_string()));
     }
-    let Some(StmtSlot::Present(mut from)) = h.stmts.remove(from_id) else { unreachable!() };
-    let rc = match h.stmts.get_mut(to_id) {
+    let Some(StmtSlot::Present(mut from)) = st.remove(from_id) else { unreachable!() };
+    let rc = match st.get_mut(to_id) {
         Some(StmtSlot::Present(to)) => sqliters_core::Statement::transfer_bindings(&mut from.stmt, &mut to.stmt),
         _ => unreachable!(),
     };
-    h.stmts.insert(from_id.clone(), StmtSlot::Present(from));
+    st.insert(from_id.clone(), StmtSlot::Present(from));
     Ok(rc.to_string())
 }
 
@@ -11619,8 +11737,9 @@ fn cmd_clear_bindings(host: &SharedHost, args: &[String]) -> TclResult<String> {
     }
 
     let mut rec = {
-        let mut h = host.borrow_mut();
-        let Some(slot) = h.stmts.get_mut(id) else {
+        let h = host.borrow();
+        let mut st = h.lock_stmts();
+        let Some(slot) = st.get_mut(id) else {
             return Ok("SQLITE_MISUSE".to_string());
         };
         let StmtSlot::Present(ref cur) = *slot else {
@@ -11654,9 +11773,10 @@ fn cmd_clear_bindings(host: &SharedHost, args: &[String]) -> TclResult<String> {
         }
     };
 
-    let mut h = host.borrow_mut();
-    if h.stmts.contains_key(id) {
-        h.stmts.insert(id.to_string(), StmtSlot::Present(rec));
+    let h = host.borrow();
+    let mut st = h.lock_stmts();
+    if st.contains_key(id) {
+        st.insert(id.to_string(), StmtSlot::Present(rec));
     }
     Ok(ret_name)
 }
@@ -11980,7 +12100,7 @@ impl ScopedTclCommand for ScopedScalarDb<'_> {
             }
             "sqlite3_finalize" | "sqlite3_step" | "sqlite3_reset" => {
                 let mine = args.first().is_some_and(|id| {
-                    matches!(self.host.borrow().stmts.get(id.as_str()),
+                    matches!(self.host.borrow().lock_stmts().get(id.as_str()),
                         Some(StmtSlot::Present(rec)) if rec.owner_db_id == self.db_id)
                 });
                 return match name {
@@ -16726,7 +16846,8 @@ fn cmd_bind_text16(host: &SharedHost, args: &[String]) -> TclResult<String> {
         .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", a[3])))?;
     let conn = {
         let h = host.borrow();
-        match h.stmts.get(id) {
+        let st = h.lock_stmts();
+        match st.get(id) {
             Some(StmtSlot::Present(rec)) => rec.owner_db_id,
             _ => return Err(TclControl::Error(format!("no such statement: {id}"))),
         }
@@ -16761,8 +16882,9 @@ fn cmd_bind_text16(host: &SharedHost, args: &[String]) -> TclResult<String> {
         let units: Vec<u16> =
             bytes[..take].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let text = String::from_utf16_lossy(&units);
-        let mut h = host.borrow_mut();
-        match h.stmts.get_mut(id) {
+        let h = host.borrow();
+        let mut st = h.lock_stmts();
+        match st.get_mut(id) {
             Some(StmtSlot::Present(rec)) => {
                 if idx <= 0 {
                     Err(SqliteError::new(ErrorCode::Range, "column index out of range"))
@@ -17232,8 +17354,9 @@ fn cmd_sqlite_bind(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -
             ));
         }
     };
-    let mut h = host.borrow_mut();
-    let Some(StmtSlot::Present(rec)) = h.stmts.get_mut(args[0].as_str()) else {
+    let h = host.borrow();
+    let mut st = h.lock_stmts();
+    let Some(StmtSlot::Present(rec)) = st.get_mut(args[0].as_str()) else {
         return Err(TclControl::Error(format!("no such vm: {}", args[0])));
     };
     let res = if idx <= 0 {

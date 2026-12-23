@@ -358,6 +358,32 @@ pub(crate) fn page_state(d: &[u8], pgno: Pgno, usable: usize) -> Result<(PgKind,
     Ok((kind, n_cell, n_free))
 }
 
+/// Header facts of a b-tree page using a cached `MemPage.nFree` when already computed
+/// (`btree.c:2135, 2299`), avoiding redundant `btreeComputeFreeSpace` scans while the page stays
+/// resident in the cache.
+pub(crate) fn page_state_with_cached(
+    d: &[u8],
+    pgno: Pgno,
+    usable: usize,
+    cached_n_free: Option<i32>,
+) -> Result<(PgKind, usize, i32)> {
+    let hdr = hdr_of(pgno);
+    if d.len() < usable || hdr + 12 > usable {
+        return Err(corrupt("b-tree page buffer too small"));
+    }
+    let kind = PgKind::decode(d[hdr], usable as u32)?;
+    let n_cell = get2(d, hdr + 3);
+    // `MX_CELL(pBt)`: `(pageSize-8)/6`.
+    if n_cell > (d.len() - 8) / 6 {
+        return Err(corrupt("too many cells on b-tree page"));
+    }
+    let n_free = match cached_n_free {
+        Some(nf) => nf,
+        None => compute_free_space(d, hdr, kind.child_ptr, n_cell, usable)?,
+    };
+    Ok((kind, n_cell, n_free))
+}
+
 /// `true` when the page — a leaf a cell was just removed from — is more than two thirds free,
 /// the test `sqlite3BtreeDelete` makes before calling `balance()`
 /// (`pPage->nFree*3 > usableSize*2`). `Err` for a page whose free-space bookkeeping is corrupt.
@@ -1141,6 +1167,46 @@ impl NonRoot {
 }
 
 impl BtShared {
+    /// Returns `(kind, n_cell, n_free)` for `pgno`, reusing cached `MemPage.nFree` when already
+    /// computed (`btree.c:2135, 8454, 9259, 9297, 9716, 10029, 10114`) and caching the computed
+    /// value otherwise.
+    pub(crate) fn page_state_cached(
+        &mut self,
+        pgno: Pgno,
+        usable: usize,
+    ) -> Result<(PgKind, usize, i32)> {
+        let cached = self.pager.page_n_free(pgno);
+        let st = {
+            let d = self.pager.read_page(pgno)?;
+            page_state_with_cached(d, pgno, usable, cached)?
+        };
+        if cached.is_none() {
+            self.pager.set_page_n_free(pgno, st.2);
+        }
+        Ok(st)
+    }
+
+    /// Returns cached `MemPage.nFree` for `pgno`, or computes and caches it via
+    /// `btreeComputeFreeSpace` (`btree.c:2118-2207`).
+    pub(crate) fn page_n_free_or_compute(
+        &mut self,
+        pgno: Pgno,
+        child_ptr: usize,
+        n_cell: usize,
+        usable: usize,
+    ) -> Result<i32> {
+        if let Some(nf) = self.pager.page_n_free(pgno) {
+            return Ok(nf);
+        }
+        let hdr = hdr_of(pgno);
+        let nf = {
+            let d = self.pager.read_page(pgno)?;
+            compute_free_space(d, hdr, child_ptr, n_cell, usable)?
+        };
+        self.pager.set_page_n_free(pgno, nf);
+        Ok(nf)
+    }
+
     fn bal_take_buf(&mut self, page_size: usize) -> Vec<u8> {
         match self.bal_pool.pop() {
             Some(mut b) => {
@@ -1243,11 +1309,21 @@ impl BtShared {
                 }
                 None => d[idx..idx + sz].copy_from_slice(cell),
             }
-            if i > *n_cell {
+            // insertCellFast (btree.c:7502, 7543-7548; trunk 15644ae):
+            // On a corrupt database where two trees share a page, `i` may exceed `*n_cell`.
+            // C asserts `i <= nCell+nOverflow || CORRUPT_DB` and only shifts existing pointers
+            // when `i < *n_cell`.
+            let ins = hdr + 8 + k.child_ptr + i * 2;
+            if ins + 2 > usable {
                 return Err(corrupt("insertCell index out of range"));
             }
-            let ins = hdr + 8 + k.child_ptr + i * 2;
-            d.copy_within(ins..ins + 2 * (*n_cell - i), ins + 2);
+            if i < *n_cell {
+                let end = ins + 2 * (*n_cell - i);
+                if end + 2 > usable {
+                    return Err(corrupt("insertCell cell pointer array overflow"));
+                }
+                d.copy_within(ins..end, ins + 2);
+            }
             put2(d, ins, idx);
             *n_cell += 1;
             put2(d, hdr + 3, *n_cell);
@@ -1255,6 +1331,7 @@ impl BtShared {
         })();
         self.bal_tmp = tmp;
         let idx = res?;
+        self.pager.set_page_n_free(pgno, *n_free);
         if self.dtrace_persistent() {
             sqliters_types::dtrace!(
                 "TR|ins|slot|ctx={} pg={} i={} sz={} o={} off={}",
@@ -1317,8 +1394,8 @@ impl BtShared {
             // copyNodeContent(pRoot, pChild)
             cbuf.copy_from_slice(self.pager.read_page(child)?);
             let (kind, n_cell, _n_free) = {
+                let st = self.page_state_cached(root, usable)?;
                 let from = self.pager.read_page(root)?;
-                let st = page_state(from, root, usable)?;
                 // (trunk fbb1eee) "iData = get2byteNotZero(&aFrom[iFromHdr+5]);"
                 let i_data = get2_not_zero(from, hdr + 5);
                 if i_data > usable {
@@ -1333,9 +1410,10 @@ impl BtShared {
                 cbuf[..n].copy_from_slice(&from[hdr..hdr + n]);
                 st
             };
-            // `btreeInitPage(pTo)` + `btreeComputeFreeSpace(pTo)`.
-            page_state(&cbuf, child, usable)?;
+            // `btreeInitPage(pTo)` + `btreeComputeFreeSpace(pTo)` (btree.c:8265-8267).
+            let (_, _, child_n_free) = page_state(&cbuf, child, usable)?;
             self.pager.write_page(child)?.copy_from_slice(&cbuf);
+            self.pager.set_page_n_free(child, child_n_free);
             if self.is_auto_vacuum() {
                 self.set_child_ptrmaps_raw(child, &cbuf)?;
                 self.ptrmap_put(child, PtrmapType::BtreeNode, root)?;
@@ -1345,6 +1423,8 @@ impl BtShared {
             let d = self.pager.write_page(root)?;
             zero_page(d, hdr, kind.flags & !0x08, usable, secure);
             put4(d, hdr + 8, child);
+            // zeroPage (btree.c:2330): pRoot->nFree = usableSize - first
+            self.pager.set_page_n_free(root, (usable - (hdr + 12)) as i32);
             Ok(())
         })();
         self.bal_give_buf(cbuf);
@@ -1376,14 +1456,8 @@ impl BtShared {
         let usable = self.pager.usable_size() as usize;
         let page_size = self.pager.page_size() as usize;
         let secure = self.zero_freed_cells();
-        let (pkind, mut par_ncell, mut par_nfree) = {
-            let d = self.pager.read_page(parent)?;
-            page_state(d, parent, usable)?
-        };
-        let (kind, n_cell, _) = {
-            let d = self.pager.read_page(page)?;
-            page_state(d, page, usable)?
-        };
+        let (pkind, mut par_ncell, mut par_nfree) = self.page_state_cached(parent, usable)?;
+        let (kind, n_cell, _) = self.page_state_cached(page, usable)?;
         if n_cell == 0 {
             return Err(corrupt("balance_quick on an empty leaf"));
         }
@@ -1416,6 +1490,9 @@ impl BtShared {
         let wrote = match self.pager.write_page(pgno_new) {
             Ok(d) => {
                 d.copy_from_slice(&nbuf);
+                // balance_quick (btree.c:8122): pNew->nFree = usableSize - cellOffset - 2 - szCell
+                self.pager
+                    .set_page_n_free(pgno_new, (usable - 8 - 2 - sz_cell) as i32);
                 Ok(())
             }
             Err(e) => Err(e),
@@ -1505,10 +1582,7 @@ impl BtShared {
         }
         loop {
             let pgno = cur.page();
-            let (kind, n_cell, n_free) = {
-                let d = self.pager.read_page(pgno)?;
-                page_state(d, pgno, usable)?
-            };
+            let (kind, n_cell, n_free) = self.page_state_cached(pgno, usable)?;
             let n_ovfl = cur.ovfl_n(cur.i_page);
             if n_ovfl == 0 && n_free as usize * 3 <= usable * 2 {
                 if self.dtrace_persistent() {
@@ -1564,8 +1638,8 @@ impl BtShared {
             let page_ovfl = cur.take_ovfl(cur.i_page);
             let page_size = self.pager.page_size() as usize;
             let par_ncell = {
+                let (pkind, par_ncell, _) = self.page_state_cached(parent, usable)?;
                 let d = self.pager.read_page(parent)?;
-                let (pkind, par_ncell, _) = page_state(d, parent, usable)?;
                 if cur.ovfl_n(cur.i_page - 1) == 0 {
                     // balance (btree.c:9271-9289; trunk 2148d75): make sure cell iIdx of the
                     // parent still points to pPage before calling balance_nonroot().
@@ -1717,10 +1791,7 @@ impl BtShared {
         let par_hdr = hdr_of(parent);
         let b_bulk = usize::from(bulk);
 
-        let (pkind, mut par_ncell, mut par_nfree) = {
-            let d = self.pager.read_page(parent)?;
-            page_state(d, parent, usable)?
-        };
+        let (pkind, mut par_ncell, mut par_nfree) = self.page_state_cached(parent, usable)?;
         if pkind.leaf {
             return Err(corrupt("parent of a balanced page is a leaf"));
         }
@@ -1787,11 +1858,11 @@ impl BtShared {
             }
             self.pin(pgno)?;
             st.pin_old[i] = pgno;
+            let (_, nc, nf) = self.page_state_cached(pgno, usable)?;
             {
                 let d = self.pager.read_page(pgno)?;
                 st.bufs[i].copy_from_slice(d);
             }
-            let (_, nc, nf) = page_state(&st.bufs[i], pgno, usable)?;
             old_pgno[i] = pgno;
             old_ncell[i] = nc;
             old_nfree[i] = nf;
@@ -1841,6 +1912,7 @@ impl BtShared {
                     sz,
                     secure,
                 )?;
+                self.pager.set_page_n_free(parent, par_nfree);
             }
         }
         if par_novfl != 0 {
@@ -2343,9 +2415,12 @@ impl BtShared {
                 d[par_hdr..par_hdr + n_hdr].copy_from_slice(&from[..n_hdr]);
             }
             {
-                // `btreeInitPage(pTo)` + `btreeComputeFreeSpace(pTo)`.
-                let d = self.pager.read_page(parent)?;
-                page_state(d, parent, usable)?;
+                // `btreeInitPage(pTo)` + `btreeComputeFreeSpace(pTo)` (btree.c:8265-8267).
+                let (_, _, par_nf) = {
+                    let d = self.pager.read_page(parent)?;
+                    page_state(d, parent, usable)?
+                };
+                self.pager.set_page_n_free(parent, par_nf);
             }
             if auto_vac {
                 let img = self.pager.read_page(parent)?.to_vec();
@@ -2356,6 +2431,8 @@ impl BtShared {
                 self.pager
                     .write_page(new_pgno[i])?
                     .copy_from_slice(&st.bufs[i]);
+                // balance_nonroot (btree.c:9062): apNew[iPg]->nFree = usableSpace - szNew[iPg]
+                self.pager.set_page_n_free(new_pgno[i], new_nfree[i]);
             }
             self.free_page_held(new_pgno[0])?;
         } else {
@@ -2376,6 +2453,8 @@ impl BtShared {
                 self.pager
                     .write_page(new_pgno[i])?
                     .copy_from_slice(&st.bufs[i]);
+                // balance_nonroot (btree.c:9062): apNew[iPg]->nFree = usableSpace - szNew[iPg]
+                self.pager.set_page_n_free(new_pgno[i], new_nfree[i]);
             }
             if auto_vac && leaf_correction == 0 {
                 // Fix the pointer map entries of the right-child of each sibling page.

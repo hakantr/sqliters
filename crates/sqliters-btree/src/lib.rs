@@ -353,6 +353,10 @@ pub struct SharedSlot {
     /// Orders the slots a connection locks together (replaces the `BtShared` address order of
     /// btmutex.c:131-139: every handle locks in ascending `id`, so no wait cycle can form).
     id: u64,
+    /// `BtShared.pSchema` (btreeInt.h:448, btree.c:11586 `sqlite3BtreeSchema`): opaque in-memory
+    /// schema owned by the shared cache while `nRef > 0` and dropped automatically when the last
+    /// connection leaves the sharing list (`removeFromSharingList`, btree.c:3001-3004).
+    shared_schema: std::sync::Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
 }
 
 /// `sqlite3SharedCacheList` (btree.c:85): the process-wide list of `BtShared` objects that
@@ -415,7 +419,33 @@ impl SharedSlot {
             key,
             vfs_name,
             id: NEXT_SLOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            shared_schema: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Accesses or lazily initializes the opaque `BtShared.pSchema` slot (`sqlite3BtreeSchema`,
+    /// btree.c:11586-11596).
+    pub fn with_shared_schema<T, R>(&self, init: impl FnOnce() -> T, f: impl FnOnce(&mut T) -> R) -> R
+    where
+        T: std::any::Any + Send + Sync + 'static,
+    {
+        let mut guard = self
+            .shared_schema
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.get_or_insert_with(|| Box::new(init()));
+        let typed = entry
+            .downcast_mut::<T>()
+            .expect("SharedSlot::shared_schema type mismatch");
+        f(typed)
+    }
+
+    /// Drops the opaque `BtShared.pSchema` slot if present.
+    pub fn clear_shared_schema(&self) {
+        *self
+            .shared_schema
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Monotonic ordering identifier for `btreeLockCarefully` (btmutex.c:105-136).
@@ -1673,6 +1703,7 @@ impl BtShared {
         };
         self.vc_close_all();
         self.init_pages.clear();
+        self.pager.reset_all_page_n_free();
         // `btreeClearHasContent`
         self.has_content = None;
         let rb_res = if let Some((failed_main_write, cleanup)) = vacuum_cleanup.filter(|_| trip_res.is_ok()) {
@@ -1705,6 +1736,7 @@ impl BtShared {
         self.save_all_cursors(None, None)?;
         self.bc_save_parked(None)?;
         self.init_pages.clear();
+        self.pager.reset_all_page_n_free();
         self.pager.rollback_to_subsavepoint(index)?;
         self.pager.initialize_empty_btree_after_savepoint()
     }
@@ -2292,6 +2324,9 @@ impl BtShared {
         };
         let mut pin_trunk: Pgno = 0;
         let res = self.free_page2_body(pgno, &mut have_page, &mut pin_trunk);
+        // freePage2 (btree.c:7029): pPage->isInit = 0
+        self.init_pages.remove(&pgno);
+        self.pager.set_page_n_free(pgno, -1);
         // freepage_out: releasePage(pPage); releasePage(pTrunk);
         if have_page {
             self.unpin(pgno);
@@ -2543,6 +2578,7 @@ impl BtShared {
             let raw = self.pager.write_page(pgno)?;
             page.write(pgno, usable, raw)?;
         }
+        self.pager.set_page_n_free(pgno, -1);
         if self.is_auto_vacuum() {
             self.set_child_ptrmaps_for_parsed(pgno, page)?;
         }
@@ -2562,6 +2598,10 @@ impl BtShared {
         let hdr = if pgno == 1 { 100 } else { 0 };
         let d = self.pager.write_page(pgno)?;
         balance::zero_page(d, hdr, flags, usable, secure);
+        // zeroPage (btree.c:2330): pPage->nFree = usableSize - first
+        let child_ptr = if flags & 0x08 != 0 { 0 } else { 4 };
+        self.pager
+            .set_page_n_free(pgno, (usable - (hdr + 8 + child_ptr)) as i32);
         Ok(())
     }
 
@@ -2805,6 +2845,8 @@ impl BtShared {
         };
         w[hdr + 5..hdr + 7].copy_from_slice(&content_start.to_be_bytes());
         w[hdr + 7] = 0;
+        // zeroPage (btree.c:2330): pPage->nFree = usableSize - first
+        self.pager.set_page_n_free(pgno, (usable_usize - (hdr + 8)) as i32);
         Ok(())
     }
 
@@ -3649,6 +3691,9 @@ impl BtShared {
                 && balance::leaf_needs_balance(raw_mut, 0, usable as usize)?;
             (outcome, needs)
         };
+        if matches!(outcome, RawLeafDeleteOutcome::DeletedInPlace { .. }) {
+            self.pager.set_page_n_free(leaf_pgno, -1);
+        }
         match outcome {
             RawLeafDeleteOutcome::DeletedInPlace { overflow_page, .. } => {
                 self.free_overflow_chain(overflow_page)?;
@@ -3667,8 +3712,8 @@ impl BtShared {
         let secure = self.zero_freed_cells();
         let hdr = if pgno == 1 { 100 } else { 0 };
         let (kind, mut n_cell, mut n_free, off, info, ovfl) = {
+            let (kind, n_cell, n_free) = self.page_state_cached(pgno, usable)?;
             let d = self.pager.read_page(pgno)?;
-            let (kind, n_cell, n_free) = balance::page_state(d, pgno, usable)?;
             if idx >= n_cell || !kind.leaf {
                 return Err(crate::corrupt_bkpt("cell index out of range in delete"));
             }
@@ -3710,6 +3755,7 @@ impl BtShared {
             info.n_size,
             secure,
         )?;
+        self.pager.set_page_n_free(pgno, n_free);
         Ok(n_free as usize * 3 > usable * 2)
     }
 
@@ -5279,6 +5325,7 @@ impl BtShared {
                         cur.i_page != 0
                             && balance::leaf_needs_balance(raw_mut, hdr_off, usable as usize)?
                     };
+                    self.pager.set_page_n_free(cur_pgno, -1);
                     self.dtrace_delete_decision(root_pgno, cur_pgno);
                     if needs_balance {
                         self.balance(&mut cur)?;
@@ -5436,6 +5483,7 @@ impl BtShared {
                         cur.i_page != 0
                             && balance::leaf_needs_balance(raw_mut, hdr_off, usable as usize)?
                     };
+                    self.pager.set_page_n_free(pgno, -1);
                     self.dtrace_delete_decision(root_pgno, pgno);
                     if needs_balance {
                         self.balance(&mut cur)?;
@@ -5575,8 +5623,8 @@ impl BtShared {
 
         // The cell to delete and the child below it.
         let (pkind, mut p_ncell, mut p_nfree, info, cell_ovfl, mut child) = {
+            let (pkind, p_ncell, p_nfree) = self.page_state_cached(page, usable)?;
             let d = self.pager.read_page(page)?;
-            let (pkind, p_ncell, p_nfree) = balance::page_state(d, page, usable)?;
             if pkind.leaf || pkind.int_key || p_ncell <= i_cell_idx {
                 return Err(crate::corrupt_bkpt("interior index cell out of range"));
             }
@@ -5637,13 +5685,11 @@ impl BtShared {
                 info.n_size,
                 secure,
             )?;
+            self.pager.set_page_n_free(page, p_nfree);
         }
 
         // The last cell of the leaf replaces it.
-        let (lkind, mut l_ncell, mut l_nfree) = {
-            let d = self.pager.read_page(leaf)?;
-            balance::page_state(d, leaf, usable)?
-        };
+        let (lkind, mut l_ncell, mut l_nfree) = self.page_state_cached(leaf, usable)?;
         if l_ncell == 0 {
             return Err(crate::corrupt_bkpt(
                 "empty leaf below an interior index cell",
@@ -5696,6 +5742,7 @@ impl BtShared {
                 n_cell_sz,
                 secure,
             )?;
+            self.pager.set_page_n_free(leaf, l_nfree);
         }
         if self.dtrace_persistent() {
             sqliters_types::dtrace!(

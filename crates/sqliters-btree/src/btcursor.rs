@@ -2322,8 +2322,8 @@ impl BtShared {
         let pg = cur.ap[cur.i_page as usize].pgno;
         let hdr = if pg == 1 { 100 } else { 0 };
         let (kind, n_cell, n_free, sz) = {
+            let (kind, n_cell, n_free) = self.page_state_cached(pg, usable)?;
             let d = self.pager.read_page(pg)?;
-            let (kind, n_cell, n_free) = crate::balance::page_state(d, pg, usable)?;
             if n_cell <= i_cell_idx {
                 return Err(corrupt());
             }

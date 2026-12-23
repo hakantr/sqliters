@@ -111,6 +111,9 @@ pub(crate) struct CachedPage {
     /// `PgHdr.flags`.
     pub(crate) flags: u16,
     pub(crate) occupied: bool,
+    /// `MemPage.nFree` (`sqlite3PagerGetExtra(pDbPage)`): cached free bytes on this b-tree page,
+    /// or `-1` when not yet computed by `btreeComputeFreeSpace` (`btree.c:2299`).
+    pub(crate) mem_n_free: i32,
     /// Index of the [`PgIdent`] that currently carries this page number.
     ident: u32,
 }
@@ -800,6 +803,7 @@ impl PageCache {
                     guard: mb::MemGuard::none(),
                     flags: 0,
                     occupied: false,
+                    mem_n_free: -1,
                     ident: s,
                 });
                 self.idents.push(PgIdent::new(s));
@@ -814,6 +818,7 @@ impl PageCache {
         }
         e.pgno = pgno;
         e.occupied = true;
+        e.mem_n_free = -1;
         // pcacheFetchFinishWithInit: `pPgHdr->flags = PGHDR_CLEAN`, nRef = 0, no dirty links.
         e.flags = PGHDR_CLEAN;
         let id = e.ident;
@@ -1450,6 +1455,13 @@ impl PageCache {
     pub(crate) fn clear(&mut self) {
         pctr!(self, "TR|pc|trunc|c={} pgno=0", self.tr_id);
         self.reset_storage();
+    }
+
+    /// Resets `MemPage.nFree` to `-1` on every cached page (`pageReinit` / rollback).
+    pub(crate) fn clear_all_mem_n_free(&mut self) {
+        for e in &mut self.entries {
+            e.mem_n_free = -1;
+        }
     }
 
     /// `sqlite3PcacheTruncate(pCache, pgno)`: "drop every cache entry whose page number is
