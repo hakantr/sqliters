@@ -999,6 +999,14 @@ macro_rules! host_common {
         fn journal_mode_name(&mut self, i_db: usize) -> &'static str {
             self.btree(i_db).map_or("delete", |bt| bt.pager().journal_mode().as_str())
         }
+
+        fn enter_no_vtab_exec(&mut self) {
+            self.dbs().n_no_vtab_exec += 1;
+        }
+
+        fn leave_no_vtab_exec(&mut self) {
+            self.dbs().n_no_vtab_exec = self.dbs().n_no_vtab_exec.saturating_sub(1);
+        }
     };
 }
 
@@ -1043,6 +1051,9 @@ impl VdbeHost for MachineHost<'_> {
 
     fn query_only(&self) -> bool {
         self.inner.db_set.c_query_only()
+    }
+    fn no_vtab_exec(&self) -> bool {
+        self.inner.db_set.n_no_vtab_exec > 0
     }
     fn binary_sorter_worker_threads(&mut self) -> i32 {
         self.dbs().worker_threads_limit
@@ -2053,6 +2064,9 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn query_only(&self) -> bool {
         self.ctx.inner.db_set.c_query_only()
+    }
+    fn no_vtab_exec(&self) -> bool {
+        self.ctx.inner.db_set.n_no_vtab_exec > 0
     }
     fn corrupt_rdonly(&self) -> bool {
         self.ctx.inner.db_set.corrupt_rdonly()

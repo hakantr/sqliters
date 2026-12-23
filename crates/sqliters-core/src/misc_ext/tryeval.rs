@@ -18,6 +18,7 @@ pub fn register_tryeval(db: &Connection) -> Result<()> {
         depth.store(prior + 1, Relaxed);
         let res = (|| {
         let mut b_fail = false;
+        let mut prep_flags = 0u32;
         let Some(sql) = sql.as_mut() else { return Ok(RuntimeValue::null()) };
         for a in args {
             if matches!(a.value, Value::Null) {
@@ -28,7 +29,11 @@ pub fn register_tryeval(db: &Connection) -> Result<()> {
                 b_fail = true;
                 continue;
             }
-            match sql.run_one(&z_sql) {
+            if z_sql == "NOVTAB" {
+                prep_flags |= crate::SQLITE_PREPARE_NO_VTAB;
+                continue;
+            }
+            match sql.run_one_flags(&z_sql, prep_flags) {
                 Ok(q) => {
                     let first = q.rows.iter().find_map(|row| row.get(0).filter(|v| !matches!(v, Value::Null)));
                     if let Some(v) = first {

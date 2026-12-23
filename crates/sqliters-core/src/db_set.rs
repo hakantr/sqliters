@@ -618,6 +618,9 @@ pub struct DatabaseSet {
     /// The boolean `db->flags` pragmas that only C's code generator reads (see
     /// [`DatabaseSet::c_flag`]): bits whose value differs from C's default.
     c_flags_toggled: u64,
+    /// `db->nNoVtabExec`: number of nested `Vdbe::exec` calls running a
+    /// `SQLITE_PREPARE_NO_VTAB` statement (sqliteInt.h:1771, vdbeapi.c:941; trunk f600b79).
+    pub(crate) n_no_vtab_exec: usize,
     /// `PRAGMA case_sensitive_like` (`sqlite3RegisterLikeFunctions`)
     c_case_sensitive_like: bool,
     c_prepare_unloaded: bool,
@@ -805,6 +808,7 @@ impl DatabaseSet {
             c_limits: SQLITE_LIMIT_DEFAULTS,
             cell_size_check: false,
             c_flags_toggled: 0,
+            n_no_vtab_exec: 0,
             c_case_sensitive_like: false,
             c_prepare_unloaded: false,
             c_cookie_ahead: None,

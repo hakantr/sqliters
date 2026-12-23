@@ -1428,6 +1428,7 @@ pub(crate) fn nested_prepare_key(
     let mut h = KeyHasher(0);
     schema_generation.hash(&mut h);
     module_prep_flags().hash(&mut h);
+    prep_flags().hash(&mut h);
     ds.c_expire_seq().hash(&mut h);
     functions.function_generation().hash(&mut h);
     functions.test_internal_functions.hash(&mut h);

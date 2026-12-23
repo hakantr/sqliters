@@ -575,6 +575,12 @@ pub trait ScopedScalarSql {
         self.run_statement(sql, false)
     }
 
+    /// [`Self::run_one`] with `sqlite3_prepare_v3()` `prep_flags`.
+    fn run_one_flags(&mut self, sql: &str, prep_flags: u32) -> Result<ScopedQuery> {
+        let _ = prep_flags;
+        self.run_statement(sql, false)
+    }
+
     /// `sqlite3_prepare()`/`_v2()`/`_v3()` on the connection (`flags`: `SQLITE_PREPARE_*`); the
     /// statement outlives the callback and is stepped and finalized like any other.
     fn prepare_stmt(&mut self, _sql: &str, _mode: PrepareMode, _flags: u32) -> Result<Statement> {
@@ -756,10 +762,26 @@ impl ScopedScalarSession<'_> {
     /// Prepare the first statement of `sql`, step it (to its end, or once with `first_only`) and
     /// finalize it. `readonly_only`: a statement that is not read-only is prepared, not run.
     fn run_statement_limit(&mut self, sql: &str, readonly_only: bool, first_only: bool) -> Result<ScopedQuery> {
+        self.run_statement_limit_flags(sql, readonly_only, first_only, 0)
+    }
+
+    fn run_statement_limit_flags(
+        &mut self,
+        sql: &str,
+        readonly_only: bool,
+        first_only: bool,
+        prep_flags: u32,
+    ) -> Result<ScopedQuery> {
         let parsed = parse_one_for_prepare(sql).map(|(parsed, _)| parsed);
         let inner = &mut *self.inner;
         inner.ensure_usable()?;
-        let mut stmt = match Statement::prepare_in_session(self.shared, inner, sql, PrepareMode::V2) {
+        let mut stmt = match Statement::prepare_in_session_flags(
+            self.shared,
+            inner,
+            sql,
+            PrepareMode::V2,
+            prep_flags as u8,
+        ) {
             Ok(stmt) => stmt,
             // (the error of the prepare carries its `pzTail`: where C's parser stopped)
             Err(e) => return Err(e),
@@ -899,6 +921,10 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
 
     fn run_statement(&mut self, sql: &str, readonly_only: bool) -> Result<ScopedQuery> {
         self.run_statement_limit(sql, readonly_only, false)
+    }
+
+    fn run_one_flags(&mut self, sql: &str, prep_flags: u32) -> Result<ScopedQuery> {
+        self.run_statement_limit_flags(sql, false, false, prep_flags)
     }
 
     fn execute_one(

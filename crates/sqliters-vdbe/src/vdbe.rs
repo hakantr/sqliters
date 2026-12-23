@@ -505,6 +505,14 @@ pub trait VdbeHost {
     fn corrupt_rdonly(&self) -> bool {
         false
     }
+    /// `db->nNoVtabExec++` (vdbeapi.c:941; trunk f600b79)
+    fn enter_no_vtab_exec(&mut self) {}
+    /// `db->nNoVtabExec--` (vdbeapi.c:945; trunk f600b79)
+    fn leave_no_vtab_exec(&mut self) {}
+    /// `db->nNoVtabExec > 0` (vdbe.c:8656, 8732; trunk f600b79)
+    fn no_vtab_exec(&self) -> bool {
+        false
+    }
     // --- `OP_AutoCommit`, `OP_Savepoint`: the transaction state of the connection ---
     /// `db->autoCommit`
     fn auto_commit(&self) -> bool {
@@ -3938,7 +3946,16 @@ impl Vdbe {
         } else {
             u64::MAX
         };
+        // vdbeapi.c:939-945 (trunk f600b79): track active SQLITE_PREPARE_NO_VTAB execution.
+        const SQLITE_PREPARE_NO_VTAB: u8 = 0x04;
+        let no_vtab = (self.prog.prep_flags & SQLITE_PREPARE_NO_VTAB) != 0;
+        if no_vtab {
+            host.enter_no_vtab_exec();
+        }
         let mut r = self.exec_inner(host);
+        if no_vtab {
+            host.leave_no_vtab_exec();
+        }
         // no_mem: "sqlite3OomFault(db); sqlite3VdbeError(p, "out of memory"); rc = SQLITE_NOMEM_BKPT;"
         // (vdbe.c:9716; also `sqlite3_result_error_nomem`, vdbeapi.c:736: every NOMEM of the
         // statement's own allocations)
@@ -6654,6 +6671,13 @@ impl Vdbe {
                 }
 
                 OP_VOpen => {
+                    // vdbe.c:8732 (trunk f600b79)
+                    if host.no_vtab_exec() {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            "unsafe use of a virtual table",
+                        ));
+                    }
                     let P4::Vtab(vt) = &op.p4 else {
                         return Err(internal("OP_VOpen without P4_VTAB"));
                     };
@@ -6817,6 +6841,13 @@ impl Vdbe {
                 }
 
                 OP_VBegin => {
+                    // vdbe.c:8656 (trunk f600b79)
+                    if host.no_vtab_exec() {
+                        return Err(SqliteError::new(
+                            ErrorCode::Error,
+                            "unsafe use of a virtual table",
+                        ));
+                    }
                     // rc = sqlite3VtabBegin(db, pVTab); sqlite3VtabImportErrmsg(p, pVTab->pVtab)
                     // (sqlite3VtabBegin(db, 0) - CREATE VIRTUAL TABLE - is SQLITE_OK unless a
                     // module's xSync runs, which no statement of this connection can do here)
