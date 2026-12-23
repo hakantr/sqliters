@@ -8739,6 +8739,9 @@ pub struct Statement {
     /// The `Vdbe` of the statement while it is not running: kept between executions
     /// (`sqlite3_reset` + `sqlite3_step` run the same `Vdbe` again, `sqlite3VdbeRewind`).
     c_machine_vm: Option<Box<sqliters_vdbe::vdbe::Vdbe>>,
+    /// Budget share for the compiled `Program` bytecode (`aOp[]`, `sqlite3VdbeCreate`,
+    /// vdbeaux.c:66); returned on drop.
+    _program_mem_guard: sqliters_types::membudget::MemGuard,
     /// `Vdbe.aCounter` preserved across generated write executions (`VM_STEP`, `REPREPARE`, `SORT`, ...).
     write_vm_counters: [u32; 9],
     /// Test oracle of the machine ([`Statement::set_c_program`]): the program C generated for
@@ -11222,6 +11225,27 @@ impl Statement {
             Self::apply_c_write(&mut artifacts, prog);
         }
 
+        // vdbeaux.c:66 (`sqlite3VdbeCreate`) & prepare.c:892 (`sqlite3VdbeMakeReady`):
+        // charge the real Program (`aOp[]`) and Vdbe (`aMem[]`/`apCsr[]`/`aVar[]`/`rt[]`)
+        // buffers to the process memory budget so OOM / faultsim during prepare returns
+        // SQLITE_NOMEM cleanly. Done before registering the handle so OOM leaves no handle.
+        let program_mem_guard = if let Some(prog) =
+            c_explain.as_ref().or(c_machine.as_ref()).or(c_write.as_ref())
+        {
+            sqliters_types::membudget::charge(
+                prog.memory_used().max(1),
+                sqliters_types::membudget::Kind::Heap,
+            )
+            .map_err(|_| SqliteError::new(ErrorCode::NoMem, "out of memory"))?
+        } else {
+            sqliters_types::membudget::MemGuard::none()
+        };
+        let c_machine_vm = if let Some(prog) = c_machine.as_ref().or(c_explain.as_ref()) {
+            Some(Box::new(sqliters_vdbe::vdbe::Vdbe::try_new(Arc::clone(prog))?))
+        } else {
+            None
+        };
+
         let hid = inner.register_handle(HandleKind::Statement);
         apply_select_schema_use(&mut artifacts, select_schema_use.as_ref());
         let preserve_prepared_column_names =
@@ -11255,7 +11279,8 @@ impl Statement {
             c_explain,
             c_have_eqp_ops: false,
             c_machine,
-            c_machine_vm: None,
+            c_machine_vm,
+            _program_mem_guard: program_mem_guard,
             write_vm_counters: [0; 9],
             c_machine_write: c_write,
             c_write_schema_retries: 0,

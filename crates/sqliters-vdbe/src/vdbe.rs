@@ -1146,6 +1146,9 @@ struct VdbeFrame {
 pub struct Vdbe {
     /// The program (`aOp`)
     pub prog: Arc<Program>,
+    /// Budget share for the `Vdbe` runtime containers (`aMem`, `apCsr`, `aVar`, `rt`,
+    /// `sqlite3VdbeMakeReady`, vdbeaux.c:2257); returned on drop.
+    _mem_guard: sqliters_types::membudget::MemGuard,
     /// `pBt->pTmpSpace` / `pBt->nPreformatSize` after `OP_RowCell`
     /// (`sqlite3BtreeTransferRow`): the payload of the source cell, which the next
     /// `OP_Insert` / `OP_IdxInsert` with `OPFLAG_PREFORMAT` inserts.
@@ -3202,6 +3205,31 @@ impl Vdbe {
 
     /// `sqlite3VdbeMakeReady` (the run-time allocation) + `sqlite3VdbeRewind`.
     pub fn new(prog: Arc<Program>) -> Vdbe {
+        Self::new_with_guard(prog, sqliters_types::membudget::MemGuard::none())
+    }
+
+    /// Fallible `sqlite3VdbeMakeReady` (`vdbeaux.c:2257`): charges the real runtime buffers
+    /// (`Vdbe` + `aMem[]` + `apCsr[]` + `aVar[]` + `rt[]`) to the process memory budget and
+    /// returns `SQLITE_NOMEM` on budget exhaustion or fault injection.
+    pub fn try_new(prog: Arc<Program>) -> Result<Vdbe> {
+        let n_mem = prog.n_mem.max(1) as usize;
+        let n_cursor = prog.n_cursor.max(0) as usize;
+        let n_var = prog.n_var.max(0) as usize;
+        let n_op = prog.a_op.len();
+        let bytes = std::mem::size_of::<Self>()
+            + (n_mem + 1) * std::mem::size_of::<Mem>()
+            + n_cursor * std::mem::size_of::<Option<Box<VdbeCursor>>>()
+            + n_var * std::mem::size_of::<Mem>()
+            + n_op * std::mem::size_of::<OpRt>();
+        let guard = sqliters_types::membudget::charge(
+            bytes.max(1),
+            sqliters_types::membudget::Kind::Heap,
+        )
+        .map_err(|_| SqliteError::new(ErrorCode::NoMem, "out of memory"))?;
+        Ok(Self::new_with_guard(prog, guard))
+    }
+
+    fn new_with_guard(prog: Arc<Program>, _mem_guard: sqliters_types::membudget::MemGuard) -> Vdbe {
         let n_mem = prog.n_mem.max(1) as usize;
         let n_cursor = prog.n_cursor.max(0) as usize;
         let n_var = prog.n_var.max(0) as usize;
@@ -3212,6 +3240,7 @@ impl Vdbe {
         let sort_callback_error = None;
         Vdbe {
             prog,
+            _mem_guard,
             preformat_cell: Vec::new(),
             a_mem: vec![Mem { flags: MEM_UNDEFINED, enc: 1, ..Mem::default() }; n_mem + 1],
             ap_csr: (0..n_cursor).map(|_| None).collect(),
