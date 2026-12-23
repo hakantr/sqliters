@@ -1454,6 +1454,21 @@ impl VfsFile for HarnessVfsFile {
     }
 
     fn notify_commit_phase_two(&self) -> sqliters_types::Result<()> {
+        // test_vfs.c:558 (e43167d): SQLITE_FCNTL_COMMIT_PHASETWO -> "COMMIT_PHASETWO"
+        if let Some(script) = &self.script {
+            let name = self
+                .pragma_path
+                .as_deref()
+                .map(Path::to_string_lossy)
+                .unwrap_or_default();
+            if TestVfsEvent::FileControl
+                .call(script, &[&name, "COMMIT_PHASETWO"])?
+                .as_deref()
+                == Some("SQLITE_OMIT")
+            {
+                return Ok(());
+            }
+        }
         self.inner.notify_commit_phase_two()
     }
 
