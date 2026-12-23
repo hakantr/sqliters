@@ -7707,6 +7707,16 @@ impl Connection {
         Ok(inner.db_set.defensive())
     }
 
+    /// `SQLITE_DBCONFIG_MAINDBNAME` (`main.c:977-982`): renames the primary (`main`) database
+    /// schema (`aDb[0].zDbSName`). `"main"` remains accepted as a fallback alias (`build.c:1042`).
+    pub fn db_config_maindbname(&self, name: &str) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.db_set.set_main_db_name(name.to_owned());
+        Ok(())
+    }
+
     /// Queries (`enabled == None`) or updates (`enabled == Some(b)`) `SQLITE_DBCONFIG_DEFENSIVE`,
     /// returning the current/updated state.
     pub fn db_config_defensive(&self, enabled: Option<bool>) -> bool {
