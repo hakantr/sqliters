@@ -21,7 +21,7 @@ fn compile_options_are_reusable_and_share_the_scalar_diagnostic_profile() {
         // the `geopoly` / `carray` features)
         assert_eq!(
             first.len(),
-            42 + usize::from(cfg!(feature = "dbpage-vtab"))
+            43 + usize::from(cfg!(feature = "dbpage-vtab"))
                 + usize::from(cfg!(feature = "geopoly"))
                 + usize::from(cfg!(feature = "carray"))
         );
