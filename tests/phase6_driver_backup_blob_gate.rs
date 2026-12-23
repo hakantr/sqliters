@@ -332,8 +332,8 @@ finish_test
 
     assert_eq!(
         active_suites.len(),
-        131,
-        "expected 131 active manifest suites"
+        134,
+        "expected 134 active manifest suites"
     );
     assert_eq!(
         ignored_suites.len(),
@@ -486,7 +486,7 @@ fn phase6_gate_2_multiprocess_testfixture_and_promoted_tcl_suites() {
         (
             "tempdb2",
             include_str!("../sqlite/test/tempdb2.test"),
-            7usize,
+            12usize,
         ),
         (
             "trigger6",
@@ -503,8 +503,8 @@ fn phase6_gate_2_multiprocess_testfixture_and_promoted_tcl_suites() {
             include_str!("../sqlite/test/window6.test"),
             74usize,
         ),
-        ("view", include_str!("../sqlite/test/view.test"), 122usize),
-        ("walbig", include_str!("../sqlite/test/walbig.test"), 1usize),
+        ("view", include_str!("../sqlite/test/view.test"), 128usize),
+        ("walbig", include_str!("../sqlite/test/walbig.test"), 4usize),
         (
             "walslow",
             include_str!("../sqlite/test/walslow.test"),

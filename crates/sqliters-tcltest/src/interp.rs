@@ -4055,12 +4055,14 @@ impl<'scope> TclInterp<'scope> {
         let mut nocase = false;
         let mut inline = false;
         let mut all = false;
+        let mut line_mode = false;
         let mut i = 0;
         while i < args.len() && args[i].starts_with('-') {
             match args[i].as_str() {
                 "-nocase" => nocase = true,
                 "-inline" => inline = true,
                 "-all" => all = true,
+                "-line" => line_mode = true,
                 "-start" => {
                     i += 1;
                 }
@@ -4069,7 +4071,7 @@ impl<'scope> TclInterp<'scope> {
                     break;
                 }
                 // Tcl 8.6 switches this subset does not implement: left as before.
-                "-about" | "-indices" | "-expanded" | "-line" | "-linestop" | "-lineanchor" => break,
+                "-about" | "-indices" | "-expanded" | "-linestop" | "-lineanchor" => break,
                 // trunk 72832aa: tester.tcl now calls `regexp -- $re $result` because a pattern
                 // that begins with "-" is a switch to Tcl, which rejects an unknown one.
                 other => {
@@ -4087,10 +4089,17 @@ impl<'scope> TclInterp<'scope> {
         let txt = &args[i + 1];
         let match_vars = &args[i + 2..];
         let re = Regex::compile(pat, nocase).map_err(TclControl::Error)?;
-        let chars: Vec<char> = txt.chars().collect();
+
+        let matched: Option<(&str, crate::regex::Captures)> = if line_mode {
+            txt.split('\n')
+                .find_map(|line| re.find_captures(line).map(|caps| (line, caps)))
+        } else {
+            re.find_captures(txt).map(|caps| (txt.as_str(), caps))
+        };
 
         if inline {
-            if let Some(caps) = re.find_captures(txt) {
+            if let Some((src, caps)) = matched {
+                let chars: Vec<char> = src.chars().collect();
                 let mut out = Vec::new();
                 for grp in caps.groups {
                     if let Some((s, e)) = grp {
@@ -4104,7 +4113,8 @@ impl<'scope> TclInterp<'scope> {
             return Ok(String::new());
         }
 
-        if let Some(caps) = re.find_captures(txt) {
+        if let Some((src, caps)) = matched {
+            let chars: Vec<char> = src.chars().collect();
             for (vi, vname) in match_vars.iter().enumerate() {
                 let sub = caps
                     .groups
@@ -4117,7 +4127,11 @@ impl<'scope> TclInterp<'scope> {
                     .map_err(TclControl::Error)?;
             }
             if all {
-                let (_, cnt) = re.replace(txt, "", true);
+                let cnt: usize = if line_mode {
+                    txt.split('\n').map(|line| re.replace(line, "", true).1).sum()
+                } else {
+                    re.replace(txt, "", true).1
+                };
                 return Ok(cnt.max(1).to_string());
             }
             Ok("1".to_string())
@@ -4874,22 +4888,31 @@ impl<'scope> TclInterp<'scope> {
             } else {
                 (dir.clone(), pat.as_str(), None)
             };
-            if let Ok(entries) = fs::read_dir(&search_dir) {
-                for entry in entries.flatten() {
-                    let fname = entry.file_name().to_string_lossy().into_owned();
-                    if fname.starts_with('.') && !file_pat.starts_with('.') {
-                        continue;
-                    }
-                    if glob_match(file_pat, &fname, false) {
-                        if tails {
-                            matches.push(fname);
-                        } else if let Some(pfx) = prefix {
-                            matches.push(format!("{pfx}{fname}"));
-                        } else {
-                            matches.push(fname);
+            match fs::read_dir(&search_dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let fname = entry.file_name().to_string_lossy().into_owned();
+                        if fname.starts_with('.') && !file_pat.starts_with('.') {
+                            continue;
+                        }
+                        if glob_match(file_pat, &fname, false) {
+                            if tails {
+                                matches.push(fname);
+                            } else if let Some(pfx) = prefix {
+                                matches.push(format!("{pfx}{fname}"));
+                            } else {
+                                matches.push(fname);
+                            }
                         }
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(TclControl::Error(format!(
+                        "couldn't read directory \"{}\": permission denied",
+                        search_dir.display()
+                    )));
+                }
+                Err(_) => {}
             }
         }
         matches.sort();
@@ -5349,6 +5372,9 @@ impl<'scope> TclInterp<'scope> {
         };
         if nonewline && s.ends_with('\n') {
             s.pop();
+        }
+        if is_binary {
+            self.last_result_is_bytearray = true;
         }
         Ok(s)
     }

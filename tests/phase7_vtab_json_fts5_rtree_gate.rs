@@ -549,7 +549,7 @@ fn phase7_gate_1_capability_crate_dag_and_manifest_audit() {
         ]),
         "all 3 C SQLite test roots must be registered in sqlite_test_manifest.json"
     );
-    assert_eq!(active_ids.len(), 131, "expected 131 active manifest suites");
+    assert_eq!(active_ids.len(), 134, "expected 134 active manifest suites");
     assert_eq!(
         ignored_ids.len(),
         212,

@@ -1786,23 +1786,27 @@ fn integrity_check_distinguishes_blob_defaults_from_stored_values() {
     fs::create_dir(&dir).unwrap();
     let dir = FixtureDir(dir);
 
+    // Trunk C (ef3e33c + baa479b): DEFAULT BLOB values cast to text/numeric use the
+    // database encoding (UTF-16be) just like stored BLOB values, and ALTER TABLE ADD COLUMN
+    // with CHECK scans existing rows unless PRAGMA ignore_check_constraints=ON.
+    // In UTF-16be, x'0032' is "2" (truthy -> ok), while x'32' is non-numeric (falsy -> CHECK fail).
     for (name, create, default, invalid) in [
         (
             "rowid",
             "CREATE TABLE t(id INTEGER PRIMARY KEY, g AS (id+1) VIRTUAL)",
-            "32",
+            "0032",
             false,
         ),
         (
             "without-rowid",
             "CREATE TABLE t(g AS (id+1) VIRTUAL, id INTEGER PRIMARY KEY) WITHOUT ROWID",
-            "32",
+            "0032",
             false,
         ),
         (
             "invalid-default",
             "CREATE TABLE t(id INTEGER PRIMARY KEY)",
-            "0032",
+            "32",
             true,
         ),
     ] {
@@ -1843,9 +1847,7 @@ fn integrity_check_distinguishes_blob_defaults_from_stored_values() {
         };
         check();
         if invalid {
-            // New INSERT evaluates the literal under the DB encoding and stores the BLOB.
-            conn.execute("INSERT INTO t(id) VALUES(2)").unwrap();
-        } else {
+            // New INSERT evaluates the literal under the DB encoding and fails CHECK(v).
             let err = conn.execute("INSERT INTO t(id) VALUES(2)").unwrap_err();
             assert_eq!(
                 err.extended_code,
@@ -1853,6 +1855,8 @@ fn integrity_check_distinguishes_blob_defaults_from_stored_values() {
             );
             conn.execute("INSERT INTO t(id,v) VALUES(2,x'0032')")
                 .unwrap();
+        } else {
+            conn.execute("INSERT INTO t(id) VALUES(2)").unwrap();
         }
 
         let rows = conn

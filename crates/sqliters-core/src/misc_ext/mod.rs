@@ -29,6 +29,10 @@ pub mod dbdata;
 pub mod recover;
 #[cfg(feature = "ext-expert")]
 pub mod expert;
+#[cfg(feature = "ext-zipfile")]
+pub(crate) mod deflate;
+#[cfg(feature = "ext-zipfile")]
+pub mod zipfile;
 #[cfg(feature = "ext-unionvtab")]
 pub mod unionvtab;
 #[cfg(feature = "ext-cksumvfs")]

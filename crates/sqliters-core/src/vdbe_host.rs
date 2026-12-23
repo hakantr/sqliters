@@ -2103,6 +2103,8 @@ impl VdbeHost for WriteHost<'_, '_> {
             "geopoly" => i_col == 0,
             // rtreeColumn (rtree.c:1812, C f1196b5): "if( sqlite3_vtab_nochange(ctx) ) return"
             "rtree" | "rtree_i32" => i_col == 0,
+            // zipfileColumn (zipfile.c:1104-1110): sz (3) and rawdata (4) skip on nochange
+            "zipfile" => i_col == 3 || i_col == 4,
             _ => false,
         }
     }
