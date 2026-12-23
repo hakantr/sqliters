@@ -257,6 +257,13 @@ Değişen satır sayısıyla `src/` dosyaları:
     - performans; gözlenebilir sonuç aynı, C satırlarıyla gösterildi: e29d448, 26f2c75, b9f1efe, f95832f, ff8c3cc, 38e34e9, 72f5e7b, d0f9199, e524460;
     - yalnız test ya da derleme: 86b64a7, 6b4ea0a, 994d594.
   - **Doğrulama:** koord-r58 (1463 dosya) d30 ile aynı.
+- [x] **F2.19 Trunk `27b37bc5` → `d277650d` (5 commit, 2026-12-23 08:58 - 18:17 UTC, d33 öncesi).**
+  - `8fb239e` WASM `/fiddle` uygulamasının Emscripten'den düz clang'e ilk portu (`ext/wasm/*`, `src/shell.c.in` `#ifdef SQLITE_SHELL_FIDDLE` muhafazaları): **geçerli değil** (yalnız WASM fiddle hedefi).
+  - `90919d6` Fiddle `.safe` kipinde OPFS için otomatik salt-okunur uygulamama (`src/shell.c.in` `#ifndef SQLITE_SHELL_FIDDLE`): **geçerli değil** (yerel CLI'da davranış değişmedi).
+  - `bc0ada2` Fiddle başlangıç iletisinden eski FIXME'nin kaldırılması (`ext/wasm/fiddle/fiddle-worker.js`): **geçerli değil** (yalnız JS).
+  - `4c7e445` Merge commit (`27b37bc` + `bc0ada2`): **geçerli değil** (birleştirme).
+  - `d277650` `exprSandbox` (`src/expr.c:1268-1270`, `SQLITE_ENABLE_SANDBOX_FUNCTION`) içinde `sqlite3ExprCompare` çağrısının `sqlite3ExprIsConstant` ve `sqlite3ExprIsConstantOrFunction` denetimlerinden sonraya alınması + `test/sandbox1.sql` testcase 180/181 + `SQLITE_SOURCE_ID` (`2026-12-23 18:17:37 5a675c7f...`): **port edilecek (Tur 13)** (`SQLITE_SOURCE_ID`/`FTS5_SOURCE_ID` güncellemesi ve seçmeli `sandbox-function` Cargo feature'ı ile `exprSandbox` portu).
+- [x] **F2.18 Trunk `01d2ef3c` → `27b37bc5` (152 commit, 2026-12-09 21:06 - 2026-12-23 08:58 UTC, d32 öncesi).** İlk 6 commit R99 (`28836e0`, `9e8562ff`), kalan 146 commit Koordinatör Tur 1–4 paketlerinde (`4e4c98bb`, `15a184e1`, `d36e4a2a`, `26acbabb`; tam tablo `docs/devir/yetenek.md` Tur 10–13) port edildi ve `d32` tam denetimiyle doğrulandı.
 - [x] **F2.17 Trunk `e524460b` → `01d2ef3c` (15 commit, 2026-12-08 18:15 - 2026-12-09 21:06 UTC, d31 öncesi).** Referans 2026-12-10'da `sqliters-ref`'te kuruldu, ana ağaç aynı gün geçti. Tablo ve port `trunk-denetim` R64'te (`docs/devir/trunk-denetim.md` Tur 2). Öne çıkanlar: bağlama sonrası yeniden hazırlama (e82aba8, ca41026; reprepare.test 42 → 56), regexp niceleyici (cde531c; regexp2 81 → 92), round() hızlı yolu (60a897a), os_unix kilit yarışı (cb28ed8), index.test 120 → 302; C tabanında faultsim toplamları değişti.
   - Tamam (R64, birleştirme `0fc4c3a9`, k8): tablo `docs/devir/trunk-denetim.md` Tur 2; reprepare 56/56, regexp2 92/92, func 15033/15033, index 302/302 C ile eşit.
 - [ ] **F2.16 İlk trunk geçişinin (3.54.1 → `5af112c8`) commit commit denetimi (Y-64).** Tablo `docs/devir/trunk-denetim.md`; birimler birinci ebeveyn değişiklikleri.

@@ -7,13 +7,14 @@ Bu belge, sqliters'ın 1:1 karşılaştırıldığı C SQLite referansının ner
 | Alan | Değer |
 |---|---|
 | Hat | SQLite trunk (`github.com/sqlite/sqlite`, `master` dalı; Fossil deposunun aynası) |
-| Git commit | `27b37bc52ecc262e032936c5eb5971df212b84cd` |
-| Fossil check-in | `cd9619ac7cdd5400b99998df38fb42a110eacd5603b60474df07273ab2504bfe` |
-| Sürüm | `3.56.0` (trunk, 2026-12-23 08:58:10 UTC; VERSION 40ef503'te 3.56'ya çıktı) |
+| Git commit | `d277650deb2b3b29f8d8cfdce2469a29a240849e` |
+| Fossil check-in | `5a675c7f9f4d5303b185de1b5bf436689b09e0b81a858b91eecda21d459ab8f8` |
+| Sürüm | `3.56.0` (trunk, 2026-12-23 18:17:37 UTC; VERSION 40ef503'te 3.56'ya çıktı) |
 | Kaynak ağacı | `sqlite/` (git'e dahil değil; `.gitignore`) |
 | Kayıt | `target/sqlite-ref/REFERENCE.txt` |
 
 Referans geçmişi:
+- 2026-12-23 (d33 öncesi): `27b37bc5` → `d277650d` (2026-12-23 18:17:37 UTC); 5 commit (tablo: `docs/YOL_HARITASI.md` F2.19; `d277650` `exprSandbox` sabit denetimi sırası + `test/sandbox1.sql` testcase 180/181, kalan 4 commit WASM `/fiddle` `SQLITE_SHELL_FIDDLE` derleme dalı). C ikilileri `sqliters-ref`'te derlenip ana ağaca kopyalandı; eski ikililer `target/sqlite-ref-27b37bc5/`. `PRAGMA compile_options` değişmedi (`compile_options-SAME`). Yeni C tabanı `sqliters-ref`'te koşuluyor.
 - 2026-12-23 (d32 öncesi): `01d2ef3c` → `27b37bc5` (2026-12-23 08:58:10 UTC); 152 commit (ilk 6'sı R99 `28836e0`, kalan 146'sı Koordinatör Tur 1–4 paketlerinde: `docs/devir/yetenek.md` Tur 10–13). C ikilileri ve C tabanı `sqliters-ref`'te derlenip ana ağaca kopyalandı; eski ikililer `target/sqlite-ref-01d2ef3c/`, eski C tabanı `target/c-ref-runs/taban-c-01d2ef3c*` ve `c-sql-01d2ef3c*`. `PRAGMA compile_options` listesine `MAX_RECURSION=1000` eklendi (`0fe0bc3`). C Tcl tabanı 1544 → 1554 dosya (+10 yeni dosya: `fts5corruptD`, `autoindex6`, `mxhash`, `vtabrecurse`, `rsync1..6`), CLI `.sql` tabanı 31 dosya (`btree01.sql`, `json01.sql`, `misc006.sql`, `misc007.sql` dahil).
 - 2026-12-10 (d31 öncesi): `e524460b` → `01d2ef3c` (2026-12-09 21:06 UTC); 15 commit. Tablo: `docs/YOL_HARITASI.md` F2.17 (port `trunk-denetim` tur 2'de). C ikilileri `sqliters-ref`'te (`sqlite/` orada C deposunun ayrı worktree'si) derlenip ana ağaca kopyalandı (`target/koord/ref31.sh`, `ref31-main.sh`); ana ağacın `sqlite/bld*`'si de yeniden derlendi. Eski ikililer ve test ara ürünleri `target/sqlite-ref-e524460b/`, eski C tabanı `target/c-ref-runs/taban-c-e524460b*` ve `c-sql-e524460b*`. testfixture'ın `compile_options` listesi değişmedi. C tabanında 28 dosyanın sayısı değişti: değişen test dosyaları (index 120 → 302, reprepare 42 → 56, regexp2 81 → 92, func 15030 → 15033), tkt-9f2eb3abac 220 → 222 ve faultsim toplamları (fts5fault*, fts3fault*, fts4merge2, rtree3, crash); CLI tabanı aynı.
 - 2026-12-09 (d30 öncesi): `2da5f515` → `e524460b` (2026-12-08 20:10 UTC); 18 commit. Tablo: `docs/YOL_HARITASI.md` F2.15. Ajanlar eski referansı kullanırken ana ağaç değişmesin diye yeni referans önce ayrı worktree'lerde kuruldu: `/home/hakan/github/sqliters-ref` (dal `ref-e524460`, `sqlite/` C deposunun ayrı bir worktree'si; `tools/c-ref` ROOT'u yerel olarak çevrili). d30 orada koşuldu. `sqlite/test`'i kullanan ajan kalmayınca ana ağacın `sqlite/`'i `e524460b`'ye geçirildi, yeni ikililer kopyalandı. Eski ikililer ve test ara ürünleri `target/sqlite-ref-2da5f515/`, eski C tabanı `target/c-ref-runs/taban-c-2da5f515*` ve `c-sql-2da5f515*`. testfixture'ın `compile_options` listesi değişmedi.
