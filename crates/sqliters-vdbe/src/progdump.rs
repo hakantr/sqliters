@@ -349,6 +349,8 @@ fn op_text(o: &VdbeOp, sub_index: &mut dyn FnMut(&Arc<SubProgram>) -> usize) -> 
             g.reg_return
         )),
         P4::Vtab(_) => s.push('V'),
+        #[cfg(feature = "cursor-hints")]
+        P4::Expr(_) => s.push('E'),
     }
     s
 }

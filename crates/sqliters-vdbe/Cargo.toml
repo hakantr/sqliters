@@ -11,6 +11,8 @@ workspace = true
 
 [features]
 test-diagnostics = []
+# SQLITE_ENABLE_CURSOR_HINTS (P4::Expr + OP_CursorHint, off by default)
+cursor-hints = ["sqliters-types/cursor-hints"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

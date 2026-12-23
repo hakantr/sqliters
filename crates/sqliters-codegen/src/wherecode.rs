@@ -8,6 +8,8 @@
 //! virtual table is reported as unsupported before the planner runs).
 
 use sqliters_vdbe::opcodes::*;
+#[cfg(feature = "cursor-hints")]
+use sqliters_vdbe::vdbeaux::CursorHintExpr;
 use sqliters_vdbe::vdbeaux::P4;
 
 use crate::build::*;
@@ -1060,6 +1062,232 @@ fn find_no_match_continuation(p: &mut Parse, w: &mut WhereInfo, i_level: usize) 
 /// `SQLITE_STMTSTATUS_FULLSCAN_STEP`
 const SQLITE_STMTSTATUS_FULLSCAN_STEP: u8 = 1;
 
+/// `codeCursorHintCheckExpr(pWalker, pExpr)` (`sqlite/src/wherecode.c:1070-1080`): verify that
+/// `TK_COLUMN` nodes referencing `w.n` (`iTabCur`) are covered by `w.p_idx`.
+#[cfg(feature = "cursor-hints")]
+fn code_cursor_hint_check_expr(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
+    let x = p.e(e);
+    if x.op == TK_COLUMN
+        && x.i_table == w.n
+        && sqlite3_table_column_to_index(p.idx(w.p_idx), x.i_column as i32) < 0
+    {
+        w.e_code = 1;
+    }
+    WRC_Continue
+}
+
+/// `codeCursorHintIsOrFunction(pWalker, pExpr)` (`sqlite/src/wherecode.c:1097-1114`): reject
+/// WHERE terms on the RHS of a LEFT JOIN that might evaluate to non-NULL when a column is NULL.
+#[cfg(feature = "cursor-hints")]
+fn code_cursor_hint_is_or_function(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
+    let op = p.e(e).op;
+    if matches!(op, TK_IS | TK_ISNULL | TK_ISNOT | TK_NOTNULL | TK_CASE) {
+        w.e_code = 1;
+    } else if op == TK_FUNCTION {
+        let mut d1 = false;
+        let mut d2 = [0u8; 4];
+        if !crate::whereexpr::sqlite3_is_like_function(p, e, &mut d1, &mut d2) {
+            w.e_code = 1;
+        }
+    }
+    WRC_Continue
+}
+
+/// `codeCursorHintFixExpr(pWalker, pExpr)` (`sqlite/src/wherecode.c:1132-1158`): rewrite outer
+/// table columns and aggregates to `TK_REGISTER`, and rewrite current table columns to index
+/// columns when scanning via an index.
+#[cfg(feature = "cursor-hints")]
+fn code_cursor_hint_fix_expr(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32 {
+    let mut rc = WRC_Continue;
+    let (op, i_table, i_column, has_agg) = {
+        let x = p.e(e);
+        (x.op, x.i_table, x.i_column, x.p_agg_info.nn())
+    };
+    if op == TK_COLUMN {
+        if i_table != w.n {
+            p.n_mem += 1;
+            let reg = p.n_mem;
+            let reg = sqlite3_expr_code_target(p, e, reg);
+            let x = p.em(e);
+            x.op = TK_REGISTER;
+            x.i_table = reg;
+        } else if w.p_idx.nn() {
+            let col = sqlite3_table_column_to_index(p.idx(w.p_idx), i_column as i32);
+            debug_assert!(col >= 0);
+            let x = p.em(e);
+            x.i_table = w.i2;
+            x.i_column = col as i16;
+        }
+    } else if has_agg {
+        rc = WRC_Prune;
+        p.n_mem += 1;
+        let reg = p.n_mem;
+        let reg = sqlite3_expr_code_target(p, e, reg);
+        let x = p.em(e);
+        x.op = TK_REGISTER;
+        x.i_table = reg;
+    } else if op == TK_TRUEFALSE {
+        // Do not walk disabled expressions. tag-20230504-1
+        return WRC_Prune;
+    }
+    rc
+}
+
+/// Convert an `Expr` tree into a `CursorHintExpr` matching C `displayP4Expr`
+/// (`sqlite/src/vdbeaux.c:1895-1961`).
+#[cfg(feature = "cursor-hints")]
+fn expr_to_cursor_hint_expr(p: &Parse, e: ExprId) -> CursorHintExpr {
+    let x = p.e(e);
+    let op_name = match x.op {
+        TK_STRING => {
+            let s = if let Some(raw) = &x.z_token_raw {
+                String::from_utf8_lossy(raw).into_owned()
+            } else {
+                x.z_token.clone().unwrap_or_default()
+            };
+            return CursorHintExpr::String(s);
+        }
+        TK_INTEGER => return CursorHintExpr::Integer(x.i_value),
+        TK_NULL => return CursorHintExpr::Null,
+        TK_REGISTER => return CursorHintExpr::Register(x.i_table),
+        TK_COLUMN => return CursorHintExpr::Column(x.i_column),
+        TK_LT => "LT",
+        TK_LE => "LE",
+        TK_GT => "GT",
+        TK_GE => "GE",
+        TK_NE => "NE",
+        TK_EQ => "EQ",
+        TK_IS => "IS",
+        TK_ISNOT => "ISNOT",
+        TK_AND => "AND",
+        TK_OR => "OR",
+        TK_PLUS => "ADD",
+        TK_STAR => "MUL",
+        TK_MINUS => "SUB",
+        TK_REM => "REM",
+        TK_BITAND => "BITAND",
+        TK_BITOR => "BITOR",
+        TK_SLASH => "DIV",
+        TK_LSHIFT => "LSHIFT",
+        TK_RSHIFT => "RSHIFT",
+        TK_CONCAT => "CONCAT",
+        TK_UMINUS => "MINUS",
+        TK_UPLUS => "PLUS",
+        TK_BITNOT => "BITNOT",
+        TK_NOT => "NOT",
+        TK_ISNULL => "ISNULL",
+        TK_NOTNULL => "NOTNULL",
+        _ => return CursorHintExpr::Other,
+    };
+    let left = Box::new(expr_to_cursor_hint_expr(p, x.p_left));
+    if x.p_right.nn() {
+        let right = Box::new(expr_to_cursor_hint_expr(p, x.p_right));
+        CursorHintExpr::Binary { op: op_name, left, right }
+    } else {
+        CursorHintExpr::Unary { op: op_name, left }
+    }
+}
+
+/// `codeCursorHint(pTabItem, pWInfo, pLevel, pEndRange)` (`sqlite/src/wherecode.c:1163-1262`):
+/// insert an `OP_CursorHint` instruction if appropriate.
+#[cfg(feature = "cursor-hints")]
+fn code_cursor_hint(
+    p: &mut Parse,
+    tab_list: SrcListId,
+    i_from: usize,
+    w: &WhereInfo,
+    i_level: usize,
+    end_range: Option<TermRef>,
+) {
+    if !p.db.optimization_enabled(SQLITE_CursorHints) {
+        return;
+    }
+    let i_tab_cur = w.a[i_level].i_tab_cur;
+    let i_idx_cur = w.a[i_level].i_idx_cur;
+    let i_loop = w.a[i_level].p_w_loop;
+    let p_idx = w.loops[i_loop].p_index;
+    let n_eq = w.loops[i_loop].n_eq;
+    let not_ready = w.a[i_level].not_ready;
+    let (jointype, tab_i_cursor) = {
+        let it = &p.src(tab_list).a[i_from];
+        (it.jointype as i32, it.i_cursor)
+    };
+    debug_assert_eq!(i_tab_cur, tab_i_cursor);
+    let mut s_walker = Walker { n: i_tab_cur, i2: i_idx_cur, p_idx, ..Walker::default() };
+    let mut expr = ExprId::NULL;
+    let wc: WcId = 0;
+    let n_base = w.a_wc[wc].n_base as usize;
+    for i in 0..n_base {
+        let term_ref = TermRef::new(wc, i);
+        let (wt_flags, prereq_all, term_expr) = {
+            let t = &w.a_wc[wc].a[i];
+            (t.wt_flags, t.prereq_all, t.p_expr)
+        };
+        if (wt_flags & (TERM_VIRTUAL | TERM_CODED)) != 0 {
+            continue;
+        }
+        if (prereq_all & not_ready) != 0 {
+            continue;
+        }
+        if (jointype & JT_LEFT) != 0 {
+            if !p.e(term_expr).has(EP_OuterON) || p.e(term_expr).w != tab_i_cursor {
+                s_walker.e_code = 0;
+                s_walker.x_expr_callback = Some(code_cursor_hint_is_or_function);
+                crate::walker::sqlite3_walk_expr(p, &mut s_walker, term_expr);
+                if s_walker.e_code != 0 {
+                    continue;
+                }
+            }
+        } else if p.e(term_expr).has(EP_OuterON) {
+            continue;
+        }
+        if n_eq == 0 && Some(term_ref) != end_range {
+            if w.loops[i_loop].a_l_term.contains(&Some(term_ref)) {
+                continue;
+            }
+        }
+        if sqlite3_expr_contains_subquery(p, term_expr) {
+            continue;
+        }
+        if p_idx.nn() {
+            s_walker.e_code = 0;
+            s_walker.x_expr_callback = Some(code_cursor_hint_check_expr);
+            crate::walker::sqlite3_walk_expr(p, &mut s_walker, term_expr);
+            if s_walker.e_code != 0 {
+                continue;
+            }
+        }
+        let dup = sqlite3_expr_dup(p, term_expr, 0);
+        expr = sqlite3_expr_and(p, expr, dup);
+    }
+    if expr.nn() {
+        s_walker.x_expr_callback = Some(code_cursor_hint_fix_expr);
+        if p.n_err == 0 {
+            crate::walker::sqlite3_walk_expr(p, &mut s_walker, expr);
+        }
+        let hint_expr = expr_to_cursor_hint_expr(p, expr);
+        p.v.add_op4(
+            OP_CursorHint,
+            if p_idx.nn() { i_idx_cur } else { i_tab_cur },
+            0,
+            0,
+            P4::Expr(Box::new(hint_expr)),
+        );
+    }
+}
+
+#[cfg(not(feature = "cursor-hints"))]
+#[inline]
+fn code_cursor_hint(
+    _p: &mut Parse,
+    _tab_list: SrcListId,
+    _i_from: usize,
+    _w: &WhereInfo,
+    _i_level: usize,
+    _end_range: Option<TermRef>,
+) {
+}
+
 /// `sqlite3WhereCodeOneLoopStart(pParse, v, pWInfo, iLevel, pLevel, notReady)`: generate code
 /// for the start of the iLevel-th loop in the WHERE clause implementation described by
 /// pWInfo.
@@ -1251,6 +1479,7 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
         if b_rev {
             std::mem::swap(&mut p_start, &mut p_end);
         }
+        code_cursor_hint(p, tab_list, i_from, w, i_level, p_end);
         if let Some(ts) = p_start {
             // The following constant maps TK_xx codes into corresponding seek opcodes. It
             // depends on a particular ordering of TK_xx
@@ -1410,6 +1639,7 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
 
         // Generate code to evaluate all constraint terms using == or IN and store the values
         // of those terms in an array of registers starting at regBase.
+        code_cursor_hint(p, tab_list, i_from, w, i_level, p_range_end);
         let (reg_base, mut z_start_aff) = code_all_equality_terms(p, w, i_level, b_rev, n_extra_reg);
         // (trunk e4facb4) "The LIKE optimization loop must be the innermost of any IN(...) or
         // skip-scan loops. Otherwise rows may not be visited in index order. This means it
@@ -1932,6 +2162,7 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
             // pseudo-cursor. No need to Rewind or Next such cursors.
             w.a[i_level].op = OP_Noop;
         } else {
+            code_cursor_hint(p, tab_list, i_from, w, i_level, None);
             w.a[i_level].op = A_STEP[b_rev as usize];
             w.a[i_level].p1 = i_cur;
             w.a[i_level].p2 = 1 + p.v.add_op2(A_START[b_rev as usize], i_cur, w.a[i_level].addr_halt);

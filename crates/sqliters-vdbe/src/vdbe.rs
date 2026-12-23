@@ -815,6 +815,9 @@ pub struct VdbeCursor {
     hdr_buf: Vec<u8>,
     /// `pCache`
     p_cache: Option<Box<VdbeTxtBlbCache>>,
+    /// `pCursorHintTableCursor` (`btreeInt.h:541`, `SQLITE_ENABLE_CURSOR_HINTS`)
+    #[cfg(feature = "cursor-hints")]
+    cursor_hint_tbl_csr: Option<usize>,
 }
 
 /// An ephemeral b-tree (`VdbeCursor.ub.pBtx`) with the number of cursors open on it
@@ -3526,6 +3529,8 @@ impl Vdbe {
             sz_row: 0,
             hdr_buf: Vec::new(),
             p_cache: None,
+            #[cfg(feature = "cursor-hints")]
+            cursor_hint_tbl_csr: None,
         }));
         Ok(())
     }
@@ -8141,7 +8146,36 @@ impl Vdbe {
                     }
                 }
 
-                OP_Explain | OP_Noop | OP_CursorHint | OP_ReleaseReg | OP_Abortable => {}
+                OP_CursorHint => {
+                    #[cfg(feature = "cursor-hints")]
+                    {
+                        // vdbe.c:9543-9561: OP_CursorHint P1 * P3 P4 *
+                        let ci = op.p1 as usize;
+                        let tbl_ci = op.p3 as usize;
+                        let has_tbl = matches!(op.p4, P4::NotUsed)
+                            && self.ap_csr.get(tbl_ci).and_then(|c| c.as_ref()).is_some();
+                        if let Some(pc_) = self.ap_csr.get_mut(ci).and_then(|c| c.as_mut()) {
+                            match &op.p4 {
+                                P4::Expr(expr) => {
+                                    // btree.c:1006-1020 + vdbeaux.c:5835
+                                    #[cfg(debug_assertions)]
+                                    check_cursor_hint_expr(expr, self.a_mem.len());
+                                    let _ = expr;
+                                }
+                                P4::NotUsed if has_tbl => {
+                                    debug_assert!(
+                                        pc_.cursor_hint_tbl_csr.is_none()
+                                            || pc_.cursor_hint_tbl_csr == Some(tbl_ci)
+                                    );
+                                    pc_.cursor_hint_tbl_csr = Some(tbl_ci);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                OP_Explain | OP_Noop | OP_ReleaseReg | OP_Abortable => {}
 
                 _ => {
                     return Err(internal(&format!("opcode {} is not ported", sqlite3_opcode_name(op.opcode))));
@@ -8360,5 +8394,23 @@ fn error_code_of(code: u8) -> ErrorCode {
         20 => ErrorCode::Mismatch,
         21 => ErrorCode::Misuse,
         _ => ErrorCode::Error,
+    }
+}
+
+/// `sqlite3CursorRangeHintExprCheck` (`sqlite/src/vdbeaux.c:5835-5841`): verify every
+/// `TK_REGISTER` node in an `OP_CursorHint` `P4_EXPR` tree refers to an in-bounds register.
+#[cfg(all(feature = "cursor-hints", debug_assertions))]
+fn check_cursor_hint_expr(expr: &crate::vdbeaux::CursorHintExpr, n_mem: usize) {
+    use crate::vdbeaux::CursorHintExpr;
+    match expr {
+        CursorHintExpr::Register(r) => {
+            debug_assert!(*r > 0 && (*r as usize) < n_mem, "CursorHint register r[{r}] out of bounds");
+        }
+        CursorHintExpr::Unary { left, .. } => check_cursor_hint_expr(left, n_mem),
+        CursorHintExpr::Binary { left, right, .. } => {
+            check_cursor_hint_expr(left, n_mem);
+            check_cursor_hint_expr(right, n_mem);
+        }
+        _ => {}
     }
 }

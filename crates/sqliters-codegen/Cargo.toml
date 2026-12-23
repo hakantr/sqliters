@@ -25,6 +25,8 @@ offset-sql-func = ["sqliters-types/offset-sql-func"]
 update-delete-limit = ["sqliters-types/update-delete-limit"]
 # SQLITE_ENABLE_NORMALIZE (tokenize.c sqlite3Normalize / resolve.c DQS tracking, off by default)
 normalize = ["sqliters-types/normalize"]
+# SQLITE_ENABLE_CURSOR_HINTS (wherecode.c codeCursorHint / where.c OP_CursorHint, off by default)
+cursor-hints = ["sqliters-vdbe/cursor-hints", "sqliters-types/cursor-hints"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

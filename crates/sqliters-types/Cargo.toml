@@ -49,6 +49,8 @@ offset-sql-func = []
 update-delete-limit = []
 # SQLITE_ENABLE_NORMALIZE (tokenize.c sqlite3Normalize / sqlite3_normalized_sql, off by default)
 normalize = []
+# SQLITE_ENABLE_CURSOR_HINTS (wherecode.c/where.c/vdbeaux.c/vdbe.c OP_CursorHint, off by default)
+cursor-hints = []
 
 [lints]
 workspace = true

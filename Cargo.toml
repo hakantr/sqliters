@@ -75,6 +75,8 @@ offset-sql-func = ["sqliters-core/offset-sql-func"]
 update-delete-limit = ["sqliters-core/update-delete-limit"]
 # SQLITE_ENABLE_NORMALIZE
 normalize = ["sqliters-core/normalize"]
+# SQLITE_ENABLE_CURSOR_HINTS
+cursor-hints = ["sqliters-core/cursor-hints"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

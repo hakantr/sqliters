@@ -746,7 +746,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("crashtest", true),
     ("cte", true),
     ("curdir", true),
-    ("cursorhints", false),
+    ("cursorhints", cfg!(feature = "cursor-hints")),
     ("datetime", true),
     ("debug", true),
     ("decltype", true),

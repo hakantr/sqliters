@@ -5290,7 +5290,17 @@ pub fn sqlite3_where_begin(
                 }
                 p.v.change_p4(-1, P4::Int32(n));
             }
-            p.v.change_p5(b_fordelete);
+            #[cfg(feature = "cursor-hints")]
+            if w.loops[k].p_index.nn() && (p.tab(tab).tab_flags & TF_WithoutRowid) == 0 {
+                // where.c:7522-7525
+                p.v.change_p5(OPFLAG_SEEKEQ as u16 | b_fordelete);
+            } else {
+                p.v.change_p5(b_fordelete);
+            }
+            #[cfg(not(feature = "cursor-hints"))]
+            {
+                p.v.change_p5(b_fordelete);
+            }
             if ii >= 2 && (jointype & (JT_LTORJ | JT_LEFT)) == 0 && w.a[ii].addr_halt == w.a[0].addr_halt {
                 p.v.add_op2(OP_IfEmpty, i_cursor, w.i_break);
             }
@@ -5347,6 +5357,11 @@ pub fn sqlite3_where_begin(
                     && w.e_distinct as i32 != WHERE_DISTINCT_ORDERED
                 {
                     p.v.change_p5(OPFLAG_SEEKEQ as u16);
+                }
+                #[cfg(feature = "cursor-hints")]
+                if p.tab(tab).has_rowid() {
+                    // where.c:7613-7617
+                    p.v.add_op3(OP_CursorHint, i_index_cur, 0, i_cursor);
                 }
             }
         }

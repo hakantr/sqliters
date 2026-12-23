@@ -24,6 +24,8 @@ offset-sql-func = ["sqliters-core/offset-sql-func", "sqliters-types/offset-sql-f
 update-delete-limit = ["sqliters-core/update-delete-limit", "sqliters-types/update-delete-limit"]
 # SQLITE_ENABLE_NORMALIZE (off by default)
 normalize = ["sqliters-core/normalize", "sqliters-types/normalize"]
+# SQLITE_ENABLE_CURSOR_HINTS (off by default)
+cursor-hints = ["sqliters-core/cursor-hints", "sqliters-types/cursor-hints"]
 
 [[bin]]
 name = "testfixture"
