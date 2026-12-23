@@ -1135,7 +1135,7 @@ impl ShellState {
             }
             let res = if self.open_hexdb {
                 // sqlite3_open(0, &p->db), then the "dbtotxt" image is deserialized into it
-                let res = Connection::open_in_memory();
+                let res = Connection::open_in_memory_with_options(cli_open_options());
                 if let Ok(c) = &res
                     && let Some(data) = self.read_hex_db()
                 {
@@ -1185,7 +1185,7 @@ impl ShellState {
                         self.exit_code = Some(1);
                         return false;
                     }
-                    match Connection::open_in_memory() {
+                    match Connection::open_in_memory_with_options(cli_open_options()) {
                         Ok(c) => {
                             ceprintln!(
                                 "Notice: using substitute in-memory database instead of \"{}\"",
@@ -1288,6 +1288,14 @@ fn deduce_appendvfs(name: &str) -> bool {
     f.seek(SeekFrom::End(-25)).is_ok() && f.read_exact(&mut mark).is_ok() && &mark[..17] == b"Start-Of-SQLite3-"
 }
 
+/// `shell.c.in:15171`: `sqlite3_config(SQLITE_CONFIG_URI, 1)` enables URI filenames for every
+/// connection opened by the shell, including `:memory:` and private temporary databases.
+fn cli_open_options() -> sqliters::ConnectionOpenOptions {
+    let mut opts = sqliters::ConnectionOpenOptions::default();
+    opts.uri = true;
+    opts
+}
+
 /// `sqlite3_open_v2()` for the shell: `None` / "" = private temporary database, ":memory:" =
 /// in-memory database, anything else a file (or a `file:` URI).
 fn open_connection(
@@ -1300,11 +1308,11 @@ fn open_connection(
     sz_max: i64,
 ) -> sqliters::Result<Connection> {
     match name {
-        None | Some("") => Connection::open_private_temporary(),
-        Some(":memory:") => Connection::open_in_memory(),
+        None | Some("") => Connection::open_private_temporary_with_options(cli_open_options()),
+        Some(":memory:") => Connection::open_in_memory_with_options(cli_open_options()),
         Some(path) => {
             if deserialize {
-                let c = Connection::open_in_memory()?;
+                let c = Connection::open_in_memory_with_options(cli_open_options())?;
                 // readFile() failure: the connection stays an empty database.
                 if let Ok(data) = std::fs::read(path)
                 {
@@ -1326,6 +1334,7 @@ fn open_connection(
                 } else {
                     OpenFlags::READWRITE
                 };
+                let flags = OpenFlags(flags.0 | OpenFlags::URI.0);
                 let disk: std::sync::Arc<dyn sqliters::Vfs> = std::sync::Arc::new(sqliters::OsVfs::new());
                 let vfs: std::sync::Arc<dyn sqliters::Vfs> =
                     std::sync::Arc::new(sqliters::vfs::appendvfs::AppendVfs::new(disk));
