@@ -426,6 +426,12 @@ pub fn sqlite3_find_in_index(
                         e_type = IN_INDEX_INDEX_ASC + sort0;
 
                         if let Some(r) = pr_rhs_has_null.as_deref_mut() {
+                            #[cfg(feature = "column-used-mask")]
+                            {
+                                // expr.c:3730-3734
+                                let mask: u64 = if n_expr >= 64 { u64::MAX } else { (1u64 << n_expr) - 1 };
+                                p.v.add_op3(OP_ColumnsUsed, i_tab, mask as u32 as i32, (mask >> 32) as u32 as i32);
+                            }
                             p.n_mem += 1;
                             *r = p.n_mem;
                             if n_expr == 1 {

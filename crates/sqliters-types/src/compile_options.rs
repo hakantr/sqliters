@@ -391,6 +391,21 @@ pub fn compile_options() -> Vec<&'static str> {
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }
+    if cfg!(feature = "qpsg") {
+        let name = "ENABLE_QPSG";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "costmult") {
+        let name = "ENABLE_COSTMULT";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "column-used-mask") {
+        let name = "ENABLE_COLUMN_USED_MASK";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
     if TESTFIXTURE_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) {
         for &name in TESTFIXTURE_EXTRA_OPTIONS {
             let at = v.iter().position(|&o| o > name).unwrap_or(v.len());

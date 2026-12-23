@@ -29,6 +29,12 @@ normalize = ["sqliters-types/normalize"]
 cursor-hints = ["sqliters-vdbe/cursor-hints", "sqliters-types/cursor-hints"]
 # SQLITE_ENABLE_NULL_TRIM (insert.c sqlite3SetMakeRecordP5, off by default)
 null-trim = ["sqliters-vdbe/null-trim", "sqliters-types/null-trim"]
+# SQLITE_ENABLE_QPSG (main.c default SQLITE_EnableQPSG, off by default)
+qpsg = ["sqliters-types/qpsg"]
+# SQLITE_ENABLE_COSTMULT (analyze.c/where.c sqlite_stat1 costmult=N, off by default)
+costmult = ["sqliters-types/costmult"]
+# SQLITE_ENABLE_COLUMN_USED_MASK (where.c/expr.c OP_ColumnsUsed, off by default)
+column-used-mask = ["sqliters-vdbe/column-used-mask", "sqliters-types/column-used-mask"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

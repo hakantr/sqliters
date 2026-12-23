@@ -53,6 +53,12 @@ normalize = []
 cursor-hints = []
 # SQLITE_ENABLE_NULL_TRIM (insert.c sqlite3SetMakeRecordP5 / vdbe.c OP_MakeRecord, off by default)
 null-trim = []
+# SQLITE_ENABLE_QPSG (main.c default SQLITE_EnableQPSG on new connections, off by default)
+qpsg = []
+# SQLITE_ENABLE_COSTMULT (analyze.c/where.c sqlite_stat1 costmult=N, off by default)
+costmult = []
+# SQLITE_ENABLE_COLUMN_USED_MASK (where.c/expr.c/vdbe.c OP_ColumnsUsed, off by default)
+column-used-mask = []
 
 [lints]
 workspace = true

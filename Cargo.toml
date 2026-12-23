@@ -79,6 +79,12 @@ normalize = ["sqliters-core/normalize"]
 cursor-hints = ["sqliters-core/cursor-hints"]
 # SQLITE_ENABLE_NULL_TRIM
 null-trim = ["sqliters-core/null-trim"]
+# SQLITE_ENABLE_QPSG
+qpsg = ["sqliters-core/qpsg"]
+# SQLITE_ENABLE_COSTMULT
+costmult = ["sqliters-core/costmult"]
+# SQLITE_ENABLE_COLUMN_USED_MASK
+column-used-mask = ["sqliters-core/column-used-mask"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

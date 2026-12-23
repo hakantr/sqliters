@@ -818,6 +818,9 @@ pub struct VdbeCursor {
     /// `pCursorHintTableCursor` (`btreeInt.h:541`, `SQLITE_ENABLE_CURSOR_HINTS`)
     #[cfg(feature = "cursor-hints")]
     cursor_hint_tbl_csr: Option<usize>,
+    /// `maskUsed` (`vdbeInt.h:131`, `SQLITE_ENABLE_COLUMN_USED_MASK`)
+    #[cfg(feature = "column-used-mask")]
+    pub mask_used: u64,
 }
 
 /// An ephemeral b-tree (`VdbeCursor.ub.pBtx`) with the number of cursors open on it
@@ -3531,6 +3534,8 @@ impl Vdbe {
             p_cache: None,
             #[cfg(feature = "cursor-hints")]
             cursor_hint_tbl_csr: None,
+            #[cfg(feature = "column-used-mask")]
+            mask_used: 0,
         }));
         Ok(())
     }
@@ -6338,7 +6343,15 @@ impl Vdbe {
                     self.free_cursor(host, op.p1 as usize);
                 }
 
-                OP_ColumnsUsed => {}
+                OP_ColumnsUsed => {
+                    #[cfg(feature = "column-used-mask")]
+                    {
+                        // vdbe.c:4953-4958: pC->maskUsed = INT32_TO_64(pOp->p2, pOp->p3)
+                        let pc_ = csr!(op.p1);
+                        debug_assert_eq!(pc_.e_cur_type, CURTYPE_BTREE);
+                        pc_.mask_used = (op.p2 as u32 as u64) | ((op.p3 as u32 as u64) << 32);
+                    }
+                }
 
                 OP_SeekLT | OP_SeekLE | OP_SeekGE | OP_SeekGT => {
                     let pc_ = csr!(op.p1);

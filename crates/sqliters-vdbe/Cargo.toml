@@ -15,6 +15,8 @@ test-diagnostics = []
 cursor-hints = ["sqliters-types/cursor-hints"]
 # SQLITE_ENABLE_NULL_TRIM (vdbe.c OP_MakeRecord trailing NULL trimming, off by default)
 null-trim = ["sqliters-types/null-trim"]
+# SQLITE_ENABLE_COLUMN_USED_MASK (vdbe.c OP_ColumnsUsed cursor maskUsed, off by default)
+column-used-mask = ["sqliters-types/column-used-mask"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

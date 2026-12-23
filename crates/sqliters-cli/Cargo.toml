@@ -57,6 +57,12 @@ normalize = ["sqliters/normalize"]
 cursor-hints = ["sqliters/cursor-hints"]
 # SQLITE_ENABLE_NULL_TRIM (off by default)
 null-trim = ["sqliters/null-trim"]
+# SQLITE_ENABLE_QPSG (off by default)
+qpsg = ["sqliters/qpsg"]
+# SQLITE_ENABLE_COSTMULT (off by default)
+costmult = ["sqliters/costmult"]
+# SQLITE_ENABLE_COLUMN_USED_MASK (off by default)
+column-used-mask = ["sqliters/column-used-mask"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

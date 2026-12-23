@@ -1342,3 +1342,166 @@ fn null_trim_trims_trailing_nulls_and_respects_defaults() {
     let r3 = conn.query("SELECT k, v1, v2, v3 FROM t3", &[]).unwrap().rows;
     assert_eq!(r3[0].values, vec![Value::Text("x".into()), Value::Null, Value::Null, Value::Null]);
 }
+
+#[cfg(feature = "qpsg")]
+#[test]
+fn qpsg_default_enabled_and_plan_stability() {
+    use sqliters_types::Value;
+    let conn = crate::Connection::open_in_memory().unwrap();
+    let opts: Vec<String> = conn
+        .query("PRAGMA compile_options", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|mut r| match r.values.pop() {
+            Some(Value::Text(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(opts.iter().any(|s| s == "ENABLE_QPSG"));
+    assert!(conn.db_config_enable_qpsg(None));
+
+    conn.execute_batch(
+        "CREATE TABLE t1(a INT, b INT);
+         CREATE INDEX i1 ON t1(a) WHERE b=1;",
+    )
+    .unwrap();
+    // With QPSG enabled by default, bound parameter in WHERE b=? must NOT use partial index i1
+    let eqp_on: Vec<String> = conn
+        .query("EXPLAIN QUERY PLAN SELECT a FROM t1 WHERE a=?1 AND b=?2", &[Value::Integer(5), Value::Integer(1)])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|r| match r.values.get(3) {
+            Some(Value::Text(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(eqp_on.iter().any(|s| s.contains("SCAN t1")), "expected SCAN t1 under QPSG, got {eqp_on:?}");
+
+    // Disabling QPSG restores normal behavior and toggling back re-enables it
+    assert!(!conn.db_config_enable_qpsg(Some(false)));
+    assert!(conn.db_config_enable_qpsg(Some(true)));
+}
+
+#[cfg(feature = "costmult")]
+#[test]
+fn costmult_stat1_multiplier_affects_join_order() {
+    use sqliters_types::Value;
+    let conn = crate::Connection::open_in_memory().unwrap();
+    let opts: Vec<String> = conn
+        .query("PRAGMA compile_options", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|mut r| match r.values.pop() {
+            Some(Value::Text(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(opts.iter().any(|s| s == "ENABLE_COSTMULT"));
+
+    conn.execute_batch(
+        "CREATE TABLE t1(a INT, b INT);
+         CREATE TABLE t2(x INT, y INT);
+         CREATE INDEX i1 ON t1(a);
+         CREATE INDEX i2 ON t2(x);
+         ANALYZE;
+         INSERT INTO sqlite_stat1 VALUES('t1', 'i1', '1000 10 costmult=100');
+         INSERT INTO sqlite_stat1 VALUES('t2', 'i2', '1000 10 costmult=1');
+         ANALYZE sqlite_master;",
+    )
+    .unwrap();
+    let eqp_t1_expensive: Vec<String> = conn
+        .query("EXPLAIN QUERY PLAN SELECT * FROM t1, t2 WHERE t1.a = t2.x", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|r| match r.values.get(3) {
+            Some(Value::Text(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    // Now invert costmult so t2 is 100x more expensive than t1
+    conn.execute_batch(
+        "DELETE FROM sqlite_stat1;
+         INSERT INTO sqlite_stat1 VALUES('t1', 'i1', '1000 10 costmult=1');
+         INSERT INTO sqlite_stat1 VALUES('t2', 'i2', '1000 10 costmult=100');
+         ANALYZE sqlite_master;",
+    )
+    .unwrap();
+    let eqp_t2_expensive: Vec<String> = conn
+        .query("EXPLAIN QUERY PLAN SELECT * FROM t1, t2 WHERE t1.a = t2.x", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|r| match r.values.get(3) {
+            Some(Value::Text(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_ne!(
+        eqp_t1_expensive, eqp_t2_expensive,
+        "costmult should flip join order: {eqp_t1_expensive:?} vs {eqp_t2_expensive:?}"
+    );
+}
+
+#[cfg(feature = "column-used-mask")]
+#[test]
+fn column_used_mask_emits_op_columns_used() {
+    use sqliters_types::Value;
+    let conn = crate::Connection::open_in_memory().unwrap();
+    let opts: Vec<String> = conn
+        .query("PRAGMA compile_options", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|mut r| match r.values.pop() {
+            Some(Value::Text(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(opts.iter().any(|s| s == "ENABLE_COLUMN_USED_MASK"));
+
+    conn.execute_batch(
+        "CREATE TABLE t1(c0, c1, c2, c3);
+         INSERT INTO t1 VALUES(10, 20, 30, 40);
+         CREATE INDEX i1 ON t1(c2, c0);",
+    )
+    .unwrap();
+    // Full scan selecting c0 (bit 0) and c2 (bit 2) => mask 0b0101 = 5
+    let masks: Vec<(i64, i64, i64)> = conn
+        .query("EXPLAIN SELECT c0, c2 FROM t1", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter(|r| matches!(r.values.get(1), Some(Value::Text(op)) if op == "ColumnsUsed"))
+        .map(|r| {
+            let p1 = match r.values.get(2) { Some(Value::Integer(n)) => *n, _ => -1 };
+            let p2 = match r.values.get(3) { Some(Value::Integer(n)) => *n, _ => -1 };
+            let p3 = match r.values.get(4) { Some(Value::Integer(n)) => *n, _ => -1 };
+            (p1, p2, p3)
+        })
+        .collect();
+    // Covering index i1(c2, c0) uses index cols 0 (c2) and 1 (c0) => mask 0b11 = 3
+    assert!(
+        masks.iter().any(|&(_, p2, p3)| (p2 == 3 || p2 == 5) && p3 == 0),
+        "expected ColumnsUsed opcode with mask 3 or 5, got {masks:?}"
+    );
+    // Table scan with non-indexed column c3 (bit 3) + c0 (bit 0) => mask 0b1001 = 9
+    let tab_masks: Vec<(i64, i64)> = conn
+        .query("EXPLAIN SELECT c0, c3 FROM t1", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter(|r| matches!(r.values.get(1), Some(Value::Text(op)) if op == "ColumnsUsed"))
+        .map(|r| {
+            let p2 = match r.values.get(3) { Some(Value::Integer(n)) => *n, _ => -1 };
+            let p3 = match r.values.get(4) { Some(Value::Integer(n)) => *n, _ => -1 };
+            (p2, p3)
+        })
+        .collect();
+    assert_eq!(tab_masks, vec![(9, 0)]);
+    let rows = conn.query("SELECT c0, c3 FROM t1", &[]).unwrap().rows;
+    assert_eq!(rows[0].values, vec![Value::Integer(10), Value::Integer(40)]);
+}

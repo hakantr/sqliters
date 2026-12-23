@@ -54,6 +54,12 @@ normalize = ["sqliters-codegen/normalize", "sqliters-types/normalize"]
 cursor-hints = ["sqliters-codegen/cursor-hints", "sqliters-vdbe/cursor-hints", "sqliters-types/cursor-hints"]
 # SQLITE_ENABLE_NULL_TRIM
 null-trim = ["sqliters-codegen/null-trim", "sqliters-vdbe/null-trim", "sqliters-types/null-trim"]
+# SQLITE_ENABLE_QPSG
+qpsg = ["sqliters-codegen/qpsg", "sqliters-types/qpsg"]
+# SQLITE_ENABLE_COSTMULT
+costmult = ["sqliters-codegen/costmult", "sqliters-types/costmult"]
+# SQLITE_ENABLE_COLUMN_USED_MASK
+column-used-mask = ["sqliters-codegen/column-used-mask", "sqliters-vdbe/column-used-mask", "sqliters-types/column-used-mask"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []
