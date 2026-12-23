@@ -1428,23 +1428,19 @@ impl BtShared {
     fn commit_phase_one_internal(
         &mut self,
         super_journal: Option<&str>,
-        retain_read_on_av_err: bool,
         failed_vacuum_write: Option<&mut bool>,
     ) -> Result<()> {
         // (`sqlite3VdbeHalt`: the cursors of the statement are closed before it commits.)
         self.vc_close_all();
+        // sqlite3BtreeCommitPhaseOne / autoVacuumCommit (btree.c:4318, 4350-4355; trunk b99c7b6):
+        // do NOT roll back the pager inside autoVacuumCommit() on error; leave cleanup to the
+        // caller so active read cursors are not invalidated prematurely.
         if self.pager.transaction_state() == TransactionState::Write
             && !self.pager.is_commit_phase_one_done()
             && !self.pager.has_staged_raw_copy()
             && self.is_auto_vacuum()
-            && let Err(e) = self.auto_vacuum_commit()
         {
-            let _ = self.rollback_with_trip(
-                extended::SQLITE_ABORT_ROLLBACK,
-                false,
-                retain_read_on_av_err,
-            );
-            return Err(e);
+            self.auto_vacuum_commit()?;
         }
         if let Some(failed) = failed_vacuum_write {
             self.pager.commit_phase_one_for_vacuum(failed)
@@ -1454,10 +1450,9 @@ impl BtShared {
     }
 
     /// Executes Phase 1 of a two-phase commit (`sqlite3BtreeCommitPhaseOne` in `btree.c:4343-4364`),
-    /// running [`Self::auto_vacuum_commit`] first when `auto_vacuum` is active and rolling back with
-    /// cursor trip if `auto_vacuum_commit` fails.
+    /// running [`Self::auto_vacuum_commit`] first when `auto_vacuum` is active.
     pub fn commit_phase_one(&mut self, super_journal: Option<&str>) -> Result<()> {
-        self.commit_phase_one_internal(super_journal, false, None)
+        self.commit_phase_one_internal(super_journal, None)
     }
 
     /// Executes Phase 2 of a two-phase commit (`sqlite3BtreeCommitPhaseTwo` in `btree.c:4432-4459`).
@@ -1471,13 +1466,13 @@ impl BtShared {
     /// Commits the active write transaction, running [`Self::commit_phase_one`] followed by
     /// [`Self::commit_phase_two`].
     pub fn commit_retaining_read(&mut self, retain_read: bool) -> Result<()> {
-        self.commit_phase_one_internal(None, retain_read, None)?;
+        self.commit_phase_one_internal(None, None)?;
         self.commit_phase_two(retain_read, false)
     }
 
     pub fn commit_for_vacuum(&mut self) -> (Result<()>, VacuumCommitFailure) {
         let mut failed_main_write = false;
-        if let Err(error) = self.commit_phase_one_internal(None, false, Some(&mut failed_main_write)) {
+        if let Err(error) = self.commit_phase_one_internal(None, Some(&mut failed_main_write)) {
             let failure = if failed_main_write {
                 VacuumCommitFailure::MainWrite
             } else {

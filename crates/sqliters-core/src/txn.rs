@@ -137,7 +137,10 @@ fn rollback_failed_commit(ctx: &mut ExecContext<'_>) -> Result<()> {
     ctx.inner.explicit_tx = false;
     ctx.inner.implicit_savepoint_tx = false;
     ctx.inner.in_user_btree_tx = false;
-    let _ = rollback_all_databases(ctx, true);
+    // vdbeaux.c:3554 (sqlite3VdbeHalt after vdbeCommit failure, trunk b99c7b6):
+    // sqlite3RollbackAll(db, SQLITE_OK) saves active read cursors instead of tripping them
+    // with SQLITE_ABORT_ROLLBACK.
+    let _ = rollback_all_databases_trip(ctx, true, 0);
     ctx.inner.schema_changed_in_tx = false;
     ctx.inner.savepoints.clear();
     ctx.inner.rollback_count += 1;
