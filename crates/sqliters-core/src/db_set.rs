@@ -3743,10 +3743,10 @@ pub(crate) const SQLITE_LIMIT_DEFAULTS: [i32; SQLITE_N_LIMIT] = [
     1_000_000_000, 1_000_000_000, 2000, 1000, 500, 250_000_000, 1000, 10, 50_000, 32_766, 1000, 0,
     2500, 10_000_000, 65_000, 50_000, 1000,
 ];
-/// `aHardLimit[]` of main.c.
+/// `aHardLimit[]` of main.c (trunk `5f0981a`: `SQLITE_MAX_CTES = 1_000_000`, default `50_000`).
 pub(crate) const SQLITE_LIMIT_HARD: [i32; SQLITE_N_LIMIT] = [
     1_000_000_000, 1_000_000_000, 2000, 1000, 500, 250_000_000, 1000, 10, 50_000, 32_766, 1000, 8,
-    2500, 10_000_000, 65_000, 50_000, 1000,
+    2500, 10_000_000, 65_000, 1_000_000, 1000,
 ];
 
 /// `db->nVdbeExec`, `db->nPrepare`, `db->mxRecursion`, and `db->aLimit[SQLITE_LIMIT_RECURSION]`

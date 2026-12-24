@@ -17872,6 +17872,8 @@ pub fn link_config_vars(interp: &mut TclInterp) {
         ("SQLITE_MAX_WORKER_THREADS", "8"),
         ("SQLITE_MAX_SCHEMA", "10000000"),
         ("SQLITE_MAX_TRIGGER_STEPS", "65000"),
+        ("SQLITE_DEFAULT_CTES", "50000"),
+        ("SQLITE_MAX_CTES", "1000000"),
         ("SQLITE_MAX_RECURSION", "1000"),
         ("SQLITE_MAX_ATTACHED", "10"),
         ("SQLITE_MAX_PAGE_SIZE", "65536"),
