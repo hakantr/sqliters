@@ -4806,24 +4806,24 @@ impl Pager {
         // when transitioning directly from Open -> Write in WAL normal mode, attempt to acquire
         // WAL_WRITE_LOCK with blocking timeout BEFORE opening the read snapshot.
         #[cfg(feature = "setlk-timeout")]
-        if acquired_read_here && self.use_wal() && self.locking_mode != LockingMode::Exclusive {
-            if let (Some(wal), Some(file)) = (self.wal.as_mut(), self.file.as_deref()) {
-                if let Err(e) = wal.write_lock(file, true) {
-                    return Err(e);
-                }
-            }
+        if acquired_read_here
+            && self.use_wal()
+            && self.locking_mode != LockingMode::Exclusive
+            && let (Some(wal), Some(file)) = (self.wal.as_mut(), self.file.as_deref())
+        {
+            wal.write_lock(file, true)?;
         }
 
-        if acquired_read_here {
-            if let Err(e) = self.begin_read() {
-                #[cfg(feature = "setlk-timeout")]
-                if self.use_wal() {
-                    if let (Some(wal), Some(file)) = (self.wal.as_mut(), self.file.as_deref()) {
-                        let _ = wal.write_lock(file, false);
-                    }
-                }
-                return Err(e);
+        if acquired_read_here
+            && let Err(e) = self.begin_read()
+        {
+            #[cfg(feature = "setlk-timeout")]
+            if self.use_wal()
+                && let (Some(wal), Some(file)) = (self.wal.as_mut(), self.file.as_deref())
+            {
+                let _ = wal.write_lock(file, false);
             }
+            return Err(e);
         }
 
         // Re-check `self.readonly` after `begin_read` (e.g. `write_version > 2` or read-only WAL/SHM)!
