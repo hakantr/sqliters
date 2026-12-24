@@ -3131,6 +3131,12 @@ const Z_OPTIONS: &str = concat!(
     "   -maxsize N           maximum size for a --deserialize database\n",
     "   -memtrace            trace all memory allocations and deallocations\n",
     "   -mmap N              default mmap size set to N\n",
+);
+#[cfg(feature = "multiplex")]
+const Z_OPT_MULTIPLEX: &str = "   -multiplex           enable the multiplexor VFS\n";
+#[cfg(not(feature = "multiplex"))]
+const Z_OPT_MULTIPLEX: &str = "";
+const Z_OPTIONS_MID: &str = concat!(
     "   -newline SEP         set output row separator. Default: '\\n'\n",
     "   -nofollow            refuse to open symbolic links to database files\n",
     "   -noinit              Do not read the ~/.sqliterc file at startup\n",
@@ -3170,7 +3176,7 @@ fn usage(argv0: &str, show_detail: bool) {
          if the file does not previously exist. Defaults to :memory:.\n"
     );
     if show_detail {
-        ceprint!("OPTIONS include:\n{Z_OPTIONS}{Z_OPT_SORTERREF}{Z_OPTIONS_POST}");
+        ceprint!("OPTIONS include:\n{Z_OPTIONS}{Z_OPT_MULTIPLEX}{Z_OPTIONS_MID}{Z_OPT_SORTERREF}{Z_OPTIONS_POST}");
     } else {
         ceprintln!("Use the -help option for additional information");
     }
@@ -3308,6 +3314,8 @@ fn shell_main(argv: &[String]) -> i32 {
     let mut az_cmd: Vec<(String, usize)> = Vec::new();
     let mut n_opts_end = argc;
     let mut rc = 0i32;
+    #[cfg(feature = "vfstrace")]
+    let mut b_enable_vfstrace = false;
 
     macro_rules! option_value {
         ($i:expr) => {{
@@ -3373,6 +3381,20 @@ fn shell_main(argv: &[String]) -> i32 {
                 i += 1;
                 let sz = integer_value(option_value!(i));
                 sqliters::types::set_sorterref_size(sz as i32);
+            }
+            #[cfg(feature = "vfstrace")]
+            "-vfstrace" => {
+                b_enable_vfstrace = true;
+            }
+            #[cfg(feature = "multiplex")]
+            "-multiplex" => {
+                // shell.c.in:15583-15585 (`SQLITE_ENABLE_MULTIPLEX`):
+                // `sqlite3_multiplex_initialize(0, 1);`
+                let orig = sqliters::vfs::vfs_find(None)
+                    .unwrap_or_else(|| std::sync::Arc::new(sqliters::OsVfs::new()));
+                if let Ok(mvfs) = sqliters::vfs::multiplex::initialize_vfs(orig) {
+                    sqliters::vfs::vfs_register(mvfs, true);
+                }
             }
             "-heap" | "-mmap" | "-vfs" | "-nonce" | "-cmdline-edit" | "-threadsafe" => {
                 i += 1;
@@ -3498,6 +3520,14 @@ fn shell_main(argv: &[String]) -> i32 {
         p.aux[0].z_db_filename = Some(":memory:".to_owned());
         warn_inmemory_db = argc == 1;
     }
+    #[cfg(feature = "vfstrace")]
+    if b_enable_vfstrace {
+        // shell.c.in:15764-15766: `vfstrace_register("trace", 0, vfstraceOut, &data, 1);`
+        let out: sqliters::vfs::vfstrace::VfsTraceOut = std::sync::Arc::new(|msg: &str| {
+            eprint!("{msg}");
+        });
+        let _ = sqliters::vfs::vfstrace::vfstrace_register("trace", None, out, true);
+    }
     p.mode_default();
 
     // Open the database now if the file exists; otherwise the open is delayed so that a
@@ -3618,8 +3648,11 @@ fn shell_main(argv: &[String]) -> i32 {
             "-interactive" => p.stdin_is_interactive = true,
             #[cfg(feature = "sorter-references")]
             "-sorterref" => i += 1,
+            "-vfstrace" => {}
+            #[cfg(feature = "multiplex")]
+            "-multiplex" => {}
             "-screenwidth" | "-heap" | "-mmap" | "-memtrace" | "-pcachetrace" | "-vfs"
-            | "-vfstrace" | "-nonce" | "-cmdline-edit" | "-threadsafe" => i += 1,
+            | "-nonce" | "-cmdline-edit" | "-threadsafe" => i += 1,
             "-pagecache" | "-lookaside" => i += 2,
             "-help" => {
                 usage(&argv0, true);
@@ -3910,6 +3943,8 @@ fn finish(p: &mut ShellState, rc: i32) -> i32 {
     {
         ceprintln!("Error: sqlite3_close() returns {}: {}", 5, e);
     }
+    #[cfg(feature = "vfstrace")]
+    sqliters::vfs::vfstrace::vfstrace_unregister("trace");
     if p.n_test_run != 0 {
         let _ = write!(
             p.stdout,

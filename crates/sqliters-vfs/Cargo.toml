@@ -23,6 +23,14 @@ snapshot = []
 kvvfs = []
 # SQLITE_ENABLE_BATCH_ATOMIC_WRITE (os_unix.c F2FS batch atomic ioctls, off by default)
 batch-atomic-write = ["sqliters-types/batch-atomic-write"]
+# ext/misc/vfstrace.c (SQLITE_ENABLE_VFSTRACE, off by default)
+vfstrace = ["sqliters-types/vfstrace"]
+# Code-only feature for test_multiplex.c so tcltest can use it without enabling ENABLE_MULTIPLEX
+multiplex-code = []
+# SQLITE_ENABLE_MULTIPLEX (code + compile_options entry, off by default)
+multiplex = ["multiplex-code", "sqliters-types/multiplex"]
+# SQLITE_ENABLE_FILESTAT (os_unix.c SQLITE_FCNTL_FILESTAT, off by default)
+filestat = ["sqliters-types/filestat"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

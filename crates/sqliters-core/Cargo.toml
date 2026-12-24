@@ -94,6 +94,14 @@ kvvfs = ["sqliters-vfs/kvvfs", "sqliters-types/kvvfs"]
 atomic-write = ["sqliters-btree/atomic-write", "sqliters-pager/atomic-write", "sqliters-types/atomic-write"]
 # SQLITE_ENABLE_BATCH_ATOMIC_WRITE
 batch-atomic-write = ["sqliters-btree/batch-atomic-write", "sqliters-pager/batch-atomic-write", "sqliters-vfs/batch-atomic-write", "sqliters-types/batch-atomic-write"]
+# SQLITE_ENABLE_VFSTRACE
+vfstrace = ["sqliters-vfs/vfstrace", "sqliters-types/vfstrace"]
+# SQLITE_ENABLE_MULTIPLEX
+multiplex = ["sqliters-vfs/multiplex", "sqliters-types/multiplex"]
+# SQLITE_ENABLE_FILESTAT
+filestat = ["sqliters-btree/filestat", "sqliters-pager/filestat", "sqliters-vfs/filestat", "sqliters-codegen/filestat", "sqliters-types/filestat"]
+# SQLITE_ENABLE_WALSTAT
+walstat = ["sqliters-btree/walstat", "sqliters-pager/walstat", "sqliters-codegen/walstat", "sqliters-types/walstat"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

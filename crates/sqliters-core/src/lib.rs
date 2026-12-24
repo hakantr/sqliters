@@ -18834,3 +18834,71 @@ fn select_has_right_join_using(sel: &sqliters_syntax::SelectStmt) -> bool {
         || sel.body.compounds.iter().any(|(_, c)| core(c))
 }
 
+#[cfg(all(test, any(feature = "filestat", feature = "walstat")))]
+mod stat_func_tests {
+    use super::*;
+
+    #[cfg(feature = "filestat")]
+    #[test]
+    fn sqlite_filestat_reports_json_for_db_and_unknown_schema() {
+        let dir = std::env::temp_dir().join(format!(
+            "sqliters-filestat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("filestat.db");
+        let _ = std::fs::remove_file(&db_path);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES(1);").unwrap();
+        let main_json: String = match conn.query("SELECT sqlite_filestat('main')", &[]).unwrap().rows[0][0].clone() {
+            Value::Text(s) => s,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert!(main_json.starts_with("{\"db\":{"), "unexpected filestat: {main_json}");
+        assert!(main_json.contains("\"vfs\":\"unix\"") || main_json.contains("\"h\":"), "{main_json}");
+
+        let unknown_json: String = match conn.query("SELECT sqlite_filestat('nosuch')", &[]).unwrap().rows[0][0].clone() {
+            Value::Text(s) => s,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(unknown_json, "{}");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "walstat")]
+    #[test]
+    fn sqlite_walstat_reports_wal_index_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "sqliters-walstat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("walstat.db");
+        let _ = std::fs::remove_file(&db_path);
+
+        let conn = Connection::open(&db_path).unwrap();
+        // Before WAL mode, sqlite_walstat('main') returns "{}"
+        let empty: String = match conn.query("SELECT sqlite_walstat('main')", &[]).unwrap().rows[0][0].clone() {
+            Value::Text(s) => s,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(empty, "{}");
+
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE w(x); INSERT INTO w VALUES(42);").unwrap();
+        let wal_json: String = match conn.query("SELECT sqlite_walstat('main')", &[]).unwrap().rows[0][0].clone() {
+            Value::Text(s) => s,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert!(wal_json.starts_with("{hdr0:{"), "unexpected walstat: {wal_json}");
+        assert!(wal_json.contains("ckpt:{nBackfill:"), "{wal_json}");
+        assert!(wal_json.contains("aReadMark:["), "{wal_json}");
+        assert!(wal_json.contains("minFrame:"), "{wal_json}");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+

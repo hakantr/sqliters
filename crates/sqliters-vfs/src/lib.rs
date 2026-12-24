@@ -110,6 +110,12 @@ pub mod cksumvfs;
 /// `src/os_kv.c` (`SQLITE_OS_KV_OPTIONAL`)
 #[cfg(feature = "kvvfs")]
 pub mod kvvfs;
+/// `ext/misc/vfstrace.c` (`SQLITE_ENABLE_VFSTRACE`)
+#[cfg(feature = "vfstrace")]
+pub mod vfstrace;
+/// `src/test_multiplex.c` (`SQLITE_ENABLE_MULTIPLEX`)
+#[cfg(feature = "multiplex-code")]
+pub mod multiplex;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -662,6 +668,13 @@ pub trait VfsFile: Send + Sync {
 
     /// Whether this handle was opened read-only.
     fn is_readonly(&self) -> bool;
+
+    /// `SQLITE_FCNTL_FILESTAT` (`os_unix.c:4300-4357`, `SQLITE_ENABLE_FILESTAT`): returns a JSON
+    /// diagnostic description of the open file handle, or `None` (`SQLITE_NOTFOUND`).
+    #[cfg(feature = "filestat")]
+    fn filestat(&self) -> Option<String> {
+        None
+    }
 
     /// A file that wraps another one (the `sqlite3_io_methods` interposer of
     /// `ext/recover/sqlite3recover.c`, which swaps `pFd->pMethods`) gives the wrapped file
@@ -3099,6 +3112,75 @@ impl VfsFile for OsFile {
         Ok(())
     }
 
+    #[cfg(feature = "filestat")]
+    fn filestat(&self) -> Option<String> {
+        use std::fmt::Write;
+        const LOCK_NAMES: [&str; 4] = ["SHARED", "RESERVED", "PENDING", "EXCLUSIVE"];
+        let mut out = String::new();
+        #[cfg(unix)]
+        let fd: i32 = {
+            use std::os::fd::AsRawFd;
+            self.file
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(AsRawFd::as_raw_fd))
+                .unwrap_or(-1)
+        };
+        #[cfg(not(unix))]
+        let fd: i32 = -1;
+        let _ = write!(out, "{{\"h\":{fd},\"vfs\":\"{}\"", self.style.vfs_name());
+        let level = self.lock_level();
+        if level != LockLevel::NoLock {
+            let idx = (level as usize).saturating_sub(1).min(3);
+            let _ = write!(out, ",\"eFileLock\":\"{}\"", LOCK_NAMES[idx]);
+            #[cfg(unix)]
+            if fd >= 0
+                && let Some(pal) = unix_posix_advisory_locks(fd, self.lock_geometry.pending_byte_offset() as i64)
+            {
+                let _ = write!(out, ",\"pal\":\"{pal}\"");
+            }
+        }
+        #[cfg(unix)]
+        if let Ok(inode) = self.inode_info.lock() {
+            let _ = write!(
+                out,
+                ",\"inode\":{{\"nRef\":{},\"nShared\":{}",
+                inode.n_open_handles, inode.n_shared
+            );
+            if inode.e_file_lock != LockLevel::NoLock {
+                let idx = (inode.e_file_lock as usize).saturating_sub(1).min(3);
+                let _ = write!(out, ",\"eFileLock\":\"{}\"", LOCK_NAMES[idx]);
+            }
+            if !inode.pending_close_fds.is_empty() || !inode.reusable_db_fds.is_empty() {
+                use std::os::fd::AsRawFd;
+                out.push_str(",\"unusedFd\":[");
+                let mut first = true;
+                for f in inode
+                    .pending_close_fds
+                    .iter()
+                    .chain(inode.reusable_db_fds.iter().map(|(f, _)| f))
+                {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    let ufd = f.as_raw_fd();
+                    let _ = write!(out, "{{\"fd\":{ufd}");
+                    if let Some(pal) =
+                        unix_posix_advisory_locks(ufd, self.lock_geometry.pending_byte_offset() as i64)
+                    {
+                        let _ = write!(out, ",\"pal\":\"{pal}\"");
+                    }
+                    out.push('}');
+                }
+                out.push(']');
+            }
+            out.push('}');
+        }
+        out.push('}');
+        Some(out)
+    }
+
     #[cfg(unix)]
     fn has_moved(&self) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
@@ -4506,6 +4588,59 @@ impl VfsFile for OsFile {
 /// The locking style of a unix VFS: `UNIXVFS("unix", posixIoFinder)`, `"unix-none"`
 /// (`nolockIoFinder`), `"unix-dotfile"` (`dotlockIoFinder`) and `"unix-excl"` (`posixIoFinder`
 /// with `UNIXFILE_EXCL`), os_unix.c:8526-8536.
+/// `unixPosixAdvisoryLocks` (`os_unix.c:601-712`): parses `/proc/<pid>/fdinfo/<fd>` into
+/// the 15-character `AAA/B.CCC.DDDDD` POSIX advisory lock summary string.
+#[cfg(all(unix, feature = "filestat"))]
+fn unix_posix_advisory_locks(fd: i32, pending_byte: i64) -> Option<String> {
+    let text = fs::read_to_string(format!("/proc/{}/fdinfo/{fd}", std::process::id())).ok()?;
+    let mut a = *b"---/-.---.-----";
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("lock:\t") else {
+            continue;
+        };
+        let c_type = if rest.contains(" READ ") {
+            b'r'
+        } else if rest.contains(" WRITE ") {
+            b'w'
+        } else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace().rev();
+        let i_last = parts.next()?.parse::<i64>().ok()?;
+        let i_first = parts.next()?.parse::<i64>().ok()?;
+        if i_last >= pending_byte {
+            if i_first <= pending_byte && i_last >= pending_byte {
+                a[0] = c_type;
+            }
+            if i_first <= pending_byte + 1 && i_last >= pending_byte + 1 {
+                a[1] = c_type;
+            }
+            if i_first <= pending_byte + 2 && i_last >= pending_byte + 510 {
+                a[2] = c_type;
+            }
+        } else if i_last <= 128 {
+            if i_first <= 128 && i_last >= 128 {
+                a[4] = c_type;
+            }
+            for (slot, idx) in [
+                (120, 6),
+                (121, 7),
+                (122, 8),
+                (123, 10),
+                (124, 11),
+                (125, 12),
+                (126, 13),
+                (127, 14),
+            ] {
+                if i_first <= slot && i_last >= slot {
+                    a[idx] = c_type;
+                }
+            }
+        }
+    }
+    std::str::from_utf8(&a).ok().map(str::to_owned)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnixLockStyle {
     #[default]

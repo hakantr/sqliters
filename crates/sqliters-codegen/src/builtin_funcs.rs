@@ -8,7 +8,7 @@
 /// (name, nArg, funcFlags, SQLITE_PTR_TO_INT(pUserData) or -1 for a real pointer, xFinalize!=0, xValue!=0)
 pub type BuiltinFunc = (&'static str, i16, u32, i64, bool, bool);
 
-pub static BUILTIN_FUNCS: [BuiltinFunc; 178] = [
+pub static BUILTIN_FUNCS: [BuiltinFunc; 180] = [
     ("pow", 2, 0x00800801, -1, false, false),
     ("group_concat", 1, 0x00800001, 0, true, true),
     ("group_concat", 2, 0x00800001, 0, true, true),
@@ -186,6 +186,9 @@ pub static BUILTIN_FUNCS: [BuiltinFunc; 178] = [
     ("likely", 1, 0x00c00c01, 99, false, false),
     // SQLITE_ENABLE_OFFSET_SQL_FUNC only (func.c:3525; hidden unless `offset_sql_func_enabled()`, see builtin_gate.rs)
     ("sqlite_offset", 1, 0x00c00801, 6, false, false),
+    // SQLITE_ENABLE_FILESTAT / SQLITE_ENABLE_WALSTAT (func.c:3528-3530; hidden unless enabled, see builtin_gate.rs)
+    ("sqlite_filestat", 1, 0x00800001, 0, false, false),
+    ("sqlite_walstat", 1, 0x00800001, 0, false, false),
     ("json_set", -1, 0x01908801, 4, false, false),
     ("sqlite_find_constraint", 2, 0x008c0801, 0, false, false),
     ("sqlite_drop_constraint", 2, 0x008c0801, 0, false, false),

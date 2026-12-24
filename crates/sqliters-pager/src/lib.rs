@@ -3697,6 +3697,36 @@ impl Pager {
         f.null_io()
     }
 
+    /// `filestatFunc` body (`func.c:3294-3318`, `SQLITE_ENABLE_FILESTAT`).
+    #[cfg(feature = "filestat")]
+    pub fn filestat_json(&self) -> String {
+        let mut out = String::from("{\"db\":");
+        match self.file.as_deref().and_then(VfsFile::filestat) {
+            Some(s) => out.push_str(&s),
+            None => out.push_str("null"),
+        }
+        if let Some(jfd) = self.journal_file.as_deref() {
+            out.push_str(",\"journal\":");
+            match jfd.filestat() {
+                Some(s) => out.push_str(&s),
+                None => out.push_str("null"),
+            }
+        }
+        out.push('}');
+        out
+    }
+
+    /// `sqlite3PagerWalStat` (`pager.c:6961-6974`, `SQLITE_ENABLE_WALSTAT`).
+    #[cfg(feature = "walstat")]
+    pub fn wal_stat_json(&self) -> String {
+        let mut out = String::from("{");
+        if let Some(wal) = &self.wal {
+            out.push_str(&wal.wal_stat());
+        }
+        out.push('}');
+        out
+    }
+
     pub fn vfs(&self) -> &Arc<dyn Vfs> {
         &self.vfs
     }

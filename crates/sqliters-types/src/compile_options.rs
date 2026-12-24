@@ -298,6 +298,16 @@ pub const fn offset_sql_func_enabled() -> bool {
     cfg!(feature = "offset-sql-func")
 }
 
+/// `SQLITE_ENABLE_FILESTAT` (`func.c:3274`, `os_unix.c:4300`).
+pub const fn filestat_enabled() -> bool {
+    cfg!(feature = "filestat")
+}
+
+/// `SQLITE_ENABLE_WALSTAT` (`func.c:3327`, `wal.c:4774`).
+pub const fn walstat_enabled() -> bool {
+    cfg!(feature = "walstat")
+}
+
 /// `SQLITE_DEFAULT_SORTERREF_SIZE` (`sqliteInt.h:806`): default `0x7fffffff` until configured
 /// via `SQLITE_CONFIG_SORTERREF_SIZE` (`main.c:739-748`).
 pub const SQLITE_DEFAULT_SORTERREF_SIZE: u32 = 0x7fff_ffff;
@@ -618,6 +628,18 @@ pub fn compile_options() -> Vec<&'static str> {
     if cfg!(feature = "batch-atomic-write") {
         // ctime.c:211-212
         let name = "ENABLE_BATCH_ATOMIC_WRITE";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "multiplex") {
+        // ctime.c:292-293
+        let name = "ENABLE_MULTIPLEX";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "vfstrace") {
+        // ctime.c:367-368
+        let name = "ENABLE_VFSTRACE";
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }

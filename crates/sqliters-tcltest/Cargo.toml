@@ -68,6 +68,14 @@ kvvfs = ["sqliters-core/kvvfs", "sqliters-vfs/kvvfs", "sqliters-types/kvvfs"]
 atomic-write = ["sqliters-core/atomic-write", "sqliters-btree/atomic-write", "sqliters-pager/atomic-write", "sqliters-types/atomic-write"]
 # SQLITE_ENABLE_BATCH_ATOMIC_WRITE (off by default)
 batch-atomic-write = ["sqliters-core/batch-atomic-write", "sqliters-btree/batch-atomic-write", "sqliters-pager/batch-atomic-write", "sqliters-vfs/batch-atomic-write", "sqliters-types/batch-atomic-write"]
+# SQLITE_ENABLE_VFSTRACE (off by default)
+vfstrace = ["sqliters-core/vfstrace", "sqliters-vfs/vfstrace", "sqliters-types/vfstrace"]
+# SQLITE_ENABLE_MULTIPLEX (off by default)
+multiplex = ["sqliters-core/multiplex", "sqliters-vfs/multiplex", "sqliters-types/multiplex"]
+# SQLITE_ENABLE_FILESTAT (off by default)
+filestat = ["sqliters-core/filestat", "sqliters-btree/filestat", "sqliters-pager/filestat", "sqliters-vfs/filestat", "sqliters-types/filestat"]
+# SQLITE_ENABLE_WALSTAT (off by default)
+walstat = ["sqliters-core/walstat", "sqliters-btree/walstat", "sqliters-pager/walstat", "sqliters-types/walstat"]
 
 [[bin]]
 name = "testfixture"
@@ -75,7 +83,7 @@ path = "src/bin/testfixture.rs"
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }
-sqliters-vfs = { path = "../sqliters-vfs", features = ["appendvfs"] }
+sqliters-vfs = { path = "../sqliters-vfs", features = ["appendvfs", "multiplex-code"] }
 sqliters-pager = { path = "../sqliters-pager", features = ["test-diagnostics"] }
 sqliters-btree = { path = "../sqliters-btree" }
 sqliters-syntax = { path = "../sqliters-syntax" }

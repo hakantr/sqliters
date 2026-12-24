@@ -119,6 +119,14 @@ kvvfs = ["sqliters-core/kvvfs", "sqliters-vfs/kvvfs"]
 atomic-write = ["sqliters-core/atomic-write"]
 # SQLITE_ENABLE_BATCH_ATOMIC_WRITE (pager.c/memjournal.c/os_unix.c F2FS batch atomic write + 1a4affa, off by default)
 batch-atomic-write = ["sqliters-core/batch-atomic-write"]
+# SQLITE_ENABLE_VFSTRACE (ext/misc/vfstrace.c + CLI -vfstrace, off by default)
+vfstrace = ["sqliters-core/vfstrace", "sqliters-vfs/vfstrace"]
+# SQLITE_ENABLE_MULTIPLEX (test_multiplex.c + CLI -multiplex, off by default)
+multiplex = ["sqliters-core/multiplex", "sqliters-vfs/multiplex"]
+# SQLITE_ENABLE_FILESTAT (func.c sqlite_filestat() + os_unix.c SQLITE_FCNTL_FILESTAT, off by default)
+filestat = ["sqliters-core/filestat"]
+# SQLITE_ENABLE_WALSTAT (func.c sqlite_walstat() + wal.c sqlite3WalStat, off by default)
+walstat = ["sqliters-core/walstat"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

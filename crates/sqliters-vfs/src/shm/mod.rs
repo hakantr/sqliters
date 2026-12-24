@@ -2067,6 +2067,19 @@ impl WalShm {
         self.read_ckpt_info_from_chunk(chunk0)
     }
 
+    /// Non-mutating diagnostic snapshot for `sqlite_walstat()` (`wal.c:4808-4829`).
+    #[doc(hidden)]
+    pub fn walstat_snapshot(&self) -> (Option<WalIndexHeaderData>, Option<WalCkptInfoSnapshot>, usize) {
+        let hdr = self.read_header_verified_internal().ok();
+        let ckpt = self.read_ckpt_info_internal().ok();
+        let n_regions = match &hdr {
+            Some(h) if h.mx_frame > 0 => wal_frame_page(h.mx_frame) as usize + 1,
+            Some(_) => 1,
+            None => usize::from(self.region0.lock().ok().is_some_and(|g| g.is_some())),
+        };
+        (hdr, ckpt, n_regions)
+    }
+
     pub(crate) fn ensure_region_writable_internal(&self, region: u32) -> Result<ShmChunk> {
         self.verify_writer_access()?;
         self.backend.ensure_dms_ready()?;

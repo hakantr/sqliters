@@ -4097,7 +4097,7 @@ pub fn enabled_builtin_function_list() -> impl Iterator<Item = &'static (&'stati
         .filter(|f| sqliters_codegen::builtin_gate::builtin_func_enabled(f.0))
 }
 
-const fn builtin_function_list() -> [(&'static str, &'static str, i64, i64); 164] {
+const fn builtin_function_list() -> [(&'static str, &'static str, i64, i64); 166] {
     use sqliters_codegen::builtin_funcs::BUILTIN_FUNCS;
     use sqliters_codegen::consts::SQLITE_FUNC_INTERNAL;
     use sqliters_types::FunctionFlags;
@@ -4108,7 +4108,7 @@ const fn builtin_function_list() -> [(&'static str, &'static str, i64, i64); 164
 
     // The pinned native dump preserves the sqlite3BuiltinFunctions hash walk.
     // pragmaFunclistLine hides internal functions and inverts SQLITE_FUNC_UNSAFE.
-    let mut rows = [("", "", 0, 0); 164];
+    let mut rows = [("", "", 0, 0); 166];
     let mut builtin = 0;
     let mut row = 0;
     while builtin < BUILTIN_FUNCS.len() {
