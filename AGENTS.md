@@ -43,7 +43,7 @@ sqliters, SQLite'ın Rust'a satır satır portudur. Kullanılan bir kütüphane 
   - 5–9 açıkta bir tam denetim yapılır: bütün test dosyaları C ve Rust ile, ayrıca `cargo test --workspace`.
   - İlk denemede kapanmayan açık listenin sonuna gider. İkinci denemede de kapanmazsa kullanıcıya raporlanır.
 - **Derleme.**
-  - `-j 8` kullanılır. Araç zinciri `rust-toolchain.toml`'dadır: en son kararlı X.Y.Z, şu an 1.100.1.
+  - `-j 8` kullanılır. Araç zinciri `rust-toolchain.toml`'dadır: en son kararlı X.Y.Z, şu an 1.101.0.
   - Derleme sürerken çalışma ağacı değiştirilmez.
   - Geçici `zz_*` testleri iş bitince silinir.
 - **Kayıtlar.**
