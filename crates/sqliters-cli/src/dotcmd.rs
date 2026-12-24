@@ -5114,7 +5114,30 @@ fn meta_command_body(
         }
         lint_dot_command(p, &az);
     } else if c == b'l' && pfx(a0, "load") {
-        return unsupported(p, "load");
+        // shell.c.in:12146-12170
+        if p.fail_if_safe_mode("cannot run .load in safe mode") {
+            return 1;
+        }
+        if n_arg < 2 || az[1].is_empty() {
+            ceprintln!("Usage: .load FILE ?ENTRYPOINT?");
+            return 1;
+        }
+        let z_file = az[1].as_str();
+        let z_proc = if n_arg >= 3 { Some(az[2].as_str()) } else { None };
+        if !p.open_db(false) {
+            return 1;
+        }
+        if let Some(db) = p.db.as_ref() {
+            let _ = db.db_config_enable_load_extension(Some(true));
+            let res = db.load_extension(z_file, z_proc);
+            if p.b_safe_mode_persist {
+                let _ = db.db_config_enable_load_extension(Some(false));
+            }
+            if let Err(err) = res {
+                ceprintln!("Error: {}", err.message);
+                rc = 1;
+            }
+        }
     } else if c == b'l' && pfx(a0, "log") {
         if n_arg != 2 {
             ceprintln!("Usage: .log FILENAME");

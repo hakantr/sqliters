@@ -167,6 +167,9 @@ ext-closure = ["sqliters-core/ext-closure"]
 ext-explain = ["sqliters-core/ext-explain"]
 ext-fuzzer = ["sqliters-core/ext-fuzzer"]
 ext-prefixes = ["sqliters-core/ext-prefixes"]
+ext-fossildelta = ["sqliters-core/ext-fossildelta"]
+# SQLITE_ENABLE_MEMSTATVTAB (ext/misc/memstat.c, off by default)
+memstatvtab = ["sqliters-core/memstatvtab", "sqliters-types/memstatvtab"]
 
 [dependencies]
 sqliters-types = { path = "crates/sqliters-types" }

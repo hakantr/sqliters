@@ -15727,6 +15727,7 @@ fn cmd_load_static_extension(
             "diskused" => sqliters_core::misc_ext::diskused::register_diskused(&conn),
             "zipfile" => sqliters_core::misc_ext::zipfile::register_zipfile(&conn),
             "sqlar" => sqliters_core::misc_ext::sqlar::register_sqlar(&conn),
+            "fossildelta" => sqliters_core::misc_ext::fossildelta::register(&conn),
             #[cfg(feature = "vec1")]
             "vec1" | "vec1testscalar" => sqliters_core::vec1::register_vec1(&conn),
             "vtablog" => conn.register_module(Arc::new(crate::vtab_helpers::VtabLogModule)),

@@ -49,3 +49,5 @@ pub mod spellfix;
 pub mod tryeval;
 #[cfg(feature = "ext-remember")]
 pub mod remember;
+#[cfg(feature = "ext-fossildelta")]
+pub mod fossildelta;

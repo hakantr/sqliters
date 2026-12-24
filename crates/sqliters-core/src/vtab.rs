@@ -406,6 +406,16 @@ impl VTabRegistry {
         if sqliters_types::stmtvtab_enabled() {
             reg.register_module(Arc::new(crate::stmt_vtab::StmtVtabModule));
         }
+        // ext/misc/memstat.c:412: sqlite3MemstatVtabInit (SQLITE_ENABLE_MEMSTATVTAB)
+        #[cfg(feature = "memstatvtab")]
+        {
+            reg.register_module(Arc::new(crate::memstat_vtab::MemstatVtabModule::new(
+                "sqlite_memstat",
+            )));
+            reg.register_module(Arc::new(crate::memstat_vtab::MemstatVtabModule::new(
+                "memstat",
+            )));
+        }
         // vdbevtab.c:469: sqlite3VdbeBytecodeVtabInit (SQLITE_ENABLE_BYTECODE_VTAB)
         if sqliters_types::bytecode_vtab_enabled() {
             reg.register_module(Arc::new(crate::bytecode_vtab::BytecodeVtabModule::bytecode()));
@@ -1609,6 +1619,10 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     }
     fn stmt_vtab_rows(&mut self) -> Vec<sqliters_types::StmtVtabRow> {
         self.ctx.inner.stmt_vtab_rows()
+    }
+
+    fn db_status64(&mut self, op: i32, reset: bool) -> Result<(i64, i64)> {
+        self.ctx.inner.db_status64_in_inner(op, reset)
     }
 
     fn bytecode_vtab_rows(

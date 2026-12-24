@@ -103,6 +103,8 @@ walstat = []
 rbu = []
 # ext/vec1 (sqlite/ext/vec1/vec1.c, off by default)
 vec1 = []
+# SQLITE_ENABLE_MEMSTATVTAB (ext/misc/memstat.c, off by default)
+memstatvtab = []
 
 [lints]
 workspace = true
