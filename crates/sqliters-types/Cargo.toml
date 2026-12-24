@@ -85,6 +85,8 @@ uri-00-error = []
 corrupt-pgno = []
 # SQLITE_ENABLE_SORTER_MMAP (main.c default nMaxSorterMmap=0x7FFFFFFF, off by default)
 sorter-mmap = []
+# SQLITE_OS_KV_OPTIONAL (os_kv.c "kvvfs" key/value VFS, off by default)
+kvvfs = []
 
 [lints]
 workspace = true

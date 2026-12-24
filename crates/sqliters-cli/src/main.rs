@@ -1438,7 +1438,11 @@ pub(crate) fn open_connection(
             if nofollow {
                 flags = OpenFlags(flags.0 | OpenFlags::NOFOLLOW.0);
             }
-            Connection::open_with_flags(path, flags)
+            if let Some(default_vfs) = sqliters::vfs::vfs_find(None) {
+                Connection::open_with_vfs(default_vfs, Some(std::path::Path::new(path)), flags)
+            } else {
+                Connection::open_with_flags(path, flags)
+            }
         }
     }
 }
@@ -3373,10 +3377,28 @@ fn shell_main(argv: &[String]) -> i32 {
             "-heap" | "-mmap" | "-vfs" | "-nonce" | "-cmdline-edit" | "-threadsafe" => {
                 i += 1;
                 let v = option_value!(i);
-                if z == "-vfs" && !matches!(v, "unix" | "unix-none" | "unix-dotfile" | "unix-excl")
-                {
-                    ceprintln!("no such VFS: \"{v}\"");
-                    return 1;
+                if z == "-vfs" {
+                    let chosen: Option<std::sync::Arc<dyn sqliters::Vfs>> = match v {
+                        "unix" => Some(std::sync::Arc::new(sqliters::OsVfs::new())),
+                        "unix-none" => Some(std::sync::Arc::new(
+                            sqliters::OsVfs::new().with_lock_style(sqliters::vfs::UnixLockStyle::None),
+                        )),
+                        "unix-dotfile" => Some(std::sync::Arc::new(
+                            sqliters::OsVfs::new().with_lock_style(sqliters::vfs::UnixLockStyle::Dotfile),
+                        )),
+                        "unix-excl" => Some(std::sync::Arc::new(
+                            sqliters::OsVfs::new().with_lock_style(sqliters::vfs::UnixLockStyle::Excl),
+                        )),
+                        #[cfg(feature = "kvvfs")]
+                        "kvvfs" => Some(std::sync::Arc::new(sqliters::vfs::kvvfs::KvVfs::new())),
+                        other => sqliters::vfs::vfs_find(Some(other)),
+                    };
+                    if let Some(vfs) = chosen {
+                        sqliters::vfs::vfs_register(vfs, true);
+                    } else {
+                        ceprintln!("no such VFS: \"{v}\"");
+                        return 1;
+                    }
                 }
                 if z == "-nonce" {
                     p.z_nonce = Some(v.to_owned());

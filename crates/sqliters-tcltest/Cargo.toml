@@ -62,6 +62,8 @@ uri-00-error = ["sqliters-core/uri-00-error", "sqliters-types/uri-00-error"]
 corrupt-pgno = ["sqliters-core/corrupt-pgno", "sqliters-btree/corrupt-pgno", "sqliters-types/corrupt-pgno"]
 # SQLITE_ENABLE_SORTER_MMAP (off by default)
 sorter-mmap = ["sqliters-core/sorter-mmap", "sqliters-types/sorter-mmap"]
+# SQLITE_OS_KV_OPTIONAL (off by default)
+kvvfs = ["sqliters-core/kvvfs", "sqliters-vfs/kvvfs", "sqliters-types/kvvfs"]
 
 [[bin]]
 name = "testfixture"

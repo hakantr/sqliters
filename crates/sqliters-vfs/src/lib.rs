@@ -107,6 +107,9 @@ mod fetch;
 pub mod appendvfs;
 #[cfg(feature = "cksumvfs")]
 pub mod cksumvfs;
+/// `src/os_kv.c` (`SQLITE_OS_KV_OPTIONAL`)
+#[cfg(feature = "kvvfs")]
+pub mod kvvfs;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};

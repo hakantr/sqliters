@@ -2518,6 +2518,8 @@ impl SqliteTestHost {
             }
         }
         sqliters_vfs::vfs_register(MemoryVfs::for_sqlite_uri("", self.lock_geometry), false);
+        #[cfg(feature = "kvvfs")]
+        sqliters_vfs::kvvfs::kvvfs_init();
     }
 
     /// sqlite3_vfs_find(0): the head of the registered list.

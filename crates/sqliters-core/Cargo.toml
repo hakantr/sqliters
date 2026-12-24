@@ -88,6 +88,8 @@ uri-00-error = ["sqliters-types/uri-00-error"]
 corrupt-pgno = ["sqliters-btree/corrupt-pgno", "sqliters-types/corrupt-pgno"]
 # SQLITE_ENABLE_SORTER_MMAP
 sorter-mmap = ["sqliters-types/sorter-mmap"]
+# SQLITE_OS_KV_OPTIONAL
+kvvfs = ["sqliters-vfs/kvvfs", "sqliters-types/kvvfs"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

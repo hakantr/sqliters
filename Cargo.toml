@@ -113,6 +113,8 @@ uri-00-error = ["sqliters-core/uri-00-error"]
 corrupt-pgno = ["sqliters-core/corrupt-pgno"]
 # SQLITE_ENABLE_SORTER_MMAP
 sorter-mmap = ["sqliters-core/sorter-mmap"]
+# SQLITE_OS_KV_OPTIONAL (os_kv.c "kvvfs" key/value VFS, off by default)
+kvvfs = ["sqliters-core/kvvfs", "sqliters-vfs/kvvfs"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

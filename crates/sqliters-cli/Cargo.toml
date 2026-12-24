@@ -91,6 +91,8 @@ uri-00-error = ["sqliters/uri-00-error"]
 corrupt-pgno = ["sqliters/corrupt-pgno"]
 # SQLITE_ENABLE_SORTER_MMAP (off by default)
 sorter-mmap = ["sqliters/sorter-mmap"]
+# SQLITE_OS_KV_OPTIONAL (off by default)
+kvvfs = ["sqliters/kvvfs"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

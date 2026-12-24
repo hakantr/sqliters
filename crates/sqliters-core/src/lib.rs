@@ -5081,6 +5081,13 @@ impl Connection {
         flags: OpenFlags,
         options: ConnectionOpenOptions,
     ) -> Result<Self> {
+        #[cfg(feature = "kvvfs")]
+        let (p, flags) = match p.to_str() {
+            // main.c:3621-3632 (`SQLITE_OS_KV_OPTIONAL`): magic filenames ":localStorage:" and ":sessionStorage:".
+            Some(":localStorage:") => (Path::new("file:local?vfs=kvvfs"), flags | OpenFlags::URI),
+            Some(":sessionStorage:") => (Path::new("file:session?vfs=kvvfs"), flags | OpenFlags::URI),
+            _ => (p, flags),
+        };
         let uri_enabled = flags.contains(OpenFlags::URI) || options.uri;
         let mut effective_options = options;
         if flags.contains(OpenFlags::URI) {
@@ -5230,6 +5237,13 @@ impl Connection {
         flags: OpenFlags,
         options: ConnectionOpenOptions,
     ) -> Result<Self> {
+        #[cfg(feature = "kvvfs")]
+        let (path, flags) = match path.and_then(Path::to_str) {
+            // main.c:3621-3632 (`SQLITE_OS_KV_OPTIONAL`): magic filenames ":localStorage:" and ":sessionStorage:".
+            Some(":localStorage:") => (Some(Path::new("file:local?vfs=kvvfs")), flags | OpenFlags::URI),
+            Some(":sessionStorage:") => (Some(Path::new("file:session?vfs=kvvfs")), flags | OpenFlags::URI),
+            _ => (path, flags),
+        };
         let mut effective_options = options;
         if flags.contains(OpenFlags::URI) {
             effective_options.uri = true;
@@ -5382,7 +5396,12 @@ impl Connection {
         let database_kind = btree.pager().db_kind();
         let is_readonly = btree.pager().is_readonly();
         let connection_encoding = btree.encoding();
-        let temp_store = if open_options.temp_store_memory {
+        // main.c:3666-3670 (`SQLITE_OS_KV || SQLITE_OS_KV_OPTIONAL`): kvvfs forces temp_store=MEMORY.
+        #[cfg(feature = "kvvfs")]
+        let is_kvvfs = btree.pager().vfs().name().eq_ignore_ascii_case("kvvfs");
+        #[cfg(not(feature = "kvvfs"))]
+        let is_kvvfs = false;
+        let temp_store = if open_options.temp_store_memory || is_kvvfs {
             TempStoreMode::Memory
         } else {
             TempStoreMode::Default

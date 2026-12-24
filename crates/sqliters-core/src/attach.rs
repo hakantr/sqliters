@@ -119,7 +119,7 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
         }
     } else {
         let vfs = parsed.named_vfs(ctx.inner.db_set.disk_vfs());
-        let full_path = if parsed.sqlite_memdb {
+        let full_path = if parsed.sqlite_memdb || vfs.name().eq_ignore_ascii_case("kvvfs") {
             PathBuf::from(&parsed.path)
         } else {
             resolve_disk_path(&ctx.inner.working_dir, &parsed.path)

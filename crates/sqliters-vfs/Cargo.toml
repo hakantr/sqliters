@@ -19,6 +19,8 @@ cksumvfs = []
 snapshot = []
 # SQLITE_ENABLE_8_3_NAMES (os_unix.c 8_3_names -shm suffix shortening, off by default)
 8-3-names = ["sqliters-types/8-3-names"]
+# SQLITE_OS_KV_OPTIONAL (os_kv.c "kvvfs" key/value VFS, off by default)
+kvvfs = []
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }
