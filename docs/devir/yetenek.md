@@ -1572,3 +1572,41 @@ Koordinatör Tur 28 yönergesindeki **Görev 28A** (`memstatvtab` + `ext-fossild
   - `sqlite/test/memsubsys1.test`: **23/23 PASS**
   - `sqlite/test/ctime.test`: **90/90 PASS**
 - **Süreç & çalışma ağacı:** `ps` ile bu worktree'ye ait sahipsiz süreç **0**; `/tmp/v1*` temiz; yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli.
+
+
+---
+
+# Tur 38 (Koordinatör Tur 29 — Son Tcl Farkı `rtreefuzz001-500` 10/10 = C + Faz 3 `F3.1`–`F3.7`, `F3.9` `ctime.c`/`option_env!`/`SQLITE_OMIT_*`/Profil Matrisi, 2026-12-24)
+
+Koordinatör Tur 29 yönergesindeki **Görev 29A** (1554 dosyalık Tcl paketindeki son gerçek alt test farkı `rtreefuzz001-500`), **Görev 29B** (`F3.1`–`F3.3`: dinamik `ctime.c` + `option_env!` + `test_config.c` `sqlite_options` eşitlemesi) ve **Görev 29C** (`F3.4`–`F3.7`, `F3.9`: 61 varsayılan açık `SQLITE_OMIT_*` Cargo feature'ı + C eşlik kapıları + `feature_inventory.py` + `check-profiles.sh`) tamamlandı ve 4 mantıksal commit hâlinde doğrulandı (`#![forbid(unsafe_code)]`, yalnız `std`, 0 Clippy uyarısı).
+
+**Bu turdaki commit'ler (`yetenek`, `8a0b1ce9..3dbd97a2`, baz `75d4e364`):**
+
+1. `8a0b1ce9` — **Görev 29A (`rtreefuzz001-500` 10/10 = C):**
+   - Kök neden: `crates/sqliters-codegen/src/select.rs:1355` (`selectExpander` `SELECT *` açılımı) bozuk gölge tablo `"t1_rowid"` (`n\xf8deno`) için `TK_ID` düğümü üretirken `Column::z_cn_name` (kayıplı UTF-8 `n\u{fffd}deno`) metnini alıp `Column::z_cn_name_raw` ham baytlarını `Expr::z_token_raw`'a kopyalamadığı için `resolve.rs` bayt düzeyi sütun araması `no such column: n\ufffddeno` ile düşüyordu.
+   - `crates/sqliters-codegen/src/select.rs` (`selectExpander` + `sqlite3ColumnsFromExprList`) ve `crates/sqliters-codegen/src/resolve.rs:490` (`sqlite3_column_index_bytes`) düzeltildi.
+   - **Doğrulama:** `sqlite/ext/rtree/rtreefuzz001.test` **10/10 PASS (= C)**; `rtree5`/`9`/`B`/`D`/`E`/`F`/`G`/`H`/`I` + `badutf`/`badutf2` 12/12 dosya **%100 PASS**.
+2. `c7c8e0a0` — **Görev 29B (`F3.2` dinamik `ctime.c` + `option_env!`, `F3.3` `sqlite_options` senkronizasyonu):**
+   - `crates/sqliters-types/src/limits.rs`: `const fn parse_const_u64`/`parse_const_i32` + `option_env!("SQLITE_*")` derleme zamanı sınır desteği.
+   - `crates/sqliters-types/src/compile_options.rs` & `lib.rs`: sabit `SQLITE_REFERENCE_COMPILE_OPTIONS` kaldırıldı; `sqlite/tool/mkctimec.tcl` mantığıyla `ctime_valued_opt!` (`option_env!("SQLITE_*")`), `cfg!(feature = ...)`, çalışma anı bayrakları ve alfabetik `lsort` (`sort_unstable` + `dedup`) üreten dinamik `compile_options()` port edildi; birim test `compile_options::tests` eklendi.
+   - `crates/sqliters-tcltest/src/harness.rs`: `api_armor` -> `cfg!(feature = "api-armor")`, `worker_threads` -> `option_env!("SQLITE_MAX_WORKER_THREADS")`, `sync_capability_from_ctime` ile `::sqlite_options(...)` tüm `ENABLE_*`/`OMIT_*` girdilerinde `sqlite_compileoption_used` ile eşitlendi.
+   - **Doğrulama:** `sqliters-cli --no-default-features` vs C `sqlite3` **0 fark**, varsayılan `sqliters-cli` vs C `sqlite3_ext` **0 fark**, `ctime.test` **90/90 PASS**.
+3. `febad6b8` — **Görev 29C-1 (`F3.1`, `F3.4`, `F3.5`: 61 varsayılan açık `SQLITE_OMIT_*` Cargo feature'ı + C kapıları):**
+   - Tüm çalışma alanı `Cargo.toml` dosyalarında (`sqliters-types`, `sqliters-vfs`, `sqliters-pager`, `sqliters-btree`, `sqliters-syntax`, `sqliters-ext`, `sqliters-vdbe`, `sqliters-codegen`, `sqliters-core`, kök `sqliters`, `sqliters-tcltest`) `default = ["std-features"]` altında 61 pozitif `SQLITE_OMIT_*` feature'ı (`docs/OZELLIKLER.md` §3) tanımlandı; iç bağımlılıklar `default-features = false` yapıldı (`sqliters-cli` varsayılan olarak `std-features` taşıdığı için `--no-default-features` = çıplak C `sqlite3` korundu).
+   - `crates/sqliters-types/src/compile_options.rs`: `pub mod omit` (61 `pub const fn has_*()`) ve `OMIT_*` üretimi (`mkctimec.tcl:375` `OMIT_DATETIME_FUNCS || OMIT_FLOATING_POINT` dâhil).
+   - C eşlik kapıları: `builtin_gate.rs` (JSON/datetime/window/compileoption/load_extension/randomness/round), `pragma.rs` (tüm PRAGMA aileleri + `OMIT_PRAGMA` + `OMIT_WAL`), `window.rs`, `upsert.rs`, `vtab.rs` (codegen + core), `trigger.rs`, `analyze.rs`, `ddl.rs`, `alter.rs`, `build_tab.rs`, `select.rs`, `parse.rs`, `insert.rs`, `delete.rs`, `where_.rs`, `whereexpr.rs`, `tokenize.rs`, `date.rs`, `balance.rs`, `sqliters-core/src/lib.rs` (`serialize`/`deserialize`/`load_extension`/`set_authorizer`/`progress_handler`/`column_decltype`/`blob_open`), + `crates/sqliters-core/src/bin/profile_probe.rs`.
+4. `3dbd97a2` — **Görev 29C-2 (`F3.6`, `F3.7`, `F3.9` envanter & profil doğrulama betikleri + `mkctimec.tcl:99` `OMIT_TRACE` eşliği):**
+   - `tools/c-ref/feature_inventory.py` (`F3.9`): `sqlite/src/*.{c,h}` içindeki `#if/#ifdef/#ifndef` `SQLITE_ENABLE_*` / `SQLITE_OMIT_*` bloklarını sayıp Cargo feature eşlemesini raporlar (`ENABLE 49/65`, `OMIT 61/68` eşleşti; kalan 7 OMIT belgeli C-özgü seçenekler).
+   - `tools/c-ref/check-profiles.sh` (`F3.6`, `F3.7`): `bare`, `cli-ref`, `full` (43 taşınabilir `SQLITE_ENABLE_*`) ve `minimal` (12 amalgamasyon-uyumlu `SQLITE_OMIT_*` + ultra-minimal `--no-default-features`) profillerini canlı C `sqlite3`/`sqlite3_ext`/`gcc sqlite3.c` derlemelerine karşı `PRAGMA compile_options` + duman SQL ile doğrular.
+   - `crates/sqliters-types/src/compile_options.rs` & `harness.rs`: `mkctimec.tcl:99` (`boolean_defnnz_options` `SQLITE_OMIT_TRACE` varsayılan `1`) C eşliğiyle hizalandı.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **`tools/c-ref/check-profiles.sh`:** **4/4 profil PASS (`bare` 0 fark, `cli-ref` 0 fark, `full` 0 fark, `minimal` 0 fark + ultra-minimal OMIT kapıları doğrulandı)**.
+- **`tools/c-ref/feature_inventory.py`:** `ENABLE 49/65 mapped, OMIT 61/68 mapped (159 Cargo features)`.
+- **Varsayılan ikililer & Clippy:**
+  - `nice -n 19 cargo build -j 4 -p sqliters-cli -p sqliters-tcltest --bins`: **0 hata, 0 uyarı**.
+  - Dokunulan/eklenen tüm dosyalarda Clippy **0 uyarı**.
+  - `diff -u` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters` `PRAGMA compile_options`): **0 fark**.
+- **Tcl süitleri (varsayılan `tclsuite`):** `rtreefuzz001.test` **10/10 PASS (= C)**, `ctime.test` **90/90 PASS**, `memsubsys1.test` **23/23 PASS**, `pragma.test` **235/235 PASS** — **4/4 dosya 358/358 PASS**.
+- **Süreç & çalışma ağacı:** `ps` ile bu worktree'ye ait sahipsiz süreç **0**; yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli.
