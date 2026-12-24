@@ -72,8 +72,10 @@ sorter-references = ["sqliters-codegen/sorter-references", "sqliters-types/sorte
 explain-comments = ["sqliters-codegen/explain-comments", "sqliters-vdbe/explain-comments", "sqliters-types/explain-comments"]
 # SQLITE_ENABLE_TUNING
 tuning = ["sqliters-codegen/tuning", "sqliters-types/tuning"]
+# Code-only feature for SQLITE_ENABLE_SNAPSHOT (sqlite3_rsync)
+snapshot-code = ["sqliters-btree/snapshot-code", "sqliters-pager/snapshot-code", "sqliters-vfs/snapshot-code"]
 # SQLITE_ENABLE_SNAPSHOT
-snapshot = ["sqliters-btree/snapshot", "sqliters-pager/snapshot", "sqliters-vfs/snapshot", "sqliters-types/snapshot"]
+snapshot = ["snapshot-code", "sqliters-btree/snapshot", "sqliters-pager/snapshot", "sqliters-vfs/snapshot", "sqliters-types/snapshot"]
 # SQLITE_ENABLE_UNLOCK_NOTIFY
 unlock-notify = ["sqliters-btree/unlock-notify", "sqliters-types/unlock-notify"]
 # SQLITE_ENABLE_MEMORY_MANAGEMENT

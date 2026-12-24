@@ -1560,13 +1560,13 @@ impl Drop for OwnedWriterTxnGuard {
 
 /// RAII guard holding `EXCLUSIVE WAL_CKPT_LOCK` during `sqlite3WalSnapshotRecover` (`wal.c:3448`)
 /// without disturbing the caller's active `WAL_READ_LOCK`.
-#[cfg(feature = "snapshot")]
+#[cfg(feature = "snapshot-code")]
 pub struct SnapshotRecoverGuard<'a> {
     shm: &'a WalShm,
     active: bool,
 }
 
-#[cfg(feature = "snapshot")]
+#[cfg(feature = "snapshot-code")]
 impl<'a> SnapshotRecoverGuard<'a> {
     pub(crate) fn new(shm: &'a WalShm) -> Self {
         Self { shm, active: true }
@@ -1597,7 +1597,7 @@ impl<'a> SnapshotRecoverGuard<'a> {
     }
 }
 
-#[cfg(feature = "snapshot")]
+#[cfg(feature = "snapshot-code")]
 impl Drop for SnapshotRecoverGuard<'_> {
     fn drop(&mut self) {
         if self.active {

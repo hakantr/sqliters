@@ -15,8 +15,11 @@ unsafe_op_in_unsafe_fn = "deny"
 appendvfs = []
 # ext/misc/cksumvfs.c: the "cksmvfs" checksum VFS shim
 cksumvfs = []
+# Code-only feature for SQLITE_ENABLE_SNAPSHOT so sqliters-cli (sqlite3_rsync) can use it
+# without emitting ENABLE_SNAPSHOT in default PRAGMA compile_options.
+snapshot-code = []
 # SQLITE_ENABLE_SNAPSHOT (wal.c snapshot SHM lock/header helpers, off by default)
-snapshot = []
+snapshot = ["snapshot-code"]
 # SQLITE_ENABLE_8_3_NAMES (os_unix.c 8_3_names -shm suffix shortening, off by default)
 8-3-names = ["sqliters-types/8-3-names"]
 # SQLITE_OS_KV_OPTIONAL (os_kv.c "kvvfs" key/value VFS, off by default)

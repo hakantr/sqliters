@@ -1592,3 +1592,225 @@ impl Drop for SysMapView {
 pub(crate) fn shm_barrier() {
     fence(Ordering::SeqCst);
 }
+
+// ---------------------------------------------------------------------------
+// Minimal POSIX signal + poll/inotify helpers for `sqlite3_rsync`
+// (`sqlite/tool/sqlite3_rsync.c`: watchSignal, watchIgnoreCtrlC, watchOpen,
+// watchWait, replicaFlood). Kept exclusively in `sqliters-vfs/src/sys/unix.rs`
+// so `sqliters-cli` maintains `#![forbid(unsafe_code)]`.
+// ---------------------------------------------------------------------------
+
+const SIGINT: std::ffi::c_int = 2;
+const SIGPIPE: std::ffi::c_int = 13;
+const SIGTERM: std::ffi::c_int = 15;
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
+
+const POLLIN: i16 = 0x0001;
+const POLLOUT: i16 = 0x0004;
+
+#[cfg(target_os = "linux")]
+type NfdsT = u64;
+#[cfg(target_os = "macos")]
+type NfdsT = u32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PollFd {
+    fd: std::ffi::c_int,
+    events: i16,
+    revents: i16,
+}
+
+unsafe extern "C" {
+    fn signal(sig: std::ffi::c_int, handler: usize) -> usize;
+    fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: std::ffi::c_int) -> std::ffi::c_int;
+    fn read(fd: std::ffi::c_int, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    #[cfg(target_os = "linux")]
+    fn inotify_init1(flags: std::ffi::c_int) -> std::ffi::c_int;
+    #[cfg(target_os = "linux")]
+    fn inotify_add_watch(
+        fd: std::ffi::c_int,
+        pathname: *const c_char,
+        mask: u32,
+    ) -> std::ffi::c_int;
+}
+
+static RSYNC_WATCH_STOP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn rsync_watch_signal_handler(_sig: std::ffi::c_int) {
+    RSYNC_WATCH_STOP.store(true, Ordering::Relaxed);
+}
+
+/// Ignores `SIGPIPE` so writing to a closed peer pipe returns `EPIPE` rather than terminating
+/// (`sqlite3_rsync.c:309`).
+pub fn rsync_ignore_sigpipe() {
+    // SAFETY: `SIG_IGN` is a valid disposition for `SIGPIPE`.
+    unsafe {
+        let _ = signal(SIGPIPE, SIG_IGN);
+    }
+}
+
+/// `watchIgnoreCtrlC(bIgnore)` (`sqlite3_rsync.c:1691`).
+pub fn rsync_ignore_ctrl_c(ignore: bool) {
+    let disp = if ignore { SIG_IGN } else { SIG_DFL };
+    // SAFETY: `SIG_IGN` and `SIG_DFL` are valid dispositions for `SIGINT`.
+    unsafe {
+        let _ = signal(SIGINT, disp);
+    }
+}
+
+/// Installs async-signal-safe `SIGINT`/`SIGTERM` handlers setting the stop flag
+/// (`sqlite3_rsync.c:2002-2003`).
+pub fn rsync_install_stop_signals() {
+    RSYNC_WATCH_STOP.store(false, Ordering::Relaxed);
+    let handler = rsync_watch_signal_handler as *const () as usize;
+    // SAFETY: `rsync_watch_signal_handler` performs only a lock-free `AtomicBool::store`.
+    unsafe {
+        let _ = signal(SIGINT, handler);
+        let _ = signal(SIGTERM, handler);
+    }
+}
+
+/// Restores default `SIGINT`/`SIGTERM` handlers (`sqlite3_rsync.c:2548-2549`).
+pub fn rsync_restore_default_signals() {
+    // SAFETY: `SIG_DFL` is a valid disposition for `SIGINT` and `SIGTERM`.
+    unsafe {
+        let _ = signal(SIGINT, SIG_DFL);
+        let _ = signal(SIGTERM, SIG_DFL);
+    }
+}
+
+/// Returns `true` if `SIGINT` or `SIGTERM` was received (`watchStop`).
+pub fn rsync_stop_requested() -> bool {
+    RSYNC_WATCH_STOP.load(Ordering::Relaxed)
+}
+
+/// File-modification watcher for a WAL file (`watchOpen`/`watchWait`, `sqlite3_rsync.c:1866-1953`).
+pub struct RsyncWalWatcher {
+    fd: Option<std::os::fd::OwnedFd>,
+}
+
+impl RsyncWalWatcher {
+    /// Opens a watcher on `wal_path` (Linux `inotify(7)` `IN_MODIFY`; no-op fallback elsewhere).
+    pub fn open(wal_path: &Path) -> Self {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            const IN_NONBLOCK: std::ffi::c_int = 0o4000;
+            const IN_CLOEXEC: std::ffi::c_int = 0o2_000_000;
+            const IN_MODIFY: u32 = 0x0000_0002;
+            if let Ok(cpath) = CString::new(wal_path.as_os_str().as_bytes()) {
+                // SAFETY: `inotify_init1` takes valid flags and returns a new fd or -1.
+                let fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
+                if fd >= 0 {
+                    // SAFETY: `fd` is a valid inotify fd and `cpath` is NUL-terminated.
+                    let wd = unsafe { inotify_add_watch(fd, cpath.as_ptr(), IN_MODIFY) };
+                    if wd >= 0 {
+                        // SAFETY: `fd` is freshly owned by this struct.
+                        let owned = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+                        return Self { fd: Some(owned) };
+                    }
+                    // SAFETY: `fd` is valid and unowned on error path.
+                    unsafe {
+                        let _ = close(fd);
+                    }
+                }
+            }
+            Self { fd: None }
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let _ = wal_path;
+            Self { fd: None }
+        }
+    }
+
+    /// Waits up to `ms` milliseconds for `in_fd` to become readable/closed (`0x01`) or for the
+    /// WAL file to be modified (`0x02`).
+    pub fn wait(&self, in_fd: RawFd, mut ms: i32) -> u8 {
+        let mut pfds = [
+            PollFd {
+                fd: in_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: -1,
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: NfdsT = if let Some(ref owned) = self.fd {
+            pfds[1].fd = owned.as_raw_fd();
+            2
+        } else {
+            if ms > 100 {
+                ms = 100;
+            }
+            1
+        };
+        // SAFETY: `pfds` has `nfds` valid entries.
+        let rc = unsafe { poll(pfds.as_mut_ptr(), nfds, ms) };
+        if rc <= 0 {
+            return 0;
+        }
+        let mut res = 0u8;
+        if pfds[0].revents != 0 {
+            res |= 0x01;
+        }
+        if nfds == 2 && pfds[1].revents != 0 {
+            let mut buf = [0u8; 1024];
+            let wfd = pfds[1].fd;
+            loop {
+                // SAFETY: `wfd` is a non-blocking inotify fd; `buf` is valid writable memory.
+                let n = unsafe { read(wfd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+            res |= 0x02;
+        }
+        res
+    }
+}
+
+/// Polls `in_fd` (`POLLIN`) and `out_fd` (`POLLOUT`) for `--flood-replica`
+/// (`sqlite3_rsync.c:2755-2774`). Returns `1` if input arrived or output errored, `0` if output
+/// is ready to write with no input, or `-1` on poll error.
+pub fn rsync_poll_flood(in_fd: RawFd, out_fd: RawFd) -> i32 {
+    let mut pfds = [
+        PollFd {
+            fd: in_fd,
+            events: POLLIN,
+            revents: 0,
+        },
+        PollFd {
+            fd: out_fd,
+            events: POLLOUT,
+            revents: 0,
+        },
+    ];
+    loop {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        // SAFETY: `pfds` has 2 valid entries.
+        let rc = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return -1;
+        }
+        if pfds[0].revents != 0 || (pfds[1].revents & !POLLOUT) != 0 {
+            return 1;
+        }
+        return 0;
+    }
+}

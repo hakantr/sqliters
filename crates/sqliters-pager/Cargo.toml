@@ -8,7 +8,8 @@ license.workspace = true
 
 [features]
 test-diagnostics = ["sqliters-types/test-diagnostics"]
-snapshot = ["sqliters-types/snapshot", "sqliters-vfs/snapshot"]
+snapshot-code = ["sqliters-vfs/snapshot-code"]
+snapshot = ["snapshot-code", "sqliters-types/snapshot", "sqliters-vfs/snapshot"]
 memory-management = ["sqliters-types/memory-management"]
 8-3-names = ["sqliters-vfs/8-3-names", "sqliters-types/8-3-names"]
 atomic-write = ["sqliters-types/atomic-write"]

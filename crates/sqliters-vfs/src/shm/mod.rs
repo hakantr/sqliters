@@ -26,7 +26,7 @@ pub use locks::{
     WAL_WRITE_LOCK, WalLockMode, WalLockState, WalReadGuard, WriterTxnGuard, wal_lock_byte_offset,
     wal_read_lock_slot,
 };
-#[cfg(feature = "snapshot")]
+#[cfg(feature = "snapshot-code")]
 pub use locks::SnapshotRecoverGuard;
 pub use mapping::{
     MapView, SHM_CHUNK_SIZE, ShmChunk, WAL_LOCK_LEN, WAL_LOCK_OFFSET, checked_region_byte_range,
@@ -337,7 +337,7 @@ impl WalIndexHeaderData {
 
     /// Encodes this 48-byte `WalIndexHdr` verbatim (matching C `memcpy` in `sqlite3WalSnapshotGet`,
     /// `wal.c:4663`, preserving `aSalt` in big-endian wire order).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn to_raw_bytes(&self) -> [u8; WALINDEX_HDR_COPY_LEN] {
         let raw_sz_page: u16 = if self.page_size == 65_536 {
             1
@@ -362,7 +362,7 @@ impl WalIndexHeaderData {
     }
 
     /// Decodes a raw 48-byte `WalIndexHdr` snapshot blob verbatim (`wal.c:4679`, `test1.c:2892`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn from_raw_bytes(raw: &[u8; WALINDEX_HDR_COPY_LEN]) -> Self {
         let raw_sz_page = u16::from_ne_bytes([raw[14], raw[15]]);
         let page_size = if raw_sz_page == 1 {
@@ -1436,9 +1436,9 @@ impl WalShm {
         }
         let st = self.lock_state_guard()?;
         st.ensure_healthy()?;
-        #[cfg(feature = "snapshot")]
+        #[cfg(feature = "snapshot-code")]
         let non_ckpt_shared_mask = st.held_mask() & !WalLockState::shared_bit(WAL_CKPT_LOCK);
-        #[cfg(not(feature = "snapshot"))]
+        #[cfg(not(feature = "snapshot-code"))]
         let non_ckpt_shared_mask = st.held_mask();
         if st.mode() != WalLockMode::Idle || non_ckpt_shared_mask != 0 {
             return Err(SqliteError::misuse(
@@ -1449,7 +1449,7 @@ impl WalShm {
     }
 
     /// Acquires `SHARED WAL_CKPT_LOCK` (`wal.c:3506, 4715`, `SQLITE_ENABLE_SNAPSHOT`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn lock_ckpt_shared(&self) -> Result<()> {
         let conn_id = self.ensure_open_and_healthy()?;
         self.backend
@@ -1460,7 +1460,7 @@ impl WalShm {
     }
 
     /// Releases `SHARED WAL_CKPT_LOCK` (`wal.c:3569, 4737`, `SQLITE_ENABLE_SNAPSHOT`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn unlock_ckpt_shared(&self) -> Result<()> {
         let conn_id = self.ensure_open_and_healthy()?;
         self.backend
@@ -1472,7 +1472,7 @@ impl WalShm {
 
     /// Acquires `EXCLUSIVE WAL_CKPT_LOCK` while retaining the active read lock for
     /// `sqlite3WalSnapshotRecover` (`wal.c:3448`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn acquire_snapshot_recover_lock(&self) -> Result<SnapshotRecoverGuard<'_>> {
         let conn_id = self.ensure_open_and_healthy()?;
         self.backend
