@@ -34,6 +34,11 @@ multiplex-code = []
 multiplex = ["multiplex-code", "sqliters-types/multiplex"]
 # SQLITE_ENABLE_FILESTAT (os_unix.c SQLITE_FCNTL_FILESTAT, off by default)
 filestat = ["sqliters-types/filestat"]
+# Code-only feature for SQLITE_ENABLE_RBU so sqliters-cli (`rbu` binary) can use it
+# without emitting ENABLE_RBU in default PRAGMA compile_options.
+rbu-code = []
+# SQLITE_ENABLE_RBU (ext/rbu/sqlite3rbu.c RBU VFS shim, off by default)
+rbu = ["rbu-code", "sqliters-types/rbu"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

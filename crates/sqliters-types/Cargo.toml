@@ -99,6 +99,8 @@ multiplex = []
 filestat = []
 # SQLITE_ENABLE_WALSTAT (func.c sqlite_walstat(), off by default)
 walstat = []
+# SQLITE_ENABLE_RBU (ext/rbu/sqlite3rbu.c, off by default)
+rbu = []
 
 [lints]
 workspace = true

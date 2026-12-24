@@ -122,6 +122,8 @@ pub mod vfstrace;
 /// `src/test_multiplex.c` (`SQLITE_ENABLE_MULTIPLEX`)
 #[cfg(feature = "multiplex-code")]
 pub mod multiplex;
+#[cfg(feature = "rbu-code")]
+pub mod rbu_vfs;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -680,6 +682,35 @@ pub trait VfsFile: Send + Sync {
     #[cfg(feature = "filestat")]
     fn filestat(&self) -> Option<String> {
         None
+    }
+
+    /// `SQLITE_FCNTL_RBU` (`sqlite3rbu.c:5170`): attaches an RBU handle to the bottom-most RBU VFS
+    /// file in the stack (`SQLITE_NOTFOUND` when no RBU VFS is present).
+    #[cfg(feature = "rbu-code")]
+    fn file_control_rbu(&self, _bridge: &Arc<rbu_vfs::RbuVfsBridge>) -> Result<()> {
+        Err(SqliteError::new(
+            ErrorCode::NotFound,
+            ErrorCode::NotFound.as_str(),
+        ))
+    }
+
+    /// `SQLITE_FCNTL_RBUCNT` (`sqlite3rbu.c:5196`): counts RBU VFS layers on the RBU source DB
+    /// and disables EXCLUSIVE locks on its handle. Always falls through to `SQLITE_NOTFOUND`.
+    #[cfg(feature = "rbu-code")]
+    fn file_control_rbucnt(&self, _bridge: &Arc<rbu_vfs::RbuVfsBridge>) -> Result<()> {
+        Err(SqliteError::new(
+            ErrorCode::NotFound,
+            ErrorCode::NotFound.as_str(),
+        ))
+    }
+
+    /// `SQLITE_FCNTL_ZIPVFS` (`sqlite3rbu.c:5182`): probes for a zipvfs layer below RBU.
+    #[cfg(feature = "rbu-code")]
+    fn file_control_zipvfs(&self) -> Result<()> {
+        Err(SqliteError::new(
+            ErrorCode::NotFound,
+            ErrorCode::NotFound.as_str(),
+        ))
     }
 
     /// A file that wraps another one (the `sqlite3_io_methods` interposer of

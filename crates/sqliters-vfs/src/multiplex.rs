@@ -728,6 +728,18 @@ impl VfsFile for MultiplexFile {
         self.with_sub0(|f| f.file_control_int(op, arg)).flatten()
     }
 
+    #[cfg(feature = "rbu-code")]
+    fn file_control_rbu(&self, bridge: &Arc<crate::rbu_vfs::RbuVfsBridge>) -> Result<()> {
+        self.with_sub0(|f| f.file_control_rbu(bridge))
+            .unwrap_or_else(|| Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str())))
+    }
+
+    #[cfg(feature = "rbu-code")]
+    fn file_control_rbucnt(&self, bridge: &Arc<crate::rbu_vfs::RbuVfsBridge>) -> Result<()> {
+        self.with_sub0(|f| f.file_control_rbucnt(bridge))
+            .unwrap_or_else(|| Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str())))
+    }
+
     /// `multiplexFileControl` for SQLITE_FCNTL_PRAGMA: the `multiplex_*` pragmas.
     fn pragma_file_control(&self, name: &str, value: Option<&str>) -> Result<Option<String>> {
         if !self.group.shared.initialized.load(Ordering::SeqCst) {
