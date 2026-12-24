@@ -3453,7 +3453,8 @@ fn filter_to_value(f: &Vec1Filter) -> Value {
     }
 }
 
-/// `vec1ScanBlocked` (`vec1.c:8394` scalar path).
+/// `vec1ScanBlocked` (`vec1.c:8394` blocked PQ scan path).
+#[optimize(speed)]
 #[allow(clippy::too_many_arguments)]
 fn scan_blocked(
     p_heap: &mut Vec1AnnHeap,
@@ -3472,6 +3473,7 @@ fn scan_blocked(
     } else {
         n_codebook
     };
+    let tables = &a_dist.as_chunks::<VEC1_PQ_CODEBOOK_SZ>().0[..n_codebook];
 
     let mut i_off = VEC1_LIST_SZHDR + n_entry * sz_rowid;
     let mut i_blk = 0usize;
@@ -3481,13 +3483,13 @@ fn scan_blocked(
         let n_slot = VEC1_PQ_BLOCKSIZE.min(n_entry - i_blk * VEC1_PQ_BLOCKSIZE);
         let mut a_acc = [0.0f32; VEC1_PQ_BLOCKSIZE];
 
+        let code_chunks = &a_blk[n_norm * VEC1_PQ_BLOCKSIZE..]
+            .as_chunks::<VEC1_PQ_BLOCKSIZE>()
+            .0[..n_codebook];
         let mut skipped = false;
-        for i_book in 0..n_codebook {
-            let a_table = &a_dist[i_book * VEC1_PQ_CODEBOOK_SZ..(i_book + 1) * VEC1_PQ_CODEBOOK_SZ];
-            let code_off = (i_book + n_norm) * VEC1_PQ_BLOCKSIZE;
-            let a_code = &a_blk[code_off..code_off + VEC1_PQ_BLOCKSIZE];
-            for jj in 0..VEC1_PQ_BLOCKSIZE {
-                a_acc[jj] += a_table[usize::from(a_code[jj])];
+        for (i_book, (a_table, a_code)) in tables.iter().zip(code_chunks.iter()).enumerate() {
+            for (acc, &code) in a_acc.iter_mut().zip(a_code.iter()) {
+                *acc += a_table[usize::from(code)];
             }
             if i_book >= i_early && (i_book & 0x03) == 0x03 {
                 let f_min = p_heap.f_min as f32;

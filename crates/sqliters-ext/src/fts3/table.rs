@@ -310,7 +310,7 @@ impl Fts3Table {
         };
         let tokenizer = Arc::clone(&self.tokenizer);
         // xOpen(pTokenizer, zText, -1): the text ends at the first NUL (strlen)
-        let text = text.split(|&c| c == 0).next().unwrap_or(&[]);
+        let text = text.split_once(|&c| c == 0).map_or(text, |(h, _)| h);
         let mut cur = tokenizer.open(text)?;
         if tokenizer.version() >= 1 {
             cur.set_languageid(langid)?;

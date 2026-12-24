@@ -97,7 +97,7 @@ struct TokenizeCursor {
 }
 
 fn column_text(bytes: &[u8]) -> String {
-    let text = bytes.split(|&byte| byte == 0).next().unwrap_or_default();
+    let text = bytes.split_once(|&b| b == 0).map_or(bytes, |(h, _)| h);
     String::from_utf8_lossy(text).into_owned()
 }
 

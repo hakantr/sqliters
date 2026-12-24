@@ -1685,3 +1685,60 @@ Ana çalışma ağacında `d35` kapanış tam denetimi sürerken CPU çekişmesi
    - **Sınıf (d) (`U-D01`–`U-D09`):** `sqlite.org/forum` ve `docs/ILERI_SURUM.md` ile kesişen 9 özellik isteği (`BEGIN CONCURRENT`/`WAL2`, zengin `ALTER TABLE`, bilgilendirici FK/CHECK hataları, `UUID`/`DECIMAL`/`TIMESTAMP`, bağlantı açılış politikaları, sayfa CRC/`cksumvfs`, `io_uring`/`PageCodec`, `QUALIFY`/`LATERAL`/`PIVOT`/`CREATE INDEX CONCURRENTLY`, `K10-2` kaynak yöneticisi & `K10-3` CDC).
 2. **`docs/upstream/on-rapor.md` (`FU.3`):**
    - `docs/OZELLIKLER.md` §1.4 Kural 5 (`x-*` varsayılan kapalı feature / C dosya biçimi uyumluluğu) çerçevesinde `(b)` + `(c)` + `(d)` sınıflarındaki **28 maddenin tamamı** için 5 zorunlu başlık (giderilme yolu, gereklilik, yapılabilirlik, C/dosya biçimi etkisi, öneri) ve kullanıcıyla madde madde görüşme sırası (`FU.4` önceliklendirilmiş 4 gruplu 23 maddelik gündem tablosu).
+
+
+# Tur 42 (Koordinatör Tur 32 — Rust `1.101.0` Geçişi, `#[optimize(speed)]` + Güvenli SIMD Otomatik Vektörleştirme ve `1.101.0` `std`/`core` API Benimsemeleri, 2026-12-24)
+
+Baz: `08972fb2` (`main`). Üç ayrı İngilizce commit ile tamamlandı ve tam denetim/doğrulama setinden geçirildi.
+
+## 1. Commit'ler (`yetenek`, `78e2f648..45db2405`)
+
+1. **`78e2f648` — Adım 1 (Rust `1.101.0` Toolchain & MSRV Geçişi):**
+   - `rust-toolchain.toml`, `Cargo.toml` (`[workspace.package].rust-version`), `AGENTS.md`: `1.100.1` → `1.101.0` (`rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`).
+   - `crates/sqliters-vfs/src/cksumvfs.rs:188`: `sqliters_types::test_diagnostics::log(...)` doğrudan çağrısı `sqliters_types::log::log(...)` yoluna geçirildi (böylece `test-diagnostics` olmadan `--all-features` derlemesi hatasız geçiyor ve hem `SQLITE_CONFIG_LOG` hem `test-diagnostics` iletimi korunuyor).
+   - `cargo check -j 8 --workspace --all-targets`, `cargo check -j 8 --all-features` ve `cargo check -j 8 --workspace --all-features` **0 hata** ile geçti.
+2. **`951930e5` — Adım 2 (`#[optimize(speed)]` + `#![forbid(unsafe_code)]` Güvenli SIMD Otomatik Vektörleştirme):**
+   - `crates/sqliters-core/src/vec1/{math,meta,vtab,train}.rs`:
+     - `model_t_dist` (`vec1.c:7103`, 8-geniş transpoze PQ uzaklık çekirdeği), `wht` (`vec1.c:5110`, ayrık `split_at_mut(stride)`), `sub`/`sub_in_place`/`add_in_place`, `bytes_to_f32_vec`/`f32_slice_to_bytes`, `vector_is_non_finite`/`bytes_is_non_finite` (dalsız 8-şerit tarama), `dot_product`/`l2_dist`/`l2_dist_bytes`/`cos_dist`/`cos_dist_bytes` (sıkı soldan-sağa IEEE-754 toplama sırası korunarak), `pq_lut_build`/`binary_quant_lut_build`.
+     - `meta.rs`: `VEC1_META_1BYTEINT` (16/8 baytlık dalsız `|` maskesi) ve `VEC1_META_4BYTEINT` (8×4 baytlık dalsız `|` maskesi) için `meta_filter_1byte` ve `meta_filter_4byte`.
+     - `vtab.rs`: `scan_blocked` (`as_chunks::<256>()` & `as_chunks::<16>()` ile 256-girişli sınır denetimleri tamamen ortadan kalktı).
+     - `train.rs`: `jacobi_do_one_pair` (`split_at_mut(q_off)` ile ayrık satır döndürme) ve `covariance_subspace` (ön-dilimlenmiş 4-vektör birikimi).
+   - `crates/sqliters-core/src/misc_ext/deflate.rs`:
+     - `adler32`: 4096 baytlık dış bloklar (`<= 256 × 16` bayt, `u32` taşmasız `< 2.44e9`) üzerinde 16-şeritli `s`/`p` biriktiricileri + skaler referansa karşı sınır boyutları (`0`, `1..=33`, `4095..=4098`, `5552`, `12_000`, `65_536`, `200_000`) ve `100_000` bayt all-`0xFF` birim testi.
+     - `lz77_match_len`: güvenli 8 baytlık SWAR (`u64::from_le_bytes` XOR + `trailing_zeros() / 8`); `crc32` ve `lz77_tokenize` üzerinde `#[optimize(speed)]`.
+   - `crates/sqliters-types/src/json/mod.rs`: 16 baytlık dalsız `json_ok_run_len` ve `json_ok_or_squote_run_len` (`append_string`, `validity_check` `JSONB_TEXT`/`JSONB_TEXTJ`/`JSONB_TEXT5`, `translate_text_to_blob` string taraması, `translate_blob_to_text` `JSONB_TEXT5`) + 256 bayt × 10 konum kapsamlı birim testi (`json_simd_scanners_match_table`).
+   - `crates/sqliters-types/src/varint.rs` (`put_varint`, `put_varint_slow`, `get_varint`, `get_varint_slow`) ve `crates/sqliters-vfs/src/shm/mod.rs` (`wal_checksum_with_endian`, `wal_checksum_words`): `#[optimize(speed)]`.
+3. **`45db2405` — Adım 3 (Rust `1.101.0` Yeni Stabilize Edilmiş `std`/`core` API Benimsemeleri):**
+   - `<[T]>::split_once`: `crates/sqliters-vdbe/src/functions.rs` (`PrefixSuffixAscii`), `crates/sqliters-vdbe/src/vdbe.rs` (`P4::Dynamic` NUL-önek), `crates/sqliters-ext/src/fts3/{mod,special,table}.rs` (`mod.rs`/`special.rs`'de fazladan `.to_vec()` kopyaları da kalktı), `crates/sqliters-ext/src/fts5/test_tokenize.rs`.
+   - `<[u8]>::rsplit_once`: `crates/sqliters-vfs/src/sys/unix.rs` (`find_create_file_mode` journal/WAL kök DB yolu ayrıştırması).
+   - `fmt::DebugStruct::field_with`: `crates/sqliters-core/src/execution_context.rs` (`CollationRegistry::fmt` geçici `Vec` ayırması kaldırıldı).
+   - `<u64>::funnel_shl`: `crates/sqliters-types/src/fp.rs` (`power_of_ten` 96-bit normalize kaydırması).
+
+## 2. Gerçek `rustc -C opt-level=3 --emit=asm` SIMD Doğrulaması (`x86-64`, `#![forbid(unsafe_code)]`)
+
+8 çekirdeğin tamamında gerçek paketli x86-64 SIMD komutlarının üretildiği doğrulandı:
+- `json_ok_run_len`: `movdqu`, `pminub`, `pcmpeqb`, `por`, `pmovmskb`
+- `adler32`: `movdqu`, `paddd`, `pshufd`, `pxor`
+- `model_t_dist`: `movups`, `shufps`, `subps`, `mulps`, `addps`
+- `meta_filter_1byte` (`GT`): `movdqu`, `pminub`, `pcmpeqb`, `por`, `packuswb`, `paddw`
+- `meta_filter_4byte` (`GT`): `movdqu`, `pcmpgtd`, `pcmpeqd`, `por`, `packssdw`, `packuswb`, `pmovmskb`
+- `jacobi_do_one_pair`: `movupd`, `mulpd`, `addpd`, `subpd`
+- `wht`: `movups`, `addps`, `subps`
+- `sub`: `movups`, `subps`
+
+## 3. Doğrulama Sonuçları
+
+- **`python3 tools/c-ref/safety_audit.py`:** **PASS** (12 Cargo manifest, **0** harici crate, 938 `sys/` dışı dosya, **0** `sys/` dışı `unsafe`/`allow(unsafe_code)`, 5 `sys/` dosyasında 76/76 `// SAFETY:` tam).
+- **`bash tools/c-ref/check-profiles.sh`:** **4/4 PASS** (`bare`, `cli-ref`, `full`, `minimal`; C `gcc` ile **0 fark**, varsayılan `PRAGMA compile_options` **0 fark**).
+- **Clippy:** Değiştirilen tüm dosya/fonksiyonlarda **0 hata ve 0 uyarı**.
+- **`--features sqliters-core/vec1` `tclsuite` (`opt-level=3`, `JOBS=3`):** **55/55 `sqlite/ext/vec1/test/vec1*.test` PASS — 14.036/14.036 alt test geçti (0 hata)**; IEEE-754 C bit-eşliği %100 korundu.
+- **Varsayılan `tclsuite` (15/15 PASS — 48.556/48.556 alt test, 0 hata):**
+  - `json101` (295/295), `json102` (324/324), `json103` (14/14), `json104` (33/33), `json105` (52/52), `json106` (45.000/45.000), `wal` (580/580), `walthread` (57/57), `zipfile` (`TZ=UTC` 157/157; yerel TZ'de C `testfixture` ile birebir aynı 156/157 `zipfile-6.0` zaman dilimi farkı), `zipfile2` (88/88), `shell8` (30/30), `like` (158/158), `like2` (284/284), `fts3aa` (58/58), `fts5aa` (1.426/1.426).
+- **CLI `fptest01.sql`:** `18 tests run with 0 errors`.
+- **Rust birim & entegrasyon testleri (tümü PASS):**
+  - `sqliters-types` (20/20, `json_simd_scanners_match_table` + `fp` dahil), `sqliters-vfs` (18+4/22), `sqliters-vdbe` (15/15), `sqliters-ext` (PASS), `sqliters-cli` (1+12+76+4+1 = 94/94, `PATH=target/sqlite-ref/cbin:$PATH` ile), `sqliters-core` `deflate` (5/5, all-`0xFF` 100k + sınır boyutları dahil), `phase1_vfs_shm_safety` (13/13).
+
+## 4. Çalışma Ağacı ve Süreç Durumu
+
+- **Süreç hijyeni:** `ps` ile `sqliters-wt` kaynaklı sahipsiz süreç **0**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; `git push` yapılmadı.

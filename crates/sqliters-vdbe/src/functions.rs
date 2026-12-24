@@ -1674,12 +1674,12 @@ impl CompiledLikePattern {
         }
 
         // `PrefixSuffixAscii`: `pre%suf`
-        if let Some(star_pos) = tokens.iter().position(|t| *t == LikeToken::Star)
-            && star_pos > 0
-            && star_pos + 1 < tokens.len()
+        if let Some((pre_toks, suf_toks)) = tokens.split_once(|t| *t == LikeToken::Star)
+            && !pre_toks.is_empty()
+            && !suf_toks.is_empty()
             && let (Some(prefix), Some(suffix)) = (
-                extract_ascii_lit(&tokens[..star_pos]),
-                extract_ascii_lit(&tokens[star_pos + 1..]),
+                extract_ascii_lit(pre_toks),
+                extract_ascii_lit(suf_toks),
             )
         {
             return Self {

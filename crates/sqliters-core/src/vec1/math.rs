@@ -253,14 +253,15 @@ pub fn get_varint(buf: &[u8]) -> (usize, u64) {
 }
 
 /// Decode a little-endian/native-endian `f32` vector from a byte slice.
+#[optimize(speed)]
 #[inline]
 pub fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
-    let n = bytes.len() / 4;
-    let mut out = Vec::with_capacity(n);
-    for chunk in bytes.as_chunks::<4>().0 {
-        out.push(f32::from_ne_bytes(*chunk));
-    }
-    out
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_ne_bytes(*chunk))
+        .collect()
 }
 
 /// Read element `i` of a native-endian `f32` byte slice.
@@ -271,10 +272,12 @@ pub fn read_f32_at(bytes: &[u8], idx: usize) -> f32 {
 }
 
 /// Copy `f32` slice into native-endian bytes.
+#[optimize(speed)]
 #[inline]
 pub fn f32_slice_to_bytes(floats: &[f32], out: &mut [u8]) {
-    for (i, &v) in floats.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+    let out = &mut out[..floats.len() * 4];
+    for (dst, &v) in out.as_chunks_mut::<4>().0.iter_mut().zip(floats.iter()) {
+        *dst = v.to_ne_bytes();
     }
 }
 
@@ -291,23 +294,30 @@ pub fn f32_slice_to_byte_vec(floats: &[f32]) -> Vec<u8> {
 // ============================================================================
 
 /// `vec1DotProduct` (`vec1.c:486` scalar path).
+///
+/// Preserves strict left-to-right IEEE-754 summation order for C bit-parity.
+#[optimize(speed)]
 #[inline]
 pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
+    let b = &b[..a.len()];
     let mut sum = 0.0f32;
-    for j in 0..a.len() {
-        sum += a[j] * b[j];
+    for (&va, &vb) in a.iter().zip(b.iter()) {
+        sum += va * vb;
     }
     sum
 }
 
 /// `vec1RotateVector` (`vec1.c:563`): `y = A * x` where `A` is `d x d` row-major.
+#[optimize(speed)]
 pub fn rotate_vector(d: usize, a_mat: &[f32], x: &[f32], y: &mut [f32]) {
+    let x = &x[..d];
     for i in 0..d {
-        y[i] = dot_product(&a_mat[i * d..(i + 1) * d], &x[..d]);
+        y[i] = dot_product(&a_mat[i * d..(i + 1) * d], x);
     }
 }
 
 /// `vec1NormalizeVector` (`vec1.c:580`).
+#[optimize(speed)]
 pub fn normalize_vector(a_elem: &mut [f32]) {
     let f_sum = f64::from(dot_product(a_elem, a_elem));
     if f_sum == 0.0 {
@@ -320,47 +330,58 @@ pub fn normalize_vector(a_elem: &mut [f32]) {
 }
 
 /// `vec1Sub` (`vec1.c:1106`): `out = a1 - a2`.
+#[optimize(speed)]
 #[inline]
 pub fn sub(out: &mut [f32], a1: &[f32], a2: &[f32], n: usize) {
-    for i in 0..n {
-        out[i] = a1[i] - a2[i];
+    let out = &mut out[..n];
+    let a1 = &a1[..n];
+    let a2 = &a2[..n];
+    for ((dst, &v1), &v2) in out.iter_mut().zip(a1.iter()).zip(a2.iter()) {
+        *dst = v1 - v2;
     }
 }
 
 /// `vec1SubInPlace` (`vec1.c:1118`): `a1 -= a2`.
+#[optimize(speed)]
 #[inline]
 pub fn sub_in_place(a1: &mut [f32], a2: &[f32], n: usize) {
-    for i in 0..n {
-        a1[i] -= a2[i];
+    for (v1, &v2) in a1[..n].iter_mut().zip(a2[..n].iter()) {
+        *v1 -= v2;
     }
 }
 
 /// `vec1AddInPlace` (`vec1.c:2363`): `a1 += a2`.
+#[optimize(speed)]
 #[inline]
 pub fn add_in_place(a1: &mut [f32], a2: &[f32], n: usize) {
-    for i in 0..n {
-        a1[i] += a2[i];
+    for (v1, &v2) in a1[..n].iter_mut().zip(a2[..n].iter()) {
+        *v1 += v2;
     }
 }
 
 /// `vec1L2Dist` (`vec1.c:1127` scalar path): squared L2 distance.
+///
+/// Preserves strict left-to-right IEEE-754 summation order for C bit-parity.
+#[optimize(speed)]
 #[inline]
 pub fn l2_dist(a1: &[f32], a2: &[f32]) -> f64 {
+    let a2 = &a2[..a1.len()];
     let mut ret = 0.0f64;
-    for i in 0..a1.len() {
-        let diff = f64::from(a1[i] - a2[i]);
+    for (&v1, &v2) in a1.iter().zip(a2.iter()) {
+        let diff = f64::from(v1 - v2);
         ret += diff * diff;
     }
     ret
 }
 
 /// Squared L2 distance reading `a2` directly from a native-endian byte slice.
+#[optimize(speed)]
 #[inline]
 pub fn l2_dist_bytes(a1: &[f32], a2_bytes: &[u8]) -> f64 {
+    let a2_chunks = &a2_bytes.as_chunks::<4>().0[..a1.len()];
     let mut ret = 0.0f64;
-    for (i, &v1) in a1.iter().enumerate() {
-        let v2 = read_f32_at(a2_bytes, i);
-        let diff = f64::from(v1 - v2);
+    for (&v1, c2) in a1.iter().zip(a2_chunks.iter()) {
+        let diff = f64::from(v1 - f32::from_ne_bytes(*c2));
         ret += diff * diff;
     }
     ret
@@ -373,15 +394,19 @@ pub fn vector_norm2(a1: &[f32]) -> f64 {
 }
 
 /// `vec1CosDist` (`vec1.c:1215` scalar path).
+///
+/// Preserves strict left-to-right IEEE-754 summation order for C bit-parity.
+#[optimize(speed)]
 #[inline]
 pub fn cos_dist(a1: &[f32], a2: &[f32]) -> f64 {
+    let a2 = &a2[..a1.len()];
     let mut dot = 0.0f32;
     let mut a1s = 0.0f32;
     let mut a2s = 0.0f32;
-    for i in 0..a1.len() {
-        dot += a1[i] * a2[i];
-        a1s += a1[i] * a1[i];
-        a2s += a2[i] * a2[i];
+    for (&v1, &v2) in a1.iter().zip(a2.iter()) {
+        dot += v1 * v2;
+        a1s += v1 * v1;
+        a2s += v2 * v2;
     }
     if a1s == 0.0 || a2s == 0.0 {
         return 1.0;
@@ -390,13 +415,15 @@ pub fn cos_dist(a1: &[f32], a2: &[f32]) -> f64 {
 }
 
 /// Cosine distance reading `a2` directly from a native-endian byte slice.
+#[optimize(speed)]
 #[inline]
 pub fn cos_dist_bytes(a1: &[f32], a2_bytes: &[u8]) -> f64 {
+    let a2_chunks = &a2_bytes.as_chunks::<4>().0[..a1.len()];
     let mut dot = 0.0f32;
     let mut a1s = 0.0f32;
     let mut a2s = 0.0f32;
-    for (i, &v1) in a1.iter().enumerate() {
-        let v2 = read_f32_at(a2_bytes, i);
+    for (&v1, c2) in a1.iter().zip(a2_chunks.iter()) {
+        let v2 = f32::from_ne_bytes(*c2);
         dot += v1 * v2;
         a1s += v1 * v1;
         a2s += v2 * v2;
@@ -408,20 +435,40 @@ pub fn cos_dist_bytes(a1: &[f32], a2_bytes: &[u8]) -> f64 {
 }
 
 /// `vec1VectorIsNonFinite` (`vec1.c:3296`).
+#[optimize(speed)]
 #[inline]
 pub fn vector_is_non_finite(a_vec: &[f32]) -> bool {
     const MASK: u32 = 0x7F80_0000;
-    a_vec.iter().any(|&v| (v.to_bits() & MASK) == MASK)
+    let (chunks, rem) = a_vec.as_chunks::<8>();
+    for c in chunks {
+        let mut hit = 0u32;
+        for &v in c {
+            hit |= u32::from((v.to_bits() & MASK) == MASK);
+        }
+        if hit != 0 {
+            return true;
+        }
+    }
+    rem.iter().any(|&v| (v.to_bits() & MASK) == MASK)
 }
 
 /// `vec1VectorIsNonFinite` directly on native-endian bytes.
+#[optimize(speed)]
 #[inline]
 pub fn bytes_is_non_finite(bytes: &[u8]) -> bool {
     const MASK: u32 = 0x7F80_0000;
-    bytes.as_chunks::<4>().0.iter().any(|c| {
-        let bits = u32::from_ne_bytes(*c);
-        (bits & MASK) == MASK
-    })
+    let (words, _) = bytes.as_chunks::<4>();
+    let (chunks, rem) = words.as_chunks::<8>();
+    for c in chunks {
+        let mut hit = 0u32;
+        for w in c {
+            hit |= u32::from((u32::from_ne_bytes(*w) & MASK) == MASK);
+        }
+        if hit != 0 {
+            return true;
+        }
+    }
+    rem.iter().any(|w| (u32::from_ne_bytes(*w) & MASK) == MASK)
 }
 
 /// `vec1CheckVectorSize` (`vec1.c:3345`).
@@ -439,20 +486,20 @@ pub fn is_pow2(n: usize) -> bool {
 }
 
 /// `vec1WHT` (`vec1.c:5110`): Walsh-Hadamard Transform on power-of-2 slice.
+#[optimize(speed)]
 pub fn wht(x: &mut [f32]) {
     let n = x.len();
     debug_assert!(is_pow2(n));
     let mut stride = 1usize;
     while stride < n {
-        let mut i = 0usize;
-        while i < n {
-            for j in i..(i + stride) {
-                let a = x[j];
-                let b = x[j + stride];
-                x[j] = a + b;
-                x[j + stride] = a - b;
+        for block in x.chunks_exact_mut(stride << 1) {
+            let (lo, hi) = block.split_at_mut(stride);
+            for (a, b) in lo.iter_mut().zip(hi.iter_mut()) {
+                let va = *a;
+                let vb = *b;
+                *a = va + vb;
+                *b = va - vb;
             }
-            i += stride << 1;
         }
         stride <<= 1;
     }
@@ -587,18 +634,20 @@ pub fn codebook_transpose(
     }
 }
 
-/// `vec1ModelTDist` (`vec1.c:7103` scalar path).
+/// `vec1ModelTDist` (`vec1.c:7103` transposed 8-wide PQ distance kernel).
+#[optimize(speed)]
 #[inline]
 pub fn model_t_dist(p_in: &[f32], a_vec: &[f32], n_code_elem: usize, a_out: &mut [f32; VEC1_TRANSPOSE_WIDTH]) {
-    *a_out = [0.0f32; VEC1_TRANSPOSE_WIDTH];
-    for d in 0..n_code_elem {
-        let vv = a_vec[d];
-        let row = &p_in[d * VEC1_TRANSPOSE_WIDTH..(d + 1) * VEC1_TRANSPOSE_WIDTH];
-        for ii in 0..VEC1_TRANSPOSE_WIDTH {
-            let diff = vv - row[ii];
-            a_out[ii] += diff * diff;
+    let mut acc = [0.0f32; VEC1_TRANSPOSE_WIDTH];
+    let rows = &p_in.as_chunks::<VEC1_TRANSPOSE_WIDTH>().0[..n_code_elem];
+    let vec = &a_vec[..n_code_elem];
+    for (&vv, row) in vec.iter().zip(rows.iter()) {
+        for (a, &r) in acc.iter_mut().zip(row.iter()) {
+            let diff = vv - r;
+            *a += diff * diff;
         }
     }
+    *a_out = acc;
 }
 
 // ============================================================================
@@ -1300,17 +1349,19 @@ impl Vec1Model {
     }
 
     /// `vec1PQLUTBuild` (`vec1.c:7225`).
+    #[optimize(speed)]
     pub fn pq_lut_build(&self, a_vec: &[f32], a_dist: &mut [f32]) {
         let n_codebook = self.hdr.n_codebook as usize;
         let n_code_elem = self.n_code_elem;
         let mut in_off = 0usize;
         let mut block = [0.0f32; VEC1_TRANSPOSE_WIDTH];
         for m in 0..n_codebook {
+            let sub = &a_vec[m * n_code_elem..];
             let mut k = 0usize;
             while k < VEC1_PQ_CODEBOOK_SZ {
                 model_t_dist(
                     &self.a_model_t[in_off..],
-                    &a_vec[m * n_code_elem..],
+                    sub,
                     n_code_elem,
                     &mut block,
                 );
@@ -1323,6 +1374,7 @@ impl Vec1Model {
     }
 
     /// `vec1BinaryQuantLUTBuild` (`vec1.c:7262`).
+    #[optimize(speed)]
     pub fn binary_quant_lut_build(&self, n_vec: usize, a_vec: &[f32], a_dist: &mut [f32]) {
         let n_codebook = self.hdr.n_codebook as usize;
         let n_code_elem = self.n_code_elem;
@@ -1349,8 +1401,9 @@ impl Vec1Model {
             let mut i_next = 1usize;
             for &z in &a_zero {
                 let add = 2.0 * z;
-                for jj in 0..i_next {
-                    a_lut[i_next + jj] = a_lut[jj] + add;
+                let (src, dst) = a_lut.split_at_mut(i_next);
+                for (d, &s) in dst[..i_next].iter_mut().zip(src.iter()) {
+                    *d = s + add;
                 }
                 i_next += i_next;
             }

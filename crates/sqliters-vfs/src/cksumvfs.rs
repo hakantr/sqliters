@@ -185,7 +185,7 @@ impl VfsFile for CksumFile {
             if amt >= 512 && amt.is_power_of_two() && self.verify.load(Ordering::Relaxed) {
                 let sum = cksm_compute(&buf[..amt - 8]);
                 if buf[amt - 8..] != sum {
-                    sqliters_types::test_diagnostics::log(extended::SQLITE_IOERR_DATA, || {
+                    sqliters_types::log::log(extended::SQLITE_IOERR_DATA, || {
                         format!("checksum fault offset {offset} of \"{}\"", self.name)
                     });
                     return Err(SqliteError::with_extended(

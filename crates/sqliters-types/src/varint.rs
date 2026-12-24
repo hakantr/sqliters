@@ -35,6 +35,7 @@ pub const fn varint_len(v: u64) -> usize {
 /// Writes `v` as a 1..=9 byte SQLite varint into `out[0..]`, returning the number of bytes written.
 ///
 /// Panics if `out.len() < varint_len(v)`.
+#[optimize(speed)]
 #[inline(always)]
 pub fn put_varint(out: &mut [u8], v: u64) -> usize {
     if v <= 0x7f {
@@ -49,6 +50,7 @@ pub fn put_varint(out: &mut [u8], v: u64) -> usize {
     put_varint_slow(out, v)
 }
 
+#[optimize(speed)]
 #[inline(never)]
 fn put_varint_slow(out: &mut [u8], mut v: u64) -> usize {
     if (v & 0xff00_0000_0000_0000) != 0 {
@@ -95,6 +97,7 @@ pub fn push_varint(out: &mut Vec<u8>, v: u64) -> usize {
 /// Reads an SQLite varint from the beginning of `input`, returning `(value, bytes_read)`.
 ///
 /// Returns `ErrorCode::Corrupt` if `input` ends mid-varint.
+#[optimize(speed)]
 #[inline(always)]
 pub fn get_varint(input: &[u8]) -> Result<(u64, usize)> {
     let Some(&b0) = input.first() else {
@@ -113,6 +116,7 @@ pub fn get_varint(input: &[u8]) -> Result<(u64, usize)> {
     get_varint_slow(input, val)
 }
 
+#[optimize(speed)]
 #[inline(never)]
 fn get_varint_slow(input: &[u8], mut val: u64) -> Result<(u64, usize)> {
     for idx in 2..8 {
