@@ -65,6 +65,8 @@ column-metadata = []
 stat4 = []
 # SQLITE_ENABLE_SORTER_REFERENCES (build.c/expr.c/select.c deferred sorter refs, off by default)
 sorter-references = []
+# SQLITE_ENABLE_EXPLAIN_COMMENTS (vdbeaux.c EXPLAIN comment column, off by default)
+explain-comments = []
 
 [lints]
 workspace = true

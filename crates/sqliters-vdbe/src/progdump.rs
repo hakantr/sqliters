@@ -179,6 +179,7 @@ fn op(line: &str, subs: &[Arc<SubProgram>], tokens: &[u64], cur: usize) -> Resul
         p3: num(f.get(4))?,
         p5: num(f.get(5))?,
         p4: p4(&f[6..], subs, tokens, cur)?,
+        z_comment: None,
     })
 }
 

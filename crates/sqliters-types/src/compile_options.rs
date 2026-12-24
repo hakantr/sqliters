@@ -273,6 +273,21 @@ pub fn bytecode_vtab_enabled() -> bool {
     BYTECODE_VTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// SQLITE_ENABLE_EXPLAIN_COMMENTS (`vdbeaux.c:1762`): EXPLAIN / bytecode() comment column.
+static EXPLAIN_COMMENTS_OPTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(cfg!(feature = "explain-comments"));
+
+/// Sets `SQLITE_ENABLE_EXPLAIN_COMMENTS` (`vdbeaux.c:1762`).
+pub fn set_explain_comments_option(on: bool) {
+    EXPLAIN_COMMENTS_OPTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `SQLITE_ENABLE_EXPLAIN_COMMENTS`
+#[inline]
+pub fn explain_comments_enabled() -> bool {
+    EXPLAIN_COMMENTS_OPTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION` (`func.c`/`resolve.c`/`expr.c`).
 pub const fn unknown_sql_function_enabled() -> bool {
     cfg!(feature = "unknown-sql-function")
@@ -310,7 +325,6 @@ pub fn set_sorterref_size(val: i32) {
 // + `ctime.c`) but not in the bare reference CLI `sqlite3`. Switched on at start only by the
 // Tcl test binaries (`tclsuite` / `testfixture`), matching `set_debug_option` / `set_dbpage_option`.
 const TESTFIXTURE_EXTRA_OPTIONS: &[&str] = &[
-    "ENABLE_EXPLAIN_COMMENTS",
     "ENABLE_MEMSYS5",
     "ENABLE_PERCENTILE",
     "ENABLE_WHERETRACE",
@@ -366,6 +380,11 @@ pub fn compile_options() -> Vec<&'static str> {
     }
     if BYTECODE_VTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
         let name = "ENABLE_BYTECODE_VTAB";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if EXPLAIN_COMMENTS_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
+        let name = "ENABLE_EXPLAIN_COMMENTS";
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }

@@ -93,6 +93,8 @@ stat4 = ["sqliters-core/stat4"]
 stmt-scanstatus = ["sqliters-core/stmt-scanstatus"]
 # SQLITE_ENABLE_SORTER_REFERENCES
 sorter-references = ["sqliters-core/sorter-references"]
+# SQLITE_ENABLE_EXPLAIN_COMMENTS
+explain-comments = ["sqliters-core/explain-comments"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

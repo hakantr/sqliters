@@ -43,6 +43,8 @@ stat4 = ["sqliters-vdbe/stat4", "sqliters-types/stat4"]
 stmt-scanstatus = ["sqliters-vdbe/stmt-scanstatus", "sqliters-types/stmt-scanstatus"]
 # SQLITE_ENABLE_SORTER_REFERENCES (build.c/expr.c/select.c deferred sorter refs, off by default)
 sorter-references = ["sqliters-types/sorter-references"]
+# SQLITE_ENABLE_EXPLAIN_COMMENTS (VdbeComment annotations, off by default)
+explain-comments = ["sqliters-vdbe/explain-comments", "sqliters-types/explain-comments"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

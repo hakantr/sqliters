@@ -262,6 +262,8 @@ pub struct VdbeOp {
     pub p3: i32,
     /// Fourth parameter
     pub p4: P4,
+    /// `zComment` (`vdbe.h:82`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`): optional EXPLAIN comment
+    pub z_comment: Option<String>,
 }
 
 /// `struct VdbeOpList`: the compact form used by [`Vdbe::add_op_list`].
@@ -679,15 +681,34 @@ impl Vdbe {
     pub fn add_op3(&mut self, op: u8, p1: i32, p2: i32, p3: i32) -> i32 {
         self.grow_op_array(1);
         let i = self.a_op.len() as i32;
-        self.a_op.push(VdbeOp { opcode: op, p5: 0, p1, p2, p3, p4: P4::NotUsed });
+        self.a_op.push(VdbeOp { opcode: op, p5: 0, p1, p2, p3, p4: P4::NotUsed, z_comment: None });
         i
     }
     /// `sqlite3VdbeAddOp4Int(p, op, p1, p2, p3, p4)`
     pub fn add_op4_int(&mut self, op: u8, p1: i32, p2: i32, p3: i32, p4: i32) -> i32 {
         self.grow_op_array(1);
         let i = self.a_op.len() as i32;
-        self.a_op.push(VdbeOp { opcode: op, p5: 0, p1, p2, p3, p4: P4::Int32(p4) });
+        self.a_op.push(VdbeOp { opcode: op, p5: 0, p1, p2, p3, p4: P4::Int32(p4), z_comment: None });
         i
+    }
+    /// `sqlite3VdbeComment()` (`vdbeaux.c:1693-1706`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`):
+    /// attach a comment to the most recently added instruction when explain comments are enabled.
+    #[inline]
+    pub fn comment(&mut self, msg: impl Into<String>) {
+        if sqliters_types::explain_comments_enabled()
+            && let Some(op) = self.a_op.last_mut()
+        {
+            op.z_comment = Some(msg.into());
+        }
+    }
+    /// `sqlite3VdbeNoopComment()` (`vdbeaux.c:1707-1715`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`):
+    /// emit an `OP_Noop` carrying a comment when debug or explain comments are enabled.
+    #[inline]
+    pub fn noop_comment(&mut self, msg: impl Into<String>) {
+        if sqliters_types::explain_comments_enabled() || sqliters_types::debug_enabled() {
+            self.add_op0(OP_Noop);
+            self.comment(msg);
+        }
     }
     /// `sqlite3VdbeAddInt64(p, iDest, iVal)`: load a 64-bit integer into register `iDest`.
     pub fn add_int64(&mut self, i_dest: i32, i_val: i64) -> i32 {
@@ -867,6 +888,7 @@ impl Vdbe {
                 p2,
                 p3: o.p3 as i32,
                 p4: P4::NotUsed,
+                z_comment: None,
             });
         }
         base
@@ -1445,6 +1467,18 @@ impl Program {
                     p4v,
                 ]);
             } else {
+                let comment_val = if sqliters_types::explain_comments_enabled() {
+                    let p4_str = match &p4v {
+                        Value::Text(s) => s.as_str(),
+                        _ => "",
+                    };
+                    match sqlite3_vdbe_display_comment(&op, p4_str) {
+                        Some(c) => Value::Text(c),
+                        None => Value::Null,
+                    }
+                } else {
+                    Value::Null
+                };
                 rows.push(vec![
                     Value::Integer(i as i64),
                     Value::Text(OPCODE_NAME[op.opcode as usize].to_owned()),
@@ -1453,7 +1487,7 @@ impl Program {
                     Value::Integer(op.p3 as i64),
                     p4v,
                     Value::Integer(op.p5 as i64),
-                    Value::Null,
+                    comment_val,
                 ]);
             }
         }
@@ -1593,6 +1627,124 @@ pub struct BytecodeRow {
     pub addr: i32,
     pub op: VdbeOp,
     pub subprog: Option<String>,
+}
+
+/// `sqlite3VdbeDisplayComment(db, pOp, zP4)` (`vdbeaux.c:1762-1888`,
+/// `SQLITE_ENABLE_EXPLAIN_COMMENTS`): format the `comment` column of `EXPLAIN` / `bytecode()`.
+pub fn sqlite3_vdbe_display_comment(op: &VdbeOp, z_p4: &str) -> Option<String> {
+    fn translate_p(c: u8, op: &VdbeOp) -> i32 {
+        match c {
+            b'1' => op.p1,
+            b'2' => op.p2,
+            b'3' => op.p3,
+            b'4' => match op.p4 {
+                P4::Int32(i) => i,
+                _ => 0,
+            },
+            _ => i32::from(op.p5),
+        }
+    }
+
+    let raw_syn = OPCODE_SYNOPSIS.get(op.opcode as usize).copied().unwrap_or("");
+    let mut out = String::new();
+    if !raw_syn.is_empty() {
+        let mut seen_com = false;
+        let alt;
+        let syn_str = if let Some(rest) = raw_syn.strip_prefix("IF ") {
+            alt = format!("if {rest} goto P2");
+            alt.as_str()
+        } else {
+            raw_syn
+        };
+        let syn = syn_str.as_bytes();
+        let mut ii = 0usize;
+        while ii < syn.len() {
+            let c = syn[ii];
+            if c == b'P' && ii + 1 < syn.len() {
+                ii += 1;
+                let c2 = syn[ii];
+                if c2 == b'4' {
+                    out.push_str(z_p4);
+                } else if c2 == b'X' {
+                    if let Some(com) = op.z_comment.as_deref()
+                        && !com.is_empty()
+                    {
+                        out.push_str(com);
+                        seen_com = true;
+                        break;
+                    }
+                } else if syn[ii..].starts_with(b"INT13") {
+                    use std::fmt::Write;
+                    let _ = write!(out, "{}", int32_to_64(op.p1, op.p3));
+                    ii += 4;
+                } else if cfg!(feature = "column-used-mask") && syn[ii..].starts_with(b"HEX23") {
+                    use std::fmt::Write;
+                    let _ = write!(out, "0x{:x}", int32_to_64(op.p2, op.p3) as u64);
+                    ii += 4;
+                } else if syn[ii..].starts_with(b"DBL13") {
+                    let r = f64::from_bits(int32_to_64(op.p1, op.p3) as u64);
+                    if let Ok(b) = crate::printf::sqlite_printf(b"%.17g", &[Value::Real(r)]) {
+                        out.push_str(&String::from_utf8_lossy(&b));
+                    }
+                    ii += 4;
+                } else {
+                    use std::fmt::Write;
+                    let v1 = translate_p(c2, op);
+                    if syn.get(ii + 1..ii + 3) == Some(b"@P") && ii + 3 < syn.len() {
+                        ii += 3;
+                        let mut v2 = translate_p(syn[ii], op);
+                        if syn.get(ii + 1..ii + 3) == Some(b"+1") {
+                            ii += 2;
+                            v2 += 1;
+                        }
+                        if v2 < 2 {
+                            let _ = write!(out, "{v1}");
+                        } else {
+                            let _ = write!(out, "{v1}..{}", v1 + v2 - 1);
+                        }
+                    } else if syn.get(ii + 1..ii + 4) == Some(b"@NP") {
+                        let argc = match &op.p4 {
+                            P4::FuncCtx(ctx) => Some(ctx.argc),
+                            _ => None,
+                        };
+                        match argc {
+                            None | Some(1) => {
+                                let _ = write!(out, "{v1}");
+                            }
+                            Some(n) if n > 1 => {
+                                let _ = write!(out, "{v1}..{}", v1 + i32::from(n) - 1);
+                            }
+                            Some(_) => {
+                                // argc == 0: strip "r[" before P2 and skip trailing "]"
+                                if out.len() >= 2 {
+                                    out.truncate(out.len() - 2);
+                                }
+                                ii += 1;
+                            }
+                        }
+                        ii += 3;
+                    } else {
+                        let _ = write!(out, "{v1}");
+                        if syn.get(ii + 1..ii + 5) == Some(b"..P3") && op.p3 == 0 {
+                            ii += 4;
+                        }
+                    }
+                }
+            } else {
+                out.push(c as char);
+            }
+            ii += 1;
+        }
+        if !seen_com
+            && let Some(com) = op.z_comment.as_deref()
+        {
+            out.push_str("; ");
+            out.push_str(com);
+        }
+    } else if let Some(com) = op.z_comment.as_deref() {
+        out.push_str(com);
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// `sqlite3VdbeDisplayP4(db, pOp)` as text: [`sqlite3_vdbe_display_p4_bytes`] with bytes that

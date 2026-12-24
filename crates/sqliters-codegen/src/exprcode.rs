@@ -662,6 +662,14 @@ pub fn sqlite3_code_rhs_of_in(p: &mut Parse, e: ExprId, i_tab: i32, mut allow_bl
     // Construct the ephemeral table that will contain the content of RHS of the IN operator.
     p.em(e).i_table = i_tab;
     let addr = p.v.add_op2(OP_OpenEphemeral, i_tab, n_val);
+    if sqliters_types::explain_comments_enabled() {
+        if p.e(e).use_x_select() {
+            let sid = p.s(p.e(e).x_select()).sel_id;
+            p.v.comment(format!("Result of SELECT {sid}"));
+        } else {
+            p.v.comment("RHS of IN operator");
+        }
+    }
     let mut key_info: Option<KeyInfo> = Some(KeyInfo::alloc(p.enc(), n_val as usize, 1));
 
     if p.e(e).use_x_select() {
@@ -1254,10 +1262,21 @@ pub fn sqlite3_expr_code_generated_column(p: &mut Parse, tab: TableId, i_col: us
 pub fn sqlite3_expr_code_get_column_of_table(p: &mut Parse, tab: TableId, i_tab_cur: i32, i_col: i32, reg_out: i32) {
     if i_col < 0 || i_col == p.tab(tab).i_p_key as i32 {
         p.v.add_op2(OP_Rowid, i_tab_cur, reg_out);
+        if sqliters_types::explain_comments_enabled() {
+            let t = p.tab(tab);
+            let cname = if i_col >= 0 { t.a_col[i_col as usize].z_cn_name.as_str() } else { "rowid" };
+            let msg = format!("{}.{cname}", t.z_name);
+            p.v.comment(msg);
+        }
     } else {
         let x;
         if p.tab(tab).is_virtual() {
             p.v.add_op3(OP_VColumn, i_tab_cur, i_col, reg_out);
+            if sqliters_types::explain_comments_enabled() {
+                let t = p.tab(tab);
+                let msg = format!("{}.{}", t.z_name, t.a_col[i_col as usize].z_cn_name);
+                p.v.comment(msg);
+            }
             return;
         } else if p.tab(tab).a_col[i_col as usize].col_flags & COLFLAG_VIRTUAL as u16 != 0 {
             if p.tab(tab).a_col[i_col as usize].col_flags & COLFLAG_BUSY as u16 != 0 {
@@ -1279,6 +1298,11 @@ pub fn sqlite3_expr_code_get_column_of_table(p: &mut Parse, tab: TableId, i_tab_
             x = crate::schema::sqlite3_table_column_to_storage(p.tab(tab), i_col);
         }
         p.v.add_op3(OP_Column, i_tab_cur, x, reg_out);
+        if sqliters_types::explain_comments_enabled() {
+            let t = p.tab(tab);
+            let msg = format!("{}.{}", t.z_name, t.a_col[i_col as usize].z_cn_name);
+            p.v.comment(msg);
+        }
         sqlite3_column_default(p, tab, i_col, reg_out);
     }
 }

@@ -71,6 +71,8 @@ stat4 = ["sqliters/stat4"]
 stmt-scanstatus = ["sqliters/stmt-scanstatus"]
 # SQLITE_ENABLE_SORTER_REFERENCES (off by default)
 sorter-references = ["sqliters/sorter-references"]
+# SQLITE_ENABLE_EXPLAIN_COMMENTS (off by default)
+explain-comments = ["sqliters/explain-comments"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

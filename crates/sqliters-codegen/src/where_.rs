@@ -899,6 +899,10 @@ pub fn construct_automatic_index(p: &mut Parse, w: &mut WhereInfo, wc: WcId, not
     w.a[i_level].i_idx_cur = i_idx_cur;
     p.v.add_op2(OP_OpenAutoindex, i_idx_cur, n_key_col + 1);
     sqlite3_vdbe_set_p4_key_info(p, idx_id);
+    if sqliters_types::explain_comments_enabled() {
+        let z = format!("for {}", p.tab(table).z_name);
+        p.v.comment(z);
+    }
     if p.db.optimization_enabled(SQLITE_BloomFilter) && use_bloom_filter {
         sqlite3_where_explain_bloom_filter(p, w, i_level);
         p.n_mem += 1;

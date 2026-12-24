@@ -42,6 +42,8 @@ stat4 = ["sqliters-core/stat4", "sqliters-types/stat4"]
 stmt-scanstatus = ["sqliters-core/stmt-scanstatus", "sqliters-vdbe/stmt-scanstatus", "sqliters-types/stmt-scanstatus"]
 # SQLITE_ENABLE_SORTER_REFERENCES (off by default)
 sorter-references = ["sqliters-core/sorter-references", "sqliters-types/sorter-references"]
+# SQLITE_ENABLE_EXPLAIN_COMMENTS (off by default)
+explain-comments = ["sqliters-core/explain-comments", "sqliters-types/explain-comments"]
 
 [[bin]]
 name = "testfixture"

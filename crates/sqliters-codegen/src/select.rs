@@ -2230,6 +2230,7 @@ pub fn sqlite3_select_wrong_num_terms_error(p: &mut Parse, sel: SelectId) {
 fn code_offset(p: &mut Parse, i_offset: i32, i_continue: i32) {
     if i_offset > 0 {
         p.v.add_op3(OP_IfPos, i_offset, i_continue, 1);
+        p.v.comment("OFFSET");
     }
 }
 
@@ -3050,6 +3051,11 @@ fn generate_sort_tail(p: &mut Parse, sel: SelectId, sort: &mut SortCtx, n_column
                 i_col -= 1;
             }
             p.v.add_op3(OP_Column, i_sort_tab, i_read, reg_row + i);
+            if sqliters_types::explain_comments_enabled()
+                && let Some(ename) = p.l(e_list).a[i as usize].z_e_name.clone()
+            {
+                p.v.comment(ename);
+            }
         }
     }
     #[cfg(feature = "stmt-scanstatus")]
@@ -5129,6 +5135,7 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 }
                 p.v.add_op3(OP_OpenPseudo, sort_p_tab, sort_out, n_col);
                 p.v.add_op2(OP_SorterSort, sorting_idx, addr_end);
+                p.v.comment("GROUP BY sort");
                 p.aggm(agg).use_sorting_idx = 1;
                 #[cfg(feature = "stmt-scanstatus")]
                 {

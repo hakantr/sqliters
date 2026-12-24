@@ -697,12 +697,29 @@ pub fn sqlite3_vdbe_verify_abortable(p: &mut Parse, on_error: i32) {
     }
 }
 
-/// `sqlite3VdbeNoopComment(v, ...)` (vdbeaux.c:1693, `SQLITE_ENABLE_EXPLAIN_COMMENTS`, which
-/// sqliteInt.h:486 turns on with SQLITE_DEBUG): add an OP_Noop that carries the comment. The
-/// comment text itself is not kept (the EXPLAIN comment column is not ported).
+/// `sqlite3VdbeNoopComment(v, ...)` (`vdbeaux.c:1707`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`, which
+/// `sqliteInt.h:498` turns on with `SQLITE_DEBUG`): add an `OP_Noop` that carries a comment.
 pub fn sqlite3_vdbe_noop_comment(p: &mut Parse) {
-    if sqliters_types::debug_enabled() {
+    if sqliters_types::debug_enabled() || sqliters_types::explain_comments_enabled() {
         p.v.add_op0(OP_Noop);
+    }
+}
+
+/// `sqlite3VdbeNoopComment(v, msg)` with an explicit comment string (`vdbeaux.c:1707`).
+#[inline]
+pub fn sqlite3_vdbe_noop_comment_msg(p: &mut Parse, msg: impl FnOnce() -> String) {
+    if sqliters_types::explain_comments_enabled() {
+        p.v.noop_comment(msg());
+    } else if sqliters_types::debug_enabled() {
+        p.v.add_op0(OP_Noop);
+    }
+}
+
+/// `sqlite3VdbeComment(v, msg)` (`vdbeaux.c:1693`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`).
+#[inline]
+pub fn sqlite3_vdbe_comment(p: &mut Parse, msg: impl FnOnce() -> String) {
+    if sqliters_types::explain_comments_enabled() {
+        p.v.comment(msg());
     }
 }
 

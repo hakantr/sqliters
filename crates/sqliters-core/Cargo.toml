@@ -68,6 +68,8 @@ stat4 = ["sqliters-codegen/stat4", "sqliters-vdbe/stat4", "sqliters-types/stat4"
 stmt-scanstatus = ["sqliters-codegen/stmt-scanstatus", "sqliters-vdbe/stmt-scanstatus", "sqliters-types/stmt-scanstatus"]
 # SQLITE_ENABLE_SORTER_REFERENCES
 sorter-references = ["sqliters-codegen/sorter-references", "sqliters-types/sorter-references"]
+# SQLITE_ENABLE_EXPLAIN_COMMENTS
+explain-comments = ["sqliters-codegen/explain-comments", "sqliters-vdbe/explain-comments", "sqliters-types/explain-comments"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []
