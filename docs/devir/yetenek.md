@@ -1671,3 +1671,17 @@ Koordinatör Tur 31 yönergesindeki **Paket 31A** (`sqliters-cli` içindeki son 
 
 - **Süreç hijyeni:** `ps` ile sahipsiz süreç **0**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; push yapılmadı.
+
+# Tur 41 (Koordinatör Faz U — Upstream Hata, Şikâyet ve Özellik İstekleri Envanteri + Ön Rapor `FU.1`–`FU.3`, 2026-12-24)
+
+Ana çalışma ağacında `d35` kapanış tam denetimi sürerken CPU çekişmesi oluşturmadan **Faz U (`FU.1`, `FU.2`, `FU.3`)** belgeleri hazırlanıp canlı C trunk (`9c488afe`, `target/sqlite-ref/sqlite3_ext`) ve dondurulmuş Rust (`d35-6037a23b/sqliters`) üzerinde doğrulanarak commit edildi.
+
+**Üretilen belgeler (`yetenek`, baz `6037a23b`):**
+
+1. **`docs/upstream/hata-istek-listesi.md` (`FU.1` + `FU.2`, 735 satır):**
+   - **Sınıf (a) (`U-A01`–`U-A16` + Ek A `611/611` tam döküm):** `5752022..9c488afe` aralığındaki tüm **611** `[bugs:...]` check-in'i (tüm C geçmişinde 678) 11 alt sisteme sınıflandırıldı; `45` `anthropic-20261216` güvenlik/sertleştirme kaydı ve `44` bellek güvenliği/çökme kaydının `sqliters`'ta hem mantıksal port (`9c488afe` eşliği) hem `#![forbid(unsafe_code)]` yapısal bağışıklık durumu belgelendi.
+   - **Sınıf (b) (`U-B01`–`U-B10`):** Canlı C `9c488afe` ve Rust `d35-6037a23b` üzerinde bizzat yeniden üretilip doğrulanan 10 açık hata/kusur (`U-B01` FTS5 `contentless_unindexed=1` RENAME `SQL logic error` + DROP'un kullanıcı `ft_content` tablosunu sessizce silmesi, `U-B02` `U6` collation `xCmp` aynı B-tree yazması, `U-B03` `U7` işçi iş parçacığı `xCmp` deadlock/race, `U-B04` `U5`/`U1`, `U-B05` `STRICT` + `GENERATED VIRTUAL` vs `STORED` JSON alt-tür sızıntısı, `U-B06` non-`INTEGER PRIMARY KEY` `NULL` kabulü, `U-B07` JSON yinelenen anahtarlarda `json_set`/`json_remove`, `U-B08` `UPDATE t SET a=a+1` `UNIQUE` satır-bazlı hatası, `U-B09` benzersiz olmayan üst sütuna FK DDL'de sessiz kabul, `U-B10` `INSERT OR REPLACE` `DELETE` tetikleyici atlaması).
+   - **Sınıf (c) (`U-C01`–`U-C09`):** `sqlite.org/forum` ve `quirks.html` kaynaklı 9 kullanıcı şikâyeti (`foreign_keys=OFF`, `DEFERRED` upgrade `SQLITE_BUSY`, tek yazıcı kilidi, WAL starvation, `DQS`, esnek tip & `STRICT`, 12 adımlı `ALTER TABLE`, bağlamsız `FOREIGN KEY constraint failed`, `integrity_check` FK kapsamı).
+   - **Sınıf (d) (`U-D01`–`U-D09`):** `sqlite.org/forum` ve `docs/ILERI_SURUM.md` ile kesişen 9 özellik isteği (`BEGIN CONCURRENT`/`WAL2`, zengin `ALTER TABLE`, bilgilendirici FK/CHECK hataları, `UUID`/`DECIMAL`/`TIMESTAMP`, bağlantı açılış politikaları, sayfa CRC/`cksumvfs`, `io_uring`/`PageCodec`, `QUALIFY`/`LATERAL`/`PIVOT`/`CREATE INDEX CONCURRENTLY`, `K10-2` kaynak yöneticisi & `K10-3` CDC).
+2. **`docs/upstream/on-rapor.md` (`FU.3`):**
+   - `docs/OZELLIKLER.md` §1.4 Kural 5 (`x-*` varsayılan kapalı feature / C dosya biçimi uyumluluğu) çerçevesinde `(b)` + `(c)` + `(d)` sınıflarındaki **28 maddenin tamamı** için 5 zorunlu başlık (giderilme yolu, gereklilik, yapılabilirlik, C/dosya biçimi etkisi, öneri) ve kullanıcıyla madde madde görüşme sırası (`FU.4` önceliklendirilmiş 4 gruplu 23 maddelik gündem tablosu).
