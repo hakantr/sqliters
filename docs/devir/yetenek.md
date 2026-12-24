@@ -1292,3 +1292,45 @@ Koordinatör Tur 21 yönergesindeki **`SQLITE_ENABLE_STAT4` (`stat4`, `F4.1`)** 
   - Varsayılan `tclsuite`: `analyze` **40/40 PASS**, `analyze3` **0/0 SKIP** (`!stat4`), `ctime` **90/90 PASS**, `where9` **92/92 PASS**.
 - **Rust testleri:** `cargo test -j 8 -p sqliters-cli` ve `cargo test --workspace --lib -j 8`: **tüm crate'ler 0 hata ile PASS**; değiştirilen dosyalarda **0 derleyici / 0 Clippy uyarısı**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; arka plan süreci yok.
+
+
+---
+
+# Tur 31 (Koordinatör Tur 22 — `docs/OZELLIKLER.md` §2.1 Kapanış Paketi: `stmt-scanstatus`, `sorter-references`, `explain-comments`, `tuning`, 2026-12-24)
+
+Koordinatör Tur 22 yönergesindeki **4 son §2.1 özelliği** (`SQLITE_ENABLE_STMT_SCANSTATUS`, `SQLITE_ENABLE_SORTER_REFERENCES`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`, `SQLITE_ENABLE_TUNING`), tamamı **varsayılan kapalı** Cargo feature'ları olarak (`#![forbid(unsafe_code)]`, sıfır harici crate, 0 sızıntı), 4 ayrı mantıksal commit hâlinde port edilip doğrulandı. Böylece `docs/OZELLIKLER.md` §2.1 tablosundaki **19/19 özelliğin tamamı** tamamlandı.
+
+**Bu turdaki commit'ler (`yetenek`, `02962ae0..HEAD`, baz `main` = `51921d7e`):**
+1. `02962ae0` — **Görev 22A (`SQLITE_ENABLE_STMT_SCANSTATUS` ↔ `stmt-scanstatus`):**
+   - `Cargo.toml`, `crates/sqliters-{types,vdbe,codegen,core,cli,tcltest}/Cargo.toml`, `compile_options.rs` (`BUILD_BITS`: `"ENABLE_STMT_SCANSTATUS"`).
+   - `crates/sqliters-vdbe/src/{vdbeaux.rs,vdbe.rs}`: `ScanStatus`, `ScanCounters` (`AtomicI64` `n_exec`/`n_cycle`), `Vdbe::scan_status`/`scan_status_range`/`scan_status_counters`, `Program::{a_scan, scan_counters, scanstatus_v2, scanstatus_reset}` (`vdbeapi.c:2624-2796`, `OPFLG_NCYCLE`), `VdbeHost::stmt_scanstatus_enabled` ve `exec_inner` içinde `Instant` tabanlı RAII `CycleGuard` (`vdbe.c:939, 1009, 9672, 9761`).
+   - `crates/sqliters-codegen/src/{build.rs,whereint.rs,wherecode.rs,where_.rs,select.rs,exprcode.rs}`: `sqlite3VdbeExplain`, `sqlite3WhereExplainBloomFilter`, `sqlite3WhereAddScanStatus`, `explainAutomaticIndex`, `WhereLevel.addr_visit`, `SortCtx.{addr_push, addr_push_end}`, `generate_sort_tail`, `MATERIALIZE`, `GROUP BY` sıralama ve `SCALAR SUBQUERY` `ScanStatus` bağlantıları (`where.c:996-1340, 7707`, `wherecode.c:318-373, 2647, 2798`, `select.c:68, 830, 934, 1833-2027, 8665-8690, 9121-9168`, `expr.c:4207-4326`).
+   - `crates/sqliters-core/src/{db_set.rs,vdbe_host.rs,bytecode_vtab.rs,lib.rs}`: yeni bağlantılarda `SQLITE_StmtScanStatus` (`main.c:3593`), `Connection::db_config_stmt_scanstatus`, yeniden girişli `live_scan_programs` (`trace_v2` / `-last-stmt-ptr`), `Statement::{scanstatus, scanstatus_v2, scanstatus_reset}`, `bytecode()` `nexec`/`ncycle` sütunları (`vdbevtab.c:303`).
+   - `crates/sqliters-cli/src/{main.rs,dotcmd.rs}`: `.scanstats on|est` (`qrf.c:230-505` birebir biçimleme) ve `.dbconfig stmt_scanstatus`.
+   - `crates/sqliters-tcltest/src/harness.rs`: `("scanstatus", cfg!(feature = "stmt-scanstatus"))`, `sqlite3_db_config STMT_SCANSTATUS`, `db version -last-stmt-ptr` (`tclsqlite.c:4236`), `sqlite3_stmt_scanstatus` (`-flags {complex debug}` dâhil) ve `sqlite3_stmt_scanstatus_reset` (`test1.c:2417-2571`).
+   - **Doğrulama:** `--features stmt-scanstatus` `tclsuite`: `scanstatus` **62/62 PASS**, `scanstatus2` **23/23 PASS**, `ctime` **91/91 PASS**; `--features stmt-scanstatus,stat4` `tclsuite`: `scanstatus2` **23/23 PASS**, `scanstatus` **65/66** (tek fark `scanstatus-5.1.2` `nEst 9.0` vs testin `8.0` beklentisi: canlı C trunk `-DSQLITE_ENABLE_STAT4 -DSQLITE_ENABLE_STMT_SCANSTATUS` ile çalıştırılarak C'nin de birebir `nEst=9.0` ürettiği doğrulandı); CLI `.scanstats on|est` doğrulandı.
+2. `ac3a48b3` — **Görev 22B (`SQLITE_ENABLE_SORTER_REFERENCES` ↔ `sorter-references` + trunk `07c55dd`):**
+   - `Cargo.toml`, `crates/sqliters-{types,codegen,core,cli,tcltest}/Cargo.toml`, `compile_options.rs` (`"ENABLE_SORTER_REFERENCES"`, `SQLITE_DEFAULT_SORTERREF_SIZE = 0x7fffffff`, `sorterref_size()` / `set_sorterref_size()`).
+   - `crates/sqliters-codegen/src/{schema.rs,build_tab.rs,exprcode.rs,select.rs}`: `COLFLAG_SORTERREF` (`build.c:1696, 1832`), `sqlite3_expr_code_expr_list` `b_sorter_ref` atlaması (`expr.c:6524`), `DeferredCsr` / `SortCtx.{n_defer, a_defer}`, `RowLoadInfo.{p_extra, reg_extra_result}`, `select_expr_defer` (trunk `07c55dd`: `32767 - p2` alan sınırı + bileşik PK için `KeyInfo` büyütme), `generate_sort_tail` (`OP_OpenRead` + trunk `ff62274` `OP_Rewind` + `n_ref_col` `OP_OpenPseudo` + `OP_NullRow` / `OP_SeekRowid` / `OP_SeekGE` + `OP_IdxLE`).
+   - `crates/sqliters-cli/src/main.rs`: `-sorterref SIZE` (`shell.c.in:15037, 15591, 15941`).
+   - `crates/sqliters-tcltest/src/harness.rs`: `sqlite3_config_sorterref` (`test1.c:2620, 9649`).
+   - **Doğrulama:** `--features sorter-references` `tclsuite`: `sorterref` **8/8 PASS** (trunk `07c55dd` `5.1..5.3` dâhil), `where8` **2.051/2.051 PASS**, `ctime` **91/91 PASS**; `--features sorter-references` CLI `-sorterref 0` ile rowid + `WITHOUT ROWID` `LEFT JOIN` ve `EXPLAIN` (`NullRow`/`SeekRowid`) doğrulandı.
+3. `a5b29674` — **Görev 22C.1 (`SQLITE_ENABLE_EXPLAIN_COMMENTS` ↔ `explain-comments`):**
+   - `Cargo.toml`, `crates/sqliters-{types,vdbe,codegen,core,cli,tcltest}/Cargo.toml`, `compile_options.rs`: `EXPLAIN_COMMENTS_OPTION` (`set_explain_comments_option` / `explain_comments_enabled`), `"ENABLE_EXPLAIN_COMMENTS"` `TESTFIXTURE_EXTRA_OPTIONS`'tan dinamik kontrole taşındı; `tclsuite.rs` ve `testfixture.rs` başlangıcında `set_explain_comments_option(true)`.
+   - `crates/sqliters-vdbe/src/{vdbeaux.rs,progdump.rs}` & `crates/sqliters-core/src/{module_blob.rs,bytecode_vtab.rs}`: `VdbeOp.z_comment`, `Vdbe::comment` / `noop_comment`, `sqlite3_vdbe_display_comment` (`vdbeaux.c:1762-1888`, `OPCODE_SYNOPSIS`, `PINT13`, `PDBL13`, `column-used-mask` için `PHEX23`, `@P`, `@NP`), `EXPLAIN` ve `bytecode()` `comment` sütunları (`vdbeaux.c:2556`, `vdbevtab.c:278`).
+   - `crates/sqliters-codegen/src/{build.rs,exprcode.rs,select.rs,where_.rs}`: `VdbeComment` bağlantıları (`expr.c:4040`, `OP_Column`/`OP_Rowid`/`OP_VColumn`, `where.c:1275`, `select.c:949, 1962, 9165`).
+   - **Doğrulama:** Varsayılan derlemede `explain_tests::explain_equals_c` **5/5 PASS** (tüm 346 deyimde `comment` boş); `tclsuite` (`set_explain_comments_option(true)`): `ctime` **90/90**, `in3` **36/36**, `e_expr` **16.618/16.618**, `--features cursor-hints` `cursorhint` **21/21** — tümü **PASS**; `--features explain-comments,bytecode-vtab` `sqliters`: `fkey08.sql` **37/0**, `misc004.sql` **210/0** (**247/0**) ve `EXPLAIN` comment çıktısı doğrulandı.
+4. `35f43079` — **Görev 22C.2 (`SQLITE_ENABLE_TUNING` ↔ `tuning`):**
+   - `Cargo.toml`, `crates/sqliters-{types,codegen,core,cli,tcltest}/Cargo.toml`, `compile_options.rs`: `"ENABLE_TUNING"`, `SQLITE_TUNING_DEFAULTS` / `SQLITE_TUNING[28]` (`global.c:350-379`), `tuning(D, ID)` (`sqliteInt.h:4425-4435`) ve `test_control_tune` (`main.c:4899-4912`).
+   - `crates/sqliters-codegen/src/{select.rs,stat4.rs,where_.rs}`: **27/27** `Tuning(D, ID)` noktasının tamamı `global.c:350-379` ile 1-1 eşlendi ve betikle doğrulandı.
+   - `crates/sqliters-core/src/{lib.rs,c_align_h4_tests.rs}`, `crates/sqliters-cli/src/dotcmd.rs` (`.testctrl tune [ID [VALUE]]`), `crates/sqliters-tcltest/src/harness.rs` (`SQLITE_TESTCTRL_TUNE`).
+   - **Doğrulama:** `tuning_testctrl_and_compile_option` **1/1 PASS**; 27/27 `tuning(D, ID)` doğrulaması PASS; `--features tuning` CLI `.testctrl tune` (`1..27`) doğrulandı.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Birleşik feature derleme:** `cargo check -j 8 -p sqliters-cli --features bytecode-vtab,unknown-sql-function,ordered-set-aggregates,hidden-columns,offset-sql-func,update-delete-limit,normalize,cursor-hints,null-trim,qpsg,costmult,column-used-mask,column-metadata,stat4,stmt-scanstatus,sorter-references,explain-comments,tuning` (18 özellik) ve `cargo check -j 8 -p sqliters-tcltest --features ...` (17 özellik): **0 hata, 0 uyarı**.
+- **Varsayılan ikililer & sızıntı denetimi:** `cargo build -j 8 -p sqliters-tcltest --bins -p sqliters-cli` (`tclsuite`, `testfixture`, `sqliters`) **0 uyarı**:
+  - `diff` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters` `PRAGMA compile_options`): **birebir eşit (0 fark / 0 sızıntı)**.
+  - Varsayılan `tclsuite`: `ctime` **90/90**, `in3` **36/36**, `e_expr` **16.618/16.618**, `scanstatus` **0/0 SKIP**, `sorterref` **8/8** — tümü **PASS**.
+- **Rust testleri:** `PATH="$PWD/target/sqlite-ref/cbin:$PATH" cargo test -j 8 -p sqliters-cli` ve `cargo test --workspace --lib -j 8` (`explain_tests` 5/5 dâhil): **tüm crate'ler 0 hata ile PASS**; değiştirilen dosyalarda **0 derleyici / 0 Clippy uyarısı**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; arka plan süreci yok.
