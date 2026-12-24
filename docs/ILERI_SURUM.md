@@ -103,6 +103,10 @@ Eski dallar, tek yol üzerine yeniden kurulacak deney izleri olarak korunur. Her
 | pgo | LLVM PGO, `target-cpu`, `panic=abort`, ikili/RAM küçültme | `llvm-tools` kurulumu gerekir |
 | hibrit | Kanıtlanmış kazananların birleşimi | |
 
+> **Rust `1.101.0` SIMD durumu (2026-12-24, `951930e5` / `8e4dff3a`):**
+> - **1. Katman (`#![forbid(unsafe_code)]` altında devrede):** Rust `1.101.0` ile kararlılaşan fonksiyon-bazlı `#[optimize(speed)]` özniteliği ve dallanmasız sabit-şeritli dilimler (`as_chunks`, `split_at_mut`) kullanılarak `vec1` (`model_t_dist`, WHT, Jacobi SVD, kovaryans, 1/4-bayt metadata bitmask filtreleme, `scan_blocked`), `deflate` (16-şeritli Adler-32, 8-bayt SWAR LZ77 eşleşme taraması, CRC-32), `json` (16-bayt `json_ok_run_len`), `varint` ve `wal_checksum` çekirdekleri sıfır `unsafe` ile paketli donanım SIMD (`movdqu`/`pminub`/`pcmpeqb`/`pmovmskb`, `subps`/`mulps`/`addps`, `mulpd`/`addpd`, `paddd`) üretecek biçimde devreye alındı.
+> - **2. Katman (`simd` izi — kullanıcı kararı bekler):** Rust `1.101.0` ayrıca `#[target_feature(enable = "...")]` fonksiyonlarında `#[inline(always)]` kullanımını (`rust-lang/rust#162460`) ve LoongArch64 `core::arch::loongarch64::{lsx_*, lasx_*}` intrinsic'lerini kararlılaştırdı. Gövde içi değer tabanlı `core::arch` çağrıları güvenli olsa da, `#[target_feature]` taşımayan çağıran fonksiyondan (`is_x86_feature_detected!("avx2")` sonrası) giriş kapısı hâlâ tek satırlık `unsafe` blok (`E0133`) gerektirdiğinden, çalışma zamanı CPU tespitli 256-bit AVX2/NEON dinamik dağıtımı yalnızca kullanıcı onayıyla açılacak yaprak `sqliters-simd` crate'i kapsamında tutulmaktadır.
+
 P3 biçim türevleri `x-` feature'ı ya da ayrı daldır. C dosya biçimiyle uyumsuz oldukları için C eşleşmeli profillere giremezler:
 - `performans-1`: O(1) sabit ofsetli kayıt başlığı ve yaprak parmak izi.
 - `performans-2`: PAX / sütunsal yaprak.
