@@ -15,6 +15,8 @@ pub mod interp;
 pub mod list;
 mod normalize_ext;
 mod printf_cmds;
+#[cfg(feature = "rbu")]
+mod rbu_cmds;
 pub mod regex;
 mod rtree_helpers;
 mod session_cmds;
