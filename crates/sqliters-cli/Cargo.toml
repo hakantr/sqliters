@@ -22,6 +22,10 @@ path = "src/bin/sqldiff.rs"
 name = "sqlite3_analyzer"
 path = "src/bin/sqlite3_analyzer.rs"
 
+[[bin]]
+name = "sqlite3_rsync"
+path = "src/bin/sqlite3_rsync.rs"
+
 [lints]
 workspace = true
 
@@ -121,4 +125,4 @@ walstat = ["sqliters/walstat"]
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER
 # adds ext/recover and dbdata). They are not in the library, so the shell turns them on.
-sqliters = { path = "../..", features = ["ext-sha", "ext-stmtrand", "ext-decimal", "ext-basexx", "ext-regexp", "ext-ieee754", "ext-series", "ext-diskused", "ext-tryeval", "ext-fileio", "ext-optname", "ext-intck", "ext-dbdata", "ext-recover", "ext-appendvfs", "ext-expert", "ext-zipfile", "ext-sqlar"] }
+sqliters = { path = "../..", features = ["ext-sha", "ext-stmtrand", "ext-decimal", "ext-basexx", "ext-regexp", "ext-ieee754", "ext-series", "ext-diskused", "ext-tryeval", "ext-fileio", "ext-optname", "ext-intck", "ext-dbdata", "ext-recover", "ext-appendvfs", "ext-expert", "ext-zipfile", "ext-sqlar", "snapshot-code"] }
