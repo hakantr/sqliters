@@ -370,10 +370,8 @@ pub(crate) fn refused_write_program(
     }
 }
 
-/// The route of an INSERT / UPDATE / DELETE (also with a WITH prefix): C's compile result —
-/// the program or C's error — decides before the core's own prepare (diagnostic switch
-/// `SQLITERS_VDBE_EXEC`). The second value: C's `sqlite3Init()` loaded the schemas during the
-/// compilation.
+/// Compiles an INSERT / UPDATE / DELETE (also with a WITH prefix) via the C codegen port.
+/// The second value reports whether `sqlite3Init()` loaded schemas during compilation.
 /// `PRAGMA optimize`: pragma.c codes an OP_SqlExec of "ANALYZE ..." for each table that needs
 /// it (after sqlite3BeginWriteOperation), so it runs as a write program
 pub(crate) fn is_optimize_pragma(stmt: Option<&Stmt>) -> bool {
@@ -4213,7 +4211,7 @@ pub(crate) fn step(
             host.scoped_connection = Some(shared);
         }
         let r = vm.exec(&mut host);
-        // (the core's tick counter, `Connection::progress_op_count`)
+        // Advance the internal progress tracker tick count.
         host.prog().add_ops(vm.n_vm_step - steps_before);
         // the read transactions OP_Transaction began belong to this statement
         if !inner.machine_lazy_reads.is_empty() {

@@ -1300,9 +1300,9 @@ impl OpenAccumulatorSlot {
     }
 }
 
-/// Tracks logical execution steps across both `VdbeVm` opcode execution and relational interpreter
-/// loops, optionally invoking a progress handler callback every `interval` steps, and holds open
-/// stateful aggregate/window accumulators for [`ExecutionContext`].
+/// Tracks VDBE opcode execution progress ticks, optionally invoking a progress handler callback
+/// every `interval` steps, and holds open stateful aggregate/window accumulators for
+/// [`ExecutionContext`].
 #[derive(Default)]
 pub struct ProgressTracker {
     op_count: u64,

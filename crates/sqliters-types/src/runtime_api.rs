@@ -1,7 +1,7 @@
 //! Cross-phase runtime value and execution-service contracts (`DatabaseId`, `RuntimeValue`,
 //! `FunctionFlags`, `AggregateStepId`, `RowMutationOp`, and `ExecutionServices`).
 //!
-//! This module lives in `sqliters-types` with **zero** dependency on `Btree`, `Pager`, `VdbeVm`,
+//! This module lives in `sqliters-types` with **zero** dependency on `Btree`, `Pager`, `Vdbe`,
 //! or `Connection`, enabling both `sqliters-vdbe` and `sqliters-core` to share a single execution
 //! service boundary without introducing reverse crate edges.
 
@@ -486,9 +486,9 @@ pub fn enforce_result_subtype_contract(
     Ok(result)
 }
 
-/// Storage-independent runtime execution services shared by compiled VDBE programs and the
-/// relational interpreter (`InterruptHandle`, progress handler ticks, scalar/aggregate/window
-/// invocation, fallible collations, and row-mutation hook notifications).
+/// Storage-independent runtime execution services shared by VDBE programs
+/// (`InterruptHandle`, progress handler ticks, scalar/aggregate/window invocation, fallible
+/// collations, and row-mutation hook notifications).
 pub trait ExecutionServices {
     /// Checks whether execution has been interrupted (`sqlite3_interrupt` / `AtomicBool`),
     /// returning `Err(ErrorCode::Interrupt)` if interrupted.

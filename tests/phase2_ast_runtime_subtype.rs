@@ -455,9 +455,7 @@ fn group46_connection_disjoint_borrows_custom_functions_collations_progress_and_
         .collect();
     assert_eq!(sorted_words, vec!["ccc", "aa", "dd"]);
 
-    // 3. Progress handler & op_count across BOTH compiled VDBE and interpreter
-    conn.reset_progress_op_count().unwrap();
-    assert_eq!(conn.progress_op_count().unwrap(), 0);
+    // 3. Progress handler & SQLITE_STMTSTATUS_VM_STEP (4) tracking across VDBE execution
     let cb_hits = Arc::new(AtomicUsize::new(0));
     let cb_hits_clone = Arc::clone(&cb_hits);
     conn.progress_handler(
@@ -468,8 +466,10 @@ fn group46_connection_disjoint_borrows_custom_functions_collations_progress_and_
         })),
     )
     .unwrap();
-    let _ = conn.query("SELECT id, word FROM items;", &[]).unwrap();
-    let vdbe_ops = conn.progress_op_count().unwrap();
+    let mut stmt = conn.prepare("SELECT id, word FROM items;").unwrap();
+    while matches!(stmt.step().unwrap(), sqliters::StepResult::Row(_)) {}
+    // SQLITE_STMTSTATUS_VM_STEP = 4
+    let vdbe_ops = stmt.stmt_status(4, false);
     assert!(vdbe_ops >= 8);
     assert!(cb_hits.load(AtomicOrdering::SeqCst) >= 4);
 
@@ -1922,7 +1922,7 @@ fn group65_subtype_propagation_stripping_disk_and_subquery_barriers_c_parity() {
             subtype(CAST(test_set_subtype('123', 74) AS NUMERIC)),
             subtype(LOWER(test_set_subtype('[A]', 74)));
 
-        -- Same preserving & clearing expressions forced through the relational interpreter (JOIN)
+        -- Same preserving & clearing expressions through a JOIN query
         SELECT
             subtype(+test_set_subtype(a.txt, 74)),
             subtype(COALESCE(NULL, test_set_subtype(a.txt, 74))),

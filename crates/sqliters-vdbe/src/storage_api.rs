@@ -1,14 +1,14 @@
-//! Narrow B-Tree storage routing contract (`BtreeAccess`) for `VdbeVm`.
+//! Narrow B-Tree storage routing contract (`BtreeAccess`) for the VDBE VM.
 //!
 //! `BtreeAccess` lives in `sqliters-vdbe` (which already depends on `sqliters-btree` and
-//! `sqliters-types`) so `VdbeVm::step` can route opcodes and open cursors by [`DatabaseId`]
+//! `sqliters-types`) so VDBE execution can route opcodes and open cursors by [`DatabaseId`]
 //! without holding long-lived `&mut Btree` references or introducing a reverse dependency edge
 //! to `sqliters-core`.
 
 use sqliters_btree::Btree;
 use sqliters_types::{DatabaseId, ErrorCode, Result, SqliteError};
 
-/// Database-indexed B-tree routing interface consumed by [`crate::VdbeVm`].
+/// Database-indexed B-tree routing interface consumed by `sqliters-vdbe`.
 pub trait BtreeAccess {
     /// Borrows the [`Btree`] attached at logical slot `db`.
     fn btree_ref(&self, db: DatabaseId) -> Result<&Btree>;
