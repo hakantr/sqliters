@@ -13,6 +13,10 @@ unlock-notify = ["sqliters-types/unlock-notify"]
 memory-management = ["sqliters-pager/memory-management", "sqliters-types/memory-management"]
 8-3-names = ["sqliters-pager/8-3-names", "sqliters-vfs/8-3-names", "sqliters-types/8-3-names"]
 corrupt-pgno = ["sqliters-types/corrupt-pgno"]
+atomic-write = ["sqliters-pager/atomic-write", "sqliters-types/atomic-write"]
+batch-atomic-write = ["sqliters-pager/batch-atomic-write", "sqliters-vfs/batch-atomic-write", "sqliters-types/batch-atomic-write"]
+filestat = ["sqliters-pager/filestat", "sqliters-vfs/filestat", "sqliters-types/filestat"]
+walstat = ["sqliters-pager/walstat", "sqliters-types/walstat"]
 
 [lints]
 workspace = true

@@ -91,6 +91,20 @@ uri-00-error = ["sqliters/uri-00-error"]
 corrupt-pgno = ["sqliters/corrupt-pgno"]
 # SQLITE_ENABLE_SORTER_MMAP (off by default)
 sorter-mmap = ["sqliters/sorter-mmap"]
+# SQLITE_OS_KV_OPTIONAL (off by default)
+kvvfs = ["sqliters/kvvfs"]
+# SQLITE_ENABLE_ATOMIC_WRITE (off by default)
+atomic-write = ["sqliters/atomic-write"]
+# SQLITE_ENABLE_BATCH_ATOMIC_WRITE (off by default)
+batch-atomic-write = ["sqliters/batch-atomic-write"]
+# SQLITE_ENABLE_VFSTRACE (off by default)
+vfstrace = ["sqliters/vfstrace"]
+# SQLITE_ENABLE_MULTIPLEX (off by default)
+multiplex = ["sqliters/multiplex"]
+# SQLITE_ENABLE_FILESTAT (off by default)
+filestat = ["sqliters/filestat"]
+# SQLITE_ENABLE_WALSTAT (off by default)
+walstat = ["sqliters/walstat"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

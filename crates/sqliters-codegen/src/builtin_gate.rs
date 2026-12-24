@@ -27,6 +27,13 @@ pub fn builtin_func_enabled(name: &str) -> bool {
     if name.eq_ignore_ascii_case("sqlite_offset") {
         return sqliters_types::offset_sql_func_enabled();
     }
+    // func.c:3528-3530 (`SQLITE_ENABLE_FILESTAT` / `SQLITE_ENABLE_WALSTAT`)
+    if name.eq_ignore_ascii_case("sqlite_filestat") {
+        return sqliters_types::filestat_enabled();
+    }
+    if name.eq_ignore_ascii_case("sqlite_walstat") {
+        return sqliters_types::walstat_enabled();
+    }
     sqliters_types::math_functions_enabled() || !MATH_FUNCTIONS.iter().any(|m| m.eq_ignore_ascii_case(name))
 }
 

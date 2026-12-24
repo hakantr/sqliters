@@ -5081,6 +5081,13 @@ impl Connection {
         flags: OpenFlags,
         options: ConnectionOpenOptions,
     ) -> Result<Self> {
+        #[cfg(feature = "kvvfs")]
+        let (p, flags) = match p.to_str() {
+            // main.c:3621-3632 (`SQLITE_OS_KV_OPTIONAL`): magic filenames ":localStorage:" and ":sessionStorage:".
+            Some(":localStorage:") => (Path::new("file:local?vfs=kvvfs"), flags | OpenFlags::URI),
+            Some(":sessionStorage:") => (Path::new("file:session?vfs=kvvfs"), flags | OpenFlags::URI),
+            _ => (p, flags),
+        };
         let uri_enabled = flags.contains(OpenFlags::URI) || options.uri;
         let mut effective_options = options;
         if flags.contains(OpenFlags::URI) {
@@ -5230,6 +5237,13 @@ impl Connection {
         flags: OpenFlags,
         options: ConnectionOpenOptions,
     ) -> Result<Self> {
+        #[cfg(feature = "kvvfs")]
+        let (path, flags) = match path.and_then(Path::to_str) {
+            // main.c:3621-3632 (`SQLITE_OS_KV_OPTIONAL`): magic filenames ":localStorage:" and ":sessionStorage:".
+            Some(":localStorage:") => (Some(Path::new("file:local?vfs=kvvfs")), flags | OpenFlags::URI),
+            Some(":sessionStorage:") => (Some(Path::new("file:session?vfs=kvvfs")), flags | OpenFlags::URI),
+            _ => (path, flags),
+        };
         let mut effective_options = options;
         if flags.contains(OpenFlags::URI) {
             effective_options.uri = true;
@@ -5382,7 +5396,12 @@ impl Connection {
         let database_kind = btree.pager().db_kind();
         let is_readonly = btree.pager().is_readonly();
         let connection_encoding = btree.encoding();
-        let temp_store = if open_options.temp_store_memory {
+        // main.c:3666-3670 (`SQLITE_OS_KV || SQLITE_OS_KV_OPTIONAL`): kvvfs forces temp_store=MEMORY.
+        #[cfg(feature = "kvvfs")]
+        let is_kvvfs = btree.pager().vfs().name().eq_ignore_ascii_case("kvvfs");
+        #[cfg(not(feature = "kvvfs"))]
+        let is_kvvfs = false;
+        let temp_store = if open_options.temp_store_memory || is_kvvfs {
             TempStoreMode::Memory
         } else {
             TempStoreMode::Default
@@ -8913,6 +8932,26 @@ impl Connection {
             let _ = bt.set_reserve_wanted(n as u8);
         }
         Ok(prev)
+    }
+
+    /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_NULL_IO, 0)` (`os_unix.c:4179-4183`, trunk `fe0b2bc`):
+    /// closes the underlying database OS descriptor without closing the connection.
+    pub fn file_control_null_io(&self, db_name: Option<&str>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        }
+        .ok_or_else(|| SqliteError::new(ErrorCode::Error, "no such database"))?;
+        inner
+            .db_set
+            .slot(id)
+            .and_then(|s| s.btree.as_ref())
+            .ok_or_else(|| SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()))?
+            .pager()
+            .null_io()
     }
 
     /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_RESET_CACHE, 0)` (main.c: `sqlite3BtreeClearCache`,
@@ -18793,5 +18832,73 @@ fn select_has_right_join_using(sel: &sqliters_syntax::SelectStmt) -> bool {
     sel.ctes.iter().any(|c| select_has_right_join_using(&c.query))
         || core(&sel.body.head)
         || sel.body.compounds.iter().any(|(_, c)| core(c))
+}
+
+#[cfg(all(test, any(feature = "filestat", feature = "walstat")))]
+mod stat_func_tests {
+    use super::*;
+
+    #[cfg(feature = "filestat")]
+    #[test]
+    fn sqlite_filestat_reports_json_for_db_and_unknown_schema() {
+        let dir = std::env::temp_dir().join(format!(
+            "sqliters-filestat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("filestat.db");
+        let _ = std::fs::remove_file(&db_path);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES(1);").unwrap();
+        let main_json: String = match conn.query("SELECT sqlite_filestat('main')", &[]).unwrap().rows[0][0].clone() {
+            Value::Text(s) => s,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert!(main_json.starts_with("{\"db\":{"), "unexpected filestat: {main_json}");
+        assert!(main_json.contains("\"vfs\":\"unix\"") || main_json.contains("\"h\":"), "{main_json}");
+
+        let unknown_json: String = match conn.query("SELECT sqlite_filestat('nosuch')", &[]).unwrap().rows[0][0].clone() {
+            Value::Text(s) => s,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(unknown_json, "{}");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "walstat")]
+    #[test]
+    fn sqlite_walstat_reports_wal_index_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "sqliters-walstat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("walstat.db");
+        let _ = std::fs::remove_file(&db_path);
+
+        let conn = Connection::open(&db_path).unwrap();
+        // Before WAL mode, sqlite_walstat('main') returns "{}"
+        let empty: String = match conn.query("SELECT sqlite_walstat('main')", &[]).unwrap().rows[0][0].clone() {
+            Value::Text(s) => s,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(empty, "{}");
+
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE w(x); INSERT INTO w VALUES(42);").unwrap();
+        let wal_json: String = match conn.query("SELECT sqlite_walstat('main')", &[]).unwrap().rows[0][0].clone() {
+            Value::Text(s) => s,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert!(wal_json.starts_with("{hdr0:{"), "unexpected walstat: {wal_json}");
+        assert!(wal_json.contains("ckpt:{nBackfill:"), "{wal_json}");
+        assert!(wal_json.contains("aReadMark:["), "{wal_json}");
+        assert!(wal_json.contains("minFrame:"), "{wal_json}");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 

@@ -749,6 +749,34 @@ macro_rules! host_common {
             if let Some(result) = self.call_scoped_function(func, args) {
                 return result;
             }
+            #[cfg(feature = "filestat")]
+            if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
+                && func.name.eq_ignore_ascii_case("sqlite_filestat")
+                && args.len() == 1
+            {
+                let schema = args[0].value.to_text_lossy();
+                let json = self
+                    .dbs()
+                    .find_db_id(&schema)
+                    .and_then(|id| self.dbs().slot(id))
+                    .and_then(|s| s.btree.as_ref())
+                    .map_or_else(|| "{}".to_owned(), |bt| bt.pager().filestat_json());
+                return Ok(RuntimeValue::plain(Value::Text(json)));
+            }
+            #[cfg(feature = "walstat")]
+            if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
+                && func.name.eq_ignore_ascii_case("sqlite_walstat")
+                && args.len() == 1
+            {
+                let schema = args[0].value.to_text_lossy();
+                let json = self
+                    .dbs()
+                    .find_db_id(&schema)
+                    .and_then(|id| self.dbs().slot(id))
+                    .and_then(|s| s.btree.as_ref())
+                    .map_or_else(|| "{}".to_owned(), |bt| bt.pager().wal_stat_json());
+                return Ok(RuntimeValue::plain(Value::Text(json)));
+            }
             if func.name.eq_ignore_ascii_case("like") {
                 let svc = self.svc();
                 if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0 {

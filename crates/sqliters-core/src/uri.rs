@@ -331,6 +331,10 @@ pub(crate) fn parse_sqlite_uri(
         && custom_vfs_name != Some(name.as_str())
     {
         registered_vfs = sqliters_vfs::vfs_find(Some(name));
+        #[cfg(feature = "kvvfs")]
+        if registered_vfs.is_none() && name == "kvvfs" {
+            registered_vfs = Some(Arc::new(sqliters_vfs::kvvfs::KvVfs::new()));
+        }
         if registered_vfs.is_none() {
             return Err(SqliteError::new(ErrorCode::Error, format!("no such vfs: {name}")));
         }

@@ -2642,6 +2642,58 @@ impl Wal {
         let _ = rx;
     }
 
+    /// `sqlite3WalStat` (`wal.c:4774-4830`, `SQLITE_ENABLE_WALSTAT`): formats JSON-5 diagnostics
+    /// for the WAL index header, checkpoint info, region count, read lock, and minFrame.
+    #[cfg(feature = "walstat")]
+    pub fn wal_stat(&self) -> String {
+        use std::fmt::Write;
+        let (hdr, ckpt, n_wi_data) = if let Some(shm) = &self.shm {
+            let (h, c, n) = shm.walstat_snapshot();
+            (
+                h.unwrap_or(self.hdr),
+                c.unwrap_or(sqliters_vfs::WalCkptInfoSnapshot {
+                    n_backfill: 0,
+                    read_marks: [0; sqliters_vfs::WAL_NREADER],
+                    n_backfill_attempted: 0,
+                }),
+                n,
+            )
+        } else {
+            (
+                self.hdr,
+                sqliters_vfs::WalCkptInfoSnapshot {
+                    n_backfill: 0,
+                    read_marks: [0; sqliters_vfs::WAL_NREADER],
+                    n_backfill_attempted: 0,
+                },
+                usize::from(self.hdr_valid),
+            )
+        };
+        let mut s = String::new();
+        let _ = write!(
+            s,
+            "hdr0:{{iVersion:{},iChange:{},isInit:{},bigEndCksum:{},szPage:{},mxFrame:{},nPage:{}}},ckpt:{{nBackfill:{},aReadMark:[{},{},{},{},{}],nBackfillAttempted:{}}},nWiData:{},readLock:{},minFrame:{}",
+            hdr.version,
+            hdr.change_counter,
+            hdr.is_init,
+            hdr.big_end_cksum,
+            hdr.page_size,
+            hdr.mx_frame,
+            hdr.n_page,
+            ckpt.n_backfill,
+            ckpt.read_marks[0],
+            ckpt.read_marks[1],
+            ckpt.read_marks[2],
+            ckpt.read_marks[3],
+            ckpt.read_marks[4],
+            ckpt.n_backfill_attempted,
+            n_wi_data,
+            self.read_lock.map_or(-1i32, i32::from),
+            self.min_frame,
+        );
+        s
+    }
+
     #[cfg(feature = "test-diagnostics")]
     fn log_recovery(&self, header: &WalIndexHeaderData) {
         if header.n_page != 0 {

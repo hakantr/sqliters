@@ -107,6 +107,15 @@ mod fetch;
 pub mod appendvfs;
 #[cfg(feature = "cksumvfs")]
 pub mod cksumvfs;
+/// `src/os_kv.c` (`SQLITE_OS_KV_OPTIONAL`)
+#[cfg(feature = "kvvfs")]
+pub mod kvvfs;
+/// `ext/misc/vfstrace.c` (`SQLITE_ENABLE_VFSTRACE`)
+#[cfg(feature = "vfstrace")]
+pub mod vfstrace;
+/// `src/test_multiplex.c` (`SQLITE_ENABLE_MULTIPLEX`)
+#[cfg(feature = "multiplex-code")]
+pub mod multiplex;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -136,12 +145,24 @@ pub use shm::{
     wal_frame_page, wal_hash_slot, wal_lock_byte_offset, wal_read_lock_slot,
 };
 
+/// Device characteristic bits for atomic writes (`SQLITE_IOCAP_ATOMIC*`, `sqlite.h.in`).
+pub const IOCAP_ATOMIC: u32 = 0x0000_0001;
+pub const IOCAP_ATOMIC512: u32 = 0x0000_0002;
+pub const IOCAP_ATOMIC1K: u32 = 0x0000_0004;
+pub const IOCAP_ATOMIC2K: u32 = 0x0000_0008;
+pub const IOCAP_ATOMIC4K: u32 = 0x0000_0010;
+pub const IOCAP_ATOMIC8K: u32 = 0x0000_0020;
+pub const IOCAP_ATOMIC16K: u32 = 0x0000_0040;
+pub const IOCAP_ATOMIC32K: u32 = 0x0000_0080;
+pub const IOCAP_ATOMIC64K: u32 = 0x0000_0100;
 /// Appended bytes are written before the file size grows (`SQLITE_IOCAP_SAFE_APPEND`).
 pub const IOCAP_SAFE_APPEND: u32 = 0x0000_0200;
 /// Device characteristic bit indicating writes occur sequentially (`SQLITE_IOCAP_SEQUENTIAL`).
 pub const IOCAP_SEQUENTIAL: u32 = 0x0000_0400;
 /// Device characteristic bit indicating power-safe overwrites (`SQLITE_IOCAP_POWERSAFE_OVERWRITE`).
 pub const IOCAP_POWERSAFE_OVERWRITE: u32 = 0x0000_1000;
+/// `SQLITE_IOCAP_BATCH_ATOMIC`: filesystem supports F2FS-style batch atomic commits.
+pub const IOCAP_BATCH_ATOMIC: u32 = 0x0000_4000;
 /// `SQLITE_IOCAP_SUBPAGE_READ`: a read of less than a page is fine (`sqlite3PagerDirectReadOk`).
 pub const IOCAP_SUBPAGE_READ: u32 = 0x0000_8000;
 /// `SQLITE_IOCAP_IMMUTABLE`: the file cannot change while open.
@@ -333,7 +354,7 @@ impl FetchRange {
             FetchRangeSource::Unix(range) => range.copy_into(offset, output),
             #[cfg(target_os = "linux")]
             FetchRangeSource::KernelCopy(range, owner) => {
-                owner.file_ref()?;
+                owner.ensure_file_open()?;
                 range.copy_through_kernel(offset, output)
             }
         }
@@ -365,6 +386,39 @@ pub trait VfsFile: Send + Sync {
     /// finalization and before unlocking. Unsupported backends return SQLITE_NOTFOUND.
     fn notify_commit_phase_two(&self) -> Result<()> {
         Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()))
+    }
+
+    /// `SQLITE_FCNTL_BEGIN_ATOMIC_WRITE` (`pager.c:6743`, `os_unix.c:4165`).
+    fn begin_atomic_write(&self) -> Result<()> {
+        Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()))
+    }
+
+    /// `SQLITE_FCNTL_COMMIT_ATOMIC_WRITE` (`pager.c:6754`, `os_unix.c:4169`).
+    fn commit_atomic_write(&self) -> Result<()> {
+        Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()))
+    }
+
+    /// `SQLITE_FCNTL_ROLLBACK_ATOMIC_WRITE` (`pager.c:6757`, `os_unix.c:4173`).
+    fn rollback_atomic_write(&self) -> Result<()> {
+        Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()))
+    }
+
+    /// `SQLITE_FCNTL_NULL_IO` (`os_unix.c:4179-4183`, trunk `fe0b2bc`): closes the underlying
+    /// OS file descriptor while keeping the handle open until `xClose`.
+    fn null_io(&self) -> Result<()> {
+        Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()))
+    }
+
+    /// `sqlite3JournalCreate` (`memjournal.c:399-424`): materializes an in-memory rollback
+    /// journal onto disk. No-op for regular files.
+    fn journal_create(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// `sqlite3JournalIsInMemory` (`memjournal.c:432`): whether this journal handle currently
+    /// resides only in heap memory.
+    fn is_in_memory_journal(&self) -> bool {
+        false
     }
 
     /// SQLITE_FCNTL_PERSIST_WAL. A negative mode queries the current
@@ -614,6 +668,13 @@ pub trait VfsFile: Send + Sync {
 
     /// Whether this handle was opened read-only.
     fn is_readonly(&self) -> bool;
+
+    /// `SQLITE_FCNTL_FILESTAT` (`os_unix.c:4300-4357`, `SQLITE_ENABLE_FILESTAT`): returns a JSON
+    /// diagnostic description of the open file handle, or `None` (`SQLITE_NOTFOUND`).
+    #[cfg(feature = "filestat")]
+    fn filestat(&self) -> Option<String> {
+        None
+    }
 
     /// A file that wraps another one (the `sqlite3_io_methods` interposer of
     /// `ext/recover/sqlite3recover.c`, which swaps `pFd->pMethods`) gives the wrapped file
@@ -2748,7 +2809,8 @@ thread_local! {
 }
 
 struct OsFile {
-    file: Option<File>,
+    file: RwLock<Option<File>>,
+    closed: AtomicBool,
     path: Option<PathBuf>,
     /// The locking style of the VFS the file was opened with (`pLockingStyle`).
     style: UnixLockStyle,
@@ -2791,10 +2853,27 @@ struct OsFile {
 
 impl OsFile {
     #[inline]
-    fn file_ref(&self) -> Result<&File> {
-        self.file
-            .as_ref()
-            .ok_or_else(|| SqliteError::misuse("file handle already closed"))
+    fn file_guard(&self) -> Result<std::sync::RwLockReadGuard<'_, Option<File>>> {
+        let guard = self
+            .file
+            .read()
+            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned file lock"))?;
+        if guard.is_none() {
+            return Err(SqliteError::misuse("file handle already closed"));
+        }
+        Ok(guard)
+    }
+
+    #[inline]
+    fn ensure_file_open(&self) -> Result<()> {
+        drop(self.file_guard()?);
+        Ok(())
+    }
+
+    #[inline]
+    fn with_file<T>(&self, f: impl FnOnce(&File) -> Result<T>) -> Result<T> {
+        let guard = self.file_guard()?;
+        f(guard.as_ref().expect("file_guard checked is_some"))
     }
 }
 
@@ -2931,8 +3010,8 @@ impl VfsFile for OsFile {
         if !self.readonly {
             return None;
         }
-        let fd = match self.file_ref() {
-            Ok(file) => file.as_raw_fd(),
+        let fd = match self.with_file(|file| Ok(file.as_raw_fd())) {
+            Ok(fd) => fd,
             Err(error) => return Some(Err(error)),
         };
         shm.with_unix_backing(fd, |backing| {
@@ -2988,7 +3067,7 @@ impl VfsFile for OsFile {
     }
 
     fn persist_wal_mode(&self, mode: &mut i32) -> Option<Result<()>> {
-        if let Err(error) = self.file_ref() {
+        if let Err(error) = self.ensure_file_open() {
             return Some(Err(error));
         }
         if *mode < 0 {
@@ -3022,10 +3101,91 @@ impl VfsFile for OsFile {
     }
 
     #[cfg(unix)]
+    fn null_io(&self) -> Result<()> {
+        // os_unix.c:4179-4183 (trunk fe0b2bc): close the OS descriptor immediately so later
+        // close() sees `h < 0` and does not park a reused fd on pending_close_fds.
+        let mut guard = self
+            .file
+            .write()
+            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned file lock"))?;
+        let _ = guard.take();
+        Ok(())
+    }
+
+    #[cfg(feature = "filestat")]
+    fn filestat(&self) -> Option<String> {
+        use std::fmt::Write;
+        const LOCK_NAMES: [&str; 4] = ["SHARED", "RESERVED", "PENDING", "EXCLUSIVE"];
+        let mut out = String::new();
+        #[cfg(unix)]
+        let fd: i32 = {
+            use std::os::fd::AsRawFd;
+            self.file
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(AsRawFd::as_raw_fd))
+                .unwrap_or(-1)
+        };
+        #[cfg(not(unix))]
+        let fd: i32 = -1;
+        let _ = write!(out, "{{\"h\":{fd},\"vfs\":\"{}\"", self.style.vfs_name());
+        let level = self.lock_level();
+        if level != LockLevel::NoLock {
+            let idx = (level as usize).saturating_sub(1).min(3);
+            let _ = write!(out, ",\"eFileLock\":\"{}\"", LOCK_NAMES[idx]);
+            #[cfg(unix)]
+            if fd >= 0
+                && let Some(pal) = unix_posix_advisory_locks(fd, self.lock_geometry.pending_byte_offset() as i64)
+            {
+                let _ = write!(out, ",\"pal\":\"{pal}\"");
+            }
+        }
+        #[cfg(unix)]
+        if let Ok(inode) = self.inode_info.lock() {
+            let _ = write!(
+                out,
+                ",\"inode\":{{\"nRef\":{},\"nShared\":{}",
+                inode.n_open_handles, inode.n_shared
+            );
+            if inode.e_file_lock != LockLevel::NoLock {
+                let idx = (inode.e_file_lock as usize).saturating_sub(1).min(3);
+                let _ = write!(out, ",\"eFileLock\":\"{}\"", LOCK_NAMES[idx]);
+            }
+            if !inode.pending_close_fds.is_empty() || !inode.reusable_db_fds.is_empty() {
+                use std::os::fd::AsRawFd;
+                out.push_str(",\"unusedFd\":[");
+                let mut first = true;
+                for f in inode
+                    .pending_close_fds
+                    .iter()
+                    .chain(inode.reusable_db_fds.iter().map(|(f, _)| f))
+                {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    let ufd = f.as_raw_fd();
+                    let _ = write!(out, "{{\"fd\":{ufd}");
+                    if let Some(pal) =
+                        unix_posix_advisory_locks(ufd, self.lock_geometry.pending_byte_offset() as i64)
+                    {
+                        let _ = write!(out, ",\"pal\":\"{pal}\"");
+                    }
+                    out.push('}');
+                }
+                out.push(']');
+            }
+            out.push('}');
+        }
+        out.push('}');
+        Some(out)
+    }
+
+    #[cfg(unix)]
     fn has_moved(&self) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
 
-        self.file_ref()?;
+        self.ensure_file_open()?;
         Ok(self.path.as_deref().is_some_and(|path| {
             // Unix fileHasMoved compares the current path's inode with the
             // inode recorded from the open descriptor.
@@ -3034,7 +3194,7 @@ impl VfsFile for OsFile {
     }
 
     fn set_chunk_size(&self, size: u32) -> Result<()> {
-        self.file_ref()?;
+        self.ensure_file_open()?;
         #[cfg(unix)]
         {
             // unixFileControl(): "case SQLITE_FCNTL_CHUNK_SIZE: pFile->szChunk = *(int *)pArg;"
@@ -3050,7 +3210,7 @@ impl VfsFile for OsFile {
     fn size_hint(&self, size: u64) -> Result<()> {
         #[cfg(unix)]
         {
-            fetch::size_hint(&self.fetch_state, self.file_ref()?, size)
+            self.with_file(|file| fetch::size_hint(&self.fetch_state, file, size))
         }
         #[cfg(windows)]
         {
@@ -3064,34 +3224,36 @@ impl VfsFile for OsFile {
     }
 
     fn mmap_size(&self, new_limit: i64) -> Result<Option<i64>> {
-        let file = self.file_ref()?;
-        #[cfg(unix)]
-        {
-            fetch::set_limit(&self.fetch_state, file, new_limit).map(Some)
-        }
-        #[cfg(windows)]
-        {
-            let _ = file;
-            let old = if new_limit >= 0 {
-                self.mmap_size_max.swap(new_limit.min(SQLITE_MAX_MMAP_SIZE), AtomicOrdering::Relaxed)
-            } else {
-                self.mmap_size_max.load(AtomicOrdering::Relaxed)
-            };
-            Ok(Some(old))
-        }
+        self.with_file(|file| {
+            #[cfg(unix)]
+            {
+                fetch::set_limit(&self.fetch_state, file, new_limit).map(Some)
+            }
+            #[cfg(windows)]
+            {
+                let _ = file;
+                let old = if new_limit >= 0 {
+                    self.mmap_size_max.swap(new_limit.min(SQLITE_MAX_MMAP_SIZE), AtomicOrdering::Relaxed)
+                } else {
+                    self.mmap_size_max.load(AtomicOrdering::Relaxed)
+                };
+                Ok(Some(old))
+            }
+        })
     }
 
     fn fetch(&self, offset: u64, amount: usize) -> Result<Option<FetchPage>> {
-        let file = self.file_ref()?;
-        #[cfg(unix)]
-        {
-            fetch::fetch(&self.fetch_state, file, offset, amount)
-        }
-        #[cfg(windows)]
-        {
-            let _ = (file, offset, amount);
-            Ok(None)
-        }
+        self.with_file(|file| {
+            #[cfg(unix)]
+            {
+                fetch::fetch(&self.fetch_state, file, offset, amount)
+            }
+            #[cfg(windows)]
+            {
+                let _ = (file, offset, amount);
+                Ok(None)
+            }
+        })
     }
 
     fn supports_fetch_range(&self) -> bool {
@@ -3102,20 +3264,21 @@ impl VfsFile for OsFile {
     }
 
     fn fetch_range(&self, offset: u64, amount: usize) -> Result<Option<FetchRange>> {
-        let file = self.file_ref()?;
-        #[cfg(unix)]
-        {
-            // Long-lived live ranges are confined to anonymous O_TMPFILE
-            // inodes that have never had a name. Their truncate path shares
-            // the fetch-state mutex with every range copy.
-            if !self.private_sorter_inode {
-                return Ok(None);
+        self.with_file(|file| {
+            #[cfg(unix)]
+            {
+                // Long-lived live ranges are confined to anonymous O_TMPFILE
+                // inodes that have never had a name. Their truncate path shares
+                // the fetch-state mutex with every range copy.
+                if !self.private_sorter_inode {
+                    return Ok(None);
+                }
+                fetch::fetch_range(&self.fetch_state, file, offset, amount)
+                    .map(|range| range.map(|range| FetchRange(FetchRangeSource::Unix(range))))
             }
-            fetch::fetch_range(&self.fetch_state, file, offset, amount)
-                .map(|range| range.map(|range| FetchRange(FetchRangeSource::Unix(range))))
-        }
-        #[cfg(windows)]
-        { let _ = (file, offset, amount); Ok(None) }
+            #[cfg(windows)]
+            { let _ = (file, offset, amount); Ok(None) }
+        })
     }
 
     fn supports_sorter_range(&self) -> bool {
@@ -3129,7 +3292,7 @@ impl VfsFile for OsFile {
     fn set_sorter_chunk_size(&self, size: u32) -> Result<()> {
         #[cfg(unix)]
         if self.unlinked_sorter_file {
-            self.file_ref()?;
+            self.ensure_file_open()?;
             return fetch::set_chunk_size(&self.fetch_state, size);
         }
         self.set_chunk_size(size)
@@ -3142,7 +3305,7 @@ impl VfsFile for OsFile {
                 return Ok(None);
             }
             // Keep the named mapping lease but copy only through the kernel.
-            let range = fetch::fetch_range(&self.fetch_state, self.file_ref()?, offset, amount)?;
+            let range = self.with_file(|file| fetch::fetch_range(&self.fetch_state, file, offset, amount))?;
             return Ok(range.map(|range| FetchRange(FetchRangeSource::KernelCopy(range, self))));
         }
         self.fetch_range(offset, amount)
@@ -3161,7 +3324,7 @@ impl VfsFile for OsFile {
     }
 
     fn unfetch_all(&self) -> Result<()> {
-        self.file_ref()?;
+        self.ensure_file_open()?;
         #[cfg(unix)]
         fetch::unfetch_all(&self.fetch_state)?;
         Ok(())
@@ -3179,61 +3342,64 @@ impl VfsFile for OsFile {
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
-        let file = self.file_ref()?;
-        #[cfg(unix)]
-        {
-            // os_unix.c:3553-3568 (`unixRead`): serve mapped prefix from pMapRegion before
-            // falling back to seekAndRead (`pread`).
-            let mapped = fetch::read_mapped(&self.fetch_state, buf, offset)?;
-            if mapped == buf.len() {
-                return Ok(mapped);
+        self.with_file(|file| {
+            #[cfg(unix)]
+            {
+                // os_unix.c:3553-3568 (`unixRead`): serve mapped prefix from pMapRegion before
+                // falling back to seekAndRead (`pread`).
+                let mapped = fetch::read_mapped(&self.fetch_state, buf, offset)?;
+                if mapped == buf.len() {
+                    return Ok(mapped);
+                }
+                let tail = sys::unix::pread_until_eof(file, &mut buf[mapped..], offset + mapped as u64)?;
+                Ok(mapped + tail)
             }
-            let tail = sys::unix::pread_until_eof(file, &mut buf[mapped..], offset + mapped as u64)?;
-            Ok(mapped + tail)
-        }
-        #[cfg(windows)]
-        {
-            sys::windows::pread_until_eof(file, buf, offset)
-        }
+            #[cfg(windows)]
+            {
+                sys::windows::pread_until_eof(file, buf, offset)
+            }
+        })
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
         if self.readonly {
             return Err(SqliteError::readonly("attempt to write a readonly file"));
         }
-        let file = self.file_ref()?;
-        #[cfg(unix)]
-        {
-            if self.private_sorter_inode || self.unlinked_sorter_file {
-                fetch::write_private_sorter(&self.fetch_state, file, buf, offset)
-            } else {
-                sys::unix::pwrite_all(file, buf, offset, extended::SQLITE_IOERR_WRITE)
+        self.with_file(|file| {
+            #[cfg(unix)]
+            {
+                if self.private_sorter_inode || self.unlinked_sorter_file {
+                    fetch::write_private_sorter(&self.fetch_state, file, buf, offset)
+                } else {
+                    sys::unix::pwrite_all(file, buf, offset, extended::SQLITE_IOERR_WRITE)
+                }
             }
-        }
-        #[cfg(windows)]
-        {
-            sys::windows::pwrite_all(file, buf, offset, extended::SQLITE_IOERR_WRITE)
-        }
+            #[cfg(windows)]
+            {
+                sys::windows::pwrite_all(file, buf, offset, extended::SQLITE_IOERR_WRITE)
+            }
+        })
     }
 
     fn truncate(&self, size: u64) -> Result<()> {
         if self.readonly {
             return Err(SqliteError::readonly("attempt to truncate a readonly file"));
         }
-        let file = self.file_ref()?;
-        #[cfg(unix)]
-        {
-            fetch::truncate(&self.fetch_state, file, size)
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            sys::windows::truncate_handle(
-                file.as_raw_handle(),
-                size,
-                extended::SQLITE_IOERR_TRUNCATE,
-            )
-        }
+        self.with_file(|file| {
+            #[cfg(unix)]
+            {
+                fetch::truncate(&self.fetch_state, file, size)
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                sys::windows::truncate_handle(
+                    file.as_raw_handle(),
+                    size,
+                    extended::SQLITE_IOERR_TRUNCATE,
+                )
+            }
+        })
     }
 
     fn sync(&self, flags: SyncFlags) -> Result<()> {
@@ -3242,26 +3408,27 @@ impl VfsFile for OsFile {
     }
 
     fn sync_file_only(&self, flags: SyncFlags) -> Result<()> {
-        let file = self.file_ref()?;
-        #[cfg(unix)]
-        {
-            sys::unix::sync_fd(
-                file,
-                matches!(flags, SyncFlags::Full | SyncFlags::FullDataOnly),
-                matches!(flags, SyncFlags::DataOnly | SyncFlags::FullDataOnly),
-            )?;
-        }
-        #[cfg(windows)]
-        {
-            let res = match flags {
-                SyncFlags::DataOnly | SyncFlags::FullDataOnly => file.sync_data(),
-                SyncFlags::Normal | SyncFlags::Full => file.sync_all(),
-            };
-            res.map_err(|e| {
-                SqliteError::with_extended(extended::SQLITE_IOERR_FSYNC, ErrorCode::IoErr.as_str())
-            })?;
-        }
-        Ok(())
+        self.with_file(|file| {
+            #[cfg(unix)]
+            {
+                sys::unix::sync_fd(
+                    file,
+                    matches!(flags, SyncFlags::Full | SyncFlags::FullDataOnly),
+                    matches!(flags, SyncFlags::DataOnly | SyncFlags::FullDataOnly),
+                )?;
+            }
+            #[cfg(windows)]
+            {
+                let res = match flags {
+                    SyncFlags::DataOnly | SyncFlags::FullDataOnly => file.sync_data(),
+                    SyncFlags::Normal | SyncFlags::Full => file.sync_all(),
+                };
+                res.map_err(|_e| {
+                    SqliteError::with_extended(extended::SQLITE_IOERR_FSYNC, ErrorCode::IoErr.as_str())
+                })?;
+            }
+            Ok(())
+        })
     }
 
     fn sync_dir_if_pending(&self) -> Result<()> {
@@ -3294,8 +3461,7 @@ impl VfsFile for OsFile {
 
     fn file_size(&self) -> Result<u64> {
         let meta = self
-            .file_ref()
-            .and_then(|f| {
+            .with_file(|f| {
                 #[cfg(unix)]
                 {
                     Ok(sys::unix::fstat(f))
@@ -3328,7 +3494,7 @@ impl VfsFile for OsFile {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            let fd = self.file_ref()?.as_raw_fd();
+            let fd = self.with_file(|f| Ok(f.as_raw_fd()))?;
             let pending_byte = self.lock_geometry.pending_byte_offset() as i64;
             let reserved_byte = self.lock_geometry.reserved_byte_offset() as i64;
             let shared_first = self.lock_geometry.shared_first_offset() as i64;
@@ -3593,7 +3759,7 @@ impl VfsFile for OsFile {
             if *file_lock <= target {
                 return Ok(());
             }
-            let fd = self.file_ref()?.as_raw_fd();
+            let fd = self.with_file(|f| Ok(f.as_raw_fd()))?;
 
             let unlock_res = {
                 let mut inode = self
@@ -3736,7 +3902,7 @@ impl VfsFile for OsFile {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            let fd = self.file_ref()?.as_raw_fd();
+            let fd = self.with_file(|f| Ok(f.as_raw_fd()))?;
             {
                 let inode = self
                     .inode_info
@@ -3790,7 +3956,7 @@ impl VfsFile for OsFile {
     }
 
     fn lock_state_for_diagnostics(&self) -> Result<Option<LockLevel>> {
-        let _ = self.file_ref()?;
+        self.ensure_file_open()?;
         let guard = self
             .lock_level
             .lock()
@@ -3799,7 +3965,7 @@ impl VfsFile for OsFile {
     }
 
     fn close(&mut self) -> Result<()> {
-        if self.file.is_none() {
+        if self.closed.swap(true, AtomicOrdering::AcqRel) {
             return Ok(());
         }
 
@@ -3815,8 +3981,14 @@ impl VfsFile for OsFile {
         let unlock_res = self.unlock(LockLevel::NoLock);
         let mut first_err = unlock_res.err();
 
+        let maybe_file = self
+            .file
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+
         #[cfg(unix)]
-        if let Some(f) = self.file.take() {
+        {
             let close_res = {
                 let mut inode = self
                     .inode_info
@@ -3829,20 +4001,30 @@ impl VfsFile for OsFile {
                     inode.b_process_lock = false;
                     inode.n_lock = inode.n_lock.saturating_sub(1);
                 }
-                if inode.n_lock > 0 || inode.has_active_shm_node {
-                    if self.reusable_db_fd {
-                        inode.reusable_db_fds.push((f, self.readonly));
+                // os_unix.c:2359 (trunk fe0b2bc): `if( pFile->h >= 0 )` — if the descriptor was
+                // already closed by SQLITE_FCNTL_NULL_IO, do not park it on the pending-close
+                // list (otherwise a reused fd number would be closed when the last lock drops).
+                if let Some(f) = maybe_file {
+                    if inode.n_lock > 0 || inode.has_active_shm_node {
+                        if self.reusable_db_fd {
+                            inode.reusable_db_fds.push((f, self.readonly));
+                        } else {
+                            inode.pending_close_fds.push(f);
+                        }
+                        Ok(())
                     } else {
-                        inode.pending_close_fds.push(f);
+                        let mut closed = inode.take_pending_files();
+                        closed.push(f);
+                        if inode.n_open_handles == 0 && inode.shm_node.is_none() {
+                            inode.lock_geometry = None;
+                        }
+                        close_unix_files(closed)
                     }
-                    Ok(())
                 } else {
-                    let mut closed = inode.take_pending_files();
-                    closed.push(f);
                     if inode.n_open_handles == 0 && inode.shm_node.is_none() {
                         inode.lock_geometry = None;
                     }
-                    close_unix_files(closed)
+                    Ok(())
                 }
             };
             if let Err(e) = close_res
@@ -3854,7 +4036,7 @@ impl VfsFile for OsFile {
         }
 
         #[cfg(windows)]
-        if let Some(f) = self.file.take() {
+        if let Some(f) = maybe_file {
             if let Ok(mut info) = self.file_info.lock() {
                 info.n_open_handles = info.n_open_handles.saturating_sub(1);
                 if info.n_open_handles == 0 && info.shm_node.is_none() {
@@ -3888,7 +4070,8 @@ impl VfsFile for OsFile {
     }
 
     fn open_wal_shm_with_options(&self, options: ShmOpenOptions) -> Result<WalShm> {
-        let db_file = self.file_ref()?;
+        let file_guard = self.file_guard()?;
+        let db_file = file_guard.as_ref().expect("file_guard checked is_some");
         let db_path = self
             .path
             .as_ref()
@@ -4405,6 +4588,59 @@ impl VfsFile for OsFile {
 /// The locking style of a unix VFS: `UNIXVFS("unix", posixIoFinder)`, `"unix-none"`
 /// (`nolockIoFinder`), `"unix-dotfile"` (`dotlockIoFinder`) and `"unix-excl"` (`posixIoFinder`
 /// with `UNIXFILE_EXCL`), os_unix.c:8526-8536.
+/// `unixPosixAdvisoryLocks` (`os_unix.c:601-712`): parses `/proc/<pid>/fdinfo/<fd>` into
+/// the 15-character `AAA/B.CCC.DDDDD` POSIX advisory lock summary string.
+#[cfg(all(unix, feature = "filestat"))]
+fn unix_posix_advisory_locks(fd: i32, pending_byte: i64) -> Option<String> {
+    let text = fs::read_to_string(format!("/proc/{}/fdinfo/{fd}", std::process::id())).ok()?;
+    let mut a = *b"---/-.---.-----";
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("lock:\t") else {
+            continue;
+        };
+        let c_type = if rest.contains(" READ ") {
+            b'r'
+        } else if rest.contains(" WRITE ") {
+            b'w'
+        } else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace().rev();
+        let i_last = parts.next()?.parse::<i64>().ok()?;
+        let i_first = parts.next()?.parse::<i64>().ok()?;
+        if i_last >= pending_byte {
+            if i_first <= pending_byte && i_last >= pending_byte {
+                a[0] = c_type;
+            }
+            if i_first <= pending_byte + 1 && i_last >= pending_byte + 1 {
+                a[1] = c_type;
+            }
+            if i_first <= pending_byte + 2 && i_last >= pending_byte + 510 {
+                a[2] = c_type;
+            }
+        } else if i_last <= 128 {
+            if i_first <= 128 && i_last >= 128 {
+                a[4] = c_type;
+            }
+            for (slot, idx) in [
+                (120, 6),
+                (121, 7),
+                (122, 8),
+                (123, 10),
+                (124, 11),
+                (125, 12),
+                (126, 13),
+                (127, 14),
+            ] {
+                if i_first <= slot && i_last >= slot {
+                    a[idx] = c_type;
+                }
+            }
+        }
+    }
+    std::str::from_utf8(&a).ok().map(str::to_owned)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnixLockStyle {
     #[default]
@@ -5031,7 +5267,8 @@ impl Vfs for OsVfs {
                 PathBuf::from(z)
             });
         Ok(Box::new(OsFile {
-            file: Some(file),
+            file: RwLock::new(Some(file)),
+            closed: AtomicBool::new(false),
             style,
             dot_lock_path,
             path: linked.then_some(target_path),
@@ -6092,5 +6329,63 @@ mod tests {
             os_vfs.delete(&target, true).unwrap();
             assert!(!os_vfs.exists(&target).unwrap());
         }
+    }
+
+    /// Port of `sqlite/test/c/unix-nullio1.c` (trunk `fe0b2bc`, bug af7f95a83f3be11d):
+    /// After `SQLITE_FCNTL_NULL_IO` closes a handle's OS file descriptor, closing that handle
+    /// while another handle holds a lock must NOT park a pending fd that would later close an
+    /// unrelated descriptor reusing the same fd number.
+    #[cfg(unix)]
+    #[test]
+    fn unix_nullio1_fe0b2bc() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sqliters-nullio1-{}-{}",
+            std::process::id(),
+            NEXT_CONNECTION_ID.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let db_path = dir.join("unix-nullio1.db");
+
+        let vfs = OsVfs::new();
+        let mut h_b = vfs
+            .open(
+                Some(&db_path),
+                OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MAIN_DB,
+            )
+            .unwrap();
+        h_b.write_at(b"hello-nullio-fe0b2bc", 0).unwrap();
+        h_b.lock(LockLevel::Shared).unwrap();
+
+        let mut h_a = vfs
+            .open(
+                Some(&db_path),
+                OpenFlags::READWRITE | OpenFlags::MAIN_DB,
+            )
+            .unwrap();
+        let mut tmp = [0u8; 5];
+        assert_eq!(h_a.read_at(&mut tmp, 0).unwrap(), 5);
+        assert_eq!(&tmp, b"hello");
+        // Drop h_a's OS fd via SQLITE_FCNTL_NULL_IO, then close h_a while h_b holds SHARED lock.
+        h_a.null_io().unwrap();
+        h_a.close().unwrap();
+
+        // Open an unrelated descriptor which may reuse the fd number h_a released.
+        let mut reused = File::open(&db_path).unwrap();
+        let reused_fd = reused.as_raw_fd();
+        assert!(reused_fd >= 0);
+
+        // Releasing the last lock and closing h_b drains any pending-close fds.
+        h_b.unlock(LockLevel::NoLock).unwrap();
+        h_b.close().unwrap();
+
+        // `reused` must still be open and readable (not closed by SQLite).
+        let mut content = String::new();
+        reused.read_to_string(&mut content).expect("reused fd must remain open");
+        assert_eq!(content, "hello-nullio-fe0b2bc");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

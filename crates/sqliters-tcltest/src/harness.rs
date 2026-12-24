@@ -742,7 +742,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("optimization_control", "optimization_control"),
     ("breakpoint", "noop_zero"),
     ("clang_sanitize_address", "clang_sanitize_address"),
-    ("atomic_batch_write", "noop_zero"),
+    ("atomic_batch_write", "atomic_batch_write"),
     ("tcl_variable_type", "tcl_variable_type"),
     ("translate_selftest", "noop_zero"),
     ("testvfs", "testvfs"),
@@ -764,14 +764,14 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("altertable", true),
     ("analyze", true),
     ("api_armor", false),
-    ("atomicwrite", false),
+    ("atomicwrite", cfg!(feature = "atomic-write")),
     ("attach", true),
     ("auth", true),
     ("autoinc", true),
     ("autoindex", true),
     ("autoreset", true),
     ("autovacuum", true),
-    ("batchatomicwrite", false),
+    ("batchatomicwrite", cfg!(feature = "batch-atomic-write")),
     ("between_opt", true),
     ("bloblit", true),
     ("builtin_test", true),
@@ -1533,6 +1533,60 @@ impl VfsFile for HarnessVfsFile {
             }
         }
         self.inner.notify_commit_phase_two()
+    }
+
+    fn begin_atomic_write(&self) -> sqliters_types::Result<()> {
+        if let Some(script) = &self.script {
+            let name = self
+                .pragma_path
+                .as_deref()
+                .map(Path::to_string_lossy)
+                .unwrap_or_default();
+            if TestVfsEvent::FileControl
+                .call(script, &[&name, "BEGIN_ATOMIC_WRITE"])?
+                .as_deref()
+                == Some("SQLITE_OMIT")
+            {
+                return Ok(());
+            }
+        }
+        self.inner.begin_atomic_write()
+    }
+
+    fn commit_atomic_write(&self) -> sqliters_types::Result<()> {
+        if let Some(script) = &self.script {
+            let name = self
+                .pragma_path
+                .as_deref()
+                .map(Path::to_string_lossy)
+                .unwrap_or_default();
+            if TestVfsEvent::FileControl
+                .call(script, &[&name, "COMMIT_ATOMIC_WRITE"])?
+                .as_deref()
+                == Some("SQLITE_OMIT")
+            {
+                return Ok(());
+            }
+        }
+        self.inner.commit_atomic_write()
+    }
+
+    fn rollback_atomic_write(&self) -> sqliters_types::Result<()> {
+        if let Some(script) = &self.script {
+            let name = self
+                .pragma_path
+                .as_deref()
+                .map(Path::to_string_lossy)
+                .unwrap_or_default();
+            if TestVfsEvent::FileControl
+                .call(script, &[&name, "ROLLBACK_ATOMIC_WRITE"])?
+                .as_deref()
+                == Some("SQLITE_OMIT")
+            {
+                return Ok(());
+            }
+        }
+        self.inner.rollback_atomic_write()
     }
 
     fn has_moved(&self) -> sqliters_types::Result<bool> {
@@ -2518,6 +2572,8 @@ impl SqliteTestHost {
             }
         }
         sqliters_vfs::vfs_register(MemoryVfs::for_sqlite_uri("", self.lock_geometry), false);
+        #[cfg(feature = "kvvfs")]
+        sqliters_vfs::kvvfs::kvvfs_init();
     }
 
     /// sqlite3_vfs_find(0): the head of the registered list.
@@ -6277,6 +6333,29 @@ fn dispatch_host_builtin(
             Ok("-1".to_string())
         }
         "noop_zero" => Ok("0".to_string()),
+        // test1.c:2963-3005 (`test_atomic_batch_write`): checks SQLITE_IOCAP_BATCH_ATOMIC
+        // on the default VFS for PATH.
+        "atomic_batch_write" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} PATH\""
+                )));
+            }
+            let path = interp.resolve_path(&args[0]);
+            let vfs = host.borrow().disk_vfs();
+            let supported = vfs
+                .open(
+                    Some(&path),
+                    OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MAIN_DB,
+                )
+                .map(|mut f| {
+                    let ok = (f.device_characteristics() & sqliters_vfs::IOCAP_BATCH_ATOMIC) != 0;
+                    let _ = f.close();
+                    ok
+                })
+                .unwrap_or(false);
+            Ok(if supported { "1" } else { "0" }.to_string())
+        }
         // test1.c:350 clang_sanitize_address: 1 for an AddressSanitizer build (never this one),
         // and also 1 "if( getenv("ENABLE_MISUSE")==0 )": the misuse tests only run when asked.
         "clang_sanitize_address" => Ok(if std::env::var_os("ENABLE_MISUSE").is_none() { "1" } else { "0" }.to_string()),
@@ -7061,6 +7140,7 @@ fn testvfs_devchar(device: &TestDevice, values: Option<&String>) -> TclResult<St
         ("undeletable_when_open", sqliters_vfs::IOCAP_UNDELETABLE_WHEN_OPEN as i32),
         ("powersafe_overwrite", sqliters_vfs::IOCAP_POWERSAFE_OVERWRITE as i32),
         ("immutable", 0x2000),
+        ("batch_atomic", sqliters_vfs::IOCAP_BATCH_ATOMIC as i32),
     ];
     if let Some(values) = values {
         let names = parse_list(values).map_err(TclControl::Error)?;

@@ -340,6 +340,29 @@ impl VfsFile for MemJournal {
     fn is_readonly(&self) -> bool {
         false
     }
+
+    /// `sqlite3JournalIsInMemory` (`memjournal.c:432`).
+    fn is_in_memory_journal(&self) -> bool {
+        self.is_in_memory()
+    }
+
+    /// `sqlite3JournalCreate` (`memjournal.c:399-424`).
+    fn journal_create(&self) -> Result<()> {
+        let mut st = self.lock();
+        let should_create = match &*st {
+            State::Mem(m) => {
+                let atomic_spill = cfg!(feature = "atomic-write") && m.spill > 0;
+                let batch_main = cfg!(feature = "batch-atomic-write")
+                    && self.flags.contains(OpenFlags::MAIN_JOURNAL);
+                atomic_spill || batch_main
+            }
+            _ => false,
+        };
+        if should_create {
+            self.create_file(&mut st)?;
+        }
+        Ok(())
+    }
 }
 
 impl MemJournal {

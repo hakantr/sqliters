@@ -124,7 +124,7 @@ fn locate(
 
 /// vdbeblob.c:277-336: the program of a blob handle.
 fn blob_program(t: &BlobTarget, write: bool) -> Arc<Program> {
-    let op = |opcode: u8, p1: i32, p2: i32, p3: i32, p4: P4, p5: u16| VdbeOp { opcode, p5, p1, p2, p3, p4, z_comment: None };
+    let op = |opcode: u8, p1: i32, p2: i32, p3: i32, p4: P4, p5: u16| VdbeOp { opcode, p5, p1, p2, p3, p4 };
     let i_db = t.db_id.index() as i32;
     let root = t.root_pgno as i32;
     let n_col = t.n_col as i32;

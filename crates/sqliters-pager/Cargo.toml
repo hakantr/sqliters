@@ -11,6 +11,10 @@ test-diagnostics = ["sqliters-types/test-diagnostics"]
 snapshot = ["sqliters-types/snapshot", "sqliters-vfs/snapshot"]
 memory-management = ["sqliters-types/memory-management"]
 8-3-names = ["sqliters-vfs/8-3-names", "sqliters-types/8-3-names"]
+atomic-write = ["sqliters-types/atomic-write"]
+batch-atomic-write = ["sqliters-vfs/batch-atomic-write", "sqliters-types/batch-atomic-write"]
+filestat = ["sqliters-vfs/filestat", "sqliters-types/filestat"]
+walstat = ["sqliters-types/walstat"]
 
 [lints]
 workspace = true

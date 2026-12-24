@@ -47,6 +47,9 @@ sorter-references = ["sqliters-types/sorter-references"]
 explain-comments = ["sqliters-vdbe/explain-comments", "sqliters-types/explain-comments"]
 # SQLITE_ENABLE_TUNING (where.c/select.c Tuning(D, ID) parameters, off by default)
 tuning = ["sqliters-types/tuning"]
+# SQLITE_ENABLE_FILESTAT / SQLITE_ENABLE_WALSTAT (off by default)
+filestat = ["sqliters-types/filestat"]
+walstat = ["sqliters-types/walstat"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

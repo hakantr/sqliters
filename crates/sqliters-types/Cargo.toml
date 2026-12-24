@@ -85,6 +85,20 @@ uri-00-error = []
 corrupt-pgno = []
 # SQLITE_ENABLE_SORTER_MMAP (main.c default nMaxSorterMmap=0x7FFFFFFF, off by default)
 sorter-mmap = []
+# SQLITE_OS_KV_OPTIONAL (os_kv.c "kvvfs" key/value VFS, off by default)
+kvvfs = []
+# SQLITE_ENABLE_ATOMIC_WRITE (pager.c/memjournal.c, off by default)
+atomic-write = []
+# SQLITE_ENABLE_BATCH_ATOMIC_WRITE (pager.c/memjournal.c/os_unix.c, off by default)
+batch-atomic-write = []
+# SQLITE_ENABLE_VFSTRACE (ext/misc/vfstrace.c, off by default)
+vfstrace = []
+# SQLITE_ENABLE_MULTIPLEX (test_multiplex.c, off by default)
+multiplex = []
+# SQLITE_ENABLE_FILESTAT (func.c sqlite_filestat(), off by default)
+filestat = []
+# SQLITE_ENABLE_WALSTAT (func.c sqlite_walstat(), off by default)
+walstat = []
 
 [lints]
 workspace = true
