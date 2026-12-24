@@ -369,30 +369,16 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 
 Kullanıcı kararı (2026-12-02): tam C eşliği sağlanınca, yani Faz 1–6'nın çıkış koşulları karşılanınca hemen yapılır. O noktaya kadar iş durmadan sürer.
 
-- [ ] FU.1 Kaynakların toplanması:
-  - SQLite hata takip sistemi (sqlite.org bug kayıtları ve trunk check-in'lerindeki `[bugs:…]` bağlantıları);
-  - SQLite forumundaki hata bildirimleri, kullanıcı şikâyetleri ve özellik istekleri;
-  - açık ve kapalı durumları.
-
-  Liste `docs/upstream/hata-istek-listesi.md`'ye yazılır. Her kayıt için şu alanlar tutulur: kimlik, bağlantı, tarih, özet, C'deki durum (düzeltildiği check-in ya da açık), sqliters'taki durum.
-
-  Port sırasında bulunan adaylar (C'nin davranışı birebir alındı; listeye girecek):
-  - **fts5, `contentless_unindexed=1` ama UNINDEXED sütun yok** (trunk 4259cf5'ten sonra). Bu tabloda `%_content` yok (`eContent` NONE kalıyor). Ancak `sqlite3Fts5StorageRename` / `sqlite3Fts5DropAll` koşulu `bContentlessUnindexed` bayrağına bakıyor:
-    - `ALTER TABLE ... RENAME TO` "SQL logic error" ile düşüyor (olmayan `%_content` yeniden adlandırılmaya çalışılıyor);
-    - `DROP TABLE` kullanıcının `<ad>_content` adlı tablosunu siliyor.
-    - Deneme: `CREATE VIRTUAL TABLE ft USING fts5(a, content='', contentless_unindexed=1); ALTER TABLE ft RENAME TO ft2;`.
-- [ ] FU.2 Sınıflandırma:
-  - (a) C'de düzeltilmiş hata: sqliters'a port edildi mi?
-  - (b) C'de hâlâ açık hata: sqliters'ta da var mı? C'yle birebir kuralı gereği burada C'den ayrılmak bir karardır; seçenekler `x-` feature ya da upstream'i beklemek.
-  - (c) kullanıcı şikâyeti;
-  - (d) özellik isteği.
-- [ ] FU.3 Ön rapor (`docs/upstream/on-rapor.md`). Her madde için:
-  - giderilip giderilmediği ya da giderilme yolu;
-  - isteğin gerekliliği;
-  - yapılabilirliği (maliyet, risk);
-  - C uyumuna ve dosya biçimine etkisi;
-  - öneri.
-- [ ] FU.4 Ön rapor kullanıcıyla madde madde görüşülür. Kararlar `docs/DURUM.md` → "Karar bekleyen konular"a ve ilgili faz maddelerine yazılır.
+- [x] FU.1 Kaynakların toplanması (`948c6c55`, `docs/upstream/hata-istek-listesi.md`):
+  - `5752022..9c488afe` aralığındaki **611/611 `[bugs:...]` check-in'inin tamamı** (tüm geçmişte 678) 11 alt sisteme göre sınıflandırılıp Ek A'da tek tek döküldü;
+  - Canlı C trunk `9c488afe` ve `sqliters` üzerinde bizzat doğrulanmış **10 açık C hatası (`U-B01`–`U-B10`, `fts5 contentless_unindexed=1` `RENAME` hatası ve `DROP`'un kullanıcı `ft_content` tablosunu silmesi dahil)**, `sqlite.org/forum` ve `quirks.html` kaynaklı **9 kullanıcı şikâyeti (`U-C01`–`U-C09`)** ve **9 özellik isteği (`U-D01`–`U-D09`)** kimlik, bağlantı, tarih, özet, C durumu ve `sqliters` durumuyla kaydedildi.
+- [x] FU.2 Sınıflandırma (`948c6c55`, `docs/upstream/hata-istek-listesi.md` §1–§4):
+  - `(a)` C'de düzeltilmiş hata (`U-A01`–`U-A16` + Ek A 611 check-in; 41 bellek güvenliği/UAF/OOB kaydında ayrıca `#![forbid(unsafe_code)]` yapısal bağışıklığı),
+  - `(b)` C'de hâlâ açık hata (`U-B01`–`U-B10`),
+  - `(c)` kullanıcı şikâyeti (`U-C01`–`U-C09`),
+  - `(d)` özellik isteği (`U-D01`–`U-D09`).
+- [x] FU.3 Ön rapor (`948c6c55`, `docs/upstream/on-rapor.md`): `(b)`+`(c)`+`(d)` sınıflarındaki 28 maddenin tamamı için giderilme yolu, gereklilik, yapılabilirlik (maliyet/risk), C uyumuna ve dosya biçimine etkisi (`x-*` feature vs `P3` biçim türevi) ve somut öneri ile 4 gruplu, 23 maddelik önceliklendirilmiş **`FU.4` görüşme gündemi** yazıldı.
+- [ ] FU.4 Ön rapor kullanıcıyla madde madde görüşülür (`docs/upstream/on-rapor.md` §5 gündem tablosu hazır). Kararlar `docs/DURUM.md` → "Karar bekleyen konular"a ve ilgili faz maddelerine yazılır.
 
 ## Faz G — Bellek ve disk güvencelerinin C düzeyine çıkarılması (uygulama tam çalıştıktan sonra)
 
