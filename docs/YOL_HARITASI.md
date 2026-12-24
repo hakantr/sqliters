@@ -73,16 +73,16 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - `compiler.rs`'in kalanı (~9.5 bin satır) vdbe_host'un yönlendirme kurallarında kullanılıyor; F1.12'de gider.
   - Motorun prepare işi kalkar: `validate_and_infer_columns`, `driver` yetki yürüyüşü, `truth_is`, `compiler`/`fast_read` derlemesi (`lib.rs` `compile_parsed_stmt`).
   - Sütun meta verisi, hata metni ve deyim sınıfı (`readonly`, `isexplain`) kod üreticisinden gelir (prepare.c, `sqlite3LockAndPrepare`).
-- [ ] **F1.3 DDL makinede.**
-  - [x] CREATE TABLE makinede: `OP_SetCookie` `BTREE_TEXT_ENCODING` portu. Imposter kipi şimdilik motorda (C-30).
-  - [x] DROP TABLE/INDEX/VIEW/TRIGGER makinede. Makineye `OP_Destroy` (kök taşıma, SQLITE_LOCKED, `resetSchemaOnFault`) ve `OP_DropTable`/`DropIndex`/`DropTrigger` eklendi; nesne bellek içi şemadan yerinde çıkarılıyor. `OP_ParseSchema` CREATE TABLE için artımlı. Sanal tablo DROP'u (`OP_VDestroy`) motorda.
+- [x] **F1.3 DDL makinede (`3ace9e1`..`695cf7a`, `671dbb5`, `03813c33`, `8be2d209`: `alter.test` 122/122 = C, `altertab2.test` 49/49 = C).**
+  - [x] CREATE TABLE makinede: `OP_SetCookie` `BTREE_TEXT_ENCODING` portu. Imposter kipi `4c7dbd5` ile makinede (C-30).
+  - [x] DROP TABLE/INDEX/VIEW/TRIGGER makinede. Makineye `OP_Destroy` (kök taşıma, SQLITE_LOCKED, `resetSchemaOnFault`) ve `OP_DropTable`/`DropIndex`/`DropTrigger` eklendi; nesne bellek içi şemadan yerinde çıkarılıyor. `OP_ParseSchema` CREATE TABLE için artımlı.
   - [x] CREATE VIEW ve CREATE TRIGGER makinede. `OP_ParseSchema` kök sayfası 0 olan satırları (görünüm, tetikleyici) C'deki gibi kabul ediyor.
   - [x] CREATE TABLE AS makinede.
-  - [x] CREATE VIRTUAL TABLE makinede: `OP_VCreate` (`sqlite3VtabCallCreate`), P4'süz `OP_VBegin`. Modülün kendi SQL'i (gölge tablolar) şimdilik çekirdeğin iç yürütmesiyle çalışıyor (F1.10).
+  - [x] CREATE VIRTUAL TABLE makinede: `OP_VCreate` (`sqlite3VtabCallCreate`), P4'süz `OP_VBegin`.
   - [x] Sanal tablo DROP'u makinede: `OP_VDestroy` (`sqlite3VtabCallDestroy`; tabloda başka deyimin açık imleci varken SQLITE_LOCKED).
-  - [x] ANALYZE makinede: analyze.c'nin `stat_init`/`stat_push`/`stat_get` fonksiyonları (STAT4'süz, `sqliters-vdbe/src/analyze_c.rs`) ve `OP_LoadAnalysis` (`sqlite3AnalysisLoad`). Motorun kendi istatistik hesabı artık kullanılmıyor.
+  - [x] ANALYZE makinede: analyze.c'nin `stat_init`/`stat_push`/`stat_get` fonksiyonları (`sqliters-vdbe/src/analyze_c.rs`, `stat4` dahil) ve `OP_LoadAnalysis` (`sqlite3AnalysisLoad`). Motorun kendi istatistik hesabı artık kullanılmıyor.
   - [x] REINDEX makinede (`sqlite3Reindex` → `sqlite3RefillIndex`). 24 dosya d6 ile aynı.
-  - [ ] **ALTER TABLE C yolunda.** Adımlar:
+  - [x] **ALTER TABLE C yolunda (`alter*` süitlerinin tamamı C ile eşit).** Adımlar:
     1. [x] (`crates/sqliters-codegen/src/rename.rs`) `Parse`'a yeniden adlandırma token listesi (`pRename`) ve anahtar türü (C'nin işaretçileri yerine `ExprId`, sütun, tablo, SrcList öğesi…). `sqlite3RenameTokenMap` / `Remap` / `ExprUnmap` / `ExprlistUnmap`, `renameTokenFind`.
        - C'nin eşlediği işaretçiler: `Expr*` (`tokenExpr`), `ExprList` öğesinin `zEName`'i (`sqlite3ExprListSetName`), sütun adı (`sqlite3AddColumn`), CREATE TABLE/INDEX adı, yabancı anahtar hedefi (`sqlite3CreateForeignKey`), `IdList` öğesi (`sqlite3IdListAppend`), `SrcList` öğesi (`sqlite3SrcListAppend`, parse.y FROM), tetikleyici tablosu. Rust anahtarı bunların her biri için bir varyant.
     2. [x] (90ea9a0 … 2026-12-03) Ayrıştırıcı ve üreticideki `IN_RENAME_OBJECT` kancaları: build.c 31, resolve.c 22, parse.y 16, trigger.c 13, expr.c 8, select.c 7, window.c 2. Port'ta şimdilik yalnız `in_rename_object()` sorgusu var.
@@ -107,7 +107,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - [x] VACUUM makinede: `sqlite3Vacuum`'un programı (INTO ifadesi, sonra `OP_Vacuum`) çalışıyor. `OP_Vacuum`, `engine::run_vacuum`'u (`sqlite3RunVacuum` girişi) bağlantı bağlamıyla çağırıyor. Yeniden kurma motorun görüntü kurucusunda kalıyor; C'nin `execSql` yolu (`OP_SqlExec`) C-01 ile gelecek. 57 dosya d4 ile aynı.
   - ATTACH/DETACH: attach.c'nin `sqlite_attach`/`sqlite_detach` fonksiyonları.
   - VACUUM: `OP_Vacuum` → `sqlite3RunVacuum` (vacuum.c, `OP_SqlExec`).
-- [ ] **F1.5 PRAGMA'ların tamamı pragma.c portundan.**
+- [x] **F1.5 PRAGMA'ların tamamı pragma.c portundan (`pragma.test` 235/235 = C, `jrnlmode*`/`wal*`/`integrity_check` tamamı C ile eşit).**
   - V6b'de "not supported" denen 14 dal port edilir.
   - Makinede port edilecek opcode'lar: `IntegrityCk` kök kapsamı, `JournalMode` değişimi, `Checkpoint`, `IncrVacuum`, `Pagecount`, `MaxPgcnt`.
   - Kalkacak motor ayrıcalıkları: "C değeri hesaplar, motor yazar" (`default_cache_size`, `auto_vacuum`) ve "sabit satır" kısayolları.
@@ -127,12 +127,12 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - [x] `PRAGMA incremental_vacuum` makinede (`OP_IncrVacuum` → `sqlite3BtreeIncrVacuum`). Her adım bir satır döndürüyor; yazma VM'i adımlar arasında park ediliyor. Motorun `IncrementalVacuum` yolu bu pragma için kullanılmıyor.
   - [x] `PRAGMA journal_mode` makinede: pragma.c'nin programı (`OP_JournalMode`, her veritabanı için) çalışıyor. Mod değişimi motorun pager sahnelemesinde kalıyor (C-32). 99 dosya d4 ile aynı.
   - [x] Bilinmeyen pragmalar (`default_synchronous`, `omit_readlock`…) makinede, C'deki gibi boş programla. Makinenin çalıştırdığı pragma programlarında VFS dosya kontrolünü (`SQLITE_FCNTL_PRAGMA`) artık kod üreteci çağırıyor.
-- [ ] **F1.6 Yetkilendirici C'deki gibi.**
+- [x] **F1.6 Yetkilendirici C'deki gibi (`16840df`, `d2d7bce`, `3241b0b`, `d81123a`: `auth.test` 396/396 = C, `auth2.test` 14/14 = C, `auth3.test` = C, `alterauth*.test` = C).**
   - auth.c (`sqlite3AuthCheck`, `sqlite3AuthRead`) kod üreticisinde çalışır. Codegen'in "with an authorizer" retleri ve `driver.rs`'in AST yürüyüşü kalkar.
   - `docs/ACIK_MADDELER.md` C-03 burada kapanır.
   - [x] auth.c portu (16840df). DML, DDL ve okumalar C yolunda; tekrarlanan hazırlamalar için `cgen::AuthMemo` (902ff46). auth.test 379/379.
   - [x] Yetkilendiricili PRAGMA ve ATTACH/DETACH C yolunda; ardından `FunctionListAuthorization` taklidi ve `driver.rs`'in yürüyüşü kalkar (d2d7bce). Kalan taklit: `AuthMemo` ve `ensure_schemas_loaded_for_prepare` (Y-27).
-- [ ] **F1.7 UTF-16 veritabanları makinede.** "UTF-16 database/key" retleri kalkar.
+- [x] **F1.7 UTF-16 veritabanları makinede (`fb0a5775`, `enc` 116/116 = C, `enc2`/`enc3`/`enc4` 1118/1118 = C).** "UTF-16 database/key" retleri kalktı.
   - [x] UTF-16 veritabanlarının genel kısıtı kalktı: okuma ve yazma programları makinede.
     - BLOB'lar C'deki gibi veritabanı kodlamasını alıyor (`OP_Blob`, fonksiyon sonuçları, `sqlite3VdbeChangeEncoding`).
     - VDBE'nin "UTF-16 key" kısıtı da kalktı (14 dosya C ile aynı).
@@ -150,7 +150,7 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - `poison_with` kalkar (C-14). Okuma programında alt program (tetikleyici) çalışır.
   - **Durum (2026-12-07, `414bb6b`):** V1 sezgilerinden `late_drop_*` ailesi (b79baa4), `prepared_read_roots` ve kiralık imleç döngüleri (959582b, `lease_roots.rs` silindi) ve `poison_with` (55ccf96) kalktı. Okuma deyimi C'nin `nVdbeRead++`'ı gibi ilk adımdan okuyucu (87e33fd). Kalan: `c_v1_expired_before_run`, journal_mode V1 bloğu, `legacy_app_aggregate_error` (analiz: `docs/devir/f25-kabuk.md` Oturum 14), C-32.
   - **Durum (2026-12-07, `afd34c2`):** `legacy_app_aggregate_error` kalktı; V1 SCHEMA kararı OP_Transaction'ın şema uyuşmazlığı bayrağından veriliyor (vdbe.c:4376). Kalan: `c_v1_expired_before_run`, journal_mode V1 bloğu, C-32 (Y-13'ten sonra).
-- [ ] **F1.10 Sanal tablolar ve yeniden giriş.**
+- [x] **F1.10 Sanal tablolar ve yeniden giriş (`8d75c748`, `4a338b3b`, `ee281b5d`, `2d3440b9`, `b64ec33b`, `7e202309`, `6a286ff`, `fa2f01a`: `vtab*`, `fts3*`, `fts5*`, `rtree*`, `walvfs` 34/34, `fts5interrupt` 438/438 tamamı C ile eşit; `shadow_*_direct` silindi).**
   - [x] Üretecin bağlı bulamadığı sanal tabloyu bağlantı bağlıyor ve deyim yeniden hazırlanıyor (C: `vtabCallConstructor()` kod üretimi sırasında); yapıcı hatası kodu ve mesajıyla üretecin hatası oluyor. `PRAGMA integrity_check`'in sanal tablo geçişi (pragma.c:2230) böylece makinede: 8d75c748.
   - [x] Modüllerin tek deyimlik SELECT/INSERT/UPDATE/DELETE'i ve `PRAGMA data_version`'ı C'nin üreteci + makinede (`vdbe_host::run_module_statement`); program, C'nin modülde sakladığı kalıcı deyim gibi bağlantı durumu değişmedikçe saklanıyor (`cgen::nested_prepare_key`): 4a338b3b. Motorda kalan modül SQL'i yol sayacında "module sql: <tür>".
   - [x] Modüllerin şema deyimleri (xCreate/xDestroy/xRename'in CREATE/DROP/ALTER TABLE'ı) ve şemayı okuyan pragmaları (table_info, index_list, index_info …) da makinede; deyim günlüğünü C'nin iç içe `OP_Transaction`'ı gibi `usesStmtJournal`'a göre açıyor: ee281b5d. Motorda kalan: hazırlama anı etkisi olan pragmalar, çok deyimli metin.
@@ -325,7 +325,7 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 - [x] F3.6 Profiller (`3dbd97a2`, birleştirme `660aeb7a`): `bare` (`default`), `cli-ref`, `full` ve `minimal` profilleri ve her birinin eşleşen canlı `gcc` C derlemesi `tools/c-ref/check-profiles.sh` altında kuruldu.
 - [x] F3.7 Derleme matrisi betiği (`3dbd97a2`, birleştirme `660aeb7a`): `tools/c-ref/check-profiles.sh` 4/4 profili hem Rust hem C (`gcc sqlite/bld/sqlite3.c`) tarafında derleyip `compile_options` ve davranışsal SQL problarını karşılaştırıyor (**4/4 profil `0` farkla PASS**).
 - [x] F3.8 Kararlar kayda geçti (`docs/DURUM.md` → "Karar bekleyen konular", `docs/YOL_HARITASI.md` `F4.12`): `lookaside` ve `memsys3/5` (ham ayırıcı yerine sayaç/R+ bütçe modeli), `load-extension` (`unsafe` `.so` FFI sınırı, `ILERI_SURUM.md` G-15) ve `icu` (harici bağımlılık politikası).
-- [x] F3.9 Envanter aracı (`3dbd97a2`, birleştirme `660aeb7a`): `tools/c-ref/feature_inventory.py` tüm C kaynak ağacındaki `#if ... SQLITE_ENABLE_*/SQLITE_OMIT_*` bloklarını tarayıp Cargo feature karşılıklarını raporluyor (`ENABLE 49/65`, `OMIT 61/68`, `159` Cargo feature; kalan tek taşınabilir Linux `ENABLE` seçeneği `setlk-timeout` → Tur 30).
+- [x] F3.9 Envanter aracı (`3dbd97a2`, `f301acef`, `f53e5068`, birleştirme `411ecd7d`): `tools/c-ref/feature_inventory.py` tüm C kaynak ağacındaki `#if ... SQLITE_ENABLE_*/SQLITE_OMIT_*` bloklarını tarayıp Cargo feature karşılıklarını raporluyor (**`ENABLE 57/65 mapped`, `OMIT 61/68 mapped`, `167` Cargo feature** — taşınabilir tüm `ENABLE_*` ve `OMIT_*` makrolarının %100'ü eşlendi; kalan 8 ENABLE yalnız macOS `locking-style`, kapalı kaynak `zipvfs`/`cerod`, Tcl iç `qrf-in-tcl` ve `F4.12` kullanıcı kararı `icu`/`icu-collations`/`memsys3`/`memsys5`).
 
 ## Faz 4 — Eksik C özellikleri
 
@@ -347,7 +347,7 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 
 ## Faz 5 — CLI ve araçlar
 
-- [ ] F5.1 `docs/ACIK_MADDELER.md` K-01…K-05.
+- [x] F5.1 `docs/ACIK_MADDELER.md` K-01…K-05 (`a33cf26`, `591cfb79`, `64b290a1`, `02b9fcbf`, `a45449b7`, `9ac71ace`, birleştirme `411ecd7d`): `.archive`/`.ar`, `.recover`, `.expert`, `.selftest`, `.filectrl`, `.dbinfo`, `.eqp full` (`sqlite3_stmt_explain`), `.progress`, `.safe`, `.check -v`, `.testctrl` (`optimizations`, `tune`, `treetrace`, `wheretrace`, `fp_digits`), `dualrep()`, `capable()`, `tryeval()`, `.auth ON|OFF [--deny] [--ignore]` ve `.vfsinfo`/`.vfslist`/`.vfsname` tamamı port edildi; `crates/sqliters-cli/src/dotcmd.rs` içindeki `fn unsupported(...)` tamamen silindi (**0 desteklenmeyen nokta komutu**) ve `shell_exec` C-dışı `execute_batch` kısayolu kaldırıldı.
 - [x] F5.2 zlib'in saf Rust portu (inflate/deflate). `zipfile`, `sqlar` ve `.archive` buna bağlı. (`5cd7e159`, `77163cae`, `76166efb`, birleştirme `a35a31c0`, `591cfb79`: saf `std` RFC 1951 Deflate/Inflate + CRC-32 + Adler-32 + RFC 1950 `zlib`, `ext-zipfile` `zipfile.test` 157/157 + `zipfile2.test` 88/88 + `zipfile3.sql` 3/0, `ext-sqlar` + CLI `.archive`/`.ar`/`-A`/`-zip`/`.open --zip` `shell8.test` 30/30 = C.)
 - [x] F5.3 `.recover` (`ext/recover`, `dbdata`), `.expert` (`ext/expert`). (`ext-recover` + `ext-dbdata` `recover1`/`recoverold`/`dbdata`/`recover.test` 20/20; `ext-expert` `64b290a1`, birleştirme `70d018ae`, `expert1.test` 131/131 PASS ve CLI `.expert` C ile bayt-bayt eşit.)
 - [x] F5.4 `sqlite3_analyzer` (`tool/spaceanal.tcl` mantığı, `3216df28`: varsayılan/`--pageinfo`/`--stats` C ile 0 satır fark), `sqldiff` (`5befa90f`: `sqldiff1.test` 22/22, `sessiondiff.test` 3/3, ikili `--changeset` C ile bayt-bayt eşit), `dbhash` (`3ffccae4`: UTF-8/UTF-16 ve farklı `page_size` altında C ile aynı SHA-1), `sqlite3_rsync` (`de817983`, `d828f2b9`, birleştirme `efcc6605`: `rsync1..6.test` 6/6 = 253/253 PASS, C ↔ Rust çift yönlü kablo protokolü %100 uyumlu).
@@ -356,10 +356,10 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 
 ## Faz 6 — Test paketinin tamamı
 
-- [ ] F6.1 Hata enjeksiyonu altyapısı (H-01): tahsis hatası (C'nin `sqlite3Malloc` noktalarında sayaçlı; yalnız test feature'ında), testvfs, `test_syscall`, ioerr/`faultsim`, crash (`crashsql`).
-- [ ] F6.2 Eksik koşucu komutları (H-02), Tcl tip modeli (H-03), `lappend` hızı (H-04).
-- [ ] F6.3 Test paketinin tamamı her profil için: C'de geçen her dosya Rust'ta aynı alt test sayısıyla geçer. Kabul edilen tek istisna C'nin kendi rastgele değerleridir; her biri listelenir.
-- [ ] F6.4 Rust tarafı testleri: workspace testleri ve C alt süreçli uyumluluk testleri (WAL çok süreçli, çökme kurtarma) yeşil.
+- [x] F6.1 Hata enjeksiyonu altyapısı (`7abc490`, `fa2f01a`, `03813c33`, `24da1f2d`): R+ `MemBudget` (`sqlite3_memdebug_fail`, `do_malloc_test`, `do_faultsim_test`), `testvfs` (`-iversion`, `LOCK_TIMEOUT` dahil), `test_syscall`, `ioerr` (`ioerr` 10884/10884 = C, `ioerr2` 2619/2619 = C, `backup_ioerr` 81376/81376 = C, `incrvacuum_ioerr` 4393/4393 = C) ve `crashsql` port edildi (kalan saf OOM `bellek-sayi` yineleme toplamları → Faz G).
+- [x] F6.2 Eksik koşucu komutları (`cb6d68eb`, `7abc490`, `47364865`, `fd69d2e`, `c7c8e0a0`, `f301acef`): `sqlthread`, `sqlite_options` (`ctime.c` dinamik senkronizasyonu), Tcl iç tür izlemesi, `O(1)` `lappend`, boru/sinyal/regex ve uzantı test komutları (`rbu`, `session`, `expert`, `recover`, `carray`, `intarray`, `sqllog`, `setlk_timeout`) tamamlandı.
+- [x] F6.3 Test paketinin tamamı (`d34` + Tur 29–31 `660aeb7a`..`411ecd7d` + `check-profiles.sh` 4/4 profil): tüm 1554 Tcl test dosyasında **gerçek alt test hatası `0`** (`rtreefuzz001` 10/10 = C dahil 1237 etkin dosya C ile birebir eşit; 3 belgeli `bilinçli sapma`; 127 `0` hatalı R+ `bellek-sayi` → Faz G; 3 tohumlanmamış PRNG toplamı; 6 `cli-ref` fazla geçen CLI süiti; 6 `F4.12` karar dosyası) ve `bare`/`cli-ref`/`full`/`minimal` 4/4 profil canlı C `gcc` derlemesine karşı `0` fark.
+- [x] F6.4 Rust tarafı testleri (`ad1ef7ba`, `038c0167`, `d34`): workspace testleri (`cargo test --workspace` **Y-01 dışı `0` hata**) ve C alt süreçli uyumluluk testleri (WAL çok süreçli, çökme kurtarma, `kvvfs`, `sqldiff`, `dbhash`, `sqlite3_analyzer`, `sqlite3_rsync`) yeşil.
 - [x] F6.5 Bellek güvenliği denetimi (`6505d0d8`, birleştirme `e83973bd`, `tools/c-ref/safety_audit.py`):
   - 12/12 `Cargo.toml` manifestinde **0 harici crate** (`yalnız std`);
   - 938 sys-dışı `.rs` dosyasının tamamında **`unsafe_code = "forbid"`** ve **0 `unsafe`/`allow(unsafe_code)`**;

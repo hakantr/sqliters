@@ -83,7 +83,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `SANDBOX_FUNCTION` | `sandbox-function` | 1 | var (Cargo feature; varsayılan kapalı) | `exprSandbox` (`expr.c:1259`, `d277650`, `sandbox1.sql` 12/0, `b51af0ba`) |
 | `NORMALIZE` | `normalize` | 14 | var (Cargo feature; varsayılan kapalı) | `sqlite3_normalized_sql` + CLI `.trace --normalized` (`normalize.test` 69/69 PASS, `5ab2c597`) |
 | `MATH_FUNCTIONS` | `math-functions` | 5 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | `ceil`…`pi` (func.c:3587): kapalıyken `BUILTIN_FUNCS` girdileri `sqliters-codegen/src/builtin_gate.rs` ile elenir (bağlama, `pragma_function_list`, `no such function`). `PRAGMA compile_options`'ta `ENABLE_MATH_FUNCTIONS` yalnız açıkken |
-| `PERCENTILE` | `percentile` | 4 | var | |
+| `PERCENTILE` | `percentile` | 4 | var (Cargo feature; varsayılan kapalı, CLI/tclsuite `ext-percentile` açık) | `ENABLE_PERCENTILE` (`ctime.c:310`), yerleşik `percentile`/`median`/`percentile_cont`/`percentile_disc` (`f53e5068`, `percentile.test` 127/127 PASS) |
 | `COLUMN_METADATA` | `column-metadata` | 13 | var (Cargo feature; varsayılan kapalı) | `COLNAME_N=5`, `sqlite3_column_{database,table,origin}_name[16]`, sanal tablo `sqlite3_table_column_metadata`, CLI `.stats stmt` (`colmeta`/`capi2`/`capi3`/`capi3c`/`thread004` 809/809 PASS, `c4772296`) |
 | `EXPLAIN_COMMENTS` | `explain-comments` | 18 | var (Cargo feature + `set_explain_comments_option`; varsayılan kapalı, testfixture açık) | Seyrek `op_comments` yan tablosu (`b347ce47`), `OPCODE_SYNOPSIS`, `displayComment` (`vdbeaux.c:1762`), `EXPLAIN` ve `bytecode()` `comment` sütunu (`a5b29674`; `explain_tests` 5/5, `memsubsys1` 23/23 PASS) |
 | `STMT_SCANSTATUS` | `stmt-scanstatus` | 32 | var (Cargo feature; varsayılan kapalı) | `sqlite3_stmt_scanstatus[_v2|_reset]`, `DBCONFIG_STMT_SCANSTATUS`, `bytecode()` `nexec`/`ncycle`, CLI `.scanstats on|est` (`scanstatus` 62/62, `scanstatus2` 23/23 PASS, `02962ae0`) |
@@ -103,7 +103,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `ICU`, `ICU_COLLATIONS` (`ext/icu`) | `icu` | 12 | karar | ICU bir C kütüphanesidir; harici bağımlılık politikası gereği saf Rust karşılığı ya da kapsam dışı kararı gerekir |
 | `DBSTAT_VTAB` | `dbstat-vtab` | 3 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | statNext/statDecodePage portu. Test ikilileri `SQLITE_TEST` gereği açık başlar (dbstat.c:25) |
 | `DBPAGE_VTAB` | `dbpage-vtab` | 3 | var (Cargo feature; CLI açık) | `sqlite_dbpage`; `.recover` (ext/recover, `misc_ext/recover.rs`) bunu ister |
-| `STMTVTAB` (`sqlite_stmt`) | `stmtvtab` | 4 | var (`set_stmtvtab_option`; testfixture açık) | `stmtvtab1.test` 7/7 PASS |
+| `STMTVTAB` (`sqlite_stmt`) | `stmtvtab` | 4 | var (Cargo feature + `set_stmtvtab_option`; varsayılan kapalı, testfixture açık) | `ENABLE_STMTVTAB` (`ctime.c:346`), `stmtvtab1.test` 7/7 PASS (`f53e5068`) |
 | `BYTECODE_VTAB` (`bytecode`, `tables_used`) | `bytecode-vtab` | 7 | var (Cargo feature + `set_bytecode_vtab_option`; varsayılan kapalı, testfixture açık) | `vdbevtab.c` portu (`673fc259`; `fkey08/09.sql`, `misc004/005.sql` 0 hata) |
 | `CARRAY` (`src/carray.c`) | `carray` | 5 | var (Cargo feature `carray` = kod + varsayılan açık seçenek; `default` ve `cli-ref` kapalı; Tcl ikilileri `carray-code` ile derler, seçeneği çalışma anında açar) | eponim `carray` modülü, `"carray-bind"` ve `"carray"` işaretçileri, `Statement::bind_pointer`; Tcl: `sqlite3_carray_bind`, `bind_carray_intptr`, `*array_addr`, `inttoptr()` |
 | `ext/vec1` (vektör arama) | `vec1` | – | var (Cargo feature; varsayılan kapalı) | `ext/vec1/vec1.c` v0.8 skaler portu (`sqliters-core/src/vec1/`); `vec1` & `vec1cat` modülleri, `vec1_train` (IVF/PQ/OPQ/BQ), **55/55 `vec1*.test` süiti = 14.036/14.036 PASS** (`acdad5b3`, `a0abaedb`) |
@@ -148,11 +148,11 @@ C'de bunlar kütüphanenin (`sqlite3.c`) parçası değildir; kabuk (`shell.c.in
 |---|---|---|---|---|
 | `DEBUG` | `debug` | – | var (Cargo feature + `set_debug_option`; varsayılan kapalı, testfixture açık) | `OP_Explain`, `OP_Abortable`, `OP_ReleaseReg`, `OP_Noop` yorumları (`DEBUG` `EXPLAIN_COMMENTS`'i açar), `OPFLAG_NOCHNG_MAGIC`, `PRAGMA vdbe_trace`/`parser_trace` ve `SQLITE_DBCONFIG_VDBE_TRACE` (`e0551acf`) |
 | `API_ARMOR` | `api-armor` | 139 | var (Cargo feature; varsayılan kapalı) | `ENABLE_API_ARMOR`, kamu API MISUSE sınır zırhı + trunk `ef1ce9f` (`388f5100`) |
-| `EXPENSIVE_ASSERT`, `TREETRACE`, `WHERETRACE` | `expensive-assert`, `treetrace`, `wheretrace` | 6 | var (`treetrace`, `wheretrace`; varsayılan kapalı) | `treeview.c` (`sqliters-codegen/src/treeview.rs`), `SELECTTRACE`/`WHERETRACE`, CLI `.treetrace`/`.wheretrace`/`.testctrl treetrace|wheretrace` (`e0551acf`) |
+| `EXPENSIVE_ASSERT`, `TREETRACE`, `WHERETRACE` | `expensive-assert`, `treetrace`, `wheretrace` | 10 | var (Cargo feature; varsayılan kapalı) | `ENABLE_EXPENSIVE_ASSERT` + WAL tutarlılık doğrulamaları (`f53e5068`); `treeview.c` (`sqliters-codegen/src/treeview.rs`), `SELECTTRACE`/`WHERETRACE`, CLI `.treetrace`/`.wheretrace`/`.testctrl treetrace|wheretrace` (`e0551acf`) |
 | `IOTRACE`, `SQLLOG` | `iotrace`, `sqllog` | 15 | var (Cargo feature; varsayılan kapalı) | Pager `PGIN`/`PGOUT` + CLI `-iotrace FILE`; `test_sqllog.c` `SQLITE_CONFIG_SQLLOG` (`sqllog.test` 7/7 PASS, `388f5100`) |
 | `MEMSYS3`, `MEMSYS5` | `memsys3`, `memsys5` | 13 | karar | C ayırıcıları. Rust'ta `SQLITE_CONFIG_HEAP` davranışı ve durum sayaçları için muhasebe katmanı olarak değerlendirilecek |
 | `LOAD_EXTENSION` | `load-extension` | 28 | karar | C `.so` yüklemek C ABI ve FFI ister; `ILERI_SURUM.md` G-15 |
-| `MODULE_COMMENTS`, `MULTITHREADED_CHECKS` | – | 2 | yok | |
+| `MODULE_COMMENTS`, `MULTITHREADED_CHECKS`, `INTERNAL_FUNCTIONS`, `ORDEREDSETFUNC` | `module-comments`, `multithreaded-checks`, `internal-functions`, `orderedsetfunc` | 4 | var (Cargo feature; varsayılan kapalı) | `VdbeModuleComment` no-op yorumları (`vdbe.h:351`), iş parçacığı denetimi (`sqliteInt.h:5011`), yeni bağlantılarda `SQLITE_InternalFunc` (`main.c:3732`) ve `ordered-set-aggregates` takma adı (`f53e5068`) |
 | `ZIPVFS`, `CEROD` | – | 9 | kapsam dışı | Hwaci'nin kapalı kaynaklı ürünleri |
 
 ## 3. OMIT seçenekleri (varsayılan açık feature'lar)
@@ -185,7 +185,7 @@ Bu uzantılar `sqliters-cli` (ve gerekirse `sqliters-ext`) içinde ayrı feature
 
 | C aracı | Durum |
 |---|---|
-| `sqlite3` CLI (`shell.c.in`) | var (`d34-sql`: tüm CLI `.sql` betikleri `%100 ok`, `0` hata; `.archive`, `.recover`, `.expert`, `.filectrl`, `.scanstats`, `.testctrl tune|treetrace|wheretrace|fp_digits`, `dualrep()`, `.selftest`, `.open --deserialize --readonly`, `-vfstrace`, `-multiplex`, `-sorterref`, `-iotrace` tamamı var) |
+| `sqlite3` CLI (`shell.c.in`) | var (**0 desteklenmeyen nokta komutu** — `dotcmd.rs` `fn unsupported` silindi `a45449b7`, `shell_exec` tek-yol `9ac71ace`; `d34-sql`: tüm CLI `.sql` betikleri `%100 ok`, `0` hata; `.auth`, `.vfsinfo`/`.vfslist`/`.vfsname`, `.archive`, `.recover`, `.expert`, `.filectrl`, `.scanstats`, `.testctrl tune|treetrace|wheretrace|fp_digits`, `dualrep()`, `.selftest`, `.open --deserialize --readonly`, `-vfstrace`, `-multiplex`, `-sorterref`, `-iotrace` tamamı C ile birebir) |
 | `sqlite3_analyzer` | var (`crates/sqliters-cli/src/bin/sqlite3_analyzer.rs`, `3216df28`; C `sqlite3_analyzer` ile 0 satır fark) |
 | `sqldiff` | var (`crates/sqliters-cli/src/bin/sqldiff.rs`, `5befa90f`; `sqldiff1.test` 22/22, `sessiondiff.test` 3/3 PASS) |
 | `dbhash` | var (`crates/sqliters-cli/src/bin/dbhash.rs`, `3ffccae4`; C `dbhash` ile bayt-bayt aynı SHA-1) |
