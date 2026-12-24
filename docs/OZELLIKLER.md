@@ -26,9 +26,8 @@ Cargo feature'ları toplamsaldır: bir bağımlı açarsa herkes için açılır
 
 ### 1.2 Tek gerçek kaynağı
 
-- Etkin seçeneklerin listesi tek yerde üretilir: `sqliters-types` içinde `ctime.c`'nin portu, `cfg!(feature = ...)` ile. Liste C'nin sırasını ve biçimini korur.
-- `PRAGMA compile_options`, `sqlite_compileoption_used()`/`_get()` ve Tcl test koşucusunun `sqlite_options` dizisi (`test_config.c` portu) bu listeden beslenir. Böylece `ifcapable` C'deki gibi çalışır.
-- Bugünkü sabit liste (`SQLITE_REFERENCE_COMPILE_OPTIONS`) bir taklittir ve kaldırılacaktır (Faz 3).
+- Etkin seçeneklerin listesi tek yerde üretilir: `sqliters-types/src/compile_options.rs` içinde `ctime.c`'nin dinamik portu (`cfg!(feature = ...)` ve `limits.rs` `const fn` `option_env!("SQLITE_*")`; `c7c8e0a0`, `febad6b8`, `3dbd97a2`). Liste C'nin alfabetik sırasını ve biçimini birebir korur; eski sabit `SQLITE_REFERENCE_COMPILE_OPTIONS` listesi kaldırılmıştır.
+- `PRAGMA compile_options`, `sqlite_compileoption_used()`/`_get()` ve Tcl test koşucusunun `sqlite_options` dizisi (`test_config.c` portu) bu dinamik listeden beslenir. Böylece `ifcapable` C'deki gibi çalışır.
 
 ### 1.3 Profiller (feature demetleri)
 
@@ -158,7 +157,7 @@ C'de bunlar kütüphanenin (`sqlite3.c`) parçası değildir; kabuk (`shell.c.in
 
 ## 3. OMIT seçenekleri (varsayılan açık feature'lar)
 
-Bugün sqliters'ta bunların hepsi her zaman derleniyor; kapatma desteği yok. Faz 3'te her biri varsayılan açık bir feature olur. Kapatıldığında C'nin `-DSQLITE_OMIT_X` derlemesiyle aynı davranmalıdır.
+61 taşınabilir `SQLITE_OMIT_*` seçeneğinin tamamı `std-features` demeti altında **varsayılan açık Cargo feature'ı** olarak tanımlanmıştır (`febad6b8`, `3dbd97a2`, birleştirme `660aeb7a`). `--no-default-features` ile kapatıldığında `OMIT_*` `compile_options` satırı üretilir ve ilgili derleme/yürütme kapıları C'nin `-DSQLITE_OMIT_X` derlemesiyle birebir aynı davranır (`tools/c-ref/check-profiles.sh`: `bare`, `cli-ref`, `full`, `minimal` 4/4 profil canlı `gcc` C derlemesine karşı `0` fark).
 
 | C seçeneği (C blok) | Cargo |
 |---|---|
@@ -186,7 +185,7 @@ Bu uzantılar `sqliters-cli` (ve gerekirse `sqliters-ext`) içinde ayrı feature
 
 | C aracı | Durum |
 |---|---|
-| `sqlite3` CLI (`shell.c.in`) | büyük ölçüde var (`31/31` CLI `.sql` betiği 0 hata; `.archive`, `.recover`, `.expert`, `.filectrl`, `.scanstats`, `.testctrl tune`, `-vfstrace`, `-multiplex`, `-sorterref` var; `.selftest` ve `.open --deserialize` kalan) |
+| `sqlite3` CLI (`shell.c.in`) | var (`d34-sql`: tüm CLI `.sql` betikleri `%100 ok`, `0` hata; `.archive`, `.recover`, `.expert`, `.filectrl`, `.scanstats`, `.testctrl tune|treetrace|wheretrace|fp_digits`, `dualrep()`, `.selftest`, `.open --deserialize --readonly`, `-vfstrace`, `-multiplex`, `-sorterref`, `-iotrace` tamamı var) |
 | `sqlite3_analyzer` | var (`crates/sqliters-cli/src/bin/sqlite3_analyzer.rs`, `3216df28`; C `sqlite3_analyzer` ile 0 satır fark) |
 | `sqldiff` | var (`crates/sqliters-cli/src/bin/sqldiff.rs`, `5befa90f`; `sqldiff1.test` 22/22, `sessiondiff.test` 3/3 PASS) |
 | `dbhash` | var (`crates/sqliters-cli/src/bin/dbhash.rs`, `3ffccae4`; C `dbhash` ile bayt-bayt aynı SHA-1) |
