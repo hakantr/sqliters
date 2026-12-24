@@ -1002,7 +1002,7 @@ fn sync_capability_from_ctime(cap: &str, fallback: bool) -> bool {
         "subquery" => !used(b"OMIT_SUBQUERY"),
         "tclvar" => !used(b"OMIT_TCL_VARIABLE"),
         "tempdb" => !used(b"OMIT_TEMPDB"),
-        "trace" => !used(b"OMIT_TRACE"),
+        "trace" => sqliters_types::omit::has_trace(),
         "trigger" => !used(b"OMIT_TRIGGER"),
         "truncate_opt" => !used(b"OMIT_TRUNCATE_OPTIMIZATION"),
         "utf16" => !used(b"OMIT_UTF16"),

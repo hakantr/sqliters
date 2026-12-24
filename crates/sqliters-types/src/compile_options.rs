@@ -675,7 +675,8 @@ pub fn compile_options() -> Vec<&'static str> {
         ("OMIT_SUBQUERY", !cfg!(feature = "subquery")),
         ("OMIT_TCL_VARIABLE", !cfg!(feature = "tcl-variable")),
         ("OMIT_TEMPDB", !cfg!(feature = "tempdb")),
-        ("OMIT_TRACE", !cfg!(feature = "trace")),
+        // mkctimec.tcl:99 (`boolean_defnnz_options`): `SQLITE_OMIT_TRACE` has default 1, so
+        // `-DSQLITE_OMIT_TRACE` (=1) is NOT emitted in C's `sqlite3azCompileOpt`.
         ("OMIT_TRIGGER", !cfg!(feature = "trigger")),
         ("OMIT_TRUNCATE_OPTIMIZATION", !cfg!(feature = "truncate-optimization")),
         ("OMIT_UPSERT", !cfg!(feature = "upsert")),
