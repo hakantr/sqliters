@@ -1140,6 +1140,9 @@ impl VdbeHost for MachineHost<'_> {
     fn read_uncommitted(&self) -> bool {
         self.inner.db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReadUncommit != 0
     }
+    fn stat4_opt_enabled(&self) -> bool {
+        (self.inner.c_test_optimization_disable_mask & sqliters_codegen::consts::SQLITE_Stat4) == 0
+    }
     fn table_lock(&mut self, i_db: usize, table: i32, write: bool) -> Result<()> {
         match self.inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) {
             Some(bt) => bt.lock_table(table as u32, write),
@@ -1827,6 +1830,9 @@ impl VdbeHost for WriteHost<'_, '_> {
 
     fn read_uncommitted(&self) -> bool {
         self.ctx.inner.db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_ReadUncommit != 0
+    }
+    fn stat4_opt_enabled(&self) -> bool {
+        (self.ctx.inner.c_test_optimization_disable_mask & sqliters_codegen::consts::SQLITE_Stat4) == 0
     }
     fn table_lock(&mut self, i_db: usize, table: i32, write: bool) -> Result<()> {
         match self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) {
@@ -2721,8 +2727,72 @@ impl VdbeHost for WriteHost<'_, '_> {
                 }
             }
         }
+        #[cfg(feature = "stat4")]
+        let mut loaded_stat4: Vec<sqliters_codegen::sqliteint::Stat4Row> = Vec::new();
+        #[cfg(feature = "stat4")]
+        {
+            let stat4_enabled = (self.ctx.inner.c_test_optimization_disable_mask
+                & sqliters_codegen::consts::SQLITE_Stat4)
+                == 0;
+            let z_db_stat4 = if stat4_enabled {
+                self.ctx.inner.db_set.slot(DatabaseId(i_db)).and_then(|slot| {
+                    let is_ordinary = slot.btree.is_some()
+                        && slot
+                            .schema
+                            .tables
+                            .iter()
+                            .any(|t| t.name.eq_ignore_ascii_case("sqlite_stat4") && t.root_pgno > 1);
+                    is_ordinary.then(|| slot.name.replace('\'', "''"))
+                })
+            } else {
+                None
+            };
+            if let Some(z_db) = z_db_stat4 {
+                // analyze.c:1898-1903: run both queries of loadStatTbl so schema errors propagate
+                let sql1 = format!("SELECT idx,count(*) FROM '{z_db}'.sqlite_stat4 GROUP BY idx COLLATE nocase");
+                let _ = self.nested_select(&sql1)?;
+                let sql2 = format!("SELECT idx,neq,nlt,ndlt,sample FROM '{z_db}'.sqlite_stat4");
+                if let Some(rows) = self.nested_select(&sql2)? {
+                    let text = |v: Option<&Value>| match v {
+                        None | Some(Value::Null) => None,
+                        Some(Value::Blob(b)) | Some(Value::RawText(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+                        Some(Value::Text(t)) => Some(t.clone()),
+                        Some(other) => Some(other.to_text_lossy()),
+                    };
+                    let blob = |v: Option<&Value>| match v {
+                        None | Some(Value::Null) => Vec::new(),
+                        Some(Value::Blob(b)) | Some(Value::RawText(b)) => b.clone(),
+                        Some(Value::Text(t)) => t.as_bytes().to_vec(),
+                        Some(other) => other.to_text_lossy().into_bytes(),
+                    };
+                    loaded_stat4 = rows
+                        .into_iter()
+                        .filter_map(|r| {
+                            let idx_name = text(r.first())?;
+                            Some((
+                                idx_name,
+                                text(r.get(1)).unwrap_or_default(),
+                                text(r.get(2)).unwrap_or_default(),
+                                text(r.get(3)).unwrap_or_default(),
+                                blob(r.get(4)),
+                            ))
+                        })
+                        .collect();
+                }
+            }
+        }
         self.ctx.inner.db_set.c_note_stats(true);
         // (the rows sqlite3AnalysisLoad() read, in the order it read them)
+        #[cfg(feature = "stat4")]
+        crate::cgen::c_apply_schema_event(
+            self.ctx,
+            i_db,
+            sqliters_codegen::sqliteint::SchemaEvent::LoadAnalysis(
+                loaded_rows.unwrap_or_default(),
+                loaded_stat4,
+            ),
+        );
+        #[cfg(not(feature = "stat4"))]
         crate::cgen::c_apply_schema_event(
             self.ctx, i_db, sqliters_codegen::sqliteint::SchemaEvent::LoadAnalysis(loaded_rows.unwrap_or_default()),
         );
@@ -4158,7 +4228,16 @@ impl WriteHost<'_, '_> {
             .ok_or_else(|| SqliteError::new(ErrorCode::Internal, "attached database has no b-tree"))?;
         let (rows, raw) = crate::db_set::DbSlot::read_schema_rows(bt)?;
         let (stat, stat_raw) = crate::db_set::DbSlot::read_stat1_rows(bt, &rows);
-        let load = crate::db_set::LoadRows { rows, stat, raw, stat_raw };
+        #[cfg(feature = "stat4")]
+        let stat4 = crate::db_set::DbSlot::read_stat4_rows(bt, &rows);
+        let load = crate::db_set::LoadRows {
+            rows,
+            stat,
+            #[cfg(feature = "stat4")]
+            stat4,
+            raw,
+            stat_raw,
+        };
         let mut schema = crate::schema::Schema::load_with_rows(bt, Some(z_name), &load)?;
         schema.rebind_collations(&self.ctx.inner.collations);
         if let Some(slot) = self.ctx.inner.db_set.slot_mut(id) {

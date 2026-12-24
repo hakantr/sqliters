@@ -37,6 +37,8 @@ costmult = ["sqliters-types/costmult"]
 column-used-mask = ["sqliters-vdbe/column-used-mask", "sqliters-types/column-used-mask"]
 # SQLITE_ENABLE_COLUMN_METADATA (select.c columnType origin db/table/column, off by default)
 column-metadata = ["sqliters-vdbe/column-metadata", "sqliters-types/column-metadata"]
+# SQLITE_ENABLE_STAT4 (analyze.c/where.c/vdbemem.c histogram statistics, off by default)
+stat4 = ["sqliters-vdbe/stat4", "sqliters-types/stat4"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

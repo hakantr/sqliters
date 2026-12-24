@@ -814,6 +814,24 @@ pub struct TriggerPrg {
 /// schema (`DB_SchemaLoaded`); the port keeps the arenas of the generator run that loaded
 /// them and the next run starts from them while what they were loaded from is unchanged
 /// (`key`). Ids of other objects in the arenas belong to earlier statements and are unused.
+/// One row of `sqlite_stat4`: `(idx, neq, nlt, ndlt, sample_blob)`.
+#[cfg(feature = "stat4")]
+pub type Stat4Row = (String, String, String, String, Vec<u8>);
+
+/// `struct IndexSample` (`sqliteInt.h:2690`, `SQLITE_ENABLE_STAT4`).
+#[cfg(feature = "stat4")]
+#[derive(Debug, Clone, Default)]
+pub struct IndexSample {
+    /// Sample key record bytes (`p` / `n`).
+    pub p: Vec<u8>,
+    /// `anEq[i]`: approximate rows equal to prefix `0..=i`.
+    pub an_eq: Vec<u64>,
+    /// `anLt[i]`: approximate rows strictly less than prefix `0..=i`.
+    pub an_lt: Vec<u64>,
+    /// `anDLt[i]`: approximate distinct prefixes strictly less than prefix `0..=i`.
+    pub an_dlt: Vec<u64>,
+}
+
 /// A change C's schema of one database takes after it was loaded: the statement that makes it
 /// applies it to the kept objects ([`crate::build_tab::apply_schema_event`]).
 #[derive(Debug, Clone)]
@@ -823,7 +841,11 @@ pub enum SchemaEvent {
     /// OP_DropTable / OP_DropIndex / OP_DropTrigger: sqlite3UnlinkAndDeleteTable / Index /
     /// Trigger
     Unlink { opcode: u8, name: String },
+    /// OP_LoadAnalysis: sqlite3AnalysisLoad() with the sqlite_stat1 (and stat4) rows it read
+    #[cfg(feature = "stat4")]
+    LoadAnalysis(Vec<(String, Option<String>, String)>, Vec<Stat4Row>),
     /// OP_LoadAnalysis: sqlite3AnalysisLoad() with the sqlite_stat1 rows it read
+    #[cfg(not(feature = "stat4"))]
     LoadAnalysis(Vec<(String, Option<String>, String)>),
     /// OP_Destroy moved the root page `from` to `to` (auto-vacuum): sqlite3RootPageMoved()
     RootMoved { from: u32, to: u32 },
@@ -880,6 +902,26 @@ impl SchemaCache {
     /// loaded schema ([`Parse::adopt_schema_cache`] loads it anew otherwise).
     pub fn position(&self, i_db: usize) -> Option<SchemaPos> {
         self.a_schema.get(i_db).filter(|s| s.loaded).and_then(|s| s.at)
+    }
+
+    /// Total heap bytes held by loaded `sqlite_stat4` sample records and counters across all
+    /// live indexes (`SQLITE_DBSTATUS_SCHEMA_USED`, `status.c:285-296`).
+    #[cfg(feature = "stat4")]
+    pub fn stat4_sample_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for sc in &self.a_schema {
+            for &ix_id in sc.idx_hash.values() {
+                if let Some(ix) = self.a_idx.get(ix_id.ix()) {
+                    total += ix.a_avg_eq.len() * std::mem::size_of::<u64>();
+                    for s in &ix.a_sample {
+                        total += s.p.len()
+                            + (s.an_eq.len() + s.an_lt.len() + s.an_dlt.len())
+                                * std::mem::size_of::<u64>();
+                    }
+                }
+            }
+        }
+        total
     }
 }
 
@@ -1084,6 +1126,22 @@ pub struct Index {
     pub tnum: u32,
     /// Estimated average row size in bytes
     pub sz_idx_row: LogEst,
+    /// `aSample[]` (`sqliteInt.h:2743`, `SQLITE_ENABLE_STAT4`)
+    #[cfg(feature = "stat4")]
+    pub a_sample: Vec<IndexSample>,
+    /// `aAvgEq[]` (`sqliteInt.h:2742`, `SQLITE_ENABLE_STAT4`)
+    #[cfg(feature = "stat4")]
+    pub a_avg_eq: Vec<u64>,
+    /// `nSampleCol` (`sqliteInt.h:2745`, `SQLITE_ENABLE_STAT4`)
+    #[cfg(feature = "stat4")]
+    pub n_sample_col: usize,
+    /// `nRowEst0` (`sqliteInt.h:2746`, `SQLITE_ENABLE_STAT4`)
+    #[cfg(feature = "stat4")]
+    pub n_row_est0: u64,
+    /// Temporary `aiRowEst[]` (`sqliteInt.h:2739`) populated from `sqlite_stat1` for `initAvgEq`,
+    /// cleared at the end of `sqlite3AnalysisLoad`.
+    #[cfg(feature = "stat4")]
+    pub ai_row_est: Option<Vec<u64>>,
     /// Number of columns forming the key
     pub n_key_col: u16,
     /// Nr columns in btree. Can be 2*Table.nCol
@@ -1303,6 +1361,26 @@ pub trait Host {
     /// sqlite3VdbeGetBoundValue(pReprepare, iVar, SQLITE_AFF_BLOB).
     /// Initial preparation has no previous statement; NULL is returned as None.
     fn bound_value(&self, _i_var: usize) -> Option<sqliters_types::Value> { None }
+    /// `stat4ValueFromExpr`: bound variable value (including `Value::Null`) during reprepare.
+    #[cfg(feature = "stat4")]
+    fn stat4_bound_value(&self, _i_var: usize) -> Option<sqliters_types::Value> {
+        None
+    }
+    /// `valueFromFunction` (`vdbemem.c:1750`): evaluate a deterministic scalar function during
+    /// STAT4 probe extraction.
+    #[cfg(feature = "stat4")]
+    fn stat4_eval_function(
+        &self,
+        _name: &str,
+        _args: &[sqliters_types::Value],
+    ) -> Result<Option<sqliters_types::Value>, (i32, String)> {
+        Ok(None)
+    }
+    /// Collation comparison for STAT4 sample/probe strings (`whereKeyStats` / `whereRangeSkipScanEst`).
+    #[cfg(feature = "stat4")]
+    fn stat4_compare_coll(&self, _coll_name: &str, a: &[u8], b: &[u8]) -> i32 {
+        a.cmp(b) as i32
+    }
 
     /// A connection/pager value read at prepare time by pragma.c. `None` means that
     /// the host does not represent this state; the generator must not approximate it.
@@ -1411,6 +1489,11 @@ pub trait Host {
     /// The rows of `sqlite_stat1` of database `i_db` (tbl, idx, stat) in the order C reads
     /// them ("SELECT tbl,idx,stat FROM sqlite_stat1" of `sqlite3AnalysisLoad()`).
     fn stat1_rows(&self, _i_db: usize) -> Vec<(String, Option<String>, String)> {
+        Vec::new()
+    }
+    /// Rows of `SELECT idx,neq,nlt,ndlt,sample FROM %Q.sqlite_stat4` (`analyze.c:1898`).
+    #[cfg(feature = "stat4")]
+    fn stat4_rows(&self, _i_db: usize) -> Vec<Stat4Row> {
         Vec::new()
     }
     /// A reason why statements that use table `name` of database `i_db` must be reported as

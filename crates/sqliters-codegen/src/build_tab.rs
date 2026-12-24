@@ -2713,6 +2713,9 @@ pub(crate) fn apply_schema_events(p: &mut Parse, i_db: usize, events: Vec<crate:
                 sqliters_vdbe::opcodes::OP_DropIndex => unlink_and_delete_index(p, i_db, &name),
                 _ => unlink_and_delete_trigger(p, i_db, &name),
             },
+            #[cfg(feature = "stat4")]
+            SchemaEvent::LoadAnalysis(rows, stat4) => analysis_load_rows(p, i_db, &rows, &stat4),
+            #[cfg(not(feature = "stat4"))]
             SchemaEvent::LoadAnalysis(rows) => analysis_load_rows(p, i_db, &rows),
             SchemaEvent::RootMoved { from, to } => root_page_moved(p, i_db, from, to),
         }
@@ -2789,15 +2792,36 @@ fn unlink_and_delete_trigger(p: &mut Parse, i_db: usize, z_name: &str) {
 
 /// `sqlite3AnalysisLoad(db, iDb)` on the loaded schema: "Clear any prior statistics", load
 /// the rows of sqlite_stat1 (`rows`, as OP_LoadAnalysis read them), then "Set appropriate
-/// defaults on all indexes not in the sqlite_stat1 table".
-fn analysis_load_rows(p: &mut Parse, i_db: usize, rows: &[(String, Option<String>, String)]) {
+/// defaults on all indexes not in the sqlite_stat1 table", and under STAT4 load `sqlite_stat4`.
+fn analysis_load_rows(
+    p: &mut Parse,
+    i_db: usize,
+    rows: &[(String, Option<String>, String)],
+    #[cfg(feature = "stat4")] stat4: &[Stat4Row],
+) {
     let tabs: Vec<TableId> = p.a_schema[i_db].tbl_hash.values().copied().collect();
     for tab in tabs {
-        p.tabm(tab).tab_flags &= !TF_HasStat1;
+        #[cfg(feature = "stat4")]
+        {
+            p.tabm(tab).tab_flags &= !(TF_HasStat1 | TF_HasStat4);
+        }
+        #[cfg(not(feature = "stat4"))]
+        {
+            p.tabm(tab).tab_flags &= !TF_HasStat1;
+        }
     }
     let idxs: Vec<IndexId> = p.a_schema[i_db].idx_hash.values().copied().collect();
     for &ix in &idxs {
-        p.idxm(ix).has_stat1 = false;
+        let x = p.idxm(ix);
+        x.has_stat1 = false;
+        #[cfg(feature = "stat4")]
+        {
+            x.a_sample.clear();
+            x.a_avg_eq.clear();
+            x.n_sample_col = 0;
+            x.n_row_est0 = 0;
+            x.ai_row_est = None;
+        }
     }
     let has_stat1 = p.a_schema[i_db].tbl_hash.get("sqlite_stat1").is_some_and(|&t| p.tab(t).is_ordinary());
     if has_stat1 {
@@ -2806,12 +2830,19 @@ fn analysis_load_rows(p: &mut Parse, i_db: usize, rows: &[(String, Option<String
         }
     }
     let idxs: Vec<IndexId> = p.a_schema[i_db].idx_hash.values().copied().collect();
-    for ix in idxs {
+    for &ix in &idxs {
         if !p.idx(ix).has_stat1 {
             let tab = p.idx(ix).p_table;
             let mut n = p.tab(tab).n_row_log_est;
             sqlite3_default_row_est(p.idxm(ix), &mut n);
             p.tabm(tab).n_row_log_est = n;
+        }
+    }
+    #[cfg(feature = "stat4")]
+    {
+        load_stat4_rows(p, i_db, stat4);
+        for &ix in &idxs {
+            p.idxm(ix).ai_row_est = None;
         }
     }
 }
@@ -2931,17 +2962,29 @@ pub fn sqlite3_init(p: &mut Parse) {
 /// "unordered", "sz=N" and "noskipscan" arguments are applied to the index.
 ///
 /// Returns `(unordered, noskipscan, sz, cost_mult)` as found in the tail.
-fn decode_int_array(z: &str, n_out: usize, a_log: &mut [LogEst]) -> (bool, bool, Option<LogEst>, Option<LogEst>) {
+fn decode_int_array(
+    z: &str,
+    n_out: usize,
+    a_raw: Option<&mut [u64]>,
+    a_log: Option<&mut [LogEst]>,
+) -> (bool, bool, Option<LogEst>, Option<LogEst>) {
     let b = z.as_bytes();
     let mut pos = 0;
     let mut i = 0;
+    let mut a_raw = a_raw;
+    let mut a_log = a_log;
     while pos < b.len() && i < n_out {
         let mut v: u64 = 0;
         while pos < b.len() && b[pos].is_ascii_digit() {
             v = v.wrapping_mul(10).wrapping_add((b[pos] - b'0') as u64);
             pos += 1;
         }
-        a_log[i] = sqlite3_log_est(v);
+        if let Some(raw) = a_raw.as_deref_mut() {
+            raw[i] = v;
+        }
+        if let Some(log) = a_log.as_deref_mut() {
+            log[i] = sqlite3_log_est(v);
+        }
         i += 1;
         if pos < b.len() && b[pos] == b' ' {
             pos += 1;
@@ -3027,7 +3070,18 @@ fn analysis_loader(p: &mut Parse, i_db: usize, tbl: &str, idx: Option<&str>, sta
             a.resize(n_col, 0);
         }
         // pIndex->bUnordered = 0; pIndex->noSkipScan = 0 (decodeIntArray)
-        let (un, ns, sz, cost_mult) = decode_int_array(stat, n_col, &mut a);
+        #[cfg(feature = "stat4")]
+        let (un, ns, sz, cost_mult) = {
+            let mut raw = p.idxm(ix).ai_row_est.take().unwrap_or_else(|| vec![0; n_col]);
+            if raw.len() < n_col {
+                raw.resize(n_col, 0);
+            }
+            let r = decode_int_array(stat, n_col, Some(&mut raw), Some(&mut a));
+            p.idxm(ix).ai_row_est = Some(raw);
+            r
+        };
+        #[cfg(not(feature = "stat4"))]
+        let (un, ns, sz, cost_mult) = decode_int_array(stat, n_col, None, Some(&mut a));
         let x = p.idxm(ix);
         x.ai_row_log_est = a;
         x.b_unordered = un;
@@ -3052,7 +3106,7 @@ fn analysis_loader(p: &mut Parse, i_db: usize, tbl: &str, idx: Option<&str>, sta
         // fakeIdx.szIdxRow = pTable->szTabRow; decodeIntArray(z, 1, 0, &pTable->nRowLogEst,
         // &fakeIdx); pTable->szTabRow = fakeIdx.szIdxRow
         let mut a = [p.tab(tab).n_row_log_est];
-        let (_, _, sz, cost_mult) = decode_int_array(stat, 1, &mut a);
+        let (_, _, sz, cost_mult) = decode_int_array(stat, 1, None, Some(&mut a));
         let t = p.tabm(tab);
         t.n_row_log_est = a[0];
         if let Some(s) = sz {
@@ -3068,12 +3122,160 @@ fn analysis_loader(p: &mut Parse, i_db: usize, tbl: &str, idx: Option<&str>, sta
     }
 }
 
-/// `sqlite3AnalysisLoad(db, iDb)`: load the content of the sqlite_stat1 table. This routine
-/// is used for reading the query planner statistics.
-///
-/// The schema objects are fresh here (C: on a schema load; the state C keeps across later
-/// ANALYZE statements is tracked by the core, which reports the affected tables through
-/// `Host::table_unsupported`).
+/// `initAvgEq(pIdx)` (`analyze.c:1683-1737`): populate `pIdx->aAvgEq[]` and `nRowEst0` from
+/// `aSample[]` (and temporary `aiRowEst[]` when available).
+#[cfg(feature = "stat4")]
+fn init_avg_eq(p: &mut Parse, ix: IndexId) {
+    let x = p.idxm(ix);
+    if x.a_sample.is_empty() {
+        return;
+    }
+    let n_sample_total = x.a_sample.len();
+    let n_sample_col = x.n_sample_col;
+    let n_key_col = x.n_key_col as usize;
+    if x.a_avg_eq.len() < n_sample_col {
+        x.a_avg_eq.resize(n_sample_col, 0);
+    }
+    let mut n_col = 1usize;
+    if n_sample_col > 1 {
+        n_col = n_sample_col - 1;
+        x.a_avg_eq[n_col] = 1;
+    }
+    for i_col in 0..n_col {
+        let mut n_sample = n_sample_total;
+        let mut sum_eq: u64 = 0;
+        let mut avg_eq: u64 = 0;
+        let mut n_sum100: i64 = 0;
+        let (n_row, n_dist100): (u64, i64) = match x.ai_row_est.as_deref() {
+            Some(est) if i_col < n_key_col && est.get(i_col + 1).copied().unwrap_or(0) != 0 => {
+                let r = est[0];
+                (r, 100i64.wrapping_mul(r as i64) / (est[i_col + 1] as i64))
+            }
+            _ => {
+                n_sample -= 1;
+                let p_final = &x.a_sample[n_sample_total - 1];
+                (p_final.an_lt[i_col], 100i64.wrapping_mul(p_final.an_dlt[i_col] as i64))
+            }
+        };
+        x.n_row_est0 = n_row;
+
+        for i in 0..n_sample {
+            if i == n_sample_total - 1
+                || x.a_sample[i].an_dlt[i_col] != x.a_sample[i + 1].an_dlt[i_col]
+            {
+                sum_eq = sum_eq.wrapping_add(x.a_sample[i].an_eq[i_col]);
+                n_sum100 += 100;
+            }
+        }
+        if n_dist100 > n_sum100 && sum_eq < n_row {
+            avg_eq = (100i64.wrapping_mul((n_row - sum_eq) as i64) / (n_dist100 - n_sum100)) as u64;
+        }
+        if avg_eq == 0 {
+            avg_eq = 1;
+        }
+        x.a_avg_eq[i_col] = avg_eq;
+    }
+}
+
+/// `findIndexOrPrimaryKey(db, zName, zDb)` (`analyze.c:1743-1752`).
+#[cfg(feature = "stat4")]
+fn find_index_or_primary_key(p: &mut Parse, z_name: &str, z_db: &str) -> IndexId {
+    let ix = sqlite3_find_index(p, z_name, Some(z_db));
+    if ix.nn() {
+        return ix;
+    }
+    let tab = sqlite3_find_table(p, z_name, Some(z_db));
+    if tab.nn() && !p.tab(tab).has_rowid() {
+        return sqlite3_primary_key_index(p, tab);
+    }
+    IndexId::NULL
+}
+
+/// `loadStat4` / `loadStatTbl` (`analyze.c:1756-1906`): load `sqlite_stat4` samples into
+/// `Index.a_sample[]` and compute `a_avg_eq[]` and `TF_HasStat4`.
+#[cfg(feature = "stat4")]
+fn load_stat4_rows(p: &mut Parse, i_db: usize, rows: &[Stat4Row]) {
+    if !p.db.optimization_enabled(SQLITE_Stat4) {
+        return;
+    }
+    let has_stat4 = p.a_schema[i_db]
+        .tbl_hash
+        .get("sqlite_stat4")
+        .is_some_and(|&t| p.tab(t).is_ordinary());
+    if !has_stat4 || rows.is_empty() {
+        return;
+    }
+    let z_db = p.db.a_db[i_db].z_db_s_name.clone();
+
+    // Pass 1: SELECT idx, count(*) FROM %Q.sqlite_stat4 GROUP BY idx COLLATE nocase
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for (idx_name, _, _, _, _) in rows {
+        *counts.entry(idx_name.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    let mut mx_samples: std::collections::HashMap<IndexId, usize> = std::collections::HashMap::new();
+    for (idx_lc, n_sample) in counts {
+        let ix = find_index_or_primary_key(p, &idx_lc, &z_db);
+        if ix.is_null() {
+            continue;
+        }
+        if mx_samples.contains_key(&ix) {
+            // Same index appears under multiple names (analyze.c:1803)
+            continue;
+        }
+        let tab = p.idx(ix).p_table;
+        let n_idx_col = if !p.tab(tab).has_rowid() && p.idx(ix).is_primary_key() {
+            p.idx(ix).n_key_col as usize
+        } else {
+            p.idx(ix).n_column as usize
+        };
+        let x = p.idxm(ix);
+        x.n_sample_col = n_idx_col;
+        x.a_sample = Vec::with_capacity(n_sample);
+        x.a_avg_eq = vec![0; n_idx_col];
+        p.tabm(tab).tab_flags |= TF_HasStat4;
+        mx_samples.insert(ix, n_sample);
+    }
+
+    // Pass 2: SELECT idx, neq, nlt, ndlt, sample FROM %Q.sqlite_stat4
+    let mut prev_idx: Option<IndexId> = None;
+    for (idx_name, neq, nlt, ndlt, sample) in rows {
+        let ix = find_index_or_primary_key(p, idx_name, &z_db);
+        if ix.is_null() {
+            continue;
+        }
+        let Some(&mx) = mx_samples.get(&ix) else {
+            continue;
+        };
+        if p.idx(ix).a_sample.len() >= mx {
+            continue;
+        }
+        let n_col = p.idx(ix).n_sample_col;
+        if prev_idx != Some(ix) {
+            if let Some(prev) = prev_idx {
+                init_avg_eq(p, prev);
+            }
+            prev_idx = Some(ix);
+        }
+        let mut an_eq = vec![0u64; n_col];
+        let mut an_lt = vec![0u64; n_col];
+        let mut an_dlt = vec![0u64; n_col];
+        decode_int_array(neq, n_col, Some(&mut an_eq), None);
+        decode_int_array(nlt, n_col, Some(&mut an_lt), None);
+        decode_int_array(ndlt, n_col, Some(&mut an_dlt), None);
+        p.idxm(ix).a_sample.push(IndexSample {
+            p: sample.clone(),
+            an_eq,
+            an_lt,
+            an_dlt,
+        });
+    }
+    if let Some(prev) = prev_idx {
+        init_avg_eq(p, prev);
+    }
+}
+
+/// `sqlite3AnalysisLoad(db, iDb)`: load the content of the sqlite_stat1 (and sqlite_stat4)
+/// tables. This routine is used for reading the query planner statistics.
 fn sqlite3_analysis_load(p: &mut Parse, i_db: usize) {
     // Load new statistics out of the sqlite_stat1 table
     let has_stat1 = p.a_schema[i_db].tbl_hash.get("sqlite_stat1").is_some_and(|&t| p.tab(t).is_ordinary());
@@ -3085,7 +3287,7 @@ fn sqlite3_analysis_load(p: &mut Parse, i_db: usize) {
     }
     // Set appropriate defaults on all indexes not in the sqlite_stat1 table
     let all: Vec<IndexId> = p.a_schema[i_db].idx_hash.values().copied().collect();
-    for ix in all {
+    for &ix in &all {
         if !p.idx(ix).has_stat1 {
             let tab = p.idx(ix).p_table;
             // (an object OP_ParseSchema added to a loaded schema was not there when this pass
@@ -3097,6 +3299,14 @@ fn sqlite3_analysis_load(p: &mut Parse, i_db: usize) {
             let mut n = p.tab(tab).n_row_log_est;
             sqlite3_default_row_est(p.idxm(ix), &mut n);
             p.tabm(tab).n_row_log_est = n;
+        }
+    }
+    #[cfg(feature = "stat4")]
+    {
+        let stat4 = p.db.host.stat4_rows(i_db);
+        load_stat4_rows(p, i_db, &stat4);
+        for &ix in &all {
+            p.idxm(ix).ai_row_est = None;
         }
     }
 }
@@ -3264,7 +3474,7 @@ fn value_from_expr(p: &Parse, mut e: ExprId, affinity: u8) -> Option<Value> {
 /// SQLITE_AFF_TEXT: convert a numeric value into a string representation.
 ///
 /// SQLITE_AFF_BLOB / SQLITE_AFF_NONE: no-op.
-fn apply_affinity(v: Value, affinity: u8) -> Value {
+pub(crate) fn apply_affinity(v: Value, affinity: u8) -> Value {
     use sqliters_types::TypeAffinity as A;
     if affinity >= SQLITE_AFF_NUMERIC {
         match v {

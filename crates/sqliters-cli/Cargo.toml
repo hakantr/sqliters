@@ -65,6 +65,8 @@ costmult = ["sqliters/costmult"]
 column-used-mask = ["sqliters/column-used-mask"]
 # SQLITE_ENABLE_COLUMN_METADATA (off by default)
 column-metadata = ["sqliters/column-metadata"]
+# SQLITE_ENABLE_STAT4 (off by default)
+stat4 = ["sqliters/stat4"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER
