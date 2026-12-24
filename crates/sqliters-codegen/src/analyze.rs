@@ -576,6 +576,10 @@ pub fn sqlite3_find_db(p: &Parse, name: &Token) -> i32 {
 /// indices the single database named. Form 3 analyzes all indices associated with the named
 /// table.
 pub fn sqlite3_analyze(p: &mut Parse, name1: Option<&Token>, name2: Option<&Token>) {
+    if !sqliters_types::omit::has_analyze() {
+        p.error_msg("near \"ANALYZE\": syntax error");
+        return;
+    }
     // Read the database schema. If an error occurs, leave an error message and code in
     // pParse and return NULL.
     crate::schema::sqlite3_read_schema(p);

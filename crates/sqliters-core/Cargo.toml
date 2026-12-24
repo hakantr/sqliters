@@ -10,6 +10,131 @@ license.workspace = true
 workspace = true
 
 [features]
+default = ["std-features"]
+std-features = [
+    "virtual-table",
+    "window-func",
+    "wal",
+    "utf16",
+    "authorization",
+    "subquery",
+    "autovacuum",
+    "shared-cache",
+    "trigger",
+    "view",
+    "deprecated",
+    "floating-point",
+    "generated-columns",
+    "load-extension",
+    "trace",
+    "explain",
+    "incrblob",
+    "foreign-key",
+    "cte",
+    "progress-callback",
+    "pager-pragmas",
+    "diskio",
+    "deserialize",
+    "autoincrement",
+    "cast",
+    "altertable",
+    "upsert",
+    "decltype",
+    "compileoption-diags",
+    "integrity-check",
+    "datetime-funcs",
+    "blob-literal",
+    "localtime",
+    "json",
+    "complete",
+    "check",
+    "automatic-index",
+    "analyze",
+    "vacuum",
+    "get-table",
+    "compound-select",
+    "attach",
+    "or-optimization",
+    "memorydb",
+    "like-optimization",
+    "hex-integer",
+    "xfer-opt",
+    "tempdb",
+    "reindex",
+    "randomness",
+    "pragma",
+    "truncate-optimization",
+    "tcl-variable",
+    "schema-version-pragmas",
+    "schema-pragmas",
+    "quickbalance",
+    "flag-pragmas",
+    "between-optimization",
+    "autoreset",
+    "introspection-pragmas",
+    "case-sensitive-like-pragma",
+]
+virtual-table = ["sqliters-types/virtual-table"]
+window-func = ["sqliters-types/window-func"]
+wal = ["sqliters-types/wal"]
+utf16 = ["sqliters-types/utf16"]
+authorization = ["sqliters-types/authorization"]
+subquery = ["sqliters-types/subquery"]
+autovacuum = ["sqliters-types/autovacuum"]
+shared-cache = ["sqliters-types/shared-cache"]
+trigger = ["sqliters-types/trigger"]
+view = ["sqliters-types/view"]
+deprecated = ["sqliters-types/deprecated"]
+floating-point = ["sqliters-types/floating-point"]
+generated-columns = ["sqliters-types/generated-columns"]
+load-extension = ["sqliters-types/load-extension"]
+trace = ["sqliters-types/trace"]
+explain = ["sqliters-types/explain"]
+incrblob = ["sqliters-types/incrblob"]
+foreign-key = ["sqliters-types/foreign-key"]
+cte = ["sqliters-types/cte"]
+progress-callback = ["sqliters-types/progress-callback"]
+pager-pragmas = ["sqliters-types/pager-pragmas"]
+diskio = ["sqliters-types/diskio"]
+deserialize = ["sqliters-types/deserialize"]
+autoincrement = ["sqliters-types/autoincrement"]
+cast = ["sqliters-types/cast"]
+altertable = ["sqliters-types/altertable"]
+upsert = ["sqliters-types/upsert"]
+decltype = ["sqliters-types/decltype"]
+compileoption-diags = ["sqliters-types/compileoption-diags"]
+integrity-check = ["sqliters-types/integrity-check"]
+datetime-funcs = ["sqliters-types/datetime-funcs"]
+blob-literal = ["sqliters-types/blob-literal"]
+localtime = ["sqliters-types/localtime"]
+json = ["sqliters-types/json"]
+complete = ["sqliters-types/complete"]
+check = ["sqliters-types/check"]
+automatic-index = ["sqliters-types/automatic-index"]
+analyze = ["sqliters-types/analyze"]
+vacuum = ["sqliters-types/vacuum"]
+get-table = ["sqliters-types/get-table"]
+compound-select = ["sqliters-types/compound-select"]
+attach = ["sqliters-types/attach"]
+or-optimization = ["sqliters-types/or-optimization"]
+memorydb = ["sqliters-types/memorydb"]
+like-optimization = ["sqliters-types/like-optimization"]
+hex-integer = ["sqliters-types/hex-integer"]
+xfer-opt = ["sqliters-types/xfer-opt"]
+tempdb = ["sqliters-types/tempdb"]
+reindex = ["sqliters-types/reindex"]
+randomness = ["sqliters-types/randomness"]
+pragma = ["sqliters-types/pragma"]
+truncate-optimization = ["sqliters-types/truncate-optimization"]
+tcl-variable = ["sqliters-types/tcl-variable"]
+schema-version-pragmas = ["sqliters-types/schema-version-pragmas"]
+schema-pragmas = ["sqliters-types/schema-pragmas"]
+quickbalance = ["sqliters-types/quickbalance"]
+flag-pragmas = ["sqliters-types/flag-pragmas"]
+between-optimization = ["sqliters-types/between-optimization"]
+autoreset = ["sqliters-types/autoreset"]
+introspection-pragmas = ["sqliters-types/introspection-pragmas"]
+case-sensitive-like-pragma = ["sqliters-types/case-sensitive-like-pragma"]
 test-diagnostics = ["sqliters-ext/test-diagnostics", "sqliters-codegen/test-diagnostics", "sqliters-btree/test-diagnostics"]
 # SQLITE_ENABLE_BYTECODE_VTAB: bytecode and tables_used virtual tables
 bytecode-vtab = ["sqliters-types/bytecode-vtab"]
@@ -154,11 +279,11 @@ ext-prefixes = ["sqliters-ext/ext-prefixes"]
 ext-fossildelta = []
 
 [dependencies]
-sqliters-types = { path = "../sqliters-types" }
-sqliters-vfs = { path = "../sqliters-vfs" }
-sqliters-pager = { path = "../sqliters-pager" }
-sqliters-btree = { path = "../sqliters-btree" }
-sqliters-syntax = { path = "../sqliters-syntax" }
-sqliters-vdbe = { path = "../sqliters-vdbe" }
-sqliters-codegen = { path = "../sqliters-codegen" }
-sqliters-ext = { path = "../sqliters-ext" }
+sqliters-types = { path = "../sqliters-types", default-features = false }
+sqliters-vfs = { path = "../sqliters-vfs", default-features = false }
+sqliters-pager = { path = "../sqliters-pager", default-features = false }
+sqliters-btree = { path = "../sqliters-btree", default-features = false }
+sqliters-syntax = { path = "../sqliters-syntax", default-features = false }
+sqliters-vdbe = { path = "../sqliters-vdbe", default-features = false }
+sqliters-codegen = { path = "../sqliters-codegen", default-features = false }
+sqliters-ext = { path = "../sqliters-ext", default-features = false }

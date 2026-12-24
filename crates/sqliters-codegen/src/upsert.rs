@@ -14,6 +14,10 @@ use crate::tk::*;
 /// `sqlite3UpsertNew(db, pTarget, pTargetWhere, pSet, pWhere, pNext)`: allocate a new
 /// Upsert object.
 pub fn sqlite3_upsert_new(p: &mut Parse, target: ExprListId, target_where: ExprId, set: ExprListId, where_: ExprId, next: UpsertId) -> UpsertId {
+    if !sqliters_types::omit::has_upsert() {
+        p.error_msg("near \"ON\": syntax error");
+        return UpsertId::NULL;
+    }
     p.new_upsert(Upsert {
         p_upsert_target: target,
         p_upsert_target_where: target_where,

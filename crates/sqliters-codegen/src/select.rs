@@ -243,6 +243,10 @@ pub fn sqlite3_get_vdbe(p: &mut Parse) {
 /// `sqlite3CteNew` + `sqlite3WithAdd(pParse, pWith, pCte)`: add a new CTE to the end of the
 /// WITH clause `with` (a new one is created if it is NULL).
 pub fn sqlite3_with_add(p: &mut Parse, with: WithId, cte: Cte) -> WithId {
+    if !sqliters_types::omit::has_cte() {
+        p.error_msg("near \"WITH\": syntax error");
+        return WithId::NULL;
+    }
     // Check that the CTE name is unique within this WITH clause. If not, store an error in
     // the Parse structure.
     if with.nn() {

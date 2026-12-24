@@ -355,7 +355,8 @@ fn delete_from_body(
     // rows are deleted individually
     // "&& db->xPreUpdateCallback==0" (SQLITE_ENABLE_PREUPDATE_HOOK): with a pre-update hook the
     // rows are deleted one by one
-    if rcauth == SQLITE_OK
+    if sqliters_types::omit::has_truncate_optimization()
+        && rcauth == SQLITE_OK
         && where_.is_null()
         && !b_complex
         && !p.tab(tab).is_virtual()

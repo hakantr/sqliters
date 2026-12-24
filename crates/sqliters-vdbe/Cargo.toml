@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [features]
+default = ["sqliters-types/std-features"]
 test-diagnostics = []
 # SQLITE_ENABLE_CURSOR_HINTS (P4::Expr + OP_CursorHint, off by default)
 cursor-hints = ["sqliters-types/cursor-hints"]
@@ -27,6 +28,6 @@ stmt-scanstatus = ["sqliters-types/stmt-scanstatus"]
 explain-comments = ["sqliters-types/explain-comments"]
 
 [dependencies]
-sqliters-types = { path = "../sqliters-types" }
-sqliters-btree = { path = "../sqliters-btree" }
-sqliters-vfs = { path = "../sqliters-vfs" }
+sqliters-types = { path = "../sqliters-types", default-features = false }
+sqliters-btree = { path = "../sqliters-btree", default-features = false }
+sqliters-vfs = { path = "../sqliters-vfs", default-features = false }

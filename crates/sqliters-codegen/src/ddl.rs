@@ -964,6 +964,10 @@ pub fn sqlite3_drop_index(p: &mut Parse, name: SrcListId, if_exists: bool) {
 /// `sqlite3DropTrigger(pParse, pName, noErr)`: this function is called to drop a trigger from
 /// the database schema.
 pub fn sqlite3_drop_trigger(p: &mut Parse, name: SrcListId, no_err: bool) {
+    if !sqliters_types::omit::has_trigger() {
+        p.error_msg("near \"TRIGGER\": syntax error");
+        return;
+    }
     if name.is_null() {
         return;
     }
@@ -1073,6 +1077,10 @@ fn coll_seq_exists(p: &Parse, z: &str) -> bool {
 /// present, all tables and indices of the given name in all attached databases. Form 5
 /// rebuilds all expression indexes in all attached databases.
 pub fn sqlite3_reindex(p: &mut Parse, name1: Option<&Token>, name2: Option<&Token>) {
+    if !sqliters_types::omit::has_reindex() {
+        p.error_msg("near \"REINDEX\": syntax error");
+        return;
+    }
     crate::schema::sqlite3_read_schema(p);
     let mut z: Option<String> = None;
     let mut z_db: Option<String> = None;
@@ -1184,6 +1192,10 @@ pub fn sqlite3_reindex(p: &mut Parse, name1: Option<&Token>, name2: Option<&Toke
 ///
 /// The only code generated here is OP_Vacuum.
 pub fn sqlite3_vacuum(p: &mut Parse, nm: Option<&Token>, into: ExprId) {
+    if !sqliters_types::omit::has_vacuum() {
+        p.error_msg("near \"VACUUM\": syntax error");
+        return;
+    }
     crate::select::sqlite3_get_vdbe(p);
     if p.n_err != 0 {
         return;
@@ -1312,6 +1324,10 @@ fn code_attach(
 ///
 ///     DETACH pDbname
 pub fn sqlite3_detach(p: &mut Parse, dbname: ExprId) {
+    if !sqliters_types::omit::has_attach() {
+        p.error_msg("near \"DETACH\": syntax error");
+        return;
+    }
     code_attach(
         p,
         false,
@@ -1328,6 +1344,10 @@ pub fn sqlite3_detach(p: &mut Parse, dbname: ExprId) {
 ///
 ///     ATTACH p AS pDbname KEY pKey
 pub fn sqlite3_attach(p: &mut Parse, filename: ExprId, dbname: ExprId, key: ExprId) {
+    if !sqliters_types::omit::has_attach() {
+        p.error_msg("near \"ATTACH\": syntax error");
+        return;
+    }
     code_attach(p, true, "sqlite_attach", 3, filename, dbname, key);
 }
 

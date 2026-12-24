@@ -6192,6 +6192,12 @@ impl Connection {
     /// `PRAGMA "schema".page_count` pages read through the pager (an empty database is first
     /// given its page 1 by "BEGIN IMMEDIATE; COMMIT;"). `None` when there is no such database.
     pub fn serialize(&self, schema: &str) -> Result<Option<Vec<u8>>> {
+        if !sqliters_types::omit::has_deserialize() {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "serialize/deserialize omitted at compile time",
+            ));
+        }
         {
             let session = self.shared.enter()?;
             let inner = session.inner();
@@ -6272,6 +6278,12 @@ impl Connection {
         readonly: bool,
         max_size: Option<i64>,
     ) -> Result<()> {
+        if !sqliters_types::omit::has_deserialize() {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "serialize/deserialize omitted at compile time",
+            ));
+        }
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
@@ -7919,6 +7931,9 @@ impl Connection {
     /// restarted after halting) will automatically reprepare under the new authorizer on the next
     /// [`Statement::step`], while statements already in `Running` state continue to completion.
     pub fn set_authorizer(&self, authorizer: Option<AuthorizerCallback>) -> Result<()> {
+        if !sqliters_types::omit::has_authorization() {
+            return Ok(());
+        }
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
@@ -8884,6 +8899,9 @@ impl Connection {
 
     /// Loads a built-in loadable extension by file path (`sqlite3_load_extension`, loadext.c:800).
     pub fn load_extension(&self, file: &str, proc_name: Option<&str>) -> Result<()> {
+        if !sqliters_types::omit::has_load_extension() {
+            return Err(SqliteError::new(ErrorCode::Error, "not authorized"));
+        }
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
@@ -8928,6 +8946,9 @@ impl Connection {
         period_ops: i32,
         handler: Option<Box<dyn FnMut() -> bool + Send>>,
     ) -> Result<()> {
+        if !sqliters_types::omit::has_progress_callback() {
+            return Ok(());
+        }
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
@@ -9103,6 +9124,12 @@ impl Connection {
         rowid: i64,
         read_write: bool,
     ) -> Result<Blob> {
+        if !sqliters_types::omit::has_incrblob() {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "incremental blob I/O omitted at compile time",
+            ));
+        }
         Blob::open(self, db_name, table_name, column_name, rowid, read_write)
     }
 
@@ -12753,6 +12780,9 @@ impl Statement {
     /// Declared column type string (`sqlite3_column_decltype`) for result column `col_idx`, if
     /// the column directly references a table or virtual table column.
     pub fn column_decltype(&self, col_idx: usize) -> Option<String> {
+        if !sqliters_types::omit::has_decltype() {
+            return None;
+        }
         // generateColumnTypes (select.c): the COLNAME_DECLTYPE of C's program
         if let Some(prog) = self.c_machine.as_deref() {
             return vdbe_host::column_decltypes(prog).into_iter().nth(col_idx).flatten();

@@ -40,6 +40,132 @@ repository.workspace = true
 workspace = true
 
 [features]
+# Standard SQLite features enabled by default (`!SQLITE_OMIT_*`, docs/OZELLIKLER.md §3).
+default = ["std-features"]
+std-features = [
+    "virtual-table",
+    "window-func",
+    "wal",
+    "utf16",
+    "authorization",
+    "subquery",
+    "autovacuum",
+    "shared-cache",
+    "trigger",
+    "view",
+    "deprecated",
+    "floating-point",
+    "generated-columns",
+    "load-extension",
+    "trace",
+    "explain",
+    "incrblob",
+    "foreign-key",
+    "cte",
+    "progress-callback",
+    "pager-pragmas",
+    "diskio",
+    "deserialize",
+    "autoincrement",
+    "cast",
+    "altertable",
+    "upsert",
+    "decltype",
+    "compileoption-diags",
+    "integrity-check",
+    "datetime-funcs",
+    "blob-literal",
+    "localtime",
+    "json",
+    "complete",
+    "check",
+    "automatic-index",
+    "analyze",
+    "vacuum",
+    "get-table",
+    "compound-select",
+    "attach",
+    "or-optimization",
+    "memorydb",
+    "like-optimization",
+    "hex-integer",
+    "xfer-opt",
+    "tempdb",
+    "reindex",
+    "randomness",
+    "pragma",
+    "truncate-optimization",
+    "tcl-variable",
+    "schema-version-pragmas",
+    "schema-pragmas",
+    "quickbalance",
+    "flag-pragmas",
+    "between-optimization",
+    "autoreset",
+    "introspection-pragmas",
+    "case-sensitive-like-pragma",
+]
+virtual-table = ["sqliters-core/virtual-table"]
+window-func = ["sqliters-core/window-func"]
+wal = ["sqliters-core/wal"]
+utf16 = ["sqliters-core/utf16"]
+authorization = ["sqliters-core/authorization"]
+subquery = ["sqliters-core/subquery"]
+autovacuum = ["sqliters-core/autovacuum"]
+shared-cache = ["sqliters-core/shared-cache"]
+trigger = ["sqliters-core/trigger"]
+view = ["sqliters-core/view"]
+deprecated = ["sqliters-core/deprecated"]
+floating-point = ["sqliters-core/floating-point"]
+generated-columns = ["sqliters-core/generated-columns"]
+load-extension = ["sqliters-core/load-extension"]
+trace = ["sqliters-core/trace"]
+explain = ["sqliters-core/explain"]
+incrblob = ["sqliters-core/incrblob"]
+foreign-key = ["sqliters-core/foreign-key"]
+cte = ["sqliters-core/cte"]
+progress-callback = ["sqliters-core/progress-callback"]
+pager-pragmas = ["sqliters-core/pager-pragmas"]
+diskio = ["sqliters-core/diskio"]
+deserialize = ["sqliters-core/deserialize"]
+autoincrement = ["sqliters-core/autoincrement"]
+cast = ["sqliters-core/cast"]
+altertable = ["sqliters-core/altertable"]
+upsert = ["sqliters-core/upsert"]
+decltype = ["sqliters-core/decltype"]
+compileoption-diags = ["sqliters-core/compileoption-diags"]
+integrity-check = ["sqliters-core/integrity-check"]
+datetime-funcs = ["sqliters-core/datetime-funcs"]
+blob-literal = ["sqliters-core/blob-literal"]
+localtime = ["sqliters-core/localtime"]
+json = ["sqliters-core/json"]
+complete = ["sqliters-core/complete"]
+check = ["sqliters-core/check"]
+automatic-index = ["sqliters-core/automatic-index"]
+analyze = ["sqliters-core/analyze"]
+vacuum = ["sqliters-core/vacuum"]
+get-table = ["sqliters-core/get-table"]
+compound-select = ["sqliters-core/compound-select"]
+attach = ["sqliters-core/attach"]
+or-optimization = ["sqliters-core/or-optimization"]
+memorydb = ["sqliters-core/memorydb"]
+like-optimization = ["sqliters-core/like-optimization"]
+hex-integer = ["sqliters-core/hex-integer"]
+xfer-opt = ["sqliters-core/xfer-opt"]
+tempdb = ["sqliters-core/tempdb"]
+reindex = ["sqliters-core/reindex"]
+randomness = ["sqliters-core/randomness"]
+pragma = ["sqliters-core/pragma"]
+truncate-optimization = ["sqliters-core/truncate-optimization"]
+tcl-variable = ["sqliters-core/tcl-variable"]
+schema-version-pragmas = ["sqliters-core/schema-version-pragmas"]
+schema-pragmas = ["sqliters-core/schema-pragmas"]
+quickbalance = ["sqliters-core/quickbalance"]
+flag-pragmas = ["sqliters-core/flag-pragmas"]
+between-optimization = ["sqliters-core/between-optimization"]
+autoreset = ["sqliters-core/autoreset"]
+introspection-pragmas = ["sqliters-core/introspection-pragmas"]
+case-sensitive-like-pragma = ["sqliters-core/case-sensitive-like-pragma"]
 # SQLITE_ENABLE_BYTECODE_VTAB (`bytecode` and `tables_used` virtual tables, vdbevtab.c)
 bytecode-vtab = ["sqliters-core/bytecode-vtab", "sqliters-types/bytecode-vtab"]
 # SQLITE_ENABLE_DBPAGE_VTAB (docs/OZELLIKLER.md)
@@ -180,14 +306,14 @@ sqllog = ["sqliters-core/sqllog", "sqliters-types/sqllog"]
 api-armor = ["sqliters-core/api-armor", "sqliters-types/api-armor"]
 
 [dependencies]
-sqliters-types = { path = "crates/sqliters-types" }
-sqliters-vfs = { path = "crates/sqliters-vfs" }
-sqliters-pager = { path = "crates/sqliters-pager" }
-sqliters-btree = { path = "crates/sqliters-btree" }
-sqliters-syntax = { path = "crates/sqliters-syntax" }
-sqliters-vdbe = { path = "crates/sqliters-vdbe" }
-sqliters-ext = { path = "crates/sqliters-ext" }
-sqliters-core = { path = "crates/sqliters-core" }
+sqliters-types = { path = "crates/sqliters-types", default-features = false }
+sqliters-vfs = { path = "crates/sqliters-vfs", default-features = false }
+sqliters-pager = { path = "crates/sqliters-pager", default-features = false }
+sqliters-btree = { path = "crates/sqliters-btree", default-features = false }
+sqliters-syntax = { path = "crates/sqliters-syntax", default-features = false }
+sqliters-vdbe = { path = "crates/sqliters-vdbe", default-features = false }
+sqliters-ext = { path = "crates/sqliters-ext", default-features = false }
+sqliters-core = { path = "crates/sqliters-core", default-features = false }
 
 [dev-dependencies]
 sqliters-tcltest = { path = "crates/sqliters-tcltest" }

@@ -184,6 +184,10 @@ pub fn sqlite3_vtab_begin_parse(
     module_name: &Token,
     if_not_exists: bool,
 ) {
+    if !sqliters_types::omit::has_virtual_table() {
+        p.error_msg("near \"VIRTUAL\": syntax error");
+        return;
+    }
     // vtab.c:402 (trunk 66d1cb3): pass module_name to sqlite3_start_table so SQLITE_CREATE_VTABLE
     // authorization is checked there (SQLITE_IGNORE becomes a silent no-op).
     crate::build_tab::sqlite3_start_table(p, name1, name2, false, false, Some(module_name), if_not_exists);

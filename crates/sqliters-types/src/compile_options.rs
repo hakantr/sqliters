@@ -618,6 +618,81 @@ pub fn compile_options() -> Vec<&'static str> {
         }
     }
 
+    // Default-ON standard features (`!SQLITE_OMIT_*`, docs/OZELLIKLER.md §3).
+    // When turned off via `--no-default-features`, emit `OMIT_<NAME>` matching `mkctimec.tcl`.
+    const OMIT_OPTS: &[(&str, bool)] = &[
+        ("OMIT_ALTERTABLE", !cfg!(feature = "altertable")),
+        ("OMIT_ANALYZE", !cfg!(feature = "analyze")),
+        ("OMIT_ATTACH", !cfg!(feature = "attach")),
+        ("OMIT_AUTHORIZATION", !cfg!(feature = "authorization")),
+        ("OMIT_AUTOINCREMENT", !cfg!(feature = "autoincrement")),
+        ("OMIT_AUTOMATIC_INDEX", !cfg!(feature = "automatic-index")),
+        ("OMIT_AUTORESET", !cfg!(feature = "autoreset")),
+        ("OMIT_AUTOVACUUM", !cfg!(feature = "autovacuum")),
+        ("OMIT_BETWEEN_OPTIMIZATION", !cfg!(feature = "between-optimization")),
+        ("OMIT_BLOB_LITERAL", !cfg!(feature = "blob-literal")),
+        ("OMIT_CASE_SENSITIVE_LIKE_PRAGMA", !cfg!(feature = "case-sensitive-like-pragma")),
+        ("OMIT_CAST", !cfg!(feature = "cast")),
+        ("OMIT_CHECK", !cfg!(feature = "check")),
+        ("OMIT_COMPILEOPTION_DIAGS", !cfg!(feature = "compileoption-diags")),
+        ("OMIT_COMPLETE", !cfg!(feature = "complete")),
+        ("OMIT_COMPOUND_SELECT", !cfg!(feature = "compound-select")),
+        ("OMIT_CTE", !cfg!(feature = "cte")),
+        // mkctimec.tcl:375: `SQLITE_OMIT_DATETIME_FUNCS || SQLITE_OMIT_FLOATING_POINT`
+        (
+            "OMIT_DATETIME_FUNCS",
+            !cfg!(feature = "datetime-funcs") || !cfg!(feature = "floating-point"),
+        ),
+        ("OMIT_DECLTYPE", !cfg!(feature = "decltype")),
+        ("OMIT_DEPRECATED", !cfg!(feature = "deprecated")),
+        ("OMIT_DESERIALIZE", !cfg!(feature = "deserialize")),
+        ("OMIT_DISKIO", !cfg!(feature = "diskio")),
+        ("OMIT_EXPLAIN", !cfg!(feature = "explain")),
+        ("OMIT_FLAG_PRAGMAS", !cfg!(feature = "flag-pragmas")),
+        ("OMIT_FLOATING_POINT", !cfg!(feature = "floating-point")),
+        ("OMIT_FOREIGN_KEY", !cfg!(feature = "foreign-key")),
+        ("OMIT_GENERATED_COLUMNS", !cfg!(feature = "generated-columns")),
+        ("OMIT_GET_TABLE", !cfg!(feature = "get-table")),
+        ("OMIT_HEX_INTEGER", !cfg!(feature = "hex-integer")),
+        ("OMIT_INCRBLOB", !cfg!(feature = "incrblob")),
+        ("OMIT_INTEGRITY_CHECK", !cfg!(feature = "integrity-check")),
+        ("OMIT_INTROSPECTION_PRAGMAS", !cfg!(feature = "introspection-pragmas")),
+        ("OMIT_JSON", !cfg!(feature = "json")),
+        ("OMIT_LIKE_OPTIMIZATION", !cfg!(feature = "like-optimization")),
+        ("OMIT_LOAD_EXTENSION", !cfg!(feature = "load-extension")),
+        ("OMIT_LOCALTIME", !cfg!(feature = "localtime")),
+        ("OMIT_MEMORYDB", !cfg!(feature = "memorydb")),
+        ("OMIT_OR_OPTIMIZATION", !cfg!(feature = "or-optimization")),
+        ("OMIT_PAGER_PRAGMAS", !cfg!(feature = "pager-pragmas")),
+        ("OMIT_PRAGMA", !cfg!(feature = "pragma")),
+        ("OMIT_PROGRESS_CALLBACK", !cfg!(feature = "progress-callback")),
+        ("OMIT_QUICKBALANCE", !cfg!(feature = "quickbalance")),
+        ("OMIT_RANDOMNESS", !cfg!(feature = "randomness")),
+        ("OMIT_REINDEX", !cfg!(feature = "reindex")),
+        ("OMIT_SCHEMA_PRAGMAS", !cfg!(feature = "schema-pragmas")),
+        ("OMIT_SCHEMA_VERSION_PRAGMAS", !cfg!(feature = "schema-version-pragmas")),
+        ("OMIT_SHARED_CACHE", !cfg!(feature = "shared-cache")),
+        ("OMIT_SUBQUERY", !cfg!(feature = "subquery")),
+        ("OMIT_TCL_VARIABLE", !cfg!(feature = "tcl-variable")),
+        ("OMIT_TEMPDB", !cfg!(feature = "tempdb")),
+        ("OMIT_TRACE", !cfg!(feature = "trace")),
+        ("OMIT_TRIGGER", !cfg!(feature = "trigger")),
+        ("OMIT_TRUNCATE_OPTIMIZATION", !cfg!(feature = "truncate-optimization")),
+        ("OMIT_UPSERT", !cfg!(feature = "upsert")),
+        ("OMIT_UTF16", !cfg!(feature = "utf16")),
+        ("OMIT_VACUUM", !cfg!(feature = "vacuum")),
+        ("OMIT_VIEW", !cfg!(feature = "view")),
+        ("OMIT_VIRTUALTABLE", !cfg!(feature = "virtual-table")),
+        ("OMIT_WAL", !cfg!(feature = "wal")),
+        ("OMIT_WINDOWFUNC", !cfg!(feature = "window-func")),
+        ("OMIT_XFER_OPT", !cfg!(feature = "xfer-opt")),
+    ];
+    for &(name, omitted) in OMIT_OPTS {
+        if omitted {
+            v.push(name);
+        }
+    }
+
     if TESTFIXTURE_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) {
         v.extend_from_slice(TESTFIXTURE_EXTRA_OPTIONS);
     }
@@ -652,6 +727,76 @@ pub fn sqlite_compileoption_used(name: &[u8]) -> bool {
                 !(c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80)
             })
     })
+}
+
+/// Compile-time gates for all 61 default-ON `SQLITE_OMIT_*` features (`docs/OZELLIKLER.md` §3).
+/// Each function returns `true` when the feature is compiled in (`!SQLITE_OMIT_*`).
+pub mod omit {
+    pub const fn has_virtual_table() -> bool { cfg!(feature = "virtual-table") }
+    pub const fn has_window_func() -> bool { cfg!(feature = "window-func") }
+    pub const fn has_wal() -> bool { cfg!(feature = "wal") }
+    pub const fn has_utf16() -> bool { cfg!(feature = "utf16") }
+    pub const fn has_authorization() -> bool { cfg!(feature = "authorization") }
+    pub const fn has_subquery() -> bool { cfg!(feature = "subquery") }
+    pub const fn has_autovacuum() -> bool { cfg!(feature = "autovacuum") }
+    pub const fn has_shared_cache() -> bool { cfg!(feature = "shared-cache") }
+    pub const fn has_trigger() -> bool { cfg!(feature = "trigger") }
+    pub const fn has_view() -> bool { cfg!(feature = "view") }
+    pub const fn has_deprecated() -> bool { cfg!(feature = "deprecated") }
+    pub const fn has_floating_point() -> bool { cfg!(feature = "floating-point") }
+    pub const fn has_generated_columns() -> bool { cfg!(feature = "generated-columns") }
+    pub const fn has_load_extension() -> bool { cfg!(feature = "load-extension") }
+    pub const fn has_trace() -> bool { cfg!(feature = "trace") }
+    pub const fn has_explain() -> bool { cfg!(feature = "explain") }
+    pub const fn has_incrblob() -> bool { cfg!(feature = "incrblob") }
+    pub const fn has_foreign_key() -> bool { cfg!(feature = "foreign-key") }
+    pub const fn has_cte() -> bool { cfg!(feature = "cte") }
+    pub const fn has_progress_callback() -> bool { cfg!(feature = "progress-callback") }
+    pub const fn has_pager_pragmas() -> bool { cfg!(feature = "pager-pragmas") }
+    pub const fn has_diskio() -> bool { cfg!(feature = "diskio") }
+    pub const fn has_deserialize() -> bool { cfg!(feature = "deserialize") }
+    pub const fn has_autoincrement() -> bool { cfg!(feature = "autoincrement") }
+    pub const fn has_cast() -> bool { cfg!(feature = "cast") }
+    pub const fn has_altertable() -> bool { cfg!(feature = "altertable") }
+    pub const fn has_upsert() -> bool { cfg!(feature = "upsert") }
+    pub const fn has_decltype() -> bool { cfg!(feature = "decltype") }
+    pub const fn has_compileoption_diags() -> bool { cfg!(feature = "compileoption-diags") }
+    pub const fn has_integrity_check() -> bool { cfg!(feature = "integrity-check") }
+    pub const fn has_datetime_funcs() -> bool {
+        cfg!(feature = "datetime-funcs") && cfg!(feature = "floating-point")
+    }
+    pub const fn has_blob_literal() -> bool { cfg!(feature = "blob-literal") }
+    pub const fn has_localtime() -> bool { cfg!(feature = "localtime") }
+    pub const fn has_json() -> bool { cfg!(feature = "json") }
+    pub const fn has_complete() -> bool { cfg!(feature = "complete") }
+    pub const fn has_check() -> bool { cfg!(feature = "check") }
+    pub const fn has_automatic_index() -> bool { cfg!(feature = "automatic-index") }
+    pub const fn has_analyze() -> bool { cfg!(feature = "analyze") }
+    pub const fn has_vacuum() -> bool { cfg!(feature = "vacuum") }
+    pub const fn has_get_table() -> bool { cfg!(feature = "get-table") }
+    pub const fn has_compound_select() -> bool { cfg!(feature = "compound-select") }
+    pub const fn has_attach() -> bool { cfg!(feature = "attach") }
+    pub const fn has_or_optimization() -> bool { cfg!(feature = "or-optimization") }
+    pub const fn has_memorydb() -> bool { cfg!(feature = "memorydb") }
+    pub const fn has_like_optimization() -> bool { cfg!(feature = "like-optimization") }
+    pub const fn has_hex_integer() -> bool { cfg!(feature = "hex-integer") }
+    pub const fn has_xfer_opt() -> bool { cfg!(feature = "xfer-opt") }
+    pub const fn has_tempdb() -> bool { cfg!(feature = "tempdb") }
+    pub const fn has_reindex() -> bool { cfg!(feature = "reindex") }
+    pub const fn has_randomness() -> bool { cfg!(feature = "randomness") }
+    pub const fn has_pragma() -> bool { cfg!(feature = "pragma") }
+    pub const fn has_truncate_optimization() -> bool { cfg!(feature = "truncate-optimization") }
+    pub const fn has_tcl_variable() -> bool { cfg!(feature = "tcl-variable") }
+    pub const fn has_schema_version_pragmas() -> bool { cfg!(feature = "schema-version-pragmas") }
+    pub const fn has_schema_pragmas() -> bool { cfg!(feature = "schema-pragmas") }
+    pub const fn has_quickbalance() -> bool { cfg!(feature = "quickbalance") }
+    pub const fn has_flag_pragmas() -> bool { cfg!(feature = "flag-pragmas") }
+    pub const fn has_between_optimization() -> bool { cfg!(feature = "between-optimization") }
+    pub const fn has_autoreset() -> bool { cfg!(feature = "autoreset") }
+    pub const fn has_introspection_pragmas() -> bool { cfg!(feature = "introspection-pragmas") }
+    pub const fn has_case_sensitive_like_pragma() -> bool {
+        cfg!(feature = "case-sensitive-like-pragma")
+    }
 }
 
 #[cfg(test)]

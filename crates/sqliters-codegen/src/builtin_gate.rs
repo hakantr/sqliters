@@ -12,10 +12,69 @@ const MATH_FUNCTIONS: [&str; 29] = [
     "atanh", "sqrt", "radians", "degrees", "pi",
 ];
 
+/// json.c (`!SQLITE_OMIT_JSON`): built-in JSON scalar and aggregate functions.
+const JSON_FUNCTIONS: [&str; 29] = [
+    "json",
+    "jsonb",
+    "json_array",
+    "jsonb_array",
+    "json_array_length",
+    "json_error_position",
+    "json_extract",
+    "jsonb_extract",
+    "json_insert",
+    "jsonb_insert",
+    "json_object",
+    "jsonb_object",
+    "json_patch",
+    "jsonb_patch",
+    "json_pretty",
+    "json_remove",
+    "jsonb_remove",
+    "json_replace",
+    "jsonb_replace",
+    "json_set",
+    "jsonb_set",
+    "json_type",
+    "json_valid",
+    "json_quote",
+    "json_group_array",
+    "jsonb_group_array",
+    "json_group_object",
+    "jsonb_group_object",
+    "->>",
+];
+
+/// date.c (`!SQLITE_OMIT_DATETIME_FUNCS && !SQLITE_OMIT_FLOATING_POINT`).
+const DATETIME_FUNCTIONS: [&str; 7] = [
+    "date",
+    "time",
+    "datetime",
+    "julianday",
+    "unixepoch",
+    "strftime",
+    "timediff",
+];
+
+/// window.c (`!SQLITE_OMIT_WINDOWFUNC`): built-in window-only functions.
+const WINDOW_FUNCTIONS: [&str; 11] = [
+    "row_number",
+    "rank",
+    "dense_rank",
+    "percent_rank",
+    "cume_dist",
+    "ntile",
+    "lag",
+    "lead",
+    "first_value",
+    "last_value",
+    "nth_value",
+];
+
 /// Whether the function of `BUILTIN_FUNCS` called `name` is in this build.
 pub fn builtin_func_enabled(name: &str) -> bool {
-    // func.c:3521 `#ifdef SQLITE_DEBUG`: fpdecode() (the other DEBUG-only functions, parseuri,
-    // oom, sqlite_filestat, sqlite_walstat, datedebug and json_parse, are not ported and are not in the table)
+    use sqliters_types::omit;
+    // func.c:3521 `#ifdef SQLITE_DEBUG`: fpdecode()
     if name.eq_ignore_ascii_case("fpdecode") {
         return sqliters_types::debug_enabled();
     }
@@ -34,7 +93,44 @@ pub fn builtin_func_enabled(name: &str) -> bool {
     if name.eq_ignore_ascii_case("sqlite_walstat") {
         return sqliters_types::walstat_enabled();
     }
-    sqliters_types::math_functions_enabled() || !MATH_FUNCTIONS.iter().any(|m| m.eq_ignore_ascii_case(name))
+    // SQLITE_OMIT_JSON (json.c)
+    if !omit::has_json()
+        && (name == "->" || JSON_FUNCTIONS.iter().any(|f| f.eq_ignore_ascii_case(name)))
+    {
+        return false;
+    }
+    // SQLITE_OMIT_DATETIME_FUNCS / SQLITE_OMIT_FLOATING_POINT (date.c)
+    if !omit::has_datetime_funcs() && DATETIME_FUNCTIONS.iter().any(|f| f.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    // SQLITE_OMIT_FLOATING_POINT (func.c)
+    if !omit::has_floating_point() && name.eq_ignore_ascii_case("round") {
+        return false;
+    }
+    // SQLITE_OMIT_WINDOWFUNC (window.c)
+    if !omit::has_window_func() && WINDOW_FUNCTIONS.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+        return false;
+    }
+    // SQLITE_OMIT_COMPILEOPTION_DIAGS (func.c)
+    if !omit::has_compileoption_diags()
+        && (name.eq_ignore_ascii_case("sqlite_compileoption_get")
+            || name.eq_ignore_ascii_case("sqlite_compileoption_used"))
+    {
+        return false;
+    }
+    // SQLITE_OMIT_LOAD_EXTENSION (loadext.c)
+    if !omit::has_load_extension() && name.eq_ignore_ascii_case("load_extension") {
+        return false;
+    }
+    // SQLITE_OMIT_RANDOMNESS (func.c)
+    if !omit::has_randomness()
+        && (name.eq_ignore_ascii_case("random") || name.eq_ignore_ascii_case("randomblob"))
+    {
+        return false;
+    }
+    sqliters_types::math_functions_enabled()
+        || !MATH_FUNCTIONS.iter().any(|m| m.eq_ignore_ascii_case(name))
 }
 
 /// Whether the function of `CONNECTION_FUNCS` called `name` is registered on every connection of

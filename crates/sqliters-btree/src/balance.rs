@@ -1658,7 +1658,8 @@ impl BtShared {
                 }
                 par_ncell
             };
-            let par_out = if kind.int_key_leaf
+            let par_out = if sqliters_types::omit::has_quickbalance()
+                && kind.int_key_leaf
                 && page_ovfl.n == 1
                 && usize::from(page_ovfl.idx[0]) == n_cell
                 && parent != 1

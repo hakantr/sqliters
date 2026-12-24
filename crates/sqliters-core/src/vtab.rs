@@ -471,11 +471,14 @@ impl VTabRegistry {
 
     /// The eponymous module that sqlite3LocateTable can register by name.
     pub(crate) fn lazy_module(name: &str) -> Option<(String, Arc<dyn VirtualTableModule>)> {
+        if !sqliters_types::omit::has_virtual_table() {
+            return None;
+        }
         let module: Arc<dyn VirtualTableModule> = match name.to_ascii_lowercase().as_str() {
-            "json_each" => Arc::new(JsonEachModule),
-            "json_tree" => Arc::new(JsonTreeModule),
-            "jsonb_each" => Arc::new(JsonbEachModule),
-            "jsonb_tree" => Arc::new(JsonbTreeModule),
+            "json_each" if sqliters_types::omit::has_json() => Arc::new(JsonEachModule),
+            "json_tree" if sqliters_types::omit::has_json() => Arc::new(JsonTreeModule),
+            "jsonb_each" if sqliters_types::omit::has_json() => Arc::new(JsonbEachModule),
+            "jsonb_tree" if sqliters_types::omit::has_json() => Arc::new(JsonbTreeModule),
             // build.c:452: sqlite3CarrayRegister() when "carray" is looked up as a table
             #[cfg(feature = "carray-code")]
             "carray" if sqliters_types::carray_enabled() => Arc::new(sqliters_ext::CarrayModule),

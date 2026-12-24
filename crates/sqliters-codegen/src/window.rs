@@ -607,6 +607,10 @@ pub fn sqlite3_window_alloc(
     p_end: ExprId,
     mut e_exclude: u8,
 ) -> WindowId {
+    if !sqliters_types::omit::has_window_func() {
+        p.error_msg("near \"OVER\": syntax error");
+        return WindowId::NULL;
+    }
     let mut b_implicit_frame = 0;
     if e_type == 0 {
         b_implicit_frame = 1;
