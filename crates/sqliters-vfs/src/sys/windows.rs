@@ -120,6 +120,8 @@ struct LargeInteger {
     quad_part: i64,
 }
 
+// SAFETY: Standard Win32 `kernel32.dll` system ABI declarations for file locking, mapping,
+// handle management, and volume queries; every call site validates handles and buffer pointers.
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLastError() -> u32;

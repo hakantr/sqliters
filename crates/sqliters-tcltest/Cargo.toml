@@ -91,6 +91,8 @@ wheretrace = ["sqliters-core/wheretrace", "sqliters-types/wheretrace"]
 iotrace = ["sqliters-core/iotrace", "sqliters-btree/iotrace", "sqliters-pager/iotrace", "sqliters-types/iotrace"]
 sqllog = ["sqliters-core/sqllog", "sqliters-types/sqllog"]
 api-armor = ["sqliters-core/api-armor", "sqliters-types/api-armor"]
+# SQLITE_ENABLE_SETLK_TIMEOUT=1 (off by default)
+setlk-timeout = ["sqliters-core/setlk-timeout", "sqliters-btree/setlk-timeout", "sqliters-pager/setlk-timeout", "sqliters-vfs/setlk-timeout", "sqliters-types/setlk-timeout"]
 
 [[bin]]
 name = "testfixture"

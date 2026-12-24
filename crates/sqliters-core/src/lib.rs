@@ -1757,8 +1757,8 @@ pub(crate) enum RunningExec {
         lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
     },
-    /// Diagnostic switch `SQLITERS_VDBE_EXEC`: the statement is suspended at a result row of
-    /// the port of C's virtual machine (`sqlite3_step` returned `SQLITE_ROW`).
+    /// The statement is suspended at a result row of C's virtual machine (`sqlite3_step`
+    /// returned `SQLITE_ROW`).
     Machine {
         vm: Box<sqliters_vdbe::vdbe::Vdbe>,
         no_lock: bool,
@@ -1783,9 +1783,9 @@ pub(crate) enum RunningExec {
         release_savepoint: Option<String>,
         last_busy: SqliteError,
     },
-    /// Diagnostic switch `SQLITERS_VDBE_EXEC`: a transaction-control statement the machine
-    /// runs stopped without halting (`SQLITE_BUSY` of `OP_Transaction` / `OP_AutoCommit` /
-    /// `OP_Savepoint`): the next `sqlite3_step` repeats the instruction.
+    /// A transaction-control statement stopped without halting (`SQLITE_BUSY` of
+    /// `OP_Transaction` / `OP_AutoCommit` / `OP_Savepoint`): the next `sqlite3_step` repeats
+    /// the instruction.
     MachineControl {
         vm: Box<sqliters_vdbe::vdbe::Vdbe>,
         last_busy: SqliteError,
@@ -1935,6 +1935,10 @@ pub(crate) struct ConnectionInner {
     pub(crate) load_ext_sql_enabled: bool,
     pub(crate) working_dir: Option<PathBuf>,
     pub(crate) busy_policy: BusyPolicy,
+    #[cfg(feature = "setlk-timeout")]
+    pub(crate) setlk_timeout: i32,
+    #[cfg(feature = "setlk-timeout")]
+    pub(crate) setlk_flags: i32,
     /// The read transactions a read program began itself (OP_Transaction:
     /// `sqlite3BtreeBeginTrans(pBt, 0)` on a database the statement's step had not begun one
     /// on); `vdbe_host::step` adds them to the statement's activity.
@@ -5626,6 +5630,10 @@ impl Connection {
             load_ext_sql_enabled: false,
             working_dir: None,
             busy_policy: BusyPolicy::default(),
+            #[cfg(feature = "setlk-timeout")]
+            setlk_timeout: 0,
+            #[cfg(feature = "setlk-timeout")]
+            setlk_flags: 0,
             machine_lazy_reads: Vec::new(),
             rollback_count: 0,
             deferred_fk_suspects: crate::txn::FkSuspects::default(),
@@ -7187,7 +7195,7 @@ impl Connection {
             rc = bt.snapshot_open(Some(*snapshot));
         }
         if rc.is_ok() {
-            rc = bt.begin_read();
+            rc = inner.busy_policy.retry_btree(bt, Btree::begin_read);
             let _ = bt.snapshot_open(None);
         }
         if b_unlock {
@@ -7213,7 +7221,7 @@ impl Connection {
         if bt.transaction_state() != TransactionState::Open {
             return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
         }
-        bt.begin_read()?;
+        inner.busy_policy.retry_btree(bt, Btree::begin_read)?;
         let rc = bt.snapshot_recover();
         let _ = bt.commit();
         rc
@@ -8981,23 +8989,6 @@ impl Connection {
         self.progress_handler(period_ops, handler)
     }
 
-    /// Returns the cumulative VM/interpreter progress-tick count on this connection.
-    pub fn progress_op_count(&self) -> Result<u64> {
-        let session = self.shared.enter()?;
-        let inner = session.inner();
-        inner.ensure_usable()?;
-        Ok(inner.progress.op_count())
-    }
-
-    /// Resets the cumulative VM/interpreter progress-tick counter to `0`.
-    pub fn reset_progress_op_count(&self) -> Result<()> {
-        let mut session = self.shared.enter()?;
-        let inner = session.inner_mut();
-        inner.ensure_usable()?;
-        inner.progress.reset_op_count();
-        Ok(())
-    }
-
     /// Runs a WAL checkpoint on `db_name` (`None` / `Some("")` for all schemas, `Some("main")`,
     /// or `Some("temp")`) with explicit [`WalCheckpointMode`] (`sqlite3_wal_checkpoint_v2` in
     /// `sqlite/src/main.c:2604-2703`).
@@ -9083,6 +9074,55 @@ impl Connection {
         } else {
             BusyPolicy::TimeoutMs(ms, Arc::clone(inner.db_set.disk_vfs()))
         };
+        #[cfg(feature = "setlk-timeout")]
+        {
+            let setlk_ms = ms.min(i32::MAX as u64) as i32;
+            inner.setlk_timeout = setlk_ms;
+            for slot in inner.db_set.slots_mut() {
+                if let Some(bt) = slot.btree.as_mut() {
+                    bt.set_setlk_timeout(setlk_ms);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Configures the `SQLITE_ENABLE_SETLK_TIMEOUT` blocking lock timeout and flags
+    /// (`sqlite3_setlk_timeout`, `main.c:1909-1934`).
+    ///
+    /// Passing `ms < -1` returns `ErrorCode::Range`. Passing `0` disables blocking locks;
+    /// passing `-1` requests indefinite blocking. `SQLITE_SETLK_BLOCK_ON_CONNECT` (`0x01`)
+    /// enables blocking `F_SETLKW` when acquiring the initial `SHARED` lock on database files.
+    pub fn setlk_timeout(&self, ms: i32, flags: i32) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        if ms < -1 {
+            return Err(SqliteError::new(
+                ErrorCode::Range,
+                ErrorCode::Range.as_str(),
+            ));
+        }
+        #[cfg(feature = "setlk-timeout")]
+        {
+            inner.setlk_timeout = ms;
+            inner.setlk_flags = flags;
+            let b_boc = i32::from((flags & sqliters_types::SQLITE_SETLK_BLOCK_ON_CONNECT) != 0);
+            for slot in inner.db_set.slots_mut() {
+                if let Some(bt) = slot.btree.as_mut() {
+                    bt.set_setlk_timeout(ms);
+                    if let Some(file) = bt.pager().backing_file() {
+                        let mut arg = b_boc;
+                        let _ = file.file_control_int(
+                            sqliters_types::SQLITE_FCNTL_BLOCK_ON_CONNECT,
+                            &mut arg,
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "setlk-timeout"))]
+        let _ = flags;
         Ok(())
     }
 
@@ -9097,6 +9137,15 @@ impl Connection {
             Some(cb) => BusyPolicy::Custom(cb),
             None => BusyPolicy::None,
         };
+        #[cfg(feature = "setlk-timeout")]
+        {
+            inner.setlk_timeout = 0;
+            for slot in inner.db_set.slots_mut() {
+                if let Some(bt) = slot.btree.as_mut() {
+                    bt.set_setlk_timeout(0);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -9823,8 +9872,7 @@ pub struct Statement {
     /// `Vdbe.haveEqpOps` (vdbeapi.c sqlite3_stmt_explain): the program was generated for EXPLAIN
     /// QUERY PLAN, so it holds the OP_Explain opcodes that mode 1 then lists as well.
     c_have_eqp_ops: bool,
-    /// Diagnostic switch `SQLITERS_VDBE_EXEC` only (see `vdbe_host.rs`): the program the port
-    /// of C's virtual machine runs for this statement instead of the core's executor.
+    /// The compiled VDBE bytecode program for this statement (see `vdbe_host.rs`).
     c_machine: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
     /// The `Vdbe` of the statement while it is not running: kept between executions
     /// (`sqlite3_reset` + `sqlite3_step` run the same `Vdbe` again, `sqlite3VdbeRewind`).
@@ -9834,8 +9882,7 @@ pub struct Statement {
     _program_mem_guard: sqliters_types::membudget::MemGuard,
     /// `Vdbe.aCounter` preserved across generated write executions (`VM_STEP`, `REPREPARE`, `SORT`, ...).
     write_vm_counters: [u32; 9],
-    /// Test oracle of the machine ([`Statement::set_c_program`]): the program C generated for
-    /// this INSERT / UPDATE / DELETE, run by the machine in place of the core's executor.
+    /// Compiled VDBE write/DDL/control program generated for this statement.
     c_machine_write: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
     /// SQLITE_SCHEMA retries of the machine's write program in this step
     /// (`sqlite3Step` -> `sqlite3Reprepare`, at most SQLITE_MAX_SCHEMA_RETRY).
@@ -10012,9 +10059,8 @@ fn write_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
     }
 }
 
-/// The statement object of a SELECT that C compiles and the core's prepare rejects
-/// (diagnostic switch `SQLITERS_VDBE_EXEC`): the machine runs C's program
-/// ([`Statement::c_machine_of`] fills in the program).
+/// Statement artifacts for a SELECT compiled by the C codegen port
+/// ([`Statement::c_machine_of`] fills in the VDBE program).
 fn read_artifacts(stmt: Option<Stmt>, column_names: Vec<String>) -> CompiledArtifacts {
     let mut max_param = 0usize;
     let mut named_params = HashMap::new();
@@ -11634,11 +11680,9 @@ impl Statement {
 
 
 
-    /// Diagnostic switch `SQLITERS_VDBE_EXEC`: an INSERT / UPDATE / DELETE is compiled by the
-    /// port of C's code generator before the core prepares it. C's program is returned (the
-    /// machine runs it); C's compile error is the error of the prepare; `None` leaves the
-    /// statement to the core (switch off, or something the generator / machine does not
-    /// support yet).
+    /// Compiles an INSERT / UPDATE / DELETE / DDL / control statement via the C codegen port.
+    /// Returns the compiled VDBE program, propagates any compile error, or returns `None` when
+    /// the statement uses another prepare path (e.g., PRAGMA / SELECT).
     fn c_write_of(
         inner: &mut ConnectionInner,
         stmt: Option<&Stmt>,
@@ -12118,8 +12162,7 @@ impl Statement {
             }
         }
 
-        // Diagnostic switch SQLITERS_VDBE_EXEC: C's compile result of an INSERT / UPDATE /
-        // DELETE / CREATE INDEX decides before the core's prepare (C's error is the error of the prepare).
+        // Compile INSERT / UPDATE / DELETE / DDL via the C codegen port (its error is the prepare error).
         let c_write = Self::c_write_of(inner, stmt_opt.as_ref(), &raw_sql, None, select_schema_use.as_ref());
         if cgen::take_c_temp_opened() && !inner.db_set.is_temp_open() {
             let enc = inner.effective_encoding();
@@ -12175,10 +12218,7 @@ impl Statement {
                 );
             }
         };
-        // Diagnostic switch SQLITERS_VDBE_EXEC: a SELECT the core's prepare rejects is
-        // decided by C's compile result, as an INSERT / UPDATE / DELETE is (c_write_of): C's
-        // error is the error of the prepare; a statement C compiles runs C's program on the
-        // machine. `err` stays when the generator leaves the statement to the core.
+        // Compile SELECT via the C codegen port; its compile error is the prepare error.
         let schema_free_fallback = std::cell::RefCell::new(None);
         let row_case_fallback = std::cell::RefCell::new(None);
         let refused_write = std::cell::RefCell::new(None);
@@ -14173,7 +14213,7 @@ impl Statement {
 
         match category {
             StmtCategory::Control if self.c_machine_write.is_some() => {
-                // Diagnostic switch SQLITERS_VDBE_EXEC: C's program on the machine
+                // Run the compiled VDBE control program.
                 let prog = Arc::clone(self.c_machine_write.as_ref().expect("checked"));
                 let mut vm = Box::new(sqliters_vdbe::vdbe::Vdbe::new(prog));
                 // Preserve the machine's handling of a caller-supplied Rust interrupt flag.
@@ -14600,10 +14640,7 @@ impl Statement {
 
                 let mut lease_cursors: Vec<(SchemaInstanceId, CursorId)> = Vec::new();
 
-                // Diagnostic switch SQLITERS_VDBE_EXEC: the statement runs on the port of C's
-                // virtual machine, one row per step.
-                // (the core's executor is gone: C's program runs, whatever sorter policy it
-                // was prepared for)
+                // Run the compiled VDBE program one row per step.
                 if !point_read && (self.c_machine.is_some() || mapped_program.is_some()) {
                     match self.machine_start(hid, shared, inner, lease_cursors, read_instances, mapped_program) {
                         MachineStart::Stepped(r) => return r,

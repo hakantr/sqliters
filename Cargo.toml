@@ -304,6 +304,8 @@ wheretrace = ["sqliters-core/wheretrace", "sqliters-types/wheretrace"]
 iotrace = ["sqliters-core/iotrace", "sqliters-btree/iotrace", "sqliters-pager/iotrace", "sqliters-types/iotrace"]
 sqllog = ["sqliters-core/sqllog", "sqliters-types/sqllog"]
 api-armor = ["sqliters-core/api-armor", "sqliters-types/api-armor"]
+# SQLITE_ENABLE_SETLK_TIMEOUT=1 (blocking advisory lock timeouts, off by default)
+setlk-timeout = ["sqliters-core/setlk-timeout"]
 
 [dependencies]
 sqliters-types = { path = "crates/sqliters-types", default-features = false }

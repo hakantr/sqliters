@@ -1610,3 +1610,38 @@ Koordinatör Tur 29 yönergesindeki **Görev 29A** (1554 dosyalık Tcl paketinde
   - `diff -u` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters` `PRAGMA compile_options`): **0 fark**.
 - **Tcl süitleri (varsayılan `tclsuite`):** `rtreefuzz001.test` **10/10 PASS (= C)**, `ctime.test` **90/90 PASS**, `memsubsys1.test` **23/23 PASS**, `pragma.test` **235/235 PASS** — **4/4 dosya 358/358 PASS**.
 - **Süreç & çalışma ağacı:** `ps` ile bu worktree'ye ait sahipsiz süreç **0**; yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli.
+
+# Tur 39 (Koordinatör Tur 30 — Faz U Öncesi Son Kapanış Paketi: `setlk-timeout` + `F1.12`–`F1.15` + `F5.5` + `F6.5`, 2026-12-24)
+
+Koordinatör Tur 30 yönergesindeki **Paket 30A** (`profile_probe.rs` Clippy düzeltmesi + `SQLITE_ENABLE_SETLK_TIMEOUT` / `setlk-timeout`), **Paket 30B** (`F1.12`–`F1.15` eski terim/API temizliği) ve **Paket 30C** (`F6.5` bellek güvenliği/sıfır bağımlılık denetim betiği + `F5.5` CLI doğrulaması) tamamlandı ve 3 mantıksal commit hâlinde doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `f301acef..6505d0d8`, baz `2d533242`):**
+
+1. `f301acef` — **Paket 30A (`profile_probe.rs` Clippy düzeltmesi + `SQLITE_ENABLE_SETLK_TIMEOUT` / `setlk-timeout`):**
+   - `crates/sqliters-core/src/bin/profile_probe.rs:4`: `//! + explicit` -> `//! and explicit` (`profile_probe`: **0 Clippy uyarısı**).
+   - Varsayılan kapalı `setlk-timeout` Cargo feature'ı tüm çalışma alanına (`Cargo.toml`, `sqliters-{types,vfs,pager,btree,core,cli,tcltest}`) ve `ctime.c` (`ENABLE_SETLK_TIMEOUT`) + `sqlite_options(setlk_timeout)` senkronizasyonuna eklendi; `tools/c-ref/check-profiles.sh` `full` profiline `setlk-timeout` + `-DSQLITE_ENABLE_SETLK_TIMEOUT=1` eklendi.
+   - `crates/sqliters-types`: `SQLITE_FCNTL_LOCK_TIMEOUT = 34`, `SQLITE_FCNTL_BLOCK_ON_CONNECT = 44`, `SQLITE_SETLK_BLOCK_ON_CONNECT = 0x01`.
+   - `crates/sqliters-vfs` (`sys/unix.rs`, `sys/macos.rs`, `lib.rs`, `shm/{mod,locks}.rs`): POSIX `F_SETLKW` (`set_posix_lock_blocking`), 1 ms tekrarlı `F_SETLK` zaman aşımı (`set_posix_lock_timeout` -> `SQLITE_BUSY_TIMEOUT`, `os_unix.c:1739-1781`), `UnixShmNode` yuva-başına mutex'ler (`slot_mutexes`, `os_unix.c:5380-5405`), `SQLITE_FCNTL_LOCK_TIMEOUT`/`BLOCK_ON_CONNECT` file-control desteği, `OwnedWriterTxnGuard` ön-okuma yazma kilidi (`acquire_owned_write_only`) ve `SQLITE_BUSY_TIMEOUT` erken çıkışı (`wal.c:2206, 3207`).
+   - `crates/sqliters-pager` (`wal.rs`, `lib.rs`) & `crates/sqliters-btree`: `wal_enable_blocking*`/`wal_disable_blocking`, `Wal::write_lock` (`wal.c:2158-2175`), `Pager::begin_write_internal` ön-okuma `WAL_WRITE_LOCK` (`btree.c:3714-3719`), `wal_try_begin_read` kurtarma/okuma-işareti kilitlemesi (`wal.c:3165-3323`), `checkpoint_lent` (`wal.c:4453-4540`) ve `snapshot` `WAL_CKPT_LOCK` (`wal.c:3505-3507`) bloklaması.
+   - `crates/sqliters-core` (`lib.rs`, `busy.rs`, `attach.rs`), `crates/sqliters-cli` (`dotcmd.rs`), `crates/sqliters-tcltest` (`harness.rs`): `Connection::setlk_timeout(ms, flags)` + `busy_timeout`/`busy_handler`/`ATTACH` yayılımı (`main.c:1844-1934`, `attach.c:270`), `BusyPolicy::retry_btree` `SQLITE_BUSY_TIMEOUT` kısa-devresi (`btree.c:3777-3789`), CLI `.filectrl lock_timeout`, Tcl `sqlite3_setlk_timeout ?-blockonconnect? DB MS` (`test1.c:6216-6250`) ve `HarnessVfsFile::file_control_int` `"LOCK_TIMEOUT"` yakalaması (`test_vfs.c:557`).
+   - **Doğrulama (`--features setlk-timeout,snapshot`):**
+     - `walsetlk.test`: **PASS (50/50)**
+     - `walsetlk2.test`: **PASS (21/21)**
+     - `walsetlk3.test`: **PASS (6/6)**
+     - `walsetlk_recover.test`: **PASS (5/5)**
+     - `walsetlk_snapshot.test`: **PASS (6/6)**
+     - `walroshm.test`: **PASS (21/21)**
+     - `walblock.test`: **SKIP** (upstream C'de satır 18'de `finish_test; return;`)
+   - **Doğrulama (varsayılan `tclsuite`):** `walsetlk` **50/50 PASS**, `walsetlk_recover` **5/5 PASS**, `walroshm` **12/12 PASS**, `walsetlk2`/`walsetlk3` **SKIP**; `tools/c-ref/check-profiles.sh` **4/4 profil PASS** (`bare`, `cli-ref`, `full` + `setlk-timeout`, `minimal`).
+2. `cf8921fc` — **Paket 30B (`F1.12`–`F1.15` Eski Terim/API Temizliği):**
+   - `Connection::progress_op_count` ve `Connection::reset_progress_op_count` (`crates/sqliters-core/src/lib.rs`) kaldırıldı; `tests/phase2_ast_runtime_subtype.rs` C karşılığı `Statement::stmt_status(4, false)` (`SQLITE_STMTSTATUS_VM_STEP`) + `progress_handler` sayacına geçirildi (`group46_connection_disjoint_borrows_custom_functions_collations_progress_and_interrupt` **PASS**).
+   - `SQLITERS_VDBE_EXEC`, `VdbeVm`, `set_c_program`, `relational interpreter` referanslı tüm eski yorumlar `crates/` ve `tests/` genelinde temizlendi (`grep` **0 eşleşme**).
+3. `6505d0d8` — **Paket 30C (`F6.5` Bellek Güvenliği Denetimi + `F5.5` CLI Doğrulaması):**
+   - `localtime` C FFI sınırı `crates/sqliters-vfs/src/lib.rs`'den `crates/sqliters-vfs/src/sys/localtime.rs`'e taşındı; `sys/{localtime,macos,unix,windows}.rs` içindeki tüm `unsafe` blok/impl/extern noktalarına `// SAFETY:` yorumu tamamlandı (**76/76**).
+   - `tools/c-ref/safety_audit.py` eklendi ve **exit 0 (PASS)** verdi: `12` Cargo manifest (**0** harici crate), `938` sys-dışı Rust dosyası (**0** `unsafe` veya `allow(unsafe_code)`), `5` `sys/` dosyası (**76/76** `// SAFETY:` tam).
+   - `F5.5` CLI doğrulaması: `PRAGMA compile_options` vs `sqlite3_ext` **0 fark**; **6/6 `*.clitest` PASS** (`fossildelta`, `fpdigits --unsafe-testing`, `safemode --safe < stdin`, `shell-parse -test-parse`, `shell-prompt`, `vacuum01 --unsafe-testing`); `shell1..shellB` **10/11 PASS**, `shell2` 45/47 (yalnız beklenen `shell2-4.4`/`4.5` `cli-ref` farkı; 0 regresyon).
+
+## 1. Çalışma Ağacı ve Süreç Durumu
+
+- **Süreç hijyeni:** `ps` ile `sqliters-wt` / `tclsuite` kaynaklı sahipsiz süreç **0**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; `git push` yapılmadı.

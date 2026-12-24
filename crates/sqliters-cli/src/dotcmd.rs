@@ -2109,10 +2109,15 @@ fn dot_cmd_filectrl(p: &mut ShellState) -> i32 {
             }
             "lock_timeout" | "chunk_size" => {
                 if n_arg == 3 {
-                    let x = crate::integer_value(&az[2]) as i32;
-                    // SQLITE_FCNTL_LOCK_TIMEOUT needs SQLITE_ENABLE_SETLK_TIMEOUT: SQLITE_NOTFOUND
+                    let mut x = crate::integer_value(&az[2]) as i32;
                     if A_CTRL[i].0 == "chunk_size" {
                         let _ = p.db().file_control_chunk_size(schema, x);
+                    } else {
+                        let _ = p.db().file_control_int(
+                            schema,
+                            sqliters::types::SQLITE_FCNTL_LOCK_TIMEOUT,
+                            &mut x,
+                        );
                     }
                     is_ok = 2;
                 }

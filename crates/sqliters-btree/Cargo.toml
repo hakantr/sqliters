@@ -20,6 +20,7 @@ batch-atomic-write = ["sqliters-pager/batch-atomic-write", "sqliters-vfs/batch-a
 filestat = ["sqliters-pager/filestat", "sqliters-vfs/filestat", "sqliters-types/filestat"]
 walstat = ["sqliters-pager/walstat", "sqliters-types/walstat"]
 iotrace = ["sqliters-pager/iotrace", "sqliters-types/iotrace"]
+setlk-timeout = ["sqliters-pager/setlk-timeout", "sqliters-vfs/setlk-timeout", "sqliters-types/setlk-timeout"]
 
 [lints]
 workspace = true

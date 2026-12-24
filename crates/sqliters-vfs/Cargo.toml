@@ -40,6 +40,8 @@ filestat = ["sqliters-types/filestat"]
 rbu-code = []
 # SQLITE_ENABLE_RBU (ext/rbu/sqlite3rbu.c RBU VFS shim, off by default)
 rbu = ["rbu-code", "sqliters-types/rbu"]
+# SQLITE_ENABLE_SETLK_TIMEOUT=1 (os_unix.c LOCK_TIMEOUT / BLOCK_ON_CONNECT, off by default)
+setlk-timeout = ["sqliters-types/setlk-timeout"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types", default-features = false }

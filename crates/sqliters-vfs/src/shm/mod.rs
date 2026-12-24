@@ -1139,6 +1139,21 @@ impl WalShm {
         Ok(OwnedInitWriteGuard::new(Arc::clone(shm)))
     }
 
+    /// Acquires an [`OwnedWriterTxnGuard`] holding `EXCLUSIVE WAL_WRITE_LOCK` from `Idle`
+    /// without yet holding a read-mark slot (`sqlite3WalWriteLock(pWal, 1)`, `wal.c:2158-2169`).
+    #[cfg(feature = "setlk-timeout")]
+    pub fn acquire_owned_write_only(
+        shm: &Arc<Self>,
+        exclusive_db_mode: bool,
+    ) -> Result<OwnedWriterTxnGuard> {
+        let epoch = shm.acquire_writer_from_idle_internal()?;
+        Ok(OwnedWriterTxnGuard::new_write_only(
+            Arc::clone(shm),
+            exclusive_db_mode,
+            epoch,
+        ))
+    }
+
     /// Claims `aReadMark[slot] = mark` (`slot` in `1..=4`) under a brief `EXCLUSIVE WAL_READ_LOCK(slot)`
     /// without acquiring `SHARED WAL_READ_LOCK(slot)` (`wal.c:3275-3286`).
     ///
@@ -1563,6 +1578,10 @@ impl WalShm {
                     .unlock_slot(conn_id, WAL_RECOVER_LOCK, ShmLockKind::Shared)?;
                 Ok(ReadonlyHeaderProbe::WriterActiveRetry)
             }
+            // wal.c:3207: only plain SQLITE_BUSY maps to SQLITE_BUSY_RECOVERY;
+            // SQLITE_BUSY_TIMEOUT propagates unchanged so btreeBeginTrans breaks without sleeping.
+            #[cfg(feature = "setlk-timeout")]
+            Err(e) if e.extended_code == extended::SQLITE_BUSY_TIMEOUT => Err(e),
             Err(e) if e.code == ErrorCode::Busy => Ok(ReadonlyHeaderProbe::BusyRecovery),
             Err(other) => Err(other),
         }
@@ -1874,6 +1893,11 @@ impl WalShm {
             match self.backend.lock_slot(conn_id, lock_idx, kind) {
                 Ok(()) => return Ok(()),
                 Err(err) if err.code == ErrorCode::Busy => {
+                    // walBusyLock (wal.c:2206): retry only on plain SQLITE_BUSY, not SQLITE_BUSY_TIMEOUT.
+                    #[cfg(feature = "setlk-timeout")]
+                    if err.extended_code == extended::SQLITE_BUSY_TIMEOUT {
+                        return Err(err);
+                    }
                     if !handler(n_retry) {
                         return Err(err);
                     }
@@ -1897,6 +1921,10 @@ impl WalShm {
             match self.lock_positive_readers_exclusive(conn_id) {
                 Ok(()) => break,
                 Err(err) if err.code == ErrorCode::Busy => {
+                    #[cfg(feature = "setlk-timeout")]
+                    if err.extended_code == extended::SQLITE_BUSY_TIMEOUT {
+                        return Err(err);
+                    }
                     let Some(handler) = busy_handler.as_mut() else { return Err(err) };
                     if !handler(n_retry) {
                         return Err(err);

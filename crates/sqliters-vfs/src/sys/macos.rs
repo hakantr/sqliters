@@ -14,6 +14,7 @@ pub(crate) const F_UNLCK: i16 = 2;
 pub(crate) const F_WRLCK: i16 = 3;
 pub(crate) const F_GETLK: i32 = 7;
 pub(crate) const F_SETLK: i32 = 8;
+pub(crate) const F_SETLKW: i32 = 9;
 pub(crate) const F_FULLFSYNC: i32 = 51;
 
 pub(crate) const EINTR: i32 = 4;
@@ -73,6 +74,8 @@ struct DarwinStatfs {
     f_reserved: [u32; 7],
 }
 
+// SAFETY: Standard Darwin libSystem C ABI declarations for `fcntl`, `fsync`, and `fstatfs`;
+// every call site in this module validates file descriptors and struct alignment/lifetimes.
 unsafe extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn fsync(fd: i32) -> i32;

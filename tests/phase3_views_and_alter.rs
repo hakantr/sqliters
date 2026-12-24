@@ -10,7 +10,7 @@
 //!    after re-`ATTACH` under a different alias), permanent-view immunity to `TEMP` table/view
 //!    shadowing (created before or after the view), local CTE scoping, and `TEMP` view cross-DB
 //!    and `temp -> main -> attached` resolution.
-//! 3. View compilation delegation (`Ok(None)` -> relational interpreter), prepare validation &
+//! 3. View compilation, prepare validation &
 //!    column metadata (`column_count`, `column_names`), `PrepareMode::V2` auto-reprepare vs
 //!    `PrepareMode::V1` `SQLITE_SCHEMA`, view expansion across joins, subqueries, CTEs, `CTAS`,
 //!    `INSERT ... SELECT`, `EXPLAIN QUERY PLAN`, `IN view_name` (scalar & row-value), circularity

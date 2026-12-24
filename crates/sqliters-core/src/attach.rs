@@ -193,6 +193,19 @@ pub(crate) fn attach_func(ctx: &mut ExecContext<'_>, z_file: &str, z_name: &str)
     if !parsed.is_private_temp && ctx.inner.default_locking_mode == LockingMode::Exclusive {
         let _ = new_bt.set_locking_mode(LockingMode::Exclusive);
     }
+    #[cfg(feature = "setlk-timeout")]
+    {
+        new_bt.set_setlk_timeout(ctx.inner.setlk_timeout);
+        if (ctx.inner.setlk_flags & sqliters_types::SQLITE_SETLK_BLOCK_ON_CONNECT) != 0
+            && let Some(file) = new_bt.pager().backing_file()
+        {
+            let mut val = 1i32;
+            let _ = file.file_control_int(
+                sqliters_types::SQLITE_FCNTL_BLOCK_ON_CONNECT,
+                &mut val,
+            );
+        }
+    }
 
     // attach.c:213-220: the slot is bound first; the schema is read afterwards by `sqlite3Init()`
     // (attach.c:271), which `Host::attach` runs as a program of its own (prepare.c:392).

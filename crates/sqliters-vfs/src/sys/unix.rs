@@ -244,6 +244,8 @@ mod platform {
     pub(crate) const F_UNLCK: i16 = 2;
     pub(crate) const F_GETLK: i32 = 5;
     pub(crate) const F_SETLK: i32 = 6;
+    #[cfg(feature = "setlk-timeout")]
+    pub(crate) const F_SETLKW: i32 = 7;
 
     pub(crate) const EINTR: i32 = 4;
     pub(crate) const ENOSPC: i32 = 28;
@@ -284,6 +286,8 @@ use platform::{
     EINTR, ENOSPC, F_GETLK, F_SETLK, MAP_SHARED, PROT_READ, PROT_WRITE, PosixFlock,
     SC_PAGESIZE,
 };
+#[cfg(feature = "setlk-timeout")]
+use platform::F_SETLKW;
 pub(crate) use platform::{F_RDLCK, F_UNLCK, F_WRLCK};
 
 const MAP_FAILED_ADDR: usize = usize::MAX;
@@ -299,6 +303,9 @@ struct ProcessIoVec {
     len: usize,
 }
 
+// SAFETY: Standard POSIX/Linux libc C ABI declarations for file locking, ftruncate, fsync,
+// mmap/munmap, sysconf, fstatfs, access, and process_vm_readv; every call site validates
+// descriptors, pointer alignment, and buffer bounds.
 unsafe extern "C" {
     #[cfg(target_os = "linux")]
     fn getpid() -> i32;
@@ -438,6 +445,80 @@ pub(crate) fn set_posix_lock(
             Some(1) => SqliteError::new(ErrorCode::Perm, "access permission denied"),
             _ => SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()),
         });
+    }
+}
+
+/// Applies a blocking POSIX advisory byte-range lock (`F_SETLKW`, `os_unix.c:1829`) on `fd`,
+/// used when `SQLITE_SETLK_BLOCK_ON_CONNECT` (`bBlockOnConnect`) is active for a SHARED lock.
+#[cfg(feature = "setlk-timeout")]
+pub(crate) fn set_posix_lock_blocking(
+    fd: RawFd,
+    l_type: i16,
+    l_start: i64,
+    l_len: i64,
+    fallback_ioerr: i32,
+) -> Result<()> {
+    if l_start < 0 || l_len < 0 {
+        return Err(SqliteError::misuse("negative POSIX lock offset or length"));
+    }
+    loop {
+        let mut fl = PosixFlock::new(l_type, SEEK_SET, l_start, l_len);
+        let injected = syscall::fails(Sys::Fcntl);
+        // SAFETY: `fl` is a stack-owned, fully initialized, naturally aligned `#[repr(C)]`
+        // `PosixFlock` valid for read/write for the duration of this `fcntl(F_SETLKW)` call;
+        // `fd` is an open file descriptor kept alive by the caller; `F_SETLKW` blocks until
+        // the advisory lock is acquired or interrupted by a signal (`EINTR` is retried).
+        let rc = if injected.is_some() {
+            -1
+        } else {
+            unsafe { fcntl(fd, F_SETLKW, &mut fl as *mut PosixFlock) }
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = injected.map_or_else(std::io::Error::last_os_error, std::io::Error::from_raw_os_error);
+        if err.raw_os_error() == Some(EINTR) {
+            continue;
+        }
+        return Err(match err.raw_os_error() {
+            Some(13 | 11 | 110 | 16 | 37) => SqliteError::new(ErrorCode::Busy, "database is locked"),
+            Some(1) => SqliteError::new(ErrorCode::Perm, "access permission denied"),
+            _ => SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()),
+        });
+    }
+}
+
+/// `osSetPosixAdvisoryLock()` (`os_unix.c:1739-1781`, `SQLITE_ENABLE_SETLK_TIMEOUT=1`):
+/// when `timeout_ms == 0`, performs a single non-blocking `F_SETLK` returning `SQLITE_BUSY`;
+/// when `timeout_ms > 0`, retries `F_SETLK` once per millisecond up to `timeout_ms` ms and
+/// returns `SQLITE_BUSY_TIMEOUT` (`os_unix.c:4774`) if the lock still cannot be acquired.
+#[cfg(feature = "setlk-timeout")]
+pub(crate) fn set_posix_lock_timeout(
+    fd: RawFd,
+    l_type: i16,
+    l_start: i64,
+    l_len: i64,
+    timeout_ms: u32,
+    fallback_ioerr: i32,
+) -> Result<()> {
+    if timeout_ms == 0 || l_type == F_UNLCK {
+        return set_posix_lock(fd, l_type, l_start, l_len, fallback_ioerr);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+    loop {
+        match set_posix_lock(fd, l_type, l_start, l_len, fallback_ioerr) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.code == ErrorCode::Busy => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(SqliteError::with_extended(
+                        extended::SQLITE_BUSY_TIMEOUT,
+                        "database is locked",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -1622,6 +1703,8 @@ struct PollFd {
     revents: i16,
 }
 
+// SAFETY: Standard POSIX/Linux libc C ABI declarations for `signal`, `poll`, `read`, and
+// `inotify_*` used by `sqlite3_rsync`; every call site validates descriptors and buffer lengths.
 unsafe extern "C" {
     fn signal(sig: std::ffi::c_int, handler: usize) -> usize;
     fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: std::ffi::c_int) -> std::ffi::c_int;

@@ -753,6 +753,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_backup", "sqlite3_backup"),
     ("sqlite3demo_superlock", "sqlite3demo_superlock"),
     ("sqlite3_busy_timeout", "sqlite3_busy_timeout"),
+    ("sqlite3_setlk_timeout", "sqlite3_setlk_timeout"),
     ("sqlite3_rekey", "noop_zero"),
     ("sqlite3_key", "noop_zero"),
     ("optimization_control", "optimization_control"),
@@ -878,7 +879,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("schema_version", true),
     ("secure_delete", false),
     ("session", true),
-    ("setlk_timeout", false),
+    ("setlk_timeout", cfg!(feature = "setlk-timeout")),
     ("shared_cache", true),
     ("snapshot", cfg!(feature = "snapshot")),
     ("sqllog", cfg!(feature = "sqllog")),
@@ -953,6 +954,7 @@ fn sync_capability_from_ctime(cap: &str, fallback: bool) -> bool {
         "session" => used(b"ENABLE_SESSION"),
         "snapshot" => used(b"ENABLE_SNAPSHOT"),
         "sqllog" => used(b"ENABLE_SQLLOG"),
+        "setlk_timeout" => used(b"ENABLE_SETLK_TIMEOUT"),
         "stat4" => used(b"ENABLE_STAT4"),
         "stmtvtab" => used(b"ENABLE_STMTVTAB"),
         "unknown_sql_function" => used(b"ENABLE_UNKNOWN_SQL_FUNCTION"),
@@ -1739,6 +1741,29 @@ impl VfsFile for HarnessVfsFile {
 
     fn has_moved(&self) -> sqliters_types::Result<bool> {
         self.inner.has_moved()
+    }
+
+    fn file_control_int(&self, op: i32, arg: &mut i32) -> Option<sqliters_types::Result<()>> {
+        if let Some(script) = &self.script {
+            let label = match op {
+                sqliters_types::SQLITE_FCNTL_LOCK_TIMEOUT => Some("LOCK_TIMEOUT"),
+                _ => None,
+            };
+            if let Some(label) = label {
+                let name = self
+                    .pragma_path
+                    .as_deref()
+                    .map(Path::to_string_lossy)
+                    .unwrap_or_default();
+                match TestVfsEvent::FileControl.call(script, &[&name, label]) {
+                    Ok(Some(text)) if text == "SQLITE_OMIT" => return Some(Ok(())),
+                    Ok(_) => {}
+                    Err(e) if e.code == ErrorCode::NotFound => return None,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+        self.inner.file_control_int(op, arg)
     }
 
     fn lock_readonly_wal_exclusive(&self, shm: &sqliters_vfs::shm::WalShm) -> Option<sqliters_types::Result<()>> {
@@ -6021,6 +6046,7 @@ fn dispatch_host_builtin(
             cmd_delete_collation(host, invoked_name, args)
         }
         "sqlite3_busy_timeout" => cmd_busy_timeout(host, invoked_name, args),
+        "sqlite3_setlk_timeout" => cmd_setlk_timeout(host, invoked_name, args),
         "load_static_extension" => cmd_load_static_extension(host, invoked_name, args),
         "sqlite3_load_extension" => cmd_sqlite3_load_extension(host, invoked_name, args),
         "register_dbstat_vtab" => cmd_register_dbstat_vtab(host, invoked_name, args),
@@ -15706,6 +15732,47 @@ fn cmd_busy_timeout(host: &SharedHost, invoked_name: &str, args: &[String]) -> T
     let timeout_ms = if ms <= 0 { 0u64 } else { ms as u64 };
     let _ = conn.busy_timeout(timeout_ms);
     Ok("0".to_string())
+}
+
+/// `test_setlk_timeout` (`test1.c:6216-6250`):
+/// `sqlite3_setlk_timeout ?-blockonconnect? DB MS`
+fn cmd_setlk_timeout(host: &SharedHost, invoked_name: &str, args: &[String]) -> TclResult<String> {
+    let mut b_block_on_connect = 0usize;
+    if args.len() == 3 {
+        let z_arg = args[0].as_str();
+        if (2..=15).contains(&z_arg.len()) && "-blockonconnect".starts_with(z_arg) {
+            b_block_on_connect = 1;
+        }
+    }
+    if args.len() != 2 + b_block_on_connect {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{invoked_name} ?-blockonconnect? DB MS\""
+        )));
+    }
+    let db_arg = &args[args.len() - 2];
+    let ms_arg = &args[args.len() - 1];
+    let conn = {
+        let h = host.borrow();
+        let Some(id) = h.resolve_db_id(db_arg) else {
+            return Err(TclControl::Error(format!("not a database: {db_arg}")));
+        };
+        let Some(DbSlot::Present(db)) = h.dbs.get(&id) else {
+            return Err(TclControl::Error(format!("not a database: {db_arg}")));
+        };
+        Arc::clone(&db.conn)
+    };
+    let ms = parse_tcl_int(ms_arg.trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{ms_arg}\"")))?;
+    let flags = if b_block_on_connect != 0 {
+        sqliters_types::SQLITE_SETLK_BLOCK_ON_CONNECT
+    } else {
+        0
+    };
+    let rc = match conn.setlk_timeout(ms as i32, flags) {
+        Ok(()) => 0,
+        Err(e) => e.extended_code,
+    };
+    Ok(sqlite_err_name(rc).to_owned())
 }
 
 /// test1.c test_get_table_printf over sqlite3_get_table: "rc nRow nCol header... values..."

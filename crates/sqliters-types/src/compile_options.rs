@@ -599,6 +599,7 @@ pub fn compile_options() -> Vec<&'static str> {
         ("ENABLE_OVERSIZE_CELL_CHECK", cfg!(feature = "oversize-cell-check")),
         ("ENABLE_QPSG", cfg!(feature = "qpsg")),
         ("ENABLE_SANDBOX_FUNCTION", cfg!(feature = "sandbox-function")),
+        ("ENABLE_SETLK_TIMEOUT", cfg!(feature = "setlk-timeout")),
         ("ENABLE_SORTER_MMAP", cfg!(feature = "sorter-mmap")),
         ("ENABLE_SORTER_REFERENCES", cfg!(feature = "sorter-references")),
         ("ENABLE_SQLLOG", cfg!(feature = "sqllog")),
@@ -729,6 +730,15 @@ pub fn sqlite_compileoption_used(name: &[u8]) -> bool {
             })
     })
 }
+
+/// `SQLITE_FCNTL_LOCK_TIMEOUT` (`sqlite.h.in:1276`).
+pub const SQLITE_FCNTL_LOCK_TIMEOUT: i32 = 34;
+
+/// `SQLITE_FCNTL_BLOCK_ON_CONNECT` (`sqlite.h.in:1286`).
+pub const SQLITE_FCNTL_BLOCK_ON_CONNECT: i32 = 44;
+
+/// `SQLITE_SETLK_BLOCK_ON_CONNECT` (`sqlite.h.in:3159`).
+pub const SQLITE_SETLK_BLOCK_ON_CONNECT: i32 = 0x01;
 
 /// Compile-time gates for all 61 default-ON `SQLITE_OMIT_*` features (`docs/OZELLIKLER.md` §3).
 /// Each function returns `true` when the feature is compiled in (`!SQLITE_OMIT_*`).

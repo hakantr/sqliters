@@ -1053,7 +1053,7 @@ impl OwnedInitWriteGuard {
     pub fn begin_recovery(&mut self) -> Result<InitRecoveryGuard<'_>> {
         let _ = self.shm.enter_recovery_from_writer_internal(None)?;
         Ok(InitRecoveryGuard {
-            init: self,
+            shm: &self.shm,
             active: true,
         })
     }
@@ -1069,19 +1069,19 @@ impl OwnedInitWriteGuard {
     }
 }
 
-/// RAII sub-guard for `walIndexRecover` invoked from [`OwnedInitWriteGuard`], owning ONLY
-/// `WAL_CKPT_LOCK` and `WAL_RECOVER_LOCK` while the parent [`OwnedInitWriteGuard`] retains
-/// `WAL_WRITE_LOCK`.
+/// RAII sub-guard for `walIndexRecover` invoked from [`OwnedInitWriteGuard`] or
+/// [`OwnedWriterTxnGuard`], owning ONLY `WAL_CKPT_LOCK` and `WAL_RECOVER_LOCK` while the
+/// parent guard retains `WAL_WRITE_LOCK`.
 #[derive(Debug)]
 pub struct InitRecoveryGuard<'g> {
-    init: &'g mut OwnedInitWriteGuard,
+    shm: &'g WalShm,
     active: bool,
 }
 
 impl InitRecoveryGuard<'_> {
     /// Maps `region` (`extend = true`) and zeroes its `aPgno` + `aHash` payload prior to scanning.
     pub fn reset_region_for_recovery(&mut self, region: u32) -> Result<()> {
-        self.init.shm.reset_region_for_recovery_internal(region)
+        self.shm.reset_region_for_recovery_internal(region)
     }
 
     /// Appends `(frame_no -> pgno)` into the WAL-index hash table during recovery.
@@ -1091,14 +1091,13 @@ impl InitRecoveryGuard<'_> {
         pgno: u32,
         committed_mx_frame: u32,
     ) -> Result<()> {
-        self.init
-            .shm
+        self.shm
             .record_frame_internal(frame_no, pgno, committed_mx_frame)
     }
 
     /// Truncates hash entries strictly above `max_frame`.
     pub fn truncate_frames_above(&mut self, max_frame: u32) -> Result<()> {
-        self.init.shm.truncate_frames_above_internal(max_frame)
+        self.shm.truncate_frames_above_internal(max_frame)
     }
 
     /// Publishes the recovered header and updates `WalCkptInfo` + nonblocking `aReadMark[1..=4]`.
@@ -1106,20 +1105,18 @@ impl InitRecoveryGuard<'_> {
         &mut self,
         header: &WalIndexHeaderData,
     ) -> Result<(WalIndexHeaderData, [bool; WAL_NREADER])> {
-        self.init
-            .shm
+        self.shm
             .finish_recovery_header_and_marks_internal(header)
     }
 
     /// Releases `WAL_RECOVER_LOCK` and `WAL_CKPT_LOCK` in reverse order, leaving `WAL_WRITE_LOCK`
-    /// owned by the parent [`OwnedInitWriteGuard`].
+    /// owned by the parent writer guard.
     pub fn finish(mut self) -> Result<()> {
         if !self.active {
             return Ok(());
         }
         self.active = false;
-        self.init
-            .shm
+        self.shm
             .exit_recovery_to_writer_internal(None)
             .map(|_| ())
     }
@@ -1129,7 +1126,7 @@ impl Drop for InitRecoveryGuard<'_> {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            let _ = self.init.shm.exit_recovery_to_writer_internal(None);
+            let _ = self.shm.exit_recovery_to_writer_internal(None);
         }
     }
 }
@@ -1350,6 +1347,62 @@ pub struct OwnedWriterTxnGuard {
 }
 
 impl OwnedWriterTxnGuard {
+    #[cfg(feature = "setlk-timeout")]
+    pub(crate) fn new_write_only(
+        shm: Arc<WalShm>,
+        exclusive_db_mode: bool,
+        epoch_at_entry: u64,
+    ) -> Self {
+        Self {
+            shm,
+            os_reader_slot: None,
+            logical_slot: None,
+            exclusive_db_mode,
+            db_exclusive_writer: false,
+            epoch_at_entry,
+            active: true,
+        }
+    }
+
+    /// Maps region 0 (`extend = true`) and attempts to read `(WalIndexHdr, WalCkptInfo)`
+    /// while holding `EXCLUSIVE WAL_WRITE_LOCK` (`walIndexReadHdr`, `wal.c:2808-2818`).
+    #[cfg(feature = "setlk-timeout")]
+    pub fn extend_and_try_read_header(
+        &self,
+    ) -> Result<Option<(WalIndexHeaderData, WalCkptInfoSnapshot)>> {
+        let _ = self.shm.ensure_region_writable_internal(0)?;
+        self.shm.try_read_header_and_ckpt_info_internal()
+    }
+
+    /// Enters `walIndexRecover` (`WAL_CKPT_LOCK` + `WAL_RECOVER_LOCK`) while keeping
+    /// `WAL_WRITE_LOCK` held (`wal.c:2825`).
+    #[cfg(feature = "setlk-timeout")]
+    pub fn begin_recovery(&mut self) -> Result<InitRecoveryGuard<'_>> {
+        let _ = self.shm.enter_recovery_from_writer_internal(None)?;
+        Ok(InitRecoveryGuard {
+            shm: &self.shm,
+            active: true,
+        })
+    }
+
+    /// Acquires `SHARED WAL_READ_LOCK(0)` while keeping `EXCLUSIVE WAL_WRITE_LOCK` held
+    /// (`walTryBeginRead` after pre-read `sqlite3WalWriteLock(pWal, 1)`, `wal.c:3234`).
+    #[cfg(feature = "setlk-timeout")]
+    pub fn acquire_read_slot_zero_under_write(&mut self) -> Result<()> {
+        if self.logical_slot.is_some() {
+            return Err(SqliteError::misuse(
+                "writer already holds a reader slot; release before acquiring READ(0)",
+            ));
+        }
+        self.shm
+            .acquire_reader_under_write_internal(0, None, !self.exclusive_db_mode)?;
+        self.logical_slot = Some(0);
+        if !self.exclusive_db_mode {
+            self.os_reader_slot = Some(0);
+        }
+        Ok(())
+    }
+
     #[inline]
     pub const fn reader_slot(&self) -> Option<u8> {
         self.logical_slot
