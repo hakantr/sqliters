@@ -618,6 +618,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_uri", "sqlite3_config_uri"),
     ("sqlite3_config_pmasz", "sqlite3_config_pmasz"),
     ("sqlite3_config_cis", "sqlite3_config_cis"),
+    #[cfg(feature = "sqllog")]
+    ("sqlite3_config_sqllog", "sqlite3_config_sqllog"),
     ("sqlite3_intck", "sqlite3_intck"),
     ("sqlite3_expert_new", "sqlite3_expert_new"),
     ("sqlite3session", "session_cmd"),
@@ -879,7 +881,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("setlk_timeout", false),
     ("shared_cache", true),
     ("snapshot", cfg!(feature = "snapshot")),
-    ("sqllog", false),
+    ("sqllog", cfg!(feature = "sqllog")),
     ("stat4", cfg!(feature = "stat4")),
     // C: 1. ext/misc/stmt.c, not yet ported
     ("stmtvtab", true),
@@ -4219,22 +4221,37 @@ fn dispatch_host_builtin(
                 ))),
             }
         }
+        #[cfg(feature = "sqllog")]
+        "sqlite3_config_sqllog" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"sqlite3_config_sqllog\"".to_owned(),
+                ));
+            }
+            sync_sqllog_from_tcl_env(interp);
+            Ok(String::new())
+        }
         "sqlite3_initialize" | "sqlite3_shutdown" => {
             if !args.is_empty() {
                 return Err(TclControl::Error(format!(
                     "wrong # args: should be \"{invoked_name}\""
                 )));
             }
-            let mut h = host.borrow_mut();
             if invoked_name == "sqlite3_shutdown" {
+                let mut h = host.borrow_mut();
                 // sqlite3_shutdown(): each initialized subsystem is shut down (wrMemShutdown,
                 // wrMutexEnd, wrPCacheShutdown clear their flag)
                 h.sqlite_initialized = false;
                 h.init_wrap.mutex_init = false;
                 h.init_wrap.mem_init = false;
                 h.init_wrap.pcache_init = false;
+                #[cfg(feature = "sqllog")]
+                sqliters_core::sqllog::disable();
                 return Ok("SQLITE_OK".to_owned());
             }
+            #[cfg(feature = "sqllog")]
+            sync_sqllog_from_tcl_env(interp);
+            let mut h = host.borrow_mut();
             if h.sqlite_initialized {
                 return Ok("SQLITE_OK".to_owned());
             }
@@ -5988,6 +6005,23 @@ fn dispatch_host_builtin(
                     .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
                 return Ok(String::new());
             }
+            if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_TRACEFLAGS") {
+                // test1.c: sqlite3_test_control SQLITE_TESTCTRL_TRACEFLAGS KIND VALUE
+                let kind = args
+                    .get(1)
+                    .and_then(|v| parse_tcl_int(v.trim()))
+                    .unwrap_or(0);
+                let val = args
+                    .get(2)
+                    .and_then(|v| parse_tcl_int(v.trim()))
+                    .map_or(u32::MAX, |n| n as u32);
+                let prev = match kind {
+                    1 => sqliters_types::set_tree_trace(val),
+                    3 => sqliters_types::set_where_trace(val),
+                    _ => 0,
+                };
+                return Ok(prev.to_string());
+            }
             if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_FP_DIGITS") {
                 // test1.c:8205: "sqlite3_test_control SQLITE_TESTCTRL_FP_DIGITS DB ?NDIGIT?"
                 if args.len() < 2 || args.len() > 3 {
@@ -6711,9 +6745,36 @@ fn set_tester_eval_cache(host: &SharedHost, cmd_name: &str) {
     }
 }
 
+#[cfg(feature = "sqllog")]
+fn sync_sqllog_from_tcl_env(interp: &TclInterp) {
+    let dir = interp.get_var("::env(SQLITE_SQLLOG_DIR)").ok().filter(|s| !s.is_empty());
+    let reuse = interp
+        .get_var("::env(SQLITE_SQLLOG_REUSE_FILES)")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .is_none_or(|v| v != 0);
+    let conditional = interp.get_var("::env(SQLITE_SQLLOG_CONDITIONAL)").is_ok();
+    sqliters_core::sqllog::init_from_config(dir, reuse, conditional);
+}
+
 fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
     if args.is_empty() {
         return Err(TclControl::Error("wrong # args to sqlite3".to_string()));
+    }
+    #[cfg(feature = "sqllog")]
+    {
+        let need_init = {
+            let mut h = host.borrow_mut();
+            if !h.sqlite_initialized {
+                h.sqlite_initialized = true;
+                true
+            } else {
+                false
+            }
+        };
+        if need_init {
+            sync_sqllog_from_tcl_env(interp);
+        }
     }
     if args[0] == "-version" {
         return Ok(sqliters_types::SQLITE_VERSION.to_string());
@@ -11362,6 +11423,19 @@ fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
         };
         return Ok(i32::from(conn.db_config_enable_load_extension(set)).to_string());
     }
+    if opt == "VDBE_TRACE" {
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+        let set = match args.get(2) {
+            Some(v) => {
+                let v = parse_tcl_int(v.trim()).ok_or_else(|| {
+                    TclControl::Error(format!("expected integer but got \"{v}\""))
+                })?;
+                (v >= 0).then_some(v > 0)
+            }
+            None => None,
+        };
+        return Ok(i32::from(conn.db_config_vdbe_trace(set)).to_string());
+    }
     if opt == "LEGACY_FILE_FORMAT" {
         let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
         let set = match args.get(2) {
@@ -15727,6 +15801,7 @@ fn cmd_load_static_extension(
             "diskused" => sqliters_core::misc_ext::diskused::register_diskused(&conn),
             "zipfile" => sqliters_core::misc_ext::zipfile::register_zipfile(&conn),
             "sqlar" => sqliters_core::misc_ext::sqlar::register_sqlar(&conn),
+            "fossildelta" => sqliters_core::misc_ext::fossildelta::register(&conn),
             #[cfg(feature = "vec1")]
             "vec1" | "vec1testscalar" => sqliters_core::vec1::register_vec1(&conn),
             "vtablog" => conn.register_module(Arc::new(crate::vtab_helpers::VtabLogModule)),

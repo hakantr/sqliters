@@ -18,6 +18,7 @@ atomic-write = ["sqliters-pager/atomic-write", "sqliters-types/atomic-write"]
 batch-atomic-write = ["sqliters-pager/batch-atomic-write", "sqliters-vfs/batch-atomic-write", "sqliters-types/batch-atomic-write"]
 filestat = ["sqliters-pager/filestat", "sqliters-vfs/filestat", "sqliters-types/filestat"]
 walstat = ["sqliters-pager/walstat", "sqliters-types/walstat"]
+iotrace = ["sqliters-pager/iotrace", "sqliters-types/iotrace"]
 
 [lints]
 workspace = true

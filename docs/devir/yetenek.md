@@ -1525,3 +1525,50 @@ Koordinatör Tur 27 yönergesindeki `F4.10` (`sqlite/ext/vec1/vec1.c`, 13.333 sa
   - `nice -n 19 cargo build -j 4 -p sqliters-cli -p sqliters-tcltest --bins`: **0 hata, 0 uyarı**.
   - Varsayılan `tclsuite`: `memsubsys1` **23/23**, `ctime` **90/90**, `types3` **18/18**, `malloc4` **28/28** — **%100 PASS**.
 - **Süreç & çalışma ağacı:** `ps` ile bu worktree'ye ait sahipsiz süreç **0**; `/tmp/v1*` temiz; yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli.
+
+
+---
+
+# Tur 37 (Koordinatör Tur 28 — `memstatvtab` + `ext-fossildelta`, `F4.9`/`F2.6` Tanı & İzleme Özellikleri, `F2.5` + `C-46` CLI/FP Eşliği, 2026-12-24)
+
+Koordinatör Tur 28 yönergesindeki **Görev 28A** (`memstatvtab` + `ext-fossildelta`), **Görev 28B** (`debug` `vdbe_trace`/`parser_trace`/`SQLITE_DBCONFIG_VDBE_TRACE`, `treetrace`/`treeview.c`, `wheretrace`, `iotrace`, `sqllog`/`test_sqllog.c`, `api-armor` + `F2.3` trunk `ef1ce9f`) ve **Görev 28C** (`C-46` `fp_digits`/`SQLITE_DBCONFIG_FP_DIGITS`/`dualrep()` + CLI `.selftest` & `.open --deserialize`) tamamlandı ve 4 mantıksal commit hâlinde doğrulandı (`#![forbid(unsafe_code)]`, yalnız `std`, varsayılan `PRAGMA compile_options` **0 fark**).
+
+**Bu turdaki commit'ler (`yetenek`, `ee1e1a08..02b9fcbf`, baz `b5b5eaa7`):**
+
+1. `ee1e1a08` — **Görev 28A (`memstatvtab` + `ext-fossildelta`):**
+   - `crates/sqliters-core/src/memstat_vtab.rs` (`sqlite/ext/misc/memstat.c:1-435`): varsayılan kapalı `memstatvtab` Cargo feature'ı (`ENABLE_MEMSTATVTAB` yalnız feature açıkken), ad-verimsiz (`eponymous`) `sqlite_memstat` ve `memstat` sanal tabloları (20 satır, birebir `1000..20000` rowid ve NULL bit maskeleri), `VTabHostContext::db_status64` + `ConnectionInner::db_status64_in_inner`.
+   - `crates/sqliters-core/src/misc_ext/fossildelta.rs` (`sqlite/ext/misc/fossildelta.c:1-1176`): `ext-fossildelta` feature'ı (CLI'de etkin), `delta_create`, `delta_apply`, `delta_output_size` skaler işlevleri ve `delta_parse` ad-verimsiz sanal tablosu (bug `6697a7a0eb` ERROR satırı + R+ `membudget::charge` ile `hard_heap_limit` OOM uyumu).
+   - `crates/sqliters-cli/src/dotcmd.rs`, `crates/sqliters-core/src/lib.rs`, `crates/sqliters-tcltest/src/harness.rs`: CLI `.load FILE ?ENTRYPOINT?` nokta komutu + statik `fossildelta`/`memstat` yükleme.
+   - **Doğrulama:** `sqlite/test/fossildelta.clitest` **13/13 PASS (0 hata)**; birim testler `memstat_vtab::tests::sqlite_memstat_reports_20_rows_and_null_masks` ve `misc_ext::fossildelta::tests::fossildelta_roundtrip_and_copy_ops` **2/2 PASS**.
+2. `e0551acf` — **Görev 28B-1 (`debug` VDBE/Parser izi + `treetrace`/`treeview.c` + `wheretrace`):**
+   - Varsayılan kapalı `debug`, `treetrace` (`ENABLE_TREETRACE`) ve `wheretrace` (`ENABLE_WHERETRACE`) Cargo feature'ları tüm workspace boyunca bağlandı.
+   - `crates/sqliters-codegen/src/pragma_table.rs`: `PRAGMA vdbe_trace` ve `PRAGMA parser_trace` artık `any(feature = "test-diagnostics", feature = "debug")` altında etkin.
+   - `crates/sqliters-vdbe/src/vdbe.rs` (`vdbe.c:2182` `VDBE Trace:`), `crates/sqliters-core/src/{cgen.rs,lib.rs}` (`Parser:` izi, `Connection::db_config_vdbe_trace` / `SQLITE_DBCONFIG_VDBE_TRACE`).
+   - `crates/sqliters-codegen/src/treeview.rs` (`sqlite/src/treeview.c` tam portu: `TreeView`, `Select`/`Expr`/`SrcList`/`With`/`Window`/`Upsert`, `show_select_as_sql`), `select.rs` (`SELECTTRACE`) ve `where_.rs` (`WHERETRACE`) kancaları.
+   - CLI `.treetrace`/`.selecttrace`/`.wheretrace`, `.testctrl treetrace/wheretrace`, Tcl `SQLITE_TESTCTRL_TRACEFLAGS` + `SQLITE_DBCONFIG_VDBE_TRACE`.
+   - **Doğrulama:** `--features debug,treetrace,wheretrace` CLI canlı duman testi (`DEBUG`/`ENABLE_TREETRACE`/`ENABLE_WHERETRACE`, `SELECTTRACE` ağaç çıktısı, `WHERETRACE`, `VDBE Trace:`, `Parser:`) **PASS**.
+3. `388f5100` — **Görev 28B-2 (`iotrace`, `sqllog` / `test_sqllog.c`, `api-armor` + `F2.3` trunk `ef1ce9f`):**
+   - `crates/sqliters-types/src/iotrace.rs`, `crates/sqliters-pager/src/lib.rs` (`read_db_page` `PGIN` + `write_page` `PGOUT`), `crates/sqliters-cli/src/main.rs` (`-iotrace FILE`), `ENABLE_IOTRACE`.
+   - `crates/sqliters-core/src/sqllog.rs` (`sqlite/src/test_sqllog.c:1-556` tam portu: `on_open`/`on_stmt`/`on_close`, `Backup::init(conn, &z_name, &copy, "main")`, `SQLITE_SQLLOG_DIR`/`SQLITE_SQLLOG_REUSE_FILES`/`SQLITE_SQLLOG_CONDITIONAL`), `crates/sqliters-core/src/lib.rs` (`step_inner`, `execute_params`, `execute_batch`, `query`, `query_row` kancaları), `crates/sqliters-tcltest/src/harness.rs` (`("sqllog", cfg!(feature = "sqllog"))`, `sqlite3_config_sqllog`, Tcl `::env(SQLITE_SQLLOG_*)` eşitlemesi), `ENABLE_SQLLOG`.
+   - `crates/sqliters-core/src/lib.rs`: `#[cfg(feature = "api-armor")]` koruma kontrolleri (`open_with_flags` `main.c:3402`, `deserialize_schema` `memdb.c:864-866` trunk `ef1ce9f` `szBuf < 0 || szBuf < szDb -> SQLITE_MISUSE`, `db_status64`), `ENABLE_API_ARMOR`.
+   - **Doğrulama:** `--features sqllog,iotrace,api-armor`: `sqlite/test/sqllog.test` **7/7 PASS (0 hata)**; birim testler `sqllog::tests` **3/3 PASS** (`api_and_sqllog_basic_capture`, `api_armor_guards_open_and_deserialize_ef1ce9f`, `iotrace_captures_pgin_and_pgout`); CLI `-iotrace` `PGIN`/`PGOUT` ve `PRAGMA compile_options` (`ENABLE_API_ARMOR`, `ENABLE_IOTRACE`, `ENABLE_SQLLOG`) **PASS**.
+4. `02b9fcbf` — **Görev 28C (`C-46` `fp_digits`/`SQLITE_DBCONFIG_FP_DIGITS`/`dualrep()` + CLI `.open --deserialize --readonly` & `.selftest`):**
+   - `crates/sqliters-cli/src/main.rs`: `.open --deserialize --readonly` ve `--hexdb --readonly` artık `readonly` bayrağını `c.deserialize(&data, readonly)`'e iletiyor (`shell.c.in:5939-5944`).
+   - `crates/sqliters-core/src/lib.rs`: `Connection::db_config_fp_digits` (`main.c:991-997`, 2026-11-20 bilinçli no-op) eklendi.
+   - `crates/sqliters-cli/src/dotcmd.rs`: `#[cfg(feature = "debug")]` altında `.dbconfig` listesine `"vdbe_trace"` eklendi (`shell.c.in:11327`; varsayılan derlemede 21 seçenekle C'ye birebir eşit).
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Varsayılan ikililer & Clippy:**
+  - `nice -n 19 cargo build -j 4 -p sqliters-cli -p sqliters-tcltest --bins`: **0 hata, 0 uyarı**.
+  - Değiştirilen/eklenen tüm dosyalarda Clippy **0 uyarı**.
+  - `diff -u` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters` `PRAGMA compile_options`): **0 fark (0 sızıntı)**.
+- **Test süitleri (varsayılan ikililer):**
+  - `sqlite/test/fpconv1.test`: **10/10 PASS**
+  - `sqlite/test/fpdigits.clitest` (`--unsafe-testing`): **8/8 PASS (0 hata)** (C `sqlite3_ext --unsafe-testing` 6/6, Rust ek olarak `sqlar_uncompress` 2 testini de geçer)
+  - `sqlite/test/fossildelta.clitest`: **13/13 PASS (0 hata)**
+  - `sqlite/test/shell1..shellB` (11 dosya): **`shell1` (214), `shell3` (16), `shell4` (20), `shell5` (54), `shell6` (22), `shell7` (1055), `shell8` (30), `shell9` (16), `shellA` (32), `shellB` (5) — 10/11 dosya %100 PASS (1509/1511)** (yalnız `shell2-4.4`/`4.5` varsayılan CLI'de `fts3` kapalı olduğu için önceden gelen fark)
+  - CLI `.open --deserialize --readonly` (`attempt to write a readonly database`) ve `.selftest --init` / `.selftest` (`0 errors out of 3 tests`): **PASS**
+  - `sqlite/test/memsubsys1.test`: **23/23 PASS**
+  - `sqlite/test/ctime.test`: **90/90 PASS**
+- **Süreç & çalışma ağacı:** `ps` ile bu worktree'ye ait sahipsiz süreç **0**; `/tmp/v1*` temiz; yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli.

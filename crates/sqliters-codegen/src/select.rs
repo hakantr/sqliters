@@ -4284,6 +4284,8 @@ pub fn sqlite3_select(p: &mut Parse, sel: SelectId, dest: &mut SelectDest) -> i3
         return 1;
     }
     let mut b_pop = true;
+    #[cfg(feature = "treetrace")]
+    crate::treeview::trace_select(0x1, "begin sqlite3Select", p, sel);
     let rc = sqlite3_select_body(p, sel, dest, &mut b_pop);
     // select_end:
     if b_pop {

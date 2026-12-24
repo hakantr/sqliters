@@ -50,6 +50,10 @@ tuning = ["sqliters-types/tuning"]
 # SQLITE_ENABLE_FILESTAT / SQLITE_ENABLE_WALSTAT (off by default)
 filestat = ["sqliters-types/filestat"]
 walstat = ["sqliters-types/walstat"]
+# SQLITE_ENABLE_TREETRACE / SQLITE_ENABLE_WHERETRACE (off by default)
+debug = ["sqliters-types/debug"]
+treetrace = ["sqliters-types/treetrace"]
+wheretrace = ["sqliters-types/wheretrace"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

@@ -42,6 +42,8 @@ pub mod resolve;
 pub mod schema;
 pub mod select;
 pub mod sqliteint;
+#[cfg(feature = "treetrace")]
+pub mod treeview;
 #[cfg(feature = "stat4")]
 pub mod stat4;
 pub mod tk;

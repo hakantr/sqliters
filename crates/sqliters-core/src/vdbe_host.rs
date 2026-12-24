@@ -1264,6 +1264,11 @@ impl VdbeHost for MachineHost<'_> {
                 & sqliters_codegen::consts::SQLITE_StmtScanStatus)
                 != 0
     }
+    fn vdbe_trace_enabled(&self) -> bool {
+        sqliters_types::debug_enabled()
+            && (self.inner.db_set.c_flags_toggled() & sqliters_codegen::consts::SQLITE_VdbeTrace)
+                != 0
+    }
     fn table_lock(&mut self, i_db: usize, table: i32, write: bool) -> Result<()> {
         match self.inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) {
             Some(bt) => bt.lock_table(table as u32, write),
@@ -2018,6 +2023,12 @@ impl VdbeHost for WriteHost<'_, '_> {
         sqliters_types::stmt_scanstatus_enabled()
             && (self.ctx.inner.db_set.c_flags_toggled()
                 & sqliters_codegen::consts::SQLITE_StmtScanStatus)
+                != 0
+    }
+    fn vdbe_trace_enabled(&self) -> bool {
+        sqliters_types::debug_enabled()
+            && (self.ctx.inner.db_set.c_flags_toggled()
+                & sqliters_codegen::consts::SQLITE_VdbeTrace)
                 != 0
     }
     fn table_lock(&mut self, i_db: usize, table: i32, write: bool) -> Result<()> {

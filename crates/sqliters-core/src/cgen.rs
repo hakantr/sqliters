@@ -1936,6 +1936,11 @@ fn c_prepare_impl(
             return (r, 0, host.schema_loaded.get(), host.schema_read.get());
         }
     }
+    if sqliters_types::debug_enabled()
+        && (host.db_set().c_flags_toggled() & sqliters_codegen::consts::SQLITE_ParserTrace) != 0
+    {
+        println!("Parser: {sql}");
+    }
     let (mut r, tail) = match current_raw_sql_bytes_for(sql) {
         Some(raw) => sqliters_codegen::prepare_tail_bytes(db, &raw),
         None => sqliters_codegen::prepare_tail(db, sql),

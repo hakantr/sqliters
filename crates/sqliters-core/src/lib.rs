@@ -19,6 +19,10 @@ pub mod db_set;
 mod dbpage;
 mod bytecode_vtab;
 mod stmt_vtab;
+#[cfg(feature = "memstatvtab")]
+mod memstat_vtab;
+#[cfg(feature = "sqllog")]
+pub mod sqllog;
 pub(crate) mod exec_ctx;
 pub(crate) mod hook_call;
 pub(crate) mod driver;
@@ -1086,24 +1090,43 @@ pub(crate) fn load_extension_in_inner(
     file: &str,
     _proc_name: Option<&str>,
 ) -> Result<()> {
+    let raw = file.trim();
+    let tail = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw);
+    let stem = tail
+        .strip_suffix(".so")
+        .or_else(|| tail.strip_suffix(".dylib"))
+        .or_else(|| tail.strip_suffix(".dll"))
+        .unwrap_or(tail);
     #[cfg(feature = "vec1")]
-    {
-        let raw = file.trim();
-        let tail = Path::new(raw)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(raw);
-        let stem = tail
-            .strip_suffix(".so")
-            .or_else(|| tail.strip_suffix(".dylib"))
-            .or_else(|| tail.strip_suffix(".dll"))
-            .unwrap_or(tail);
-        if stem.eq_ignore_ascii_case("vec1") || stem.eq_ignore_ascii_case("vec1testscalar") {
-            return crate::vec1::register_vec1_in_inner(inner);
-        }
+    if stem.eq_ignore_ascii_case("vec1") || stem.eq_ignore_ascii_case("vec1testscalar") {
+        return crate::vec1::register_vec1_in_inner(inner);
     }
-    #[cfg(not(feature = "vec1"))]
-    let _ = (inner, file);
+    #[cfg(feature = "ext-fossildelta")]
+    if stem.eq_ignore_ascii_case("fossildelta") {
+        return crate::misc_ext::fossildelta::register_in_inner(inner);
+    }
+    #[cfg(feature = "memstatvtab")]
+    if stem.eq_ignore_ascii_case("memstat") || stem.eq_ignore_ascii_case("sqlite_memstat") {
+        inner
+            .db_set
+            .vtab_registry_mut()
+            .register_module(Arc::new(crate::memstat_vtab::MemstatVtabModule::new(
+                "sqlite_memstat",
+            )));
+        inner
+            .db_set
+            .vtab_registry_mut()
+            .register_module(Arc::new(crate::memstat_vtab::MemstatVtabModule::new(
+                "memstat",
+            )));
+        inner.schema_generation += 1;
+        inner.v1_expire_generation += 1;
+        return Ok(());
+    }
+    let _ = (inner, stem);
     Err(SqliteError::new(
         ErrorCode::Error,
         format!("{file}: cannot open shared object file: No such file or directory"),
@@ -2624,6 +2647,8 @@ impl Drop for GateReleaseOnUnwind<'_> {
 
 impl Drop for ConnectionShared {
     fn drop(&mut self) {
+        #[cfg(feature = "sqllog")]
+        crate::sqllog::on_close(self as *const Self as usize);
         self.conn_state.store(CONN_STATE_CLOSED, Ordering::Release);
         let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
         inner.db_set.enter_btrees();
@@ -3111,6 +3136,85 @@ impl ConnectionInner {
     /// `sqlite3_next_stmt` order (newest prepared statement first, `vdbeaux.c:83`).
     pub(crate) fn stmt_vtab_rows(&self) -> Vec<sqliters_types::StmtVtabRow> {
         self.live_stmts.iter().rev().map(|(_, row, _)| row.clone()).collect()
+    }
+
+    /// `sqlite3_db_status64` usable while `ConnectionInner` is already locked (e.g. from `sqlite_memstat`).
+    pub(crate) fn db_status64_in_inner(&mut self, op: i32, reset: bool) -> Result<(i64, i64)> {
+        const LOOKASIDE_USED: i32 = 0;
+        const CACHE_USED: i32 = 1;
+        const SCHEMA_USED: i32 = 2;
+        const STMT_USED: i32 = 3;
+        const LOOKASIDE_HIT: i32 = 4;
+        const LOOKASIDE_MISS_FULL: i32 = 6;
+        const CACHE_HIT: i32 = 7;
+        const CACHE_MISS: i32 = 8;
+        const CACHE_WRITE: i32 = 9;
+        const DEFERRED_FKS: i32 = 10;
+        const CACHE_USED_SHARED: i32 = 11;
+        const CACHE_SPILL: i32 = 12;
+        match op {
+            LOOKASIDE_USED | LOOKASIDE_HIT..=LOOKASIDE_MISS_FULL => Ok((0, 0)),
+            SCHEMA_USED => {
+                #[cfg(feature = "stat4")]
+                {
+                    let used = self
+                        .db_set
+                        .c_schema_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_deref()
+                        .map_or(0, |c| c.stat4_sample_bytes());
+                    return Ok((used as i64, 0));
+                }
+                #[cfg(not(feature = "stat4"))]
+                Ok((0, 0))
+            }
+            STMT_USED => {
+                let used: usize = self.live_stmts.iter().map(|(_, _, bytes)| *bytes).sum();
+                Ok((used as i64, 0))
+            }
+            CACHE_USED | CACHE_USED_SHARED => {
+                let used: u64 = self
+                    .db_set
+                    .slots()
+                    .iter()
+                    .filter_map(|slot| slot.btree.as_ref())
+                    .map(|btree| {
+                        let n_byte = btree.pager().cache_memory_used();
+                        if op == CACHE_USED_SHARED {
+                            n_byte / btree.connection_count().max(1) as u64
+                        } else {
+                            n_byte
+                        }
+                    })
+                    .sum();
+                Ok((used as i64, 0))
+            }
+            CACHE_HIT | CACHE_MISS | CACHE_WRITE | CACHE_SPILL => {
+                let which = match op {
+                    CACHE_HIT => sqliters_pager::PAGER_STAT_HIT,
+                    CACHE_MISS => sqliters_pager::PAGER_STAT_MISS,
+                    CACHE_WRITE => sqliters_pager::PAGER_STAT_WRITE,
+                    _ => sqliters_pager::PAGER_STAT_SPILL,
+                };
+                let n = self
+                    .db_set
+                    .slots_mut()
+                    .iter_mut()
+                    .filter_map(|slot| slot.btree.as_mut())
+                    .map(|btree| btree.pager_mut().cache_stat(which, reset))
+                    .fold(0u64, u64::wrapping_add);
+                Ok((n as i64, 0))
+            }
+            DEFERRED_FKS => Ok((
+                i64::from(
+                    self.deferred_fk_suspects.n_deferred_cons > 0
+                        || self.deferred_fk_suspects.n_deferred_imm_cons > 0,
+                ),
+                0,
+            )),
+            _ => Err(SqliteError::new(ErrorCode::Error, "SQL logic error")),
+        }
     }
 
     pub(crate) fn take_simulated_cleanup_error(&mut self) -> Option<SqliteError> {
@@ -5070,6 +5174,20 @@ impl Connection {
 
     /// Opens a database with explicit [`OpenFlags`] (e.g., `OpenFlags::READONLY`).
     pub fn open_with_flags(path: impl AsRef<Path>, flags: OpenFlags) -> Result<Self> {
+        #[cfg(feature = "api-armor")]
+        {
+            // main.c:3402 (`SQLITE_ENABLE_API_ARMOR`): exactly one of READONLY / READWRITE
+            // must be set; READONLY cannot be combined with CREATE.
+            let ro = flags.contains(OpenFlags::READONLY);
+            let rw = flags.contains(OpenFlags::READWRITE);
+            let cr = flags.contains(OpenFlags::CREATE);
+            if ro == rw || (ro && cr) {
+                return Err(SqliteError::new(
+                    ErrorCode::Misuse,
+                    "bad parameter or other API misuse",
+                ));
+            }
+        }
         Self::open_with_options(path, flags, ConnectionOpenOptions::default())
     }
 
@@ -5592,6 +5710,8 @@ impl Connection {
                 ));
             }
         }
+        #[cfg(feature = "sqllog")]
+        crate::sqllog::on_open(&conn);
         Ok(conn)
     }
 
@@ -5908,9 +6028,16 @@ impl Connection {
             {}
             Ok(())
         })();
+        #[cfg(feature = "sqllog")]
+        let sqllog_sql = if res.is_ok() { stmt.expanded_sql() } else { None };
         let fin_res = stmt.finalize_in_session(&self.shared, session.inner_mut());
+        drop(session);
         res?;
         fin_res?;
+        #[cfg(feature = "sqllog")]
+        if let Some(expanded) = sqllog_sql {
+            crate::sqllog::on_stmt(&self.shared, &expanded);
+        }
         Ok(self.changes())
     }
 
@@ -5956,11 +6083,29 @@ impl Connection {
                 {}
                 Ok(())
             })();
+            #[cfg(feature = "sqllog")]
+            let sqllog_sql = if step_res.is_ok() {
+                stmt.expanded_sql()
+            } else {
+                None
+            };
             let fin_res = stmt.finalize_in_session(&self.shared, session.inner_mut());
             // sqlite3ErrorWithMsg()/sqlite3VdbeTransferError(): the message is stored with
             // sqlite3ValueSetStr() under SQLITE_LIMIT_LENGTH (main.c; vdbemem.c:1331-1358)
             step_res.map_err(|e| self.shared.c_errmsg(e))?;
             fin_res.map_err(|e| self.shared.c_errmsg(e))?;
+            #[cfg(feature = "sqllog")]
+            if let Some(expanded) = sqllog_sql {
+                if expanded.trim_start().len() >= 6
+                    && expanded.trim_start()[..6].eq_ignore_ascii_case("ATTACH")
+                {
+                    drop(session);
+                    crate::sqllog::on_stmt(&self.shared, &expanded);
+                    session = self.shared.enter()?;
+                } else {
+                    crate::sqllog::on_stmt(&self.shared, &expanded);
+                }
+            }
             if next_tail_len == cur_len {
                 break;
             }
@@ -5988,9 +6133,16 @@ impl Connection {
                 rows,
             })
         })();
+        #[cfg(feature = "sqllog")]
+        let sqllog_sql = if res.is_ok() { stmt.expanded_sql() } else { None };
         let fin_res = stmt.finalize_in_session(&self.shared, session.inner_mut());
+        drop(session);
         let out = res.map_err(|e| self.shared.c_errmsg(e))?;
         fin_res.map_err(|e| self.shared.c_errmsg(e))?;
+        #[cfg(feature = "sqllog")]
+        if let Some(expanded) = sqllog_sql {
+            crate::sqllog::on_stmt(&self.shared, &expanded);
+        }
         Ok(out)
     }
 
@@ -6007,9 +6159,16 @@ impl Connection {
                 StepResult::Done => Ok(None),
             }
         })();
+        #[cfg(feature = "sqllog")]
+        let sqllog_sql = if res.is_ok() { stmt.expanded_sql() } else { None };
         let fin_res = stmt.finalize_in_session(&self.shared, session.inner_mut());
+        drop(session);
         let out = res.map_err(|e| self.shared.c_errmsg(e))?;
         fin_res.map_err(|e| self.shared.c_errmsg(e))?;
+        #[cfg(feature = "sqllog")]
+        if let Some(expanded) = sqllog_sql {
+            crate::sqllog::on_stmt(&self.shared, &expanded);
+        }
         Ok(out)
     }
 
@@ -6116,6 +6275,17 @@ impl Connection {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
+        #[cfg(feature = "api-armor")]
+        if let Some(sz_buf) = max_size
+            && (sz_buf < 0 || (sz_buf as u64) < (data.len() as u64))
+        {
+            // memdb.c:864-866 (trunk ef1ce9f, SQLITE_ENABLE_API_ARMOR):
+            // return SQLITE_MISUSE when szBuf < 0 or szBuf < szDb.
+            return Err(SqliteError::new(
+                ErrorCode::Misuse,
+                "bad parameter or other API misuse",
+            ));
+        }
         let Some(db_id) = inner.db_set.find_db_id(schema).filter(|id| *id != DatabaseId::TEMP)
         else {
             return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
@@ -6522,7 +6692,15 @@ impl Connection {
             }
             TEMPBUF_SPILL => Ok((self.test_tempbuf_spill(reset)? as i64, 0)),
             DEFERRED_FKS => Ok((i64::from(self.test_deferred_fks_pending()?), 0)),
-            _ => Err(SqliteError::new(ErrorCode::Error, "SQL logic error")),
+            _ => {
+                #[cfg(feature = "api-armor")]
+                return Err(SqliteError::new(
+                    ErrorCode::Misuse,
+                    "bad parameter or other API misuse",
+                ));
+                #[cfg(not(feature = "api-armor"))]
+                Err(SqliteError::new(ErrorCode::Error, "SQL logic error"))
+            }
         }
     }
 
@@ -8530,6 +8708,14 @@ impl Connection {
         }
     }
 
+    /// `sqlite3_db_config(db, SQLITE_DBCONFIG_FP_DIGITS, nIn, &nOut)` (`main.c:991-997`):
+    /// deliberate no-op as of SQLite 3.55.0 (2026-11-20); returns `SQLITE_OK` without
+    /// changing `db->nFpDigit`. Use [`Self::test_control_fp_digits`] for testing.
+    pub fn db_config_fp_digits(&self, _n_in: i32) -> Result<()> {
+        let session = self.shared.enter()?;
+        session.inner().ensure_usable()
+    }
+
     /// `sqlite3_test_control(SQLITE_TESTCTRL_FP_DIGITS, db, nIn, &nOut)` (main.c:4905): "nIn" in
     /// 4..=23 changes `db->nFpDigit`; returns the value after the call.
     #[doc(hidden)]
@@ -8675,6 +8861,22 @@ impl Connection {
                 session.inner_mut().load_ext_enabled = flag;
             }
             session.inner().load_ext_enabled
+        } else {
+            false
+        }
+    }
+
+    /// Queries or sets `SQLITE_DBCONFIG_VDBE_TRACE` (`SQLITE_VdbeTrace`, `SQLITE_DEBUG`).
+    pub fn db_config_vdbe_trace(&self, enabled: Option<bool>) -> bool {
+        if let Ok(mut session) = self.shared.enter() {
+            if session.inner().ensure_usable().is_err() {
+                return false;
+            }
+            let mask = sqliters_codegen::consts::SQLITE_VdbeTrace;
+            if let Some(flag) = enabled {
+                session.inner_mut().db_set.set_c_flag_toggled(mask, flag);
+            }
+            (session.inner().db_set.c_flags_toggled() & mask) != 0
         } else {
             false
         }
@@ -13465,8 +13667,17 @@ impl Statement {
     fn step_inner(&mut self) -> Result<StepResult> {
         let shared = Arc::clone(&self.shared);
         let mask = self.step_btree_mask();
-        let mut session = shared.enter_with_btree_mask(mask)?;
-        self.step_in_session(&shared, session.inner_mut())
+        let res = {
+            let mut session = shared.enter_with_btree_mask(mask)?;
+            self.step_in_session(&shared, session.inner_mut())
+        };
+        #[cfg(feature = "sqllog")]
+        if matches!(res, Ok(StepResult::Done))
+            && let Some(expanded) = self.expanded_sql()
+        {
+            crate::sqllog::on_stmt(&shared, &expanded);
+        }
+        res
     }
 
     /// `sqlite3Step` (vdbeapi.c:~848-905) for the statement's prepare flags: a statement prepared

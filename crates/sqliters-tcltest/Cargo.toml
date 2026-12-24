@@ -80,6 +80,15 @@ walstat = ["sqliters-core/walstat", "sqliters-btree/walstat", "sqliters-pager/wa
 rbu = ["sqliters-core/rbu", "sqliters-vfs/rbu", "sqliters-types/rbu"]
 # ext/vec1 (off by default)
 vec1 = ["sqliters-core/vec1", "sqliters-types/vec1"]
+# SQLITE_ENABLE_MEMSTATVTAB (off by default)
+memstatvtab = ["sqliters-core/memstatvtab", "sqliters-types/memstatvtab"]
+# SQLITE_ENABLE_TREETRACE / SQLITE_ENABLE_WHERETRACE (off by default)
+treetrace = ["sqliters-core/treetrace", "sqliters-types/treetrace"]
+wheretrace = ["sqliters-core/wheretrace", "sqliters-types/wheretrace"]
+# SQLITE_ENABLE_IOTRACE / SQLITE_ENABLE_SQLLOG / SQLITE_ENABLE_API_ARMOR (off by default)
+iotrace = ["sqliters-core/iotrace", "sqliters-btree/iotrace", "sqliters-pager/iotrace", "sqliters-types/iotrace"]
+sqllog = ["sqliters-core/sqllog", "sqliters-types/sqllog"]
+api-armor = ["sqliters-core/api-armor", "sqliters-types/api-armor"]
 
 [[bin]]
 name = "testfixture"
@@ -95,4 +104,4 @@ sqliters-vdbe = { path = "../sqliters-vdbe" }
 # (the ext/misc extensions are registered by testfixture, test_*.c / `load_static_extension`)
 # (C's testfixture is built with SQLITE_ENABLE_DBPAGE_VTAB: ctime.test and the sqlite_dbpage
 # tests see it whether or not the build also has the shell)
-sqliters-core = { path = "../sqliters-core", features = ["test-diagnostics", "geopoly-code", "carray-code", "ext-decimal", "ext-ieee754", "ext-regexp", "ext-basexx", "ext-sha", "ext-stmtrand", "ext-intck", "ext-diskused", "ext-totype", "ext-optname", "ext-dbdata", "ext-recover", "ext-expert", "ext-zipfile", "ext-sqlar", "ext-unionvtab", "ext-cksumvfs", "ext-amatch", "ext-nextchar", "ext-spellfix", "ext-tryeval", "ext-remember", "ext-fileio", "ext-series", "ext-csv", "ext-closure", "ext-explain", "ext-fuzzer", "ext-prefixes"] }
+sqliters-core = { path = "../sqliters-core", features = ["test-diagnostics", "geopoly-code", "carray-code", "ext-decimal", "ext-ieee754", "ext-regexp", "ext-basexx", "ext-sha", "ext-stmtrand", "ext-intck", "ext-diskused", "ext-totype", "ext-optname", "ext-dbdata", "ext-recover", "ext-expert", "ext-zipfile", "ext-sqlar", "ext-unionvtab", "ext-cksumvfs", "ext-amatch", "ext-nextchar", "ext-spellfix", "ext-tryeval", "ext-remember", "ext-fileio", "ext-series", "ext-csv", "ext-closure", "ext-explain", "ext-fuzzer", "ext-prefixes", "ext-fossildelta"] }

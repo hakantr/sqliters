@@ -110,6 +110,16 @@ rbu-code = ["sqliters-vfs/rbu-code"]
 rbu = ["rbu-code", "sqliters-vfs/rbu", "sqliters-types/rbu"]
 # ext/vec1 (sqlite/ext/vec1/vec1.c, off by default)
 vec1 = ["sqliters-types/vec1"]
+# SQLITE_ENABLE_MEMSTATVTAB (ext/misc/memstat.c, off by default)
+memstatvtab = ["sqliters-types/memstatvtab"]
+# SQLITE_ENABLE_TREETRACE / SQLITE_ENABLE_WHERETRACE (treeview.c / where.c, off by default)
+debug = ["sqliters-codegen/debug", "sqliters-types/debug"]
+treetrace = ["sqliters-codegen/treetrace", "sqliters-types/treetrace"]
+wheretrace = ["sqliters-codegen/wheretrace", "sqliters-types/wheretrace"]
+# SQLITE_ENABLE_IOTRACE / SQLITE_ENABLE_SQLLOG / SQLITE_ENABLE_API_ARMOR (off by default)
+iotrace = ["sqliters-btree/iotrace", "sqliters-pager/iotrace", "sqliters-types/iotrace"]
+sqllog = ["sqliters-types/sqllog"]
+api-armor = ["sqliters-types/api-armor"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []
@@ -141,6 +151,7 @@ ext-closure = ["sqliters-ext/ext-closure"]
 ext-explain = ["sqliters-ext/ext-explain"]
 ext-fuzzer = ["sqliters-ext/ext-fuzzer"]
 ext-prefixes = ["sqliters-ext/ext-prefixes"]
+ext-fossildelta = []
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

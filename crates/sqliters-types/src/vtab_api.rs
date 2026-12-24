@@ -406,6 +406,11 @@ pub trait VTabHostContext {
     fn stmt_vtab_rows(&mut self) -> Vec<StmtVtabRow> {
         Vec::new()
     }
+    /// Connection-level status counters (`sqlite3_db_status64`), for `sqlite_memstat`
+    /// (`ext/misc/memstat.c:250`).
+    fn db_status64(&mut self, _op: i32, _reset: bool) -> Result<(i64, i64)> {
+        Ok((0, 0))
+    }
     /// Prepares `sql` on the connection and lists rows for `bytecode()` / `tables_used()`
     /// (`vdbevtab.c:366-409`, `vdbeaux.c:2331-2446`). Returns `Ok(None)` when `sql` is not a
     /// valid non-empty SQL statement (caller reports `"argument to ...() is not a valid SQL statement"`).

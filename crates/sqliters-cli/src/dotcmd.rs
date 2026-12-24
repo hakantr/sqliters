@@ -27,8 +27,8 @@ use crate::{
 pub const QRF_ESC_NAMES: [&str; 4] = ["auto", "off", "ascii", "symbol"];
 const QRF_QUOTE_NAMES: [&str; 8] = ["off", "off", "sql", "csv", "html", "tcl", "json", "relaxed"];
 
-/// The `.dbconfig` options in the order of the C table.
-const A_DBCONFIG: [&str; 21] = [
+/// The `.dbconfig` options in the order of the C table (`shell.c.in:11303-11331`).
+const A_DBCONFIG: &[&str] = &[
     "attach_create",
     "attach_write",
     "comments",
@@ -49,13 +49,38 @@ const A_DBCONFIG: [&str; 21] = [
     "stmt_scanstatus",
     "trigger_eqp",
     "trusted_schema",
+    #[cfg(feature = "debug")]
+    "vdbe_trace",
     "writable_schema",
 ];
+pub const DBCFG_LEN: usize = A_DBCONFIG.len();
 pub const DBCFG_DQS_DDL: usize = 4;
 /// Values of a freshly opened connection in the C shell (for the options that only exist as
 /// shell-side copies here).
-pub const DBCFG_DEFAULTS: [i32; 21] = [
-    1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+pub const DBCFG_DEFAULTS: [i32; DBCFG_LEN] = [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    0,
+    0,
+    1,
+    1,
+    0,
+    0,
+    0,
+    1,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    #[cfg(feature = "debug")]
+    0,
+    0,
 ];
 
 const A_LIMIT: [&str; 17] = [
@@ -2153,7 +2178,7 @@ use sqliters::core::misc_ext::optname::{optimization_mask, optimization_name};
 /// shell has the optimizations control; the others are reported as not supported.
 fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
     // (name, unSafe, usage); the control codes of C are not needed here
-    const A_CTRL: [(&str, bool, &str); 21] = [
+    const A_CTRL: [(&str, bool, &str); 23] = [
         ("always", true, "BOOLEAN"),
         ("assert", true, "BOOLEAN"),
         ("bitvec_test", true, "SIZE INT-ARRAY"),
@@ -2175,6 +2200,8 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
         ("prng_seed", false, "SEED ?db?"),
         ("seek_count", false, ""),
         ("sorter_mmap", false, "NMAX"),
+        ("treetrace", true, "?MASK?"),
+        ("wheretrace", true, "?MASK?"),
     ];
     const A_CTRL_TUNE: (&str, bool, &str) = ("tune", true, "ID [VALUE]");
     let n_arg = p.dot.n_arg;
@@ -2246,6 +2273,26 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
         }
         p.outs(&format!("Usage: .testctrl {name} {usage}\n"));
         return 1;
+    }
+    if name == "treetrace" {
+        let mask = if n_arg >= 3 {
+            crate::integer_value(&az[2]) as u32
+        } else {
+            u32::MAX
+        };
+        let prev = sqliters::types::set_tree_trace(mask);
+        p.outs(&format!("0x{prev:x}\n"));
+        return 0;
+    }
+    if name == "wheretrace" {
+        let mask = if n_arg >= 3 {
+            crate::integer_value(&az[2]) as u32
+        } else {
+            u32::MAX
+        };
+        let prev = sqliters::types::set_where_trace(mask);
+        p.outs(&format!("0x{prev:x}\n"));
+        return 0;
     }
     if name == "fault_install" {
         // shell.c.in:8663-8699, 13950-14027: SQLITE_TESTCTRL_FAULT_INSTALL
@@ -5114,7 +5161,30 @@ fn meta_command_body(
         }
         lint_dot_command(p, &az);
     } else if c == b'l' && pfx(a0, "load") {
-        return unsupported(p, "load");
+        // shell.c.in:12146-12170
+        if p.fail_if_safe_mode("cannot run .load in safe mode") {
+            return 1;
+        }
+        if n_arg < 2 || az[1].is_empty() {
+            ceprintln!("Usage: .load FILE ?ENTRYPOINT?");
+            return 1;
+        }
+        let z_file = az[1].as_str();
+        let z_proc = if n_arg >= 3 { Some(az[2].as_str()) } else { None };
+        if !p.open_db(false) {
+            return 1;
+        }
+        if let Some(db) = p.db.as_ref() {
+            let _ = db.db_config_enable_load_extension(Some(true));
+            let res = db.load_extension(z_file, z_proc);
+            if p.b_safe_mode_persist {
+                let _ = db.db_config_enable_load_extension(Some(false));
+            }
+            if let Err(err) = res {
+                ceprintln!("Error: {}", err.message);
+                rc = 1;
+            }
+        }
     } else if c == b'l' && pfx(a0, "log") {
         if n_arg != 2 {
             ceprintln!("Usage: .log FILENAME");
@@ -5649,6 +5719,12 @@ fn meta_command_body(
     } else if (c == b's' && n == 11 && pfx(a0, "selecttrace"))
         || (c == b't' && n == 9 && pfx(a0, "treetrace"))
     {
+        let mask = if n_arg >= 2 {
+            integer_value(&az[1]) as u32
+        } else {
+            u32::MAX
+        };
+        sqliters::types::set_tree_trace(mask);
     } else if c == b's' && n >= 4 && pfx(a0, "selftest") {
         return dot_cmd_selftest(p);
     } else if c == b's' && pfx(a0, "separator") {
@@ -5987,6 +6063,12 @@ fn meta_command_body(
     } else if c == b'v' && (pfx(a0, "vfsinfo") || pfx(a0, "vfslist") || pfx(a0, "vfsname")) {
         return unsupported(p, "vfsinfo/.vfslist/.vfsname");
     } else if c == b'w' && pfx(a0, "wheretrace") {
+        let mask = if n_arg >= 2 {
+            integer_value(&az[1]) as u32
+        } else {
+            u32::MAX
+        };
+        sqliters::types::set_where_trace(mask);
     } else if c == b'w' && pfx(a0, "width") {
         let mut a = Vec::new();
         for j in 1..n_arg {
@@ -6043,6 +6125,8 @@ fn dbconfig_access(p: &mut ShellState, ii: usize, set: Option<i32>) -> i32 {
             db_int(p.db(), "PRAGMA foreign_keys") as i32
         }
         "writable_schema" => i32::from(p.db().db_config_writable_schema(b)),
+        #[cfg(feature = "debug")]
+        "vdbe_trace" => i32::from(p.db().db_config_vdbe_trace(b)),
         "fts3_tokenizer" => i32::from(p.db().db_config_enable_fts3_tokenizer(b)),
         "reverse_scanorder" => {
             if let Some(v) = b {

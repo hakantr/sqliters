@@ -65,7 +65,7 @@ pub(super) const COLUMN_NAMES: &[&str] = &[
             "timeout",
 ];
 
-#[cfg(not(feature = "test-diagnostics"))]
+#[cfg(not(any(feature = "test-diagnostics", feature = "debug")))]
 pub(super) const PRAGMAS: &[PragmaName] = &[
     PragmaName { name: "analysis_limit", typ: 1, flags: 0x10, column: 0, n_column: 0, arg: 0 },
     PragmaName { name: "application_id", typ: 2, flags: 0x04|0x10, column: 0, n_column: 0, arg: 8 },
@@ -135,7 +135,7 @@ pub(super) const PRAGMAS: &[PragmaName] = &[
     PragmaName { name: "writable_schema", typ: 4, flags: 0x10|0x04, column: 0, n_column: 0, arg: SQLITE_WriteSchema|SQLITE_NoSchemaError },
 ];
 
-#[cfg(feature = "test-diagnostics")]
+#[cfg(any(feature = "test-diagnostics", feature = "debug"))]
 pub(super) const PRAGMAS: &[PragmaName] = &[
     PragmaName { name: "analysis_limit", typ: 1, flags: 0x10, column: 0, n_column: 0, arg: 0 },
     PragmaName { name: "application_id", typ: 2, flags: 0x04|0x10, column: 0, n_column: 0, arg: 8 },

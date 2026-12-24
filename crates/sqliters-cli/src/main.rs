@@ -535,7 +535,7 @@ pub struct ShellState {
     pub busy_timeout: i64,
     /// Shell-side copies of `sqlite3_db_config` booleans the core has no switch for (shown
     /// by `.dbconfig`; index = position in the `.dbconfig` list).
-    pub dbcfg_shadow: [i32; 21],
+    pub dbcfg_shadow: [i32; dotcmd::DBCFG_LEN],
     /// Shell-side copies of `sqlite3_limit` values the core has no setting for.
     pub limits: [i32; 17],
     #[cfg(unix)]
@@ -1187,7 +1187,7 @@ impl ShellState {
                 if let Ok(c) = &res
                     && let Some(data) = self.read_hex_db()
                 {
-                    if let Err(e) = c.deserialize(&data, false) {
+                    if let Err(e) = c.deserialize(&data, self.open_readonly) {
                         ceprintln!("Error: sqlite3_deserialize() returns {}", e.code as i32);
                     }
                     if self.sz_max > 0 {
@@ -1403,7 +1403,7 @@ pub(crate) fn open_connection(
                 // readFile() failure: the connection stays an empty database.
                 if let Ok(data) = std::fs::read(path)
                 {
-                    if let Err(e) = c.deserialize(&data, false) {
+                    if let Err(e) = c.deserialize(&data, readonly) {
                         ceprintln!("Error: sqlite3_deserialize() returns {}", e.code as i32);
                     }
                     if sz_max > 0 {
@@ -3386,6 +3386,15 @@ fn shell_main(argv: &[String]) -> i32 {
             "-vfstrace" => {
                 b_enable_vfstrace = true;
             }
+            #[cfg(feature = "iotrace")]
+            "-iotrace" => {
+                i += 1;
+                let file = option_value!(i);
+                if let Err(err) = sqliters::types::iotrace::set_file(&file) {
+                    ceprintln!("Error: cannot open iotrace file \"{file}\": {err}");
+                    return finish(&mut p, 1);
+                }
+            }
             #[cfg(feature = "multiplex")]
             "-multiplex" => {
                 // shell.c.in:15583-15585 (`SQLITE_ENABLE_MULTIPLEX`):
@@ -3648,6 +3657,8 @@ fn shell_main(argv: &[String]) -> i32 {
             "-interactive" => p.stdin_is_interactive = true,
             #[cfg(feature = "sorter-references")]
             "-sorterref" => i += 1,
+            #[cfg(feature = "iotrace")]
+            "-iotrace" => i += 1,
             "-vfstrace" => {}
             #[cfg(feature = "multiplex")]
             "-multiplex" => {}
