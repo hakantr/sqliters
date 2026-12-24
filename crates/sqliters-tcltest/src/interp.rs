@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -197,7 +197,7 @@ pub struct TclProc {
 }
 
 enum PipeOutput {
-    Direct(BufReader<ChildStdout>),
+    Direct(BufReader<Box<dyn Read + Send>>),
     Async(PipeReader),
 }
 
@@ -357,7 +357,7 @@ impl OpenChannel {
         }
     }
 
-    fn close_bounded(&mut self) {
+    fn close_bounded(&mut self) -> Option<(u32, std::process::ExitStatus)> {
         if let Self::Pipe {
             child,
             stdin,
@@ -365,17 +365,21 @@ impl OpenChannel {
             ..
         } = self
         {
+            let pid = child.id();
             drop(stdin.take());
             drop(stdout.take());
             for _ in 0..500 {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Some((pid, status));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(status) = child.wait() {
+                return Some((pid, status));
+            }
         }
+        None
     }
 }
 
@@ -2198,7 +2202,21 @@ impl<'scope> TclInterp<'scope> {
             "after" => self.cmd_after(args),
             "vwait" => self.cmd_vwait(args),
             "update" => self.cmd_update(args),
-            "pid" => Ok(std::process::id().to_string()),
+            "pid" => {
+                if let Some(chan_id) = args.first() {
+                    if let Some(OpenChannel::Pipe { child, .. }) = self.channels.get(chan_id) {
+                        Ok(child.id().to_string())
+                    } else if self.channels.contains_key(chan_id) {
+                        Ok(String::new())
+                    } else {
+                        Err(TclControl::Error(format!(
+                            "can not find channel named \"{chan_id}\""
+                        )))
+                    }
+                } else {
+                    Ok(std::process::id().to_string())
+                }
+            }
             "exec" => self.cmd_exec(args),
             "exit" => self.cmd_exit(args),
             _ => Err(TclControl::Error(format!(
@@ -3704,6 +3722,26 @@ impl<'scope> TclInterp<'scope> {
         let (fidx, bname) = self.resolve_target(start_frame, base.to_string());
 
         match sub {
+            "args" => {
+                let name = args.get(1).map_or("", String::as_str);
+                let clean = name.strip_prefix("::").unwrap_or(name);
+                let Some(def) = self.procs.get(clean) else {
+                    return Err(TclControl::Error(format!("\"{name}\" isn't a procedure")));
+                };
+                let mut params: Vec<String> = def.params.iter().map(|(p, _)| p.clone()).collect();
+                if def.has_varargs {
+                    params.push("args".to_string());
+                }
+                Ok(format_list(&params))
+            }
+            "body" => {
+                let name = args.get(1).map_or("", String::as_str);
+                let clean = name.strip_prefix("::").unwrap_or(name);
+                let Some(def) = self.procs.get(clean) else {
+                    return Err(TclControl::Error(format!("\"{name}\" isn't a procedure")));
+                };
+                Ok(def.body.clone())
+            }
             "exists" => {
                 let exists = matches!(self.frames[fidx].vars.get(&bname), Some(VarSlot::Array(_)));
                 Ok(if exists { "1" } else { "0" }.to_string())
@@ -3819,6 +3857,26 @@ impl<'scope> TclInterp<'scope> {
             }
         };
         match sub {
+            "args" => {
+                let name = args.get(1).map_or("", String::as_str);
+                let clean = name.strip_prefix("::").unwrap_or(name);
+                let Some(def) = self.procs.get(clean) else {
+                    return Err(TclControl::Error(format!("\"{name}\" isn't a procedure")));
+                };
+                let mut params: Vec<String> = def.params.iter().map(|(p, _)| p.clone()).collect();
+                if def.has_varargs {
+                    params.push("args".to_string());
+                }
+                Ok(format_list(&params))
+            }
+            "body" => {
+                let name = args.get(1).map_or("", String::as_str);
+                let clean = name.strip_prefix("::").unwrap_or(name);
+                let Some(def) = self.procs.get(clean) else {
+                    return Err(TclControl::Error(format!("\"{name}\" isn't a procedure")));
+                };
+                Ok(def.body.clone())
+            }
             "exists" => {
                 let name = args.get(1).map_or("", String::as_str);
                 Ok(if self.var_exists(name) { "1" } else { "0" }.to_string())
@@ -4288,6 +4346,26 @@ impl<'scope> TclInterp<'scope> {
                     TclControl::Error(format!("key \"{}\" not known in dictionary", path[path.len() - 1]))
                 })
             }
+            "args" => {
+                let name = args.get(1).map_or("", String::as_str);
+                let clean = name.strip_prefix("::").unwrap_or(name);
+                let Some(def) = self.procs.get(clean) else {
+                    return Err(TclControl::Error(format!("\"{name}\" isn't a procedure")));
+                };
+                let mut params: Vec<String> = def.params.iter().map(|(p, _)| p.clone()).collect();
+                if def.has_varargs {
+                    params.push("args".to_string());
+                }
+                Ok(format_list(&params))
+            }
+            "body" => {
+                let name = args.get(1).map_or("", String::as_str);
+                let clean = name.strip_prefix("::").unwrap_or(name);
+                let Some(def) = self.procs.get(clean) else {
+                    return Err(TclControl::Error(format!("\"{name}\" isn't a procedure")));
+                };
+                Ok(def.body.clone())
+            }
             "exists" => {
                 if a.len() < 2 {
                     return Err(wrong("dictionary key ?key ...?"));
@@ -4560,6 +4638,26 @@ impl<'scope> TclInterp<'scope> {
             }
         };
         match sub {
+            "args" => {
+                let name = args.get(1).map_or("", String::as_str);
+                let clean = name.strip_prefix("::").unwrap_or(name);
+                let Some(def) = self.procs.get(clean) else {
+                    return Err(TclControl::Error(format!("\"{name}\" isn't a procedure")));
+                };
+                let mut params: Vec<String> = def.params.iter().map(|(p, _)| p.clone()).collect();
+                if def.has_varargs {
+                    params.push("args".to_string());
+                }
+                Ok(format_list(&params))
+            }
+            "body" => {
+                let name = args.get(1).map_or("", String::as_str);
+                let clean = name.strip_prefix("::").unwrap_or(name);
+                let Some(def) = self.procs.get(clean) else {
+                    return Err(TclControl::Error(format!("\"{name}\" isn't a procedure")));
+                };
+                Ok(def.body.clone())
+            }
             "exists" => {
                 let p = self.resolve_path(args.get(1).map_or("", String::as_str));
                 Ok(if p.exists() { "1" } else { "0" }.to_string())
@@ -4981,25 +5079,84 @@ impl<'scope> TclInterp<'scope> {
         let binary = mode.contains('b');
 
         if let Some(pipe_cmd) = target_arg.strip_prefix('|') {
-            let cmd_words = parse_list(pipe_cmd)
+            let raw_words = parse_list(pipe_cmd)
                 .ok()
                 .filter(|w| !w.is_empty())
                 .unwrap_or_else(|| pipe_cmd.split_whitespace().map(str::to_string).collect());
+            let mut cmd_words = Vec::with_capacity(raw_words.len());
+            let mut stderr_to_stdout = false;
+            let mut stderr_file: Option<(String, bool)> = None;
+            let mut wi = 0usize;
+            while wi < raw_words.len() {
+                let w = raw_words[wi].as_str();
+                if w == "2>@1" || w == "2>@stdout" {
+                    stderr_to_stdout = true;
+                } else if let Some(rest) = w.strip_prefix("2>>") {
+                    let f = if !rest.is_empty() {
+                        rest.to_string()
+                    } else if wi + 1 < raw_words.len() {
+                        wi += 1;
+                        raw_words[wi].clone()
+                    } else {
+                        return Err(TclControl::Error(
+                            "can't specify \"2>>\" as last word in command".to_string(),
+                        ));
+                    };
+                    stderr_file = Some((f, true));
+                } else if let Some(rest) = w.strip_prefix("2>") {
+                    let f = if !rest.is_empty() {
+                        rest.to_string()
+                    } else if wi + 1 < raw_words.len() {
+                        wi += 1;
+                        raw_words[wi].clone()
+                    } else {
+                        return Err(TclControl::Error(
+                            "can't specify \"2>\" as last word in command".to_string(),
+                        ));
+                    };
+                    stderr_file = Some((f, false));
+                } else {
+                    cmd_words.push(raw_words[wi].clone());
+                }
+                wi += 1;
+            }
             if cmd_words.is_empty() {
                 return Err(TclControl::Error(
                     "illegal must specify command".to_string(),
                 ));
             }
-            let mut child = Command::new(&cmd_words[0])
-                .args(&cmd_words[1..])
+            let mut cmd = Command::new(&cmd_words[0]);
+            cmd.args(&cmd_words[1..])
                 .current_dir(&self.cwd)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| TclControl::Error(e.to_string()))?;
+                .stdin(Stdio::piped());
+            let (mut child, stdout): (Child, Option<PipeOutput>) = if stderr_to_stdout {
+                let (rx, tx) = std::io::pipe().map_err(|e| TclControl::Error(e.to_string()))?;
+                let tx_err = tx.try_clone().map_err(|e| TclControl::Error(e.to_string()))?;
+                cmd.stdout(Stdio::from(tx)).stderr(Stdio::from(tx_err));
+                let child = cmd.spawn().map_err(|e| TclControl::Error(e.to_string()))?;
+                (child, Some(PipeOutput::Direct(BufReader::new(Box::new(rx)))))
+            } else {
+                cmd.stdout(Stdio::piped());
+                if let Some((f, append)) = stderr_file {
+                    let path = self.resolve_path(&f);
+                    let err_f = if append {
+                        fs::OpenOptions::new().create(true).append(true).open(path)
+                    } else {
+                        fs::File::create(path)
+                    }
+                    .map_err(|e| TclControl::Error(e.to_string()))?;
+                    cmd.stderr(Stdio::from(err_f));
+                } else {
+                    cmd.stderr(Stdio::null());
+                }
+                let mut child = cmd.spawn().map_err(|e| TclControl::Error(e.to_string()))?;
+                let out = child
+                    .stdout
+                    .take()
+                    .map(|out| PipeOutput::Direct(BufReader::new(Box::new(out))));
+                (child, out)
+            };
             let stdin = child.stdin.take();
-            let stdout = child.stdout.take().map(|out| PipeOutput::Direct(BufReader::new(out)));
             let id = format!("file{}", self.next_chan_id);
             self.next_chan_id += 1;
             self.channels.insert(
@@ -5434,9 +5591,57 @@ impl<'scope> TclInterp<'scope> {
             {
                 return { let _scope = crate::harness::enter_interp_scope(self); crate::harness::incrblob_close(&host_rc, id) };
             }
+            if let Some(dir) = args.get(1) {
+                if let Some(OpenChannel::Pipe { stdin, stdout, .. }) = self.channels.get_mut(id) {
+                    if dir.starts_with('w') {
+                        drop(stdin.take());
+                        return Ok(String::new());
+                    } else if dir.starts_with('r') {
+                        drop(stdout.take());
+                        self.readable_events.retain(|(channel, _)| channel != id);
+                        return Ok(String::new());
+                    }
+                }
+                return Err(TclControl::Error(format!(
+                    "bad direction \"{dir}\": must be \"read\" or \"write\""
+                )));
+            }
             if let Some(mut ch) = self.channels.remove(id) {
                 self.readable_events.retain(|(channel, _)| channel != id);
-                ch.close_bounded();
+                if let Some((child_pid, status)) = ch.close_bounded() {
+                    #[cfg(unix)]
+                    let signal = {
+                        use std::os::unix::process::ExitStatusExt;
+                        status.signal()
+                    };
+                    #[cfg(not(unix))]
+                    let signal: Option<i32> = None;
+                    if let Some(sig) = signal {
+                        let err_code = format_list(&[
+                            "CHILDKILLED".to_string(),
+                            child_pid.to_string(),
+                            tcl_signal_name(sig),
+                            tcl_signal_msg(sig).to_string(),
+                        ]);
+                        self.frames[0]
+                            .vars
+                            .insert("errorCode".to_string(), VarSlot::Scalar(err_code.into()));
+                        return Err(TclControl::Error(format!(
+                            "child killed: {}",
+                            tcl_signal_msg(sig)
+                        )));
+                    } else if !status.success() {
+                        if let Some(code) = status.code() {
+                            let err_code = format!("CHILDSTATUS {child_pid} {code}");
+                            self.frames[0]
+                                .vars
+                                .insert("errorCode".to_string(), VarSlot::Scalar(err_code.into()));
+                        }
+                        return Err(TclControl::Error(
+                            "child process exited abnormally".to_string(),
+                        ));
+                    }
+                }
             } else if !matches!(id.as_str(), "stdin" | "stdout" | "stderr") {
                 return Err(TclControl::Error(format!("can not find channel named \"{id}\"")));
             }
@@ -5537,6 +5742,16 @@ impl<'scope> TclInterp<'scope> {
                     self.timers.remove(index);
                 }
                 Ok(String::new())
+            }
+            [sub, script @ ..] if sub == "idle" && !script.is_empty() => {
+                let id = self.next_timer_id;
+                self.next_timer_id += 1;
+                self.timers.push(TimerEvent {
+                    id,
+                    due: Instant::now(),
+                    script: script.join(" "),
+                });
+                Ok(format!("after#{id}"))
             }
             [delay, script @ ..] => {
                 let millis = parse_tcl_int(delay).ok_or_else(|| {
@@ -5772,6 +5987,7 @@ impl<'scope> TclInterp<'scope> {
         let rest = &args[i..];
         let mut words: Vec<String> = Vec::new();
         let mut stdin_data: Option<Vec<u8>> = None;
+        let mut stdin_inherit = false;
         let mut stdout_file: Option<(String, bool)> = None;
         let mut stderr_file: Option<(String, bool)> = None;
         let mut stdout_chan: Option<String> = None;
@@ -5792,6 +6008,11 @@ impl<'scope> TclInterp<'scope> {
             let w = rest[j].as_str();
             if w == "|" {
                 return Err(TclControl::Error("exec pipelines are not supported".to_owned()));
+            } else if w.starts_with("<@") {
+                let Some(ch) = target(&mut j, 2) else { return Err(TclControl::Error("can't specify \"<@\" as last word in command".to_owned())) };
+                if ch == "stdin" {
+                    stdin_inherit = true;
+                }
             } else if w.starts_with("<<") {
                 let Some(v) = target(&mut j, 2) else { return Err(TclControl::Error("can't specify \"<<\" as last word in command".to_owned())) };
                 stdin_data = Some(v.into_bytes());
@@ -5833,13 +6054,74 @@ impl<'scope> TclInterp<'scope> {
         };
         let mut cmd = Command::new(prog);
         cmd.args(prog_args).current_dir(&self.cwd);
-        cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() });
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else if stdin_inherit {
+            cmd.stdin(Stdio::inherit());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let inherit_stdout = self.subprocess_mode && stdout_chan.as_deref() == Some("stdout");
+        let inherit_stderr = self.subprocess_mode && stderr_chan.as_deref() == Some("stderr");
+        let mut merged_rx: Option<std::io::PipeReader> = None;
+        if stderr_to_stdout && !inherit_stdout && !inherit_stderr {
+            let (rx, tx) = std::io::pipe().map_err(|e| TclControl::Error(e.to_string()))?;
+            let tx_err = tx.try_clone().map_err(|e| TclControl::Error(e.to_string()))?;
+            cmd.stdout(Stdio::from(tx)).stderr(Stdio::from(tx_err));
+            merged_rx = Some(rx);
+        } else {
+            if inherit_stdout {
+                cmd.stdout(Stdio::inherit());
+                stdout_chan = None;
+            } else {
+                cmd.stdout(Stdio::piped());
+            }
+            if inherit_stderr {
+                cmd.stderr(Stdio::inherit());
+                stderr_chan = None;
+            } else {
+                cmd.stderr(Stdio::piped());
+            }
+        }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return Err(TclControl::Error(format!("couldn't execute \"{prog}\": {e}"))),
         };
+        drop(cmd);
         let child_pid = child.id();
+        if let Some(mut rx) = merged_rx {
+            let writer = if let Some(data) = stdin_data
+                && let Some(mut stdin) = child.stdin.take()
+            {
+                Some(std::thread::spawn(move || {
+                    use std::io::Write as _;
+                    let _ = stdin.write_all(&data);
+                }))
+            } else {
+                None
+            };
+            let mut merged = Vec::new();
+            let _ = rx.read_to_end(&mut merged);
+            if let Some(w) = writer {
+                let _ = w.join();
+            }
+            let output = child.wait().map(|status| std::process::Output {
+                status,
+                stdout: merged,
+                stderr: Vec::new(),
+            });
+            return self.finish_exec(
+                child_pid,
+                output,
+                keep_newline,
+                ignore_stderr,
+                stdout_file,
+                stderr_file,
+                stdout_chan,
+                stderr_chan,
+                false,
+            );
+        }
         if let Some(data) = stdin_data
             && let Some(mut stdin) = child.stdin.take()
         {
@@ -5955,7 +6237,7 @@ impl<'scope> TclInterp<'scope> {
             let err_code = format_list(&[
                 "CHILDKILLED".to_string(),
                 child_pid.to_string(),
-                format!("SIG{signal}"),
+                tcl_signal_name(signal),
                 tcl_signal_msg(signal).to_string(),
             ]);
             self.frames[0]
@@ -7024,6 +7306,25 @@ fn list_rep(src: Option<&Rep>) -> Rep {
 }
 
 /// `Tcl_SignalMsg` (tclPosixStr.c).
+fn tcl_signal_name(signal: i32) -> String {
+    match signal {
+        1 => "SIGHUP".to_string(),
+        2 => "SIGINT".to_string(),
+        3 => "SIGQUIT".to_string(),
+        4 => "SIGILL".to_string(),
+        5 => "SIGTRAP".to_string(),
+        6 => "SIGABRT".to_string(),
+        7 => "SIGBUS".to_string(),
+        8 => "SIGFPE".to_string(),
+        9 => "SIGKILL".to_string(),
+        11 => "SIGSEGV".to_string(),
+        13 => "SIGPIPE".to_string(),
+        14 => "SIGALRM".to_string(),
+        15 => "SIGTERM".to_string(),
+        _ => format!("SIG{signal}"),
+    }
+}
+
 fn tcl_signal_msg(signal: i32) -> &'static str {
     match signal {
         1 => "hangup",

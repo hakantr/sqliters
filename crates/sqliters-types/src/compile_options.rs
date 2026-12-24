@@ -288,6 +288,22 @@ pub fn explain_comments_enabled() -> bool {
     EXPLAIN_COMMENTS_OPTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// SQLITE_ENABLE_SNAPSHOT (`wal.c`/`main.c`): off by default in cli-ref, enabled at runtime
+// by `sqlite3_rsync` or at compile time by the `snapshot` feature.
+static SNAPSHOT_OPTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(cfg!(feature = "snapshot"));
+
+/// Sets `SQLITE_ENABLE_SNAPSHOT` for this process (`sqlite3_rsync` enables it at start).
+pub fn set_snapshot_option(on: bool) {
+    SNAPSHOT_OPTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `SQLITE_ENABLE_SNAPSHOT`
+#[inline]
+pub fn snapshot_enabled() -> bool {
+    SNAPSHOT_OPTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION` (`func.c`/`resolve.c`/`expr.c`).
 pub const fn unknown_sql_function_enabled() -> bool {
     cfg!(feature = "unknown-sql-function")
@@ -578,7 +594,7 @@ pub fn compile_options() -> Vec<&'static str> {
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }
-    if cfg!(feature = "snapshot") {
+    if SNAPSHOT_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
         let name = "ENABLE_SNAPSHOT";
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);

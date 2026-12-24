@@ -431,13 +431,13 @@ pub struct WalFrameInput<'a> {
 
 /// Opaque WAL snapshot handle (`sqlite3_snapshot`, `wal.c:4648-4738`), storing a verbatim
 /// 48-byte copy of `WalIndexHdr` (`SQLITE_ENABLE_SNAPSHOT`).
-#[cfg(feature = "snapshot")]
+#[cfg(feature = "snapshot-code")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalSnapshot {
     pub(crate) hdr: WalIndexHeaderData,
 }
 
-#[cfg(feature = "snapshot")]
+#[cfg(feature = "snapshot-code")]
 impl WalSnapshot {
     /// Serialized byte size of `sqlite3_snapshot` (`sizeof(WalIndexHdr) == 48`).
     pub const SIZE: usize = sqliters_vfs::shm::WALINDEX_HDR_COPY_LEN;
@@ -524,11 +524,11 @@ pub struct Wal {
     write_lock: bool,
     i_re_cksum: u32,
     i_callback: u32,
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     snapshot: Option<WalIndexHeaderData>,
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     b_get_snapshot: bool,
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     snapshot_ckpt_shared_locked: bool,
 }
 
@@ -634,11 +634,11 @@ impl Wal {
             write_lock: false,
             i_re_cksum: 0,
             i_callback: 0,
-            #[cfg(feature = "snapshot")]
+            #[cfg(feature = "snapshot-code")]
             snapshot: None,
-            #[cfg(feature = "snapshot")]
+            #[cfg(feature = "snapshot-code")]
             b_get_snapshot: false,
-            #[cfg(feature = "snapshot")]
+            #[cfg(feature = "snapshot-code")]
             snapshot_ckpt_shared_locked: false,
         })
     }
@@ -808,14 +808,14 @@ impl Wal {
         let mut changed = false;
         let mut cnt = 0u32;
 
-        #[cfg(feature = "snapshot")]
+        #[cfg(feature = "snapshot-code")]
         let p_snapshot = self.snapshot;
-        #[cfg(feature = "snapshot")]
+        #[cfg(feature = "snapshot-code")]
         let mut b_changed = false;
-        #[cfg(feature = "snapshot")]
+        #[cfg(feature = "snapshot-code")]
         let mut ckpt_lock_here = false;
 
-        #[cfg(feature = "snapshot")]
+        #[cfg(feature = "snapshot-code")]
         if let Some(snap) = p_snapshot {
             if !self.hdr_valid || snap != self.hdr {
                 b_changed = true;
@@ -838,7 +838,7 @@ impl Wal {
             }
         };
 
-        #[cfg(feature = "snapshot")]
+        #[cfg(feature = "snapshot-code")]
         if res.is_ok()
             && let Some(snap) = p_snapshot
             && snap != self.hdr
@@ -881,7 +881,7 @@ impl Wal {
             }
         }
 
-        #[cfg(feature = "snapshot")]
+        #[cfg(feature = "snapshot-code")]
         if ckpt_lock_here
             && let Some(ref shm) = self.shm
         {
@@ -895,7 +895,7 @@ impl Wal {
     }
 
     /// `sqlite3WalSnapshotGet` (`wal.c:4648-4667`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_get(&self) -> Result<WalSnapshot> {
         // wal.c:4655: memcmp(&pWal->hdr.aFrameCksum[0], aZero, 16)==0 checks both
         // aFrameCksum[0..2] (8 bytes) and aSalt[0..2] (8 bytes).
@@ -912,7 +912,7 @@ impl Wal {
     }
 
     /// `sqlite3WalSnapshotOpen` (`wal.c:4672-4689`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_open(&mut self, snapshot: Option<WalSnapshot>) {
         if let Some(snap) = snapshot
             && snap.hdr.version == 0
@@ -927,7 +927,7 @@ impl Wal {
 
     /// `sqlite3WalSnapshotCheck` (`wal.c:4712-4729`): takes SHARED `WAL_CKPT_LOCK` and verifies
     /// `snapshot` is still available; releases the lock on any error.
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_check(
         &mut self,
         db_file: &dyn VfsFile,
@@ -968,7 +968,7 @@ impl Wal {
 
     /// `sqlite3WalSnapshotUnlock` (`wal.c:4735-4738`): releases SHARED `WAL_CKPT_LOCK` acquired
     /// by [`Self::snapshot_check`].
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_unlock(&mut self) {
         if self.snapshot_ckpt_shared_locked {
             self.snapshot_ckpt_shared_locked = false;
@@ -980,7 +980,7 @@ impl Wal {
 
     /// `sqlite3WalSnapshotRecover` (`wal.c:3383-3472`): attempts to reduce `nBackfillAttempted`
     /// down toward `nBackfill` by comparing WAL frame images against the main database file.
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_recover(&mut self, db_file: &dyn VfsFile) -> Result<()> {
         let sz_page = if self.sz_page >= 512 {
             self.sz_page
@@ -1146,10 +1146,10 @@ impl Wal {
                 self.hdr = h;
                 self.hdr_valid = true;
             }
-            #[cfg(feature = "snapshot")]
+            #[cfg(feature = "snapshot-code")]
             let allow_read0 =
                 (!self.b_get_snapshot && self.snapshot.is_none()) || self.hdr.mx_frame == 0;
-            #[cfg(not(feature = "snapshot"))]
+            #[cfg(not(feature = "snapshot-code"))]
             let allow_read0 = true;
             if !use_wal && self.heap_index.ckpt.n_backfill == self.hdr.mx_frame && allow_read0 {
                 self.read_lock = Some(0);
@@ -1157,7 +1157,7 @@ impl Wal {
             } else {
                 #[allow(unused_mut)]
                 let mut mx_frame = self.hdr.mx_frame;
-                #[cfg(feature = "snapshot")]
+                #[cfg(feature = "snapshot-code")]
                 if let Some(snap) = self.snapshot
                     && snap.mx_frame < mx_frame
                 {
@@ -1207,10 +1207,10 @@ impl Wal {
 
         // Step A.2 (`!use_wal && nBackfill == hdr.mx_frame`): acquire `READ(0)` and re-verify header.
         // wal.c:3230: when taking or opening a snapshot on a non-empty WAL, avoid READ(0).
-        #[cfg(feature = "snapshot")]
+        #[cfg(feature = "snapshot-code")]
         let allow_read0 =
             (!self.b_get_snapshot && self.snapshot.is_none()) || self.hdr.mx_frame == 0;
-        #[cfg(not(feature = "snapshot"))]
+        #[cfg(not(feature = "snapshot-code"))]
         let allow_read0 = true;
         if !use_wal && ckpt_info.n_backfill == self.hdr.mx_frame && allow_read0 {
             match WalShm::acquire_owned_read_slot_with_mark(shm_ref, 0, None, exclusive_db) {
@@ -1235,7 +1235,7 @@ impl Wal {
         // while `READMARK_NOT_USED` (`0xffff_ffff`) is NEVER selectable even if `mx_frame == u32::MAX`!).
         #[allow(unused_mut)]
         let mut mx_frame = self.hdr.mx_frame;
-        #[cfg(feature = "snapshot")]
+        #[cfg(feature = "snapshot-code")]
         if let Some(snap) = self.snapshot
             && snap.mx_frame < mx_frame
         {

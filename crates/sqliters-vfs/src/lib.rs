@@ -86,6 +86,12 @@ pub use sys::localtime::local_time_parts;
 /// `-DSQLITE_NO_SYNC=1` (os_unix.c `full_fsync()`): the process syncs nothing and only `fstat()`s.
 #[cfg(unix)]
 pub use sys::unix::set_no_sync;
+/// POSIX signal and `poll`/`inotify` helpers for `sqlite3_rsync`.
+#[cfg(unix)]
+pub use sys::unix::{
+    RsyncWalWatcher, rsync_ignore_ctrl_c, rsync_ignore_sigpipe, rsync_install_stop_signals,
+    rsync_poll_flood, rsync_restore_default_signals, rsync_stop_requested,
+};
 /// `seekAndRead()`'s `osPread64()` (os_unix.c:3697): the `SQLITE_DEBUG` check of unixWrite
 /// reads the change counter through the system-call table; the harness, which emulates that
 /// check, asks here whether a test made the call fail (the result is ignored there).

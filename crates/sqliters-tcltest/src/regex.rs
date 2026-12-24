@@ -674,10 +674,30 @@ impl<'a> Parser<'a> {
                     'n' => Ok(Node::Literal('\n')),
                     'r' => Ok(Node::Literal('\r')),
                     't' => Ok(Node::Literal('\t')),
+                    'x' => Ok(Node::Literal(self.parse_hex_escape())),
                     other => Ok(Node::Literal(other)),
                 }
             }
             other => Ok(Node::Literal(other)),
+        }
+    }
+
+    fn parse_hex_escape(&mut self) -> char {
+        let mut val = 0u32;
+        let mut digits = 0;
+        while digits < 2 && self.pos < self.chars.len() {
+            if let Some(d) = self.chars[self.pos].to_digit(16) {
+                val = (val << 4) | d;
+                self.pos += 1;
+                digits += 1;
+            } else {
+                break;
+            }
+        }
+        if digits == 0 {
+            'x'
+        } else {
+            char::from_u32(val).unwrap_or('\u{FFFD}')
         }
     }
 
@@ -734,6 +754,7 @@ impl<'a> Parser<'a> {
                     'n' => '\n',
                     'r' => '\r',
                     't' => '\t',
+                    'x' => self.parse_hex_escape(),
                     other => other,
                 }
             } else {
@@ -755,6 +776,7 @@ impl<'a> Parser<'a> {
                         'n' => '\n',
                         'r' => '\r',
                         't' => '\t',
+                        'x' => self.parse_hex_escape(),
                         other => other,
                     }
                 } else {

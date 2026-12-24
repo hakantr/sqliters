@@ -34,7 +34,7 @@ pub(crate) fn corrupt_pgno(pgno: u32, why: impl Into<String>) -> SqliteError {
 }
 
 pub use sqliters_pager::{AutoVacuumMode, BackupTracker};
-#[cfg(feature = "snapshot")]
+#[cfg(feature = "snapshot-code")]
 pub use sqliters_pager::WalSnapshot;
 use sqliters_pager::{
     JournalMode, LockingMode, PageLoadCheck, Pager, PagerOpenOptions, TransactionState,
@@ -1627,31 +1627,31 @@ impl BtShared {
     }
 
     /// `sqlite3PagerSnapshotGet` forwarding (`SQLITE_ENABLE_SNAPSHOT`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_get(&self) -> Result<WalSnapshot> {
         self.pager.snapshot_get()
     }
 
     /// `sqlite3PagerSnapshotOpen` forwarding (`SQLITE_ENABLE_SNAPSHOT`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_open(&mut self, snapshot: Option<WalSnapshot>) -> Result<()> {
         self.pager.snapshot_open(snapshot)
     }
 
     /// `sqlite3PagerSnapshotRecover` forwarding (`SQLITE_ENABLE_SNAPSHOT`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_recover(&mut self) -> Result<()> {
         self.pager.snapshot_recover()
     }
 
     /// `sqlite3PagerSnapshotCheck` forwarding (`SQLITE_ENABLE_SNAPSHOT`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_check(&mut self, snapshot: &WalSnapshot) -> Result<()> {
         self.pager.snapshot_check(snapshot)
     }
 
     /// `sqlite3PagerSnapshotUnlock` forwarding (`SQLITE_ENABLE_SNAPSHOT`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_unlock(&mut self) {
         self.pager.snapshot_unlock();
     }

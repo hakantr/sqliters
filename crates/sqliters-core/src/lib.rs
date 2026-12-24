@@ -79,7 +79,7 @@ pub use sqliters_pager::{
     AutoVacuumMode, DatabaseHeader, JournalMode, LockingMode, WalCheckpointMode,
     WalCheckpointResult,
 };
-#[cfg(feature = "snapshot")]
+#[cfg(feature = "snapshot-code")]
 pub use sqliters_pager::WalSnapshot;
 #[cfg(feature = "unlock-notify")]
 pub use sqliters_types::unlock_notify::{UnlockNotifyFn, UnlockNotifyRegistration};
@@ -6880,7 +6880,7 @@ impl Connection {
     }
 
     /// `sqlite3_snapshot_get(db, zDb, &pSnapshot)` (`main.c:5196-5228`, `SQLITE_ENABLE_SNAPSHOT`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_get(&self, db_name: &str) -> Result<WalSnapshot> {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
@@ -6908,7 +6908,7 @@ impl Connection {
     }
 
     /// `sqlite3_snapshot_open(db, zDb, pSnapshot)` (`main.c:5234-5282`, `SQLITE_ENABLE_SNAPSHOT`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_open(&self, db_name: &str, snapshot: &WalSnapshot) -> Result<()> {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
@@ -6961,7 +6961,7 @@ impl Connection {
     }
 
     /// `sqlite3_snapshot_recover(db, zDb)` (`main.c:5289-5317`, `SQLITE_ENABLE_SNAPSHOT`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     pub fn snapshot_recover(&self, db_name: &str) -> Result<()> {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
@@ -6984,7 +6984,7 @@ impl Connection {
     }
 
     /// `sqlite3_snapshot_cmp(p1, p2)` (`wal.c:4696-4716`, trunk `e485cae`).
-    #[cfg(feature = "snapshot")]
+    #[cfg(feature = "snapshot-code")]
     #[inline]
     pub fn snapshot_cmp(p1: &WalSnapshot, p2: &WalSnapshot) -> i32 {
         WalSnapshot::cmp(p1, p2)
