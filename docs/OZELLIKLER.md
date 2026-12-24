@@ -86,7 +86,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `MATH_FUNCTIONS` | `math-functions` | 5 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | `ceil`…`pi` (func.c:3587): kapalıyken `BUILTIN_FUNCS` girdileri `sqliters-codegen/src/builtin_gate.rs` ile elenir (bağlama, `pragma_function_list`, `no such function`). `PRAGMA compile_options`'ta `ENABLE_MATH_FUNCTIONS` yalnız açıkken |
 | `PERCENTILE` | `percentile` | 4 | var | |
 | `COLUMN_METADATA` | `column-metadata` | 13 | var (Cargo feature; varsayılan kapalı) | `COLNAME_N=5`, `sqlite3_column_{database,table,origin}_name[16]`, sanal tablo `sqlite3_table_column_metadata`, CLI `.stats stmt` (`colmeta`/`capi2`/`capi3`/`capi3c`/`thread004` 809/809 PASS, `c4772296`) |
-| `EXPLAIN_COMMENTS` | `explain-comments` | 18 | var (Cargo feature + `set_explain_comments_option`; varsayılan kapalı, testfixture açık) | `VdbeOp.z_comment`, `OPCODE_SYNOPSIS`, `displayComment` (`vdbeaux.c:1762`), `EXPLAIN` ve `bytecode()` `comment` sütunu (`a5b29674`; varsayılan `explain_tests` 5/5 PASS) |
+| `EXPLAIN_COMMENTS` | `explain-comments` | 18 | var (Cargo feature + `set_explain_comments_option`; varsayılan kapalı, testfixture açık) | Seyrek `op_comments` yan tablosu (`b347ce47`), `OPCODE_SYNOPSIS`, `displayComment` (`vdbeaux.c:1762`), `EXPLAIN` ve `bytecode()` `comment` sütunu (`a5b29674`; `explain_tests` 5/5, `memsubsys1` 23/23 PASS) |
 | `STMT_SCANSTATUS` | `stmt-scanstatus` | 32 | var (Cargo feature; varsayılan kapalı) | `sqlite3_stmt_scanstatus[_v2|_reset]`, `DBCONFIG_STMT_SCANSTATUS`, `bytecode()` `nexec`/`ncycle`, CLI `.scanstats on|est` (`scanstatus` 62/62, `scanstatus2` 23/23 PASS, `02962ae0`) |
 | `TUNING` | `tuning` | 3 | var (Cargo feature; varsayılan kapalı) | `sqlite3Tuning[28]` (27/27 `Tuning(D,ID)` noktası), `SQLITE_TESTCTRL_TUNE`, CLI `.testctrl tune` (`35f43079`) |
 
@@ -132,14 +132,14 @@ C'de bunlar kütüphanenin (`sqlite3.c`) parçası değildir; kabuk (`shell.c.in
 | `SETLK_TIMEOUT` | `setlk-timeout` | 56 | doğrulanacak | |
 | `LOCKING_STYLE` | `locking-style` | 42 | yok | macOS/AFP kilit stilleri |
 | `8_3_NAMES` | `8-3-names` | 11 | var (Cargo feature; varsayılan kapalı) | `ENABLE_8_3_NAMES=1`, `.nal`/`.wal`/`.shm`/super-journal 8.3 sonek dönüşümü (`8_3_names.test` 19/19 PASS, `c74c1265`) |
-| `ATOMIC_WRITE`, `BATCH_ATOMIC_WRITE` | `atomic-write`, `batch-atomic-write` | 21 | yok | F2FS batch atomic |
+| `ATOMIC_WRITE`, `BATCH_ATOMIC_WRITE` | `atomic-write`, `batch-atomic-write` | 21 | var (Cargo feature; varsayılan kapalı) | Tek sayfa atomik yazma ve F2FS toplu atomik yazma (`BEGIN/COMMIT/ROLLBACK_ATOMIC_WRITE` + trunk `1a4affa`; `atomic3.test` 9/9 PASS, `3b25319b`) |
 | `MEMORY_MANAGEMENT` | `memory-management` | 13 | var (Cargo feature; varsayılan kapalı) | `sqlite3_release_memory` + `pcache` LRU boşaltma + trunk `4460306` (`softheap1` 7/7, `memdb` 333/333 PASS, `c74c1265`) |
 | `OVERSIZE_CELL_CHECK` | `oversize-cell-check` | 2 | var (Cargo feature; varsayılan kapalı) | Yeni bağlantılarda `cell_size_check` varsayılan açık (`main.c:3578`, `143575b3`) |
 | `URI_00_ERROR` | `uri-00-error` | 2 | var (Cargo feature; varsayılan kapalı) | URI `%00` hata kontrolü (`main.c:3250`, `uri` 104/104, `uri2` 21/21 PASS, `143575b3`) |
-| `MULTIPLEX` (test VFS) | `multiplex` | – | yok | `multiplex.test` |
-| `VFSTRACE` | `vfstrace` | – | yok | CLI `.vfstrace` |
-| `os_kv.c` (kvvfs, `SQLITE_ENABLE_...` yok: her zaman derlenir, `sqlite3_vfs_find("kvvfs")`) | `kvvfs` | – | yok | bb144c77/033e67e (bozuk sayfalarda bellek taşması) bu özellik gelince portlanır; testfixture'da kvvfs testi yok, CLI `--vfs kvvfs` ve `kvvfs*.test` ister |
-| `FILESTAT`, `WALSTAT` | `filestat`, `walstat` | 13 | yok | |
+| `MULTIPLEX` (test VFS) | `multiplex` | – | var (Cargo feature; varsayılan kapalı) | `test_multiplex.c` VFS sarmalayıcısı (`sqliters-vfs/src/multiplex.rs`), CLI `-multiplex` (`multiplex2` 8/8, `multiplex4` 14/14 PASS, `66bec8f8`) |
+| `VFSTRACE` | `vfstrace` | – | var (Cargo feature; varsayılan kapalı) | `ext/misc/vfstrace.c` VFS izleme sarmalayıcısı (`sqliters-vfs/src/vfstrace.rs`), `PRAGMA vfstrace`, CLI `-vfstrace` (`66bec8f8`) |
+| `os_kv.c` (kvvfs, `SQLITE_OS_KV_OPTIONAL`) | `kvvfs` | – | var (Cargo feature; varsayılan kapalı) | `os_kv.c:1-1151` + `:localStorage:`/`:sessionStorage:` + CLI `-vfs kvvfs` + trunk `033e67e` & `9621574` (`ece6e406`; canlı C `-DSQLITE_OS_KV_OPTIONAL` ile çift yönlü %100 eşit) |
+| `FILESTAT`, `WALSTAT` | `filestat`, `walstat` | 13 | var (Cargo feature; varsayılan kapalı) | `sqlite_filestat(?schema?)` (`os_unix.c:4533`) ve `sqlite_walstat(?schema?)` (`wal.c:4425`) JSON tanı fonksiyonları (`66bec8f8`) |
 | `SORTER_MMAP` | `sorter-mmap` | 1 | var (Cargo feature; varsayılan kapalı) | Sıralayıcı mmap sınırı varsayılan `0x7fffffff` (`main.c:3514`, `143575b3`) |
 | `CORRUPT_PGNO` | `corrupt-pgno` | 2 | var (Cargo feature; varsayılan kapalı) | `"database corruption page %d of %s"` tanı kaydı (`main.c:4075`, `143575b3`) |
 
@@ -176,7 +176,7 @@ Bu uzantılar `sqliters-cli` (ve gerekirse `sqliters-ext`) içinde ayrı feature
 | `uint`, `decimal`, `ieee754`, `base64`, `base85` | var (doğrulanacak) | `regexp`, `series`, `fileio`, `completion` | var |
 | `appendvfs` | var (`sqliters-vfs/appendvfs` = kök `ext-appendvfs`; CLI ve `tclsuite` açar: `-append`, `.open --append`, `file:...?vfs=apndvfs`; CLI dosyayı sonundaki işaretle tanır, deduceDatabaseType) | `zipfile`, `sqlar` (`.archive`) | var (saf `std` RFC 1951/1950 `deflate`/`zlib`, `ext-zipfile` + `ext-sqlar` + CLI `.archive`/`-A`/`-zip`; `zipfile*.test` ve `shell8.test` 30/30 PASS) |
 | `expert` (`.expert`) | var (`ext-expert` + CLI `.expert`, `expert1.test` 131/131 PASS) | `intck` (`.intck`) | var |
-| `stmtrand`, `diskused` | var | `vfstrace`, `memtrace`, `pcachetrace` | yok |
+| `stmtrand`, `diskused` | var | `vfstrace`, `memtrace`, `pcachetrace` | kısmi (`vfstrace` var: `66bec8f8`; `memtrace`/`pcachetrace` yok) |
 | `recover`, `dbdata` (`.recover`) | var (`ext-recover`, `ext-dbdata`, CLI `.recover`; `recover*.test` 20/20 PASS) | `tryeval` (trunk'ta yeni) | var (`ext-tryeval`) |
 | `optname`, `strdup`, `sqlite3_stdio` | C'ye özgü yardımcılar | | |
 

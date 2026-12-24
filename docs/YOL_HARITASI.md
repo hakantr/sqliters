@@ -308,7 +308,7 @@ Değişen satır sayısıyla `src/` dosyaları:
       - 23b355f (`sqlite3_stmt_explain` yok).
     - Kalanlar iç içe yürütmeye bağlı (Y-13 ile ilişkili): bestindexH, schemareset, misc003, misc004.
 - [x] F2.3 Depolama: `btree.c` 116, `wal.c` 88, `pager.c`, `pcache1.c`, `memdb.c`, `os_unix.c`, `backup.c`, `btmutex.c`, `vacuum.c`. 44 C commit'i tek tek tabloya döküldü (`docs/devir/btree-esit.md`): 15'i portta zaten vardı, 10'u port edildi (83475b9 … 62f6d8b, e96b343), 19'u geçerli değil. Rastgele bayt fark testleri C ile aynı: ATTACH, TEMP, WAL ve 4 checkpoint kipi, iki bağlantı. Açık kalanlar:
-  - Özellik gelince alınacaklar: e485cae (SNAPSHOT), 4460306 (MEMORY_MANAGEMENT), ef1ce9f (API_ARMOR), 1a4affa (BATCH_ATOMIC_WRITE), fe0b2bc (`SQLITE_FCNTL_NULL_IO` dosya kontrolü portlanınca).
+  - Özellik gelince alınacaklar: `e485cae` (SNAPSHOT, `eeb2ac12` `[x]`), `4460306` (MEMORY_MANAGEMENT, `c74c1265` `[x]`), `1a4affa` (BATCH_ATOMIC_WRITE, `3b25319b` `[x]`), `fe0b2bc` (`SQLITE_FCNTL_NULL_IO`, `3b25319b` `[x]`); kalan: `ef1ce9f` (API_ARMOR).
   - 2692a56'nın `vdbeapi.c` yarısı (`bPendingSchemaReset`, F2.2/F2.4).
   - walroshm.test için testvfs `xShmMap` READONLY ve `LOCK_TIMEOUT` (F2.7).
 - [ ] F2.4 Fonksiyonlar ve çekirdek: `json.c` 289, `func.c` 121, `main.c` 117, `date.c`, `printf.c`, `util.c`, `hash.c`, `global.c`, `mutex.c`, `loadext.c`, `carray.c`, `dbpage.c`, `dbstat.c`, `vtab.c`
@@ -349,14 +349,14 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 - [x] F4.5 `geopoly` (`5854b7d`).
 - [ ] F4.6 `rbu`.
 - [x] F4.7 Planlayıcı ve SQL seçenekleri (`docs/OZELLIKLER.md` §2.1'deki 19/19 özelliğin tamamı): `update-delete-limit` (`99b64993`), `ordered-set-aggregates` (`0feb7121`), `null-trim` (`2612812b`), `sorter-references` (`ac3a48b3`, trunk `07c55dd`), `cursor-hints` (`1251ee02`), `costmult` (`b31f23ad`), `qpsg` (`b31f23ad`), `column-used-mask` (`b31f23ad`), `hidden-columns` (`59e2ae8d`), `offset-sql-func` (`76188b55`), `unknown-sql-function` (`cf028b1e`), `sandbox-function` (`b51af0ba`), `normalize` (`5ab2c597`), `column-metadata` (vtab dahil, `c4772296`), `stmt-scanstatus` (`02962ae0`), `tuning` (`35f43079`).
-- [ ] F4.8 Depolama ve eşzamanlılık: `snapshot`, `shared-cache` + `unlock-notify`, `setlk-timeout`, `atomic-write`/`batch-atomic-write`, `memory-management`, `oversize-cell-check`, `uri-00-error`, `filestat`/`walstat`, `sorter-mmap`, `corrupt-pgno`, `locking-style`.
+- [ ] F4.8 Depolama ve eşzamanlılık: `snapshot` (`eeb2ac12` `[x]`), `shared-cache` + `unlock-notify` (`5b6b7de2` `[x]`), `setlk-timeout`, `atomic-write`/`batch-atomic-write` (`3b25319b` `[x]`, `atomic3` 9/9), `memory-management` (`c74c1265` `[x]`), `oversize-cell-check` (`143575b3` `[x]`), `uri-00-error` (`143575b3` `[x]`), `filestat`/`walstat` (`66bec8f8` `[x]`), `vfstrace`/`multiplex` (`66bec8f8` `[x]`, `multiplex2/4` 22/22), `sorter-mmap` (`143575b3` `[x]`), `corrupt-pgno` (`143575b3` `[x]`), `locking-style` (macOS/AFP).
   - Paylaşımlı önbellek (2026-12-08): C'nin varsayılan derlemesinde var (SQLITE_OMIT_SHARED_CACHE tanımsız), ~45 test dosyası buna bağlı. Envanter ve D1-D6 planı `docs/tasarim/shared-cache.md` (R45). D1 `BtShared`/`Btree` tutamacı/`SharedSlot`, btmutex.c enter/leave: R48 (`7860feb9`). D2-D3 (açılışta paylaşım, `cache=shared`, tablo kilitleri): R50. D4 (şema paylaşımı) eski `schema.rs` yükleyicisinin kalkmasına bağlı. `unlock-notify` C testfixture'ında kapalı (unlock_notify 0).
   - Paylaşımlı önbellek D2/D3 birleştirildi (`81b239b`, R50 `d64e5042`): açılışta BtShared paylaşımı, `cache=shared`, tablo kilitleri, OP_TableLock. Kalan: tek şema deposu (Y-62, R54), D4 şema paylaşımı, D5 read_uncommitted, EnterAll API noktalarında, yetenek açılışı.
 - [ ] F4.9 Tanı: `debug` (`vdbe_trace`, `parser_trace`, iddialar), `api-armor`, `treetrace`/`wheretrace`/`iotrace`/`sqllog`.
 - [ ] F4.10 `vec1` (trunk'taki vektör uzantısı).
 - [ ] F4.11 testfixture'a gömülü `ext/misc` uzantıları; sıra, onları kullanan test dosyası sayısına göre. `cksumvfs` öncelikli (C açığı).
   - **Durum (2026-12-07, `5854b7d`):** GEOPOLY ve carray (af2a8f2, Y-31 2c00dd8), carray bütçe noktaları (c71a167: carrayfault 17 → 49, C 181; kalan fark open/prepare/VFS ayırmalarında), appendvfs (6f5ad2b, `ext-appendvfs`; CLI `-append`, port'un ürettiği dosya C kabuğununkiyle bayt bayt aynı; avfs 13/18, kalanı Y-34). Kalan: swarmvtab, cksumvfs.
-- [ ] F4.13 `kvvfs` (`SQLITE_OS_KV`, ext/wasm dışında `os_kv.c`): port'ta yok. Trunk 033e67e (bozuk sayfalarda bellek taşması) bu madde gelince ele alınır.
+- [x] F4.13 `kvvfs` (`SQLITE_OS_KV_OPTIONAL`, `os_kv.c:1-1151`): `crates/sqliters-vfs/src/kvvfs.rs`, `:localStorage:`/`:sessionStorage:`, `file:local?vfs=kvvfs`, CLI `-vfs kvvfs`, trunk `033e67e` (bozuk sayfalarda sınır denetimi) ve trunk `9621574` (sıcak günlük kurtarma) dahil port edildi (`ece6e406`, birleştirme `cb32edb3`; canlı C `-DSQLITE_OS_KV_OPTIONAL` ↔ Rust çift yönlü uyumluluk %100 eşit).
 - [ ] F4.12 "Karar" maddeleri (`icu`, `memsys3/5`, `load-extension`), kullanıcı kararına göre.
 
 ## Faz 5 — CLI ve araçlar
