@@ -128,7 +128,7 @@ C'de bunlar kütüphanenin (`sqlite3.c`) parçası değildir; kabuk (`shell.c.in
 |---|---|---|---|---|
 | `SNAPSHOT` | `snapshot` | 23 | var (Cargo feature; varsayılan kapalı) | `sqlite3_snapshot_{get,open,cmp,recover,free}` + trunk `e485cae` (`snapshot`, `snapshot2/3/4/up/fault` 554/554 PASS, `eeb2ac12`) |
 | `UNLOCK_NOTIFY` | `unlock-notify` | 15 | var (Cargo feature; varsayılan kapalı) | `notify.c` `sqlite3_unlock_notify` + paylaşımlı önbellek engelleme/kilit açma kancaları (`notify1/2/3` 324/324 PASS, `5b6b7de2`) |
-| `SETLK_TIMEOUT` | `setlk-timeout` | 56 | doğrulanacak | |
+| `SETLK_TIMEOUT` | `setlk-timeout` | 57 | var (Cargo feature; varsayılan kapalı) | `SQLITE_ENABLE_SETLK_TIMEOUT=1`, `SQLITE_FCNTL_LOCK_TIMEOUT`/`BLOCK_ON_CONNECT`, POSIX `F_SETLKW`/ms-zaman aşımlı `F_SETLK` (`SQLITE_BUSY_TIMEOUT`), `UnixShmNode` yuva-başına mutex'ler, `sqlite3_setlk_timeout` + CLI `.filectrl lock_timeout` (`walsetlk`/`2`/`3`/`recover`/`snapshot`/`walroshm` 6/6 = 109/109 PASS, `f301acef`) |
 | `LOCKING_STYLE` | `locking-style` | 42 | yok | macOS/AFP kilit stilleri |
 | `8_3_NAMES` | `8-3-names` | 11 | var (Cargo feature; varsayılan kapalı) | `ENABLE_8_3_NAMES=1`, `.nal`/`.wal`/`.shm`/super-journal 8.3 sonek dönüşümü (`8_3_names.test` 19/19 PASS, `c74c1265`) |
 | `ATOMIC_WRITE`, `BATCH_ATOMIC_WRITE` | `atomic-write`, `batch-atomic-write` | 21 | var (Cargo feature; varsayılan kapalı) | Tek sayfa atomik yazma ve F2FS toplu atomik yazma (`BEGIN/COMMIT/ROLLBACK_ATOMIC_WRITE` + trunk `1a4affa`; `atomic3.test` 9/9 PASS, `3b25319b`) |

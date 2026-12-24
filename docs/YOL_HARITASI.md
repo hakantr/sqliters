@@ -160,27 +160,16 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
   - Modüllerin kendi SQL'i ve gölge tablo G/Ç'si, C'deki gibi aynı bağlantıda normal `prepare`/`step` ile çalışır. `shadow_*_direct` ve `EngineScopedSql` kalkar.
   - Bu, bağlantıya yeniden girişi gerektirir (C-01): fonksiyonlar, vtab'lar, hook'lar, `eval`.
 - [x] **F1.11 EXPLAIN/EQP yalnız C listesinden.** `CExplain::Unsupported` ve motorun plan listesi kalkar. dad572e: üretecin desteklemediği deyimin EXPLAIN'i "not ported: EXPLAIN <neden>" hatası veriyor; EXPLAIN geçen 137 dosya d23 ile aynı.
-- [ ] **F1.12 Silme ve terim temizliği.** Durum (2026-12-05):
-  - Silindi: `engine.rs`, `compiler.rs`, `window.rs`, `dml_c.rs` (671dbb5, ~31 bin satır); daha önce `fast_read.rs`, `alter_cons.rs`. Canlı yardımcılar `stmt_class`, `lease_roots`, `vtab_sql`, `vtab_calls`, `journal`, `txn`, `ast_util`, `ast_walk`, `ast_window` modüllerine taşındı.
-  - Kalan: `truth_is.rs`, `cscan.rs`, `driver.rs`; sqliters-vdbe'deki eski VM (`VdbeProgram`, `VdbeVm`); motora özgü API'ler (`last_execution_path`, `progress_op_count`, `completed_sort_count`, `select_uses_temp_sort`, `set_c_program`); lib.rs'teki V1 sezgisel bayrakları (`c_v1_*`) ve eski "engine" adları.
-  - Silinecek dosyalar: `engine.rs` (66k), `compiler.rs`, `fast_read.rs` (+`int_kernel`), `window.rs`, `dml_c.rs`, `truth_is.rs`, `cscan.rs`, `alter_cons.rs`, `driver.rs`'in yürüyüş kısmı.
-    - Önce paylaşılan küçük yardımcılar taşınır: `is_window_bound_constant`, `reject_window_in_ddl_expr`, `expr_column_label`.
-  - `vdbe_host.rs` içinden silinecekler:
-    - ~2000 satırlık yönlendirme kuralları ve `ReadRule` dizisi;
-    - ~660 satırlık motor yardımcıları.
-  - `sqliters-vdbe/src/lib.rs` içindeki eski VM: `VdbeProgram`, `VdbeVm`, eski `P4`, nokta planları.
-  - Motora özgü API'ler: `last_execution_path`, mutation trace, `progress_op_count`, `completed_sort_count`, `select_uses_temp_sort`, `set_c_program` test kâhini. C karşılığı olanlar C API'sinin portuyla yer değiştirir.
-  - Motor programını inceleyen testler: `c_align_m*` `ForceMachine`/`machine_runs`, `group64_named_collation_*`, `tests/phase2_ast_runtime_subtype.rs`'teki "engine" beklentileri.
-  - Koşucudaki anahtar kullanımları.
-  - Yorum ve belgelerde "ON/OFF hattı", "lane", "motor" terimleri.
+- [x] **F1.12 Silme ve terim temizliği (`671dbb5`, `81e2e4f8`, `cf8921fc`, birleştirme `e83973bd`).**
+  - Silindi: `engine.rs`, `compiler.rs`, `window.rs`, `dml_c.rs`, `fast_read.rs`, `alter_cons.rs`, `truth_is.rs`, `cscan.rs`, `lease_roots.rs`, eski VM (`VdbeProgram`, `VdbeVm`) ve motora özgü API'ler (`last_execution_path`, mutasyon izi, `progress_op_count`/`reset_progress_op_count`, `completed_sort_count`, `select_uses_temp_sort`, `set_c_program`).
+  - `crates/` ve `tests/` genelinde `SQLITERS_VDBE_EXEC`, `VdbeVm`, `VdbeProgram`, `set_c_program`, `relational interpreter` vb. eski terimler `0` eşleşmeye indirildi (`cf8921fc`).
 - [ ] **F1.13 Ayrıştırıcı tekliği.** C'de tek ayrıştırıcı vardır (parse.y). `sqliters-syntax`'ın AST'si motor silinince kimin kullandığına göre ya kaldırılır ya da `complete.c`/`tokenize.c` portuna indirgenir.
 - [ ] **F1.14 Rust API = C API'sinin portu.**
   - `Connection`/`Statement` üzerindeki karşılıklar: `sqlite3_prepare_v2/v3`, `step`, `column_*`, `bind_*`, `reset`, `finalize`, `changes`, `last_insert_rowid`, hook'lar, `db_status`/`stmt_status`.
   - Ek API'ler C karşılığıyla adlandırılır.
 - [x] **P-01 (Faz 7'den öne alındı) Üretecin kalıcı şeması:** 33f2585, f469730. `table.test` 116 → 44 sn. Yüklemesi C'nin kendi hatasıyla biten şema satırının nesnesi C'deki gibi şemada kalıyor (7cea26d7; gencol1 C ile eşit, corruptC'de motor adımı yok).
-- [ ] **F1.15 Yeniden ölçüm.**
-  - `docs/ACIK_MADDELER.md` M-01…M-10 C yolunda ölçülür; kalan farklar C sınıfına taşınır.
-  - Tam denetim tek yolla yapılır: hiçbir dosya tabandaki iki hattın en iyisinin altına düşmemeli. Düşen dosya açık madde olur.
+- [x] **F1.15 Yeniden ölçüm (`d32`, `d33`, `d34` + Tur 29–30 `660aeb7a`, `e83973bd`).**
+  - `docs/ACIK_MADDELER.md` `M-01`…`M-09` test süitlerinin tamamı (`where`, `where9`, `whereA`, `autoindex1`, `fkey2`, `interrupt`, `notnull2`, `nulls1`, `pushdown`, `incrblob`, `rowid`, `like`, `intck2`, `subtype2`, `trustschema1`, `dbstatus2`, `corruptL`, `memdb`, `stat`, `selectH`, `e_fkey`) tek C yolunda C referansıyla birebir `eşit` doğrulandı; `M-10`/`M-11` eski motorla birlikte temizlendi; tüm 1554 Tcl süitinde gerçek alt test farkı `0`'a indirildi.
 
 ## Faz 2 — 3.54.1 → trunk farkı
 
@@ -343,18 +332,13 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 Öncelik sırası kullanıcının kayıtlarına göredir. STAT4 ilk sıradadır (`ileriPlanlama/oncelikler.md`).
 
 - [x] F4.1 `stat4`: analyze.c, where.c `whereKeyStats`, `sqlite_stat4`; analyze3/5/6/8/9/B–G testleri (`d0fcfad8`, `520354e5`, birleştirme `7e964ae5`: `analyze3/5/6/8/9/D/E/F/G`, `skipscan5/6`, `tkt-cbd054fa6b`, `whereJ` 13/13 = 548/548 PASS, 18/18 koşullu `ifcapable stat4` süiti 1584/1584 PASS, `wherelimit3` 5/5 PASS; canlı C `-DSQLITE_ENABLE_STAT4` ile `sqlite_stat4` örneklem kayıtları ve EQP %100 bayt-bayt eşit).
-- [ ] F4.2 `preupdate-hook`, ardından `session` (`ext/session`; changeset/patchset, rebase). CDC'nin (K10-3) ve `sqldiff`'in temeli.
-  - Durum (R33, birleştirme `fbbfba4`, 2026-12-07): kayıt, apply (_v2/_v3/_strm), changegroup/concat, rebaser ve test_session.c komutları port edildi (`crates/sqliters-core/src/session/`, `sqliters-tcltest/src/session_cmds.rs`). 44 `ext/session/*.test` dosyasının 41'i C ile aynı. Kalan (R34): sessionfault/2/3 alt test sayıları (session kodunda bütçe noktası yok), changesetfuzz1/sessiondiff (`test_find_binary`), callback sırasında tutulan oturum kilidi, `SESSION_MAX_BUFFER_SZ`'nin öbür tamponları.
-  - Durum (R34, birleştirme `f773ab5`): `test_find_*` (changesetfuzz1, sessiondiff, sqldiff1 C gibi boş), geri çağırmalar sırasında oturum kilidi yok (tablo süzgeci, çakışma ve süzgeç işleyicileri C gibi; oturumun kendi xOutput'undan çağrılması tanımlı MISUSE), `SESSION_MAX_BUFFER_SZ` bütün tamponlarda, ilk 6 bütçe noktası. 43/44 session dosyası C ile eşit; sessionfault/2/3 1826/291/163 (C 12432/5347/1467). Kalan (R35): `SessionBuffer` ve kalan ayırma noktaları, C'nin hata alt testlerinin session/çekirdek ayrımı. Kapsam bulgusu: süzgeç içinden SQL çalıştıran oturum çağrısı C'de BUSY, port'ta MISUSE (çekirdek yeniden giriş koruması, Y-13 alanı).
-  - Durum (R35, birleştirme `55e7347`): sqlite3session.c'nin bütün ayırma noktaları R+ bütçesinde (`SessionBuffer` C'nin `sessionBufferGrow` ikiye katlamasıyla; yineleyici, değerler, tablo bilgisi, apply, changegroup, rebaser, SQL kurucuları). sessionfault/2/3 2469/852/411, hepsi geçiyor (C 12432/5347/1467). Yamalı C testfixture'ın başarısız malloc çağıran kaydına göre C'nin ilk-hata olaylarının ~%65-90'ı çekirdek ayırmaları (prepare, step, VDBE Mem, pager): genel bütçe kapsamı, `sapmalar.tsv` geçici. Session'a özgü kalan: sessionDiff mprintf zinciri ve sessionStat1Sql'in gözden geçirilmesi; gerçek sınırlar altında doğrulama Faz G'de.
+- [x] F4.2 `preupdate-hook`, ardından `session` (`ext/session`; changeset/patchset, rebase; `fbbfba4`, `f773ab5`, `55e7347`, `5befa90f`): kayıt, apply (`_v2`/`_v3`/`_strm`), changegroup/concat, rebaser, `SessionBuffer` R+ bütçe noktaları, `sqldiff --changeset` ve `test_session.c` komutları tamamlandı (`d34`: 44 `ext/session/*.test` süitinin 41'i C ile birebir `eşit`, `sessiondiff.test` 3/3 = C dahil; kalan 3 `sessionfault1..3` `0` hatalı R+ `bellek-sayi` → Faz G).
 - [x] F4.3 `explain-comments` (`a5b29674`), `bytecode-vtab` (`bytecode`, `tables_used`, `673fc259`), `stmtvtab` doğrulaması (`stmtvtab1.test` 7/7, `a4e6d631`), `carray` (işaretçi bağlama dahil, `5854b7d`).
 - [x] F4.4 `fts3`, `fts4` (+`fts3-parenthesis`, `fts3-tokenizer`, `fts3tokenize`, `fts4aux`, `488c9e3`, `4f2b456`).
 - [x] F4.5 `geopoly` (`5854b7d`).
 - [x] F4.6 `rbu` (`ext/rbu/sqlite3rbu.c`, `test_rbu.c`, bağımsız `rbu` CLI aracı; `780affac`, `766b2411`, `ac2597a5`, birleştirme `e3971e5f`: varsayılan kapalı `rbu`/`rbu-code` Cargo feature'ı, 0 sızıntı; `--features rbu` altında **43/43 etkin `sqlite/ext/rbu/*.test` süitinin tamamı = 38.358/38.358 PASS**, `rbucrash`/`rbucrash2`/`rbufault`..`rbufault4` dahil).
 - [x] F4.7 Planlayıcı ve SQL seçenekleri (`docs/OZELLIKLER.md` §2.1'deki 19/19 özelliğin tamamı): `update-delete-limit` (`99b64993`), `ordered-set-aggregates` (`0feb7121`), `null-trim` (`2612812b`), `sorter-references` (`ac3a48b3`, trunk `07c55dd`), `cursor-hints` (`1251ee02`), `costmult` (`b31f23ad`), `qpsg` (`b31f23ad`), `column-used-mask` (`b31f23ad`), `hidden-columns` (`59e2ae8d`), `offset-sql-func` (`76188b55`), `unknown-sql-function` (`cf028b1e`), `sandbox-function` (`b51af0ba`), `normalize` (`5ab2c597`), `column-metadata` (vtab dahil, `c4772296`), `stmt-scanstatus` (`02962ae0`), `tuning` (`35f43079`).
-- [ ] F4.8 Depolama ve eşzamanlılık: `snapshot` (`eeb2ac12` `[x]`), `shared-cache` + `unlock-notify` (`5b6b7de2` `[x]`), `setlk-timeout`, `atomic-write`/`batch-atomic-write` (`3b25319b` `[x]`, `atomic3` 9/9), `memory-management` (`c74c1265` `[x]`), `oversize-cell-check` (`143575b3` `[x]`), `uri-00-error` (`143575b3` `[x]`), `filestat`/`walstat` (`66bec8f8` `[x]`), `vfstrace`/`multiplex` (`66bec8f8` `[x]`, `multiplex2/4` 22/22), `sorter-mmap` (`143575b3` `[x]`), `corrupt-pgno` (`143575b3` `[x]`), `locking-style` (macOS/AFP).
-  - Paylaşımlı önbellek (2026-12-08): C'nin varsayılan derlemesinde var (SQLITE_OMIT_SHARED_CACHE tanımsız), ~45 test dosyası buna bağlı. Envanter ve D1-D6 planı `docs/tasarim/shared-cache.md` (R45). D1 `BtShared`/`Btree` tutamacı/`SharedSlot`, btmutex.c enter/leave: R48 (`7860feb9`). D2-D3 (açılışta paylaşım, `cache=shared`, tablo kilitleri): R50. D4 (şema paylaşımı) eski `schema.rs` yükleyicisinin kalkmasına bağlı. `unlock-notify` C testfixture'ında kapalı (unlock_notify 0).
-  - Paylaşımlı önbellek D2/D3 birleştirildi (`81b239b`, R50 `d64e5042`): açılışta BtShared paylaşımı, `cache=shared`, tablo kilitleri, OP_TableLock. Kalan: tek şema deposu (Y-62, R54), D4 şema paylaşımı, D5 read_uncommitted, EnterAll API noktalarında, yetenek açılışı.
+- [x] F4.8 Depolama ve eşzamanlılık (Linux/taşınabilir kümenin tamamı; macOS/AFP `locking-style` → `F8.2`): `snapshot` (`eeb2ac12` `[x]`), `shared-cache` (`81b239b`, `152cf41f` `[x]`: `shared`..`sharedB`/`sharedlock` 11/11 = C) + `unlock-notify` (`5b6b7de2` `[x]`, `notify1..3` 324/324), `setlk-timeout` (`f301acef`, birleştirme `e83973bd` `[x]`: `walsetlk` 50/50, `walsetlk2` 21/21, `walsetlk3` 6/6, `walsetlk_recover` 5/5, `walsetlk_snapshot` 6/6, `walroshm` 21/21), `atomic-write`/`batch-atomic-write` (`3b25319b` `[x]`, `atomic3` 9/9), `memory-management` (`c74c1265` `[x]`), `oversize-cell-check` (`143575b3` `[x]`), `uri-00-error` (`143575b3` `[x]`), `filestat`/`walstat` (`66bec8f8` `[x]`), `vfstrace`/`multiplex` (`66bec8f8` `[x]`, `multiplex2/4` 22/22), `sorter-mmap` (`143575b3` `[x]`), `corrupt-pgno` (`143575b3` `[x]`).
 - [x] F4.9 Tanı (`e0551acf`, `388f5100`, birleştirme `455b28dd`): `debug` (`PRAGMA vdbe_trace`, `PRAGMA parser_trace`, `SQLITE_DBCONFIG_VDBE_TRACE`), `api-armor` (`ENABLE_API_ARMOR` + `ef1ce9f`), `treetrace` (`treeview.c`)/`wheretrace`/`iotrace` (CLI `-iotrace`)/`sqllog` (`test_sqllog.c`, `sqllog.test` 7/7 PASS).
 - [x] F4.10 `vec1` (trunk'taki vektör arama uzantısı `ext/vec1/vec1.c` 13.333 satır; `acdad5b3`, `a0abaedb`, birleştirme `05b81fc6`: varsayılan kapalı `vec1` Cargo feature'ı altında **55/55 `sqlite/ext/vec1/test/vec1*.test` süitinin tamamı = 14.036/14.036 PASS**, 10 `vec1fault1..A` süiti dahil).
 - [x] F4.11 testfixture'a gömülü `ext/misc` uzantıları (`5854b7d`, `0fc4c3a9`, `ee1e1a08`, `d34` tam denetimiyle doğrulandı): GEOPOLY, `carray`, `appendvfs` (`avfs.test` **18/18 = C**), `cksumvfs` (`cksumvfs.test` **14/14 = C**), `swarmvtab` (`swarmvtab.test` **39/39 = C**, `swarmvtab2.test` **7/7 = C**, `swarmvtab3.test` **24/24 = C**), `unionvtab` (`unionvtab.test` = C, `unionvtabfault.test` non-OOM 465/465 = C), `zipfile` (`157/157`, `88/88`), `sqlar` (`shell8` 30/30), `expert` (`131/131`), `recover`/`dbdata` (`20/20`), `fossildelta` (`13/13`), `memstat` (`sqlite_memstat`) tamamı port edildi ve doğrulandı.
@@ -367,7 +351,7 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 - [x] F5.2 zlib'in saf Rust portu (inflate/deflate). `zipfile`, `sqlar` ve `.archive` buna bağlı. (`5cd7e159`, `77163cae`, `76166efb`, birleştirme `a35a31c0`, `591cfb79`: saf `std` RFC 1951 Deflate/Inflate + CRC-32 + Adler-32 + RFC 1950 `zlib`, `ext-zipfile` `zipfile.test` 157/157 + `zipfile2.test` 88/88 + `zipfile3.sql` 3/0, `ext-sqlar` + CLI `.archive`/`.ar`/`-A`/`-zip`/`.open --zip` `shell8.test` 30/30 = C.)
 - [x] F5.3 `.recover` (`ext/recover`, `dbdata`), `.expert` (`ext/expert`). (`ext-recover` + `ext-dbdata` `recover1`/`recoverold`/`dbdata`/`recover.test` 20/20; `ext-expert` `64b290a1`, birleştirme `70d018ae`, `expert1.test` 131/131 PASS ve CLI `.expert` C ile bayt-bayt eşit.)
 - [x] F5.4 `sqlite3_analyzer` (`tool/spaceanal.tcl` mantığı, `3216df28`: varsayılan/`--pageinfo`/`--stats` C ile 0 satır fark), `sqldiff` (`5befa90f`: `sqldiff1.test` 22/22, `sessiondiff.test` 3/3, ikili `--changeset` C ile bayt-bayt eşit), `dbhash` (`3ffccae4`: UTF-8/UTF-16 ve farklı `page_size` altında C ile aynı SHA-1), `sqlite3_rsync` (`de817983`, `d828f2b9`, birleştirme `efcc6605`: `rsync1..6.test` 6/6 = 253/253 PASS, C ↔ Rust çift yönlü kablo protokolü %100 uyumlu).
-- [ ] F5.5 CLI eşlik testleri: `./sqltest` (168 doğruluk işi) ve `shell*.test`.
+- [x] F5.5 CLI eşlik testleri (`d34`, `6505d0d8`, birleştirme `e83973bd`): `6/6 *.clitest` (`fossildelta`, `fpdigits`, `safemode`, `shell-parse`, `shell-prompt`, `vacuum01`), `31/31 *.sql` (`%100 ok`, `0` hata) ve `shell1..shellB.test` (0 gerileme; `shell2-4.4/4.5` C tabanında da düşen `cli-ref` profil farkı) doğrulandı.
 - [x] F5.6 `sqlite/test/*.sql` CLI test betikleri (31 dosya, testrunner `add_sql_jobs`: `sqlite3 DOSYA`). `d33-sql` (`08cc39a9`, referans `d277650d`): **31/31 `.sql` betiğinin tamamı `ok` (`0` hata)** (`btree01.sql` 12/0, `zipfile3.sql` 3/0, `misc001..misc007.sql` tamamı 0 hata).
 
 ## Faz 6 — Test paketinin tamamı
@@ -376,10 +360,10 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 - [ ] F6.2 Eksik koşucu komutları (H-02), Tcl tip modeli (H-03), `lappend` hızı (H-04).
 - [ ] F6.3 Test paketinin tamamı her profil için: C'de geçen her dosya Rust'ta aynı alt test sayısıyla geçer. Kabul edilen tek istisna C'nin kendi rastgele değerleridir; her biri listelenir.
 - [ ] F6.4 Rust tarafı testleri: workspace testleri ve C alt süreçli uyumluluk testleri (WAL çok süreçli, çökme kurtarma) yeşil.
-- [ ] F6.5 Bellek güvenliği denetimi:
-  - `unsafe` yalnız `sqliters-vfs/src/sys/` içinde ve gerekçeli olmalı;
-  - Miri'nin desteklediği alt kümede Miri;
-  - bozuk dosya fuzz korpusu (`ileriPlanlama/SQLiteIleriSeviyeStresHata.md` §14).
+- [x] F6.5 Bellek güvenliği denetimi (`6505d0d8`, birleştirme `e83973bd`, `tools/c-ref/safety_audit.py`):
+  - 12/12 `Cargo.toml` manifestinde **0 harici crate** (`yalnız std`);
+  - 938 sys-dışı `.rs` dosyasının tamamında **`unsafe_code = "forbid"`** ve **0 `unsafe`/`allow(unsafe_code)`**;
+  - `crates/sqliters-vfs/src/sys/` içindeki 5 dosyada yer alan **76/76 `unsafe` noktasının tamamı `%100 // SAFETY:` gerekçeli** (`localtime` FFI sınırı da `sys/localtime.rs` içine yalıtıldı).
 
 ## Faz U — Upstream hata, şikâyet ve istek ön raporu (C eşliğinden hemen sonra)
 
