@@ -406,6 +406,130 @@ pub struct Vdbe {
     /// `pDblStr` (`vdbeInt.h:535`, `SQLITE_ENABLE_NORMALIZE`): double-quoted identifiers
     /// resolved as string literals during compilation.
     pub dblquote_strs: Vec<String>,
+    /// `aScan` (`vdbeInt.h:544`, `SQLITE_ENABLE_STMT_SCANSTATUS`): query element scan status
+    /// records for `sqlite3_stmt_scanstatus_v2()`.
+    #[cfg(feature = "stmt-scanstatus")]
+    pub a_scan: Vec<ScanStatus>,
+    /// Shared per-opcode runtime `nExec`/`nCycle` counters (`SQLITE_ENABLE_STMT_SCANSTATUS`).
+    #[cfg(feature = "stmt-scanstatus")]
+    pub scan_counters: Arc<ScanCounters>,
+}
+
+/// `struct ScanStatus` (`vdbeInt.h:544-552`, `SQLITE_ENABLE_STMT_SCANSTATUS`): one query
+/// element entry managed by `sqlite3_stmt_scanstatus_v2()`.
+#[cfg(feature = "stmt-scanstatus")]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScanStatus {
+    /// `addrExplain`: Address of OP_Explain (or 0)
+    pub addr_explain: i32,
+    /// `aAddrRange[6]`: Up to 3 pairs of `(start, end)` instruction ranges (or `(-1, iCsr)`)
+    pub a_addr_range: [i32; 6],
+    /// `addrLoop`: Address of loop counter
+    pub addr_loop: i32,
+    /// `addrVisit`: Address of rows visited counter
+    pub addr_visit: i32,
+    /// `nEst`: Estimated number of output rows (`LogEst`)
+    pub n_est: i16,
+    /// `zName`: Name of table or index being scanned (`None` = skipped without COMPLEX flag)
+    pub z_name: Option<String>,
+}
+
+/// Per-instruction runtime `nExec` / `nCycle` counters (`vdbe.h:88-90`,
+/// `SQLITE_ENABLE_STMT_SCANSTATUS`). Shared via `Arc` between a prepared `Statement`, its
+/// running `Vdbe`, `trace_v2` callbacks, and `bytecode()` virtual table cursors.
+#[cfg(feature = "stmt-scanstatus")]
+#[derive(Debug)]
+pub struct ScanCounters {
+    pub n_exec: Vec<std::sync::atomic::AtomicI64>,
+    pub n_cycle: Vec<std::sync::atomic::AtomicI64>,
+}
+
+#[cfg(feature = "stmt-scanstatus")]
+impl PartialEq for ScanCounters {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+/// `SQLITE_SCANSTAT_*` metric IDs (`sqlite.h.in:10945-10954`).
+#[cfg(feature = "stmt-scanstatus")]
+pub const SQLITE_SCANSTAT_NLOOP: i32 = 0;
+#[cfg(feature = "stmt-scanstatus")]
+pub const SQLITE_SCANSTAT_NVISIT: i32 = 1;
+#[cfg(feature = "stmt-scanstatus")]
+pub const SQLITE_SCANSTAT_EST: i32 = 2;
+#[cfg(feature = "stmt-scanstatus")]
+pub const SQLITE_SCANSTAT_NAME: i32 = 3;
+#[cfg(feature = "stmt-scanstatus")]
+pub const SQLITE_SCANSTAT_EXPLAIN: i32 = 4;
+#[cfg(feature = "stmt-scanstatus")]
+pub const SQLITE_SCANSTAT_SELECTID: i32 = 5;
+#[cfg(feature = "stmt-scanstatus")]
+pub const SQLITE_SCANSTAT_PARENTID: i32 = 6;
+#[cfg(feature = "stmt-scanstatus")]
+pub const SQLITE_SCANSTAT_NCYCLE: i32 = 7;
+/// `SQLITE_SCANSTAT_COMPLEX` (`sqlite.h.in:10988`).
+#[cfg(feature = "stmt-scanstatus")]
+pub const SQLITE_SCANSTAT_COMPLEX: i32 = 0x0001;
+
+/// Result value returned by `Program::scanstatus_v2` (`vdbeapi.c:2624-2771`).
+#[cfg(feature = "stmt-scanstatus")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScanStatusValue {
+    Int64(i64),
+    Float(f64),
+    Text(Option<String>),
+    Int32(i32),
+}
+
+#[cfg(feature = "stmt-scanstatus")]
+impl Default for ScanCounters {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+#[cfg(feature = "stmt-scanstatus")]
+impl ScanCounters {
+    pub fn new(n_op: usize) -> Self {
+        Self {
+            n_exec: (0..n_op).map(|_| std::sync::atomic::AtomicI64::new(0)).collect(),
+            n_cycle: (0..n_op).map(|_| std::sync::atomic::AtomicI64::new(0)).collect(),
+        }
+    }
+
+    /// `sqlite3_stmt_scanstatus_reset()` (`vdbeapi.c:2788-2796`).
+    pub fn reset(&self) {
+        for c in &self.n_exec {
+            c.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        for c in &self.n_cycle {
+            c.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn exec_at(&self, addr: i32) -> i64 {
+        usize::try_from(addr)
+            .ok()
+            .and_then(|i| self.n_exec.get(i))
+            .map_or(0, |c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn cycle_at(&self, addr: i32) -> i64 {
+        usize::try_from(addr)
+            .ok()
+            .and_then(|i| self.n_cycle.get(i))
+            .map_or(0, |c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn total_cycles(&self) -> i64 {
+        self.n_cycle
+            .iter()
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            .fold(0i64, i64::wrapping_add)
+    }
 }
 
 /// `1024/sizeof(Op)`: the first size of the op array. `sizeof(Op)` is 32 in the reference
@@ -478,6 +602,56 @@ impl Vdbe {
     /// record a double-quoted identifier that was resolved as a string literal.
     pub fn add_dblquote_str(&mut self, z: &str) {
         self.dblquote_strs.push(z.to_owned());
+    }
+
+    /// `sqlite3VdbeScanStatus()` (`vdbeaux.c:1240-1263`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+    #[cfg(feature = "stmt-scanstatus")]
+    pub fn scan_status(
+        &mut self,
+        addr_explain: i32,
+        addr_loop: i32,
+        addr_visit: i32,
+        n_est: i16,
+        z_name: Option<&str>,
+    ) {
+        self.a_scan.push(ScanStatus {
+            addr_explain,
+            a_addr_range: [0; 6],
+            addr_loop,
+            addr_visit,
+            n_est,
+            z_name: z_name.map(str::to_owned),
+        });
+    }
+
+    /// `sqlite3VdbeScanStatusRange()` (`vdbeaux.c:1272-1297`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+    #[cfg(feature = "stmt-scanstatus")]
+    pub fn scan_status_range(&mut self, addr_explain: i32, addr_start: i32, mut addr_end: i32) {
+        if addr_end < 0 {
+            addr_end = self.current_addr() - 1;
+        }
+        if let Some(scan) = self.a_scan.iter_mut().rev().find(|s| s.addr_explain == addr_explain) {
+            for ii in (0..scan.a_addr_range.len()).step_by(2) {
+                if scan.a_addr_range[ii] == 0 {
+                    scan.a_addr_range[ii] = addr_start;
+                    scan.a_addr_range[ii + 1] = addr_end;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// `sqlite3VdbeScanStatusCounters()` (`vdbeaux.c:1304-1323`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+    #[cfg(feature = "stmt-scanstatus")]
+    pub fn scan_status_counters(&mut self, addr_explain: i32, addr_loop: i32, addr_visit: i32) {
+        if let Some(scan) = self.a_scan.iter_mut().rev().find(|s| s.addr_explain == addr_explain) {
+            if addr_loop > 0 {
+                scan.addr_loop = addr_loop;
+            }
+            if addr_visit > 0 {
+                scan.addr_visit = addr_visit;
+            }
+        }
     }
 
     /// `p->nOp`
@@ -890,6 +1064,8 @@ impl Vdbe {
             n_res_column = 12 - 4 * sizing.explain as u16;
         }
         self.a_op.shrink_to_fit();
+        #[cfg(feature = "stmt-scanstatus")]
+        let scan_counters = Arc::new(ScanCounters::new(self.a_op.len()));
         Program {
             a_op: self.a_op,
             update_case_blocks: self.update_case_blocks,
@@ -918,6 +1094,10 @@ impl Vdbe {
             prep_flags: self.prep_flags,
             change_cnt_on: self.change_cnt_on,
             dblquote_strs: self.dblquote_strs,
+            #[cfg(feature = "stmt-scanstatus")]
+            a_scan: self.a_scan,
+            #[cfg(feature = "stmt-scanstatus")]
+            scan_counters,
             #[cfg(feature = "test-diagnostics")]
             window_input_sorters: self.window_input_sorters,
         }
@@ -1016,6 +1196,13 @@ pub struct Program {
     /// `pDblStr` (`vdbeInt.h:535`, `SQLITE_ENABLE_NORMALIZE`): double-quoted identifiers
     /// resolved as string literals during compilation.
     pub dblquote_strs: Vec<String>,
+    /// `aScan` (`vdbeInt.h:544`, `SQLITE_ENABLE_STMT_SCANSTATUS`): query element scan status
+    /// records for `sqlite3_stmt_scanstatus_v2()`.
+    #[cfg(feature = "stmt-scanstatus")]
+    pub a_scan: Vec<ScanStatus>,
+    /// Shared per-opcode runtime `nExec`/`nCycle` counters (`SQLITE_ENABLE_STMT_SCANSTATUS`).
+    #[cfg(feature = "stmt-scanstatus")]
+    pub scan_counters: Arc<ScanCounters>,
 }
 
 /// Names of the result columns of `EXPLAIN` (`sqlite3VdbeSetColName` calls in
@@ -1025,6 +1212,153 @@ pub const EXPLAIN_COLUMN_NAMES: [&str; 12] = [
 ];
 
 impl Program {
+    /// `sqlite3_stmt_scanstatus_v2()` (`vdbeapi.c:2624-2771`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+    #[cfg(feature = "stmt-scanstatus")]
+    pub fn scanstatus_v2(&self, i_scan: i32, op: i32, flags: i32) -> Option<ScanStatusValue> {
+        if i_scan < 0 {
+            return if op == SQLITE_SCANSTAT_NCYCLE {
+                Some(ScanStatusValue::Int64(self.scan_counters.total_cycles()))
+            } else {
+                None
+            };
+        }
+        let idx = if (flags & SQLITE_SCANSTAT_COMPLEX) != 0 {
+            usize::try_from(i_scan).ok()?
+        } else {
+            let mut rem = i_scan;
+            let mut found = None;
+            for (i, scan) in self.a_scan.iter().enumerate() {
+                if scan.z_name.is_some() {
+                    rem -= 1;
+                    if rem < 0 {
+                        found = Some(i);
+                        break;
+                    }
+                }
+            }
+            found?
+        };
+        let p_scan = self.a_scan.get(idx)?;
+        match op {
+            SQLITE_SCANSTAT_NLOOP => {
+                let v = if p_scan.addr_loop > 0 {
+                    self.scan_counters.exec_at(p_scan.addr_loop)
+                } else {
+                    -1
+                };
+                Some(ScanStatusValue::Int64(v))
+            }
+            SQLITE_SCANSTAT_NVISIT => {
+                let v = if p_scan.addr_visit > 0 {
+                    self.scan_counters.exec_at(p_scan.addr_visit)
+                } else {
+                    -1
+                };
+                Some(ScanStatusValue::Int64(v))
+            }
+            SQLITE_SCANSTAT_EST => {
+                let mut r = 1.0_f64;
+                let mut x = p_scan.n_est;
+                while x < 100 {
+                    x += 10;
+                    r *= 0.5;
+                }
+                let mut n = (x % 10) as u64;
+                let q = x / 10;
+                if n >= 5 {
+                    n -= 2;
+                } else if n >= 1 {
+                    n -= 1;
+                }
+                let iv = if q > 60 {
+                    i64::MAX as u64
+                } else if q >= 3 {
+                    (n + 8) << (q - 3)
+                } else {
+                    (n + 8) >> (3 - q)
+                };
+                Some(ScanStatusValue::Float(r * (iv as f64)))
+            }
+            SQLITE_SCANSTAT_NAME => Some(ScanStatusValue::Text(p_scan.z_name.clone())),
+            SQLITE_SCANSTAT_EXPLAIN => {
+                let txt = if p_scan.addr_explain != 0 {
+                    self.a_op
+                        .get(p_scan.addr_explain as usize)
+                        .and_then(|op| match &op.p4 {
+                            P4::Dynamic(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                            P4::Static(s) => Some((*s).to_owned()),
+                            _ => None,
+                        })
+                } else {
+                    None
+                };
+                Some(ScanStatusValue::Text(txt))
+            }
+            SQLITE_SCANSTAT_SELECTID => {
+                let id = if p_scan.addr_explain != 0 {
+                    self.a_op
+                        .get(p_scan.addr_explain as usize)
+                        .map_or(-1, |op| op.p1)
+                } else {
+                    -1
+                };
+                Some(ScanStatusValue::Int32(id))
+            }
+            SQLITE_SCANSTAT_PARENTID => {
+                let pid = if p_scan.addr_explain != 0 {
+                    self.a_op
+                        .get(p_scan.addr_explain as usize)
+                        .map_or(-1, |op| op.p2)
+                } else {
+                    -1
+                };
+                Some(ScanStatusValue::Int32(pid))
+            }
+            SQLITE_SCANSTAT_NCYCLE => {
+                let res = if p_scan.a_addr_range[0] == 0 {
+                    -1
+                } else {
+                    let mut sum = 0i64;
+                    for ii in (0..p_scan.a_addr_range.len()).step_by(2) {
+                        let i_ins = p_scan.a_addr_range[ii];
+                        let i_end = p_scan.a_addr_range[ii + 1];
+                        if i_ins == 0 {
+                            break;
+                        }
+                        if i_ins > 0 {
+                            let start = i_ins as usize;
+                            let end = (i_end as usize).min(self.a_op.len().saturating_sub(1));
+                            if start <= end {
+                                for addr in start..=end {
+                                    sum = sum.wrapping_add(self.scan_counters.cycle_at(addr as i32));
+                                }
+                            }
+                        } else {
+                            for (i_op, p_op) in self.a_op.iter().enumerate() {
+                                if p_op.p1 != i_end {
+                                    continue;
+                                }
+                                if (OPCODE_PROPERTY[p_op.opcode as usize] & OPFLG_NCYCLE) == 0 {
+                                    continue;
+                                }
+                                sum = sum.wrapping_add(self.scan_counters.cycle_at(i_op as i32));
+                            }
+                        }
+                    }
+                    sum
+                };
+                Some(ScanStatusValue::Int64(res))
+            }
+            _ => None,
+        }
+    }
+
+    /// `sqlite3_stmt_scanstatus_reset()` (`vdbeapi.c:2788-2796`).
+    #[cfg(feature = "stmt-scanstatus")]
+    pub fn scanstatus_reset(&self) {
+        self.scan_counters.reset();
+    }
+
     /// The bytes of `aOp[]` (the real capacity of the operation vector).
     pub fn memory_used(&self) -> usize {
         self.a_op.capacity() * std::mem::size_of::<VdbeOp>()

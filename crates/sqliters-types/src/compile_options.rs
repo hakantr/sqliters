@@ -223,7 +223,7 @@ pub fn session_enabled() -> bool {
 // shell is not; the Tcl test binaries switch the option on at start, as the options above.
 // SQLITE_DEBUG changes the program the code generator emits (OP_Explain always, OP_Abortable,
 // OP_ReleaseReg, the OPFLAG_NOCHNG_MAGIC p5 flag).
-const BUILD_BITS: [(&str, u8); 1] = [("DEBUG", 1)];
+const BUILD_BITS: [(&str, u8); 2] = [("DEBUG", 1), ("ENABLE_STMT_SCANSTATUS", 2)];
 static BUILD_OPTIONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
     (cfg!(feature = "debug") as u8) | ((cfg!(feature = "stmt-scanstatus") as u8) << 1),
 );

@@ -38,6 +38,8 @@ column-used-mask = ["sqliters-core/column-used-mask", "sqliters-types/column-use
 column-metadata = ["sqliters-core/column-metadata", "sqliters-types/column-metadata"]
 # SQLITE_ENABLE_STAT4 (off by default)
 stat4 = ["sqliters-core/stat4", "sqliters-types/stat4"]
+# SQLITE_ENABLE_STMT_SCANSTATUS (off by default)
+stmt-scanstatus = ["sqliters-core/stmt-scanstatus", "sqliters-vdbe/stmt-scanstatus", "sqliters-types/stmt-scanstatus"]
 
 [[bin]]
 name = "testfixture"

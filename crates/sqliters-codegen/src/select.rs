@@ -62,6 +62,12 @@ pub struct SortCtx {
     pub sort_flags: u8,
     /// Deferred row loading info or NULL
     pub p_deferred_row_load: Option<RowLoadInfo>,
+    /// Start address of sorter push instructions (`select.c:69`, `SQLITE_ENABLE_STMT_SCANSTATUS`)
+    #[cfg(feature = "stmt-scanstatus")]
+    pub addr_push: i32,
+    /// End address of sorter push instructions (`select.c:70`, `SQLITE_ENABLE_STMT_SCANSTATUS`)
+    #[cfg(feature = "stmt-scanstatus")]
+    pub addr_push_end: i32,
 }
 
 /// `SORTFLAG_UseSorter`: use SorterOpen instead of OpenEphemeral
@@ -2335,6 +2341,10 @@ fn push_onto_sorter(p: &mut Parse, sort: &mut SortCtx, sel: SelectId, reg_data: 
     //       optimization, or due to the SortCtx.pDeferredRowLoad optimization. In any of
     //       these cases regOrigData is 0 to prevent this routine from trying to copy values
     //       that might not yet exist.
+    #[cfg(feature = "stmt-scanstatus")]
+    {
+        sort.addr_push = p.v.current_addr();
+    }
     if n_prefix_reg != 0 {
         reg_base = reg_data - n_prefix_reg;
     } else {
@@ -2428,6 +2438,10 @@ fn push_onto_sorter(p: &mut Parse, sort: &mut SortCtx, sel: SelectId, reg_data: 
     if i_skip != 0 {
         let t = if sort.label_ob_lopt != 0 { sort.label_ob_lopt } else { p.v.current_addr() };
         p.v.change_p2(i_skip, t);
+    }
+    #[cfg(feature = "stmt-scanstatus")]
+    {
+        sort.addr_push_end = p.v.current_addr() - 1;
     }
 }
 
@@ -2714,8 +2728,8 @@ fn select_inner_loop(
 ///
 /// where xxx is one of "DISTINCT", "ORDER BY" or "GROUP BY". Exactly which is determined by
 /// the zUsage argument.
-fn explain_temp_table(p: &mut Parse, z_usage: &str) {
-    crate::build::sqlite3_vdbe_explain(p, false, format!("USE TEMP B-TREE FOR {z_usage}"));
+fn explain_temp_table(p: &mut Parse, z_usage: &str) -> i32 {
+    crate::build::sqlite3_vdbe_explain(p, false, format!("USE TEMP B-TREE FOR {z_usage}"))
 }
 
 /// `generateSortTail(pParse, p, pSort, nColumn, pDest)`: if the inner loop was generated
@@ -2737,15 +2751,22 @@ fn generate_sort_tail(p: &mut Parse, sel: SelectId, sort: &mut SortCtx, n_column
     let e_list = p.s(sel).p_e_list;
 
     let n_key = p.l(order_by).n_expr() - sort.n_ob_sat; // Number of key columns in sorter record
-    if sort.n_ob_sat == 0 || n_key == 1 {
+    let addr_explain = if sort.n_ob_sat == 0 || n_key == 1 {
         crate::build::sqlite3_vdbe_explain(
             p,
             false,
             format!("USE TEMP B-TREE FOR {}ORDER BY", if sort.n_ob_sat != 0 { "LAST TERM OF " } else { "" }),
-        );
+        )
     } else {
-        crate::build::sqlite3_vdbe_explain(p, false, format!("USE TEMP B-TREE FOR LAST {n_key} TERMS OF ORDER BY"));
+        crate::build::sqlite3_vdbe_explain(p, false, format!("USE TEMP B-TREE FOR LAST {n_key} TERMS OF ORDER BY"))
+    };
+    #[cfg(feature = "stmt-scanstatus")]
+    {
+        crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, sort.addr_push, sort.addr_push_end);
+        crate::build::sqlite3_vdbe_scan_status_counters(p, addr_explain, addr_explain, sort.addr_push);
     }
+    #[cfg(not(feature = "stmt-scanstatus"))]
+    let _ = addr_explain;
 
     if sort.label_bk_out != 0 {
         p.v.add_op2(OP_Gosub, sort.reg_return, sort.label_bk_out);
@@ -2813,6 +2834,8 @@ fn generate_sort_tail(p: &mut Parse, sel: SelectId, sort: &mut SortCtx, n_column
         }
         p.v.add_op3(OP_Column, i_sort_tab, i_read, reg_row + i);
     }
+    #[cfg(feature = "stmt-scanstatus")]
+    crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, addr_explain, -1);
     match e_dest {
         SRT_Table | SRT_EphemTab => {
             p.v.add_op3(OP_Column, i_sort_tab, n_key + b_seq, reg_row);
@@ -2862,6 +2885,11 @@ fn generate_sort_tail(p: &mut Parse, sel: SelectId, sort: &mut SortCtx, n_column
         p.v.add_op2(OP_SorterNext, i_tab, addr);
     } else {
         p.v.add_op2(OP_Next, i_tab, addr);
+    }
+    #[cfg(feature = "stmt-scanstatus")]
+    {
+        let end_op = p.v.current_addr() - 1;
+        crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, end_op, -1);
     }
     if sort.reg_return != 0 {
         p.v.add_op1(OP_Return, sort.reg_return);
@@ -4478,7 +4506,7 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
             let i_cursor = p.src(tab_list).a[i].i_cursor;
             let mut d = sqlite3_select_dest_init(SRT_EphemTab, i_cursor);
             let name = crate::wherecode::src_item_name(p, tab_list, i, true);
-            crate::build::sqlite3_vdbe_explain(p, true, format!("MATERIALIZE {name}"));
+            let addr_explain = crate::build::sqlite3_vdbe_explain(p, true, format!("MATERIALIZE {name}"));
             sqlite3_select(p, sub, &mut d);
             let n_row = p.s(sub).n_select_row;
             let stab = p.src(tab_list).a[i].p_s_tab;
@@ -4487,6 +4515,10 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 p.v.jump_here(once_addr);
             }
             p.v.add_op2(OP_Return, reg_return, top_addr + 1);
+            #[cfg(feature = "stmt-scanstatus")]
+            crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, addr_explain, -1);
+            #[cfg(not(feature = "stmt-scanstatus"))]
+            let _ = addr_explain;
             p.v.jump_here(top_addr);
             sqlite3_clear_temp_reg_cache(p);
             if p.src(tab_list).a[i].is_cte && !p.src(tab_list).a[i].is_correlated {
@@ -4824,7 +4856,9 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 // sorting index, terminate the first loop, then loop over the sorting index
                 // in order to get the output in sorted order
                 let usage = if s_distinct.is_tnct != 0 && (p.s(sel).sel_flags & SF_Distinct) == 0 { "DISTINCT" } else { "GROUP BY" };
-                explain_temp_table(p, usage);
+                let addr_exp = explain_temp_table(p, usage);
+                #[cfg(not(feature = "stmt-scanstatus"))]
+                let _ = addr_exp;
 
                 group_by_sort = true;
                 let mut n_col = n_group_by;
@@ -4851,8 +4885,18 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 }
                 p.aggm(agg).direct_mode = 0;
                 let reg_record = sqlite3_get_temp_reg(p);
+                #[cfg(feature = "stmt-scanstatus")]
+                {
+                    let cur = p.v.current_addr();
+                    crate::build::sqlite3_vdbe_scan_status_counters(p, addr_exp, 0, cur);
+                }
                 p.v.add_op3(OP_MakeRecord, reg_base, n_col, reg_record);
                 p.v.add_op2(OP_SorterInsert, sorting_idx, reg_record);
+                #[cfg(feature = "stmt-scanstatus")]
+                {
+                    let start = p.v.current_addr() - 2;
+                    crate::build::sqlite3_vdbe_scan_status_range(p, addr_exp, start, -1);
+                }
                 sqlite3_release_temp_reg(p, reg_record);
                 sqlite3_release_temp_range(p, reg_base, n_col);
                 sqlite3_where_end(p, winfo.take().expect("where info"));
@@ -4860,9 +4904,19 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 p.n_tab += 1;
                 p.aggm(agg).sorting_idx_p_tab = sort_p_tab;
                 sort_out = sqlite3_get_temp_reg(p);
+                #[cfg(feature = "stmt-scanstatus")]
+                {
+                    let cur = p.v.current_addr();
+                    crate::build::sqlite3_vdbe_scan_status_counters(p, addr_exp, cur, 0);
+                }
                 p.v.add_op3(OP_OpenPseudo, sort_p_tab, sort_out, n_col);
                 p.v.add_op2(OP_SorterSort, sorting_idx, addr_end);
                 p.aggm(agg).use_sorting_idx = 1;
+                #[cfg(feature = "stmt-scanstatus")]
+                {
+                    crate::build::sqlite3_vdbe_scan_status_range(p, addr_exp, -1, sort_p_tab);
+                    crate::build::sqlite3_vdbe_scan_status_range(p, addr_exp, -1, sorting_idx);
+                }
             }
 
             // If there are entries in pAgggInfo->aFunc[] that contain subexpressions that are

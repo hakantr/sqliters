@@ -1316,11 +1316,17 @@ impl DatabaseSet {
             c_limits: SQLITE_LIMIT_DEFAULTS,
             recursion: Arc::new(RecursionState::new()),
             cell_size_check: false,
-            c_flags_toggled: if cfg!(feature = "qpsg") {
-                // main.c:3584: SQLITE_ENABLE_QPSG enables SQLITE_EnableQPSG on new connections
-                sqliters_codegen::consts::SQLITE_EnableQPSG
-            } else {
-                0
+            c_flags_toggled: {
+                let mut f = 0u64;
+                if cfg!(feature = "qpsg") {
+                    // main.c:3584: SQLITE_ENABLE_QPSG enables SQLITE_EnableQPSG on new connections
+                    f |= sqliters_codegen::consts::SQLITE_EnableQPSG;
+                }
+                if cfg!(feature = "stmt-scanstatus") {
+                    // main.c:3593: SQLITE_ENABLE_STMT_SCANSTATUS enables SQLITE_StmtScanStatus
+                    f |= sqliters_codegen::consts::SQLITE_StmtScanStatus;
+                }
+                f
             },
             n_no_vtab_exec: 0,
             c_case_sensitive_like: false,

@@ -299,6 +299,17 @@ pub(crate) fn format_rows(
                 },
                 None => Value::Null,
             };
+            #[cfg(feature = "stmt-scanstatus")]
+            let (nexec, ncycle) = if subprog_val.is_null() {
+                (
+                    prog.scan_counters.exec_at(item.addr),
+                    prog.scan_counters.cycle_at(item.addr),
+                )
+            } else {
+                (0, 0)
+            };
+            #[cfg(not(feature = "stmt-scanstatus"))]
+            let (nexec, ncycle) = (0, 0);
             out.push((
                 item.rowid,
                 vec![
@@ -311,8 +322,8 @@ pub(crate) fn format_rows(
                     Value::Integer(i64::from(item.op.p5)),
                     Value::Null, // comment
                     subprog_val,
-                    Value::Integer(0), // nexec
-                    Value::Integer(0), // ncycle
+                    Value::Integer(nexec),
+                    Value::Integer(ncycle),
                 ],
             ));
         }

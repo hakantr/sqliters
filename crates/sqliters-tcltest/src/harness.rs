@@ -363,6 +363,10 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_db_cacheflush", "sqlite3_db_cacheflush"),
     ("sqlite3_mmap_warm", "sqlite3_mmap_warm"),
     ("sqlite3_stmt_status", "sqlite3_stmt_status"),
+    #[cfg(feature = "stmt-scanstatus")]
+    ("sqlite3_stmt_scanstatus", "sqlite3_stmt_scanstatus"),
+    #[cfg(feature = "stmt-scanstatus")]
+    ("sqlite3_stmt_scanstatus_reset", "sqlite3_stmt_scanstatus_reset"),
     ("sqlite3_normalize", "sqlite3_normalize"),
     ("btree_varint_test", "btree_varint_test"),
     ("sqlite3_expanded_sql", "sqlite3_expanded_sql"),
@@ -828,7 +832,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("rtree", true),
     ("rtree_int_only", false),
     ("sandbox", cfg!(feature = "sandbox-function")),
-    ("scanstatus", false),
+    ("scanstatus", cfg!(feature = "stmt-scanstatus")),
     ("schema_pragmas", true),
     ("schema_version", true),
     ("secure_delete", false),
@@ -5045,6 +5049,12 @@ fn dispatch_host_builtin(
                 _ => Ok(String::new()),
             }
         }
+        // test1.c:2417 test_stmt_scanstatus (`SQLITE_ENABLE_STMT_SCANSTATUS`)
+        #[cfg(feature = "stmt-scanstatus")]
+        "sqlite3_stmt_scanstatus" => cmd_sqlite3_stmt_scanstatus(host, args),
+        // test1.c:2555 test_stmt_scanstatus_reset (`SQLITE_ENABLE_STMT_SCANSTATUS`)
+        #[cfg(feature = "stmt-scanstatus")]
+        "sqlite3_stmt_scanstatus_reset" => cmd_sqlite3_stmt_scanstatus_reset(host, args),
         // test1.c test_stmt_status: STMT PARAMETER RESETFLAG
         "sqlite3_stmt_status" => {
             let [id, op_name, reset] = args else {
@@ -6897,7 +6907,37 @@ fn dispatch_db_method(
             }
             .to_string())
         }
-        "version" => Ok(sqliters_types::SQLITE_VERSION.to_string()),
+        "version" => {
+            if args.len() == 1 {
+                Ok(sqliters_types::SQLITE_VERSION.to_string())
+            } else {
+                let mut i = 1;
+                let mut out = String::new();
+                while i < args.len() {
+                    if args[i] == "-last-stmt-ptr" {
+                        let h = host.borrow();
+                        let ptr = match h.dbs.get(&db_id) {
+                            Some(DbSlot::Present(db)) => db
+                                .eval_statements
+                                .front()
+                                .and_then(|s| s.handle_id_raw())
+                                .map_or_else(|| "0x0".to_owned(), |id| format!("ptr:0x{id:x}")),
+                            _ => "0x0".to_owned(),
+                        };
+                        out = ptr;
+                        i += 1;
+                    } else if args[i] == "-use-legacy-prepare" && i + 1 < args.len() {
+                        i += 2;
+                    } else {
+                        return Err(TclControl::Error(format!(
+                            "unknown argument: {}",
+                            args[i]
+                        )));
+                    }
+                }
+                Ok(out)
+            }
+        }
         "eval" => db_eval(host, interp, db_id, &args[1..]),
         "one" | "onecolumn" | "exists" => {
             let sql = args.get(1).map_or("", String::as_str);
@@ -10317,6 +10357,188 @@ fn db_config_subcmd(
     Ok("0".to_string())
 }
 
+#[cfg(feature = "stmt-scanstatus")]
+fn resolve_scanstatus_program(
+    host: &SharedHost,
+    token: &str,
+) -> Option<Arc<sqliters_vdbe::vdbeaux::Program>> {
+    if token.is_empty() || is_null_ptr_text(token) {
+        return None;
+    }
+    let h = host.borrow();
+    let mut hid: Option<u64> = None;
+    {
+        let st = h.lock_stmts();
+        if let Some(StmtSlot::Present(rec)) = st.get(token) {
+            hid = rec.stmt.handle_id_raw();
+        }
+    }
+    if hid.is_none() {
+        let hex = token
+            .strip_prefix("ptr:0x")
+            .or_else(|| token.strip_prefix("ptr:0X"))
+            .or_else(|| token.strip_prefix("0x"))
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        hid = u64::from_str_radix(hex, 16).ok();
+    }
+    let hid = hid?;
+    for slot in h.dbs.values() {
+        if let DbSlot::Present(db) = slot
+            && let Some(prog) = db.conn.stmt_scanstatus_program_by_id(hid)
+        {
+            return Some(prog);
+        }
+    }
+    None
+}
+
+/// `test_stmt_scanstatus` (`test1.c:2417-2550`, `SQLITE_ENABLE_STMT_SCANSTATUS`):
+/// `sqlite3_stmt_scanstatus ?-flags FLAGS? STMT IDX`
+#[cfg(feature = "stmt-scanstatus")]
+fn cmd_sqlite3_stmt_scanstatus(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    use sqliters_core::{
+        ScanStatusValue, SQLITE_SCANSTAT_COMPLEX, SQLITE_SCANSTAT_EST, SQLITE_SCANSTAT_EXPLAIN,
+        SQLITE_SCANSTAT_NAME, SQLITE_SCANSTAT_NCYCLE, SQLITE_SCANSTAT_NLOOP,
+        SQLITE_SCANSTAT_NVISIT, SQLITE_SCANSTAT_PARENTID, SQLITE_SCANSTAT_SELECTID,
+    };
+    let mut flags = 0i32;
+    let mut b_debug = false;
+    if args.len() == 4 {
+        let flag_words = parse_list(&args[1]).map_err(TclControl::Error)?;
+        for w in flag_words {
+            match w.as_str() {
+                "complex" => flags |= SQLITE_SCANSTAT_COMPLEX,
+                "debug" => b_debug = true,
+                other => {
+                    return Err(TclControl::Error(format!(
+                        "bad flag \"{other}\": must be complex, or debug"
+                    )));
+                }
+            }
+        }
+    } else if args.len() != 2 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_stmt_scanstatus -flags FLAGS STMT IDX\"".to_owned(),
+        ));
+    }
+    let stmt_tok = &args[args.len() - 2];
+    let idx_str = &args[args.len() - 1];
+    let idx = parse_tcl_int(idx_str.trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{idx_str}\"")))?
+        as i32;
+    if b_debug && (flags & SQLITE_SCANSTAT_COMPLEX) == 0 {
+        return Err(TclControl::Error(
+            "may not specify debug without complex".to_owned(),
+        ));
+    }
+    let Some(prog) = resolve_scanstatus_program(host, stmt_tok) else {
+        return Ok(String::new());
+    };
+    if idx < 0 {
+        let n_cycle = match prog.scanstatus_v2(-1, SQLITE_SCANSTAT_NCYCLE, flags) {
+            Some(ScanStatusValue::Int64(v)) => v,
+            _ => 0,
+        };
+        return Ok(format_list(&["nCycle".to_owned(), n_cycle.to_string()]));
+    }
+    let Some(ScanStatusValue::Int64(n_loop)) =
+        prog.scanstatus_v2(idx, SQLITE_SCANSTAT_NLOOP, flags)
+    else {
+        return Ok(String::new());
+    };
+    let n_visit = match prog.scanstatus_v2(idx, SQLITE_SCANSTAT_NVISIT, flags) {
+        Some(ScanStatusValue::Int64(v)) => v,
+        _ => -1,
+    };
+    let r_est = match prog.scanstatus_v2(idx, SQLITE_SCANSTAT_EST, flags) {
+        Some(ScanStatusValue::Float(v)) => v,
+        _ => 0.0,
+    };
+    let z_name = match prog.scanstatus_v2(idx, SQLITE_SCANSTAT_NAME, flags) {
+        Some(ScanStatusValue::Text(Some(s))) => s,
+        _ => String::new(),
+    };
+    let z_explain = match prog.scanstatus_v2(idx, SQLITE_SCANSTAT_EXPLAIN, flags) {
+        Some(ScanStatusValue::Text(Some(s))) => s,
+        _ => String::new(),
+    };
+    let i_select_id = match prog.scanstatus_v2(idx, SQLITE_SCANSTAT_SELECTID, flags) {
+        Some(ScanStatusValue::Int32(v)) => v,
+        _ => -1,
+    };
+    let i_parent_id = match prog.scanstatus_v2(idx, SQLITE_SCANSTAT_PARENTID, flags) {
+        Some(ScanStatusValue::Int32(v)) => v,
+        _ => -1,
+    };
+    let n_cycle = match prog.scanstatus_v2(idx, SQLITE_SCANSTAT_NCYCLE, flags) {
+        Some(ScanStatusValue::Int64(v)) => v,
+        _ => -1,
+    };
+    let mut ret = vec![
+        "nLoop".to_owned(),
+        n_loop.to_string(),
+        "nVisit".to_owned(),
+        n_visit.to_string(),
+        "nEst".to_owned(),
+        format_tcl_double(r_est),
+        "zName".to_owned(),
+        z_name,
+        "zExplain".to_owned(),
+        z_explain,
+        "iSelectId".to_owned(),
+        i_select_id.to_string(),
+        "iParentId".to_owned(),
+        i_parent_id.to_string(),
+        "nCycle".to_owned(),
+        n_cycle.to_string(),
+    ];
+    if b_debug
+        && let Some(p_scan) = prog.a_scan.get(idx as usize)
+    {
+        let mut range_list = Vec::new();
+        let mut csr_list = Vec::new();
+        for ii in 0..(p_scan.a_addr_range.len() / 2) {
+            let i_start = p_scan.a_addr_range[ii * 2];
+            let i_end = p_scan.a_addr_range[ii * 2 + 1];
+            if i_start > 0 {
+                range_list.push(i_start.to_string());
+                range_list.push(i_end.to_string());
+            } else if i_start < 0 {
+                csr_list.push(i_end.to_string());
+            }
+        }
+        ret.extend([
+            "debug_loop".to_owned(),
+            p_scan.addr_loop.to_string(),
+            "debug_visit".to_owned(),
+            p_scan.addr_visit.to_string(),
+            "debug_explain".to_owned(),
+            p_scan.addr_explain.to_string(),
+            "debug_range".to_owned(),
+            format_list(&range_list),
+            "debug_csr".to_owned(),
+            format_list(&csr_list),
+        ]);
+    }
+    Ok(format_list(&ret))
+}
+
+/// `test_stmt_scanstatus_reset` (`test1.c:2555-2571`, `SQLITE_ENABLE_STMT_SCANSTATUS`):
+/// `sqlite3_stmt_scanstatus_reset STMT`
+#[cfg(feature = "stmt-scanstatus")]
+fn cmd_sqlite3_stmt_scanstatus_reset(host: &SharedHost, args: &[String]) -> TclResult<String> {
+    if args.len() != 1 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_stmt_scanstatus_reset STMT\"".to_owned(),
+        ));
+    }
+    if let Some(prog) = resolve_scanstatus_program(host, &args[0]) {
+        prog.scanstatus_reset();
+    }
+    Ok(String::new())
+}
+
 fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> TclResult<String> {
     if args.len() < 2 {
         return Err(TclControl::Error(format!(
@@ -10369,6 +10591,19 @@ fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
             None => None,
         };
         return Ok(i32::from(conn.db_config_trigger_eqp(set)).to_string());
+    }
+    if opt == "STMT_SCANSTATUS" {
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+        let set = match args.get(2) {
+            Some(v) => {
+                let v = parse_tcl_int(v.trim()).ok_or_else(|| {
+                    TclControl::Error(format!("expected integer but got \"{v}\""))
+                })?;
+                (v >= 0).then_some(v > 0)
+            }
+            None => None,
+        };
+        return Ok(i32::from(conn.db_config_stmt_scanstatus(set)).to_string());
     }
     if opt == "ENABLE_FTS3_TOKENIZER" || opt == "FTS3_TOKENIZER" {
         let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;

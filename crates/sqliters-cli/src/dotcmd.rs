@@ -5599,6 +5599,9 @@ fn meta_command_body(
             if !p.open_db(false) {
                 return 1;
             }
+            let _ = p
+                .db()
+                .db_config_stmt_scanstatus(Some(p.mode.scanstats_on != 0));
             if !sqliters::types::stmt_scanstatus_enabled() {
                 ceprintln!("Warning: .scanstats not available in this build.");
             } else if !sqliters::types::bytecode_vtab_enabled() && p.mode.scanstats_on == 3 {
@@ -5982,6 +5985,13 @@ fn dbconfig_access(p: &mut ShellState, ii: usize, set: Option<i32>) -> i32 {
         "enable_trigger" => i32::from(p.db().db_config_enable_trigger(b)),
         "enable_qpsg" => i32::from(p.db().db_config_enable_qpsg(b)),
         "trigger_eqp" => i32::from(p.db().db_config_trigger_eqp(b)),
+        "stmt_scanstatus" => {
+            if sqliters::types::stmt_scanstatus_enabled() {
+                i32::from(p.db().db_config_stmt_scanstatus(b))
+            } else {
+                0
+            }
+        }
         "enable_view" => i32::from(p.db().db_config_enable_view(b)),
         "trusted_schema" => {
             if let Some(v) = b {

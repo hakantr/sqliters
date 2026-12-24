@@ -357,6 +357,9 @@ pub struct WhereLevel {
     pub addr_first: i32,
     /// Beginning of the body of this loop
     pub addr_body: i32,
+    /// First instruction of loop body for `SQLITE_SCANSTAT_NVISIT` (`whereInt.h:113`)
+    #[cfg(feature = "stmt-scanstatus")]
+    pub addr_visit: i32,
     /// big-null flag reg. True if a NULL-scan is needed
     pub reg_bignull: i32,
     /// Jump here for next part of big-null scan

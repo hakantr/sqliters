@@ -639,8 +639,53 @@ pub fn sqlite3_vdbe_explain(p: &mut Parse, b_push: bool, z_msg: String) -> i32 {
         if b_push {
             p.addr_explain = i_this;
         }
+        sqlite3_vdbe_scan_status(p, i_this, -1, -1, 0, None);
     }
     addr
+}
+
+/// `sqlite3VdbeScanStatus()` (`vdbeaux.c:1240-1263`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+#[inline]
+pub fn sqlite3_vdbe_scan_status(
+    #[allow(unused_variables)] p: &mut Parse,
+    #[allow(unused_variables)] addr_explain: i32,
+    #[allow(unused_variables)] addr_loop: i32,
+    #[allow(unused_variables)] addr_visit: i32,
+    #[allow(unused_variables)] n_est: i16,
+    #[allow(unused_variables)] z_name: Option<&str>,
+) {
+    #[cfg(feature = "stmt-scanstatus")]
+    if is_stmt_scanstatus(p.db.flags) {
+        p.v.scan_status(addr_explain, addr_loop, addr_visit, n_est, z_name);
+    }
+}
+
+/// `sqlite3VdbeScanStatusRange()` (`vdbeaux.c:1272-1297`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+#[inline]
+pub fn sqlite3_vdbe_scan_status_range(
+    #[allow(unused_variables)] p: &mut Parse,
+    #[allow(unused_variables)] addr_explain: i32,
+    #[allow(unused_variables)] addr_start: i32,
+    #[allow(unused_variables)] addr_end: i32,
+) {
+    #[cfg(feature = "stmt-scanstatus")]
+    if is_stmt_scanstatus(p.db.flags) {
+        p.v.scan_status_range(addr_explain, addr_start, addr_end);
+    }
+}
+
+/// `sqlite3VdbeScanStatusCounters()` (`vdbeaux.c:1304-1323`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+#[inline]
+pub fn sqlite3_vdbe_scan_status_counters(
+    #[allow(unused_variables)] p: &mut Parse,
+    #[allow(unused_variables)] addr_explain: i32,
+    #[allow(unused_variables)] addr_loop: i32,
+    #[allow(unused_variables)] addr_visit: i32,
+) {
+    #[cfg(feature = "stmt-scanstatus")]
+    if is_stmt_scanstatus(p.db.flags) {
+        p.v.scan_status_counters(addr_explain, addr_loop, addr_visit);
+    }
 }
 
 /// `sqlite3VdbeVerifyAbortable(v, onError)` (vdbeaux.c:1139, `#if defined(SQLITE_DEBUG)`): code

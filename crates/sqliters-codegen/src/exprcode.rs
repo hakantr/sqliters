@@ -821,11 +821,13 @@ pub fn sqlite3_code_subselect(p: &mut Parse, e: ExprId) -> i32 {
     // array of registers and return the index of the first register. If this is an EXISTS,
     // write an integer 0 (not exists) or 1 (exists) into a memory cell and record that memory
     // cell in iColumn.
-    {
+    let addr_explain = {
         let id = p.s(sel).sel_id;
         let corr = if addr_once != 0 { "" } else { "CORRELATED " };
-        crate::build::sqlite3_vdbe_explain(p, true, format!("{corr}SCALAR SUBQUERY {id}"));
-    }
+        let a = crate::build::sqlite3_vdbe_explain(p, true, format!("{corr}SCALAR SUBQUERY {id}"));
+        crate::build::sqlite3_vdbe_scan_status_counters(p, a, a, -1);
+        a
+    };
     let n_reg = if p.e(e).op == TK_SELECT { p.l(p.s(sel).p_e_list).n_expr() } else { 1 };
     let mut dest = SelectDest { e_dest: 0, i_sd_parm: p.n_mem + 1, ..SelectDest::default() };
     p.n_mem += n_reg;
@@ -878,6 +880,10 @@ pub fn sqlite3_code_subselect(p: &mut Parse, e: ExprId) -> i32 {
     if addr_once != 0 {
         p.v.jump_here(addr_once);
     }
+    #[cfg(feature = "stmt-scanstatus")]
+    crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, addr_explain, -1);
+    #[cfg(not(feature = "stmt-scanstatus"))]
+    let _ = addr_explain;
     if dest.e_dest == SRT_Mem as u8 {
         let first = p.l(p.s(sel).p_e_list).a[0].p_expr;
         // (trunk 02f0219) 1. Always run OP_ClrSubtype on a compound. 2. We only check the

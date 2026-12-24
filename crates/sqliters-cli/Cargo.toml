@@ -67,6 +67,8 @@ column-used-mask = ["sqliters/column-used-mask"]
 column-metadata = ["sqliters/column-metadata"]
 # SQLITE_ENABLE_STAT4 (off by default)
 stat4 = ["sqliters/stat4"]
+# SQLITE_ENABLE_STMT_SCANSTATUS (off by default)
+stmt-scanstatus = ["sqliters/stmt-scanstatus"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

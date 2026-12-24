@@ -873,7 +873,27 @@ pub fn construct_automatic_index(p: &mut Parse, w: &mut WhereInfo, wc: WcId, not
     w.loops[i_loop].p_index = idx_id;
 
     // Create the automatic index
-    // (explainAutomaticIndex(): SQLITE_ENABLE_STMT_SCANSTATUS only)
+    // explainAutomaticIndex() (`where.c:1007-1042`, `SQLITE_ENABLE_STMT_SCANSTATUS`)
+    #[cfg(feature = "stmt-scanstatus")]
+    let addr_exp = if crate::build::is_stmt_scanstatus(p.db.flags) && p.explain != 2 {
+        let tab_name = p.tab(table).z_name.clone();
+        let mut z_text = format!("CREATE AUTOMATIC INDEX ON {tab_name}(");
+        let n_col = p.idx(idx_id).ai_column.len();
+        for ii in 0..n_col.saturating_sub(1) {
+            if ii > 0 {
+                z_text.push_str(", ");
+            }
+            let i_col = p.idx(idx_id).ai_column[ii] as usize;
+            z_text.push_str(&p.tab(table).a_col[i_col].z_cn_name);
+        }
+        z_text.push(')');
+        if partial.nn() {
+            z_text.push_str(" WHERE <expr>");
+        }
+        crate::build::sqlite3_vdbe_explain(p, false, z_text)
+    } else {
+        0
+    };
     let i_idx_cur = p.n_tab;
     p.n_tab += 1;
     w.a[i_level].i_idx_cur = i_idx_cur;
@@ -912,6 +932,11 @@ pub fn construct_automatic_index(p: &mut Parse, w: &mut WhereInfo, wc: WcId, not
         let n_eq = w.loops[i_loop].n_eq as i32;
         p.v.add_op4_int(OP_FilterAdd, w.a[i_level].reg_filter, 0, reg_base, n_eq);
     }
+    #[cfg(feature = "stmt-scanstatus")]
+    {
+        let cur = p.v.current_addr();
+        crate::build::sqlite3_vdbe_scan_status_counters(p, addr_exp, addr_exp, cur);
+    }
     p.v.add_op2(OP_IdxInsert, i_idx_cur, reg_record);
     p.v.change_p5(OPFLAG_USESEEKRESULT as u16);
     if partial.nn() {
@@ -935,6 +960,8 @@ pub fn construct_automatic_index(p: &mut Parse, w: &mut WhereInfo, wc: WcId, not
 
     // Jump here when skipping the initialization
     p.v.jump_here(addr_init);
+    #[cfg(feature = "stmt-scanstatus")]
+    crate::build::sqlite3_vdbe_scan_status_range(p, addr_exp, addr_exp, -1);
 }
 
 /// `SQLITE_STMTSTATUS_AUTOINDEX`
@@ -5609,10 +5636,17 @@ pub fn sqlite3_where_begin(
                 sqlite3_construct_bloom_filter(p, &mut w, ii, not_ready);
             }
         }
-        let _addr_explain = sqlite3_where_explain_one_scan(p, &w, tab_list, ii, wctrl_flags);
+        let addr_explain = sqlite3_where_explain_one_scan(p, &w, tab_list, ii, wctrl_flags);
         w.a[ii].addr_body = p.v.current_addr();
         not_ready = sqlite3_where_code_one_loop_start(p, &mut w, ii, not_ready);
         w.i_continue = w.a[ii].addr_cont;
+        #[cfg(feature = "stmt-scanstatus")]
+        if (ws_flags & WHERE_MULTI_OR as u32) == 0 && (wctrl_flags as i32 & WHERE_OR_SUBCLAUSE) == 0
+        {
+            sqlite3_where_add_scan_status(p, &w, tab_list, ii, addr_explain);
+        }
+        #[cfg(not(feature = "stmt-scanstatus"))]
+        let _ = addr_explain;
     }
 
     // Done.

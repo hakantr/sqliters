@@ -284,7 +284,57 @@ pub fn sqlite3_where_explain_bloom_filter(p: &mut Parse, w: &WhereInfo, i_level:
     }
     s.push(')');
     let addr = p.v.current_addr();
-    p.v.add_op4(OP_Explain, addr, p.addr_explain, 0, P4::dynamic(&s))
+    let ret = p.v.add_op4(OP_Explain, addr, p.addr_explain, 0, P4::dynamic(&s));
+    crate::build::sqlite3_vdbe_scan_status(p, p.v.current_addr() - 1, 0, 0, 0, None);
+    ret
+}
+
+/// `sqlite3WhereAddScanStatus()` (`wherecode.c:333-373`, `SQLITE_ENABLE_STMT_SCANSTATUS`):
+/// configure the VM with an `sqlite3_stmt_scanstatus()` entry corresponding to `i_level`.
+#[cfg(feature = "stmt-scanstatus")]
+pub fn sqlite3_where_add_scan_status(
+    p: &mut Parse,
+    w: &WhereInfo,
+    tab_list: SrcListId,
+    i_level: usize,
+    addr_explain: i32,
+) {
+    if !crate::build::is_stmt_scanstatus(p.db.flags) {
+        return;
+    }
+    let lvl = &w.a[i_level];
+    let p_loop = &w.loops[lvl.p_w_loop];
+    let ws_flags = p_loop.ws_flags;
+    let i_from = lvl.i_from as usize;
+    let (z_obj, via_coroutine) =
+        if (ws_flags & WHERE_VIRTUALTABLE as u32) == 0 && p_loop.p_index.nn() {
+            (Some(p.idx(p_loop.p_index).z_name.clone()), false)
+        } else {
+            let item = &p.src(tab_list).a[i_from];
+            (item.z_name.clone(), item.via_coroutine)
+        };
+    crate::build::sqlite3_vdbe_scan_status(
+        p,
+        addr_explain,
+        lvl.addr_body,
+        lvl.addr_visit,
+        p_loop.n_out,
+        z_obj.as_deref(),
+    );
+    if !via_coroutine {
+        if (ws_flags & (WHERE_MULTI_OR | WHERE_AUTO_INDEX) as u32) == 0 {
+            crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, -1, lvl.i_tab_cur);
+        }
+        if (ws_flags & WHERE_INDEXED as u32) != 0 {
+            crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, -1, lvl.i_idx_cur);
+        }
+    } else if let Some(subq) = p.src(tab_list).a[i_from].p_subq.as_ref() {
+        let addr = subq.addr_fill_sub;
+        if addr > 0 && ((addr - 1) as usize) < p.v.a_op.len() {
+            let p2 = p.v.get_op(addr - 1).p2;
+            crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, addr, p2 - 1);
+        }
+    }
 }
 
 /// `disableTerm(pLevel, pTerm)`: disable a term in the WHERE clause. Except, do not disable
@@ -2035,7 +2085,11 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
                     i_cov_cur,
                 );
                 if let Some(sub_w) = sub {
-                    let _addr_explain = sqlite3_where_explain_one_scan(p, &sub_w, or_tab, 0, 0);
+                    let addr_explain = sqlite3_where_explain_one_scan(p, &sub_w, or_tab, 0, 0);
+                    #[cfg(feature = "stmt-scanstatus")]
+                    sqlite3_where_add_scan_status(p, &sub_w, or_tab, 0, addr_explain);
+                    #[cfg(not(feature = "stmt-scanstatus"))]
+                    let _ = addr_explain;
                     // This is the sub-WHERE clause body. First skip over duplicate rows from
                     // prior sub-WHERE clauses, and record the row in the RowSet so that
                     // subsequent sub-WHERE clauses will skip it. Then invoke the main loop
@@ -2168,6 +2222,11 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
             w.a[i_level].p2 = 1 + p.v.add_op2(A_START[b_rev as usize], i_cur, w.a[i_level].addr_halt);
             w.a[i_level].p5 = SQLITE_STMTSTATUS_FULLSCAN_STEP;
         }
+    }
+
+    #[cfg(feature = "stmt-scanstatus")]
+    {
+        w.a[i_level].addr_visit = p.v.current_addr();
     }
 
     // Insert code to test every subexpression that can be completely computed using the

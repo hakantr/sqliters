@@ -98,6 +98,13 @@ use sqliters_types::{
     SqliteError, TextEncoding, Value, extended,
 };
 pub use sqliters_vdbe::BtreeAccess;
+#[cfg(feature = "stmt-scanstatus")]
+pub use sqliters_vdbe::vdbeaux::{
+    ScanStatus, ScanStatusValue, SQLITE_SCANSTAT_COMPLEX, SQLITE_SCANSTAT_EST,
+    SQLITE_SCANSTAT_EXPLAIN, SQLITE_SCANSTAT_NAME, SQLITE_SCANSTAT_NCYCLE,
+    SQLITE_SCANSTAT_NLOOP, SQLITE_SCANSTAT_NVISIT, SQLITE_SCANSTAT_PARENTID,
+    SQLITE_SCANSTAT_SELECTID,
+};
 use sqliters_vdbe::VmRuntimeContext;
 use sqliters_vdbe::vdbeaux::{VAR_REPREP_ANY, VAR_REPREP_WAS01};
 use sqliters_vfs::{MemoryVfs, OpenFlags, OsVfs, Vfs};
@@ -1974,6 +1981,10 @@ pub(crate) struct ConnectionShared {
     pub(crate) collation_needed: std::sync::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     mirror_binding_settings: AtomicU64,
     pub(crate) pending_drops: Mutex<Vec<PendingDrop>>,
+    /// Live prepared programs indexed by `HandleId` for re-entrant `sqlite3_stmt_scanstatus_v2`
+    /// lookups (e.g. from `trace_v2` callbacks or `db version -last-stmt-ptr`).
+    #[cfg(feature = "stmt-scanstatus")]
+    pub(crate) live_scan_programs: Mutex<HashMap<u64, Arc<sqliters_vdbe::vdbeaux::Program>>>,
     pub(crate) inner: Mutex<ConnectionInner>,
 }
 
@@ -2544,6 +2555,11 @@ impl Drop for ConnectionShared {
                     inner.activity.remove(handle_id);
                     inner.open_handles.remove(&handle_id);
                     inner.remove_live_stmt(handle_id);
+                    #[cfg(feature = "stmt-scanstatus")]
+                    self.live_scan_programs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&handle_id.0);
                     inner.db_set.vtab_registry_mut().release_stmt(handle_id.0);
                 }
                 PendingDrop::Blob { handle_id, .. } => {
@@ -4715,6 +4731,12 @@ impl ConnectionInner {
                     }
                     self.open_handles.remove(&handle_id);
                     self.remove_live_stmt(handle_id);
+                    #[cfg(feature = "stmt-scanstatus")]
+                    shared
+                        .live_scan_programs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&handle_id.0);
                     self.db_set.vtab_registry_mut().release_stmt(handle_id.0);
                 }
                 PendingDrop::Blob {
@@ -5406,6 +5428,8 @@ impl Connection {
             collation_needed: std::sync::Mutex::new(None),
             mirror_binding_settings: AtomicU64::new(inner.binding_settings().packed()),
             pending_drops: Mutex::new(Vec::new()),
+            #[cfg(feature = "stmt-scanstatus")]
+            live_scan_programs: Mutex::new(HashMap::new()),
             inner: Mutex::new({
                 let mut inner = inner;
                 inner.shared_weak = weak_self.clone();
@@ -8130,6 +8154,46 @@ impl Connection {
             inner.db_set.set_c_flag_toggled(bit, enabled);
         }
         inner.db_set.c_flags_toggled() & bit != 0
+    }
+
+    /// Queries (`enabled == None`) or sets `SQLITE_DBCONFIG_STMT_SCANSTATUS`: the
+    /// `SQLITE_StmtScanStatus` bit of `db->flags` (`main.c:1020, 3593`). A change expires
+    /// prepared statements (`sqlite3ExpirePreparedStatements`).
+    pub fn db_config_stmt_scanstatus(&self, enabled: Option<bool>) -> bool {
+        if !sqliters_types::stmt_scanstatus_enabled() {
+            return false;
+        }
+        let bit = sqliters_codegen::consts::SQLITE_StmtScanStatus;
+        let Ok(mut session) = self.shared.enter() else {
+            return false;
+        };
+        let inner = session.inner_mut();
+        if inner.ensure_usable().is_err() {
+            return false;
+        }
+        let cur = inner.db_set.c_flags_toggled() & bit != 0;
+        if let Some(enabled) = enabled
+            && enabled != cur
+        {
+            inner.db_set.set_c_flag_toggled(bit, enabled);
+        }
+        inner.db_set.c_flags_toggled() & bit != 0
+    }
+
+    /// Lock-free / re-entrant lookup of a live statement's compiled `Program` by `HandleId`
+    /// (`SQLITE_ENABLE_STMT_SCANSTATUS`, safe to call from `trace_v2` callbacks).
+    #[cfg(feature = "stmt-scanstatus")]
+    #[doc(hidden)]
+    pub fn stmt_scanstatus_program_by_id(
+        &self,
+        handle_id: u64,
+    ) -> Option<Arc<sqliters_vdbe::vdbeaux::Program>> {
+        self.shared
+            .live_scan_programs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&handle_id)
+            .cloned()
     }
 
     /// Queries (`None`) or sets the `SQLITE_FkNoAction` bit of `db->flags`
@@ -11715,6 +11779,14 @@ impl Statement {
             c_nolock_program,
         };
         inner.register_live_stmt(hid, stmt.live_stmt_row(), stmt.budgeted_mem_used());
+        #[cfg(feature = "stmt-scanstatus")]
+        if let Some(prog) = stmt.compiled_program() {
+            shared
+                .live_scan_programs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(hid.0, prog);
+        }
         Ok(stmt)
     }
 
@@ -11795,6 +11867,41 @@ impl Statement {
             .or(self.c_machine.as_ref())
             .or(self.c_machine_write.as_ref())
             .cloned()
+    }
+
+    /// Stable connection-unique handle id of this statement (matches `trace_v2` `stmt` id).
+    #[doc(hidden)]
+    #[inline]
+    pub fn handle_id_raw(&self) -> Option<u64> {
+        self.handle_id.map(|h| h.0)
+    }
+
+    /// `sqlite3_stmt_scanstatus_v2()` (`vdbeapi.c:2624-2771`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+    #[cfg(feature = "stmt-scanstatus")]
+    pub fn scanstatus_v2(&self, i_scan: i32, op: i32, flags: i32) -> Option<ScanStatusValue> {
+        self.compiled_program()?.scanstatus_v2(i_scan, op, flags)
+    }
+
+    /// `sqlite3_stmt_scanstatus()` (`vdbeapi.c:2776-2783`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+    #[cfg(feature = "stmt-scanstatus")]
+    pub fn scanstatus(&self, i_scan: i32, op: i32) -> Option<ScanStatusValue> {
+        self.scanstatus_v2(i_scan, op, 0)
+    }
+
+    /// `sqlite3_stmt_scanstatus_reset()` (`vdbeapi.c:2788-2796`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+    #[cfg(feature = "stmt-scanstatus")]
+    pub fn scanstatus_reset(&self) {
+        if let Some(prog) = self.compiled_program() {
+            prog.scanstatus_reset();
+        }
+    }
+
+    /// Raw `ScanStatus` debug record at `idx` (`test1.c:2530`, `-flags {complex debug}`).
+    #[cfg(feature = "stmt-scanstatus")]
+    #[doc(hidden)]
+    pub fn scanstatus_debug_entry(&self, idx: i32) -> Option<ScanStatus> {
+        let i = usize::try_from(idx).ok()?;
+        self.compiled_program()?.a_scan.get(i).cloned()
     }
 
     /// Remaining uncompiled SQL text after the first semicolon (`pzTail` in `sqlite3_prepare_v2`).
@@ -12523,6 +12630,12 @@ impl Statement {
         };
         inner.open_handles.remove(&hid);
         inner.remove_live_stmt(hid);
+        #[cfg(feature = "stmt-scanstatus")]
+        shared
+            .live_scan_programs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&hid.0);
         inner.db_set.vtab_registry_mut().release_stmt(hid.0);
         Self::transfer_c_cleanup_diagnostic(inner, ran && !self.c_v1_expired_before_run, &res);
         res
@@ -12813,6 +12926,19 @@ impl Statement {
             self.c_explain = c_explain;
             self.c_machine = c_machine;
             self.c_machine_write = c_write;
+            #[cfg(feature = "stmt-scanstatus")]
+            if let Some(hid) = self.handle_id {
+                let mut map = self
+                    .shared
+                    .live_scan_programs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(prog) = self.compiled_program() {
+                    map.insert(hid.0, prog);
+                } else {
+                    map.remove(&hid.0);
+                }
+            }
             self.op_transaction_db_mask = op_tx_mask;
             let counters = self
                 .c_machine_vm
