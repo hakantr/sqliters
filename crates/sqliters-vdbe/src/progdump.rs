@@ -179,7 +179,6 @@ fn op(line: &str, subs: &[Arc<SubProgram>], tokens: &[u64], cur: usize) -> Resul
         p3: num(f.get(4))?,
         p5: num(f.get(5))?,
         p4: p4(&f[6..], subs, tokens, cur)?,
-        z_comment: None,
     })
 }
 
@@ -228,6 +227,7 @@ pub fn load(dump: &str, id: i64) -> Result<Option<Program>, String> {
         let n_once = a_op.iter().filter(|o| o.opcode == OP_Once).count() as i32;
         subs[i] = Arc::new(SubProgram {
             a_op,
+            op_comments: Vec::new(),
             n_mem,
             n_csr,
             n_once,

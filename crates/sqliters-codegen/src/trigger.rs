@@ -1221,7 +1221,7 @@ pub struct SubProgSlot {
 /// A `P4_SUBPROGRAM` operand naming sub-program slot `slot` while the statement is coded
 /// (`n_mem == -2` marks it; [`finish_sub_programs`] replaces it).
 fn sub_ref(slot: usize, token: u64) -> P4 {
-    P4::SubProgram(Arc::new(SubProgram { a_op: Vec::new(), n_mem: -2, n_csr: slot as i32, n_once: 0, token }))
+    P4::SubProgram(Arc::new(SubProgram { a_op: Vec::new(), op_comments: Vec::new(), n_mem: -2, n_csr: slot as i32, n_once: 0, token }))
 }
 
 /// The fields of `Parse` that a sub-parse (`sSubParse` of `codeRowTrigger()`) has of its own:
@@ -1434,6 +1434,11 @@ fn code_row_trigger(p: &mut Parse, trigger: TriggerId, tab: TableId, orconf: i32
 
     let mut n_max_arg = 0;
     let ops = if p.n_err == 0 { Some(p.v.take_op_array(&mut n_max_arg)) } else { None };
+    let op_comments = if p.n_err == 0 {
+        std::mem::take(&mut p.v.op_comments)
+    } else {
+        Vec::new()
+    };
     let (n_mem, n_csr, oldmask, newmask) = (p.n_mem, p.n_tab, p.oldmask, p.newmask);
     p.trigger_depth -= 1;
     let mut st = p.sub_parse_stack.pop().expect("sub-parse state");
@@ -1445,7 +1450,7 @@ fn code_row_trigger(p: &mut Parse, trigger: TriggerId, tab: TableId, orconf: i32
     let token = trigger.0 as u64;
     let a_op = ops.unwrap_or_default();
     let n_once = a_op.iter().filter(|o| o.opcode == OP_Once).count() as i32;
-    p.sub_programs[slot] = SubProgSlot { prog: Some(SubProgram { a_op, n_mem, n_csr, n_once, token }), token, done_seq: done };
+    p.sub_programs[slot] = SubProgSlot { prog: Some(SubProgram { a_op, op_comments, n_mem, n_csr, n_once, token }), token, done_seq: done };
     p.p_trigger_prg[k].a_colmask = [oldmask, newmask];
     Some(k)
 }
@@ -1518,6 +1523,7 @@ pub fn finish_sub_programs(p: &mut Parse) {
                         Some(a) => P4::SubProgram(a.clone()),
                         None => P4::SubProgram(Arc::new(SubProgram {
                             a_op: Vec::new(),
+                            op_comments: Vec::new(),
                             n_mem: -1,
                             n_csr: final_index(s),
                             n_once: 0,

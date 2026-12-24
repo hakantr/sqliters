@@ -262,8 +262,6 @@ pub struct VdbeOp {
     pub p3: i32,
     /// Fourth parameter
     pub p4: P4,
-    /// `zComment` (`vdbe.h:82`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`): optional EXPLAIN comment
-    pub z_comment: Option<String>,
 }
 
 /// `struct VdbeOpList`: the compact form used by [`Vdbe::add_op_list`].
@@ -280,6 +278,9 @@ pub struct VdbeOpList {
 pub struct SubProgram {
     /// `aOp` / `nOp`
     pub a_op: Vec<VdbeOp>,
+    /// Side-table of EXPLAIN comments `(addr, comment)` (`SQLITE_ENABLE_EXPLAIN_COMMENTS`),
+    /// kept out of `VdbeOp` so `aOp[]` stays compact when comments are disabled.
+    pub op_comments: Vec<(u32, Box<str>)>,
     /// `nMem`: number of memory cells required
     pub n_mem: i32,
     /// `nCsr`: number of cursors required
@@ -376,6 +377,9 @@ pub struct UpdateCaseBlock {
 pub struct Vdbe {
     /// `aOp` / `nOp`
     pub a_op: Vec<VdbeOp>,
+    /// Side-table of EXPLAIN comments `(addr, comment)` (`SQLITE_ENABLE_EXPLAIN_COMMENTS`).
+    /// Empty (`0` heap bytes) unless `explain_comments_enabled()` is true.
+    pub op_comments: Vec<(u32, Box<str>)>,
     pub update_case_blocks: Vec<UpdateCaseBlock>,
     /// `Parse.nLabel`: the *negative* of the number of labels issued
     pub n_label: i32,
@@ -681,24 +685,30 @@ impl Vdbe {
     pub fn add_op3(&mut self, op: u8, p1: i32, p2: i32, p3: i32) -> i32 {
         self.grow_op_array(1);
         let i = self.a_op.len() as i32;
-        self.a_op.push(VdbeOp { opcode: op, p5: 0, p1, p2, p3, p4: P4::NotUsed, z_comment: None });
+        self.a_op.push(VdbeOp { opcode: op, p5: 0, p1, p2, p3, p4: P4::NotUsed });
         i
     }
     /// `sqlite3VdbeAddOp4Int(p, op, p1, p2, p3, p4)`
     pub fn add_op4_int(&mut self, op: u8, p1: i32, p2: i32, p3: i32, p4: i32) -> i32 {
         self.grow_op_array(1);
         let i = self.a_op.len() as i32;
-        self.a_op.push(VdbeOp { opcode: op, p5: 0, p1, p2, p3, p4: P4::Int32(p4), z_comment: None });
+        self.a_op.push(VdbeOp { opcode: op, p5: 0, p1, p2, p3, p4: P4::Int32(p4) });
         i
     }
     /// `sqlite3VdbeComment()` (`vdbeaux.c:1693-1706`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`):
     /// attach a comment to the most recently added instruction when explain comments are enabled.
     #[inline]
     pub fn comment(&mut self, msg: impl Into<String>) {
-        if sqliters_types::explain_comments_enabled()
-            && let Some(op) = self.a_op.last_mut()
-        {
-            op.z_comment = Some(msg.into());
+        if sqliters_types::explain_comments_enabled() && !self.a_op.is_empty() {
+            let addr = (self.a_op.len() - 1) as u32;
+            let text: Box<str> = msg.into().into_boxed_str();
+            if let Some(last) = self.op_comments.last_mut()
+                && last.0 == addr
+            {
+                last.1 = text;
+            } else {
+                self.op_comments.push((addr, text));
+            }
         }
     }
     /// `sqlite3VdbeNoopComment()` (`vdbeaux.c:1707-1715`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`):
@@ -888,7 +898,6 @@ impl Vdbe {
                 p2,
                 p3: o.p3 as i32,
                 p4: P4::NotUsed,
-                z_comment: None,
             });
         }
         base
@@ -1090,6 +1099,7 @@ impl Vdbe {
         let scan_counters = Arc::new(ScanCounters::new(self.a_op.len()));
         Program {
             a_op: self.a_op,
+            op_comments: self.op_comments,
             update_case_blocks: self.update_case_blocks,
             n_mem,
             n_cursor,
@@ -1172,6 +1182,8 @@ pub const VAR_REPREP_WAS01: u8 = 0x04;
 pub struct Program {
     /// `aOp` / `nOp`: the instructions; all jump targets are addresses
     pub a_op: Vec<VdbeOp>,
+    /// Side-table of EXPLAIN comments `(addr, comment)` (`SQLITE_ENABLE_EXPLAIN_COMMENTS`).
+    pub op_comments: Vec<(u32, Box<str>)>,
     pub update_case_blocks: Vec<UpdateCaseBlock>,
     /// `nMem`: number of memory cells to allocate (`aMem[0..n_mem]`; cursors 1.. use the cells
     /// at the end, see `allocateCursor()`)
@@ -1445,7 +1457,7 @@ impl Program {
     /// `bListSubprogs = (p->explain==1 || (db->flags & SQLITE_TriggerEQP)!=0)`).
     pub fn list_with_trigger_eqp(&self, explain: u8, trigger_eqp: bool) -> Vec<Vec<Value>> {
         let mut rows = Vec::new();
-        for (i, op) in self.list_ops_with_trigger_eqp(explain, trigger_eqp) {
+        for (i, op, z_comment) in self.list_ops_with_comments(explain, trigger_eqp) {
             // C returns the P4 column as TEXT. The core's TEXT value is a `String`, so a P4
             // text that is not valid UTF-8 (only the bytes of a blob literal, `OP_Blob`, can be)
             // is handed out as a BLOB holding the exact bytes: the shells print the same bytes
@@ -1472,7 +1484,7 @@ impl Program {
                         Value::Text(s) => s.as_str(),
                         _ => "",
                     };
-                    match sqlite3_vdbe_display_comment(&op, p4_str) {
+                    match sqlite3_vdbe_display_comment(&op, p4_str, z_comment.as_deref()) {
                         Some(c) => Value::Text(c),
                         None => Value::Null,
                     }
@@ -1503,6 +1515,17 @@ impl Program {
 
     /// [`Self::list_ops`] honoring `SQLITE_DBCONFIG_TRIGGER_EQP` (`vdbeaux.c:2493`).
     pub fn list_ops_with_trigger_eqp(&self, explain: u8, trigger_eqp: bool) -> Vec<(usize, VdbeOp)> {
+        self.list_ops_with_comments(explain, trigger_eqp)
+            .into_iter()
+            .map(|(i, op, _)| (i, op))
+            .collect()
+    }
+
+    fn list_ops_with_comments(
+        &self,
+        explain: u8,
+        trigger_eqp: bool,
+    ) -> Vec<(usize, VdbeOp, Option<String>)> {
         let mut rows = Vec::new();
         // vdbeaux.c:2493: bListSubprogs = (p->explain==1 || (db->flags & SQLITE_TriggerEQP)!=0)
         let b_list_subprogs = explain == 1 || trigger_eqp;
@@ -1511,16 +1534,19 @@ impl Program {
         let mut i_pc = 0usize;
         loop {
             // sqlite3VdbeNextOpcode()
-            let mut found: Option<(usize, VdbeOp)> = None;
+            let mut found: Option<(usize, VdbeOp, Option<String>)> = None;
             loop {
                 let mut i = i_pc;
                 i_pc += 1;
                 if i >= n_row {
                     break;
                 }
-                let op: VdbeOp = if i < self.a_op.len() {
+                let (op, z_comment): (VdbeOp, Option<String>) = if i < self.a_op.len() {
                     // The rowid is small enough that we are still in the main program.
-                    self.a_op[i].clone()
+                    (
+                        self.a_op[i].clone(),
+                        lookup_op_comment(&self.op_comments, i).map(str::to_owned),
+                    )
                 } else {
                     // We are currently listing subprograms. Figure out which one and pick up
                     // the appropriate opcode.
@@ -1530,7 +1556,10 @@ impl Program {
                         i -= ap_sub[j].a_op.len();
                         j += 1;
                     }
-                    ap_sub[j].a_op[i].clone()
+                    (
+                        ap_sub[j].a_op[i].clone(),
+                        lookup_op_comment(&ap_sub[j].op_comments, i).map(str::to_owned),
+                    )
                 };
                 if b_list_subprogs && let P4::SubProgram(sp0) = &op.p4 {
                     // A stub names the sub-program of `p_program` it stands for (C's operand
@@ -1542,7 +1571,7 @@ impl Program {
                     }
                 }
                 if explain != 2 || op.opcode == OP_Explain || (op.opcode == OP_Init && i_pc > 1) {
-                    found = Some((i, op));
+                    found = Some((i, op, z_comment));
                     break;
                 }
             }
@@ -1563,8 +1592,12 @@ impl Program {
         while i_pc < n_row {
             let mut i = i_pc;
             i_pc += 1;
-            let (op, subprog) = if i < self.a_op.len() {
-                (self.a_op[i].clone(), None)
+            let (op, subprog, z_comment) = if i < self.a_op.len() {
+                (
+                    self.a_op[i].clone(),
+                    None,
+                    lookup_op_comment(&self.op_comments, i).map(str::to_owned),
+                )
             } else {
                 i -= self.a_op.len();
                 let mut j = 0usize;
@@ -1586,7 +1619,11 @@ impl Program {
                     }
                     _ => "(FK)".to_owned(),
                 };
-                (sp.a_op[i].clone(), Some(sub_name))
+                (
+                    sp.a_op[i].clone(),
+                    Some(sub_name),
+                    lookup_op_comment(&sp.op_comments, i).map(str::to_owned),
+                )
             };
             if show_subprograms && let P4::SubProgram(sp0) = &op.p4 {
                 let sp = if sp0.is_stub() {
@@ -1614,10 +1651,22 @@ impl Program {
                 addr: i as i32,
                 op,
                 subprog,
+                z_comment,
             });
         }
         rows
     }
+}
+
+#[inline]
+fn lookup_op_comment(comments: &[(u32, Box<str>)], addr: usize) -> Option<&str> {
+    if comments.is_empty() {
+        return None;
+    }
+    comments
+        .binary_search_by_key(&(addr as u32), |&(a, _)| a)
+        .ok()
+        .map(|idx| comments[idx].1.as_ref())
 }
 
 /// One row emitted by [`Program::list_bytecode_rows`] (`vdbevtab.c` / `vdbeaux.c:2331-2446`).
@@ -1627,11 +1676,16 @@ pub struct BytecodeRow {
     pub addr: i32,
     pub op: VdbeOp,
     pub subprog: Option<String>,
+    pub z_comment: Option<String>,
 }
 
 /// `sqlite3VdbeDisplayComment(db, pOp, zP4)` (`vdbeaux.c:1762-1888`,
 /// `SQLITE_ENABLE_EXPLAIN_COMMENTS`): format the `comment` column of `EXPLAIN` / `bytecode()`.
-pub fn sqlite3_vdbe_display_comment(op: &VdbeOp, z_p4: &str) -> Option<String> {
+pub fn sqlite3_vdbe_display_comment(
+    op: &VdbeOp,
+    z_p4: &str,
+    z_comment: Option<&str>,
+) -> Option<String> {
     fn translate_p(c: u8, op: &VdbeOp) -> i32 {
         match c {
             b'1' => op.p1,
@@ -1666,7 +1720,7 @@ pub fn sqlite3_vdbe_display_comment(op: &VdbeOp, z_p4: &str) -> Option<String> {
                 if c2 == b'4' {
                     out.push_str(z_p4);
                 } else if c2 == b'X' {
-                    if let Some(com) = op.z_comment.as_deref()
+                    if let Some(com) = z_comment
                         && !com.is_empty()
                     {
                         out.push_str(com);
@@ -1736,12 +1790,12 @@ pub fn sqlite3_vdbe_display_comment(op: &VdbeOp, z_p4: &str) -> Option<String> {
             ii += 1;
         }
         if !seen_com
-            && let Some(com) = op.z_comment.as_deref()
+            && let Some(com) = z_comment
         {
             out.push_str("; ");
             out.push_str(com);
         }
-    } else if let Some(com) = op.z_comment.as_deref() {
+    } else if let Some(com) = z_comment {
         out.push_str(com);
     }
     if out.is_empty() { None } else { Some(out) }

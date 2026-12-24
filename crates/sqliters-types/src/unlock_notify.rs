@@ -20,6 +20,8 @@ use crate::{ErrorCode, Result, SqliteError};
 /// (`void (*xNotify)(void **apArg, int nArg)` in `notify.c:150`).
 pub type UnlockNotifyFn = Arc<dyn Fn(&[Box<dyn Any + Send>]) + Send + Sync>;
 
+type NotifyBatch = (usize, UnlockNotifyFn, Vec<Box<dyn Any + Send>>);
+
 /// Registration payload passed to [`register`] (`sqlite3_unlock_notify`).
 pub struct UnlockNotifyRegistration {
     /// Identity of the callback function (`xUnlockNotify` pointer identity in `notify.c:103`),
@@ -155,7 +157,7 @@ pub fn connection_unlocked(conn_id: u64) {
     if conn_id == 0 {
         return;
     }
-    let mut batches: Vec<(usize, UnlockNotifyFn, Vec<Box<dyn Any + Send>>)> = Vec::new();
+    let mut batches: Vec<NotifyBatch> = Vec::new();
     {
         let mut list = BLOCKED_LIST
             .lock()

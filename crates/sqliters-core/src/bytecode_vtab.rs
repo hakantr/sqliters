@@ -315,7 +315,11 @@ pub(crate) fn format_rows(
                     Value::Text(s) => s.as_str(),
                     _ => "",
                 };
-                match sqliters_vdbe::vdbeaux::sqlite3_vdbe_display_comment(&item.op, p4_str) {
+                match sqliters_vdbe::vdbeaux::sqlite3_vdbe_display_comment(
+                    &item.op,
+                    p4_str,
+                    item.z_comment.as_deref(),
+                ) {
                     Some(c) => Value::Text(c),
                     None => Value::Null,
                 }

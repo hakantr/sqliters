@@ -119,7 +119,10 @@ pub fn soft_heap_limit64(n: i64) -> i64 {
 }
 
 #[cfg(feature = "memory-management")]
-static RELEASE_MEMORY_HOOK: Mutex<Option<fn(i32) -> i32>> = Mutex::new(None);
+type ReleaseMemoryHook = fn(i32) -> i32;
+
+#[cfg(feature = "memory-management")]
+static RELEASE_MEMORY_HOOK: Mutex<Option<ReleaseMemoryHook>> = Mutex::new(None);
 #[cfg(feature = "memory-management")]
 static GROUP_N_PURGEABLE: AtomicI64 = AtomicI64::new(0);
 #[cfg(feature = "memory-management")]
@@ -128,7 +131,7 @@ static GROUP_N_MAX_PAGE: AtomicI64 = AtomicI64::new(0);
 /// Registers the page-cache memory releaser called by [`release_memory`]
 /// (`sqlite3PcacheReleaseMemory`, `pcache1.c:1285`).
 #[cfg(feature = "memory-management")]
-pub fn set_release_memory_hook(hook: fn(i32) -> i32) {
+pub fn set_release_memory_hook(hook: ReleaseMemoryHook) {
     *RELEASE_MEMORY_HOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
