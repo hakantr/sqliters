@@ -837,7 +837,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("shared_cache", true),
     ("snapshot", false),
     ("sqllog", false),
-    ("stat4", false),
+    ("stat4", cfg!(feature = "stat4")),
     // C: 1. ext/misc/stmt.c, not yet ported
     ("stmtvtab", true),
     ("subquery", true),
@@ -2090,9 +2090,60 @@ fn register_builtin_test_extensions(conn: &Connection, result_text_count: &Arc<A
             }
         });
     }
+    // test_func.c:695-697 test_decode(record), test_extract(record, field), test_zeroblob(N)
+    let _ = conn.register_scoped_scalar_function("test_decode", 1, FunctionFlags::NONE, |args, scope| {
+        let enc = scope.map_or(TextEncoding::Utf8, |s| s.text_encoding());
+        let rec: Vec<u8> = match &args[0].value {
+            Value::Blob(b) | Value::RawText(b) => b.clone(),
+            Value::Text(s) => s.as_bytes().to_vec(),
+            Value::Null => return Ok(Value::Text(String::new()).into()),
+            other => other.to_text_lossy().into_bytes(),
+        };
+        if rec.is_empty() {
+            return Ok(Value::Text(String::new()).into());
+        }
+        let vals = sqliters_types::record::decode_record_with_encoding(&rec, enc).unwrap_or_default();
+        let elems: Vec<String> = vals
+            .into_iter()
+            .map(|v| match v {
+                Value::Null => "NULL".to_owned(),
+                Value::Integer(i) => i.to_string(),
+                Value::Real(r) => value_to_tcl_str(&Value::Real(r), "NULL"),
+                Value::Text(s) => s,
+                Value::RawText(b) => String::from_utf8_lossy(&b).into_owned(),
+                Value::Blob(b) => {
+                    let mut out = String::with_capacity(b.len() * 2 + 3);
+                    out.push_str("x'");
+                    for byte in b {
+                        const HEX: &[u8; 16] = b"0123456789abcdef";
+                        out.push(HEX[(byte >> 4) as usize] as char);
+                        out.push(HEX[(byte & 0x0f) as usize] as char);
+                    }
+                    out.push('\'');
+                    out
+                }
+            })
+            .collect();
+        Ok(Value::Text(format_list(&elems)).into())
+    });
+    let _ = conn.register_scoped_scalar_function("test_extract", 2, FunctionFlags::NONE, |args, scope| {
+        let enc = scope.map_or(TextEncoding::Utf8, |s| s.text_encoding());
+        let rec: Vec<u8> = match &args[0].value {
+            Value::Blob(b) | Value::RawText(b) => b.clone(),
+            Value::Text(s) => s.as_bytes().to_vec(),
+            Value::Null => return Ok(Value::Null.into()),
+            other => other.to_text_lossy().into_bytes(),
+        };
+        let idx = args[1].value.to_integer_lossy();
+        if idx < 0 || rec.is_empty() {
+            return Ok(Value::Null.into());
+        }
+        let vals = sqliters_types::record::decode_record_with_encoding(&rec, enc).unwrap_or_default();
+        Ok(vals.into_iter().nth(idx as usize).unwrap_or(Value::Null).into())
+    });
     // test_func.c test_zeroblob(N): sqlite3_result_zeroblob(context, sqlite3_value_int(N)),
-    // which does not range-check N the way zeroblob() does (a negative N is an empty blob)
-    let _ = conn.create_scalar_function("test_zeroblob", 1, FunctionFlags::NONE, |args| {
+    // registered with SQLITE_UTF8|SQLITE_DETERMINISTIC (test_func.c:697)
+    let _ = conn.create_scalar_function("test_zeroblob", 1, FunctionFlags::DETERMINISTIC, |args| {
         let n = args[0].value.to_integer_lossy() as i32;
         Ok(Value::Blob(vec![0u8; n.max(0) as usize]).into())
     });

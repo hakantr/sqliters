@@ -3679,6 +3679,10 @@ impl<'scope> TclInterp<'scope> {
                     "ascii" => val.is_ascii(),
                     "space" => val.chars().all(|c| c.is_whitespace()),
                     "xdigit" => val.chars().all(|c| c.is_ascii_hexdigit()),
+                    "print" => val.chars().all(|c| !c.is_control()),
+                    "graph" => val.chars().all(|c| !c.is_control() && !c.is_whitespace()),
+                    "control" => val.chars().all(|c| c.is_control()),
+                    "punct" => val.chars().all(|c| c.is_ascii_punctuation()),
                     _ => true,
                 };
                 Ok(if ok { "1" } else { "0" }.to_string())
