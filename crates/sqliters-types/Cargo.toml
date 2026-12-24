@@ -105,6 +105,10 @@ rbu = []
 vec1 = []
 # SQLITE_ENABLE_MEMSTATVTAB (ext/misc/memstat.c, off by default)
 memstatvtab = []
+# SQLITE_ENABLE_TREETRACE (treeview.c / select.c SELECTTRACE, off by default)
+treetrace = []
+# SQLITE_ENABLE_WHERETRACE (where.c WHERETRACE, off by default)
+wheretrace = []
 
 [lints]
 workspace = true

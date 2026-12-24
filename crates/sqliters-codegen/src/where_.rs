@@ -5219,6 +5219,21 @@ pub fn sqlite3_where_begin(
     // Split the WHERE clause into separate subexpressions where each subexpression is
     // separated by an AND operator.
     sqlite3_where_split(p, &mut w, 0, p_where, TK_AND);
+    #[cfg(feature = "wheretrace")]
+    {
+        let mask = sqliters_types::where_trace();
+        if mask != 0 {
+            let n_terms = w.a_wc.first().map_or(0, |wc| wc.a.len());
+            let mut tables = Vec::with_capacity(n_tab_list);
+            for i in 0..n_tab_list {
+                let item = &p.src(tab_list).a[i];
+                tables.push(item.z_name.as_deref().unwrap_or("(subquery)"));
+            }
+            println!(
+                "WHERETRACE(0x{mask:x}): begin nTab={n_tab_list} tables={tables:?} nTerm={n_terms} wctrl=0x{wctrl_flags:x}"
+            );
+        }
+    }
 
     // Special case: No FROM clause
     if n_tab_list == 0 {

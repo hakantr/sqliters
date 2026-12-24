@@ -8780,6 +8780,22 @@ impl Connection {
         }
     }
 
+    /// Queries or sets `SQLITE_DBCONFIG_VDBE_TRACE` (`SQLITE_VdbeTrace`, `SQLITE_DEBUG`).
+    pub fn db_config_vdbe_trace(&self, enabled: Option<bool>) -> bool {
+        if let Ok(mut session) = self.shared.enter() {
+            if session.inner().ensure_usable().is_err() {
+                return false;
+            }
+            let mask = sqliters_codegen::consts::SQLITE_VdbeTrace;
+            if let Some(flag) = enabled {
+                session.inner_mut().db_set.set_c_flag_toggled(mask, flag);
+            }
+            (session.inner().db_set.c_flags_toggled() & mask) != 0
+        } else {
+            false
+        }
+    }
+
     /// Loads a built-in loadable extension by file path (`sqlite3_load_extension`, loadext.c:800).
     pub fn load_extension(&self, file: &str, proc_name: Option<&str>) -> Result<()> {
         let mut session = self.shared.enter()?;

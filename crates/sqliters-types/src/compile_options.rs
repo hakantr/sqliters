@@ -245,6 +245,31 @@ pub fn stmt_scanstatus_enabled() -> bool {
     BUILD_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
 }
 
+// SQLITE_ENABLE_TREETRACE / SQLITE_ENABLE_WHERETRACE runtime masks
+// (`sqlite3TreeTrace` / `sqlite3WhereTrace`, `SQLITE_TESTCTRL_TRACEFLAGS`).
+static TREE_TRACE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WHERE_TRACE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets `sqlite3TreeTrace` (`SQLITE_TESTCTRL_TRACEFLAGS` kind 1) and returns the previous mask.
+pub fn set_tree_trace(mask: u32) -> u32 {
+    TREE_TRACE.swap(mask, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Returns the active `sqlite3TreeTrace` mask.
+pub fn tree_trace() -> u32 {
+    TREE_TRACE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets `sqlite3WhereTrace` (`SQLITE_TESTCTRL_TRACEFLAGS` kind 3) and returns the previous mask.
+pub fn set_where_trace(mask: u32) -> u32 {
+    WHERE_TRACE.swap(mask, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Returns the active `sqlite3WhereTrace` mask.
+pub fn where_trace() -> u32 {
+    WHERE_TRACE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 // SQLITE_ENABLE_STMTVTAB (ext/misc/stmt.c, main.c:58): enabled in testfixture builds.
 static STMTVTAB_OPTION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -684,6 +709,18 @@ pub fn compile_options() -> Vec<&'static str> {
     if cfg!(feature = "memstatvtab") {
         // ext/misc/memstat.c: SQLITE_ENABLE_MEMSTATVTAB
         let name = "ENABLE_MEMSTATVTAB";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "treetrace") {
+        // ctime.c: SQLITE_ENABLE_TREETRACE
+        let name = "ENABLE_TREETRACE";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "wheretrace") {
+        // ctime.c: SQLITE_ENABLE_WHERETRACE
+        let name = "ENABLE_WHERETRACE";
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }

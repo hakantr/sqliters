@@ -5988,6 +5988,23 @@ fn dispatch_host_builtin(
                     .map_err(|error| TclControl::Error(sqlite_err_text(&error)))?;
                 return Ok(String::new());
             }
+            if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_TRACEFLAGS") {
+                // test1.c: sqlite3_test_control SQLITE_TESTCTRL_TRACEFLAGS KIND VALUE
+                let kind = args
+                    .get(1)
+                    .and_then(|v| parse_tcl_int(v.trim()))
+                    .unwrap_or(0);
+                let val = args
+                    .get(2)
+                    .and_then(|v| parse_tcl_int(v.trim()))
+                    .map_or(u32::MAX, |n| n as u32);
+                let prev = match kind {
+                    1 => sqliters_types::set_tree_trace(val),
+                    3 => sqliters_types::set_where_trace(val),
+                    _ => 0,
+                };
+                return Ok(prev.to_string());
+            }
             if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_FP_DIGITS") {
                 // test1.c:8205: "sqlite3_test_control SQLITE_TESTCTRL_FP_DIGITS DB ?NDIGIT?"
                 if args.len() < 2 || args.len() > 3 {
@@ -11361,6 +11378,19 @@ fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
             None => None,
         };
         return Ok(i32::from(conn.db_config_enable_load_extension(set)).to_string());
+    }
+    if opt == "VDBE_TRACE" {
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+        let set = match args.get(2) {
+            Some(v) => {
+                let v = parse_tcl_int(v.trim()).ok_or_else(|| {
+                    TclControl::Error(format!("expected integer but got \"{v}\""))
+                })?;
+                (v >= 0).then_some(v > 0)
+            }
+            None => None,
+        };
+        return Ok(i32::from(conn.db_config_vdbe_trace(set)).to_string());
     }
     if opt == "LEGACY_FILE_FORMAT" {
         let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;

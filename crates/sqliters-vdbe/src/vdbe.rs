@@ -634,6 +634,10 @@ pub trait VdbeHost {
     fn stmt_scanstatus_enabled(&self) -> bool {
         false
     }
+    /// `PRAGMA vdbe_trace` (`SQLITE_VdbeTrace`, `vdbe.c:2182`, `SQLITE_DEBUG`).
+    fn vdbe_trace_enabled(&self) -> bool {
+        false
+    }
     /// `OP_Expire` with `p1 == 0`: expire all prepared statements on the connection.
     fn expire_prepared_statements(&mut self, _advisory: bool) {}
     /// `OP_Destroy`: "if( db->nVdbeRead > db->nVDestroy+1 ) rc = SQLITE_LOCKED", else
@@ -4148,6 +4152,10 @@ impl Vdbe {
         let stmt_enc = self.enc;
         #[cfg(feature = "stmt-scanstatus")]
         let b_stmt_scanstatus = host.stmt_scanstatus_enabled();
+        let b_vdbe_trace = host.vdbe_trace_enabled();
+        if b_vdbe_trace && pc == 0 && self.frames.is_empty() {
+            println!("VDBE Trace:");
+        }
         #[cfg(feature = "stmt-scanstatus")]
         let scan_counters = Arc::clone(&prog.scan_counters);
         #[cfg(sqliters_dtrace)]
@@ -4232,6 +4240,14 @@ impl Vdbe {
         };
         loop {
             let op = &a_op[pc];
+            if b_vdbe_trace {
+                let name = crate::opcodes::sqlite3_opcode_name(op.opcode);
+                let p4 = crate::vdbeaux::sqlite3_vdbe_display_p4(op).unwrap_or_default();
+                println!(
+                    "{pc:4} {name:<13} {:4} {:4} {:4} {p4:<13} {:02x}",
+                    op.p1, op.p2, op.p3, op.p5
+                );
+            }
             #[cfg(sqliters_dtrace)]
             {
                 if sqliters_types::dtrace_enabled() {

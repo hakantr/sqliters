@@ -112,6 +112,10 @@ rbu = ["rbu-code", "sqliters-vfs/rbu", "sqliters-types/rbu"]
 vec1 = ["sqliters-types/vec1"]
 # SQLITE_ENABLE_MEMSTATVTAB (ext/misc/memstat.c, off by default)
 memstatvtab = ["sqliters-types/memstatvtab"]
+# SQLITE_ENABLE_TREETRACE / SQLITE_ENABLE_WHERETRACE (treeview.c / where.c, off by default)
+debug = ["sqliters-codegen/debug", "sqliters-types/debug"]
+treetrace = ["sqliters-codegen/treetrace", "sqliters-types/treetrace"]
+wheretrace = ["sqliters-codegen/wheretrace", "sqliters-types/wheretrace"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

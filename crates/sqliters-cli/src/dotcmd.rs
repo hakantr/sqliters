@@ -2153,7 +2153,7 @@ use sqliters::core::misc_ext::optname::{optimization_mask, optimization_name};
 /// shell has the optimizations control; the others are reported as not supported.
 fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
     // (name, unSafe, usage); the control codes of C are not needed here
-    const A_CTRL: [(&str, bool, &str); 21] = [
+    const A_CTRL: [(&str, bool, &str); 23] = [
         ("always", true, "BOOLEAN"),
         ("assert", true, "BOOLEAN"),
         ("bitvec_test", true, "SIZE INT-ARRAY"),
@@ -2175,6 +2175,8 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
         ("prng_seed", false, "SEED ?db?"),
         ("seek_count", false, ""),
         ("sorter_mmap", false, "NMAX"),
+        ("treetrace", true, "?MASK?"),
+        ("wheretrace", true, "?MASK?"),
     ];
     const A_CTRL_TUNE: (&str, bool, &str) = ("tune", true, "ID [VALUE]");
     let n_arg = p.dot.n_arg;
@@ -2246,6 +2248,26 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
         }
         p.outs(&format!("Usage: .testctrl {name} {usage}\n"));
         return 1;
+    }
+    if name == "treetrace" {
+        let mask = if n_arg >= 3 {
+            crate::integer_value(&az[2]) as u32
+        } else {
+            u32::MAX
+        };
+        let prev = sqliters::types::set_tree_trace(mask);
+        p.outs(&format!("0x{prev:x}\n"));
+        return 0;
+    }
+    if name == "wheretrace" {
+        let mask = if n_arg >= 3 {
+            crate::integer_value(&az[2]) as u32
+        } else {
+            u32::MAX
+        };
+        let prev = sqliters::types::set_where_trace(mask);
+        p.outs(&format!("0x{prev:x}\n"));
+        return 0;
     }
     if name == "fault_install" {
         // shell.c.in:8663-8699, 13950-14027: SQLITE_TESTCTRL_FAULT_INSTALL
@@ -5672,6 +5694,12 @@ fn meta_command_body(
     } else if (c == b's' && n == 11 && pfx(a0, "selecttrace"))
         || (c == b't' && n == 9 && pfx(a0, "treetrace"))
     {
+        let mask = if n_arg >= 2 {
+            integer_value(&az[1]) as u32
+        } else {
+            u32::MAX
+        };
+        sqliters::types::set_tree_trace(mask);
     } else if c == b's' && n >= 4 && pfx(a0, "selftest") {
         return dot_cmd_selftest(p);
     } else if c == b's' && pfx(a0, "separator") {
@@ -6010,6 +6038,12 @@ fn meta_command_body(
     } else if c == b'v' && (pfx(a0, "vfsinfo") || pfx(a0, "vfslist") || pfx(a0, "vfsname")) {
         return unsupported(p, "vfsinfo/.vfslist/.vfsname");
     } else if c == b'w' && pfx(a0, "wheretrace") {
+        let mask = if n_arg >= 2 {
+            integer_value(&az[1]) as u32
+        } else {
+            u32::MAX
+        };
+        sqliters::types::set_where_trace(mask);
     } else if c == b'w' && pfx(a0, "width") {
         let mut a = Vec::new();
         for j in 1..n_arg {

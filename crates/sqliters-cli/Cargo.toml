@@ -131,6 +131,10 @@ rbu = ["sqliters/rbu"]
 vec1 = ["sqliters/vec1"]
 # SQLITE_ENABLE_MEMSTATVTAB (off by default)
 memstatvtab = ["sqliters/memstatvtab"]
+# SQLITE_ENABLE_TREETRACE / SQLITE_ENABLE_WHERETRACE (off by default)
+debug = ["sqliters/debug"]
+treetrace = ["sqliters/treetrace"]
+wheretrace = ["sqliters/wheretrace"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER
