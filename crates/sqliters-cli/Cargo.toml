@@ -135,6 +135,10 @@ memstatvtab = ["sqliters/memstatvtab"]
 debug = ["sqliters/debug"]
 treetrace = ["sqliters/treetrace"]
 wheretrace = ["sqliters/wheretrace"]
+# SQLITE_ENABLE_IOTRACE / SQLITE_ENABLE_SQLLOG / SQLITE_ENABLE_API_ARMOR (off by default)
+iotrace = ["sqliters/iotrace"]
+sqllog = ["sqliters/sqllog"]
+api-armor = ["sqliters/api-armor"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

@@ -109,6 +109,12 @@ memstatvtab = []
 treetrace = []
 # SQLITE_ENABLE_WHERETRACE (where.c WHERETRACE, off by default)
 wheretrace = []
+# SQLITE_ENABLE_IOTRACE (pager.c IOTRACE, off by default)
+iotrace = []
+# SQLITE_ENABLE_SQLLOG (test_sqllog.c SQLITE_CONFIG_SQLLOG, off by default)
+sqllog = []
+# SQLITE_ENABLE_API_ARMOR (public API SQLITE_MISUSE checks incl. ef1ce9f, off by default)
+api-armor = []
 
 [lints]
 workspace = true

@@ -3386,6 +3386,15 @@ fn shell_main(argv: &[String]) -> i32 {
             "-vfstrace" => {
                 b_enable_vfstrace = true;
             }
+            #[cfg(feature = "iotrace")]
+            "-iotrace" => {
+                i += 1;
+                let file = option_value!(i);
+                if let Err(err) = sqliters::types::iotrace::set_file(&file) {
+                    ceprintln!("Error: cannot open iotrace file \"{file}\": {err}");
+                    return finish(&mut p, 1);
+                }
+            }
             #[cfg(feature = "multiplex")]
             "-multiplex" => {
                 // shell.c.in:15583-15585 (`SQLITE_ENABLE_MULTIPLEX`):
@@ -3648,6 +3657,8 @@ fn shell_main(argv: &[String]) -> i32 {
             "-interactive" => p.stdin_is_interactive = true,
             #[cfg(feature = "sorter-references")]
             "-sorterref" => i += 1,
+            #[cfg(feature = "iotrace")]
+            "-iotrace" => i += 1,
             "-vfstrace" => {}
             #[cfg(feature = "multiplex")]
             "-multiplex" => {}

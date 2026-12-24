@@ -2387,6 +2387,13 @@ impl Pager {
             None => None,
         };
         let buf = self.cache.entries[slot as usize].data.as_mut_slice();
+        #[cfg(feature = "iotrace")]
+        sqliters_types::iotrace::log(format_args!(
+            "PGIN {} {pgno}\n",
+            self.db_path
+                .as_deref()
+                .map_or(":memory:", |p| p.to_str().unwrap_or("?"))
+        ));
         let result = if let Some(fno) = wal_frame {
             self.wal.as_ref().unwrap().read_frame(fno, buf)
         } else {
@@ -5171,6 +5178,11 @@ impl Pager {
             Ok(())
         } else {
             let offset = u64::from(pgno - 1) * (ps as u64);
+            #[cfg(feature = "iotrace")]
+            sqliters_types::iotrace::log(format_args!(
+                "PGIN {} {pgno}\n",
+                self.db_path.as_deref().map_or(":memory:", |p| p.to_str().unwrap_or("?"))
+            ));
             let buf = self.cache.shadow.data_mut(i);
             match self.file.as_deref() {
                 Some(file) => file.read_at(buf, offset).map(|n| {
@@ -5593,6 +5605,11 @@ impl Pager {
     /// Returns a mutable byte slice for page `pgno` (`1..=page_count`), journaling its pre-image first.
     #[inline]
     pub fn write_page(&mut self, pgno: Pgno) -> Result<&mut [u8]> {
+        #[cfg(feature = "iotrace")]
+        sqliters_types::iotrace::log(format_args!(
+            "PGOUT {} {pgno}\n",
+            self.db_path.as_deref().map_or(":memory:", |p| p.to_str().unwrap_or("?"))
+        ));
         let slot = self.mark_page_writable(pgno)?;
         Ok(self.cache.entry_data_mut(slot))
     }

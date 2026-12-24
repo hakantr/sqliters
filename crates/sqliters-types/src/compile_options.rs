@@ -724,6 +724,24 @@ pub fn compile_options() -> Vec<&'static str> {
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }
+    if cfg!(feature = "iotrace") {
+        // ctime.c: SQLITE_ENABLE_IOTRACE
+        let name = "ENABLE_IOTRACE";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "sqllog") {
+        // ctime.c: SQLITE_ENABLE_SQLLOG
+        let name = "ENABLE_SQLLOG";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "api-armor") {
+        // ctime.c: SQLITE_ENABLE_API_ARMOR
+        let name = "ENABLE_API_ARMOR";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
     if TESTFIXTURE_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) {
         for &name in TESTFIXTURE_EXTRA_OPTIONS {
             let at = v.iter().position(|&o| o > name).unwrap_or(v.len());

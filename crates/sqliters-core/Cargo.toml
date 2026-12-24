@@ -116,6 +116,10 @@ memstatvtab = ["sqliters-types/memstatvtab"]
 debug = ["sqliters-codegen/debug", "sqliters-types/debug"]
 treetrace = ["sqliters-codegen/treetrace", "sqliters-types/treetrace"]
 wheretrace = ["sqliters-codegen/wheretrace", "sqliters-types/wheretrace"]
+# SQLITE_ENABLE_IOTRACE / SQLITE_ENABLE_SQLLOG / SQLITE_ENABLE_API_ARMOR (off by default)
+iotrace = ["sqliters-btree/iotrace", "sqliters-pager/iotrace", "sqliters-types/iotrace"]
+sqllog = ["sqliters-types/sqllog"]
+api-armor = ["sqliters-types/api-armor"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

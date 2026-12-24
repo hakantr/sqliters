@@ -618,6 +618,8 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_uri", "sqlite3_config_uri"),
     ("sqlite3_config_pmasz", "sqlite3_config_pmasz"),
     ("sqlite3_config_cis", "sqlite3_config_cis"),
+    #[cfg(feature = "sqllog")]
+    ("sqlite3_config_sqllog", "sqlite3_config_sqllog"),
     ("sqlite3_intck", "sqlite3_intck"),
     ("sqlite3_expert_new", "sqlite3_expert_new"),
     ("sqlite3session", "session_cmd"),
@@ -879,7 +881,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("setlk_timeout", false),
     ("shared_cache", true),
     ("snapshot", cfg!(feature = "snapshot")),
-    ("sqllog", false),
+    ("sqllog", cfg!(feature = "sqllog")),
     ("stat4", cfg!(feature = "stat4")),
     // C: 1. ext/misc/stmt.c, not yet ported
     ("stmtvtab", true),
@@ -4219,22 +4221,37 @@ fn dispatch_host_builtin(
                 ))),
             }
         }
+        #[cfg(feature = "sqllog")]
+        "sqlite3_config_sqllog" => {
+            if !args.is_empty() {
+                return Err(TclControl::Error(
+                    "wrong # args: should be \"sqlite3_config_sqllog\"".to_owned(),
+                ));
+            }
+            sync_sqllog_from_tcl_env(interp);
+            Ok(String::new())
+        }
         "sqlite3_initialize" | "sqlite3_shutdown" => {
             if !args.is_empty() {
                 return Err(TclControl::Error(format!(
                     "wrong # args: should be \"{invoked_name}\""
                 )));
             }
-            let mut h = host.borrow_mut();
             if invoked_name == "sqlite3_shutdown" {
+                let mut h = host.borrow_mut();
                 // sqlite3_shutdown(): each initialized subsystem is shut down (wrMemShutdown,
                 // wrMutexEnd, wrPCacheShutdown clear their flag)
                 h.sqlite_initialized = false;
                 h.init_wrap.mutex_init = false;
                 h.init_wrap.mem_init = false;
                 h.init_wrap.pcache_init = false;
+                #[cfg(feature = "sqllog")]
+                sqliters_core::sqllog::disable();
                 return Ok("SQLITE_OK".to_owned());
             }
+            #[cfg(feature = "sqllog")]
+            sync_sqllog_from_tcl_env(interp);
+            let mut h = host.borrow_mut();
             if h.sqlite_initialized {
                 return Ok("SQLITE_OK".to_owned());
             }
@@ -6728,9 +6745,36 @@ fn set_tester_eval_cache(host: &SharedHost, cmd_name: &str) {
     }
 }
 
+#[cfg(feature = "sqllog")]
+fn sync_sqllog_from_tcl_env(interp: &TclInterp) {
+    let dir = interp.get_var("::env(SQLITE_SQLLOG_DIR)").ok().filter(|s| !s.is_empty());
+    let reuse = interp
+        .get_var("::env(SQLITE_SQLLOG_REUSE_FILES)")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .is_none_or(|v| v != 0);
+    let conditional = interp.get_var("::env(SQLITE_SQLLOG_CONDITIONAL)").is_ok();
+    sqliters_core::sqllog::init_from_config(dir, reuse, conditional);
+}
+
 fn open_db_cmd(host: &SharedHost, interp: &mut TclInterp, args: &[String]) -> TclResult<String> {
     if args.is_empty() {
         return Err(TclControl::Error("wrong # args to sqlite3".to_string()));
+    }
+    #[cfg(feature = "sqllog")]
+    {
+        let need_init = {
+            let mut h = host.borrow_mut();
+            if !h.sqlite_initialized {
+                h.sqlite_initialized = true;
+                true
+            } else {
+                false
+            }
+        };
+        if need_init {
+            sync_sqllog_from_tcl_env(interp);
+        }
     }
     if args[0] == "-version" {
         return Ok(sqliters_types::SQLITE_VERSION.to_string());

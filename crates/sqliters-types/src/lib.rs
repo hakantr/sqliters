@@ -48,6 +48,8 @@ pub mod prng;
 pub mod record;
 pub mod preupdate;
 pub use preupdate::{PreUpdate, PreUpdateCallback, PreUpdateTable};
+#[cfg(feature = "iotrace")]
+pub mod iotrace;
 pub mod log;
 pub mod runtime_api;
 #[cfg(feature = "test-diagnostics")]
