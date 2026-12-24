@@ -283,6 +283,29 @@ pub const fn offset_sql_func_enabled() -> bool {
     cfg!(feature = "offset-sql-func")
 }
 
+/// `SQLITE_DEFAULT_SORTERREF_SIZE` (`sqliteInt.h:806`): default `0x7fffffff` until configured
+/// via `SQLITE_CONFIG_SORTERREF_SIZE` (`main.c:739-748`).
+pub const SQLITE_DEFAULT_SORTERREF_SIZE: u32 = 0x7fff_ffff;
+
+static SORTERREF_SIZE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(SQLITE_DEFAULT_SORTERREF_SIZE);
+
+/// `sqlite3GlobalConfig.szSorterRef` (`global.c:297`, `SQLITE_ENABLE_SORTER_REFERENCES`).
+#[inline]
+pub fn sorterref_size() -> u32 {
+    SORTERREF_SIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `sqlite3_config(SQLITE_CONFIG_SORTERREF_SIZE, iVal)` (`main.c:739-748`).
+pub fn set_sorterref_size(val: i32) {
+    let sz = if val < 0 {
+        SQLITE_DEFAULT_SORTERREF_SIZE
+    } else {
+        val as u32
+    };
+    SORTERREF_SIZE.store(sz, std::sync::atomic::Ordering::Relaxed);
+}
+
 // Testfixture-only compile-time options present in C's `testfixture` (`main.mk` TESTFIXTURE_FLAGS
 // + `ctime.c`) but not in the bare reference CLI `sqlite3`. Switched on at start only by the
 // Tcl test binaries (`tclsuite` / `testfixture`), matching `set_debug_option` / `set_dbpage_option`.
@@ -413,6 +436,11 @@ pub fn compile_options() -> Vec<&'static str> {
     }
     if cfg!(feature = "stat4") {
         let name = "ENABLE_STAT4";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "sorter-references") {
+        let name = "ENABLE_SORTER_REFERENCES";
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }

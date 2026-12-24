@@ -2481,10 +2481,19 @@ pub fn sqlite3_expr_code_expr_list(p: &mut Parse, list: ExprListId, target: i32,
     let cnt = p.l(list).a.len();
     let mut i: i32 = 0;
     for idx in 0..cnt {
-        let (e, j) = {
+        let (e, j, b_sorter_ref) = {
             let it = &p.l(list).a[idx];
-            (it.p_expr, it.i_order_by_col as i32)
+            (it.p_expr, it.i_order_by_col as i32, it.b_sorter_ref)
         };
+        #[cfg(feature = "sorter-references")]
+        if b_sorter_ref {
+            i -= 1;
+            n -= 1;
+            i += 1;
+            continue;
+        }
+        #[cfg(not(feature = "sorter-references"))]
+        let _ = b_sorter_ref;
         if (flags & SQLITE_ECEL_REF as u8) != 0 && j > 0 {
             if flags & SQLITE_ECEL_OMITREF as u8 != 0 {
                 i -= 1;

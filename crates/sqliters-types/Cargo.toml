@@ -63,6 +63,8 @@ column-used-mask = []
 column-metadata = []
 # SQLITE_ENABLE_STAT4 (analyze.c/vdbemem.c/where.c histogram statistics, off by default)
 stat4 = []
+# SQLITE_ENABLE_SORTER_REFERENCES (build.c/expr.c/select.c deferred sorter refs, off by default)
+sorter-references = []
 
 [lints]
 workspace = true

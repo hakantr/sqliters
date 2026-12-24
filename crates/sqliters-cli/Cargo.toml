@@ -69,6 +69,8 @@ column-metadata = ["sqliters/column-metadata"]
 stat4 = ["sqliters/stat4"]
 # SQLITE_ENABLE_STMT_SCANSTATUS (off by default)
 stmt-scanstatus = ["sqliters/stmt-scanstatus"]
+# SQLITE_ENABLE_SORTER_REFERENCES (off by default)
+sorter-references = ["sqliters/sorter-references"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

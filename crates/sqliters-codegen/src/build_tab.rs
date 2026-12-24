@@ -475,13 +475,24 @@ pub fn sqlite3_add_column(p: &mut Parse, mut s_name: Token, mut s_type: Token) {
         col.affinity = affinity;
         col.e_c_type = e_type;
         col.sz_est = sz_est;
+        #[cfg(feature = "sorter-references")]
+        if affinity == SQLITE_AFF_BLOB && 4 >= sqliters_types::sorterref_size() {
+            // build.c:1696-1701 (`SQLITE_ENABLE_SORTER_REFERENCES`)
+            col.col_flags |= COLFLAG_SORTERREF as u16;
+        }
     } else {
         let z_type = sqlite3_dequote(p.tok_str(&s_type));
-        let (aff, sz) = sqlite3_affinity_type_sz(&z_type);
+        let (aff, sz, is_sorter_ref) = crate::schema::sqlite3_affinity_type_sz_ref(&z_type);
         col.affinity = aff;
         col.sz_est = sz;
         col.z_type = Some(z_type);
         col.col_flags |= COLFLAG_HASTYPE as u16;
+        #[cfg(feature = "sorter-references")]
+        if is_sorter_ref {
+            col.col_flags |= COLFLAG_SORTERREF as u16;
+        }
+        #[cfg(not(feature = "sorter-references"))]
+        let _ = is_sorter_ref;
     }
     let t = p.tabm(tab);
     #[cfg(feature = "hidden-columns")]

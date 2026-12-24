@@ -40,6 +40,8 @@ column-metadata = ["sqliters-core/column-metadata", "sqliters-types/column-metad
 stat4 = ["sqliters-core/stat4", "sqliters-types/stat4"]
 # SQLITE_ENABLE_STMT_SCANSTATUS (off by default)
 stmt-scanstatus = ["sqliters-core/stmt-scanstatus", "sqliters-vdbe/stmt-scanstatus", "sqliters-types/stmt-scanstatus"]
+# SQLITE_ENABLE_SORTER_REFERENCES (off by default)
+sorter-references = ["sqliters-core/sorter-references", "sqliters-types/sorter-references"]
 
 [[bin]]
 name = "testfixture"

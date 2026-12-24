@@ -552,6 +552,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_limit", "sqlite3_limit"),
     ("decode_hexdb", "decode_hexdb"),
     ("sqlite3_db_config", "sqlite3_db_config"),
+    ("sqlite3_config_sorterref", "sqlite3_config_sorterref"),
     ("sqlite3_db_config_lookaside", "noop_zero"),
     ("sqlite3_config_lookaside", "noop_zero"),
     ("sqlite3_test_control", "sqlite3_test_control"),
@@ -5376,6 +5377,19 @@ fn dispatch_host_builtin(
         "sqlite3_limit" => cmd_sqlite3_limit(host, invoked_name, args),
         "optimization_control" => cmd_optimization_control(host, args),
         "sqlite3_db_config" => cmd_sqlite3_db_config(host, invoked_name, args),
+        // test1.c:2620 test_config_sorterref (`SQLITE_CONFIG_SORTERREF_SIZE`)
+        "sqlite3_config_sorterref" => {
+            let [val_str] = args else {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} NBYTE\""
+                )));
+            };
+            let v = parse_tcl_int(val_str.trim()).ok_or_else(|| {
+                TclControl::Error(format!("expected integer but got \"{val_str}\""))
+            })? as i32;
+            sqliters_types::set_sorterref_size(v);
+            Ok(String::new())
+        }
         "decode_hexdb" => cmd_decode_hexdb(args),
         "sqlite3_backup" => cmd_sqlite3_backup(host, interp, invoked_name, args),
         "sqlite3demo_superlock" => cmd_superlock(host, interp, args),

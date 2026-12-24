@@ -91,6 +91,8 @@ column-metadata = ["sqliters-core/column-metadata"]
 stat4 = ["sqliters-core/stat4"]
 # SQLITE_ENABLE_STMT_SCANSTATUS
 stmt-scanstatus = ["sqliters-core/stmt-scanstatus"]
+# SQLITE_ENABLE_SORTER_REFERENCES
+sorter-references = ["sqliters-core/sorter-references"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

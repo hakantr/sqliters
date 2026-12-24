@@ -3141,6 +3141,12 @@ const Z_OPTIONS: &str = concat!(
     "   -safe                enable safe-mode\n",
     "   -screenwidth N       use N as the default screenwidth \n",
     "   -separator SEP       set output column separator. Default: '|'\n",
+);
+#[cfg(feature = "sorter-references")]
+const Z_OPT_SORTERREF: &str = "   -sorterref SIZE      sorter references threshold size\n";
+#[cfg(not(feature = "sorter-references"))]
+const Z_OPT_SORTERREF: &str = "";
+const Z_OPTIONS_POST: &str = concat!(
     "   -stats               print memory stats before each finalize\n",
     "   -table               set '.mode table'\n",
     "   -tabs                set '.mode tabs'\n",
@@ -3160,7 +3166,7 @@ fn usage(argv0: &str, show_detail: bool) {
          if the file does not previously exist. Defaults to :memory:.\n"
     );
     if show_detail {
-        ceprint!("OPTIONS include:\n{Z_OPTIONS}");
+        ceprint!("OPTIONS include:\n{Z_OPTIONS}{Z_OPT_SORTERREF}{Z_OPTIONS_POST}");
     } else {
         ceprintln!("Use the -help option for additional information");
     }
@@ -3357,6 +3363,12 @@ fn shell_main(argv: &[String]) -> i32 {
                     return 1;
                 }
                 p.stdout_tty_width = n;
+            }
+            #[cfg(feature = "sorter-references")]
+            "-sorterref" => {
+                i += 1;
+                let sz = integer_value(option_value!(i));
+                sqliters::types::set_sorterref_size(sz as i32);
             }
             "-heap" | "-mmap" | "-vfs" | "-nonce" | "-cmdline-edit" | "-threadsafe" => {
                 i += 1;
@@ -3582,6 +3594,8 @@ fn shell_main(argv: &[String]) -> i32 {
                 return finish(&mut p, 0);
             }
             "-interactive" => p.stdin_is_interactive = true,
+            #[cfg(feature = "sorter-references")]
+            "-sorterref" => i += 1,
             "-screenwidth" | "-heap" | "-mmap" | "-memtrace" | "-pcachetrace" | "-vfs"
             | "-vfstrace" | "-nonce" | "-cmdline-edit" | "-threadsafe" => i += 1,
             "-pagecache" | "-lookaside" => i += 2,
