@@ -367,6 +367,22 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_stmt_scanstatus", "sqlite3_stmt_scanstatus"),
     #[cfg(feature = "stmt-scanstatus")]
     ("sqlite3_stmt_scanstatus_reset", "sqlite3_stmt_scanstatus_reset"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_get", "sqlite3_snapshot_get"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_open", "sqlite3_snapshot_open"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_free", "sqlite3_snapshot_free"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_cmp", "sqlite3_snapshot_cmp"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_recover", "sqlite3_snapshot_recover"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_get_blob", "sqlite3_snapshot_get_blob"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_open_blob", "sqlite3_snapshot_open_blob"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_cmp_blob", "sqlite3_snapshot_cmp_blob"),
     ("sqlite3_normalize", "sqlite3_normalize"),
     ("btree_varint_test", "btree_varint_test"),
     ("sqlite3_expanded_sql", "sqlite3_expanded_sql"),
@@ -840,7 +856,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("session", true),
     ("setlk_timeout", false),
     ("shared_cache", true),
-    ("snapshot", false),
+    ("snapshot", cfg!(feature = "snapshot")),
     ("sqllog", false),
     ("stat4", cfg!(feature = "stat4")),
     // C: 1. ext/misc/stmt.c, not yet ported
@@ -1896,6 +1912,10 @@ pub struct SqliteTestHost {
     /// test4.c worker threads (`A`..`Z`).
     pub(crate) test4: crate::test4::Test4Threads,
     next_backup_id: u64,
+    #[cfg(feature = "snapshot")]
+    snapshots: HashMap<String, sqliters_core::WalSnapshot>,
+    #[cfg(feature = "snapshot")]
+    next_snapshot_id: u64,
     active_evals: usize,
     default_page_size: u32,
     lock_geometry: LockGeometry,
@@ -2397,6 +2417,10 @@ impl SqliteTestHost {
             next_test_btree_id: 1,
             test4: crate::test4::Test4Threads::default(),
             next_backup_id: 1,
+            #[cfg(feature = "snapshot")]
+            snapshots: HashMap::new(),
+            #[cfg(feature = "snapshot")]
+            next_snapshot_id: 1,
             active_evals: 0,
             default_page_size: TESTFIXTURE_DEFAULT_PAGE_SIZE,
             lock_geometry,
@@ -5056,6 +5080,155 @@ fn dispatch_host_builtin(
         // test1.c:2555 test_stmt_scanstatus_reset (`SQLITE_ENABLE_STMT_SCANSTATUS`)
         #[cfg(feature = "stmt-scanstatus")]
         "sqlite3_stmt_scanstatus_reset" => cmd_sqlite3_stmt_scanstatus_reset(host, args),
+        // test1.c:2683-2935 (`SQLITE_ENABLE_SNAPSHOT`)
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_get" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB DBNAME\""
+                )));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            match conn.snapshot_get(&args[1]) {
+                Ok(snap) => {
+                    let mut h = host.borrow_mut();
+                    let id = h.next_snapshot_id;
+                    h.next_snapshot_id += 1;
+                    let ptr = format!("0x{:08x}", 0x7000_0000u64 + id);
+                    h.snapshots.insert(ptr.clone(), snap);
+                    Ok(ptr)
+                }
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_recover" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB DBNAME\""
+                )));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            match conn.snapshot_recover(&args[1]) {
+                Ok(()) => Ok(String::new()),
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_open" => {
+            if args.len() != 3 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB DBNAME SNAPSHOT\""
+                )));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            let snap = host
+                .borrow()
+                .snapshots
+                .get(&args[2])
+                .copied()
+                .ok_or_else(|| TclControl::Error("bad SNAPSHOT".to_owned()))?;
+            match conn.snapshot_open(&args[1], &snap) {
+                Ok(()) => Ok(String::new()),
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_free" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} SNAPSHOT\""
+                )));
+            }
+            host.borrow_mut().snapshots.remove(&args[0]);
+            Ok(String::new())
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_cmp" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} SNAPSHOT1 SNAPSHOT2\""
+                )));
+            }
+            let (s1, s2) = {
+                let h = host.borrow();
+                let s1 = h
+                    .snapshots
+                    .get(&args[0])
+                    .copied()
+                    .ok_or_else(|| TclControl::Error("bad SNAPSHOT".to_owned()))?;
+                let s2 = h
+                    .snapshots
+                    .get(&args[1])
+                    .copied()
+                    .ok_or_else(|| TclControl::Error("bad SNAPSHOT".to_owned()))?;
+                (s1, s2)
+            };
+            Ok(Connection::snapshot_cmp(&s1, &s2).to_string())
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_get_blob" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB DBNAME\""
+                )));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            match conn.snapshot_get(&args[1]) {
+                Ok(snap) => {
+                    let bytes = snap.to_bytes();
+                    Ok(bytes.iter().map(|&b| b as char).collect())
+                }
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_open_blob" => {
+            if args.len() != 3 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB DBNAME SNAPSHOT\""
+                )));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            let raw_bytes: Vec<u8> = if args[2].chars().all(|c| (c as u32) <= 0xff) {
+                args[2].chars().map(|c| c as u8).collect()
+            } else {
+                return Err(TclControl::Error("bad SNAPSHOT".to_owned()));
+            };
+            let Ok(arr): std::result::Result<[u8; sqliters_core::WalSnapshot::SIZE], _> =
+                raw_bytes.try_into()
+            else {
+                return Err(TclControl::Error("bad SNAPSHOT".to_owned()));
+            };
+            let snap = sqliters_core::WalSnapshot::from_bytes(&arr);
+            match conn.snapshot_open(&args[1], &snap) {
+                Ok(()) => Ok(String::new()),
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_cmp_blob" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} SNAPSHOT1 SNAPSHOT2\""
+                )));
+            }
+            let decode = |s: &str| -> TclResult<sqliters_core::WalSnapshot> {
+                if !s.chars().all(|c| (c as u32) <= 0xff) {
+                    return Err(TclControl::Error("bad SNAPSHOT".to_owned()));
+                }
+                let raw: Vec<u8> = s.chars().map(|c| c as u8).collect();
+                let Ok(arr): std::result::Result<[u8; sqliters_core::WalSnapshot::SIZE], _> =
+                    raw.try_into()
+                else {
+                    return Err(TclControl::Error("bad SNAPSHOT".to_owned()));
+                };
+                Ok(sqliters_core::WalSnapshot::from_bytes(&arr))
+            };
+            let s1 = decode(&args[0])?;
+            let s2 = decode(&args[1])?;
+            Ok(Connection::snapshot_cmp(&s1, &s2).to_string())
+        }
         // test1.c test_stmt_status: STMT PARAMETER RESETFLAG
         "sqlite3_stmt_status" => {
             let [id, op_name, reset] = args else {

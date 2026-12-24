@@ -79,6 +79,8 @@ pub use sqliters_pager::{
     AutoVacuumMode, DatabaseHeader, JournalMode, LockingMode, WalCheckpointMode,
     WalCheckpointResult,
 };
+#[cfg(feature = "snapshot")]
+pub use sqliters_pager::WalSnapshot;
 use sqliters_pager::{PagerOpenOptions, TransactionState};
 use sqliters_syntax::{
     BindParam, Expr, FromClause, InsertSource, PragmaValue, ResultColumn, SelectCore,
@@ -6770,6 +6772,117 @@ impl Connection {
             },
             None => inner.db_set.slots().iter().map(state_of).max().unwrap_or(0),
         })
+    }
+
+    /// `sqlite3_snapshot_get(db, zDb, &pSnapshot)` (`main.c:5196-5228`, `SQLITE_ENABLE_SNAPSHOT`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_get(&self, db_name: &str) -> Result<WalSnapshot> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        if inner.is_autocommit() {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        let Some(i_db) = inner.db_set.find_db_id(db_name) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        if i_db == DatabaseId(1) {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        let Some(bt) = inner.db_set.slot_mut(i_db).and_then(|s| s.btree.as_mut()) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        if bt.transaction_state() == TransactionState::Write {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        // main.c:5213-5217: ignore return of dummy snapshot_open (pWal may not exist yet).
+        let _ = bt.snapshot_open(Some(WalSnapshot::dummy()));
+        let rc = bt.begin_read();
+        let _ = bt.snapshot_open(None);
+        rc?;
+        bt.snapshot_get()
+    }
+
+    /// `sqlite3_snapshot_open(db, zDb, pSnapshot)` (`main.c:5234-5282`, `SQLITE_ENABLE_SNAPSHOT`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_open(&self, db_name: &str, snapshot: &WalSnapshot) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        if inner.is_autocommit() {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        let Some(i_db) = inner.db_set.find_db_id(db_name) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        if i_db == DatabaseId(1) {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        let n_active = inner
+            .activity
+            .summary_excluding(HandleId(0), &inner.db_set)
+            .other_active;
+        let Some(bt) = inner.db_set.slot_mut(i_db).and_then(|s| s.btree.as_mut()) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        if bt.transaction_state() == TransactionState::Write {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        let mut b_unlock = false;
+        let mut rc: Result<()> = if bt.transaction_state() != TransactionState::Open {
+            if n_active == 0 {
+                match bt.snapshot_check(snapshot) {
+                    Ok(()) => {
+                        b_unlock = true;
+                        bt.commit()
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()))
+            }
+        } else {
+            Ok(())
+        };
+        if rc.is_ok() {
+            rc = bt.snapshot_open(Some(*snapshot));
+        }
+        if rc.is_ok() {
+            rc = bt.begin_read();
+            let _ = bt.snapshot_open(None);
+        }
+        if b_unlock {
+            bt.snapshot_unlock();
+        }
+        rc
+    }
+
+    /// `sqlite3_snapshot_recover(db, zDb)` (`main.c:5289-5317`, `SQLITE_ENABLE_SNAPSHOT`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_recover(&self, db_name: &str) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        let Some(i_db) = inner.db_set.find_db_id(db_name) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        if i_db == DatabaseId(1) {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        let Some(bt) = inner.db_set.slot_mut(i_db).and_then(|s| s.btree.as_mut()) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        if bt.transaction_state() != TransactionState::Open {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        bt.begin_read()?;
+        let rc = bt.snapshot_recover();
+        let _ = bt.commit();
+        rc
+    }
+
+    /// `sqlite3_snapshot_cmp(p1, p2)` (`wal.c:4696-4716`, trunk `e485cae`).
+    #[cfg(feature = "snapshot")]
+    #[inline]
+    pub fn snapshot_cmp(p1: &WalSnapshot, p2: &WalSnapshot) -> i32 {
+        WalSnapshot::cmp(p1, p2)
     }
 
     /// Monotonic counter incremented on every transaction/savepoint `ROLLBACK`.

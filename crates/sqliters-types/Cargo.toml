@@ -69,6 +69,8 @@ sorter-references = []
 explain-comments = []
 # SQLITE_ENABLE_TUNING (global.c sqlite3Tuning[28] + SQLITE_TESTCTRL_TUNE, off by default)
 tuning = []
+# SQLITE_ENABLE_SNAPSHOT (wal.c/pager.c/main.c sqlite3_snapshot_* APIs, off by default)
+snapshot = []
 
 [lints]
 workspace = true

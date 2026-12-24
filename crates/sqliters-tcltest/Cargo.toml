@@ -46,6 +46,8 @@ sorter-references = ["sqliters-core/sorter-references", "sqliters-types/sorter-r
 explain-comments = ["sqliters-core/explain-comments", "sqliters-types/explain-comments"]
 # SQLITE_ENABLE_TUNING (off by default)
 tuning = ["sqliters-core/tuning", "sqliters-types/tuning"]
+# SQLITE_ENABLE_SNAPSHOT (off by default)
+snapshot = ["sqliters-core/snapshot", "sqliters-btree/snapshot", "sqliters-pager/snapshot", "sqliters-vfs/snapshot", "sqliters-types/snapshot"]
 
 [[bin]]
 name = "testfixture"

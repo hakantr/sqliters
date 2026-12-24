@@ -75,6 +75,8 @@ sorter-references = ["sqliters/sorter-references"]
 explain-comments = ["sqliters/explain-comments"]
 # SQLITE_ENABLE_TUNING (off by default)
 tuning = ["sqliters/tuning"]
+# SQLITE_ENABLE_SNAPSHOT (off by default)
+snapshot = ["sqliters/snapshot"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

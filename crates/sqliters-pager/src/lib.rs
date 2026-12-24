@@ -36,6 +36,8 @@ pub use wal::{
     WalExclusiveMode, WalFileHeader, WalFrameInput, wal_decode_frame, wal_encode_frame_header,
     wal_frame_offset,
 };
+#[cfg(feature = "snapshot")]
+pub use wal::WalSnapshot;
 
 /// Magic 8-byte string at the start of an SQLite rollback journal (`aJournalMagic` in `pager.c`).
 pub const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
@@ -1208,6 +1210,51 @@ impl Pager {
             let hdr = wal.header();
             (hdr.salt[0], hdr.salt[1], hdr.mx_frame)
         })
+    }
+
+    /// `sqlite3PagerSnapshotGet` (`pager.c:7884-7890`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_get(&self) -> Result<WalSnapshot> {
+        let Some(ref wal) = self.wal else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        wal.snapshot_get()
+    }
+
+    /// `sqlite3PagerSnapshotOpen` (`pager.c:7897-7908`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_open(&mut self, snapshot: Option<WalSnapshot>) -> Result<()> {
+        let Some(ref mut wal) = self.wal else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        wal.snapshot_open(snapshot);
+        Ok(())
+    }
+
+    /// `sqlite3PagerSnapshotRecover` (`pager.c:7914-7922`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_recover(&mut self) -> Result<()> {
+        let (Some(wal), Some(db_file)) = (self.wal.as_mut(), self.file.as_deref()) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        wal.snapshot_recover(db_file)
+    }
+
+    /// `sqlite3PagerSnapshotCheck` (`pager.c:7935-7943`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_check(&mut self, snapshot: &WalSnapshot) -> Result<()> {
+        let (Some(wal), Some(db_file)) = (self.wal.as_mut(), self.file.as_deref()) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        wal.snapshot_check(db_file, snapshot)
+    }
+
+    /// `sqlite3PagerSnapshotUnlock` (`pager.c:7949-7952`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_unlock(&mut self) {
+        if let Some(ref mut wal) = self.wal {
+            wal.snapshot_unlock();
+        }
     }
 
     /// Attaches a leaf [`BackupTracker`] to receive dirty-page and restart notifications.

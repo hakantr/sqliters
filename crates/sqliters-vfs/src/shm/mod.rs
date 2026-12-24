@@ -26,6 +26,8 @@ pub use locks::{
     WAL_WRITE_LOCK, WalLockMode, WalLockState, WalReadGuard, WriterTxnGuard, wal_lock_byte_offset,
     wal_read_lock_slot,
 };
+#[cfg(feature = "snapshot")]
+pub use locks::SnapshotRecoverGuard;
 pub use mapping::{
     MapView, SHM_CHUNK_SIZE, ShmChunk, WAL_LOCK_LEN, WAL_LOCK_OFFSET, checked_region_byte_range,
     shm_barrier,
@@ -331,6 +333,65 @@ impl WalIndexHeaderData {
             salt: [salt0, salt1],
             cksum: [cksum0, cksum1],
         })
+    }
+
+    /// Encodes this 48-byte `WalIndexHdr` verbatim (matching C `memcpy` in `sqlite3WalSnapshotGet`,
+    /// `wal.c:4663`, preserving `aSalt` in big-endian wire order).
+    #[cfg(feature = "snapshot")]
+    pub fn to_raw_bytes(&self) -> [u8; WALINDEX_HDR_COPY_LEN] {
+        let raw_sz_page: u16 = if self.page_size == 65_536 {
+            1
+        } else {
+            self.page_size as u16
+        };
+        let mut out = [0u8; WALINDEX_HDR_COPY_LEN];
+        out[0..4].copy_from_slice(&self.version.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.unused.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.change_counter.to_ne_bytes());
+        out[12] = self.is_init;
+        out[13] = self.big_end_cksum;
+        out[14..16].copy_from_slice(&raw_sz_page.to_ne_bytes());
+        out[16..20].copy_from_slice(&self.mx_frame.to_ne_bytes());
+        out[20..24].copy_from_slice(&self.n_page.to_ne_bytes());
+        out[24..28].copy_from_slice(&self.frame_cksum[0].to_ne_bytes());
+        out[28..32].copy_from_slice(&self.frame_cksum[1].to_ne_bytes());
+        out[32..40].copy_from_slice(&self.salt_wire_bytes());
+        out[40..44].copy_from_slice(&self.cksum[0].to_ne_bytes());
+        out[44..48].copy_from_slice(&self.cksum[1].to_ne_bytes());
+        out
+    }
+
+    /// Decodes a raw 48-byte `WalIndexHdr` snapshot blob verbatim (`wal.c:4679`, `test1.c:2892`).
+    #[cfg(feature = "snapshot")]
+    pub fn from_raw_bytes(raw: &[u8; WALINDEX_HDR_COPY_LEN]) -> Self {
+        let raw_sz_page = u16::from_ne_bytes([raw[14], raw[15]]);
+        let page_size = if raw_sz_page == 1 {
+            65_536
+        } else {
+            u32::from(raw_sz_page)
+        };
+        Self {
+            version: u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            unused: u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            change_counter: u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            is_init: raw[12],
+            big_end_cksum: raw[13],
+            page_size,
+            mx_frame: u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]),
+            n_page: u32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]),
+            frame_cksum: [
+                u32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]),
+                u32::from_ne_bytes([raw[28], raw[29], raw[30], raw[31]]),
+            ],
+            salt: [
+                u32::from_be_bytes([raw[32], raw[33], raw[34], raw[35]]),
+                u32::from_be_bytes([raw[36], raw[37], raw[38], raw[39]]),
+            ],
+            cksum: [
+                u32::from_ne_bytes([raw[40], raw[41], raw[42], raw[43]]),
+                u32::from_ne_bytes([raw[44], raw[45], raw[46], raw[47]]),
+            ],
+        }
     }
 }
 
@@ -1375,12 +1436,51 @@ impl WalShm {
         }
         let st = self.lock_state_guard()?;
         st.ensure_healthy()?;
-        if st.mode() != WalLockMode::Idle || st.held_mask() != 0 {
+        #[cfg(feature = "snapshot")]
+        let non_ckpt_shared_mask = st.held_mask() & !WalLockState::shared_bit(WAL_CKPT_LOCK);
+        #[cfg(not(feature = "snapshot"))]
+        let non_ckpt_shared_mask = st.held_mask();
+        if st.mode() != WalLockMode::Idle || non_ckpt_shared_mask != 0 {
             return Err(SqliteError::misuse(
                 "WalShm connection already holds an active transaction guard",
             ));
         }
         Ok(st)
+    }
+
+    /// Acquires `SHARED WAL_CKPT_LOCK` (`wal.c:3506, 4715`, `SQLITE_ENABLE_SNAPSHOT`).
+    #[cfg(feature = "snapshot")]
+    pub fn lock_ckpt_shared(&self) -> Result<()> {
+        let conn_id = self.ensure_open_and_healthy()?;
+        self.backend
+            .lock_slot(conn_id, WAL_CKPT_LOCK, ShmLockKind::Shared)?;
+        let mut st = self.lock_state_guard()?;
+        st.record_lock(WAL_CKPT_LOCK, ShmLockKind::Shared);
+        Ok(())
+    }
+
+    /// Releases `SHARED WAL_CKPT_LOCK` (`wal.c:3569, 4737`, `SQLITE_ENABLE_SNAPSHOT`).
+    #[cfg(feature = "snapshot")]
+    pub fn unlock_ckpt_shared(&self) -> Result<()> {
+        let conn_id = self.ensure_open_and_healthy()?;
+        self.backend
+            .unlock_slot(conn_id, WAL_CKPT_LOCK, ShmLockKind::Shared)?;
+        let mut st = self.lock_state_guard()?;
+        st.record_unlock(WAL_CKPT_LOCK, ShmLockKind::Shared);
+        Ok(())
+    }
+
+    /// Acquires `EXCLUSIVE WAL_CKPT_LOCK` while retaining the active read lock for
+    /// `sqlite3WalSnapshotRecover` (`wal.c:3448`).
+    #[cfg(feature = "snapshot")]
+    pub fn acquire_snapshot_recover_lock(&self) -> Result<SnapshotRecoverGuard<'_>> {
+        let conn_id = self.ensure_open_and_healthy()?;
+        self.backend
+            .lock_slot(conn_id, WAL_CKPT_LOCK, ShmLockKind::Exclusive)?;
+        let mut st = self.lock_state_guard()?;
+        st.record_lock(WAL_CKPT_LOCK, ShmLockKind::Exclusive);
+        drop(st);
+        Ok(SnapshotRecoverGuard::new(self))
     }
 
     pub(crate) fn poison_connection(&self, reason: impl Into<String>) {

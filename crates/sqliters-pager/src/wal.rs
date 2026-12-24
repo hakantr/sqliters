@@ -429,6 +429,75 @@ pub struct WalFrameInput<'a> {
     pub data: &'a [u8],
 }
 
+/// Opaque WAL snapshot handle (`sqlite3_snapshot`, `wal.c:4648-4738`), storing a verbatim
+/// 48-byte copy of `WalIndexHdr` (`SQLITE_ENABLE_SNAPSHOT`).
+#[cfg(feature = "snapshot")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalSnapshot {
+    pub(crate) hdr: WalIndexHeaderData,
+}
+
+#[cfg(feature = "snapshot")]
+impl WalSnapshot {
+    /// Serialized byte size of `sqlite3_snapshot` (`sizeof(WalIndexHdr) == 48`).
+    pub const SIZE: usize = sqliters_vfs::shm::WALINDEX_HDR_COPY_LEN;
+
+    /// Returns a dummy snapshot with `iVersion == 0` (`main.c:5213`, `wal.c:4675`), instructing
+    /// `sqlite3WalSnapshotOpen` to set `bGetSnapshot = 1` instead of pinning to a specific frame.
+    #[inline]
+    pub fn dummy() -> Self {
+        Self {
+            hdr: WalIndexHeaderData {
+                version: 0,
+                unused: 0,
+                change_counter: 0,
+                is_init: 0,
+                big_end_cksum: 0,
+                page_size: 0,
+                mx_frame: 0,
+                n_page: 0,
+                frame_cksum: [0, 0],
+                salt: [0, 0],
+                cksum: [0, 0],
+            },
+        }
+    }
+
+    /// Encodes the 48-byte `sqlite3_snapshot` representation (`test_snapshot_get_blob`).
+    #[inline]
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        self.hdr.to_raw_bytes()
+    }
+
+    /// Decodes a 48-byte `sqlite3_snapshot` blob (`test_snapshot_open_blob`).
+    #[inline]
+    pub fn from_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        Self {
+            hdr: WalIndexHeaderData::from_raw_bytes(raw),
+        }
+    }
+
+    /// `sqlite3_snapshot_cmp(p1, p2)` (`wal.c:4696-4716`, trunk `e485cae`):
+    /// compares big-endian `aSalt[0]` using wrap-around signed difference, then `mxFrame`.
+    #[inline]
+    pub fn cmp(p1: &Self, p2: &Self) -> i32 {
+        let d = p1.hdr.salt[0].wrapping_sub(p2.hdr.salt[0]) as i32;
+        if d < 0 {
+            return -1;
+        }
+        if d > 0 {
+            return 1;
+        }
+        if p1.hdr.mx_frame < p2.hdr.mx_frame {
+            return -1;
+        }
+        if p1.hdr.mx_frame > p2.hdr.mx_frame {
+            return 1;
+        }
+        0
+    }
+}
+
 /// Per-connection WAL state (`struct Wal` in `sqlite/src/wal.c:515-550`).
 pub struct Wal {
     vfs: Arc<dyn Vfs>,
@@ -455,6 +524,12 @@ pub struct Wal {
     write_lock: bool,
     i_re_cksum: u32,
     i_callback: u32,
+    #[cfg(feature = "snapshot")]
+    snapshot: Option<WalIndexHeaderData>,
+    #[cfg(feature = "snapshot")]
+    b_get_snapshot: bool,
+    #[cfg(feature = "snapshot")]
+    snapshot_ckpt_shared_locked: bool,
 }
 
 impl std::fmt::Debug for Wal {
@@ -559,6 +634,12 @@ impl Wal {
             write_lock: false,
             i_re_cksum: 0,
             i_callback: 0,
+            #[cfg(feature = "snapshot")]
+            snapshot: None,
+            #[cfg(feature = "snapshot")]
+            b_get_snapshot: false,
+            #[cfg(feature = "snapshot")]
+            snapshot_ckpt_shared_locked: false,
         })
     }
 
@@ -721,17 +802,291 @@ impl Wal {
     // A. Read Snapshot Acquisition (`sqlite3WalBeginReadTransaction` / `walTryBeginRead`)
     // ========================================================================
 
-    /// Begins a WAL read snapshot (`sqlite3WalBeginReadTransaction`, `wal.c:3369-3400`), returning
+    /// Begins a WAL read snapshot (`sqlite3WalBeginReadTransaction`, `wal.c:3479-3572`), returning
     /// `Ok(changed)` where `changed == true` instructs the pager to discard clean cached pages.
     pub fn begin_read_transaction(&mut self, db_file: &dyn VfsFile) -> Result<bool> {
         let mut changed = false;
         let mut cnt = 0u32;
-        loop {
-            match self.wal_try_begin_read(db_file, &mut changed, false, &mut cnt)? {
-                TryBeginOutcome::Ok => return Ok(changed),
-                TryBeginOutcome::Retry => continue,
+
+        #[cfg(feature = "snapshot")]
+        let p_snapshot = self.snapshot;
+        #[cfg(feature = "snapshot")]
+        let mut b_changed = false;
+        #[cfg(feature = "snapshot")]
+        let mut ckpt_lock_here = false;
+
+        #[cfg(feature = "snapshot")]
+        if let Some(snap) = p_snapshot {
+            if !self.hdr_valid || snap != self.hdr {
+                b_changed = true;
+            }
+            if self.exclusive_mode != WalExclusiveMode::HeapMemory
+                && !self.snapshot_ckpt_shared_locked
+            {
+                let shm = self.ensure_shm_attached(db_file)?;
+                shm.lock_ckpt_shared()?;
+                ckpt_lock_here = true;
             }
         }
+
+        let mut res: Result<()> = loop {
+            match self.wal_try_begin_read(db_file, &mut changed, false, &mut cnt) {
+                Ok(TryBeginOutcome::Ok) => break Ok(()),
+                Ok(TryBeginOutcome::Retry) => continue,
+                Err(e) => break Err(e),
+            }
+        };
+
+        #[cfg(feature = "snapshot")]
+        if res.is_ok()
+            && let Some(snap) = p_snapshot
+            && snap != self.hdr
+        {
+            // wal.c:3526-3565: verify WAL has not wrapped (aSalt unchanged) and no checkpoint has
+            // attempted to backfill past snap.mx_frame.
+            let n_backfill_attempted = if self.exclusive_mode == WalExclusiveMode::HeapMemory
+                || self.b_shm_unreliable
+            {
+                Ok(self.heap_index.ckpt.n_backfill_attempted)
+            } else if let ActiveShmLock::Reader(ref rg) = self.active_lock {
+                rg.read_ckpt_info().map(|info| info.n_backfill_attempted)
+            } else if let ActiveShmLock::Writer(ref wg) = self.active_lock {
+                wg.read_ckpt_info().map(|info| info.n_backfill_attempted)
+            } else if let Some(ref shm) = self.shm {
+                shm.try_read_header_and_ckpt_info()
+                    .map(|opt| opt.map_or(u32::MAX, |(_, info)| info.n_backfill_attempted))
+            } else {
+                Ok(u32::MAX)
+            };
+            match n_backfill_attempted {
+                Ok(nba) if snap.salt == self.hdr.salt && snap.mx_frame >= nba => {
+                    self.apply_loaded_header(snap);
+                    changed = b_changed;
+                }
+                Ok(_) => {
+                    res = Err(SqliteError::with_extended(
+                        extended::SQLITE_ERROR_SNAPSHOT,
+                        ErrorCode::Error.as_str(),
+                    ));
+                }
+                Err(e) => {
+                    res = Err(e);
+                }
+            }
+            // wal.c:3561: non-current snapshot must not ignore frames before minFrame.
+            self.min_frame = 1;
+            if res.is_err() {
+                let _ = self.end_read_transaction();
+            }
+        }
+
+        #[cfg(feature = "snapshot")]
+        if ckpt_lock_here
+            && let Some(ref shm) = self.shm
+        {
+            let unlock_res = shm.unlock_ckpt_shared();
+            if res.is_ok() {
+                res = unlock_res;
+            }
+        }
+
+        res.map(|()| changed)
+    }
+
+    /// `sqlite3WalSnapshotGet` (`wal.c:4648-4667`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_get(&self) -> Result<WalSnapshot> {
+        // wal.c:4655: memcmp(&pWal->hdr.aFrameCksum[0], aZero, 16)==0 checks both
+        // aFrameCksum[0..2] (8 bytes) and aSalt[0..2] (8 bytes).
+        if self.hdr.frame_cksum == [0, 0] && self.hdr.salt == [0, 0] {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        // wal.c:4659: sqlite3_malloc(sizeof(WalIndexHdr)) faultsim/budget point.
+        let _guard = sqliters_types::membudget::charge(
+            WalSnapshot::SIZE,
+            sqliters_types::membudget::Kind::Heap,
+        )
+        .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
+        Ok(WalSnapshot { hdr: self.hdr })
+    }
+
+    /// `sqlite3WalSnapshotOpen` (`wal.c:4672-4689`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_open(&mut self, snapshot: Option<WalSnapshot>) {
+        if let Some(snap) = snapshot
+            && snap.hdr.version == 0
+        {
+            // iVersion == 0 signals sqlite3_snapshot_get() so walTryBeginRead avoids read-lock 0.
+            self.b_get_snapshot = true;
+        } else {
+            self.snapshot = snapshot.map(|s| s.hdr);
+            self.b_get_snapshot = false;
+        }
+    }
+
+    /// `sqlite3WalSnapshotCheck` (`wal.c:4712-4729`): takes SHARED `WAL_CKPT_LOCK` and verifies
+    /// `snapshot` is still available; releases the lock on any error.
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_check(
+        &mut self,
+        db_file: &dyn VfsFile,
+        snapshot: &WalSnapshot,
+    ) -> Result<()> {
+        if self.exclusive_mode != WalExclusiveMode::HeapMemory {
+            let shm = self.ensure_shm_attached(db_file)?;
+            shm.lock_ckpt_shared()?;
+            self.snapshot_ckpt_shared_locked = true;
+        }
+        let n_backfill_attempted = if self.exclusive_mode == WalExclusiveMode::HeapMemory
+            || self.b_shm_unreliable
+        {
+            Ok(self.heap_index.ckpt.n_backfill_attempted)
+        } else if let ActiveShmLock::Reader(ref rg) = self.active_lock {
+            rg.read_ckpt_info().map(|info| info.n_backfill_attempted)
+        } else if let ActiveShmLock::Writer(ref wg) = self.active_lock {
+            wg.read_ckpt_info().map(|info| info.n_backfill_attempted)
+        } else if let Some(ref shm) = self.shm {
+            shm.try_read_header_and_ckpt_info()
+                .map(|opt| opt.map_or(u32::MAX, |(_, info)| info.n_backfill_attempted))
+        } else {
+            Ok(u32::MAX)
+        };
+        let check_res = match n_backfill_attempted {
+            Ok(nba) if snapshot.hdr.salt == self.hdr.salt && snapshot.hdr.mx_frame >= nba => Ok(()),
+            Ok(_) => Err(SqliteError::with_extended(
+                extended::SQLITE_ERROR_SNAPSHOT,
+                ErrorCode::Error.as_str(),
+            )),
+            Err(e) => Err(e),
+        };
+        if check_res.is_err() {
+            self.snapshot_unlock();
+        }
+        check_res
+    }
+
+    /// `sqlite3WalSnapshotUnlock` (`wal.c:4735-4738`): releases SHARED `WAL_CKPT_LOCK` acquired
+    /// by [`Self::snapshot_check`].
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_unlock(&mut self) {
+        if self.snapshot_ckpt_shared_locked {
+            self.snapshot_ckpt_shared_locked = false;
+            if let Some(ref shm) = self.shm {
+                let _ = shm.unlock_ckpt_shared();
+            }
+        }
+    }
+
+    /// `sqlite3WalSnapshotRecover` (`wal.c:3383-3472`): attempts to reduce `nBackfillAttempted`
+    /// down toward `nBackfill` by comparing WAL frame images against the main database file.
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_recover(&mut self, db_file: &dyn VfsFile) -> Result<()> {
+        let sz_page = if self.sz_page >= 512 {
+            self.sz_page
+        } else {
+            self.hdr.page_size
+        };
+        if sz_page < 512 {
+            return Ok(());
+        }
+        let page_len = sz_page as usize;
+        if self.exclusive_mode == WalExclusiveMode::HeapMemory {
+            let (mut buf1, _g1) = sqliters_types::membudget::alloc_zeroed(
+                page_len,
+                sqliters_types::membudget::Kind::Heap,
+            )
+            .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
+            let (mut buf2, _g2) = sqliters_types::membudget::alloc_zeroed(
+                page_len,
+                sqliters_types::membudget::Kind::Heap,
+            )
+            .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
+            let sz_db = db_file.file_size()?;
+            let mut i = self.heap_index.ckpt.n_backfill_attempted;
+            while i > self.heap_index.ckpt.n_backfill {
+                let Some(&pgno) = self.heap_index.frame_pgnos.get((i - 1) as usize) else {
+                    break;
+                };
+                let i_db_off = (u64::from(pgno) - 1) * u64::from(sz_page);
+                if i_db_off + u64::from(sz_page) <= sz_db {
+                    let Some(ref wal_fd) = self.wal_file else {
+                        break;
+                    };
+                    let i_wal_off = wal_frame_offset(i, sz_page) + WAL_FRAME_HDRSIZE as u64;
+                    let n1 = wal_fd.read_at(&mut buf1, i_wal_off)?;
+                    if n1 < page_len {
+                        return Err(SqliteError::with_extended(
+                            extended::SQLITE_IOERR_SHORT_READ,
+                            ErrorCode::IoErr.as_str(),
+                        ));
+                    }
+                    let n2 = db_file.read_at(&mut buf2, i_db_off)?;
+                    if n2 < page_len {
+                        return Err(SqliteError::with_extended(
+                            extended::SQLITE_IOERR_SHORT_READ,
+                            ErrorCode::IoErr.as_str(),
+                        ));
+                    }
+                    if buf1 == buf2 {
+                        break;
+                    }
+                }
+                self.heap_index.ckpt.n_backfill_attempted = i - 1;
+                i -= 1;
+            }
+            return Ok(());
+        }
+
+        let shm = self.ensure_shm_attached(db_file)?;
+        let mut guard = shm.acquire_snapshot_recover_lock()?;
+        let res: Result<()> = (|| {
+            let (mut buf1, _g1) = sqliters_types::membudget::alloc_zeroed(
+                page_len,
+                sqliters_types::membudget::Kind::Heap,
+            )
+            .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
+            let (mut buf2, _g2) = sqliters_types::membudget::alloc_zeroed(
+                page_len,
+                sqliters_types::membudget::Kind::Heap,
+            )
+            .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
+            let sz_db = db_file.file_size()?;
+            let ckpt = guard.read_ckpt_info()?;
+            let mut i = ckpt.n_backfill_attempted;
+            while i > ckpt.n_backfill {
+                let pgno = guard.read_frame_pgno(i)?;
+                let i_db_off = (u64::from(pgno) - 1) * u64::from(sz_page);
+                if i_db_off + u64::from(sz_page) <= sz_db {
+                    let Some(ref wal_fd) = self.wal_file else {
+                        break;
+                    };
+                    let i_wal_off = wal_frame_offset(i, sz_page) + WAL_FRAME_HDRSIZE as u64;
+                    let n1 = wal_fd.read_at(&mut buf1, i_wal_off)?;
+                    if n1 < page_len {
+                        return Err(SqliteError::with_extended(
+                            extended::SQLITE_IOERR_SHORT_READ,
+                            ErrorCode::IoErr.as_str(),
+                        ));
+                    }
+                    let n2 = db_file.read_at(&mut buf2, i_db_off)?;
+                    if n2 < page_len {
+                        return Err(SqliteError::with_extended(
+                            extended::SQLITE_IOERR_SHORT_READ,
+                            ErrorCode::IoErr.as_str(),
+                        ));
+                    }
+                    if buf1 == buf2 {
+                        break;
+                    }
+                }
+                guard.set_backfill_attempted(i - 1)?;
+                i -= 1;
+            }
+            Ok(())
+        })();
+        let release_res = guard.release();
+        res?;
+        release_res
     }
 
     /// Ends the current WAL read snapshot (`sqlite3WalEndReadTransaction`, `wal.c:3409-3416`).
@@ -790,11 +1145,24 @@ impl Wal {
                 self.hdr = h;
                 self.hdr_valid = true;
             }
-            if !use_wal && self.heap_index.ckpt.n_backfill == self.hdr.mx_frame {
+            #[cfg(feature = "snapshot")]
+            let allow_read0 =
+                (!self.b_get_snapshot && self.snapshot.is_none()) || self.hdr.mx_frame == 0;
+            #[cfg(not(feature = "snapshot"))]
+            let allow_read0 = true;
+            if !use_wal && self.heap_index.ckpt.n_backfill == self.hdr.mx_frame && allow_read0 {
                 self.read_lock = Some(0);
                 self.min_frame = 0;
             } else {
-                self.heap_index.ckpt.read_marks[1] = self.hdr.mx_frame;
+                #[allow(unused_mut)]
+                let mut mx_frame = self.hdr.mx_frame;
+                #[cfg(feature = "snapshot")]
+                if let Some(snap) = self.snapshot
+                    && snap.mx_frame < mx_frame
+                {
+                    mx_frame = snap.mx_frame;
+                }
+                self.heap_index.ckpt.read_marks[1] = mx_frame;
                 self.read_lock = Some(1);
                 self.min_frame = self.heap_index.ckpt.n_backfill + 1;
             }
@@ -837,7 +1205,13 @@ impl Wal {
         let exclusive_db = self.exclusive_mode == WalExclusiveMode::Exclusive;
 
         // Step A.2 (`!use_wal && nBackfill == hdr.mx_frame`): acquire `READ(0)` and re-verify header.
-        if !use_wal && ckpt_info.n_backfill == self.hdr.mx_frame {
+        // wal.c:3230: when taking or opening a snapshot on a non-empty WAL, avoid READ(0).
+        #[cfg(feature = "snapshot")]
+        let allow_read0 =
+            (!self.b_get_snapshot && self.snapshot.is_none()) || self.hdr.mx_frame == 0;
+        #[cfg(not(feature = "snapshot"))]
+        let allow_read0 = true;
+        if !use_wal && ckpt_info.n_backfill == self.hdr.mx_frame && allow_read0 {
             match WalShm::acquire_owned_read_slot_with_mark(shm_ref, 0, None, exclusive_db) {
                 Ok(rg) => {
                     if !rg.verify_post_lock(None, &self.hdr)? {
@@ -858,7 +1232,14 @@ impl Wal {
 
         // Step A.3: Select best existing `aReadMark[1..=4] <= mx_frame` (`0` IS a valid mark,
         // while `READMARK_NOT_USED` (`0xffff_ffff`) is NEVER selectable even if `mx_frame == u32::MAX`!).
-        let mx_frame = self.hdr.mx_frame;
+        #[allow(unused_mut)]
+        let mut mx_frame = self.hdr.mx_frame;
+        #[cfg(feature = "snapshot")]
+        if let Some(snap) = self.snapshot
+            && snap.mx_frame < mx_frame
+        {
+            mx_frame = snap.mx_frame;
+        }
         let mut mx_read_mark = 0u32;
         let mut mx_i: u8 = 0;
         for slot in 1..(WAL_NREADER as u8) {
