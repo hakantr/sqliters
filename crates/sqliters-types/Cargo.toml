@@ -77,6 +77,14 @@ unlock-notify = []
 memory-management = []
 # SQLITE_ENABLE_8_3_NAMES (util.c sqlite3FileSuffix3 / 8_3_names URI parameter, off by default)
 8-3-names = []
+# SQLITE_ENABLE_OVERSIZE_CELL_CHECK (main.c default SQLITE_CellSizeCk, off by default)
+oversize-cell-check = []
+# SQLITE_ENABLE_URI_00_ERROR (main.c reject %00 in URI, off by default)
+uri-00-error = []
+# SQLITE_ENABLE_CORRUPT_PGNO (main.c sqlite3CorruptPgnoError diagnostic log, off by default)
+corrupt-pgno = []
+# SQLITE_ENABLE_SORTER_MMAP (main.c default nMaxSorterMmap=0x7FFFFFFF, off by default)
+sorter-mmap = []
 
 [lints]
 workspace = true

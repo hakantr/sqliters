@@ -83,6 +83,14 @@ unlock-notify = ["sqliters/unlock-notify"]
 memory-management = ["sqliters/memory-management"]
 # SQLITE_ENABLE_8_3_NAMES (off by default)
 8-3-names = ["sqliters/8-3-names"]
+# SQLITE_ENABLE_OVERSIZE_CELL_CHECK (off by default)
+oversize-cell-check = ["sqliters/oversize-cell-check"]
+# SQLITE_ENABLE_URI_00_ERROR (off by default)
+uri-00-error = ["sqliters/uri-00-error"]
+# SQLITE_ENABLE_CORRUPT_PGNO (off by default)
+corrupt-pgno = ["sqliters/corrupt-pgno"]
+# SQLITE_ENABLE_SORTER_MMAP (off by default)
+sorter-mmap = ["sqliters/sorter-mmap"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

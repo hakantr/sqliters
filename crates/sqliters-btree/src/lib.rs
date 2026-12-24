@@ -26,6 +26,13 @@ pub(crate) fn corrupt_bkpt(why: impl Into<String>) -> SqliteError {
     SqliteError::corrupt_bkpt(why)
 }
 
+/// `SQLITE_CORRUPT_PGNO(pgno)` (`main.c:4075`, `sqliteInt.h:4863`).
+#[cold]
+#[inline(never)]
+pub(crate) fn corrupt_pgno(pgno: u32, why: impl Into<String>) -> SqliteError {
+    SqliteError::corrupt_pgno(pgno, why)
+}
+
 pub use sqliters_pager::{AutoVacuumMode, BackupTracker};
 #[cfg(feature = "snapshot")]
 pub use sqliters_pager::WalSnapshot;
@@ -2133,9 +2140,10 @@ impl BtShared {
                     || pg == lock_pg
                     || (auto_vac && is_ptrmap_page(pg, usable, lock_pg))
                 {
-                    return Err(crate::corrupt_bkpt(format!(
-                        "invalid page {pg} on freelist"
-                    )));
+                    return Err(crate::corrupt_pgno(
+                        pg,
+                        format!("invalid page {pg} on freelist"),
+                    ));
                 }
                 Ok(())
             };

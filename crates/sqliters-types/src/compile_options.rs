@@ -589,6 +589,26 @@ pub fn compile_options() -> Vec<&'static str> {
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }
+    if cfg!(feature = "oversize-cell-check") {
+        let name = "ENABLE_OVERSIZE_CELL_CHECK";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "uri-00-error") {
+        let name = "ENABLE_URI_00_ERROR";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "corrupt-pgno") {
+        let name = "ENABLE_CORRUPT_PGNO";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "sorter-mmap") {
+        let name = "ENABLE_SORTER_MMAP";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
     if TESTFIXTURE_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) {
         for &name in TESTFIXTURE_EXTRA_OPTIONS {
             let at = v.iter().position(|&o| o > name).unwrap_or(v.len());

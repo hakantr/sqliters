@@ -80,6 +80,14 @@ unlock-notify = ["sqliters-btree/unlock-notify", "sqliters-types/unlock-notify"]
 memory-management = ["sqliters-btree/memory-management", "sqliters-pager/memory-management", "sqliters-types/memory-management"]
 # SQLITE_ENABLE_8_3_NAMES
 8-3-names = ["sqliters-btree/8-3-names", "sqliters-pager/8-3-names", "sqliters-vfs/8-3-names", "sqliters-types/8-3-names"]
+# SQLITE_ENABLE_OVERSIZE_CELL_CHECK
+oversize-cell-check = ["sqliters-types/oversize-cell-check"]
+# SQLITE_ENABLE_URI_00_ERROR
+uri-00-error = ["sqliters-types/uri-00-error"]
+# SQLITE_ENABLE_CORRUPT_PGNO
+corrupt-pgno = ["sqliters-btree/corrupt-pgno", "sqliters-types/corrupt-pgno"]
+# SQLITE_ENABLE_SORTER_MMAP
+sorter-mmap = ["sqliters-types/sorter-mmap"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

@@ -1208,7 +1208,7 @@ impl DatabaseSet {
     /// Creates a new [`DatabaseSet`] with open `"main"` in slot `0` and lazy `"temp"` reserved in slot `1`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        main_btree: Btree,
+        mut main_btree: Btree,
         main_schema: Schema,
         disk_vfs: Arc<dyn Vfs>,
         default_page_size: u32,
@@ -1217,6 +1217,10 @@ impl DatabaseSet {
         main_enable_8_3_names: bool,
         interrupt_flag: Arc<AtomicBool>,
     ) -> Self {
+        // main.c:3578 (`SQLITE_ENABLE_OVERSIZE_CELL_CHECK`): enable SQLITE_CellSizeCk by default.
+        if cfg!(feature = "oversize-cell-check") {
+            main_btree.set_cell_size_check(true);
+        }
         let slots = vec![
             DbSlot {
                 name: "main".to_owned(),
@@ -1319,7 +1323,7 @@ impl DatabaseSet {
             sorter_spill: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             c_limits: SQLITE_LIMIT_DEFAULTS,
             recursion: Arc::new(RecursionState::new()),
-            cell_size_check: false,
+            cell_size_check: cfg!(feature = "oversize-cell-check"),
             c_flags_toggled: {
                 let mut f = 0u64;
                 if cfg!(feature = "qpsg") {
@@ -2374,12 +2378,26 @@ impl DatabaseSet {
         }
     }
 
+    /// `db->nMaxSorterMmap` default (`main.c:3514`, `SQLITE_ENABLE_SORTER_MMAP`).
+    const DEFAULT_SORTER_MMAP_LIMIT: i32 = if cfg!(feature = "sorter-mmap") {
+        0x7fff_ffff
+    } else {
+        0
+    };
+
     pub(crate) fn sorter_mmap_limit(&self) -> i32 {
-        self.sorter_mmap_limit.as_ref().map_or(0, |limit| limit.load(Ordering::Relaxed))
+        self.sorter_mmap_limit
+            .as_ref()
+            .map_or(Self::DEFAULT_SORTER_MMAP_LIMIT, |limit| {
+                limit.load(Ordering::Relaxed)
+            })
     }
 
     pub(crate) fn share_sorter_mmap_limit(&mut self) -> Arc<AtomicI32> {
-        Arc::clone(self.sorter_mmap_limit.get_or_insert_with(|| Arc::new(AtomicI32::new(0))))
+        Arc::clone(
+            self.sorter_mmap_limit
+                .get_or_insert_with(|| Arc::new(AtomicI32::new(Self::DEFAULT_SORTER_MMAP_LIMIT))),
+        )
     }
 
     pub(crate) fn set_sorter_mmap_limit(&mut self, limit: i32) {
