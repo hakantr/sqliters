@@ -2014,42 +2014,44 @@ impl shm::ShmBackend for UnixShmSession {
         use std::os::fd::AsRawFd;
 
         #[cfg(feature = "setlk-timeout")]
-        let _slot_guard = {
+        {
+            // os_unix.c:5380-5405: per-slot mutex (`aMutex[lock_idx]`) serializes sibling threads
+            // on the same slot without holding `state` across potentially-blocking `F_SETLK` retries.
             let slot_mtx = &self.node.slot_mutexes[usize::from(lock_idx)];
-            if kind == ShmLockKind::Exclusive {
+            let _slot_guard = if kind == ShmLockKind::Exclusive {
                 match slot_mtx.try_lock() {
                     Ok(g) => g,
                     Err(std::sync::TryLockError::WouldBlock) => {
                         return Err(SqliteError::new(ErrorCode::Busy, ErrorCode::Busy.as_str()));
                     }
                     Err(std::sync::TryLockError::Poisoned(_)) => {
-                        return Err(SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode slot mutex"));
+                        return Err(SqliteError::new(
+                            ErrorCode::Internal,
+                            "poisoned UnixShmNode slot mutex",
+                        ));
                     }
                 }
             } else {
-                slot_mtx
-                    .lock()
-                    .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode slot mutex"))?
-            }
-        };
-
-        let action = {
-            let guard = self
-                .node
-                .state
-                .lock()
-                .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
-            guard.locks.precheck_lock(connection_id, lock_idx, kind)?
-        };
-        if action == LocalLockAction::AcquireOsLock {
-            let l_type = match kind {
-                ShmLockKind::Shared => sys::unix::F_RDLCK,
-                ShmLockKind::Exclusive => sys::unix::F_WRLCK,
+                slot_mtx.lock().map_err(|_| {
+                    SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode slot mutex")
+                })?
             };
-            let offset = sys::unix::UNIX_SHM_BASE + i64::from(lock_idx);
-            self.node.backing.with_file(|file| {
-                #[cfg(feature = "setlk-timeout")]
-                {
+
+            let action = {
+                let guard = self
+                    .node
+                    .state
+                    .lock()
+                    .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
+                guard.locks.precheck_lock(connection_id, lock_idx, kind)?
+            };
+            if action == LocalLockAction::AcquireOsLock {
+                let l_type = match kind {
+                    ShmLockKind::Shared => sys::unix::F_RDLCK,
+                    ShmLockKind::Exclusive => sys::unix::F_WRLCK,
+                };
+                let offset = sys::unix::UNIX_SHM_BASE + i64::from(lock_idx);
+                self.node.backing.with_file(|file| {
                     let tm = self.busy_timeout.load(AtomicOrdering::Relaxed);
                     sys::unix::set_posix_lock_timeout(
                         file.as_raw_fd(),
@@ -2059,61 +2061,110 @@ impl shm::ShmBackend for UnixShmSession {
                         tm,
                         extended::SQLITE_IOERR_SHMLOCK,
                     )
-                }
-                #[cfg(not(feature = "setlk-timeout"))]
-                sys::unix::set_posix_lock(
-                    file.as_raw_fd(),
-                    l_type,
-                    offset,
-                    1,
-                    extended::SQLITE_IOERR_SHMLOCK,
-                )
-            })?;
+                })?;
+            }
+            let mut guard = self
+                .node
+                .state
+                .lock()
+                .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
+            guard.locks.commit_lock(connection_id, lock_idx, kind);
+            Ok(())
         }
-        let mut guard = self
-            .node
-            .state
-            .lock()
-            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
-        guard.locks.commit_lock(connection_id, lock_idx, kind);
-        Ok(())
+        #[cfg(not(feature = "setlk-timeout"))]
+        {
+            // os_unix.c:5386: hold `pShmNode->pShmMutex` (`self.node.state`) uninterrupted across
+            // `precheck_lock -> fcntl(F_SETLK) -> commit_lock` so sibling threads in the same
+            // process cannot race into the same POSIX advisory lock (`walthread.test`).
+            let mut guard = self
+                .node
+                .state
+                .lock()
+                .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
+            let action = guard.locks.precheck_lock(connection_id, lock_idx, kind)?;
+            if action == LocalLockAction::AcquireOsLock {
+                let l_type = match kind {
+                    ShmLockKind::Shared => sys::unix::F_RDLCK,
+                    ShmLockKind::Exclusive => sys::unix::F_WRLCK,
+                };
+                let offset = sys::unix::UNIX_SHM_BASE + i64::from(lock_idx);
+                self.node.backing.with_file(|file| {
+                    sys::unix::set_posix_lock(
+                        file.as_raw_fd(),
+                        l_type,
+                        offset,
+                        1,
+                        extended::SQLITE_IOERR_SHMLOCK,
+                    )
+                })?;
+            }
+            guard.locks.commit_lock(connection_id, lock_idx, kind);
+            Ok(())
+        }
     }
 
     fn unlock_slot(&self, connection_id: u64, lock_idx: u8, kind: ShmLockKind) -> Result<()> {
         use std::os::fd::AsRawFd;
 
         #[cfg(feature = "setlk-timeout")]
-        let _slot_guard = self.node.slot_mutexes[usize::from(lock_idx)]
-            .lock()
-            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode slot mutex"))?;
+        {
+            let _slot_guard = self.node.slot_mutexes[usize::from(lock_idx)]
+                .lock()
+                .map_err(|_| {
+                    SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode slot mutex")
+                })?;
 
-        let action = {
-            let guard = self
+            let action = {
+                let guard = self
+                    .node
+                    .state
+                    .lock()
+                    .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
+                guard.locks.precheck_unlock(connection_id, lock_idx, kind)?
+            };
+            if action == LocalUnlockAction::ReleaseOsLock {
+                let offset = sys::unix::UNIX_SHM_BASE + i64::from(lock_idx);
+                self.node.backing.with_file(|file| {
+                    sys::unix::set_posix_lock(
+                        file.as_raw_fd(),
+                        sys::unix::F_UNLCK,
+                        offset,
+                        1,
+                        extended::SQLITE_IOERR_SHMLOCK,
+                    )
+                })?;
+            }
+            let mut guard = self
                 .node
                 .state
                 .lock()
                 .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
-            guard.locks.precheck_unlock(connection_id, lock_idx, kind)?
-        };
-        if action == LocalUnlockAction::ReleaseOsLock {
-            let offset = sys::unix::UNIX_SHM_BASE + i64::from(lock_idx);
-            self.node.backing.with_file(|file| {
-                sys::unix::set_posix_lock(
-                    file.as_raw_fd(),
-                    sys::unix::F_UNLCK,
-                    offset,
-                    1,
-                    extended::SQLITE_IOERR_SHMLOCK,
-                )
-            })?;
+            guard.locks.commit_unlock(connection_id, lock_idx, kind);
+            Ok(())
         }
-        let mut guard = self
-            .node
-            .state
-            .lock()
-            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
-        guard.locks.commit_unlock(connection_id, lock_idx, kind);
-        Ok(())
+        #[cfg(not(feature = "setlk-timeout"))]
+        {
+            let mut guard = self
+                .node
+                .state
+                .lock()
+                .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
+            let action = guard.locks.precheck_unlock(connection_id, lock_idx, kind)?;
+            if action == LocalUnlockAction::ReleaseOsLock {
+                let offset = sys::unix::UNIX_SHM_BASE + i64::from(lock_idx);
+                self.node.backing.with_file(|file| {
+                    sys::unix::set_posix_lock(
+                        file.as_raw_fd(),
+                        sys::unix::F_UNLCK,
+                        offset,
+                        1,
+                        extended::SQLITE_IOERR_SHMLOCK,
+                    )
+                })?;
+            }
+            guard.locks.commit_unlock(connection_id, lock_idx, kind);
+            Ok(())
+        }
     }
 
     fn map_region(&self, region: u32, extend: bool) -> Result<Option<ShmChunk>> {
