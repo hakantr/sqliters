@@ -551,6 +551,9 @@ pub struct ShellState {
     pub expert: Option<ExpertInfo>,
     /// What safeModeAuth() objected to while the current statement was prepared.
     pub safe_mode_violation: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// `.auth --deny GLOB` / `.auth --ignore GLOB` patterns (`shell.c.in:441-442`).
+    pub z_auth_deny: Option<String>,
+    pub z_auth_ignore: Option<String>,
     /// `nTestRun` / `nTestErr`: the `.check` commands run and failed.
     pub n_test_run: u32,
     pub n_test_err: u32,
@@ -3275,6 +3278,8 @@ fn shell_main(argv: &[String]) -> i32 {
         fsdir_max_length: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(dotcmd::LIMIT_DEFAULTS[0])),
         exit_code: None,
         safe_mode_violation: std::sync::Arc::default(),
+        z_auth_deny: None,
+        z_auth_ignore: None,
         log_out: std::sync::Arc::default(),
         out_sink: std::sync::Arc::new(std::sync::Mutex::new(OutSink::Null)),
         progress_state: std::sync::Arc::new(std::sync::Mutex::new(ProgressState::default())),
@@ -3920,7 +3925,7 @@ fn is_dot_command_arg(z: &str) -> bool {
 
 /// `safeModeAuth()`: the message failIfSafeMode() prints for an operation safe mode forbids
 /// (ATTACH, and the functions that reach the file system or load code).
-fn safe_mode_auth(op: sqliters::AuthorizerAction, z_a2: Option<&str>) -> Option<String> {
+pub(crate) fn safe_mode_auth(op: sqliters::AuthorizerAction, z_a2: Option<&str>) -> Option<String> {
     const AZ_PROHIBITED_FUNCTIONS: [&str; 8] = [
         "edit", "fts3_tokenizer", "load_extension", "readfile", "realpath", "writefile",
         "zipfile", "zipfile_cds",

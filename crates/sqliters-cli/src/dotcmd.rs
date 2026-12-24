@@ -4502,10 +4502,252 @@ fn trace_output_file_open(p: &mut ShellState, z_file: &str) -> Option<crate::Tra
     }
 }
 
-fn unsupported(p: &mut ShellState, name: &str) -> i32 {
-    let _ = p.stdout.flush();
-    ceprintln!("Error: the \".{name}\" command is not supported by this shell");
-    1
+/// Formats an optional C authorizer argument identically to `sqlite3_mprintf("%Q", z)`
+/// (`NULL` for `None`, single-quoted with doubled `'` for `Some`).
+fn format_auth_q(arg: Option<&str>) -> String {
+    match arg {
+        None => "NULL".to_owned(),
+        Some(s) => {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('\'');
+            for ch in s.chars() {
+                if ch == '\'' {
+                    out.push('\'');
+                }
+                out.push(ch);
+            }
+            out.push('\'');
+            out
+        }
+    }
+}
+
+/// Exact `azAction[op]` table from `shellAuth()` (`sqlite/src/shell.c.in:3301-3313`).
+fn auth_action_name(op: sqliters::AuthorizerAction) -> &'static str {
+    use sqliters::AuthorizerAction as A;
+    match op {
+        A::Copy => "COPY",
+        A::CreateIndex => "CREATE_INDEX",
+        A::CreateTable => "CREATE_TABLE",
+        A::CreateTempIndex => "CREATE_TEMP_INDEX",
+        A::CreateTempTable => "CREATE_TEMP_TABLE",
+        A::CreateTempTrigger => "CREATE_TEMP_TRIGGER",
+        A::CreateTempView => "CREATE_TEMP_VIEW",
+        A::CreateTrigger => "CREATE_TRIGGER",
+        A::CreateView => "CREATE_VIEW",
+        A::Delete => "DELETE",
+        A::DropIndex => "DROP_INDEX",
+        A::DropTable => "DROP_TABLE",
+        A::DropTempIndex => "DROP_TEMP_INDEX",
+        A::DropTempTable => "DROP_TEMP_TABLE",
+        A::DropTempTrigger => "DROP_TEMP_TRIGGER",
+        A::DropTempView => "DROP_TEMP_VIEW",
+        A::DropTrigger => "DROP_TRIGGER",
+        A::DropView => "DROP_VIEW",
+        A::Insert => "INSERT",
+        A::Pragma => "PRAGMA",
+        A::Read => "READ",
+        A::Select => "SELECT",
+        A::Transaction => "TRANSACTION",
+        A::Update => "UPDATE",
+        A::Attach => "ATTACH",
+        A::Detach => "DETACH",
+        A::AlterTable => "ALTER_TABLE",
+        A::Reindex => "REINDEX",
+        A::Analyze => "ANALYZE",
+        A::CreateVtable => "CREATE_VTABLE",
+        A::DropVtable => "DROP_VTABLE",
+        A::Function => "FUNCTION",
+        A::Savepoint => "SAVEPOINT",
+        A::Recursive => "RECURSIVE",
+    }
+}
+
+/// `.auth ON|OFF [--deny GLOB] [--ignore GLOB]` (`sqlite/src/shell.c.in:3292-3328, 10986-11044`).
+fn dot_cmd_auth(p: &mut ShellState, az: &[String], n_arg: usize) -> i32 {
+    if !p.open_db(false) {
+        return 1;
+    }
+    let mut e_on_off: i32 = -1;
+    let mut ii = 1usize;
+    while ii < n_arg {
+        let raw = az[ii].as_str();
+        let z = if raw.starts_with("--") { &raw[1..] } else { raw };
+        if z == "-deny" {
+            ii += 1;
+            if ii >= n_arg {
+                p.dot_cmd_error(ii - 1, Some("missing argument"), None);
+                return 1;
+            }
+            p.z_auth_deny = if az[ii].is_empty() {
+                None
+            } else {
+                Some(az[ii].clone())
+            };
+        } else if z == "-ignore" {
+            ii += 1;
+            if ii >= n_arg {
+                p.dot_cmd_error(ii - 1, Some("missing argument"), None);
+                return 1;
+            }
+            p.z_auth_ignore = if az[ii].is_empty() {
+                None
+            } else {
+                Some(az[ii].clone())
+            };
+        } else if e_on_off < 0 {
+            e_on_off = boolean_value(z);
+        } else {
+            p.dot_cmd_error(ii, Some("unknown argument"), None);
+            return 1;
+        }
+        ii += 1;
+    }
+    if e_on_off < 0 {
+        let _ = p.stdout.flush();
+        ceprintln!("Usage: .auth ON|OFF [--deny GLOB] [--ignore]");
+        return 1;
+    }
+    if e_on_off != 0 {
+        p.sync_out_sink();
+        let out_sink = std::sync::Arc::clone(&p.out_sink);
+        let deny = p.z_auth_deny.clone();
+        let ignore = p.z_auth_ignore.clone();
+        let capable = std::sync::Arc::clone(&p.capable_state);
+        let violation = std::sync::Arc::clone(&p.safe_mode_violation);
+        let _ = p.db().set_authorizer(Some(Box::new(move |op, a1, a2, a3, a4| {
+            let z_msg = format!(
+                "{} {} {} {} {}",
+                auth_action_name(op),
+                format_auth_q(a1),
+                format_auth_q(a2),
+                format_auth_q(a3),
+                format_auth_q(a4),
+            );
+            let (z_res, rc) = if let Some(ref pat) = deny
+                && sqliters::vdbe::functions::sqlite_glob_match(pat, &z_msg)
+            {
+                ("DENY", sqliters::AuthorizerResult::Deny)
+            } else if let Some(ref pat) = ignore
+                && sqliters::vdbe::functions::sqlite_glob_match(pat, &z_msg)
+            {
+                ("IGNORE", sqliters::AuthorizerResult::Ignore)
+            } else {
+                ("OK", sqliters::AuthorizerResult::Ok)
+            };
+            let line = format!("authorizer: {z_msg} -> {z_res}\n");
+            let sink = out_sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            sink.write(line.as_bytes());
+            if (capable.load(std::sync::atomic::Ordering::Relaxed) & 1) != 0
+                && let Some(msg) = crate::safe_mode_auth(op, a2)
+            {
+                *violation.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(msg);
+            }
+            rc
+        })));
+    } else if p.b_safe_mode_persist {
+        let violation = std::sync::Arc::clone(&p.safe_mode_violation);
+        let _ = p.db().set_authorizer(Some(Box::new(move |op, _a1, a2, _a3, _a4| {
+            if let Some(msg) = crate::safe_mode_auth(op, a2) {
+                *violation.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(msg);
+            }
+            sqliters::AuthorizerResult::Ok
+        })));
+    } else {
+        let _ = p.db().set_authorizer(None);
+    }
+    0
+}
+
+/// Returns `(iVersion, szOsFile, mxPathname)` metadata matching C's `sqlite3_vfs` structs
+/// (`os_unix.c`, `os_win.c`, `memdb.c`, `appendvfs.c`) for `.vfsinfo` and `.vfslist`.
+fn vfs_info_metadata(name: &str) -> (i32, i32, i32) {
+    match name {
+        "unix" | "unix-excl" | "unix-dotfile" | "unix-none" => (3, 120, 512),
+        "apndvfs" => (3, 144, 1024),
+        "memdb" => (2, 120, 1024),
+        "win32" | "win32-longpath" | "win32-none" | "win32-longpath-none" => (3, 120, 512),
+        "kvvfs" => (3, 120, 512),
+        _ => (3, 128, 1024),
+    }
+}
+
+/// Returns the active top-level VFS name for `db_name` (or `None` for `:memory:` / unopened DB).
+fn current_db_vfs_name(p: &ShellState, db_name: &str) -> Option<String> {
+    let stack = p.db.as_ref()?.file_control_vfsname(Some(db_name)).ok()??;
+    let top = stack.split('/').next().unwrap_or(&stack);
+    if top.starts_with("apnd(") {
+        Some("apndvfs".to_owned())
+    } else if let Some(rest) = top.strip_prefix("vfstrace.") {
+        Some(rest.to_owned())
+    } else {
+        Some(top.to_owned())
+    }
+}
+
+/// Prints the 4-line VFS metadata block (`sqlite/src/shell.c.in:14215-14218, 14231-14235`).
+fn print_vfs_block(p: &mut ShellState, name: &str, is_current: bool) {
+    let (i_version, sz_os_file, mx_pathname) = vfs_info_metadata(name);
+    let suffix = if is_current { "  <--- CURRENT" } else { "" };
+    p.outs(&format!(
+        "vfs.zName      = \"{name}\"{suffix}\nvfs.iVersion   = {i_version}\nvfs.szOsFile   = {sz_os_file}\nvfs.mxPathname = {mx_pathname}\n"
+    ));
+}
+
+/// `.vfsinfo ?DB?` (`sqlite/src/shell.c.in:14209-14221`).
+fn dot_cmd_vfsinfo(p: &mut ShellState, az: &[String], n_arg: usize) -> i32 {
+    let z_db_name = if n_arg == 2 { az[1].as_str() } else { "main" };
+    if let Some(vfs_name) = current_db_vfs_name(p, z_db_name) {
+        print_vfs_block(p, &vfs_name, false);
+    }
+    0
+}
+
+/// `.vfslist` (`sqlite/src/shell.c.in:14223-14240`).
+fn dot_cmd_vfslist(p: &mut ShellState) -> i32 {
+    let current = current_db_vfs_name(p, "main");
+    let mut names: Vec<String> = Vec::new();
+    for vfs in sqliters::vfs::vfs_list() {
+        let name = vfs.name().to_owned();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    #[cfg(unix)]
+    const BUILTINS: [&str; 6] = ["unix", "apndvfs", "memdb", "unix-excl", "unix-dotfile", "unix-none"];
+    #[cfg(windows)]
+    const BUILTINS: [&str; 6] = [
+        "win32",
+        "apndvfs",
+        "memdb",
+        "win32-longpath",
+        "win32-none",
+        "win32-longpath-none",
+    ];
+    for &b in &BUILTINS {
+        if !names.iter().any(|n| n == b) {
+            names.push(b.to_owned());
+        }
+    }
+    for (idx, name) in names.iter().enumerate() {
+        let is_cur = current.as_deref() == Some(name.as_str());
+        print_vfs_block(p, name, is_cur);
+        if idx + 1 < names.len() {
+            p.outs("-----------------------------------\n");
+        }
+    }
+    0
+}
+
+/// `.vfsname ?DB?` (`sqlite/src/shell.c.in:14242-14252`).
+fn dot_cmd_vfsname(p: &mut ShellState, az: &[String], n_arg: usize) -> i32 {
+    let z_db_name = if n_arg == 2 { az[1].as_str() } else { "main" };
+    if let Some(ref db) = p.db
+        && let Ok(Some(vfs_name)) = db.file_control_vfsname(Some(z_db_name))
+    {
+        p.outs(&format!("{vfs_name}\n"));
+    }
+    0
 }
 
 fn meta_command_body(
@@ -4536,8 +4778,8 @@ fn meta_command_body(
             return 1;
         }
         return crate::archive::ar_dot_command(p, false, &az[..n_arg]);
-    } else if c == b'a' && pfx(a0, "auth") {
-        return unsupported(p, "auth");
+    } else if c == b'a' && pfx(a0, "auth") && sqliters::types::omit::has_authorization() {
+        return dot_cmd_auth(p, az, n_arg);
     } else if (c == b'b' && n >= 3 && pfx(a0, "backup")) || (c == b's' && n >= 3 && pfx(a0, "save"))
     {
         let mut z_dest: Option<&str> = None;
@@ -6065,8 +6307,12 @@ fn meta_command_body(
         p.outs(&format!("SQLite {SQLITE_VERSION} {}\n", crate::source_id()));
         // (The C shell names its compiler here, e.g. "gcc-15.2.0 (64-bit)".)
         p.outs("rustc (64-bit)\n");
-    } else if c == b'v' && (pfx(a0, "vfsinfo") || pfx(a0, "vfslist") || pfx(a0, "vfsname")) {
-        return unsupported(p, "vfsinfo/.vfslist/.vfsname");
+    } else if c == b'v' && pfx(a0, "vfsinfo") {
+        return dot_cmd_vfsinfo(p, az, n_arg);
+    } else if c == b'v' && pfx(a0, "vfslist") {
+        return dot_cmd_vfslist(p);
+    } else if c == b'v' && pfx(a0, "vfsname") {
+        return dot_cmd_vfsname(p, az, n_arg);
     } else if c == b'w' && pfx(a0, "wheretrace") {
         let mask = if n_arg >= 2 {
             integer_value(&az[1]) as u32
