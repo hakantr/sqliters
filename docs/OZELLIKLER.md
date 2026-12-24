@@ -107,8 +107,8 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `STMTVTAB` (`sqlite_stmt`) | `stmtvtab` | 4 | var (`set_stmtvtab_option`; testfixture açık) | `stmtvtab1.test` 7/7 PASS |
 | `BYTECODE_VTAB` (`bytecode`, `tables_used`) | `bytecode-vtab` | 7 | var (Cargo feature + `set_bytecode_vtab_option`; varsayılan kapalı, testfixture açık) | `vdbevtab.c` portu (`673fc259`; `fkey08/09.sql`, `misc004/005.sql` 0 hata) |
 | `CARRAY` (`src/carray.c`) | `carray` | 5 | var (Cargo feature `carray` = kod + varsayılan açık seçenek; `default` ve `cli-ref` kapalı; Tcl ikilileri `carray-code` ile derler, seçeneği çalışma anında açar) | eponim `carray` modülü, `"carray-bind"` ve `"carray"` işaretçileri, `Statement::bind_pointer`; Tcl: `sqlite3_carray_bind`, `bind_carray_intptr`, `*array_addr`, `inttoptr()` |
-| `ext/vec1` (vektör arama) | `vec1` | – | yok | trunk'ta var; K10 "Vector" maddesiyle ilişkili |
-| `MEMSTATVTAB` | `memstatvtab` | 1 | yok | |
+| `ext/vec1` (vektör arama) | `vec1` | – | var (Cargo feature; varsayılan kapalı) | `ext/vec1/vec1.c` v0.8 skaler portu (`sqliters-core/src/vec1/`); `vec1` & `vec1cat` modülleri, `vec1_train` (IVF/PQ/OPQ/BQ), **55/55 `vec1*.test` süiti = 14.036/14.036 PASS** (`acdad5b3`, `a0abaedb`) |
+| `MEMSTATVTAB` | `memstatvtab` | 1 | var (Cargo feature; varsayılan kapalı) | `ext/misc/memstat.c` `sqlite_memstat`/`memstat` eponim sanal tablosu (`ee1e1a08`) |
 
 #### `ext/misc` ve `ext/recover` uzantıları (Y-30)
 
@@ -118,7 +118,7 @@ C'de bunlar kütüphanenin (`sqlite3.c`) parçası değildir; kabuk (`shell.c.in
 |---|---|---|---|
 | `ext-sha` | `shathree.c`, `sha1.c` | açık | açık |
 | `ext-stmtrand`, `ext-diskused`, `ext-decimal`, `ext-ieee754`, `ext-regexp`, `ext-basexx` (`base64.c`, `base85.c`), `ext-tryeval`, `ext-fileio`, `ext-series` (`series.c`, `GenerateSeriesModule`), `ext-appendvfs` (`appendvfs.c`, `AppendVfs` kabuğu: `sqliters_vfs::appendvfs`) | aynı adlı dosya | açık | açık |
-| `ext-optname`, `ext-intck` (`ext/intck`), `ext-dbdata`, `ext-recover` (`ext/recover`) | `optname.c`, `sqlite3_intck.c`, `dbdata.c`, `sqlite3recover.c` | açık (`.recover` yine `dbpage-vtab` ister) | açık |
+| `ext-optname`, `ext-intck` (`ext/intck`), `ext-dbdata`, `ext-recover` (`ext/recover`), `ext-fossildelta` | `optname.c`, `sqlite3_intck.c`, `dbdata.c`, `sqlite3recover.c`, `fossildelta.c` | açık (`.recover` `dbpage-vtab` ister; `.load ./fossildelta`, `fossildelta.clitest` 13/13 PASS) | açık |
 | `ext-unionvtab`, `ext-amatch`, `ext-nextchar`, `ext-spellfix`, `ext-remember`, `ext-totype`, `ext-csv`, `ext-closure`, `ext-explain`, `ext-fuzzer`, `ext-prefixes` | aynı adlı dosya | kapalı (kabukta yok) | açık |
 
 `uint` (kabuk harmanı) kabuğun kendisindedir. `json_each/json_tree` ve `carray` `ext/misc` değildir (çekirdek). C'nin derlemesinde `generate_series` kabuk dışında yalnız testfixture'dadır; kütüphane kullanıcısı `ext-series` açmadan `GenerateSeriesModule`'ü göremez.
@@ -147,10 +147,10 @@ C'de bunlar kütüphanenin (`sqlite3.c`) parçası değildir; kabuk (`shell.c.in
 
 | C seçeneği | Cargo | C blok | Durum | Not |
 |---|---|---|---|---|
-| `DEBUG` | `debug` | – | kısmi | Kod üretecinin DEBUG'a bağlı kararları port edildi (`sqliters_types::debug_enabled()`): her zaman `OP_Explain` (vdbeaux.c:513-519, wherecode.c:124/252, select.c:7127/7159), `OP_Abortable` (`sqlite3VdbeVerifyAbortable`, 8 yer), `OP_ReleaseReg` (`sqlite3VdbeReleaseRegisters`, 6 yer + insert.c:1655 p5), `OP_Noop` yorumları (`VdbeNoopComment`, 12 yer; DEBUG `EXPLAIN_COMMENTS`'i açar, sqliteInt.h:486), `OPFLAG_NOCHNG_MAGIC` p5 (select.c:1430, update.c:1352). Çalışma zamanı seçeneği: tclsuite başta `set_debug_option(true)` der (testfixture `--debug`), CLI açmaz; `compile_options`'ta `DEBUG`. Port edilmedi: `PRAGMA vdbe_trace/parser_trace`, EXPLAIN yorum sütunu metinleri (`VdbeComment`), ek iddialar |
-| `API_ARMOR` | `api-armor` | 139 | yok | MISUSE dönüşleri; Rust API'sinde tür güvenliği bunun bir kısmını karşılar, kalanı port edilir |
-| `EXPENSIVE_ASSERT`, `TREETRACE`, `WHERETRACE` | `expensive-assert`, `treetrace`, `wheretrace` | 6 | yok | |
-| `IOTRACE`, `SQLLOG` | `iotrace`, `sqllog` | 15 | yok | |
+| `DEBUG` | `debug` | – | var (Cargo feature + `set_debug_option`; varsayılan kapalı, testfixture açık) | `OP_Explain`, `OP_Abortable`, `OP_ReleaseReg`, `OP_Noop` yorumları (`DEBUG` `EXPLAIN_COMMENTS`'i açar), `OPFLAG_NOCHNG_MAGIC`, `PRAGMA vdbe_trace`/`parser_trace` ve `SQLITE_DBCONFIG_VDBE_TRACE` (`e0551acf`) |
+| `API_ARMOR` | `api-armor` | 139 | var (Cargo feature; varsayılan kapalı) | `ENABLE_API_ARMOR`, kamu API MISUSE sınır zırhı + trunk `ef1ce9f` (`388f5100`) |
+| `EXPENSIVE_ASSERT`, `TREETRACE`, `WHERETRACE` | `expensive-assert`, `treetrace`, `wheretrace` | 6 | var (`treetrace`, `wheretrace`; varsayılan kapalı) | `treeview.c` (`sqliters-codegen/src/treeview.rs`), `SELECTTRACE`/`WHERETRACE`, CLI `.treetrace`/`.wheretrace`/`.testctrl treetrace|wheretrace` (`e0551acf`) |
+| `IOTRACE`, `SQLLOG` | `iotrace`, `sqllog` | 15 | var (Cargo feature; varsayılan kapalı) | Pager `PGIN`/`PGOUT` + CLI `-iotrace FILE`; `test_sqllog.c` `SQLITE_CONFIG_SQLLOG` (`sqllog.test` 7/7 PASS, `388f5100`) |
 | `MEMSYS3`, `MEMSYS5` | `memsys3`, `memsys5` | 13 | karar | C ayırıcıları. Rust'ta `SQLITE_CONFIG_HEAP` davranışı ve durum sayaçları için muhasebe katmanı olarak değerlendirilecek |
 | `LOAD_EXTENSION` | `load-extension` | 28 | karar | C `.so` yüklemek C ABI ve FFI ister; `ILERI_SURUM.md` G-15 |
 | `MODULE_COMMENTS`, `MULTITHREADED_CHECKS` | – | 2 | yok | |
