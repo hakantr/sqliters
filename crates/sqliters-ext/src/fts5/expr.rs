@@ -888,35 +888,37 @@ impl Fts5Expr {
                     break;
                 }
             }
-            'ismatch: while !done {
-                let mut i_pos = a_iter[0].i_pos;
-                loop {
-                    let mut b_match = true;
-                    for i in 0..n_term {
-                        let i_adj = i_pos + i as i64;
-                        if a_iter[i].i_pos != i_adj {
-                            b_match = false;
-                            while a_iter[i].i_pos < i_adj {
-                                if a_iter[i].next(srcs[i]) {
-                                    break 'ismatch;
+            if !done {
+                'ismatch: loop {
+                    let mut i_pos = a_iter[0].i_pos;
+                    loop {
+                        let mut b_match = true;
+                        for i in 0..n_term {
+                            let i_adj = i_pos + i as i64;
+                            if a_iter[i].i_pos != i_adj {
+                                b_match = false;
+                                while a_iter[i].i_pos < i_adj {
+                                    if a_iter[i].next(srcs[i]) {
+                                        break 'ismatch;
+                                    }
+                                }
+                                if a_iter[i].i_pos > i_adj {
+                                    i_pos = a_iter[i].i_pos - i as i64;
                                 }
                             }
-                            if a_iter[i].i_pos > i_adj {
-                                i_pos = a_iter[i].i_pos - i as i64;
-                            }
+                        }
+                        if b_match {
+                            break;
                         }
                     }
-                    if b_match {
-                        break;
+                    // Append position iPos to the output
+                    if !b_first || (i_pos & 0x7FFF_FFFF) == 0 {
+                        poslist_safe_append(&mut out, &mut writer_prev, i_pos);
                     }
-                }
-                // Append position iPos to the output
-                if !b_first || (i_pos & 0x7FFF_FFFF) == 0 {
-                    poslist_safe_append(&mut out, &mut writer_prev, i_pos);
-                }
-                for i in 0..n_term {
-                    if a_iter[i].next(srcs[i]) {
-                        break 'ismatch;
+                    for i in 0..n_term {
+                        if a_iter[i].next(srcs[i]) {
+                            break 'ismatch;
+                        }
                     }
                 }
             }
@@ -944,35 +946,37 @@ impl Fts5Expr {
                     break;
                 }
             }
-            'ismatch: while !done {
-                let mut i_pos = a_iter[0].i_pos;
-                loop {
-                    let mut b_match = true;
-                    for i in 0..n_term {
-                        let i_adj = i_pos + i as i64;
-                        if a_iter[i].i_pos != i_adj {
-                            b_match = false;
-                            while a_iter[i].i_pos < i_adj {
-                                if a_iter[i].next(&srcs[i]) {
-                                    break 'ismatch;
+            if !done {
+                'ismatch: loop {
+                    let mut i_pos = a_iter[0].i_pos;
+                    loop {
+                        let mut b_match = true;
+                        for i in 0..n_term {
+                            let i_adj = i_pos + i as i64;
+                            if a_iter[i].i_pos != i_adj {
+                                b_match = false;
+                                while a_iter[i].i_pos < i_adj {
+                                    if a_iter[i].next(&srcs[i]) {
+                                        break 'ismatch;
+                                    }
+                                }
+                                if a_iter[i].i_pos > i_adj {
+                                    i_pos = a_iter[i].i_pos - i as i64;
                                 }
                             }
-                            if a_iter[i].i_pos > i_adj {
-                                i_pos = a_iter[i].i_pos - i as i64;
-                            }
+                        }
+                        if b_match {
+                            break;
                         }
                     }
-                    if b_match {
-                        break;
+                    // Append position iPos to the output
+                    if !b_first || (i_pos & 0x7FFF_FFFF) == 0 {
+                        poslist_safe_append(&mut out, &mut writer_prev, i_pos);
                     }
-                }
-                // Append position iPos to the output
-                if !b_first || (i_pos & 0x7FFF_FFFF) == 0 {
-                    poslist_safe_append(&mut out, &mut writer_prev, i_pos);
-                }
-                for i in 0..n_term {
-                    if a_iter[i].next(&srcs[i]) {
-                        break 'ismatch;
+                    for i in 0..n_term {
+                        if a_iter[i].next(&srcs[i]) {
+                            break 'ismatch;
+                        }
                     }
                 }
             }

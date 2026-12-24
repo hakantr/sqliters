@@ -320,6 +320,8 @@ fn area(p: &GeoPoly) -> f64 {
     r_area
 }
 
+/// Exact `GEOPOLY_PI` literal from `sqlite/ext/rtree/geopoly.c:567`.
+#[allow(clippy::approx_constant)]
 const GEOPOLY_PI: f64 = 3.141_592_653_589_793_238_5;
 
 /// `geopolySine`: fast approximation for sine(X) for X between -0.5*pi and 2*pi

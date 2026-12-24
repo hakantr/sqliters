@@ -510,18 +510,20 @@ impl Intck {
         let mut z_ret = None;
         let mut n_key_val = None;
         let mut err = None;
-        while self.rc == SQLITE_OK {
-            let (row, e) = Self::step_row(stmt.as_mut());
-            err = e;
-            let Some(r) = row else { break };
-            let text = match r.first() {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(v.to_text_lossy()),
-            };
-            z_ret = self.mprintf("%s", &[Arg::S(text.as_deref())]);
-            n_key_val = Some(r.get(1).map_or(0, |v| v.to_integer_lossy() as i32));
-            if err.is_some() {
-                break;
+        if self.rc == SQLITE_OK {
+            loop {
+                let (row, e) = Self::step_row(stmt.as_mut());
+                err = e;
+                let Some(r) = row else { break };
+                let text = match r.first() {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.to_text_lossy()),
+                };
+                z_ret = self.mprintf("%s", &[Arg::S(text.as_deref())]);
+                n_key_val = Some(r.get(1).map_or(0, |v| v.to_integer_lossy() as i32));
+                if err.is_some() {
+                    break;
+                }
             }
         }
         self.finalize(stmt, err);

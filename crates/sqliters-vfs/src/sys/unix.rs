@@ -423,29 +423,27 @@ pub(crate) fn set_posix_lock(
     if l_start < 0 || l_len < 0 {
         return Err(SqliteError::misuse("negative POSIX lock offset or length"));
     }
-    loop {
-        let mut fl = PosixFlock::new(l_type, SEEK_SET, l_start, l_len);
-        // osFcntl(h, F_SETLK, pLock): an installed override may fail the call
-        let injected = syscall::fails(Sys::Fcntl);
-        // SAFETY: `fl` is a stack-owned, fully initialized, naturally aligned `#[repr(C)]`
-        // `PosixFlock` valid for read/write for the duration of this `fcntl(F_SETLK)` call;
-        // `fd` is an open file descriptor kept alive by the caller; `F_SETLK` is non-blocking
-        // and safe across Rust threads and cross-process C SQLite 3.54.1 advisory locks; on
-        // error no memory ownership changes and `EINTR` is safely retried.
-        let rc = if injected.is_some() { -1 } else { unsafe { fcntl(fd, F_SETLK, &mut fl as *mut PosixFlock) } };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = injected.map_or_else(std::io::Error::last_os_error, std::io::Error::from_raw_os_error);
-        // sqliteErrorFromPosixError() (os_unix.c:1026-1048): EACCES, EAGAIN, ETIMEDOUT, EBUSY,
-        // EINTR and ENOLCK are SQLITE_BUSY, EPERM is SQLITE_PERM, anything else is the I/O
-        // error code of the caller. unixLock() does not retry an EINTR.
-        return Err(match err.raw_os_error() {
-            Some(13 | 11 | 110 | 16 | 4 | 37) => SqliteError::new(ErrorCode::Busy, "database is locked"),
-            Some(1) => SqliteError::new(ErrorCode::Perm, "access permission denied"),
-            _ => SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()),
-        });
+    let mut fl = PosixFlock::new(l_type, SEEK_SET, l_start, l_len);
+    // osFcntl(h, F_SETLK, pLock): an installed override may fail the call
+    let injected = syscall::fails(Sys::Fcntl);
+    // SAFETY: `fl` is a stack-owned, fully initialized, naturally aligned `#[repr(C)]`
+    // `PosixFlock` valid for read/write for the duration of this `fcntl(F_SETLK)` call;
+    // `fd` is an open file descriptor kept alive by the caller; `F_SETLK` is non-blocking
+    // and safe across Rust threads and cross-process C SQLite 3.54.1 advisory locks; on
+    // error no memory ownership changes.
+    let rc = if injected.is_some() { -1 } else { unsafe { fcntl(fd, F_SETLK, &mut fl as *mut PosixFlock) } };
+    if rc == 0 {
+        return Ok(());
     }
+    let err = injected.map_or_else(std::io::Error::last_os_error, std::io::Error::from_raw_os_error);
+    // sqliteErrorFromPosixError() (os_unix.c:1026-1048): EACCES, EAGAIN, ETIMEDOUT, EBUSY,
+    // EINTR and ENOLCK are SQLITE_BUSY, EPERM is SQLITE_PERM, anything else is the I/O
+    // error code of the caller. unixLock() does not retry an EINTR.
+    Err(match err.raw_os_error() {
+        Some(13 | 11 | 110 | 16 | 4 | 37) => SqliteError::new(ErrorCode::Busy, "database is locked"),
+        Some(1) => SqliteError::new(ErrorCode::Perm, "access permission denied"),
+        _ => SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()),
+    })
 }
 
 /// Applies a blocking POSIX advisory byte-range lock (`F_SETLKW`, `os_unix.c:1829`) on `fd`,
@@ -536,24 +534,22 @@ pub(crate) fn get_posix_lock_type(
     if l_start < 0 || l_len <= 0 {
         return Err(SqliteError::misuse("invalid F_GETLK byte range"));
     }
-    loop {
-        let mut fl = PosixFlock::new(F_WRLCK, SEEK_SET, l_start, l_len);
-        // osFcntl(h, F_GETLK, &lock): an installed override may fail the call
-        let injected = syscall::fails(Sys::Fcntl);
-        // SAFETY: `fl` is a stack-owned, fully initialized, naturally aligned `#[repr(C)]`
-        // `PosixFlock` valid for kernel read/write during `fcntl(F_GETLK)`; `fd` is a valid
-        // open file descriptor kept alive by the caller; `F_GETLK` does not mutate file state
-        // or block, is safe concurrently with C SQLite processes, and safely retries `EINTR`.
-        let rc = if injected.is_some() { -1 } else { unsafe { fcntl(fd, F_GETLK, &mut fl as *mut PosixFlock) } };
-        if rc == 0 {
-            return Ok(fl.l_type);
-        }
-        let err = injected.map_or_else(std::io::Error::last_os_error, std::io::Error::from_raw_os_error);
-        // unixCheckReservedLock(): "if( osFcntl(pFile->h, F_GETLK, &lock) ){ rc =
-        // SQLITE_IOERR_CHECKRESERVEDLOCK; storeLastErrno(pFile, errno); }" - no EINTR retry
-        crate::store_last_errno(&err);
-        return Err(SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()));
+    let mut fl = PosixFlock::new(F_WRLCK, SEEK_SET, l_start, l_len);
+    // osFcntl(h, F_GETLK, &lock): an installed override may fail the call
+    let injected = syscall::fails(Sys::Fcntl);
+    // SAFETY: `fl` is a stack-owned, fully initialized, naturally aligned `#[repr(C)]`
+    // `PosixFlock` valid for kernel read/write during `fcntl(F_GETLK)`; `fd` is a valid
+    // open file descriptor kept alive by the caller; `F_GETLK` does not mutate file state
+    // or block and is safe concurrently with C SQLite processes.
+    let rc = if injected.is_some() { -1 } else { unsafe { fcntl(fd, F_GETLK, &mut fl as *mut PosixFlock) } };
+    if rc == 0 {
+        return Ok(fl.l_type);
     }
+    let err = injected.map_or_else(std::io::Error::last_os_error, std::io::Error::from_raw_os_error);
+    // unixCheckReservedLock(): "if( osFcntl(pFile->h, F_GETLK, &lock) ){ rc =
+    // SQLITE_IOERR_CHECKRESERVEDLOCK; storeLastErrno(pFile, errno); }" - no EINTR retry
+    crate::store_last_errno(&err);
+    Err(SqliteError::with_extended(fallback_ioerr, ErrorCode::IoErr.as_str()))
 }
 
 /// Checks whether another process holds a lock on `reserved_byte_offset`.

@@ -1617,6 +1617,8 @@ fn where_loop_output_adjust(p: &mut Parse, w: &mut WhereInfo, wc: WcId, l: &mut 
                 // reasonable truth probability.
                 let op_expr = term.p_expr;
                 l.n_out -= 1;
+                // `TERM_HIGHTRUTH` is 0 when `stat4` is disabled (whereInt.h).
+                #[allow(clippy::bad_bit_mask)]
                 if (term.e_operator & (WO_EQ | WO_IS)) != 0 && (term.wt_flags & TERM_HIGHTRUTH) == 0 {
                     let right = p.e(op_expr).p_right;
                     let k2 = match sqlite3_expr_is_integer(p, right, true, true) {
