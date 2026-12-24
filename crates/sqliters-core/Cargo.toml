@@ -104,6 +104,10 @@ multiplex = ["sqliters-vfs/multiplex", "sqliters-types/multiplex"]
 filestat = ["sqliters-btree/filestat", "sqliters-pager/filestat", "sqliters-vfs/filestat", "sqliters-codegen/filestat", "sqliters-types/filestat"]
 # SQLITE_ENABLE_WALSTAT
 walstat = ["sqliters-btree/walstat", "sqliters-pager/walstat", "sqliters-codegen/walstat", "sqliters-types/walstat"]
+# Code-only feature for SQLITE_ENABLE_RBU (standalone `rbu` binary)
+rbu-code = ["sqliters-vfs/rbu-code"]
+# SQLITE_ENABLE_RBU
+rbu = ["rbu-code", "sqliters-vfs/rbu", "sqliters-types/rbu"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

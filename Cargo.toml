@@ -129,6 +129,10 @@ multiplex = ["sqliters-core/multiplex", "sqliters-vfs/multiplex"]
 filestat = ["sqliters-core/filestat"]
 # SQLITE_ENABLE_WALSTAT (func.c sqlite_walstat() + wal.c sqlite3WalStat, off by default)
 walstat = ["sqliters-core/walstat"]
+# Code-only feature for SQLITE_ENABLE_RBU (standalone `rbu` binary)
+rbu-code = ["sqliters-core/rbu-code"]
+# SQLITE_ENABLE_RBU (ext/rbu/sqlite3rbu.c, off by default)
+rbu = ["rbu-code", "sqliters-core/rbu"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

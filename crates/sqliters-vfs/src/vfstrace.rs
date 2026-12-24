@@ -640,6 +640,16 @@ impl VfsFile for VfsTraceFile {
         self.real.file_control_int(op, arg)
     }
 
+    #[cfg(feature = "rbu-code")]
+    fn file_control_rbu(&self, bridge: &Arc<crate::rbu_vfs::RbuVfsBridge>) -> Result<()> {
+        self.real.file_control_rbu(bridge)
+    }
+
+    #[cfg(feature = "rbu-code")]
+    fn file_control_rbucnt(&self, bridge: &Arc<crate::rbu_vfs::RbuVfsBridge>) -> Result<()> {
+        self.real.file_control_rbucnt(bridge)
+    }
+
     fn size_hint(&self, size: u64) -> Result<()> {
         let res = self.real.size_hint(size);
         self.info.emit(

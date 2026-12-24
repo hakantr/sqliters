@@ -69,6 +69,8 @@ pub use sqliters_core::{
 };
 #[cfg(feature = "ext-series")]
 pub use sqliters_core::GenerateSeriesModule;
+#[cfg(feature = "rbu-code")]
+pub use sqliters_core::rbu;
 pub use sqliters_pager::{
     AutoVacuumMode, DatabaseHeader, JournalMode, LockingMode, WalCheckpointMode,
     WalCheckpointResult,

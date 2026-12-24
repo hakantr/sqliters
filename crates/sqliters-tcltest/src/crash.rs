@@ -592,6 +592,16 @@ impl VfsFile for CrashFile {
         self.real(|f| Ok(f.file_control_int(op, arg))).ok().flatten()
     }
 
+    #[cfg(feature = "rbu")]
+    fn file_control_rbu(&self, bridge: &Arc<sqliters_vfs::rbu_vfs::RbuVfsBridge>) -> Result<()> {
+        self.real(|f| f.file_control_rbu(bridge))
+    }
+
+    #[cfg(feature = "rbu")]
+    fn file_control_rbucnt(&self, bridge: &Arc<sqliters_vfs::rbu_vfs::RbuVfsBridge>) -> Result<()> {
+        self.real(|f| f.file_control_rbucnt(bridge))
+    }
+
     fn pragma_file_control(&self, name: &str, value: Option<&str>) -> Result<Option<String>> {
         self.real(|f| f.pragma_file_control(name, value))
     }
@@ -822,6 +832,16 @@ impl VfsFile for WriteCrashFile {
 
     fn file_control_int(&self, op: i32, arg: &mut i32) -> Option<Result<()>> {
         self.real.file_control_int(op, arg)
+    }
+
+    #[cfg(feature = "rbu")]
+    fn file_control_rbu(&self, bridge: &Arc<sqliters_vfs::rbu_vfs::RbuVfsBridge>) -> Result<()> {
+        self.real.file_control_rbu(bridge)
+    }
+
+    #[cfg(feature = "rbu")]
+    fn file_control_rbucnt(&self, bridge: &Arc<sqliters_vfs::rbu_vfs::RbuVfsBridge>) -> Result<()> {
+        self.real.file_control_rbucnt(bridge)
     }
 
     fn pragma_file_control(&self, name: &str, value: Option<&str>) -> Result<Option<String>> {

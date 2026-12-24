@@ -346,6 +346,16 @@ impl VfsFile for AppendFile {
         self.sub().file_control_int(op, arg)
     }
 
+    #[cfg(feature = "rbu-code")]
+    fn file_control_rbu(&self, bridge: &Arc<crate::rbu_vfs::RbuVfsBridge>) -> Result<()> {
+        self.sub().file_control_rbu(bridge)
+    }
+
+    #[cfg(feature = "rbu-code")]
+    fn file_control_rbucnt(&self, bridge: &Arc<crate::rbu_vfs::RbuVfsBridge>) -> Result<()> {
+        self.sub().file_control_rbucnt(bridge)
+    }
+
     /// `apndFileControl` SQLITE_FCNTL_SIZE_HINT: the hint is relative to the start of the file
     fn size_hint(&self, size: u64) -> Result<()> {
         self.sub().size_hint(size + self.pg_one as u64)

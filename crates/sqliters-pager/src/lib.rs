@@ -6516,12 +6516,13 @@ impl Pager {
 
             if needs_db_flush && self.page_count > 0 {
                 let p1_already_dirty = self.cache.is_dirty(1);
-                // A persistent WAL may remain attached after the SQL mode
-                // changes to rollback. pagerWalFrames preserves the page-one
-                // rollback format and writes only the dirty pages.
-                let retained_rollback_header = self.journal_mode != JournalMode::Wal
-                    && self.header.write_version == 1
-                    && self.header.read_version == 1;
+                // A WAL may be attached to a rollback-format database (e.g. a
+                // persistent WAL after switching back to rollback mode, or RBU's
+                // *-oal/*-wal files). Per pager.c/btree.c:11725, pagerWalFrames
+                // never upgrades page-1 bytes 18-19 from (1, 1) to (2, 2); only
+                // sqlite3BtreeSetVersion (PRAGMA journal_mode=wal) or newDatabase does.
+                let retained_rollback_header =
+                    self.header.write_version == 1 && self.header.read_version == 1;
                 let needs_wal_header = !retained_rollback_header
                     && (self.header.write_version != 2 || self.header.read_version != 2);
                 // Ticket 2d1a5c67dfc2 requires a commit frame when every dirty

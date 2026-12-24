@@ -1996,7 +1996,15 @@ impl<'scope> TclInterp<'scope> {
             }
             "catch" => self.cmd_catch(args),
             "eval" => {
-                let joined = args.join(" ");
+                let joined = if args.len() == 1 {
+                    args[0].clone()
+                } else {
+                    args.iter()
+                        .map(|s| s.trim_matches([' ', '\t', '\r', '\n', '\x0b', '\x0c']))
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
                 self.eval(&joined)
             }
             "uplevel" => self.cmd_uplevel(args),

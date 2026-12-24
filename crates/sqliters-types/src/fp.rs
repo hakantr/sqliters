@@ -257,12 +257,17 @@ pub fn fp_decode(mut r: f64, mut i_round: i32, mx_round: i32) -> FpDecode {
         v = (v << 11) | (1u64 << 63);
         e -= 1086;
     }
-    // (trunk bcbbcee) with a low rounding precision, a couple of extra digits are converted
-    // before the rounding: "(iRound<=0||iRound>=16)?18:iRound+3"
-    let want = if i_round <= 0 || i_round >= 16 {
+    // (trunk 9c488af, sqlite/src/util.c:1464-1479): request 18 digits only when more than 16
+    // digits might be kept (`!` flag), otherwise ask for at most 17 to avoid double rounding.
+    let n_req = i_round.min(mx_round);
+    let want = if n_req <= 0 {
+        if mx_round > 16 { 18 } else { 17 }
+    } else if n_req > 16 {
         18
+    } else if n_req >= 14 {
+        17
     } else {
-        i_round + 3
+        n_req + 3
     };
     let (mut v10, exp) = fp2_convert10(v, e, want);
 

@@ -1128,8 +1128,10 @@ fn convert_to_without_rowid_table(p: &mut Parse, tab: TableId) {
         let imposter = p.init_imposter;
         let x = p.idxm(pk);
         x.is_covering = true;
-        // "if( !db->init.imposterTable ) pPk->uniqNotNull = 1;"
-        x.uniq_not_null = !imposter;
+        // "if( !db->init.imposterTable ) pPk->uniqNotNull = 1;" (build.c:2585)
+        if !imposter {
+            x.uniq_not_null = true;
+        }
         x.n_column = x.n_key_col;
         n_pk = x.n_key_col as usize;
         // Bypass the creation of the PRIMARY KEY btree and the sqlite_schema table entry

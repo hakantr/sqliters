@@ -756,6 +756,11 @@ impl WalShm {
         self.exclusive_skip.store(on, Ordering::Release);
     }
 
+    #[cfg(feature = "rbu-code")]
+    pub(crate) fn raw_backend_pair(&self) -> (u64, Arc<dyn ShmBackend>) {
+        (self.conn_id, Arc::clone(&self.raw_backend))
+    }
+
     /// Keep this session open while comparing and probing its Unix backing.
     #[cfg(unix)]
     pub(crate) fn with_unix_backing<T>(

@@ -224,6 +224,7 @@ pub mod extended {
 
     pub const SQLITE_NOTICE_RECOVER_WAL: i32 = (ErrorCode::Notice as i32) | (1 << 8);
     pub const SQLITE_NOTICE_RECOVER_ROLLBACK: i32 = (ErrorCode::Notice as i32) | (2 << 8);
+    pub const SQLITE_NOTICE_RBU: i32 = (ErrorCode::Notice as i32) | (3 << 8);
 }
 
 /// Transaction/statement rollback behavior attached to a constraint error (`OE_Abort`, `OE_Fail`, `OE_Rollback`).

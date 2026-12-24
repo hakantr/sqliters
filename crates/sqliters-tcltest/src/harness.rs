@@ -95,7 +95,7 @@ impl Drop for TempTestDir {
 pub struct DbId(u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HostCmdTarget {
+pub(crate) enum HostCmdTarget {
     Builtin(&'static str),
     Db(DbId),
     Backup(u64),
@@ -115,6 +115,9 @@ enum HostCmdTarget {
     Rebaser(u64),
     /// A changegroup object command (`sqlite3changegroup CMD`, test_session.c).
     Changegroup(u64),
+    /// An RBU handle object command (`sqlite3rbu CMD ...`, ext/rbu/test_rbu.c).
+    #[cfg(feature = "rbu")]
+    Rbu(u64),
 }
 
 #[derive(Default, Clone)]
@@ -633,6 +636,16 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3changeset_apply_replace_all", "session_cmd"),
     ("sqlite3_recover_init", "sqlite3_recover_init"),
     ("sqlite3_recover_init_sql", "sqlite3_recover_init_sql"),
+    #[cfg(feature = "rbu")]
+    ("sqlite3rbu", "rbu_cmd"),
+    #[cfg(feature = "rbu")]
+    ("sqlite3rbu_vacuum", "rbu_cmd"),
+    #[cfg(feature = "rbu")]
+    ("sqlite3rbu_create_vfs", "rbu_cmd"),
+    #[cfg(feature = "rbu")]
+    ("sqlite3rbu_destroy_vfs", "rbu_cmd"),
+    #[cfg(feature = "rbu")]
+    ("sqlite3rbu_internal_test", "rbu_cmd"),
     ("sqlite3_dbdata_init", "sqlite3_dbdata_init"),
     ("create_null_module", "create_null_module"),
     ("sqlite3_auto_extension_sqr", "sqlite3_auto_extension_sqr"),
@@ -851,7 +864,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("prefer_proxy_locking", false),
     ("preupdate", true),
     ("progress", true),
-    ("rbu", false),
+    ("rbu", cfg!(feature = "rbu")),
     ("reindex", true),
     ("rowid32", false),
     ("rtree", true),
@@ -1516,6 +1529,41 @@ impl VfsFile for HarnessVfsFile {
         self.inner.notify_sync(super_journal)
     }
 
+    #[cfg(feature = "rbu")]
+    fn file_control_rbu(
+        &self,
+        bridge: &Arc<sqliters_vfs::rbu_vfs::RbuVfsBridge>,
+    ) -> sqliters_types::Result<()> {
+        self.inner.file_control_rbu(bridge)
+    }
+
+    #[cfg(feature = "rbu")]
+    fn file_control_rbucnt(
+        &self,
+        bridge: &Arc<sqliters_vfs::rbu_vfs::RbuVfsBridge>,
+    ) -> sqliters_types::Result<()> {
+        self.inner.file_control_rbucnt(bridge)
+    }
+
+    #[cfg(feature = "rbu")]
+    fn file_control_zipvfs(&self) -> sqliters_types::Result<()> {
+        if let Some(script) = &self.script {
+            let name = self
+                .pragma_path
+                .as_deref()
+                .map(Path::to_string_lossy)
+                .unwrap_or_default();
+            if TestVfsEvent::FileControl
+                .call(script, &[&name, "ZIPVFS"])?
+                .as_deref()
+                == Some("SQLITE_OMIT")
+            {
+                return Ok(());
+            }
+        }
+        self.inner.file_control_zipvfs()
+    }
+
     fn notify_commit_phase_two(&self) -> sqliters_types::Result<()> {
         // test_vfs.c:558 (e43167d): SQLITE_FCNTL_COMMIT_PHASETWO -> "COMMIT_PHASETWO"
         if let Some(script) = &self.script {
@@ -1950,7 +1998,7 @@ impl Default for SharedDbPtrs {
 pub struct SqliteTestHost {
     /// The script `sqlite3_test_control_fault_install` installed (`faultSimScript`).
     fault_sim_script: Option<String>,
-    cmd_table: HashMap<String, HostCmdTarget>,
+    pub(crate) cmd_table: HashMap<String, HostCmdTarget>,
     dbs: HashMap<DbId, DbSlot>,
     ptr_to_db: HashMap<String, DbId>,
     shared_ptrs: Arc<std::sync::Mutex<SharedDbPtrs>>,
@@ -2681,6 +2729,16 @@ impl SqliteTestHost {
         ptr_token
     }
 
+    #[cfg(feature = "rbu")]
+    pub(crate) fn unregister_arc_db(&mut self, ptr_token: &str) {
+        if let Some(db_id) = self.ptr_to_db.remove(ptr_token) {
+            self.dbs.remove(&db_id);
+        }
+        let mut sp = self.shared_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+        sp.ptrs.remove(ptr_token);
+        sp.mutexes.remove(ptr_token);
+    }
+
     pub(crate) fn register_raw_stmt(&mut self, stmt: Statement) -> String {
         let col_names = stmt.column_names().to_vec();
         let id = self.alloc_stmt_id();
@@ -2984,6 +3042,8 @@ pub(crate) fn rename_or_delete_host_cmd(
             HostCmdTarget::SessionIter(id) => crate::session_cmds::destroy_iter(id),
             HostCmdTarget::Changegroup(id) => crate::session_cmds::destroy_changegroup(id),
             HostCmdTarget::Rebaser(id) => crate::session_cmds::destroy_rebaser(id),
+            #[cfg(feature = "rbu")]
+            HostCmdTarget::Rbu(id) => crate::rbu_cmds::destroy_rbu(host, id),
             HostCmdTarget::Builtin(_) => {}
         }
     } else {
@@ -3002,6 +3062,8 @@ fn invoke_backup_delete_hook(host: &SharedHost, backup_id: u64) {
 }
 
 pub fn close_all_host_connections(host: &SharedHost) {
+    #[cfg(feature = "rbu")]
+    crate::rbu_cmds::close_all_rbu(host);
     let backup_ids: Vec<u64> = host.borrow().backups.keys().copied().collect();
     for bid in backup_ids {
         invoke_backup_delete_hook(host, bid);
@@ -3739,6 +3801,8 @@ pub fn invoke_host_cmd(
         HostCmdTarget::SessionIter(id) => Some(crate::session_cmds::iter_method(host, interp, cmd, id, args)),
         HostCmdTarget::Rebaser(id) => Some(crate::session_cmds::rebaser_method(host, interp, cmd, id, args)),
         HostCmdTarget::Changegroup(id) => Some(crate::session_cmds::changegroup_method(host, interp, cmd, id, args)),
+        #[cfg(feature = "rbu")]
+        HostCmdTarget::Rbu(id) => Some(crate::rbu_cmds::rbu_method(host, interp, cmd, id, args)),
         HostCmdTarget::Superlock(id) => {
             // superunlock_cmd: no arguments; the command deletes itself
             if !args.is_empty() {
@@ -4293,6 +4357,8 @@ fn dispatch_host_builtin(
         "sqlite3_intck" => cmd_sqlite3_intck(host, args),
         "sqlite3_expert_new" => cmd_sqlite3_expert_new(host, interp, args),
         "session_cmd" => crate::session_cmds::dispatch_builtin(host, interp, invoked_name, args),
+        #[cfg(feature = "rbu")]
+        "rbu_cmd" => crate::rbu_cmds::dispatch_builtin(host, interp, invoked_name, args),
         "sqlite3_recover_init" | "sqlite3_recover_init_sql" => cmd_sqlite3_recover_init(host, invoked_name, args),
         "sqlite3_dbdata_init" => cmd_sqlite3_dbdata_init(host, invoked_name, args),
         "create_null_module" => {
@@ -9358,7 +9424,7 @@ fn cmd_file_control_persist_wal(
     }
 }
 
-fn resolve_file_uri_in_cwd(raw_uri: &str, cwd: &Path) -> String {
+pub(crate) fn resolve_file_uri_in_cwd(raw_uri: &str, cwd: &Path) -> String {
     let rest = &raw_uri["file:".len()..];
     let q_idx = rest.find(['?', '#']).unwrap_or(rest.len());
     let path_part = &rest[..q_idx];
@@ -17872,6 +17938,8 @@ pub fn link_config_vars(interp: &mut TclInterp) {
         ("SQLITE_MAX_WORKER_THREADS", "8"),
         ("SQLITE_MAX_SCHEMA", "10000000"),
         ("SQLITE_MAX_TRIGGER_STEPS", "65000"),
+        ("SQLITE_DEFAULT_CTES", "50000"),
+        ("SQLITE_MAX_CTES", "1000000"),
         ("SQLITE_MAX_RECURSION", "1000"),
         ("SQLITE_MAX_ATTACHED", "10"),
         ("SQLITE_MAX_PAGE_SIZE", "65536"),

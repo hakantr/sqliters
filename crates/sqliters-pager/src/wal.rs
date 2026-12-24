@@ -3443,24 +3443,23 @@ impl Wal {
         {
             let database_close = matches!(purpose, WalClosePurpose::Database { .. });
             let prev_lock = db_file.lock_level();
-            let got_exclusive = if prev_lock >= sqliters_vfs::LockLevel::Exclusive {
+            // Always invoke `db_file.lock(Exclusive)` (`wal.c:2580`: `sqlite3OsLock(pDbFd, SQLITE_LOCK_EXCLUSIVE)`):
+            // a VFS shim such as RBU (`rbuVfsLock`) may intentionally reject `EXCLUSIVE` during
+            // `sqlite3_close()` even when an underlying exclusive lock is held (`rbuexlock.test`).
+            let lock_res = if prev_lock == sqliters_vfs::LockLevel::NoLock {
+                db_file
+                    .lock(sqliters_vfs::LockLevel::Shared)
+                    .and_then(|()| db_file.lock(sqliters_vfs::LockLevel::Exclusive))
+            } else {
+                db_file.lock(sqliters_vfs::LockLevel::Exclusive)
+            };
+            let got_exclusive = if lock_res.is_ok() {
                 true
             } else {
-                let lock_res = if prev_lock == sqliters_vfs::LockLevel::NoLock {
-                    db_file
-                        .lock(sqliters_vfs::LockLevel::Shared)
-                        .and_then(|()| db_file.lock(sqliters_vfs::LockLevel::Exclusive))
-                } else {
-                    db_file.lock(sqliters_vfs::LockLevel::Exclusive)
-                };
-                if lock_res.is_ok() {
-                    true
-                } else {
-                    if !database_close {
-                        let _ = db_file.unlock(prev_lock);
-                    }
-                    false
+                if !database_close {
+                    let _ = db_file.unlock(prev_lock);
                 }
+                false
             };
 
             if got_exclusive {
