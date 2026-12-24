@@ -246,9 +246,9 @@ pub fn where_trace() -> u32 {
     WHERE_TRACE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-// SQLITE_ENABLE_STMTVTAB (ext/misc/stmt.c, main.c:58): enabled in testfixture builds.
+// SQLITE_ENABLE_STMTVTAB (ext/misc/stmt.c, main.c:58): enabled by `stmtvtab` feature or testfixture.
 static STMTVTAB_OPTION: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+    std::sync::atomic::AtomicBool::new(cfg!(feature = "stmtvtab"));
 
 /// Sets `SQLITE_ENABLE_STMTVTAB` (`ext/misc/stmt.c`).
 pub fn set_stmtvtab_option(on: bool) {
@@ -587,6 +587,7 @@ pub fn compile_options() -> Vec<&'static str> {
         ("ENABLE_CORRUPT_PGNO", cfg!(feature = "corrupt-pgno")),
         ("ENABLE_COSTMULT", cfg!(feature = "costmult")),
         ("ENABLE_CURSOR_HINTS", cfg!(feature = "cursor-hints")),
+        ("ENABLE_EXPENSIVE_ASSERT", cfg!(feature = "expensive-assert")),
         ("ENABLE_HIDDEN_COLUMNS", cfg!(feature = "hidden-columns")),
         ("ENABLE_IOTRACE", cfg!(feature = "iotrace")),
         ("ENABLE_MEMORY_MANAGEMENT", cfg!(feature = "memory-management")),
@@ -597,6 +598,7 @@ pub fn compile_options() -> Vec<&'static str> {
         ("ENABLE_OFFSET_SQL_FUNC", cfg!(feature = "offset-sql-func")),
         ("ENABLE_ORDERED_SET_AGGREGATES", cfg!(feature = "ordered-set-aggregates")),
         ("ENABLE_OVERSIZE_CELL_CHECK", cfg!(feature = "oversize-cell-check")),
+        ("ENABLE_PERCENTILE", cfg!(feature = "percentile")),
         ("ENABLE_QPSG", cfg!(feature = "qpsg")),
         ("ENABLE_SANDBOX_FUNCTION", cfg!(feature = "sandbox-function")),
         ("ENABLE_SETLK_TIMEOUT", cfg!(feature = "setlk-timeout")),

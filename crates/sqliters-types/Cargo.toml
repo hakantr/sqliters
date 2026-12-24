@@ -246,6 +246,20 @@ sqllog = []
 api-armor = []
 # SQLITE_ENABLE_SETLK_TIMEOUT=1 (blocking advisory lock timeouts, off by default)
 setlk-timeout = []
+# SQLITE_ENABLE_PERCENTILE (func.c median/percentile/percentile_cont/percentile_disc, off by default)
+percentile = []
+# SQLITE_ENABLE_STMTVTAB (ext/misc/stmt.c sqlite_stmt virtual table, off by default)
+stmtvtab = []
+# SQLITE_ENABLE_EXPENSIVE_ASSERT (wal.c/pcache.c extra invariant assertions, off by default)
+expensive-assert = []
+# SQLITE_ENABLE_INTERNAL_FUNCTIONS (main.c default SQLITE_InternalFunc, off by default)
+internal-functions = []
+# SQLITE_ENABLE_MODULE_COMMENTS (vdbe.h VdbeModuleComment, off by default)
+module-comments = []
+# SQLITE_ENABLE_MULTITHREADED_CHECKS (sqliteInt.h thread-safety checks, off by default)
+multithreaded-checks = []
+# SQLITE_ENABLE_ORDEREDSETFUNC (test_config.c compat alias for ordered-set-aggregates, off by default)
+orderedsetfunc = ["ordered-set-aggregates"]
 
 [lints]
 workspace = true

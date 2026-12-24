@@ -306,6 +306,20 @@ sqllog = ["sqliters-core/sqllog", "sqliters-types/sqllog"]
 api-armor = ["sqliters-core/api-armor", "sqliters-types/api-armor"]
 # SQLITE_ENABLE_SETLK_TIMEOUT=1 (blocking advisory lock timeouts, off by default)
 setlk-timeout = ["sqliters-core/setlk-timeout"]
+# SQLITE_ENABLE_PERCENTILE (median/percentile/percentile_cont/percentile_disc, off by default)
+percentile = ["sqliters-core/percentile"]
+# SQLITE_ENABLE_STMTVTAB (sqlite_stmt virtual table, off by default)
+stmtvtab = ["sqliters-core/stmtvtab"]
+# SQLITE_ENABLE_EXPENSIVE_ASSERT (wal/pcache extra invariant assertions, off by default)
+expensive-assert = ["sqliters-core/expensive-assert"]
+# SQLITE_ENABLE_INTERNAL_FUNCTIONS (default SQLITE_InternalFunc on open, off by default)
+internal-functions = ["sqliters-core/internal-functions"]
+# SQLITE_ENABLE_MODULE_COMMENTS (VdbeModuleComment annotations, off by default)
+module-comments = ["sqliters-core/module-comments"]
+# SQLITE_ENABLE_MULTITHREADED_CHECKS (thread-safety checks, off by default)
+multithreaded-checks = ["sqliters-core/multithreaded-checks"]
+# SQLITE_ENABLE_ORDEREDSETFUNC (compat alias for ordered-set-aggregates, off by default)
+orderedsetfunc = ["ordered-set-aggregates", "sqliters-core/orderedsetfunc"]
 
 [dependencies]
 sqliters-types = { path = "crates/sqliters-types", default-features = false }

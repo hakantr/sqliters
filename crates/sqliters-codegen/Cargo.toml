@@ -117,6 +117,10 @@ walstat = ["sqliters-types/walstat"]
 debug = ["sqliters-types/debug"]
 treetrace = ["sqliters-types/treetrace"]
 wheretrace = ["sqliters-types/wheretrace"]
+# SQLITE_ENABLE_MODULE_COMMENTS (vdbe.h VdbeModuleComment, off by default)
+module-comments = ["sqliters-types/module-comments"]
+# SQLITE_ENABLE_ORDEREDSETFUNC (compat alias for ordered-set-aggregates, off by default)
+orderedsetfunc = ["ordered-set-aggregates", "sqliters-types/orderedsetfunc"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types", default-features = false }

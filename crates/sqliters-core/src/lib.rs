@@ -5576,7 +5576,7 @@ impl Connection {
         db_set.slots_mut()[0].opened_with_uri = open_options.uri;
 
         let fts5_aux = db_set.vtab_registry().fts5_aux_registry();
-        let mut functions = FunctionRegistry::default();
+        let mut functions = FunctionRegistry::new();
         let fts3_tokenizers = db_set.vtab_registry().fts3_tokenizer_registry();
         register_builtin_extension_functions(&mut functions, fts5_aux, fts3_tokenizers);
         functions.mark_builtin_init_complete();
@@ -5650,8 +5650,15 @@ impl Connection {
 
         let recursion = Arc::clone(&inner.db_set.recursion);
         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-        #[cfg(feature = "unlock-notify")]
+        #[cfg(any(feature = "unlock-notify", feature = "percentile"))]
         let mut inner = inner;
+        #[cfg(feature = "percentile")]
+        {
+            // func.c:2772, 3607 (`SQLITE_ENABLE_PERCENTILE`): register median/percentile/
+            // percentile_cont/percentile_disc as built-in aggregates on new connections.
+            percentile::register(&mut inner.functions);
+            inner.functions.mark_builtin_init_complete();
+        }
         #[cfg(feature = "unlock-notify")]
         inner.db_set.set_owner_conn_id(conn_id);
         let shared = Arc::new_cyclic(|weak_self| ConnectionShared {

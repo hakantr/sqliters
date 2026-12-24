@@ -723,6 +723,18 @@ pub fn sqlite3_vdbe_comment(p: &mut Parse, msg: impl FnOnce() -> String) {
     }
 }
 
+/// `VdbeModuleComment(X)` (`vdbe.h:351`, `SQLITE_ENABLE_MODULE_COMMENTS` under
+/// `SQLITE_ENABLE_EXPLAIN_COMMENTS`): emits a no-op comment identifying the generating module.
+#[inline]
+pub fn sqlite3_vdbe_module_comment(p: &mut Parse, msg: impl FnOnce() -> String) {
+    #[cfg(feature = "module-comments")]
+    if sqliters_types::explain_comments_enabled() {
+        p.v.noop_comment(msg());
+    }
+    #[cfg(not(feature = "module-comments"))]
+    let _ = (p, msg);
+}
+
 /// `sqlite3VdbeReleaseRegisters(pParse, iFirst, N, mask, bUndefine)` (vdbeaux.c:1532,
 /// `#ifdef SQLITE_DEBUG`): generate an OP_ReleaseReg opcode to indicate that a range of
 /// registers, except any identified by mask, are no longer in use.

@@ -19,6 +19,7 @@ filestat = ["sqliters-vfs/filestat", "sqliters-types/filestat"]
 walstat = ["sqliters-types/walstat"]
 iotrace = ["sqliters-types/iotrace"]
 setlk-timeout = ["sqliters-vfs/setlk-timeout", "sqliters-types/setlk-timeout"]
+expensive-assert = ["sqliters-types/expensive-assert"]
 
 [lints]
 workspace = true
