@@ -6,6 +6,7 @@
 use sqliters_types::membudget::{self, Kind, MemGuard};
 
 /// IEEE 802.3 CRC-32 (`0xEDB88320`), matching zlib's `crc32(init, data, len)`.
+#[optimize(speed)]
 pub(crate) fn crc32(init: u32, data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut t = [0u32; 256];
@@ -732,6 +733,31 @@ fn rle_code_lengths(lens: &[u8]) -> Vec<(u8, u8, u8)> {
     out
 }
 
+/// Safe 8-byte SWAR match-length scan for LZ77 (`u64::from_le_bytes` XOR + trailing zeros).
+#[optimize(speed)]
+#[inline]
+fn lz77_match_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let (ac, ar) = a[..n].as_chunks::<8>();
+    let (bc, br) = b[..n].as_chunks::<8>();
+    let mut matched = 0usize;
+    for (ca, cb) in ac.iter().zip(bc.iter()) {
+        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
+        if diff != 0 {
+            return matched + (diff.trailing_zeros() / 8) as usize;
+        }
+        matched += 8;
+    }
+    for (&ba, &bb) in ar.iter().zip(br.iter()) {
+        if ba != bb {
+            break;
+        }
+        matched += 1;
+    }
+    matched
+}
+
+#[optimize(speed)]
 fn lz77_tokenize(input: &[u8]) -> Result<Vec<Token>, DeflateError> {
     const HASH_BITS: usize = 15;
     const HASH_SIZE: usize = 1 << HASH_BITS;
@@ -753,10 +779,7 @@ fn lz77_tokenize(input: &[u8]) -> Result<Vec<Token>, DeflateError> {
             if max_len >= 3 {
                 for c in (0..pos).rev() {
                     if input[c] == input[pos] && input[c + best_len] == input[pos + best_len] {
-                        let mut l = 0usize;
-                        while l < max_len && input[c + l] == input[pos + l] {
-                            l += 1;
-                        }
+                        let l = lz77_match_len(&input[c..c + max_len], &input[pos..pos + max_len]);
                         if l > best_len {
                             best_len = l;
                             best_dist = pos - c;
@@ -812,10 +835,7 @@ fn lz77_tokenize(input: &[u8]) -> Result<Vec<Token>, DeflateError> {
                 break;
             }
             if input[c + best_len] == input[pos + best_len] && input[c] == input[pos] {
-                let mut l = 0usize;
-                while l < max_len && input[c + l] == input[pos + l] {
-                    l += 1;
-                }
+                let l = lz77_match_len(&input[c..c + max_len], &input[pos..pos + max_len]);
                 if l > best_len {
                     best_len = l;
                     best_dist = dist;
@@ -1061,13 +1081,37 @@ pub(crate) fn raw_deflate(input: &[u8]) -> Result<Vec<u8>, DeflateError> {
 // ============================================================================
 
 /// Computes the RFC 1950 Adler-32 checksum (`MOD_ADLER = 65521`).
+///
+/// Uses 4096-byte outer chunks (`<= 256` 16-byte SIMD blocks) with 16-lane `s`/`p`
+/// accumulators so `b` stays below `2.44e9 < u32::MAX` without intermediate modulo.
+#[optimize(speed)]
 pub(crate) fn adler32(data: &[u8]) -> u32 {
     const MOD_ADLER: u32 = 65_521;
     let mut a: u32 = 1;
     let mut b: u32 = 0;
-    // 5552 is the largest chunk size that guarantees `b` cannot overflow u32 before modulo.
-    for chunk in data.chunks(5552) {
-        for &byte in chunk {
+    for chunk in data.chunks(4096) {
+        let (blocks, rem) = chunk.as_chunks::<16>();
+        if !blocks.is_empty() {
+            let mut s = [0u32; 16];
+            let mut p = [0u32; 16];
+            for blk in blocks {
+                for i in 0..16 {
+                    s[i] += u32::from(blk[i]);
+                    p[i] += s[i];
+                }
+            }
+            let mut sum_s = 0u32;
+            let mut sum_p = 0u32;
+            let mut sum_is = 0u32;
+            for i in 0..16 {
+                sum_s += s[i];
+                sum_p += p[i];
+                sum_is += (i as u32) * s[i];
+            }
+            b += (16 * blocks.len() as u32) * a + 16 * sum_p - sum_is;
+            a += sum_s;
+        }
+        for &byte in rem {
             a += u32::from(byte);
             b += a;
         }
@@ -1181,18 +1225,34 @@ mod tests {
 
     #[test]
     fn adler32_known_vectors() {
+        fn adler32_scalar_ref(data: &[u8]) -> u32 {
+            const MOD_ADLER: u32 = 65_521;
+            let mut a = 1u32;
+            let mut b = 0u32;
+            for &byte in data {
+                a = (a + u32::from(byte)) % MOD_ADLER;
+                b = (b + a) % MOD_ADLER;
+            }
+            (b << 16) | a
+        }
+
         assert_eq!(adler32(b""), 0x0000_0001);
         assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
         assert_eq!(adler32(b"123456789"), 0x091E_01DE);
-        // Exercise multi-chunk (>5552 bytes) reduction path.
-        let big = vec![b'A'; 12_000];
-        let mut a = 1u32;
-        let mut b = 0u32;
-        for &byte in &big {
-            a = (a + u32::from(byte)) % 65_521;
-            b = (b + a) % 65_521;
+
+        // Compare 16-lane SIMD Adler-32 against scalar reference across boundary lengths.
+        let mut sizes: Vec<usize> = vec![0];
+        sizes.extend(1..=33);
+        sizes.extend([4095, 4096, 4097, 4098, 5552, 12_000, 65_536, 200_000]);
+        for &len in &sizes {
+            let buf: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8)
+                .collect();
+            assert_eq!(adler32(&buf), adler32_scalar_ref(&buf), "len={len}");
         }
-        assert_eq!(adler32(&big), (b << 16) | a);
+        // Worst-case all-0xFF overflow stress test.
+        let all_ff = vec![0xFFu8; 100_000];
+        assert_eq!(adler32(&all_ff), adler32_scalar_ref(&all_ff));
     }
 
     #[test]

@@ -124,6 +124,65 @@ const fn make_json_is_ok() -> [bool; 256] {
 }
 static JSON_IS_OK: [bool; 256] = make_json_is_ok();
 
+/// Returns the length of the leading prefix of `z` whose bytes all satisfy `JSON_IS_OK`
+/// (i.e. `b >= 0x20 && b != b'"' && b != b'\'' && b != b'\\'`), using a 16-byte branchless
+/// SIMD-vectorizable scan.
+#[optimize(speed)]
+#[inline]
+pub fn json_ok_run_len(z: &[u8]) -> usize {
+    let (chunks, rem) = z.as_chunks::<16>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let mut bad_mask = 0u16;
+        for (i, &b) in chunk.iter().enumerate() {
+            let is_bad = u16::from(b < 0x20)
+                | u16::from(b == b'"')
+                | u16::from(b == b'\'')
+                | u16::from(b == b'\\');
+            bad_mask |= is_bad << i;
+        }
+        if bad_mask != 0 {
+            return offset + bad_mask.trailing_zeros() as usize;
+        }
+        offset += 16;
+    }
+    for &b in rem {
+        if !JSON_IS_OK[b as usize] {
+            break;
+        }
+        offset += 1;
+    }
+    offset
+}
+
+/// Returns the length of the leading prefix of `z` whose bytes all satisfy
+/// `JSON_IS_OK[b] || b == b'\''` (i.e. `b >= 0x20 && b != b'"' && b != b'\\'`), using a
+/// 16-byte branchless SIMD-vectorizable scan.
+#[optimize(speed)]
+#[inline]
+pub fn json_ok_or_squote_run_len(z: &[u8]) -> usize {
+    let (chunks, rem) = z.as_chunks::<16>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let mut bad_mask = 0u16;
+        for (i, &b) in chunk.iter().enumerate() {
+            let is_bad = u16::from(b < 0x20) | u16::from(b == b'"') | u16::from(b == b'\\');
+            bad_mask |= is_bad << i;
+        }
+        if bad_mask != 0 {
+            return offset + bad_mask.trailing_zeros() as usize;
+        }
+        offset += 16;
+    }
+    for &b in rem {
+        if !JSON_IS_OK[b as usize] && b != b'\'' {
+            break;
+        }
+        offset += 1;
+    }
+    offset
+}
+
 /// `jsonIsspace()`: tab, newline, carriage return and space.
 #[inline]
 pub(crate) const fn json_isspace(c: u8) -> bool {
@@ -778,6 +837,7 @@ impl JsonString {
 
     /// `jsonAppendString()` (`json.c:757`): append `z` in double-quotes, escaping `"`, `\` and
     /// the control characters.
+    #[optimize(speed)]
     pub fn append_string(&mut self, z: &[u8]) {
         if self.dead {
             return;
@@ -787,12 +847,9 @@ impl JsonString {
             return;
         }
         self.buf.push(b'"');
-        let mut k = 0usize;
         let mut z = z;
         loop {
-            while k < z.len() && JSON_IS_OK[z[k] as usize] {
-                k += 1;
-            }
+            let k = json_ok_run_len(z);
             if k >= z.len() {
                 self.buf.extend_from_slice(z);
                 break;
@@ -800,7 +857,6 @@ impl JsonString {
             if k > 0 {
                 self.buf.extend_from_slice(&z[..k]);
                 z = &z[k..];
-                k = 0;
             }
             let c = z[0];
             let rest = z.len() as u64;
@@ -1591,13 +1647,10 @@ impl JsonParse<'_> {
                 0
             }
             JSONB_TEXT => {
-                let mut j = i + n;
-                let k = j + sz;
-                while j < k {
-                    if !JSON_IS_OK[z(j) as usize] && z(j) != b'\'' {
-                        return j + 1;
-                    }
-                    j += 1;
+                let payload = self.slice(i + n, sz);
+                let ok = json_ok_or_squote_run_len(payload);
+                if ok < payload.len() {
+                    return i + n + ok as u32 + 1;
                 }
                 0
             }
@@ -1605,6 +1658,11 @@ impl JsonParse<'_> {
                 let mut j = i + n;
                 let k = j + sz;
                 while j < k {
+                    let ok = json_ok_or_squote_run_len(self.slice(j, k - j)) as u32;
+                    j += ok;
+                    if j >= k {
+                        break;
+                    }
                     if !JSON_IS_OK[z(j) as usize] && z(j) != b'\'' {
                         if z(j) == b'"' {
                             if x == JSONB_TEXTJ {
@@ -1951,15 +2009,8 @@ impl JsonParse<'_> {
                     let c_delim = zc(i);
                     let mut j = i + 1;
                     loop {
-                        if JSON_IS_OK[zc(j) as usize] {
-                            if !JSON_IS_OK[zc(j + 1) as usize] {
-                                j += 1;
-                            } else if !JSON_IS_OK[zc(j + 2) as usize] {
-                                j += 2;
-                            } else {
-                                j += 3;
-                                continue;
-                            }
+                        if let Some(rem) = z.get(j as usize..) {
+                            j += json_ok_run_len(rem) as u32;
                         }
                         let mut c = zc(j);
                         if c == c_delim {
@@ -2381,10 +2432,7 @@ pub fn translate_blob_to_text(p: &mut JsonParse<'_>, i: u32, out: &mut JsonStrin
             let mut sz2 = sz;
             out.append_char(b'"');
             while sz2 > 0 {
-                let mut k = 0usize;
-                while k < sz2 as usize && (JSON_IS_OK[all[zi + k] as usize] || all[zi + k] == b'\'') {
-                    k += 1;
-                }
+                let k = json_ok_or_squote_run_len(&all[zi..zi + sz2 as usize]);
                 if k > 0 {
                     out.append_raw_nz(&all[zi..zi + k]);
                     if k >= sz2 as usize {
@@ -3254,4 +3302,37 @@ pub fn json_return_string_as_blob(p_str: &JsonString) -> Result<RuntimeValue> {
         return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
     }
     Ok(RuntimeValue::plain(Value::Blob(px.blob().to_vec())))
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::{JSON_IS_OK, json_ok_or_squote_run_len, json_ok_run_len};
+
+    #[test]
+    fn json_simd_scanners_match_table() {
+        // Test every byte value at every position within a 48-byte buffer (covers 16-byte chunks & tails).
+        for stop_pos in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 47] {
+            for bad_byte in 0u8..=255u8 {
+                let mut buf = vec![b'a'; 48];
+                buf[stop_pos] = bad_byte;
+                let expected_ok = buf.iter().take_while(|&&b| JSON_IS_OK[b as usize]).count();
+                let expected_sq = buf
+                    .iter()
+                    .take_while(|&&b| JSON_IS_OK[b as usize] || b == b'\'')
+                    .count();
+                assert_eq!(json_ok_run_len(&buf), expected_ok, "pos={stop_pos} byte={bad_byte}");
+                assert_eq!(
+                    json_ok_or_squote_run_len(&buf),
+                    expected_sq,
+                    "sq pos={stop_pos} byte={bad_byte}"
+                );
+            }
+        }
+        // Lengths 0..=40 with all-ok bytes.
+        for len in 0..=40 {
+            let buf = vec![b'z'; len];
+            assert_eq!(json_ok_run_len(&buf), len);
+            assert_eq!(json_ok_or_squote_run_len(&buf), len);
+        }
+    }
 }

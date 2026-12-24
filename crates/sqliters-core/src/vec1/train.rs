@@ -505,17 +505,20 @@ fn transpose_matrix(a: &mut [f64], d: usize) {
     }
 }
 
-/// `vec1JacobiDoOnePair` (`vec1.c:3682` scalar path).
+/// `vec1JacobiDoOnePair` (`vec1.c:3682` Jacobi SVD pair rotation).
+#[optimize(speed)]
 fn jacobi_do_one_pair(p: usize, q: usize, a: &mut [f64], d: usize, vt: &mut [f64], f_tol: f64) -> i32 {
     debug_assert!(p < q);
+    let p_off = p * d;
+    let q_off = q * d;
+    let (a_lo, a_hi) = a.split_at_mut(q_off);
+    let ap_row = &mut a_lo[p_off..p_off + d];
+    let aq_row = &mut a_hi[..d];
+
     let mut alpha = 0.0f64;
     let mut beta = 0.0f64;
     let mut gamma = 0.0f64;
-    let p_off = p * d;
-    let q_off = q * d;
-    for r in 0..d {
-        let ap = a[p_off + r];
-        let aq = a[q_off + r];
+    for (&ap, &aq) in ap_row.iter().zip(aq_row.iter()) {
         alpha += ap * ap;
         beta += aq * aq;
         gamma += ap * aq;
@@ -531,17 +534,20 @@ fn jacobi_do_one_pair(p: usize, q: usize, a: &mut [f64], d: usize, vt: &mut [f64
         let c = 1.0 / (1.0 + t * t).sqrt();
         let s = -c * t;
 
-        for r in 0..d {
-            let wp = a[p_off + r];
-            let wq = a[q_off + r];
-            a[p_off + r] = c * wp + s * wq;
-            a[q_off + r] = -s * wp + c * wq;
+        for (ap, aq) in ap_row.iter_mut().zip(aq_row.iter_mut()) {
+            let wp = *ap;
+            let wq = *aq;
+            *ap = c * wp + s * wq;
+            *aq = -s * wp + c * wq;
         }
-        for r in 0..d {
-            let vp = vt[p_off + r];
-            let vq = vt[q_off + r];
-            vt[p_off + r] = c * vp + s * vq;
-            vt[q_off + r] = -s * vp + c * vq;
+        let (vt_lo, vt_hi) = vt.split_at_mut(q_off);
+        let vtp_row = &mut vt_lo[p_off..p_off + d];
+        let vtq_row = &mut vt_hi[..d];
+        for (vp, vq) in vtp_row.iter_mut().zip(vtq_row.iter_mut()) {
+            let old_p = *vp;
+            let old_q = *vq;
+            *vp = c * old_p + s * old_q;
+            *vq = -s * old_p + c * old_q;
         }
         return 1;
     }
@@ -714,7 +720,8 @@ fn svd_self_test(a: &[f64], u: &[f64], s: &[f64], vt: &[f64], d: usize) -> Resul
     Ok(())
 }
 
-/// `vec1CovarianceWork` (`vec1.c:4476` scalar path) for subspace `i_sub`.
+/// `vec1CovarianceWork` (`vec1.c:4476`) for subspace `i_sub`.
+#[optimize(speed)]
 fn covariance_subspace(
     a_m_rows: &mut [f64],
     a_code: &[f32],
@@ -764,19 +771,22 @@ fn covariance_subspace(
             best_match_n(n_code_elem, a_code, VEC1_PQ_CODEBOOK_SZ, &a_sub, &mut a_best, None);
         }
 
+        let v0 = &a_vec[0][..n_elem];
+        let v1 = &a_vec[1][..n_elem];
+        let v2 = &a_vec[2][..n_elem];
+        let v3 = &a_vec[3][..n_elem];
         for kk in 0..n_kk {
-            let a_scalar: [f32; VEC1_COVAR_NVEC] = [
-                a_code[a_best[0] * n_code_elem + kk],
-                a_code[a_best[1] * n_code_elem + kk],
-                a_code[a_best[2] * n_code_elem + kk],
-                a_code[a_best[3] * n_code_elem + kk],
-            ];
+            let s0 = f64::from(a_code[a_best[0] * n_code_elem + kk]);
+            let s1 = f64::from(a_code[a_best[1] * n_code_elem + kk]);
+            let s2 = f64::from(a_code[a_best[2] * n_code_elem + kk]);
+            let s3 = f64::from(a_code[a_best[3] * n_code_elem + kk]);
             let row = &mut a_m_rows[kk * n_elem..(kk + 1) * n_elem];
             for d in 0..n_elem {
                 let mut acc = row[d];
-                for vv in 0..VEC1_COVAR_NVEC {
-                    acc += f64::from(a_scalar[vv]) * f64::from(a_vec[vv][d]);
-                }
+                acc += s0 * f64::from(v0[d]);
+                acc += s1 * f64::from(v1[d]);
+                acc += s2 * f64::from(v2[d]);
+                acc += s3 * f64::from(v3[d]);
                 row[d] = acc;
             }
         }
@@ -799,11 +809,12 @@ fn covariance_subspace(
             )
         };
         let a_sub_hat = &a_code[i_best * n_code_elem..(i_best + 1) * n_code_elem];
+        let v = &a_vec[..n_elem];
         for kk in 0..n_kk {
             let s = f64::from(a_sub_hat[kk]);
             let row = &mut a_m_rows[kk * n_elem..(kk + 1) * n_elem];
-            for d in 0..n_elem {
-                row[d] += s * f64::from(a_vec[d]);
+            for (dst, &val) in row.iter_mut().zip(v.iter()) {
+                *dst += s * f64::from(val);
             }
         }
         ii += 1;

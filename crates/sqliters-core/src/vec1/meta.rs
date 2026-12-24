@@ -728,8 +728,98 @@ fn filter_to_int_op(
     Ok((op, rval, rvals))
 }
 
+/// Branchless 8-element SIMD-friendly scanner for `VEC1_META_1BYTEINT` (`vec1.c:7750`).
+#[optimize(speed)]
+#[inline]
+fn meta_filter_1byte(data: &[u8], bitmask: &mut [u8], op: u8, rval: u8) {
+    const NULL_U8: u8 = VEC1_META_1BYTENULL as u8;
+    let (chunks16, rem16) = data.as_chunks::<16>();
+    let (mask16_bytes, mask_rest) = bitmask.split_at_mut(chunks16.len() * 2);
+    let (mask16, _) = mask16_bytes.as_chunks_mut::<2>();
+    let (chunks8, rem) = rem16.as_chunks::<8>();
+    let (mask8, mask_tail) = mask_rest.split_at_mut(chunks8.len());
+
+    macro_rules! scan_1byte {
+        ($excl:expr) => {{
+            let excl_fn: fn(u8, u8) -> bool = $excl;
+            for (m, c) in mask16.iter_mut().zip(chunks16.iter()) {
+                let mut mask = 0u16;
+                for (bit, &v) in c.iter().enumerate() {
+                    mask |= u16::from(excl_fn(v, rval)) << bit;
+                }
+                m[0] |= mask as u8;
+                m[1] |= (mask >> 8) as u8;
+            }
+            for (m, c) in mask8.iter_mut().zip(chunks8.iter()) {
+                let mut mask = 0u8;
+                for (bit, &v) in c.iter().enumerate() {
+                    mask |= u8::from(excl_fn(v, rval)) << bit;
+                }
+                *m |= mask;
+            }
+            if !rem.is_empty() {
+                let mut mask = 0u8;
+                for (bit, &v) in rem.iter().enumerate() {
+                    mask |= u8::from(excl_fn(v, rval)) << bit;
+                }
+                mask_tail[0] |= mask;
+            }
+        }};
+    }
+
+    match op {
+        VEC1_OP_EQ => scan_1byte!(|v, r| v != r),
+        VEC1_OP_GT => scan_1byte!(|v, r| (v <= r) | (v == NULL_U8)),
+        VEC1_OP_LT => scan_1byte!(|v, r| v >= r),
+        VEC1_OP_GE => scan_1byte!(|v, r| (v < r) | (v == NULL_U8)),
+        VEC1_OP_LE => scan_1byte!(|v, r| v > r),
+        _ => {}
+    }
+}
+
+/// Branchless 8-element SIMD-friendly scanner for `VEC1_META_4BYTEINT` (`vec1.c:7950`).
+#[optimize(speed)]
+#[inline]
+fn meta_filter_4byte(words: &[[u8; 4]], bitmask: &mut [u8], op: u8, rval: i32) {
+    const NULL_I32: i32 = VEC1_META_4BYTENULL as i32;
+    let (chunks, rem) = words.as_chunks::<8>();
+    let (mask_main, mask_tail) = bitmask.split_at_mut(chunks.len());
+
+    macro_rules! scan_4byte {
+        ($excl:expr) => {{
+            let excl_fn: fn(i32, i32) -> bool = $excl;
+            for (m, c) in mask_main.iter_mut().zip(chunks.iter()) {
+                let mut mask = 0u8;
+                for (bit, w) in c.iter().enumerate() {
+                    let v = i32::from_be_bytes(*w);
+                    mask |= u8::from(excl_fn(v, rval)) << bit;
+                }
+                *m |= mask;
+            }
+            if !rem.is_empty() {
+                let mut mask = 0u8;
+                for (bit, w) in rem.iter().enumerate() {
+                    let v = i32::from_be_bytes(*w);
+                    mask |= u8::from(excl_fn(v, rval)) << bit;
+                }
+                mask_tail[0] |= mask;
+            }
+        }};
+    }
+
+    match op {
+        VEC1_OP_EQ => scan_4byte!(|v, r| v != r),
+        VEC1_OP_GT => scan_4byte!(|v, r| (v <= r) | (v == NULL_I32)),
+        VEC1_OP_LT => scan_4byte!(|v, r| v >= r),
+        VEC1_OP_GE => scan_4byte!(|v, r| (v < r) | (v == NULL_I32)),
+        VEC1_OP_LE => scan_4byte!(|v, r| v > r),
+        _ => {}
+    }
+}
+
 /// Apply one meta filter over a loaded `%_meta` blob, setting bit `j` in `bitmask`
 /// for every entry excluded by the filter (`vec1DoMetaFilters` inner body, `vec1.c:8150-8245`).
+#[optimize(speed)]
 pub fn apply_meta_filter_blob(
     filters: &[Vec1Filter],
     filter_idx: usize,
@@ -751,24 +841,27 @@ pub fn apply_meta_filter_blob(
         let (op, rval, rvals) = filter_to_int_op(filters, filter_idx, i_min, i_max, e_null)?;
         if op == 0 {
             bitmask.fill(0xFF);
+        } else if matches!(
+            op,
+            VEC1_OP_EQ | VEC1_OP_GT | VEC1_OP_LT | VEC1_OP_GE | VEC1_OP_LE
+        ) {
+            let data = &meta_buf[VEC1_META_SZHDR..VEC1_META_SZHDR + n_entry * sz_int];
+            if sz_int == 1 {
+                debug_assert!((0..=255).contains(&rval));
+                meta_filter_1byte(data, bitmask, op, rval as u8);
+            } else {
+                let words = data.as_chunks::<4>().0;
+                meta_filter_4byte(words, bitmask, op, rval);
+            }
         } else {
-            let e_null_i32 = e_null as i32;
-            let data = &meta_buf[VEC1_META_SZHDR..];
+            let data = &meta_buf[VEC1_META_SZHDR..VEC1_META_SZHDR + n_entry * sz_int];
             for jj in 0..n_entry {
                 let i_val = if sz_int == 1 {
                     i32::from(data[jj])
                 } else {
                     get_u32(&data[jj * 4..jj * 4 + 4]) as i32
                 };
-                let pass = match op {
-                    VEC1_OP_EQ => i_val == rval,
-                    VEC1_OP_GT => i_val > rval && i_val != e_null_i32,
-                    VEC1_OP_LT => i_val < rval,
-                    VEC1_OP_GE => i_val >= rval && i_val != e_null_i32,
-                    VEC1_OP_LE => i_val <= rval,
-                    VEC1_OP_IN => rvals.contains(&i_val),
-                    _ => false,
-                };
+                let pass = op == VEC1_OP_IN && rvals.contains(&i_val);
                 if !pass {
                     bitmask[jj / 8] |= 1 << (jj % 8);
                 }

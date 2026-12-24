@@ -113,6 +113,7 @@ pub fn wal_checksum_bytes(
 }
 
 /// Computes or extends the 8-byte SQLite WAL/SHM cumulative checksum using `endian`.
+#[optimize(speed)]
 pub fn wal_checksum_with_endian(
     endian: WalChecksumEndian,
     data: &[u8],
@@ -136,6 +137,7 @@ pub fn wal_checksum_with_endian(
 /// Checksum kernel over whole 4-byte words, monomorphized per byte order so each variant is a
 /// tight loop of two word loads and four additions per 8 input bytes (the loop-carried
 /// dependency is the two `s2 -> s1 -> s2` additions).
+#[optimize(speed)]
 #[inline(always)]
 fn wal_checksum_words(
     words: &[[u8; 4]],
