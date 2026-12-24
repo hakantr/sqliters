@@ -759,7 +759,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
 /// in C ("no such element in array"). Entries marked "C: 1. Port: 0" are documented decisions
 /// (docs/OZELLIKLER.md), not omissions.
 pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
-    ("8_3_names", false),
+    ("8_3_names", cfg!(feature = "8-3-names")),
     ("allow_rowid_in_view", false),
     ("altertable", true),
     ("analyze", true),
@@ -832,7 +832,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("mem5", false),
     ("memdebug", false),
     ("memorydb", true),
-    ("memorymanage", false),
+    ("memorymanage", cfg!(feature = "memory-management")),
     ("mergesort", true),
     ("mmap", true),
     ("multiplex_ext_overwrite", false),
@@ -6035,10 +6035,30 @@ fn dispatch_host_builtin(
             }
             Ok(format_list(&items))
         }
-        // test1.c:6422 test_release_memory: the body is compiled only under
-        // SQLITE_ENABLE_MEMORY_MANAGEMENT (not set in this build), so the command checks no
-        // arguments and returns the empty result
-        "sqlite3_release_memory" => Ok(String::new()),
+        // test1.c:6422 test_release_memory (`SQLITE_ENABLE_MEMORY_MANAGEMENT`)
+        "sqlite3_release_memory" => {
+            #[cfg(not(feature = "memory-management"))]
+            {
+                Ok(String::new())
+            }
+            #[cfg(feature = "memory-management")]
+            {
+                if args.len() > 1 {
+                    return Err(TclControl::Error(format!(
+                        "wrong # args: should be \"{invoked_name} ?N?\""
+                    )));
+                }
+                let n = match args.first() {
+                    Some(raw) => parse_tcl_int(raw.trim())
+                        .and_then(|v| i32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            TclControl::Error(format!("expected integer but got \"{raw}\""))
+                        })?,
+                    None => -1,
+                };
+                Ok(Connection::release_memory(n).to_string())
+            }
+        }
         // test1.c test_thread_cleanup: sqlite3_thread_cleanup() is a no-op (main.c:4078)
         "sqlite3_thread_cleanup" => Ok(String::new()),
         // test_malloc.c test_malloc / test_realloc / test_free: raw sqlite3_malloc() & co on the

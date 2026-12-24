@@ -10,6 +10,8 @@ license.workspace = true
 test-diagnostics = ["sqliters-types/test-diagnostics"]
 snapshot = ["sqliters-pager/snapshot", "sqliters-vfs/snapshot", "sqliters-types/snapshot"]
 unlock-notify = ["sqliters-types/unlock-notify"]
+memory-management = ["sqliters-pager/memory-management", "sqliters-types/memory-management"]
+8-3-names = ["sqliters-pager/8-3-names", "sqliters-vfs/8-3-names", "sqliters-types/8-3-names"]
 
 [lints]
 workspace = true

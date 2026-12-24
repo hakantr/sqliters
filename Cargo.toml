@@ -101,6 +101,10 @@ tuning = ["sqliters-core/tuning"]
 snapshot = ["sqliters-core/snapshot"]
 # SQLITE_ENABLE_UNLOCK_NOTIFY
 unlock-notify = ["sqliters-core/unlock-notify"]
+# SQLITE_ENABLE_MEMORY_MANAGEMENT
+memory-management = ["sqliters-core/memory-management"]
+# SQLITE_ENABLE_8_3_NAMES
+8-3-names = ["sqliters-core/8-3-names"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

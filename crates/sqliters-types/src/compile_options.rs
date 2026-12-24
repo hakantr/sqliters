@@ -578,6 +578,17 @@ pub fn compile_options() -> Vec<&'static str> {
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }
+    if cfg!(feature = "memory-management") {
+        let name = "ENABLE_MEMORY_MANAGEMENT";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "8-3-names") {
+        // ctime.c:202: "ENABLE_8_3_NAMES=" CTIMEOPT_VAL(SQLITE_ENABLE_8_3_NAMES)
+        let name = "ENABLE_8_3_NAMES=1";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
     if TESTFIXTURE_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) {
         for &name in TESTFIXTURE_EXTRA_OPTIONS {
             let at = v.iter().position(|&o| o > name).unwrap_or(v.len());

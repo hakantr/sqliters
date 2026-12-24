@@ -164,6 +164,70 @@ const SQLITE_MAX_SCHEMA_RETRY: usize = 50;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(feature = "memory-management")]
+static LIVE_CONNECTIONS: Mutex<Vec<std::sync::Weak<ConnectionShared>>> = Mutex::new(Vec::new());
+
+#[cfg(feature = "memory-management")]
+fn register_live_connection_for_memory_mgmt(shared: &Arc<ConnectionShared>) {
+    static HOOK_INIT: std::sync::Once = std::sync::Once::new();
+    HOOK_INIT.call_once(|| {
+        sqliters_types::membudget::set_release_memory_hook(release_memory_all_connections);
+    });
+    let mut list = LIVE_CONNECTIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    list.retain(|w| w.strong_count() > 0);
+    list.push(Arc::downgrade(shared));
+}
+
+#[cfg(feature = "memory-management")]
+fn release_memory_all_connections(n_req: i32) -> i32 {
+    let conns: Vec<Arc<ConnectionShared>> = {
+        let mut list = LIVE_CONNECTIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut live = Vec::with_capacity(list.len());
+        list.retain(|w| match w.upgrade() {
+            Some(c) => {
+                live.push(c);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    let mut total_freed: i32 = 0;
+    for shared in conns {
+        if n_req >= 0 && total_freed >= n_req {
+            break;
+        }
+        if shared.conn_state.load(Ordering::Acquire) != CONN_STATE_OPEN {
+            continue;
+        }
+        let Ok(mut inner) = shared.inner.try_lock() else {
+            continue;
+        };
+        for slot in inner.db_set.slots_mut() {
+            if n_req >= 0 && total_freed >= n_req {
+                break;
+            }
+            let Some(bt) = slot.btree.as_mut() else {
+                continue;
+            };
+            let Some(needs_leave) = bt.try_enter_for_release() else {
+                continue;
+            };
+            let remaining = if n_req < 0 { -1 } else { n_req - total_freed };
+            let freed = bt.release_memory(remaining);
+            if needs_leave {
+                bt.leave();
+            }
+            total_freed = total_freed.saturating_add(freed);
+        }
+    }
+    total_freed
+}
+
 /// Parking place of the threads waiting for a connection's execution gate
 /// ([`ConnectionShared::acquire_gate_blocking`]). Only the two-connection backup entry ever waits,
 /// and only while another thread is inside one of its two connections, so one process-wide
@@ -5451,6 +5515,8 @@ impl Connection {
         });
 
         let conn = Self { shared };
+        #[cfg(feature = "memory-management")]
+        register_live_connection_for_memory_mgmt(&conn.shared);
         // openDatabase(): sqlite3AutoLoadExtensions(db) runs the automatic extensions in the
         // order they were registered; the first that fails makes the open fail
         for ext in auto_extensions() {
@@ -6406,6 +6472,15 @@ impl Connection {
             }
         }
         Ok(())
+    }
+
+    /// `sqlite3_release_memory(n)` (`malloc.c:110-124`, `SQLITE_ENABLE_MEMORY_MANAGEMENT`):
+    /// releases up to `n` bytes of clean unpinned page-cache memory across open connections
+    /// (or all clean unpinned pages when `n < 0`), returning actual bytes freed (`0` when the
+    /// `memory-management` feature is disabled).
+    #[inline]
+    pub fn release_memory(n: i32) -> i32 {
+        sqliters_types::membudget::release_memory(n)
     }
 
     /// Pager bytes currently in use across the connection's databases.

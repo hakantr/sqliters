@@ -50,6 +50,10 @@ tuning = ["sqliters-core/tuning", "sqliters-types/tuning"]
 snapshot = ["sqliters-core/snapshot", "sqliters-btree/snapshot", "sqliters-pager/snapshot", "sqliters-vfs/snapshot", "sqliters-types/snapshot"]
 # SQLITE_ENABLE_UNLOCK_NOTIFY (off by default)
 unlock-notify = ["sqliters-core/unlock-notify", "sqliters-btree/unlock-notify", "sqliters-types/unlock-notify"]
+# SQLITE_ENABLE_MEMORY_MANAGEMENT (off by default)
+memory-management = ["sqliters-core/memory-management", "sqliters-btree/memory-management", "sqliters-pager/memory-management", "sqliters-types/memory-management"]
+# SQLITE_ENABLE_8_3_NAMES (off by default)
+8-3-names = ["sqliters-core/8-3-names", "sqliters-btree/8-3-names", "sqliters-pager/8-3-names", "sqliters-vfs/8-3-names", "sqliters-types/8-3-names"]
 
 [[bin]]
 name = "testfixture"

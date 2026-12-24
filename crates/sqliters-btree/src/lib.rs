@@ -565,6 +565,21 @@ impl Btree {
         self.owner_conn_id = conn_id;
     }
 
+    /// Non-blocking `enter()` for `sqlite3_release_memory` so it never deadlocks on a `BtShared`
+    /// already locked by the caller. Returns `Some(needs_leave)` on success, `None` if busy.
+    #[cfg(feature = "memory-management")]
+    pub fn try_enter_for_release(&mut self) -> Option<bool> {
+        if !self.sharable || self.locked {
+            return Some(false);
+        }
+        let slot = self.slot.as_ref()?;
+        let sh = slot.try_lock()?;
+        self.shared = Some(sh);
+        self.locked = true;
+        self.want_to_lock = self.want_to_lock.saturating_add(1);
+        Some(true)
+    }
+
     /// The sharing part of `sqlite3BtreeOpen` (btree.c:2622-2824): looks for a `BtShared` on
     /// `key` (the full path name, or the name of an in-memory database) and the VFS `vfs_name`
     /// in the process-wide list. `already_connected` says whether the connection already has a
@@ -2056,6 +2071,13 @@ impl BtShared {
     #[inline]
     pub fn shrink_memory(&mut self) {
         self.pager.shrink_memory();
+    }
+
+    /// `sqlite3PcacheReleaseMemory(n_req)` (`pcache1.c:1285`, `SQLITE_ENABLE_MEMORY_MANAGEMENT`).
+    #[cfg(feature = "memory-management")]
+    #[inline]
+    pub fn release_memory(&mut self, n_req: i32) -> i32 {
+        self.pager.release_memory(n_req)
     }
 
     /// Allocates a B-tree/overflow page according to `mode` (`allocateBtreePage`,

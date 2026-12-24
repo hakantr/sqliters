@@ -17,6 +17,8 @@ appendvfs = []
 cksumvfs = []
 # SQLITE_ENABLE_SNAPSHOT (wal.c snapshot SHM lock/header helpers, off by default)
 snapshot = []
+# SQLITE_ENABLE_8_3_NAMES (os_unix.c 8_3_names -shm suffix shortening, off by default)
+8-3-names = ["sqliters-types/8-3-names"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

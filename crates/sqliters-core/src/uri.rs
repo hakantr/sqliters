@@ -52,6 +52,7 @@ impl ParsedOpenTarget {
     ) -> Result<Btree> {
         options.immutable = self.immutable;
         options.readonly_shm = self.readonly_shm;
+        options.enable_8_3_names = self.enable_8_3_names;
         sqliters_vfs::set_open_uri_params(self.uri_params.clone());
         let opened = match sharing {
             Some(already) => Btree::open_with_options_sharing(vfs, path, flags, options, already),

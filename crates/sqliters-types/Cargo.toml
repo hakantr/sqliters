@@ -73,6 +73,10 @@ tuning = []
 snapshot = []
 # SQLITE_ENABLE_UNLOCK_NOTIFY (notify.c sqlite3_unlock_notify, off by default)
 unlock-notify = []
+# SQLITE_ENABLE_MEMORY_MANAGEMENT (malloc.c/pcache1.c sqlite3_release_memory + 4460306, off by default)
+memory-management = []
+# SQLITE_ENABLE_8_3_NAMES (util.c sqlite3FileSuffix3 / 8_3_names URI parameter, off by default)
+8-3-names = []
 
 [lints]
 workspace = true

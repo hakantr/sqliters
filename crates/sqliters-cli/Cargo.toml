@@ -79,6 +79,10 @@ tuning = ["sqliters/tuning"]
 snapshot = ["sqliters/snapshot"]
 # SQLITE_ENABLE_UNLOCK_NOTIFY (off by default)
 unlock-notify = ["sqliters/unlock-notify"]
+# SQLITE_ENABLE_MEMORY_MANAGEMENT (off by default)
+memory-management = ["sqliters/memory-management"]
+# SQLITE_ENABLE_8_3_NAMES (off by default)
+8-3-names = ["sqliters/8-3-names"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER
