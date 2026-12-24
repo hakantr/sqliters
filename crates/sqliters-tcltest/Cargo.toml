@@ -10,6 +10,8 @@ license.workspace = true
 workspace = true
 
 [features]
+default = ["std-features"]
+std-features = ["sqliters-core/std-features", "sqliters-types/std-features"]
 # SQLITE_ENABLE_SANDBOX_FUNCTION (off by default)
 sandbox-function = ["sqliters-core/sandbox-function", "sqliters-types/sandbox-function"]
 # SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION (off by default)

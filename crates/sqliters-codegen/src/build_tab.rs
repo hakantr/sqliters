@@ -661,6 +661,10 @@ pub fn sqlite3_has_explicit_nulls(p: &mut Parse, list: ExprListId) -> bool {
 /// If the key is not an INTEGER PRIMARY KEY, then create a unique index for the key. No index
 /// is created for INTEGER PRIMARY KEYs.
 pub fn sqlite3_add_primary_key(p: &mut Parse, list: ExprListId, on_error: i32, auto_inc: i32, sort_order: i32) {
+    if auto_inc != 0 && !sqliters_types::omit::has_autoincrement() {
+        p.error_msg("near \"AUTOINCREMENT\": syntax error");
+        return;
+    }
     let tab = p.p_new_table;
     if tab.is_null() {
         return;
@@ -730,6 +734,9 @@ pub fn sqlite3_add_primary_key(p: &mut Parse, list: ExprListId, on_error: i32, a
 /// `sqlite3AddCheckConstraint(pParse, pCheckExpr, zStart, zEnd)`: add a new CHECK constraint
 /// to the table currently under construction.
 pub fn sqlite3_add_check_constraint(p: &mut Parse, check: ExprId, z_start: usize, z_end: usize) {
+    if !sqliters_types::omit::has_check() {
+        return;
+    }
     let tab = p.p_new_table;
     let read_only = p.db.a_db.get(p.init_i_db).is_some_and(|d| d.read_only);
     if tab.nn() && !p.in_declare_vtab() && !read_only {
@@ -790,6 +797,10 @@ pub fn sqlite3_add_collate_type(p: &mut Parse, tok: &Token) {
 /// `sqlite3AddGenerated(pParse, pExpr, pType)`: change the most recently parsed column to be
 /// a GENERATED ALWAYS AS column.
 pub fn sqlite3_add_generated(p: &mut Parse, mut e: ExprId, ty: Option<&Token>) {
+    if !sqliters_types::omit::has_generated_columns() {
+        p.error_msg("near \"GENERATED\": syntax error");
+        return;
+    }
     let tab = p.p_new_table;
     if tab.is_null() {
         // generated column in an CREATE TABLE IF NOT EXISTS that already exists
@@ -1395,6 +1406,10 @@ pub fn sqlite3_create_view(
     is_temp: bool,
     no_err: bool,
 ) {
+    if !sqliters_types::omit::has_view() {
+        p.error_msg("near \"VIEW\": syntax error");
+        return;
+    }
     create_view_body(p, begin, name1, name2, c_names, select, is_temp, no_err);
     // create_view_fail: "if( IN_RENAME_OBJECT ){ sqlite3RenameExprlistUnmap(pParse, pCNames); }"
     if p.in_rename_object() {

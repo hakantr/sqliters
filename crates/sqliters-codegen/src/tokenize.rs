@@ -205,7 +205,11 @@ pub fn sqlite3_get_token(z: &[u8]) -> (usize, u8) {
             // with ".". Fall thru into the next case.
             let mut token_type = TK_INTEGER;
             let sep = SQLITE_DIGIT_SEPARATOR as u8;
-            if at(0) == b'0' && (at(1) == b'x' || at(1) == b'X') && is_xdigit(at(2)) {
+            if sqliters_types::omit::has_hex_integer()
+                && at(0) == b'0'
+                && (at(1) == b'x' || at(1) == b'X')
+                && is_xdigit(at(2))
+            {
                 i = 3;
                 loop {
                     if !is_xdigit(at(i)) {
@@ -290,6 +294,9 @@ pub fn sqlite3_get_token(z: &[u8]) -> (usize, u8) {
             return (i, TK_VARIABLE);
         }
         CC_DOLLAR | CC_VARALPHA => {
+            if at(0) == b'$' && !sqliters_types::omit::has_tcl_variable() {
+                return (1, TK_ILLEGAL);
+            }
             let mut n = 0;
             let mut token_type = TK_VARIABLE;
             i = 1;
@@ -345,7 +352,7 @@ pub fn sqlite3_get_token(z: &[u8]) -> (usize, u8) {
             }
         }
         CC_X => {
-            if at(1) == b'\'' {
+            if sqliters_types::omit::has_blob_literal() && at(1) == b'\'' {
                 let mut token_type = TK_BLOB;
                 i = 2;
                 while is_xdigit(at(i)) {

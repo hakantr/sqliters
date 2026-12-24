@@ -721,7 +721,10 @@ fn parse_modifier(ctx: &mut DateCtx, z_in: &[u8], p: &mut DateTime, idx: usize) 
         }
         b'l' => {
             // localtime: assuming the current time value is UTC, shift it to show local time.
-            if str_eq(z, "localtime") && ctx.not_pure_func() {
+            if sqliters_types::omit::has_localtime()
+                && str_eq(z, "localtime")
+                && ctx.not_pure_func()
+            {
                 rc = if p.isLocal { false } else { to_localtime(p, ctx) };
                 p.isUtc = false;
                 p.isLocal = true;

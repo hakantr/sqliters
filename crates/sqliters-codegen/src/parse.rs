@@ -350,8 +350,20 @@ impl YyParser {
         #[cfg(not(feature = "ordered-set-aggregates"))]
         let rule = yyruleno;
         match rule {
-            0 => p.explain = 1,  // explain ::= EXPLAIN  (pParse->pReprepare==0 always here)
-            1 => p.explain = 2,  // explain ::= EXPLAIN QUERY PLAN
+            0 => {
+                if !sqliters_types::omit::has_explain() {
+                    p.error_msg("near \"EXPLAIN\": syntax error");
+                } else {
+                    p.explain = 1; // explain ::= EXPLAIN (pParse->pReprepare==0 always here)
+                }
+            }
+            1 => {
+                if !sqliters_types::omit::has_explain() {
+                    p.error_msg("near \"EXPLAIN\": syntax error");
+                } else {
+                    p.explain = 2; // explain ::= EXPLAIN QUERY PLAN
+                }
+            }
             2 => {
                 // cmdx ::= cmd
                 // (sqlite3FinishCoding(), build.c:161,172: while the schema is loaded there is
@@ -449,6 +461,9 @@ impl YyParser {
             }
             88 => {
                 // selectnowith ::= selectnowith multiselect_op oneselect
+                if !sqliters_types::omit::has_compound_select() {
+                    p.error_msg("near \"UNION\": syntax error");
+                }
                 let mut p_rhs = sl!(0);
                 let p_lhs = sl!(-2);
                 if p_rhs.nn() && p.s(p_rhs).p_prior.nn() {
@@ -875,6 +890,9 @@ impl YyParser {
             }
             188 => {
                 // expr ::= CAST LP expr AS typetoken RP
+                if !sqliters_types::omit::has_cast() {
+                    p.error_msg("near \"CAST\": syntax error");
+                }
                 let t = m!(-1).tok;
                 let e = sqlite3_expr_alloc(p, TK_CAST, Some(&t), 1);
                 sqlite3_expr_attach_subtrees(p, e, ex!(-3), ExprId::NULL);
@@ -1093,6 +1111,9 @@ impl YyParser {
             }
             224 => {
                 // expr ::= LP select RP
+                if !sqliters_types::omit::has_subquery() {
+                    p.error_msg("near \"SELECT\": syntax error");
+                }
                 let e = sqlite3_p_expr(p, TK_SELECT, ExprId::NULL, ExprId::NULL);
                 let s = sl!(-1);
                 sqlite3_p_expr_add_select(p, e, s);

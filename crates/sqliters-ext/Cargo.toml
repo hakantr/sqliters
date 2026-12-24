@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [features]
+default = ["sqliters-types/std-features"]
 test-diagnostics = []
 # SQLITE_ENABLE_GEOPOLY: ext/rtree/geopoly.c (included into rtree.c in C)
 geopoly = []
@@ -25,4 +26,4 @@ ext-fuzzer = []
 ext-prefixes = []
 
 [dependencies]
-sqliters-types = { path = "../sqliters-types" }
+sqliters-types = { path = "../sqliters-types", default-features = false }

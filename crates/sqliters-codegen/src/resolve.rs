@@ -487,7 +487,7 @@ fn lookup_name(p: &mut Parse, z_db: Option<String>, z_tab: Option<String>, right
                 let tdb = p.tab(tab).i_db;
                 schema = if tdb < 0 { None } else { Some(tdb) };
                 cnt_tab += 1;
-                let mut i_col = sqlite3_column_index(p, tab, &z_col);
+                let mut i_col = sqlite3_column_index_bytes(p, tab, &z_col_bytes);
                 if i_col >= 0 {
                     if p.tab(tab).i_p_key as i32 == i_col && !p.in_rename_object() {
                         i_col = -1;

@@ -1836,6 +1836,9 @@ fn xfer_compatible_check(p: &mut Parse, dest: TableId, src: TableId) -> bool {
 /// Return true if the optimization applied (the INSERT is complete), false if the normal
 /// INSERT code must follow.
 fn xfer_optimization(p: &mut Parse, dest: TableId, select: SelectId, mut on_error: i32, i_db_dest: i32) -> bool {
+    if !sqliters_types::omit::has_xfer_opt() {
+        return false;
+    }
     let mut empty_dest_test = 0; // Address of test for empty pDest
     let mut empty_src_test = 0; // Address of test for empty pSrc
     let mut dest_has_unique_idx = false; // True if pDest has a UNIQUE index

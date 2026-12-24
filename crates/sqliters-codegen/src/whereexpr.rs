@@ -231,6 +231,9 @@ fn utf8_read(z: &[u8], mut i: usize) -> (u32, usize) {
 /// optimization.) The collating sequence for the column on the LHS must be appropriate for
 /// the operator.
 fn is_like_or_glob(p: &mut Parse, e: ExprId, pp_prefix: &mut ExprId, pis_complete: &mut bool, pno_case: &mut bool) -> bool {
+    if !sqliters_types::omit::has_like_optimization() {
+        return false;
+    }
     let mut wc = [0u8; 4];
     if !sqlite3_is_like_function(p, e, pno_case, &mut wc) {
         return false;
@@ -1039,7 +1042,10 @@ pub fn expr_analyze(p: &mut Parse, w: &mut WhereInfo, wc: WcId, idx_term: usize)
         // are "dynamic" and are children of the original BETWEEN term. That means that if
         // the BETWEEN term is coded, the children are skipped. Or, if the children are
         // satisfied by an index, the original BETWEEN term is skipped.
-        else if p.e(e).op == TK_BETWEEN && w.a_wc[wc].op == TK_AND {
+        else if sqliters_types::omit::has_between_optimization()
+            && p.e(e).op == TK_BETWEEN
+            && w.a_wc[wc].op == TK_AND
+        {
             const OPS: [u8; 2] = [TK_GE, TK_LE];
             let list = p.e(e).x_list();
             for i in 0..2 {
@@ -1054,7 +1060,10 @@ pub fn expr_analyze(p: &mut Parse, w: &mut WhereInfo, wc: WcId, idx_term: usize)
         }
         // Analyze a term that is composed of two or more subterms connected by an OR
         // operator.
-        else if p.e(e).op == TK_OR && !p.e(e).has(EP_Collate) {
+        else if sqliters_types::omit::has_or_optimization()
+            && p.e(e).op == TK_OR
+            && !p.e(e).has(EP_Collate)
+        {
             let alt = sqlite3_expr_simplified_and_or(p, e);
             if alt != e {
                 e = sqlite3_expr_skip_collate_and_likely(p, alt);

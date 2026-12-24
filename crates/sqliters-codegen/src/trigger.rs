@@ -743,6 +743,10 @@ pub fn sqlite3_begin_trigger(
     is_temp: bool,
     no_err: bool,
 ) {
+    if !sqliters_types::omit::has_trigger() {
+        p.error_msg("near \"TRIGGER\": syntax error");
+        return;
+    }
     let mut name = Token::EMPTY;
     let mut i_db;
     if is_temp {

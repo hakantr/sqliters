@@ -73,7 +73,51 @@ const DEBUG_ONLY_PRAGMAS: [&str; 8] = [
 ];
 
 fn pragma_visible(p: &PragmaName) -> bool {
-    sqliters_types::debug_enabled() || !DEBUG_ONLY_PRAGMAS.contains(&p.name)
+    use sqliters_types::omit;
+    if !sqliters_types::debug_enabled() && DEBUG_ONLY_PRAGMAS.contains(&p.name) {
+        return false;
+    }
+    if !omit::has_pragma() {
+        return false;
+    }
+    // PRAGMA family gates matching `sqlite/tool/mkpragmatab.tcl` (`SQLITE_OMIT_*`).
+    match p.name {
+        "compile_options" if !omit::has_compileoption_diags() => return false,
+        "integrity_check" | "quick_check" if !omit::has_integrity_check() => return false,
+        "case_sensitive_like" if !omit::has_case_sensitive_like_pragma() => return false,
+        "pragma_list" | "function_list" | "module_list"
+            if !omit::has_introspection_pragmas() || !omit::has_schema_pragmas() =>
+        {
+            return false;
+        }
+        "module_list" if !omit::has_virtual_table() => return false,
+        "wal_autocheckpoint" | "wal_checkpoint" if !omit::has_wal() => return false,
+        "auto_vacuum" | "incremental_vacuum" if !omit::has_autovacuum() => return false,
+        "foreign_key_check" | "foreign_key_list" if !omit::has_foreign_key() => return false,
+        "schema_version" | "user_version" | "application_id" | "freelist_count"
+        | "data_version"
+            if !omit::has_schema_version_pragmas() =>
+        {
+            return false;
+        }
+        "table_info" | "table_xinfo" | "table_list" | "index_list" | "index_info"
+        | "index_xinfo" | "database_list" | "collation_list"
+            if !omit::has_schema_pragmas() =>
+        {
+            return false;
+        }
+        "cache_size" | "default_cache_size" | "page_size" | "synchronous" | "journal_mode"
+        | "journal_size_limit" | "locking_mode" | "max_page_count" | "mmap_size" | "page_count"
+        | "temp_store" | "temp_store_directory" | "secure_delete" | "busy_timeout"
+        | "cache_spill"
+            if !omit::has_pager_pragmas() =>
+        {
+            return false;
+        }
+        _ if p.typ == 4 && !omit::has_flag_pragmas() => return false,
+        _ => {}
+    }
+    true
 }
 
 pub fn flag_mask(name: &str) -> Option<u64> {
@@ -262,8 +306,12 @@ pub fn max_page_count_request(value: &str) -> u32 {
 /// Matches a journal mode by its SQLite pragma prefix and returns its opcode value and name.
 #[doc(hidden)]
 pub fn resolve_journal_mode(value: &str) -> Option<(i32, &'static str)> {
-    let modes = ["delete", "persist", "off", "truncate", "memory", "wal"];
-    modes.into_iter().enumerate()
+    let modes: &[&str] = if sqliters_types::omit::has_wal() {
+        &["delete", "persist", "off", "truncate", "memory", "wal"]
+    } else {
+        &["delete", "persist", "off", "truncate", "memory"]
+    };
+    modes.iter().copied().enumerate()
         .find(|(_, name)| {
             name.as_bytes().get(..value.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(value.as_bytes()))
@@ -279,6 +327,10 @@ pub fn sqlite3_pragma(
     value: Option<&Token>,
     minus: bool,
 ) {
+    if !sqliters_types::omit::has_pragma() {
+        p.error_msg("near \"PRAGMA\": syntax error");
+        return;
+    }
     crate::select::sqlite3_get_vdbe(p);
     p.v.run_only_once();
     p.n_mem = 2;

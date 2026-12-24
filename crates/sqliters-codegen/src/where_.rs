@@ -2472,6 +2472,7 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
     // Automatic indexes
     if b.p_or_set.is_none() // Not part of an OR optimization
         && (w.wctrl_flags as i32 & (WHERE_RIGHT_JOIN | WHERE_OR_SUBCLAUSE)) == 0
+        && sqliters_types::omit::has_automatic_index()
         && (p.db.flags & SQLITE_AutoIndex) != 0
         && !src.is_indexed_by // Has no INDEXED BY clause
         && !src.not_indexed // Has no NOT INDEXED clause

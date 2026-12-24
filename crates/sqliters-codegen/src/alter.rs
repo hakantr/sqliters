@@ -83,6 +83,10 @@ fn utf8_char_len(z: &str) -> usize {
 /// `sqlite3AlterRenameTable(pParse, pSrc, pName)`: generate code to implement the "ALTER
 /// TABLE xxx RENAME TO yyy" command.
 pub fn sqlite3_alter_rename_table(p: &mut Parse, src: SrcListId, name: &Token) {
+    if !sqliters_types::omit::has_altertable() {
+        p.error_msg("near \"ALTER\": syntax error");
+        return;
+    }
     let tab = crate::schema::sqlite3_locate_table_item(p, 0, src, 0);
     if tab.is_null() {
         return;
@@ -359,6 +363,10 @@ pub fn sqlite3_alter_finish_add_column(p: &mut Parse, col_def: &Token) {
 /// Routine sqlite3AlterFinishAddColumn() will be called to complete coding the "ALTER TABLE
 /// ... ADD" statement.
 pub fn sqlite3_alter_begin_add_column(p: &mut Parse, src: SrcListId) {
+    if !sqliters_types::omit::has_altertable() {
+        p.error_msg("near \"ALTER\": syntax error");
+        return;
+    }
     let tab = crate::schema::sqlite3_locate_table_item(p, 0, src, 0);
     if tab.is_null() {
         return;
@@ -434,6 +442,10 @@ fn is_real_table(p: &mut Parse, tab: TableId, i_op: usize) -> bool {
 ///
 ///  cmd ::= ALTER TABLE pSrc RENAME COLUMN pOld TO pNew
 pub fn sqlite3_alter_rename_column(p: &mut Parse, src: SrcListId, old: &Token, new: &Token) {
+    if !sqliters_types::omit::has_altertable() {
+        p.error_msg("near \"ALTER\": syntax error");
+        return;
+    }
     // Locate the table to be altered
     let tab = crate::schema::sqlite3_locate_table_item(p, 0, src, 0);
     if tab.is_null() {
@@ -516,6 +528,10 @@ pub fn sqlite3_alter_rename_column(p: &mut Parse, src: SrcListId, old: &Token, n
 /// statement. Argument pSrc contains the possibly qualified name of the table being altered.
 /// pName contains the name of the column to drop.
 pub fn sqlite3_alter_drop_column(p: &mut Parse, src: SrcListId, name: &Token) {
+    if !sqliters_types::omit::has_altertable() {
+        p.error_msg("near \"ALTER\": syntax error");
+        return;
+    }
     // Locate the table to be altered
     let tab = crate::schema::sqlite3_locate_table_item(p, 0, src, 0);
     if tab.is_null() {
@@ -760,6 +776,10 @@ fn alter_rtrim_fragment(z: &[u8]) -> usize {
 /// `sqlite3AlterSetNotNull(pParse, pSrc, pCol, pFirst)`: ALTER TABLE pSrc ALTER COLUMN pCol
 /// SET NOT NULL ... (pFirst is the NOT token).
 pub fn sqlite3_alter_set_not_null(p: &mut Parse, src: SrcListId, col: &Token, first: &Token) {
+    if !sqliters_types::omit::has_altertable() {
+        p.error_msg("near \"ALTER\": syntax error");
+        return;
+    }
     let Some((tab, i_db, z_db)) = alter_find_table(p, src, false) else {
         return;
     };

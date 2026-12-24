@@ -7,6 +7,135 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+# Standard SQLite features enabled by default (corresponding to `!SQLITE_OMIT_*`,
+# docs/OZELLIKLER.md §3). Turning any of these off emits `OMIT_<NAME>` in `ctime.c`
+# and activates the corresponding omission gates.
+default = ["std-features"]
+std-features = [
+    "virtual-table",
+    "window-func",
+    "wal",
+    "utf16",
+    "authorization",
+    "subquery",
+    "autovacuum",
+    "shared-cache",
+    "trigger",
+    "view",
+    "deprecated",
+    "floating-point",
+    "generated-columns",
+    "load-extension",
+    "trace",
+    "explain",
+    "incrblob",
+    "foreign-key",
+    "cte",
+    "progress-callback",
+    "pager-pragmas",
+    "diskio",
+    "deserialize",
+    "autoincrement",
+    "cast",
+    "altertable",
+    "upsert",
+    "decltype",
+    "compileoption-diags",
+    "integrity-check",
+    "datetime-funcs",
+    "blob-literal",
+    "localtime",
+    "json",
+    "complete",
+    "check",
+    "automatic-index",
+    "analyze",
+    "vacuum",
+    "get-table",
+    "compound-select",
+    "attach",
+    "or-optimization",
+    "memorydb",
+    "like-optimization",
+    "hex-integer",
+    "xfer-opt",
+    "tempdb",
+    "reindex",
+    "randomness",
+    "pragma",
+    "truncate-optimization",
+    "tcl-variable",
+    "schema-version-pragmas",
+    "schema-pragmas",
+    "quickbalance",
+    "flag-pragmas",
+    "between-optimization",
+    "autoreset",
+    "introspection-pragmas",
+    "case-sensitive-like-pragma",
+]
+virtual-table = []
+window-func = []
+wal = []
+utf16 = []
+authorization = []
+subquery = []
+autovacuum = []
+shared-cache = []
+trigger = []
+view = []
+deprecated = []
+floating-point = []
+generated-columns = []
+load-extension = []
+trace = []
+explain = []
+incrblob = []
+foreign-key = []
+cte = []
+progress-callback = []
+pager-pragmas = []
+diskio = []
+deserialize = []
+autoincrement = []
+cast = []
+altertable = []
+upsert = []
+decltype = []
+compileoption-diags = []
+integrity-check = []
+datetime-funcs = []
+blob-literal = []
+localtime = []
+json = []
+complete = []
+check = []
+automatic-index = []
+analyze = []
+vacuum = []
+get-table = []
+compound-select = []
+attach = []
+or-optimization = []
+memorydb = []
+like-optimization = []
+hex-integer = []
+xfer-opt = []
+tempdb = []
+reindex = []
+randomness = []
+pragma = []
+truncate-optimization = []
+tcl-variable = []
+schema-version-pragmas = []
+schema-pragmas = []
+quickbalance = []
+flag-pragmas = []
+between-optimization = []
+autoreset = []
+introspection-pragmas = []
+case-sensitive-like-pragma = []
+
 test-diagnostics = []
 # SQLITE_DEBUG (the code generator also emits OP_Explain, OP_Abortable, OP_ReleaseReg)
 debug = []

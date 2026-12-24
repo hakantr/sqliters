@@ -13,44 +13,124 @@ pub const SQLITE_SOURCE_ID: &str = "2026-12-23 20:54:27 20e58403bd6cdde06ce1c538
 /// 16-byte magic header at offset 0 of every SQLite 3 database file.
 pub const SQLITE_FILE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
+/// Compile-time `option_env!("SQLITE_...")` integer parser (decimal or `0x` hex, no `unsafe`).
+const fn parse_const_u64(raw: Option<&str>, default: u64) -> u64 {
+    let Some(s) = raw else {
+        return default;
+    };
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return default;
+    }
+    let (mut i, base) = if b.len() >= 2 && b[0] == b'0' && (b[1] == b'x' || b[1] == b'X') {
+        (2usize, 16u64)
+    } else {
+        (0usize, 10u64)
+    };
+    if i == b.len() {
+        return default;
+    }
+    let mut acc = 0u64;
+    while i < b.len() {
+        let d = match b[i] {
+            b'0'..=b'9' => (b[i] - b'0') as u64,
+            b'a'..=b'f' if base == 16 => (b[i] - b'a' + 10) as u64,
+            b'A'..=b'F' if base == 16 => (b[i] - b'A' + 10) as u64,
+            _ => return default,
+        };
+        acc = acc.saturating_mul(base).saturating_add(d);
+        i += 1;
+    }
+    acc
+}
+
+/// Compile-time signed integer parser for `option_env!("SQLITE_...")`.
+const fn parse_const_i32(raw: Option<&str>, default: i32) -> i32 {
+    let Some(s) = raw else {
+        return default;
+    };
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return default;
+    }
+    let (neg, start) = if b[0] == b'-' {
+        (true, 1usize)
+    } else if b[0] == b'+' {
+        (false, 1usize)
+    } else {
+        (false, 0usize)
+    };
+    if start == b.len() {
+        return default;
+    }
+    let mut i = start;
+    let mut acc = 0i64;
+    while i < b.len() {
+        let c = b[i];
+        if !c.is_ascii_digit() {
+            return default;
+        }
+        acc = acc * 10 + (c - b'0') as i64;
+        i += 1;
+    }
+    let val = if neg { -acc } else { acc };
+    if val < i32::MIN as i64 || val > i32::MAX as i64 {
+        default
+    } else {
+        val as i32
+    }
+}
+
 /// Maximum length of a TEXT or BLOB in bytes (`SQLITE_MAX_LENGTH`).
-pub const SQLITE_MAX_LENGTH: usize = 1_000_000_000;
+pub const SQLITE_MAX_LENGTH: usize =
+    parse_const_u64(option_env!("SQLITE_MAX_LENGTH"), 1_000_000_000) as usize;
 
 /// Maximum number of columns in a table, index, view, or SELECT (`SQLITE_MAX_COLUMN`).
-pub const SQLITE_MAX_COLUMN: usize = 2_000;
+pub const SQLITE_MAX_COLUMN: usize =
+    parse_const_u64(option_env!("SQLITE_MAX_COLUMN"), 2_000) as usize;
 
 /// Maximum length of an SQL statement in bytes (`SQLITE_MAX_SQL_LENGTH`).
-pub const SQLITE_MAX_SQL_LENGTH: usize = 1_000_000_000;
+pub const SQLITE_MAX_SQL_LENGTH: usize =
+    parse_const_u64(option_env!("SQLITE_MAX_SQL_LENGTH"), 1_000_000_000) as usize;
 
 /// Maximum depth of an expression tree (`SQLITE_MAX_EXPR_DEPTH`).
-pub const SQLITE_MAX_EXPR_DEPTH: usize = 1_000;
+pub const SQLITE_MAX_EXPR_DEPTH: usize =
+    parse_const_u64(option_env!("SQLITE_MAX_EXPR_DEPTH"), 1_000) as usize;
 
 /// Maximum parser stack depth (`SQLITE_MAX_PARSER_DEPTH`).
-pub const SQLITE_MAX_PARSER_DEPTH: usize = 2_500;
+pub const SQLITE_MAX_PARSER_DEPTH: usize =
+    parse_const_u64(option_env!("SQLITE_MAX_PARSER_DEPTH"), 2_500) as usize;
 
 /// Maximum terms in a compound SELECT (`SQLITE_MAX_COMPOUND_SELECT`).
-pub const SQLITE_MAX_COMPOUND_SELECT: usize = 500;
+pub const SQLITE_MAX_COMPOUND_SELECT: usize =
+    parse_const_u64(option_env!("SQLITE_MAX_COMPOUND_SELECT"), 500) as usize;
 
 /// Maximum arguments to an SQL function (`SQLITE_MAX_FUNCTION_ARG`).
-pub const SQLITE_MAX_FUNCTION_ARG: usize = 1_000;
+pub const SQLITE_MAX_FUNCTION_ARG: usize =
+    parse_const_u64(option_env!("SQLITE_MAX_FUNCTION_ARG"), 1_000) as usize;
 
 /// Default suggested page cache size in KiB (`SQLITE_DEFAULT_CACHE_SIZE`).
-pub const SQLITE_DEFAULT_CACHE_SIZE: i32 = -2_000;
+pub const SQLITE_DEFAULT_CACHE_SIZE: i32 =
+    parse_const_i32(option_env!("SQLITE_DEFAULT_CACHE_SIZE"), -2_000);
 
 /// Maximum attached databases (`SQLITE_MAX_ATTACHED`).
-pub const SQLITE_MAX_ATTACHED: usize = 10;
+pub const SQLITE_MAX_ATTACHED: usize =
+    parse_const_u64(option_env!("SQLITE_MAX_ATTACHED"), 10) as usize;
 
 /// Maximum host parameter number `?NNN` (`SQLITE_MAX_VARIABLE_NUMBER`).
-pub const SQLITE_MAX_VARIABLE_NUMBER: usize = 32_766;
+pub const SQLITE_MAX_VARIABLE_NUMBER: usize =
+    parse_const_u64(option_env!("SQLITE_MAX_VARIABLE_NUMBER"), 32_766) as usize;
 
 /// Minimum SQLite page size in bytes.
 pub const SQLITE_MIN_PAGE_SIZE: u32 = 512;
 
 /// Default SQLite page size in bytes (`SQLITE_DEFAULT_PAGE_SIZE`).
-pub const SQLITE_DEFAULT_PAGE_SIZE: u32 = 4_096;
+pub const SQLITE_DEFAULT_PAGE_SIZE: u32 =
+    parse_const_u64(option_env!("SQLITE_DEFAULT_PAGE_SIZE"), 4_096) as u32;
 
 /// Maximum SQLite page size in bytes (`SQLITE_MAX_PAGE_SIZE`).
-pub const SQLITE_MAX_PAGE_SIZE: u32 = 65_536;
+pub const SQLITE_MAX_PAGE_SIZE: u32 =
+    parse_const_u64(option_env!("SQLITE_MAX_PAGE_SIZE"), 65_536) as u32;
 
 /// Largest valid page number (`SQLITE_MAX_PGNO` in `sqliteInt.h:1722`; trunk `0294463`).
 /// Unlike `SQLITE_MAX_PAGE_COUNT`, this is a hard limit that cannot be raised.

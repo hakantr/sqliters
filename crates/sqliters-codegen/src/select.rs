@@ -243,6 +243,10 @@ pub fn sqlite3_get_vdbe(p: &mut Parse) {
 /// `sqlite3CteNew` + `sqlite3WithAdd(pParse, pWith, pCte)`: add a new CTE to the end of the
 /// WITH clause `with` (a new one is created if it is NULL).
 pub fn sqlite3_with_add(p: &mut Parse, with: WithId, cte: Cte) -> WithId {
+    if !sqliters_types::omit::has_cte() {
+        p.error_msg("near \"WITH\": syntax error");
+        return WithId::NULL;
+    }
     // Check that the CTE name is unique within this WITH clause. If not, store an error in
     // the Parse structure.
     if with.nn() {
@@ -1346,13 +1350,16 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                     }
                     for j in 0..n_add {
                         let z_name: String;
+                        let mut z_name_raw: Option<Vec<u8>> = None;
                         if j == n_col {
                             match sqlite3_rowid_alias(p, tab) {
                                 Some(z) => z_name = z.to_owned(),
                                 None => continue,
                             }
                         } else {
-                            z_name = p.tab(tab).a_col[j].z_cn_name.clone();
+                            let col_ref = &p.tab(tab).a_col[j];
+                            z_name = col_ref.z_cn_name.clone();
+                            z_name_raw = col_ref.z_cn_name_raw.clone();
 
                             // If pTab is actually an SF_NestedFrom sub-select, do not expand
                             // any ENAME_ROWID columns.
@@ -1394,6 +1401,9 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                             continue;
                         }
                         let r = sqlite3_expr(p, TK_ID, Some(&z_name));
+                        if let Some(raw) = z_name_raw {
+                            p.em(r).z_token_raw = Some(raw.into_boxed_slice());
+                        }
                         let px;
                         if (n_src > 1
                             && ((jointype & JT_LTORJ) == 0
@@ -1538,6 +1548,7 @@ pub fn sqlite3_columns_from_expr_list(p: &mut Parse, e_list: ExprListId) -> Vec<
         let mut col = Column::default();
         // Get an appropriate name for the column
         let mut z_name: Option<String> = z_e_name;
+        let mut z_name_raw: Option<Vec<u8>> = None;
         if z_name.is_some() && e_e_name as i32 == ENAME_NAME {
             // If the column contains an "AS <name>" phrase, use <name> as the name
         } else {
@@ -1552,22 +1563,33 @@ pub fn sqlite3_columns_from_expr_list(p: &mut Parse, e_list: ExprListId) -> Vec<
                 if i_col < 0 {
                     i_col = t.i_p_key as i32;
                 }
-                z_name = Some(if i_col >= 0 { t.a_col[i_col as usize].z_cn_name.clone() } else { "rowid".to_owned() });
+                if i_col >= 0 {
+                    let col_ref = &t.a_col[i_col as usize];
+                    z_name = Some(col_ref.z_cn_name.clone());
+                    z_name_raw = col_ref.z_cn_name_raw.clone();
+                } else {
+                    z_name = Some("rowid".to_owned());
+                }
             } else if c.nn() && p.e(c).op == TK_ID {
                 z_name = Some(p.e(c).tok().to_owned());
+                z_name_raw = p.e(c).z_token_raw.as_deref().map(<[u8]>::to_vec);
             } else {
                 // Use the original text of the column expression as its name
             }
         }
         let mut z_name = match z_name {
             Some(z) if sqlite3_is_true_or_false(&z) == 0 => z,
-            _ => format!("column{}", i + 1),
+            _ => {
+                z_name_raw = None;
+                format!("column{}", i + 1)
+            }
         };
 
         // Make sure the column name is unique. If the name is not unique, append an integer
         // to the name so that it becomes unique.
         let mut cnt: u32 = 0;
         while let Some(&collide) = ht.get(&z_name.to_ascii_lowercase()) {
+            z_name_raw = None;
             if p.l(e_list).a[collide].b_using_term {
                 col.col_flags |= COLFLAG_NOEXPAND as u16;
             }
@@ -1602,6 +1624,7 @@ pub fn sqlite3_columns_from_expr_list(p: &mut Parse, e_list: ExprListId) -> Vec<
             }
         }
         col.z_cn_name = z_name.clone();
+        col.z_cn_name_raw = z_name_raw;
         if b_no_expand {
             col.col_flags |= COLFLAG_NOEXPAND as u16;
         }
