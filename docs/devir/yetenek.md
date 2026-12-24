@@ -1742,3 +1742,21 @@ Baz: `08972fb2` (`main`). Üç ayrı İngilizce commit ile tamamlandı ve tam de
 
 - **Süreç hijyeni:** `ps` ile `sqliters-wt` kaynaklı sahipsiz süreç **0**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; `git push` yapılmadı.
+
+
+## Tur 42 Ek Temizlik (Çalışma Alanı Genelinde Clippy `1.101.0` `#[deny]` Hatalarının Sıfırlanması, baz `f32490ba`)
+
+Rust `1.101.0` ile `cargo clippy --workspace --all-targets` ve `cargo clippy --workspace --all-features` altında varsayılan `#[deny]` düzeyindeki tüm 8 nokta sıfırlandı (ilk 5'i doğrudan, kalan 3'ü `sqliters-vfs`/`sqliters-ext` açılınca görünür olan aşağı akış kasalarında):
+
+- `crates/sqliters-vfs/src/sys/unix.rs`: `set_posix_lock` ve `get_posix_lock_type` içindeki tek geçişli gereksiz `loop { ... }` kaldırıldı (`clippy::never_loop`); `// SAFETY:` yorumları eksiksiz korundu.
+- `crates/sqliters-ext/src/fts5/expr.rs`: 2 noktada `'ismatch: while !done { ... }` → `if !done { 'ismatch: loop { ... } }` (`clippy::while_immutable_condition`).
+- `crates/sqliters-ext/src/rtree/geopoly.rs`: `GEOPOLY_PI` üzerine `#[allow(clippy::approx_constant)]` + `sqlite/ext/rtree/geopoly.c:567` referans yorumu eklendi.
+- `crates/sqliters-vdbe/src/vdbe.rs:6720`: `if v >= MAX_ROWID` → `if v == MAX_ROWID` (`clippy::absurd_extreme_comparisons`).
+- `crates/sqliters-codegen/src/where_.rs:1620`: `stat4` kapalıyken `TERM_HIGHTRUTH == 0` olduğu için (`whereInt.h`) `#[allow(clippy::bad_bit_mask)]` eklendi.
+- `crates/sqliters-core/src/misc_ext/intck.rs:513`: `while self.rc == SQLITE_OK { ... }` → `if self.rc == SQLITE_OK { loop { ... } }` (`clippy::while_immutable_condition`).
+
+**Doğrulama:**
+- `cargo clippy -j 4 --workspace --all-targets`: **exit 0 (0 `error:`)**.
+- `cargo clippy -j 4 --workspace --all-features`: **exit 0 (0 `error:`)**.
+- `python3 tools/c-ref/safety_audit.py`: **PASS** (0 harici crate, 0 `sys/` dışı `unsafe`, 76/76 `// SAFETY:`).
+- Tcl doğrulamaları: `fts5aa.test` (**1426/1426 PASS**), `rtree1.test` (`geopoly`, **460/460 PASS**), `where.test` (**322/322 PASS**), `walthread.test` (**57/57 PASS**), `intck1.test` (**77/77 PASS**).

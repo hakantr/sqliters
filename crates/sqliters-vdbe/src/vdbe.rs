@@ -6717,7 +6717,7 @@ impl Vdbe {
                             v = 1; // IMP: R-61914-48074
                         } else {
                             v = bt.bc_integer_key(&mut pc_.cur)?;
-                            if v >= MAX_ROWID {
+                            if v == MAX_ROWID {
                                 pc_.use_random_rowid = true;
                             } else {
                                 v += 1; // IMP: R-29538-34987
