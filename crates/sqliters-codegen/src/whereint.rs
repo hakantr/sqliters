@@ -42,6 +42,9 @@ pub const TERM_LIKE: u16 = 0x0400; // The original LIKE operator
 pub const TERM_IS: u16 = 0x0800; // Term.pExpr is an IS operator
 pub const TERM_VARSELECT: u16 = 0x1000; // Term.pExpr contains a correlated sub-query
 pub const TERM_HEURTRUTH: u16 = 0x2000; // Heuristic truthProb used
+#[cfg(feature = "stat4")]
+pub const TERM_HIGHTRUTH: u16 = 0x4000; // High truthProb from STAT4
+#[cfg(not(feature = "stat4"))]
 pub const TERM_HIGHTRUTH: u16 = 0; // Only used with STAT4
 pub const TERM_SLICE: u16 = 0x8000; // One slice of a row-value/vector comparison
 
@@ -401,6 +404,12 @@ pub struct WhereLoopBuilder {
     pub bld_flags2: u8,
     /// Search limiter
     pub i_plan_limit: u32,
+    /// `pRec`: STAT4 probe record (`whereInt.h`, `SQLITE_ENABLE_STAT4`)
+    #[cfg(feature = "stat4")]
+    pub p_rec: Option<crate::stat4::Stat4Probe>,
+    /// `nRecValid`: number of valid prefix fields in `p_rec` (`whereInt.h`)
+    #[cfg(feature = "stat4")]
+    pub n_rec_valid: usize,
 }
 
 /// `struct WhereInfo`: the WHERE clause processing routine has two halves. The first part

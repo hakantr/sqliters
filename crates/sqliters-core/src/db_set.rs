@@ -114,6 +114,8 @@ pub(crate) type StatRows = Vec<(String, Option<String>, String)>;
 pub(crate) struct LoadRows {
     pub rows: Vec<sqliters_codegen::build_tab::SchemaRow>,
     pub stat: StatRows,
+    #[cfg(feature = "stat4")]
+    pub stat4: Vec<sqliters_codegen::sqliteint::Stat4Row>,
     /// The records of the same scan (rowid, payload), for the catalog the old loader keeps: it
     /// is built from the rows of this one read, not from a second scan of the b-tree.
     pub raw: Vec<(i64, Vec<u8>)>,
@@ -226,6 +228,9 @@ pub struct DbSlot {
     /// right after the schema rows, prepare.c:550, analyze.c:1850): handed over by the
     /// generator's `Host::schema_rows`, taken by its `Host::stat1_rows`.
     pub(crate) c_stat_load: std::sync::Mutex<Option<StatRows>>,
+    /// The `sqlite_stat4` rows of the load in progress (`analyze.c:1898`).
+    #[cfg(feature = "stat4")]
+    pub(crate) c_stat4_load: std::sync::Mutex<Option<Vec<sqliters_codegen::sqliteint::Stat4Row>>>,
     /// Whether URI `8_3_names=1` short super-journal/sidecar naming is enabled on this slot.
     pub enable_8_3_names: bool,
     /// Whether this database handle was opened with `SQLITE_OPEN_URI` (`btree.c:2634`).
@@ -398,6 +403,8 @@ impl DbSlot {
         {
             if let Ok((mut srows, raw)) = Self::read_schema_rows(bt) {
                 let (stat, stat_raw) = Self::read_stat1_rows(bt, &srows);
+                #[cfg(feature = "stat4")]
+                let stat4 = Self::read_stat4_rows(bt, &srows);
                 for t in self.schema.tables.iter().filter(|t| t.imposter != 0) {
                     srows.push(sqliters_codegen::build_tab::SchemaRow {
                         ty: "table".into(),
@@ -411,6 +418,8 @@ impl DbSlot {
                 Some(LoadRows {
                     rows: srows,
                     stat,
+                    #[cfg(feature = "stat4")]
+                    stat4,
                     raw,
                     stat_raw,
                 })
@@ -638,6 +647,95 @@ impl DbSlot {
             out.push((tbl, text(vals.get(ii)), stat));
         }
         (out, Some((row.rootpage, payloads)))
+    }
+
+    /// `loadStat4()` (`analyze.c:1898`) for the initial schema load (`sqlite3InitOne`): read
+    /// `SELECT idx,neq,nlt,ndlt,sample FROM sqlite_stat4` directly from the b-tree, ignoring
+    /// missing/corrupt schema errors (as `sqlite3InitOne` ignores `sqlite3AnalysisLoad` errors).
+    #[cfg(feature = "stat4")]
+    pub(crate) fn read_stat4_rows(
+        bt: &mut Btree,
+        schema: &[sqliters_codegen::build_tab::SchemaRow],
+    ) -> Vec<sqliters_codegen::sqliteint::Stat4Row> {
+        use sqliters_types::Value;
+        let Some(row) = schema.iter().find(|r| r.ty == "table" && r.name.eq_ignore_ascii_case("sqlite_stat4")) else {
+            return Vec::new();
+        };
+        let Some(sql) = row.sql.as_deref() else {
+            return Vec::new();
+        };
+        if row.rootpage <= 1 {
+            return Vec::new();
+        }
+        let (Some(open), Some(close)) = (sql.find('('), sql.rfind(')')) else {
+            return Vec::new();
+        };
+        if close <= open || sql[close..].to_ascii_lowercase().contains("without") {
+            return Vec::new();
+        }
+        let mut cols: Vec<String> = Vec::new();
+        let (mut depth, mut start) = (0i32, open + 1);
+        let body = &sql[..close];
+        for (i, c) in body.char_indices().skip_while(|(i, _)| *i <= open) {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    cols.push(sql[start..i].trim().to_ascii_lowercase());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        cols.push(sql[start..close].trim().to_ascii_lowercase());
+        let pos = |n: &str| {
+            cols.iter().position(|c| {
+                let name = c
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|ch| ch == '"' || ch == '`' || ch == '[' || ch == ']');
+                name == n
+            })
+        };
+        let (Some(ii), Some(ieq), Some(ilt), Some(idlt), Some(isamp)) =
+            (pos("idx"), pos("neq"), pos("nlt"), pos("ndlt"), pos("sample"))
+        else {
+            return Vec::new();
+        };
+        let enc = bt.encoding();
+        let Ok(raw) = crate::schema::scan_table_incremental(bt, row.rootpage) else {
+            return Vec::new();
+        };
+        let text = |v: Option<&Value>| match v {
+            None | Some(Value::Null) => None,
+            Some(Value::Blob(b)) | Some(Value::RawText(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+            Some(Value::Text(t)) => Some(t.clone()),
+            Some(other) => Some(other.to_text_lossy()),
+        };
+        let blob = |v: Option<&Value>| match v {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Blob(b)) | Some(Value::RawText(b)) => b.clone(),
+            Some(Value::Text(t)) => t.as_bytes().to_vec(),
+            Some(other) => other.to_text_lossy().into_bytes(),
+        };
+        let mut out = Vec::with_capacity(raw.len());
+        for (_, payload) in raw {
+            let Ok(vals) = sqliters_types::record::decode_record_with_encoding(&payload, enc) else {
+                continue;
+            };
+            let Some(idx_name) = text(vals.get(ii)) else {
+                continue;
+            };
+            out.push((
+                idx_name,
+                text(vals.get(ieq)).unwrap_or_default(),
+                text(vals.get(ilt)).unwrap_or_default(),
+                text(vals.get(idlt)).unwrap_or_default(),
+                blob(vals.get(isamp)),
+            ));
+        }
+        out
     }
 
     /// Keeps the rows [`Self::read_schema_rows`] read for the load of C's schema the next
@@ -1139,6 +1237,8 @@ impl DatabaseSet {
                 c_schema_rows: Default::default(),
                 c_schema_rows_used: Default::default(),
                 c_stat_load: Default::default(),
+                #[cfg(feature = "stat4")]
+                c_stat4_load: Default::default(),
                 enable_8_3_names: main_enable_8_3_names,
                 opened_with_uri: false,
                 active_backups: 0,
@@ -1166,6 +1266,8 @@ impl DatabaseSet {
                 c_schema_rows: Default::default(),
                 c_schema_rows_used: Default::default(),
                 c_stat_load: Default::default(),
+                #[cfg(feature = "stat4")]
+                c_stat4_load: Default::default(),
                 enable_8_3_names: false,
                 opened_with_uri: false,
                 active_backups: 0,
@@ -3066,6 +3168,8 @@ impl DatabaseSet {
                 c_schema_rows: Default::default(),
                 c_schema_rows_used: Default::default(),
                 c_stat_load: Default::default(),
+                #[cfg(feature = "stat4")]
+                c_stat4_load: Default::default(),
             enable_8_3_names,
             opened_with_uri: false,
             active_backups: 0,

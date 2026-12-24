@@ -36,6 +36,8 @@ costmult = ["sqliters-core/costmult", "sqliters-types/costmult"]
 column-used-mask = ["sqliters-core/column-used-mask", "sqliters-types/column-used-mask"]
 # SQLITE_ENABLE_COLUMN_METADATA (off by default)
 column-metadata = ["sqliters-core/column-metadata", "sqliters-types/column-metadata"]
+# SQLITE_ENABLE_STAT4 (off by default)
+stat4 = ["sqliters-core/stat4", "sqliters-types/stat4"]
 
 [[bin]]
 name = "testfixture"

@@ -28,6 +28,17 @@ fn stat_funcdef(name: &str, n_arg: i16) -> Arc<FuncDef> {
     })
 }
 
+/// `STAT_GET_*` parameter constants (`analyze.c:790-794`).
+const STAT_GET_STAT1: i32 = 0;
+#[cfg(feature = "stat4")]
+const STAT_GET_ROWID: i32 = 1;
+#[cfg(feature = "stat4")]
+const STAT_GET_NEQ: i32 = 2;
+#[cfg(feature = "stat4")]
+const STAT_GET_NLT: i32 = 3;
+#[cfg(feature = "stat4")]
+const STAT_GET_NDLT: i32 = 4;
+
 /// `openStatTable(pParse, iDb, iStatCur, zWhere, zWhereType)`: this routine generates code
 /// that opens the sqlite_statN tables. The sqlite_stat1 table is always relevant. sqlite_stat2
 /// is now obsolete. sqlite_stat3 and sqlite_stat4 are only opened when appropriate
@@ -46,13 +57,23 @@ fn open_stat_table(
     z_where: Option<&str>,
     z_where_type: &str,
 ) {
-    // aTable[]: { "sqlite_stat1", "tbl,idx,stat" }, { "sqlite_stat4", 0 }, { "sqlite_stat3", 0 }
+    // aTable[]: { "sqlite_stat1", "tbl,idx,stat" }, { "sqlite_stat4", ... }, { "sqlite_stat3", 0 }
+    #[cfg(feature = "stat4")]
+    const A_TABLE: [(&str, Option<&str>); 3] = [
+        ("sqlite_stat1", Some("tbl,idx,stat")),
+        ("sqlite_stat4", Some("tbl,idx,neq,nlt,ndlt,sample")),
+        ("sqlite_stat3", None),
+    ];
+    #[cfg(not(feature = "stat4"))]
     const A_TABLE: [(&str, Option<&str>); 3] = [
         ("sqlite_stat1", Some("tbl,idx,stat")),
         ("sqlite_stat4", None),
         ("sqlite_stat3", None),
     ];
-    const N_TO_OPEN: usize = 1;
+    #[cfg(feature = "stat4")]
+    let n_to_open: usize = if p.db.optimization_enabled(SQLITE_Stat4) { 2 } else { 1 };
+    #[cfg(not(feature = "stat4"))]
+    let n_to_open: usize = 1;
     crate::select::sqlite3_get_vdbe(p);
     let mut a_root = [0i32; 3];
     let mut a_create_tbl = [0u16; 3];
@@ -64,7 +85,7 @@ fn open_stat_table(
         a_create_tbl[i] = 0;
         let stat = crate::schema::sqlite3_find_table(p, z_tab, Some(&z_db));
         if stat.is_null() {
-            if i < N_TO_OPEN {
+            if i < n_to_open {
                 // The sqlite_statN table does not exist. Create it. Note that a side-effect
                 // of the CREATE TABLE statement is to leave the rootpage of the new table in
                 // register pParse->regRoot. This is important because the OpenWrite opcode
@@ -91,16 +112,25 @@ fn open_stat_table(
     }
 
     // Open the sqlite_stat[134] tables for writing.
-    for i in 0..N_TO_OPEN {
+    for i in 0..n_to_open {
         p.v.add_op4_int(OP_OpenWrite, i_stat_cur + i as i32, a_root[i], i_db, 3);
         p.v.change_p5(a_create_tbl[i]);
     }
 }
 
-/// `callStatGet(pParse, regStat, iParam, regOut)`: generate code to invoke the stat_get()
-/// function (without STAT4 only STAT_GET_STAT1).
-fn call_stat_get(p: &mut Parse, reg_stat: i32, reg_out: i32) {
-    p.v.add_function_call(0, reg_stat, reg_out, 1, stat_funcdef("stat_get", 1), 0, 0);
+/// `callStatGet(pParse, regStat, iParam, regOut)` (`analyze.c:935-945`): generate code to
+/// invoke the `stat_get()` function.
+fn call_stat_get(p: &mut Parse, reg_stat: i32, i_param: i32, reg_out: i32) {
+    #[cfg(feature = "stat4")]
+    {
+        p.v.add_op2(OP_Integer, i_param, reg_stat + 1);
+        p.v.add_function_call(0, reg_stat, reg_out, 2, stat_funcdef("stat_get", 2), 0, 0);
+    }
+    #[cfg(not(feature = "stat4"))]
+    {
+        let _ = i_param;
+        p.v.add_function_call(0, reg_stat, reg_out, 1, stat_funcdef("stat_get", 1), 0, 0);
+    }
     sqlite3_may_abort(p);
 }
 
@@ -193,6 +223,8 @@ fn analyze_one_table(
     crate::schema::sqlite3_open_table(p, i_tab_cur, i_db, tab, OP_OpenRead);
     let tname = p.tab(tab).z_name.clone();
     p.v.load_string(reg_tabname, &tname);
+    #[cfg(feature = "stat4")]
+    let mut do_once = true;
 
     for ix in p.tab(tab).p_index.clone() {
         if only_idx.nn() && only_idx != ix {
@@ -343,6 +375,29 @@ fn analyze_one_table(
         //  stat_push(P, regChng, regRowid)  // 3rd parameter STAT4 only
         //  Next csr
         //  if !eof(csr) goto next_row;
+        #[cfg(feature = "stat4")]
+        if p.db.optimization_enabled(SQLITE_Stat4) {
+            // analyze.c:1227-1245
+            debug_assert_eq!(reg_rowid, reg_stat + 2);
+            if p.tab(tab).has_rowid() {
+                p.v.add_op2(OP_IdxRowid, i_idx_cur, reg_rowid);
+            } else {
+                let pk = crate::schema::sqlite3_primary_key_index(p, tab);
+                let n_pk = p.idx(pk).n_key_col as i32;
+                let pk_cols = p.idx(pk).ai_column.clone();
+                let reg_key = crate::expr::sqlite3_get_temp_range(p, n_pk);
+                for j in 0..n_pk {
+                    let k = crate::schema::sqlite3_table_column_to_index(p.idx(ix), pk_cols[j as usize] as i32);
+                    debug_assert!(k >= 0 && k < p.idx(ix).n_column as i32);
+                    p.v.add_op3(OP_Column, i_idx_cur, k, reg_key + j);
+                }
+                p.v.add_op3(OP_MakeRecord, reg_key, n_pk, reg_rowid);
+                crate::expr::sqlite3_release_temp_range(p, reg_key, n_pk);
+            }
+        }
+        #[cfg(feature = "stat4")]
+        p.v.add_function_call(1, reg_stat, reg_temp, 3, stat_funcdef("stat_push", 3), 0, 0);
+        #[cfg(not(feature = "stat4"))]
         p.v.add_function_call(1, reg_stat, reg_temp, 2, stat_funcdef("stat_push", 2), 0, 0);
         sqlite3_may_abort(p);
         if p.db.n_analysis_limit != 0 {
@@ -364,7 +419,7 @@ fn analyze_one_table(
             p.v.jump_here(addr_goto_end);
             addr_goto_end = 0;
         }
-        call_stat_get(p, reg_stat, reg_stat1);
+        call_stat_get(p, reg_stat, STAT_GET_STAT1, reg_stat1);
         p.v.add_op4(OP_MakeRecord, reg_tabname, 3, reg_temp, P4::Static("BBB"));
         p.v.add_op2(OP_NewRowid, i_stat_cur, reg_new_rowid);
         p.v.add_op3(OP_Insert, i_stat_cur, reg_temp, reg_new_rowid);
@@ -372,6 +427,58 @@ fn analyze_one_table(
             p.v.change_p4(-1, p4);
         }
         p.v.change_p5(OPFLAG_APPEND as u16);
+
+        // Add the entries to the stat4 table (analyze.c:1284-1352).
+        #[cfg(feature = "stat4")]
+        if p.db.optimization_enabled(SQLITE_Stat4) && p.db.n_analysis_limit == 0 {
+            let reg_eq = reg_stat1;
+            let reg_lt = reg_stat1 + 1;
+            let reg_dlt = reg_stat1 + 2;
+            let reg_sample = reg_stat1 + 3;
+            let reg_col = reg_stat1 + 4;
+            let reg_sample_rowid = reg_col + n_col;
+            let seek_op = if p.tab(tab).has_rowid() { OP_NotExists } else { OP_NotFound };
+
+            // No STAT4 data is generated if the number of rows is zero
+            if addr_goto_end == 0 {
+                p.v.add_op2(OP_Cast, reg_stat1, SQLITE_AFF_INTEGER as i32);
+                addr_goto_end = p.v.add_op1(OP_IfNot, reg_stat1);
+            }
+
+            if do_once {
+                let mut mx_col = n_col;
+                for &x_idx in &p.tab(tab).p_index {
+                    let n_col_x = if !p.tab(tab).has_rowid() && p.idx(x_idx).is_primary_key() {
+                        p.idx(x_idx).n_key_col as i32
+                    } else {
+                        p.idx(x_idx).n_column as i32
+                    };
+                    if n_col_x > mx_col {
+                        mx_col = n_col_x;
+                    }
+                }
+                crate::expr::sqlite3_touch_register(p, reg_col + mx_col);
+                do_once = false;
+                crate::expr::sqlite3_clear_temp_reg_cache(p); // tag-20230325-1
+            }
+
+            let addr_next = p.v.current_addr();
+            call_stat_get(p, reg_stat, STAT_GET_ROWID, reg_sample_rowid);
+            let addr_is_null = p.v.add_op1(OP_IsNull, reg_sample_rowid);
+            call_stat_get(p, reg_stat, STAT_GET_NEQ, reg_eq);
+            call_stat_get(p, reg_stat, STAT_GET_NLT, reg_lt);
+            call_stat_get(p, reg_stat, STAT_GET_NDLT, reg_dlt);
+            p.v.add_op4_int(seek_op, i_tab_cur, addr_next, reg_sample_rowid, 0);
+            for i in 0..n_col {
+                crate::exprcode::sqlite3_expr_code_load_index_column(p, ix, i_tab_cur, i, reg_col + i);
+            }
+            p.v.add_op3(OP_MakeRecord, reg_col, n_col, reg_sample);
+            p.v.add_op3(OP_MakeRecord, reg_tabname, 6, reg_temp);
+            p.v.add_op2(OP_NewRowid, i_stat_cur + 1, reg_new_rowid);
+            p.v.add_op3(OP_Insert, i_stat_cur + 1, reg_temp, reg_new_rowid);
+            p.v.add_op2(OP_Goto, 1, addr_next); // P1==1 for end-of-loop
+            p.v.jump_here(addr_is_null);
+        }
 
         // End of analysis
         if addr_goto_end != 0 {

@@ -1253,3 +1253,42 @@ Koordinatör Tur 20 yönergesindeki **6 isteğe bağlı C derleme özelliği** (
   - Varsayılan `tclsuite`: `ctime` **90/90**, `colmeta` **51/51**, `capi2` **115/115**, `capi3` **256/256**, `capi3c` **290/290** — tümü **PASS**.
 - **Rust testleri:** `cargo test -j 8 -p sqliters-cli` ve `cargo test --workspace --lib -j 8`: **tüm crate'ler 0 hata ile PASS**; değiştirilen dosyalarda **0 derleyici / 0 Clippy uyarısı**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; arka plan süreci yok.
+
+
+---
+
+# Tur 30 (Koordinatör Tur 21 — `SQLITE_ENABLE_STAT4` ↔ `stat4`, 2026-12-24)
+
+Koordinatör Tur 21 yönergesindeki **`SQLITE_ENABLE_STAT4` (`stat4`, `F4.1`)** özelliği, **varsayılan kapalı** Cargo feature'ı olarak uçtan uca (`ANALYZE` örneklem üretimi + `sqlite_stat4` yüklemesi/şema kalıcılığı + planlayıcı `Stat4Probe`/seçicilik kestirimi + `testfixture` yardımcıları) port edildi ve C referansı ile doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `d0fcfad8..HEAD`, baz `main` = `1587f181`):**
+1. `d0fcfad8` — **Görev 21 (`SQLITE_ENABLE_STAT4` ↔ `stat4`):**
+   - **Feature bağlaması (varsayılan kapalı):** `Cargo.toml`, `crates/sqliters-{types,vdbe,codegen,core,cli,tcltest}/Cargo.toml`, `crates/sqliters-types/src/compile_options.rs` (`"ENABLE_STAT4"`).
+   - **Bölüm 21A — `ANALYZE` örneklem toplama ve `sqlite_stat4` üretimi (`sqlite/src/analyze.c:145-1355`):**
+     - `crates/sqliters-codegen/src/analyze.rs`: `open_stat_table` (`sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)`), `call_stat_get` (`STAT_GET_*`, 2 argüman), `analyze_one_table` (rowid ve `WITHOUT ROWID` PK kaydı için `reg_rowid`, 3 argümanlı `stat_push`, `do_once` + `sqlite3_clear_temp_reg_cache` + `sqlite3_expr_code_load_index_column` + `OP_NotExists`/`OP_NotFound` ile `sqlite_stat4` örneklem satırlarının yazımı).
+     - `crates/sqliters-vdbe/src/{analyze_c.rs,vdbe.rs}` & `crates/sqliters-core/src/vdbe_host.rs`: `StatSample` / `StatAccum` (`mx_sample = 24`, C PRNG `0x689e_962du32 * n_col ^ 0xd094_4565u32 * n_est` / `i_prn * 1_103_515_245 + 12_345`), `sample_is_better_post`, `sample_is_better`, `sample_insert`, `sample_push_previous`, `stat_push`, `stat_get` (`STAT_GET_STAT1/ROWID/NEQ/NLT/NDLT`) ve `VdbeHost::stat4_opt_enabled()` (`SQLITE_Stat4` optimizasyon maskesi kontrolü).
+   - **Bölüm 21B — `sqlite3AnalysisLoad` (`loadStat4`, `loadStatTbl`, `initAvgEq`) ve şema kalıcılığı (`analyze.c:1525-2008`):**
+     - `crates/sqliters-codegen/src/{sqliteint.rs,build_tab.rs}`: `Stat4Row`, `IndexSample`, `Index.{a_sample,a_avg_eq,n_sample_col,n_row_est0,ai_row_est}`, `SchemaEvent::LoadAnalysis(stat1, stat4)`, `SchemaCache::stat4_sample_bytes()`, `decode_int_array` (ham `u64` + `LogEst`), `init_avg_eq`, `find_index_or_primary_key`, `load_stat4_rows` (`GROUP BY idx COLLATE nocase` + `mx_sample` sınırı + `TF_HasStat4`) ve geçici `ai_row_est` temizliği.
+     - `crates/sqliters-core/src/{db_set.rs,cgen.rs,lib.rs,vdbe_host.rs}`: `LoadRows.stat4`, `DbSlot.c_stat4_load`, `DbSlot::read_stat4_rows` (ilk `sqlite3InitOne` yüklemesi ve `SharedSchemaState`), `vdbe_host.rs::load_analysis` (`OP_LoadAnalysis` hata yayılımı) ve `SQLITE_DBSTATUS_SCHEMA_USED` (`stat4_sample_bytes()` gerçek bellek ölçümü).
+   - **Bölüm 21C — Planlayıcı yoklayıcısı ve STAT4 seçicilik kestiricileri (`vdbemem.c:1688-2287`, `where.c`, `whereInt.h`):**
+     - `crates/sqliters-codegen/src/{stat4.rs,lib.rs,whereint.rs,where_.rs}`: `Stat4Probe`, `sqlite3_stat4_column`, `stat4_mem_compare`, `stat4_record_compare`, `value_from_function`, `sqlite3_stat4_value_from_expr`, `sqlite3_stat4_probe_set_value`, `where_key_stats`, `where_range_skip_scan_est`, `where_range_scan_est_stat4`, `where_equal_scan_est`, `where_in_scan_est`, `TERM_HIGHTRUTH = 0x4000`, `WhereLoopBuilder::{p_rec, n_rec_valid}`, `TF_HasStat4` `r_run -= 2` ve `SQLITE_BLDF2_2NDPASS` 2. geçiş desteği.
+     - `crates/sqliters-core/src/cgen.rs`: `Host::{stat4_bound_value, stat4_eval_function, stat4_compare_coll}` (yeniden hazırlamada bağlı `NULL` değerlerini koruyarak, deterministik skaler fonksiyonları `length_limit` ile değerlendirip bağlantı sıralamalarıyla karşılaştırma).
+     - `crates/sqliters-core/src/lib.rs`: `ScopedScalarSql::text_encoding()`.
+2. `520354e5` — **Tcl test koşucusu STAT4 yeteneği ve `testfixture` yardımcıları (`test_func.c:468-697`):**
+   - `crates/sqliters-tcltest/src/harness.rs`: `("stat4", cfg!(feature = "stat4"))`, `test_decode(record)` ve `test_extract(record, field)` SQL fonksiyonları eklendi; `test_zeroblob` bayrağı C `test_func.c:697` ile birebir hizalanarak `FunctionFlags::DETERMINISTIC` yapıldı.
+   - `crates/sqliters-tcltest/src/interp.rs`: Tcl `string is` içine `"print"`, `"graph"`, `"control"`, `"punct"` sınıfları eklendi.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **13/13 doğrudan STAT4 Tcl süiti (`--features stat4` `tclsuite`) — 548/548 alt test 100% PASS (0 hata):**
+  - `analyze3` **106/106**, `analyze5` **88/88**, `analyze6` **12/12**, `analyze8` **13/13**, `analyze9` **147/147**, `analyzeD` **9/9**, `analyzeE` **56/56**, `analyzeF` **26/26**, `analyzeG` **6/6**, `skipscan5` **55/55**, `skipscan6` **7/7**, `tkt-cbd054fa6b` **6/6**, `whereJ` **17/17**.
+- **19 koşullu `ifcapable stat4` Tcl süiti (`--features stat4` `tclsuite`):**
+  - **18/18 100% PASS (1.584/1.584 alt test):** `analyze` **44/44**, `analyze4` **5/5**, `analyze7` **13/13**, `analyzeC` **24/24**, `alter` **124/124**, `auth` **396/396**, `busy` **13/13**, `cost` **48/48**, `fkey7` **16/16**, `index6` **96/96**, `index7` **44/44**, `rowvalue4` **307/307**, `tkt-4c86b126f2` **2/2**, `where9` **92/92**, `whereG` **58/58**, `without_rowid1` **83/83**, `view` **128/128**, `ctime` **91/91**.
+  - `dbstatus`: **147/153** — tüm STAT4 `dbstatus-3.*.b` alt testleri **PASS**; kalan 6 fark bilinen `bellek-bayt` (`dbstatus-4.*` önbellek baytı) sapmasıdır.
+- **`--features stat4,update-delete-limit` `tclsuite`:** `wherelimit3` **5/5 PASS (0 hata)**.
+- **Birleşik feature derleme:** `cargo check -j 8 -p sqliters-cli --features bytecode-vtab,unknown-sql-function,ordered-set-aggregates,hidden-columns,offset-sql-func,update-delete-limit,normalize,cursor-hints,null-trim,qpsg,costmult,column-used-mask,column-metadata,stat4` (14 özellik) ve `cargo check -j 8 -p sqliters-tcltest --features ...` (13 özellik): **0 hata, 0 uyarı**.
+- **Varsayılan ikililer & sızıntı denetimi:** `cargo build -j 8 -p sqliters-tcltest --bins -p sqliters-cli` (`tclsuite`, `testfixture`, `sqliters`) **0 uyarı**:
+  - `diff` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters` `PRAGMA compile_options`): **birebir eşit (0 fark / 0 sızıntı)**.
+  - Varsayılan `tclsuite`: `analyze` **40/40 PASS**, `analyze3` **0/0 SKIP** (`!stat4`), `ctime` **90/90 PASS**, `where9` **92/92 PASS**.
+- **Rust testleri:** `cargo test -j 8 -p sqliters-cli` ve `cargo test --workspace --lib -j 8`: **tüm crate'ler 0 hata ile PASS**; değiştirilen dosyalarda **0 derleyici / 0 Clippy uyarısı**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; arka plan süreci yok.

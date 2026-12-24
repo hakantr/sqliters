@@ -116,6 +116,10 @@ pub trait VdbeHost {
     fn read_uncommitted(&self) -> bool {
         false
     }
+    /// `OptimizationEnabled(db, SQLITE_Stat4)` (`analyze.c:414`).
+    fn stat4_opt_enabled(&self) -> bool {
+        true
+    }
     /// `sqlite3BtreeGetMeta(db->aDb[iDb].pBt, iCookie, &iMeta)`
     fn get_meta(&mut self, i_db: usize, i_cookie: i32) -> Result<u32>;
     /// `sqlite3BtreeLastPage(db->aDb[iDb].pBt)`: the page count of the open transaction
@@ -7881,7 +7885,8 @@ impl Vdbe {
                     let mut out: Mem;
                     if func.user_data == crate::analyze_c::ANALYZE_STAT_FUNC {
                         // statInitFuncdef / statPushFuncdef / statGetFuncdef (analyze.c)
-                        out = mem_from_runtime(crate::analyze_c::call(&func.name, &self.a_mem[p2..p2 + argc]).map_err(|e| vdbe_error_s(e, limit_length))?);
+                        let stat4_on = host.stat4_opt_enabled();
+                        out = mem_from_runtime(crate::analyze_c::call(&func.name, &self.a_mem[p2..p2 + argc], stat4_on).map_err(|e| vdbe_error_s(e, limit_length))?);
                     } else if func.user_data == crate::attach_c::ATTACH_FUNC {
                         // attachFunc: "zFile = sqlite3_value_text(argv[0]); zName =
                         // sqlite3_value_text(argv[1]); if( zFile==0 ) zFile = ""; ..."

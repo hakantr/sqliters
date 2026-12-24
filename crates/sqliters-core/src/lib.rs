@@ -624,6 +624,11 @@ pub trait ScopedScalarSql {
         Err(SqliteError::misuse("no SQL access here"))
     }
 
+    /// Database text encoding (`ENC(db)`).
+    fn text_encoding(&self) -> TextEncoding {
+        TextEncoding::Utf8
+    }
+
     /// Prepare the first statement of `sql`, step it ONCE and finalize it: the statement of
     /// test_func.c `test_eval()` (the first row's columns, or the error of the step/finalize).
     fn step_first(&mut self, _sql: &str) -> Result<ScopedQuery> {
@@ -912,6 +917,15 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
             inner.ensure_schemas_loaded_for_prepare(false)?;
             table_column_metadata_in(inner, db, table, column)
         })
+    }
+
+    fn text_encoding(&self) -> TextEncoding {
+        self.inner
+            .db_set
+            .main_slot()
+            .btree
+            .as_ref()
+            .map_or(TextEncoding::Utf8, |b| b.encoding())
     }
 
     fn blob_open(&mut self, db: &str, table: &str, column: &str, rowid: i64, rw: bool) -> Result<Blob> {
@@ -3138,7 +3152,11 @@ impl ConnectionInner {
         // read transaction when it halts (vdbeaux.c sqlite3VdbeHalt -> btreeEndTransaction, no
         // other statement is active)
         let has_stat1 = rows.as_ref().is_ok_and(|(r, _)| {
-            r.iter().any(|r| r.ty == "table" && r.name.eq_ignore_ascii_case("sqlite_stat1"))
+            r.iter().any(|r| {
+                r.ty == "table"
+                    && (r.name.eq_ignore_ascii_case("sqlite_stat1")
+                        || (cfg!(feature = "stat4") && r.name.eq_ignore_ascii_case("sqlite_stat4")))
+            })
         });
         // (not while a statement is running or the user's transaction is open: the halt of the
         // schema exec leaves the transaction to them, vdbeaux.c:3500 db->nVdbeActive>1)
@@ -3153,6 +3171,12 @@ impl ConnectionInner {
             rows.as_ref().ok().map(|(r, _)| crate::db_set::DbSlot::read_stat1_rows(bt, r)).unwrap_or_default()
         } else {
             Default::default()
+        };
+        #[cfg(feature = "stat4")]
+        let stat4 = if stat_tx {
+            rows.as_ref().ok().map(|(r, _)| crate::db_set::DbSlot::read_stat4_rows(bt, r)).unwrap_or_default()
+        } else {
+            Vec::new()
         };
         // prepare.c:360-368, 410-417: "if( openedTransaction ) sqlite3BtreeCommit(pDb->pBt)"
         if opened {
@@ -3175,7 +3199,14 @@ impl ConnectionInner {
                 ..Default::default()
             });
         }
-        Ok(Some(crate::db_set::LoadRows { rows, stat, raw, stat_raw }))
+        Ok(Some(crate::db_set::LoadRows {
+            rows,
+            stat,
+            #[cfg(feature = "stat4")]
+            stat4,
+            raw,
+            stat_raw,
+        }))
     }
 
     /// `schemaIsValid()` for the error of the prepare in progress (prepare.c:818-820): the
@@ -6261,7 +6292,24 @@ impl Connection {
         const TEMPBUF_SPILL: i32 = 13;
         const RECURSION: i32 = 14;
         match op {
-            LOOKASIDE_USED | SCHEMA_USED | LOOKASIDE_HIT..=LOOKASIDE_MISS_FULL => Ok((0, 0)),
+            LOOKASIDE_USED | LOOKASIDE_HIT..=LOOKASIDE_MISS_FULL => Ok((0, 0)),
+            SCHEMA_USED => {
+                #[cfg(feature = "stat4")]
+                {
+                    let session = self.shared.enter()?;
+                    let used = session
+                        .inner()
+                        .db_set
+                        .c_schema_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_deref()
+                        .map_or(0, |c| c.stat4_sample_bytes());
+                    return Ok((used as i64, 0));
+                }
+                #[cfg(not(feature = "stat4"))]
+                Ok((0, 0))
+            }
             STMT_USED => {
                 // status.c:299-307 (`SQLITE_DBSTATUS_STMT_USED`): sum of budgeted heap bytes held
                 // by all live prepared statements on this connection; highwater is always 0.

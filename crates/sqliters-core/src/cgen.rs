@@ -644,6 +644,60 @@ impl Host for CgenHost<'_> {
             .filter(|v| !matches!(v, Value::Null)).cloned()
     }
 
+    #[cfg(feature = "stat4")]
+    fn stat4_bound_value(&self, i_var: usize) -> Option<Value> {
+        let PrepareBindings::Read(values) = self.bindings else { return None };
+        Some(values.get(i_var.checked_sub(1)?).cloned().unwrap_or(Value::Null))
+    }
+
+    #[cfg(feature = "stat4")]
+    fn stat4_eval_function(
+        &self,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, (i32, String)> {
+        let enc = self
+            .db_set()
+            .main_slot()
+            .btree
+            .as_ref()
+            .map_or(TextEncoding::Utf8, |b| b.encoding());
+        let len_limit = self.db_set().c_limits[0];
+        let rt_args: Vec<sqliters_types::RuntimeValue> =
+            args.iter().cloned().map(sqliters_types::RuntimeValue::from).collect();
+        let runtime_ctx = sqliters_vdbe::VmRuntimeContext {
+            text_encoding: enc,
+            length_limit: Some(len_limit),
+            ..sqliters_vdbe::VmRuntimeContext::default()
+        };
+        match self.functions().call_scalar(name, &rt_args, &runtime_ctx, false) {
+            Ok(rv) => Ok(Some(rv.value)),
+            Err(e) => Err((e.code as i32, e.message)),
+        }
+    }
+
+    #[cfg(feature = "stat4")]
+    fn stat4_compare_coll(&self, coll_name: &str, a: &[u8], b: &[u8]) -> i32 {
+        let enc = self
+            .db_set()
+            .main_slot()
+            .btree
+            .as_ref()
+            .map_or(TextEncoding::Utf8, |b| b.encoding());
+        let ord = match (std::str::from_utf8(a), std::str::from_utf8(b)) {
+            (Ok(sa), Ok(sb)) => self
+                .collations()
+                .compare(coll_name, sa, sb, enc)
+                .unwrap_or_else(|_| a.cmp(b)),
+            _ => a.cmp(b),
+        };
+        match ord {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }
+    }
+
     fn pragma_collations(&self) -> Option<Vec<String>> {
         Some(self.collations().all_collation_names())
     }
@@ -990,6 +1044,10 @@ impl Host for CgenHost<'_> {
         // (sqlite3AnalysisLoad() follows the schema rows of the same load: Host::stat1_rows)
         if let Some(slot) = self.db_set().slots().get(i_db) {
             *slot.c_stat_load.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(load.stat);
+            #[cfg(feature = "stat4")]
+            {
+                *slot.c_stat4_load.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(load.stat4);
+            }
         }
         Ok(load.rows)
     }
@@ -1000,6 +1058,17 @@ impl Host for CgenHost<'_> {
         self.db_set().slots().get(i_db).map_or_else(Vec::new, |s| {
             // analyze.c:1850: the rows the load's own read of sqlite_stat1 returned
             let mut rows = s.c_stat_load.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
+            if s.c_stat_reverse {
+                rows.reverse();
+            }
+            rows
+        })
+    }
+
+    #[cfg(feature = "stat4")]
+    fn stat4_rows(&self, i_db: usize) -> Vec<sqliters_codegen::sqliteint::Stat4Row> {
+        self.db_set().slots().get(i_db).map_or_else(Vec::new, |s| {
+            let mut rows = s.c_stat4_load.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
             if s.c_stat_reverse {
                 rows.reverse();
             }

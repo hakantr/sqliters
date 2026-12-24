@@ -1080,6 +1080,42 @@ fn where_range_adjust(term: Option<&WhereTerm>, n_new: LogEst) -> LogEst {
 /// In the absence of sqlite_stat4 ANALYZE data, or if such data cannot be used, a single
 /// range inequality reduces the search space by a factor of 4, and a pair of constraints
 /// (x>? AND x<?) reduces the expected number of rows visited by a factor of 64.
+/// `whereRangeScanEst(pParse, pBuilder, pLower, pUpper, pLoop)` (`sqlite/src/where.c:2185-2340`).
+#[cfg(feature = "stat4")]
+fn where_range_scan_est(
+    p: &mut Parse,
+    b: &mut WhereLoopBuilder,
+    lower: Option<&WhereTerm>,
+    upper: Option<&WhereTerm>,
+    l: &mut WhereLoop,
+) -> i32 {
+    let (rc, done, mut n_out, lower, upper) =
+        crate::stat4::where_range_scan_est_stat4(p, b, lower, upper, l);
+    if done {
+        return rc;
+    }
+    let mut n_new = where_range_adjust(lower, n_out as LogEst);
+    n_new = where_range_adjust(upper, n_new);
+
+    if let (Some(lo), Some(up)) = (lower, upper)
+        && lo.truth_prob > 0
+        && up.truth_prob > 0
+    {
+        n_new -= 20;
+    }
+
+    n_out -= lower.is_some() as i32 + upper.is_some() as i32;
+    if n_new < 10 {
+        n_new = 10;
+    }
+    if (n_new as i32) < n_out {
+        n_out = n_new as i32;
+    }
+    l.n_out = n_out as LogEst;
+    rc
+}
+
+#[cfg(not(feature = "stat4"))]
 fn where_range_scan_est(lower: Option<&WhereTerm>, upper: Option<&WhereTerm>, l: &mut WhereLoop) {
     let mut n_out = l.n_out as i32;
     let mut n_new = where_range_adjust(lower, n_out as LogEst);
@@ -1672,6 +1708,8 @@ fn where_loop_add_btree_index(
     let saved_ws_flags = b.p_new.ws_flags;
     let saved_prereq = b.p_new.prereq;
     let saved_n_out = b.p_new.n_out;
+    #[cfg(feature = "stat4")]
+    let saved_n_rec_valid = b.n_rec_valid;
     let mut scan = WhereScan::default();
     let mut term_opt = where_scan_init(p, w, &mut scan, b.p_wc, src.i_cursor, saved_n_eq as i32, op_mask as u32, probe);
     b.p_new.r_setup = 0;
@@ -1831,6 +1869,17 @@ fn where_loop_add_btree_index(
             // estimate.
             let lo = p_btm.map(|t| w.term(t).clone());
             let up = p_top.map(|t| w.term(t).clone());
+            #[cfg(feature = "stat4")]
+            {
+                let mut l = std::mem::take(&mut b.p_new);
+                rc = where_range_scan_est(p, b, lo.as_ref(), up.as_ref(), &mut l);
+                b.p_new = l;
+                if rc != SQLITE_OK {
+                    b.n_rec_valid = saved_n_rec_valid;
+                    break;
+                }
+            }
+            #[cfg(not(feature = "stat4"))]
             where_range_scan_est(lo.as_ref(), up.as_ref(), &mut b.p_new);
         } else {
             b.p_new.n_eq += 1;
@@ -1839,15 +1888,57 @@ fn where_loop_add_btree_index(
                 b.p_new.n_out += term.truth_prob;
                 b.p_new.n_out -= n_in;
             } else {
-                let ix = p.idx(probe);
-                let a = &ix.ai_row_log_est;
-                // (a resized index: aiRowLogEst[nColumn] is the memory of aiColumn[0])
-                let a_n_eq = if ix.is_resized && n_eq == ix.n_column as usize { ix.ai_column[0] } else { a[n_eq] };
-                b.p_new.n_out += a_n_eq - a[n_eq - 1];
-                if e_op & WO_ISNULL != 0 {
-                    // TUNING: If there is no likelihood() value, assume that a "col IS NULL"
-                    // expression matches twice as many rows as (col=?).
-                    b.p_new.n_out += 10;
+                #[cfg(feature = "stat4")]
+                let mut stat4_n_out: u64 = 0;
+                #[cfg(feature = "stat4")]
+                if n_in_mul == 0
+                    && !p.idx(probe).a_sample.is_empty()
+                    && n_eq <= p.idx(probe).n_sample_col
+                    && ((e_op & WO_IN) == 0 || p.e(term.p_expr).use_x_list())
+                    && p.db.optimization_enabled(SQLITE_Stat4)
+                {
+                    let (sub_rc, n_out) = if (e_op & (WO_EQ | WO_ISNULL | WO_IS)) != 0 {
+                        let rhs = p.e(term.p_expr).p_right;
+                        crate::stat4::where_equal_scan_est(p, b, rhs)
+                    } else {
+                        let list = p.e(term.p_expr).x_list();
+                        crate::stat4::where_in_scan_est(p, b, list)
+                    };
+                    rc = if sub_rc == crate::vtab::SQLITE_NOTFOUND { SQLITE_OK } else { sub_rc };
+                    if rc != SQLITE_OK {
+                        b.n_rec_valid = saved_n_rec_valid;
+                        break;
+                    }
+                    stat4_n_out = n_out;
+                    if stat4_n_out != 0 {
+                        b.p_new.n_out = sqlite3_log_est(stat4_n_out);
+                        if n_eq == 1 && b.p_new.n_out + 10 > p.idx(probe).ai_row_log_est[0] {
+                            // where.c:3615-3632 (tag-202002240-1)
+                            w.a_wc[tr.wc as usize].a[tr.i as usize].wt_flags |= TERM_HIGHTRUTH;
+                            if (w.a_wc[tr.wc as usize].a[tr.i as usize].wt_flags & TERM_HEURTRUTH) != 0 {
+                                b.bld_flags2 |= SQLITE_BLDF2_2NDPASS;
+                            }
+                        }
+                        if b.p_new.n_out > saved_n_out {
+                            b.p_new.n_out = saved_n_out;
+                        }
+                        b.p_new.n_out -= n_in;
+                    }
+                }
+                #[cfg(not(feature = "stat4"))]
+                let stat4_n_out: u64 = 0;
+
+                if stat4_n_out == 0 {
+                    let ix = p.idx(probe);
+                    let a = &ix.ai_row_log_est;
+                    // (a resized index: aiRowLogEst[nColumn] is the memory of aiColumn[0])
+                    let a_n_eq = if ix.is_resized && n_eq == ix.n_column as usize { ix.ai_column[0] } else { a[n_eq] };
+                    b.p_new.n_out += a_n_eq - a[n_eq - 1];
+                    if e_op & WO_ISNULL != 0 {
+                        // TUNING: If there is no likelihood() value, assume that a "col IS NULL"
+                        // expression matches twice as many rows as (col=?).
+                        b.p_new.n_out += 10;
+                    }
                 }
             }
         }
@@ -1913,6 +2004,10 @@ fn where_loop_add_btree_index(
             where_loop_add_btree_index(p, w, b, i_src, probe, n_in_mul + n_in);
         }
         b.p_new.n_out = saved_n_out;
+        #[cfg(feature = "stat4")]
+        {
+            b.n_rec_valid = saved_n_rec_valid;
+        }
         term_opt = where_scan_next(p, w, &mut scan);
     }
     b.p_new.prereq = saved_prereq;
@@ -2447,6 +2542,13 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
             // penalty slightly (1/3) to help counter the fact that we do not yet know how
             // many rows will be filtered by the WHERE clause.
             b.p_new.r_run = r_size + 16;
+            #[cfg(feature = "stat4")]
+            {
+                // where.c:4333-4335: pNew->rRun -= 2*((pTab->tabFlags & TF_HasStat4)!=0)
+                if (p.tab(tab).tab_flags & TF_HasStat4) != 0 {
+                    b.p_new.r_run -= 2;
+                }
+            }
             #[cfg(feature = "costmult")]
             {
                 // where.c:4336: ApplyCostMultiplier(pNew->rRun, pTab->costMult)
@@ -2591,7 +2693,13 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
         if b.bld_flags1 == SQLITE_BLDF1_INDEXED {
             note_maybe_reanalyze(p, src.p_s_tab);
         }
-        if src.is_indexed_by {
+        #[cfg(feature = "stat4")]
+        {
+            // where.c:4482-4486
+            b.p_rec = None;
+            b.n_rec_valid = 0;
+        }
+        if rc != 0 || src.is_indexed_by {
             break;
         }
     }
@@ -2638,6 +2746,10 @@ fn where_loop_add_or(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuilder,
                 bld_flags1: b.bld_flags1,
                 bld_flags2: b.bld_flags2,
                 i_plan_limit: b.i_plan_limit,
+                #[cfg(feature = "stat4")]
+                p_rec: None,
+                #[cfg(feature = "stat4")]
+                n_rec_valid: 0,
             };
             for j in 0..n_or {
                 let (o_op, o_cur, and_info) = {
@@ -5177,7 +5289,16 @@ pub fn sqlite3_where_begin(
             p.n_query_loop = w.saved_n_query_loop as LogEst;
             return None;
         }
-        // (SQLITE_BLDF2_2NDPASS: STAT4 only)
+        // (SQLITE_BLDF2_2NDPASS: STAT4 only, where.c:7306-7325)
+        #[cfg(feature = "stat4")]
+        if (s_wlb.bld_flags2 & SQLITE_BLDF2_2NDPASS) != 0 {
+            w.loops.clear();
+            let rc = where_loop_add_all(p, &mut w, &mut s_wlb);
+            if rc != 0 || p.unsupported.is_some() {
+                p.n_query_loop = w.saved_n_query_loop as LogEst;
+                return None;
+            }
+        }
         where_path_solver(p, &mut w, 0);
         if w.p_order_by.nn() {
             where_interstage_heuristic(&mut w);

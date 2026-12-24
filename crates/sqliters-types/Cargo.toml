@@ -61,6 +61,8 @@ costmult = []
 column-used-mask = []
 # SQLITE_ENABLE_COLUMN_METADATA (select.c/vdbeapi.c/shell.c.in column origin metadata, off by default)
 column-metadata = []
+# SQLITE_ENABLE_STAT4 (analyze.c/vdbemem.c/where.c histogram statistics, off by default)
+stat4 = []
 
 [lints]
 workspace = true

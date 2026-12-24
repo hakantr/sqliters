@@ -62,6 +62,8 @@ costmult = ["sqliters-codegen/costmult", "sqliters-types/costmult"]
 column-used-mask = ["sqliters-codegen/column-used-mask", "sqliters-vdbe/column-used-mask", "sqliters-types/column-used-mask"]
 # SQLITE_ENABLE_COLUMN_METADATA
 column-metadata = ["sqliters-codegen/column-metadata", "sqliters-vdbe/column-metadata", "sqliters-types/column-metadata"]
+# SQLITE_ENABLE_STAT4
+stat4 = ["sqliters-codegen/stat4", "sqliters-vdbe/stat4", "sqliters-types/stat4"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

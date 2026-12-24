@@ -87,6 +87,8 @@ costmult = ["sqliters-core/costmult"]
 column-used-mask = ["sqliters-core/column-used-mask"]
 # SQLITE_ENABLE_COLUMN_METADATA
 column-metadata = ["sqliters-core/column-metadata"]
+# SQLITE_ENABLE_STAT4
+stat4 = ["sqliters-core/stat4"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

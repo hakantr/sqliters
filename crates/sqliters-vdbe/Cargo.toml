@@ -19,6 +19,8 @@ null-trim = ["sqliters-types/null-trim"]
 column-used-mask = ["sqliters-types/column-used-mask"]
 # SQLITE_ENABLE_COLUMN_METADATA (COLNAME_DATABASE/TABLE/COLUMN slots, off by default)
 column-metadata = ["sqliters-types/column-metadata"]
+# SQLITE_ENABLE_STAT4 (analyze.c stat_init/stat_push/stat_get sampling, off by default)
+stat4 = ["sqliters-types/stat4"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }
