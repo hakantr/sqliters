@@ -1414,3 +1414,38 @@ Koordinatör Tur 24 yönergesindeki **`memsubsys1-4.5` gerileme + Clippy düzelt
   - Varsayılan `tclsuite`: `memsubsys1` **23/23**, `capi3` **256/256**, `ctime` **90/90**, `atomic` **0/0 SKIP**, `atomic3` **0/0 SKIP**, `multiplex2` **8/8**, `multiplex4` **14/14** — tümü **PASS**.
 - **Rust testleri & Clippy:** `PATH="$PWD/target/sqlite-ref/cbin:$PATH" cargo test -j 8 -p sqliters-cli` (**100/100 PASS**) ve `cargo test --workspace --lib -j 8` (**tüm crate'ler 0 hata ile PASS**); Tur 24'te eklenen/değiştirilen tüm dosyalarda (hem varsayılan hem tüm yeni feature'lar açıkken) **0 derleyici / 0 Clippy uyarısı**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; arka plan süreci yok.
+
+
+---
+
+# Tur 34 (Koordinatör Tur 25 — `F5.4` Bağımsız Araçlar: `dbhash`, `sqldiff`, `sqlite3_analyzer`, `sqlite3_rsync`, 2026-12-24)
+
+Koordinatör Tur 25 yönergesindeki `F5.4` kapsamındaki 4 bağımsız SQLite aracı (`dbhash`, `sqldiff`, `sqlite3_analyzer`, `sqlite3_rsync`), `sqliters-cli` içinde `[[bin]]` hedefleri olarak (`#![forbid(unsafe_code)]`, sıfır harici crate, 0 `compile_options` sızıntısı; POSIX sinyal/poll/inotify FFI yalnız `crates/sqliters-vfs/src/sys/unix.rs` içinde) C/Tcl kaynaklarından satır satır port edilip 5 mantıksal commit hâlinde doğrulandı.
+
+**Bu turdaki commit'ler (`52390266..HEAD`):**
+
+1. `3ffccae4` — **Görev 25A (`dbhash` — `sqlite/tool/dbhash.c:1-491` → `crates/sqliters-cli/src/bin/dbhash.rs`):**
+   - SHA-1 motoru (`Sha1Context`), `--like PATTERN`, `--schema-only`, `--without-schema`, `--debug N` (`DEBUG_FULLTRACE`), `--help`, hata çıkış kodları, 5 tip kodlaması (`NULL`/`INTEGER`/`FLOAT` IEEE-754 `-0.0` korumalı/`TEXT`/`RawText`/`BLOB`), `sqlite_schema` taraması (`sqlite_*` ve `CREATE VIRTUAL%` hariç).
+   - **Doğrulama:** `/home/hakan/github/sqliters/target/sqlite-ref/dbhash` ile canlı bayt-bayt karşılaştırma: **15/15 senaryo %100 eşleşti**; `UTF-8`/`UTF-16le`/`UTF-16be` + `1024`/`2048`/`4096` sayfa boyutu varyantlarının tamamında birebir aynı SHA-1 (`8552e13883f6339ab2911c455d44507361160e7a`), `WITHOUT ROWID`, `-0.0`, `±Inf`, `--debug 1` stderr izi dahil 0 fark.
+2. `5befa90f` — **Görev 25B (`sqldiff` — `sqlite/tool/sqldiff.c:1-2166` → `crates/sqliters-cli/src/bin/sqldiff.rs`):**
+   - Tüm CLI bayrakları (`--changeset`, `-L`/`--lib`, `--primarykey`, `--rbu`, `--schema`, `--summary`, `--table`, `--table sqlite_schema`, `--transaction`, `--vtab`, `--unsafe`, `--debug 1/2`, `--help`), `safeId`/`printQuoted` (`%!0.17g`, `X''`/`x'...'`, çok satırlı `X'0a'`/`X'0d0a'` `||`), `shell_complete_sql`/`module_name`, Fossil blob delta (`rbuDeltaCreate`), ikili `--changeset` üretici (`putsVarint`/`putValue`/`changeset_one_table`), başlangıçta `set_fts3_options`/`set_ext_options` (0 `compile_options` sızıntısı).
+   - **Doğrulama:** `tclsuite`: `sqldiff1.test` **22/22 PASS**, `ext/session/sessiondiff.test` **3/3 PASS**; canlı `/home/hakan/github/sqliters/target/sqlite-ref/sqldiff` karşılaştırması: **14/14 kip + 488 bayt ikili `--changeset` %100 bayt-bayt eşleşti**.
+3. `3216df28` — **Görev 25C (`sqlite3_analyzer` — `sqlite/tool/spaceanal.tcl:1-920` → `crates/sqliters-cli/src/bin/sqlite3_analyzer.rs`):**
+   - `--pageinfo`, `--stats`, `--version`, `--debug`, `--tclsh`, URI kök adı & multiplex parça boyutu, `dbstat` sanal tablosu, `is_without_rowid`, bellek içi `space_used` şeması ve istatistik sorguları, `titleline`/`statline`/`percent`/`divide`/`autovacuum_overhead` hizalamaları, tanımlar bölümü ve sonda `BEGIN; CREATE TABLE space_used(...); INSERT INTO space_used VALUES(...); COMMIT;` dökümü.
+   - **Doğrulama:** `/home/hakan/github/sqliters/target/sqlite-ref/sqlite3_analyzer` ile canlı `diff -u` (rowid + `WITHOUT ROWID` + ikincil indeksler + `UNIQUE` autoindex + overflow + iç B-tree + freelist içeren test DB): **8/8 kip %100 eşleşti (0 satır fark)**.
+4. `de817983` — **Görev 25D-1 (`snapshot-code` feature ayrımı + Unix sinyal/poll/inotify yardımcıları):**
+   - `Cargo.toml` ve `crates/sqliters-{types,vfs,pager,btree,core}`: `snapshot-code` kod-only feature ayrımı + `set_snapshot_option`/`snapshot_enabled` (`compile_options.rs`) ile `sqliters-cli`'nin varsayılan `PRAGMA compile_options` çıktısında **0 sızıntı**.
+   - `crates/sqliters-vfs/src/sys/unix.rs` + `lib.rs`: yalnız `vfs/src/sys/unix.rs` içinde `SIGPIPE` yoksayma, `SIGINT`/`SIGTERM` `AtomicBool` işleyicileri, `RsyncWalWatcher` (Linux `inotify(7)` + `poll(2)`), ve `rsync_poll_flood`.
+5. `d828f2b9` — **Görev 25D-2 (`sqlite3_rsync` — `sqlite/tool/sqlite3_rsync.c:1-3842` → `crates/sqliters-cli/src/bin/sqlite3_rsync.rs` + `sqliters-tcltest` kancaları):**
+   - Protokol v1/v2/v3, 6-turlu Keccak-f[1600] 160-bit `hash()`/`agghash()`, `--origin`/`--replica`/`-c`/`--continuous`/`--wal-only`/`--exe`/`--ssh`/`-p`/`--port`/`--compress`/`--protocol`/`-v..vvv`/`--version`/`--help`/`--dry-run`/`--commcheck`/`--errorfile`/`--debugfile`/`--encoded-filenames` ve tüm test bayrakları (`--fault-after`, `--fault-checkpoint`, `--stall-origin`, `--write-timeout`, `--max-wal`, `--slow-replica`, `--stall-replica`, `--stall-hashes`, `--flood-replica`), güvenli `std::thread`+`Condvar` `watchDeadline`, `/bin/sh -c` `popen2`/`pclose2`, Unix ham `File` `stdin`/`stdout` (gizli `std::io::Stdin` tamponunu önler).
+   - `crates/sqliters-tcltest/src/{interp.rs,regex.rs}`: `pid $chan`, pipe `open` içinde `2>@1`/`2>file`, `close $chan write`/`read` ve `CHILDSTATUS`/`CHILDKILLED` (`SIGTERM` vb. POSIX adları), `after idle`, `exec` içinde `<@ stdin >@ stdout 2>@ stderr` devralma ve kronolojik `2>@1` birleştirme, `info args`/`info body`, ve `regex.rs` `\xHH` kaçışı.
+   - **Doğrulama:** `tclsuite`: `rsync1` **67/67**, `rsync2` **44/44**, `rsync3` **35/35**, `rsync4` **52/52**, `rsync5` **23/23**, `rsync6` **32/32** — **6/6 dosya, 253/253 alt test %100 PASS (0 hata)**.
+   - **Canlı C ↔ Rust çapraz protokol testi:** `/home/hakan/github/sqliters/target/sqlite-ref/sqlite3_rsync` ile hem C origin ↔ Rust `--replica` hem Rust origin ↔ C `--replica` (ilk eşitleme + artımlı + `-c` sürekli akış + temiz `SIGTERM` çıkış 0 + `dbhash` birebir eşit): **%100 PASS**.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Varsayılan derleme & `PRAGMA compile_options` sızıntı denetimi:** `cargo build -j 8 -p sqliters-cli -p sqliters-tcltest --bins` (tüm 7 ikili: `sqliters`, `dbhash`, `sqldiff`, `sqlite3_analyzer`, `sqlite3_rsync`, `tclsuite`, `testfixture`) **0 hata, 0 uyarı**.
+  - `diff -u` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters` `PRAGMA compile_options`): **0 fark (0 sızıntı)**.
+- **Clippy:** 4 yeni ikilinin tamamında (`cargo clippy --no-deps -- -D warnings`) ve `vfs`/`types`/`tcltest` içinde değiştirilen tüm satırlarda **0 uyarı**.
+- **Varsayılan `tclsuite` doğrulaması:** `memsubsys1` **23/23**, `ctime` **90/90**, `sqldiff1` **22/22**, `ext/session/sessiondiff` **3/3**, `rsync1..6` **253/253** — **10/10 dosya %100 PASS**.
+- **Süreç & çalışma ağacı:** `ps` ile sahipsiz `sqlite3_rsync`/`tclsuite`/`testfixture` süreci **0**; yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli.
