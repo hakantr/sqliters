@@ -4888,7 +4888,7 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 // TUNING: For a UNION CTE, because UNION is implies DISTINCT, reduce the
                 // estimated output row count by 8 (LogEst 30). Search for tag-20250414a to
                 // see other cases
-                p.sm(sel).n_select_row -= 30;
+                p.sm(sel).n_select_row -= sqliters_types::tuning(30, 1) as LogEst;
             }
         }
         if s_distinct.is_tnct != 0 && winfo.is_distinct() != 0 {

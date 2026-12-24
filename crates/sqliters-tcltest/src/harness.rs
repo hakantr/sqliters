@@ -5704,6 +5704,32 @@ fn dispatch_host_builtin(
                 let _ = connection.set_sorter_mmap_limit(val);
                 return Ok(String::new());
             }
+            if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_TUNE") {
+                // main.c:4899: "sqlite3_test_control SQLITE_TESTCTRL_TUNE ID ?VALUE?"
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(TclControl::Error(
+                        "wrong # args: should be \"sqlite3_test_control SQLITE_TESTCTRL_TUNE ID ?VALUE?\""
+                            .to_owned(),
+                    ));
+                }
+                let id = parse_tcl_int(args[1].trim())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        TclControl::Error(format!("expected integer but got \"{}\"", args[1]))
+                    })?;
+                let mut val = match args.get(2) {
+                    Some(v) => parse_tcl_int(v.trim())
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| {
+                            TclControl::Error(format!("expected integer but got \"{v}\""))
+                        })?,
+                    None => 0,
+                };
+                if !sqliters_types::test_control_tune(id, &mut val) {
+                    return Err(TclControl::Error("SQLITE_NOTFOUND".to_owned()));
+                }
+                return Ok(val.to_string());
+            }
             if args.first().is_some_and(|op| op == "SQLITE_TESTCTRL_MXHASH") {
                 // test1.c:8233 (trunk 195a22d): "sqlite3_test_control SQLITE_TESTCTRL_MXHASH VAL"
                 let [_, value] = args else {

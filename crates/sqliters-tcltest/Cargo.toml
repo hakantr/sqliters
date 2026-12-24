@@ -44,6 +44,8 @@ stmt-scanstatus = ["sqliters-core/stmt-scanstatus", "sqliters-vdbe/stmt-scanstat
 sorter-references = ["sqliters-core/sorter-references", "sqliters-types/sorter-references"]
 # SQLITE_ENABLE_EXPLAIN_COMMENTS (off by default)
 explain-comments = ["sqliters-core/explain-comments", "sqliters-types/explain-comments"]
+# SQLITE_ENABLE_TUNING (off by default)
+tuning = ["sqliters-core/tuning", "sqliters-types/tuning"]
 
 [[bin]]
 name = "testfixture"

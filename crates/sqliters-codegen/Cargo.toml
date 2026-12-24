@@ -45,6 +45,8 @@ stmt-scanstatus = ["sqliters-vdbe/stmt-scanstatus", "sqliters-types/stmt-scansta
 sorter-references = ["sqliters-types/sorter-references"]
 # SQLITE_ENABLE_EXPLAIN_COMMENTS (VdbeComment annotations, off by default)
 explain-comments = ["sqliters-vdbe/explain-comments", "sqliters-types/explain-comments"]
+# SQLITE_ENABLE_TUNING (where.c/select.c Tuning(D, ID) parameters, off by default)
+tuning = ["sqliters-types/tuning"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

@@ -2251,6 +2251,39 @@ fn dot_cmd_testctrl(p: &mut ShellState) -> i32 {
         // shell.c.in:8663-8699, 13950-14027: SQLITE_TESTCTRL_FAULT_INSTALL
         return dot_cmd_testctrl_fault_install(p, &az[..n_arg]);
     }
+    if name == "tune" {
+        // shell.c.in:13899-13922: SQLITE_TESTCTRL_TUNE (`SQLITE_DEBUG || SQLITE_ENABLE_TUNING`)
+        if !sqliters::types::tuning_enabled() {
+            ceprintln!("Error: the \".testctrl {name}\" test-control is not supported by this shell");
+            return 1;
+        }
+        if n_arg == 4 {
+            let id = crate::integer_value(&az[2]) as i32;
+            let mut val = crate::integer_value(&az[3]) as i32;
+            let _ = sqliters::types::test_control_tune(id, &mut val);
+            return 0;
+        } else if n_arg == 3 {
+            let id = crate::integer_value(&az[2]) as i32;
+            let mut val = 0i32;
+            if sqliters::types::test_control_tune(-id, &mut val) {
+                p.outs(&format!("{val}\n"));
+            }
+            return 0;
+        } else if n_arg == 2 {
+            let mut id = 1i32;
+            loop {
+                let mut val = 0i32;
+                if !sqliters::types::test_control_tune(-id, &mut val) {
+                    break;
+                }
+                p.outs(&format!("{id:2}: {val}\n"));
+                id += 1;
+            }
+            return 0;
+        }
+        p.outs(&format!("Usage: .testctrl {name} {usage}\n"));
+        return 1;
+    }
     if name == "extra_schema_checks" {
         // shell.c.in:13365 lists it, but the switch has no case for
         // SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS: isOk stays 0, so every call (any argument, or

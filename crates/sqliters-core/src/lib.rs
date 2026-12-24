@@ -8156,6 +8156,17 @@ impl Connection {
         inner.db_set.c_flags_toggled() & bit != 0
     }
 
+    /// `sqlite3_test_control(SQLITE_TESTCTRL_TUNE, id, &mut value)` (`main.c:4899-4912`,
+    /// `SQLITE_DEBUG || SQLITE_ENABLE_TUNING`): read (`id <= 0`) or set (`id > 0`) a query
+    /// planner tuning parameter (`1..=27`).
+    pub fn test_control_tune(id: i32, value: &mut i32) -> Result<()> {
+        if sqliters_types::test_control_tune(id, value) {
+            Ok(())
+        } else {
+            Err(SqliteError::new(ErrorCode::NotFound, "not found"))
+        }
+    }
+
     /// Queries (`enabled == None`) or sets `SQLITE_DBCONFIG_STMT_SCANSTATUS`: the
     /// `SQLITE_StmtScanStatus` bit of `db->flags` (`main.c:1020, 3593`). A change expires
     /// prepared statements (`sqlite3ExpirePreparedStatements`).

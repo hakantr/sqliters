@@ -1132,7 +1132,7 @@ fn where_range_scan_est(
         && lo.truth_prob > 0
         && up.truth_prob > 0
     {
-        n_new -= 20;
+        n_new -= sqliters_types::tuning(20, 3) as LogEst;
     }
 
     n_out -= lower.is_some() as i32 + upper.is_some() as i32;
@@ -1161,7 +1161,7 @@ fn where_range_scan_est(lower: Option<&WhereTerm>, upper: Option<&WhereTerm>, l:
         && lo.truth_prob > 0
         && up.truth_prob > 0
     {
-        n_new -= 20;
+        n_new -= sqliters_types::tuning(20, 3) as LogEst;
     }
 
     n_out -= lower.is_some() as i32 + upper.is_some() as i32;
@@ -1791,7 +1791,7 @@ fn where_loop_add_btree_index(
             if p.e(e).use_x_select() {
                 // "x IN (SELECT ...)": TUNING: the SELECT returns 25 rows
                 let mut b_redundant = false;
-                n_in = 46;
+                n_in = sqliters_types::tuning(46, 4) as LogEst;
 
                 // The expression may actually be of the form (x, y) IN (SELECT...). In this
                 // case there is a separate term for each of (x) and (y). However, the nIn
@@ -1835,7 +1835,7 @@ fn where_loop_add_btree_index(
                 let m = p.idx(probe).ai_row_log_est[saved_n_eq as usize];
                 let log_k = est_log(n_in);
                 // TUNING      v-----  10 to bias toward indexed IN
-                let x = m + log_k + 10 - (n_in + r_log_size);
+                let x = m + log_k + sqliters_types::tuning(10, 5) as LogEst - (n_in + r_log_size);
                 if x >= 0 {
                     // prefers indexed lookup
                 } else if n_in_mul < 2 && p.db.optimization_enabled(SQLITE_SeekScan) {
@@ -1943,7 +1943,7 @@ fn where_loop_add_btree_index(
                     stat4_n_out = n_out;
                     if stat4_n_out != 0 {
                         b.p_new.n_out = sqlite3_log_est(stat4_n_out);
-                        if n_eq == 1 && b.p_new.n_out + 10 > p.idx(probe).ai_row_log_est[0] {
+                        if n_eq == 1 && b.p_new.n_out + sqliters_types::tuning(10, 6) as LogEst > p.idx(probe).ai_row_log_est[0] {
                             // where.c:3615-3632 (tag-202002240-1)
                             w.a_wc[tr.wc as usize].a[tr.i as usize].wt_flags |= TERM_HIGHTRUTH;
                             if (w.a_wc[tr.wc as usize].a[tr.i as usize].wt_flags & TERM_HEURTRUTH) != 0 {
@@ -1968,7 +1968,7 @@ fn where_loop_add_btree_index(
                     if e_op & WO_ISNULL != 0 {
                         // TUNING: If there is no likelihood() value, assume that a "col IS NULL"
                         // expression matches twice as many rows as (col=?).
-                        b.p_new.n_out += 10;
+                        b.p_new.n_out += sqliters_types::tuning(10, 7) as LogEst;
                     }
                 }
             }
@@ -2064,7 +2064,7 @@ fn where_loop_add_btree_index(
         && !p.idx(probe).no_skip_scan
         && p.idx(probe).has_stat1
         && p.db.optimization_enabled(SQLITE_SkipScan)
-        && p.idx(probe).ai_row_log_est[saved_n_eq as usize + 1] >= 42 // TUNING: Minimum for skip-scan
+        && p.idx(probe).ai_row_log_est[saved_n_eq as usize + 1] >= sqliters_types::tuning(42, 8) as LogEst // TUNING: Minimum for skip-scan
         && !src.from_exists
     {
         b.p_new.n_eq += 1;
@@ -2076,7 +2076,7 @@ fn where_loop_add_btree_index(
         b.p_new.n_out -= n_iter;
         // TUNING: Because uncertainties in the estimates for skip-scan queries, add a 1.375
         // fudge factor to make skip-scan slightly less likely.
-        n_iter += 5;
+        n_iter += sqliters_types::tuning(5, 9) as LogEst;
         where_loop_add_btree_index(p, w, b, i_src, probe, n_iter + n_in_mul);
         b.p_new.n_out = saved_n_out;
         b.p_new.n_eq = saved_n_eq;
@@ -2451,7 +2451,7 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
             ai_row_log_est: vec![p.tab(tab).n_row_log_est, 0],
             on_error: OE_Replace as u8,
             p_table: tab,
-            sz_idx_row: 3, // TUNING: Interior rows of IPK table are very small
+            sz_idx_row: sqliters_types::tuning(3, 11) as LogEst, // TUNING: Interior rows of IPK table are very small
             idx_type: SQLITE_IDXTYPE_IPK as u8,
             az_coll: vec!["BINARY".to_owned()],
             a_coll_static: vec![true],
@@ -2503,11 +2503,11 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
                 // subquery) is much less, as there is no table to scan.
                 b.p_new.r_setup = r_log_size + r_size;
                 if !p.tab(tab).is_view() && (p.tab(tab).tab_flags & TF_Ephemeral) == 0 {
-                    b.p_new.r_setup += 28;
+                    b.p_new.r_setup += sqliters_types::tuning(28, 12) as LogEst;
                 } else {
                     // Greatly reduced setup cost for auto indexes on ephemeral
                     // materializations of views
-                    b.p_new.r_setup -= 25;
+                    b.p_new.r_setup -= sqliters_types::tuning(25, 13) as LogEst;
                 }
                 #[cfg(feature = "costmult")]
                 {
@@ -2519,7 +2519,7 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
                 }
                 // TUNING: Each index lookup yields 20 rows in the table. This is a guess.
                 // 4.3.2015: Changed to 43.
-                b.p_new.n_out = 43;
+                b.p_new.n_out = sqliters_types::tuning(43, 14) as LogEst;
                 b.p_new.r_run = sqlite3_log_est_add(r_log_size, b.p_new.n_out);
                 b.p_new.ws_flags = WHERE_AUTO_INDEX as u32;
                 b.p_new.prereq = m_prereq | term.prereq_right;
@@ -2572,7 +2572,7 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
             // better worst-case performance if our stat guesses are wrong. Reduce the 3.0
             // penalty slightly (1/3) to help counter the fact that we do not yet know how
             // many rows will be filtered by the WHERE clause.
-            b.p_new.r_run = r_size + 16;
+            b.p_new.r_run = r_size + sqliters_types::tuning(16, 10) as LogEst;
             #[cfg(feature = "stat4")]
             {
                 // where.c:4333-4335: pNew->rRun -= 2*((pTab->tabFlags & TF_HasStat4)!=0)
@@ -2864,7 +2864,7 @@ fn where_loop_add_or(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuilder,
                 // the planner may elect to "OR" together a full-table scan and an index
                 // lookup using "y". Not only is this a waste of time, it would not be
                 // possible to code (the code generator does not handle a full scan in an OR).
-                b.p_new.r_run = s_sum.a[i].r_run + 1;
+                b.p_new.r_run = s_sum.a[i].r_run + sqliters_types::tuning(1, 15) as LogEst;
                 b.p_new.n_out = s_sum.a[i].n_out;
                 b.p_new.prereq = s_sum.a[i].prereq;
                 rc = where_loop_insert(p, w, b);
@@ -4177,9 +4177,9 @@ fn where_sorting_cost(p: &Parse, w: &WhereInfo, mut n_row: LogEst, n_order_by: i
     // smaller. Or if this sort is for a DISTINCT operation, M will be the number of distinct
     // output rows, so set it equal to 0.5*N.
     if (w.wctrl_flags as i32 & WHERE_USE_LIMIT) != 0 {
-        r_sort_cost += 10; // TUNING: Extra 2.0x if using LIMIT
+        r_sort_cost += sqliters_types::tuning(10, 16) as LogEst; // TUNING: Extra 2.0x if using LIMIT
         if n_sorted != 0 {
-            r_sort_cost += 6; // TUNING: Extra 1.5x if also using partial sort
+            r_sort_cost += sqliters_types::tuning(6, 17) as LogEst; // TUNING: Extra 1.5x if also using partial sort
         }
         if w.i_limit < n_row {
             n_row = w.i_limit;
@@ -4187,8 +4187,9 @@ fn where_sorting_cost(p: &Parse, w: &WhereInfo, mut n_row: LogEst, n_order_by: i
     } else if (w.wctrl_flags as i32 & WHERE_WANT_DISTINCT) != 0 {
         // TUNING: In the sort for a DISTINCT operator, assume that the DISTINCT reduces the
         // number of output rows by a factor of 2
-        if n_row > 10 {
-            n_row -= 10;
+        let t18 = sqliters_types::tuning(10, 18) as LogEst;
+        if n_row > t18 {
+            n_row -= t18;
         }
     }
     r_sort_cost += est_log(n_row);
@@ -4296,7 +4297,11 @@ fn compute_mx_choice(p: &Parse, w: &mut WhereInfo) -> i32 {
             m <<= 1;
         }
     }
-    if w.b_star_used { 18 } else { 12 }
+    if w.b_star_used {
+        sqliters_types::tuning(18, 25)
+    } else {
+        sqliters_types::tuning(12, 26)
+    }
 }
 
 /// `whereLoopIsNoBetter(pCandidate, pBaseline)`: two WhereLoop objects, pCandidate and
@@ -4344,11 +4349,11 @@ fn where_path_solver(p: &mut Parse, w: &mut WhereInfo, n_row_est: LogEst) -> i32
     let mx_choice: usize = if n_loop <= 1 {
         1
     } else if n_loop == 2 {
-        5
+        sqliters_types::tuning(5, 19).max(1) as usize
     } else if p.n_err != 0 {
         1
     } else {
-        compute_mx_choice(p, w) as usize
+        compute_mx_choice(p, w).max(1) as usize
     };
 
     // If nRowEst is zero and there is an ORDER BY clause, ignore it. In this case the purpose
@@ -4371,7 +4376,7 @@ fn where_path_solver(p: &mut Parse, w: &mut WhereInfo, n_row_est: LogEst) -> i32
     // TUNING: Do not let the number of iterations go above 28. If the cost of computing an
     // automatic index is not paid back within the first 28 rows, then do not use the
     // automatic index.
-    a_from[0].n_row = (p.n_query_loop as i32).min(48) as LogEst;
+    a_from[0].n_row = (p.n_query_loop as i32).min(sqliters_types::tuning(48, 27)) as LogEst;
     let mut n_from = 1usize;
     if n_order_by != 0 {
         // If nLoop is zero, then there are no FROM terms in the query. Since in this case the
@@ -4433,10 +4438,10 @@ fn where_path_solver(p: &mut Parse, w: &mut WhereInfo, n_row_est: LogEst) -> i32
                     // TUNING: Add a small extra penalty (3) to sorting as an extra
                     // encouragement to the query planner to select a plan where the rows
                     // emerge in the correct order without any sorting required.
-                    r_cost = sqlite3_log_est_add(r_unsort, a_sort_cost[is_ordered as usize]) + 3;
+                    r_cost = sqlite3_log_est_add(r_unsort, a_sort_cost[is_ordered as usize]) + sqliters_types::tuning(3, 20) as LogEst;
                 } else {
                     r_cost = r_unsort;
-                    r_unsort -= 2; // TUNING: Slight bias in favor of no-sort plans
+                    r_unsort -= sqliters_types::tuning(2, 21) as LogEst; // TUNING: Slight bias in favor of no-sort plans
                 }
 
                 // Check to see if pWLoop should be added to the set of mxChoice best-so-far
@@ -4759,7 +4764,7 @@ fn where_short_cut(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuilder) -
         l.a_l_term = vec![Some(tr)];
         l.n_eq = 1;
         // TUNING: Cost of a rowid lookup is 10
-        l.r_run = 33; // 33==sqlite3LogEst(10)
+        l.r_run = sqliters_types::tuning(33, 22) as LogEst; // 33==sqlite3LogEst(10)
     } else {
         let idxs = p.tab(tab).p_index.clone();
         for idx in idxs {
@@ -4796,7 +4801,7 @@ fn where_short_cut(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuilder) -
             l.n_eq = j as u16;
             l.p_index = idx;
             // TUNING: Cost of a unique index lookup is 15
-            l.r_run = 39; // 39==sqlite3LogEst(15)
+            l.r_run = sqliters_types::tuning(39, 23) as LogEst; // 39==sqlite3LogEst(15)
             break;
         }
     }
@@ -5339,7 +5344,7 @@ pub fn sqlite3_where_begin(
         // TUNING: Assume that a DISTINCT clause on a subquery reduces the output size by a
         // factor of 8 (LogEst -30). Search for tag-20250414a to see other cases.
         if (w.wctrl_flags as i32 & WHERE_WANT_DISTINCT) != 0 {
-            w.n_row_out -= 30;
+            w.n_row_out -= sqliters_types::tuning(30, 24) as LogEst;
         }
     }
     if w.p_order_by.is_null() && (p.db.flags & SQLITE_ReverseOrder) != 0 {

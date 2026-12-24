@@ -67,6 +67,8 @@ stat4 = []
 sorter-references = []
 # SQLITE_ENABLE_EXPLAIN_COMMENTS (vdbeaux.c EXPLAIN comment column, off by default)
 explain-comments = []
+# SQLITE_ENABLE_TUNING (global.c sqlite3Tuning[28] + SQLITE_TESTCTRL_TUNE, off by default)
+tuning = []
 
 [lints]
 workspace = true
