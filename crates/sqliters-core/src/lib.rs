@@ -6,6 +6,8 @@ mod percentile;
 pub mod qrf;
 pub mod backup;
 pub mod blob;
+#[cfg(feature = "rbu-code")]
+pub mod rbu;
 pub mod session;
 pub(crate) mod attach;
 pub(crate) mod busy;
@@ -9026,6 +9028,94 @@ impl Connection {
         };
         let file = id.and_then(|id| inner.db_set.slot(id)).and_then(|s| s.btree.as_ref()).and_then(|bt| bt.pager().backing_file());
         Ok(file.and_then(|f| f.has_moved().ok()))
+    }
+
+    /// `SQLITE_FCNTL_RBU` (`sqlite3rbu.c:5170`): attaches an RBU bridge to the database's VFS stack.
+    #[cfg(feature = "rbu-code")]
+    pub(crate) fn file_control_rbu(
+        &self,
+        db_name: Option<&str>,
+        bridge: &Arc<sqliters_vfs::rbu_vfs::RbuVfsBridge>,
+    ) -> Result<()> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let Some(file) = id
+            .and_then(|id| inner.db_set.slot(id))
+            .and_then(|s| s.btree.as_ref())
+            .and_then(|bt| bt.pager().backing_file())
+        else {
+            return Err(SqliteError::new(
+                ErrorCode::NotFound,
+                ErrorCode::NotFound.as_str(),
+            ));
+        };
+        file.file_control_rbu(bridge)
+    }
+
+    /// `SQLITE_FCNTL_RBUCNT` (`sqlite3rbu.c:5196`): counts RBU VFS layers on `db_name` and sets `bNolock`.
+    #[cfg(feature = "rbu-code")]
+    pub(crate) fn file_control_rbucnt(
+        &self,
+        db_name: Option<&str>,
+        bridge: &Arc<sqliters_vfs::rbu_vfs::RbuVfsBridge>,
+    ) -> Result<()> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        };
+        let Some(file) = id
+            .and_then(|id| inner.db_set.slot(id))
+            .and_then(|s| s.btree.as_ref())
+            .and_then(|bt| bt.pager().backing_file())
+        else {
+            return Err(SqliteError::new(
+                ErrorCode::NotFound,
+                ErrorCode::NotFound.as_str(),
+            ));
+        };
+        file.file_control_rbucnt(bridge)
+    }
+
+    /// `rbuLockDatabase` (`sqlite3rbu.c:3301-3326`): acquires SHARED then EXCLUSIVE lock on `main`.
+    #[cfg(feature = "rbu-code")]
+    pub(crate) fn rbu_lock_main_exclusive(&self) -> Result<()> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        let Some(file) = inner
+            .db_set
+            .slot(DatabaseId::MAIN)
+            .and_then(|s| s.btree.as_ref())
+            .and_then(|bt| bt.pager().backing_file())
+        else {
+            return Ok(());
+        };
+        file.lock(sqliters_vfs::LockLevel::Shared)?;
+        file.lock(sqliters_vfs::LockLevel::Exclusive)
+    }
+
+    /// `rbuDeleteOalFile` (`sqlite3rbu.c:4001-4009`): deletes `path` using the VFS of `main`.
+    #[cfg(feature = "rbu-code")]
+    pub(crate) fn rbu_vfs_delete(&self, path: &Path) -> Result<()> {
+        let session = self.shared.enter()?;
+        let inner = session.inner();
+        inner.ensure_usable()?;
+        if let Some(bt) = inner
+            .db_set
+            .slot(DatabaseId::MAIN)
+            .and_then(|s| s.btree.as_ref())
+        {
+            let _ = bt.pager().vfs().delete(path, false);
+        }
+        Ok(())
     }
 
     /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_VFSNAME, &z)` (`None`: main): the stack of
