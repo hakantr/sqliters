@@ -93,6 +93,10 @@ corrupt-pgno = ["sqliters/corrupt-pgno"]
 sorter-mmap = ["sqliters/sorter-mmap"]
 # SQLITE_OS_KV_OPTIONAL (off by default)
 kvvfs = ["sqliters/kvvfs"]
+# SQLITE_ENABLE_ATOMIC_WRITE (off by default)
+atomic-write = ["sqliters/atomic-write"]
+# SQLITE_ENABLE_BATCH_ATOMIC_WRITE (off by default)
+batch-atomic-write = ["sqliters/batch-atomic-write"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

@@ -609,6 +609,18 @@ pub fn compile_options() -> Vec<&'static str> {
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }
+    if cfg!(feature = "atomic-write") {
+        // ctime.c:208-209
+        let name = "ENABLE_ATOMIC_WRITE";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "batch-atomic-write") {
+        // ctime.c:211-212
+        let name = "ENABLE_BATCH_ATOMIC_WRITE";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
     if TESTFIXTURE_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) {
         for &name in TESTFIXTURE_EXTRA_OPTIONS {
             let at = v.iter().position(|&o| o > name).unwrap_or(v.len());

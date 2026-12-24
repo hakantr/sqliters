@@ -64,6 +64,10 @@ corrupt-pgno = ["sqliters-core/corrupt-pgno", "sqliters-btree/corrupt-pgno", "sq
 sorter-mmap = ["sqliters-core/sorter-mmap", "sqliters-types/sorter-mmap"]
 # SQLITE_OS_KV_OPTIONAL (off by default)
 kvvfs = ["sqliters-core/kvvfs", "sqliters-vfs/kvvfs", "sqliters-types/kvvfs"]
+# SQLITE_ENABLE_ATOMIC_WRITE (off by default)
+atomic-write = ["sqliters-core/atomic-write", "sqliters-btree/atomic-write", "sqliters-pager/atomic-write", "sqliters-types/atomic-write"]
+# SQLITE_ENABLE_BATCH_ATOMIC_WRITE (off by default)
+batch-atomic-write = ["sqliters-core/batch-atomic-write", "sqliters-btree/batch-atomic-write", "sqliters-pager/batch-atomic-write", "sqliters-vfs/batch-atomic-write", "sqliters-types/batch-atomic-write"]
 
 [[bin]]
 name = "testfixture"

@@ -115,6 +115,10 @@ corrupt-pgno = ["sqliters-core/corrupt-pgno"]
 sorter-mmap = ["sqliters-core/sorter-mmap"]
 # SQLITE_OS_KV_OPTIONAL (os_kv.c "kvvfs" key/value VFS, off by default)
 kvvfs = ["sqliters-core/kvvfs", "sqliters-vfs/kvvfs"]
+# SQLITE_ENABLE_ATOMIC_WRITE (pager.c/memjournal.c single-page atomic write, off by default)
+atomic-write = ["sqliters-core/atomic-write"]
+# SQLITE_ENABLE_BATCH_ATOMIC_WRITE (pager.c/memjournal.c/os_unix.c F2FS batch atomic write + 1a4affa, off by default)
+batch-atomic-write = ["sqliters-core/batch-atomic-write"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

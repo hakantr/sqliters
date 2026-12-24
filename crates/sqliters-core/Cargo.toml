@@ -90,6 +90,10 @@ corrupt-pgno = ["sqliters-btree/corrupt-pgno", "sqliters-types/corrupt-pgno"]
 sorter-mmap = ["sqliters-types/sorter-mmap"]
 # SQLITE_OS_KV_OPTIONAL
 kvvfs = ["sqliters-vfs/kvvfs", "sqliters-types/kvvfs"]
+# SQLITE_ENABLE_ATOMIC_WRITE
+atomic-write = ["sqliters-btree/atomic-write", "sqliters-pager/atomic-write", "sqliters-types/atomic-write"]
+# SQLITE_ENABLE_BATCH_ATOMIC_WRITE
+batch-atomic-write = ["sqliters-btree/batch-atomic-write", "sqliters-pager/batch-atomic-write", "sqliters-vfs/batch-atomic-write", "sqliters-types/batch-atomic-write"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

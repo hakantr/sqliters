@@ -21,6 +21,8 @@ snapshot = []
 8-3-names = ["sqliters-types/8-3-names"]
 # SQLITE_OS_KV_OPTIONAL (os_kv.c "kvvfs" key/value VFS, off by default)
 kvvfs = []
+# SQLITE_ENABLE_BATCH_ATOMIC_WRITE (os_unix.c F2FS batch atomic ioctls, off by default)
+batch-atomic-write = ["sqliters-types/batch-atomic-write"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

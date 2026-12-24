@@ -8934,6 +8934,26 @@ impl Connection {
         Ok(prev)
     }
 
+    /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_NULL_IO, 0)` (`os_unix.c:4179-4183`, trunk `fe0b2bc`):
+    /// closes the underlying database OS descriptor without closing the connection.
+    pub fn file_control_null_io(&self, db_name: Option<&str>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        let id = match db_name {
+            Some(name) => inner.db_set.find_db_id(name),
+            None => Some(DatabaseId::MAIN),
+        }
+        .ok_or_else(|| SqliteError::new(ErrorCode::Error, "no such database"))?;
+        inner
+            .db_set
+            .slot(id)
+            .and_then(|s| s.btree.as_ref())
+            .ok_or_else(|| SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()))?
+            .pager()
+            .null_io()
+    }
+
     /// `sqlite3_file_control(db, zName, SQLITE_FCNTL_RESET_CACHE, 0)` (main.c: `sqlite3BtreeClearCache`,
     /// which empties the page cache of a database that has no transaction open).
     pub fn file_control_reset_cache(&self, db_name: Option<&str>) -> Result<()> {

@@ -87,6 +87,10 @@ corrupt-pgno = []
 sorter-mmap = []
 # SQLITE_OS_KV_OPTIONAL (os_kv.c "kvvfs" key/value VFS, off by default)
 kvvfs = []
+# SQLITE_ENABLE_ATOMIC_WRITE (pager.c/memjournal.c, off by default)
+atomic-write = []
+# SQLITE_ENABLE_BATCH_ATOMIC_WRITE (pager.c/memjournal.c/os_unix.c, off by default)
+batch-atomic-write = []
 
 [lints]
 workspace = true

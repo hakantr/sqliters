@@ -2544,10 +2544,18 @@ impl Pager {
         let result = if wal_mode {
             // subjournalPageIfRequired(pPg); pagerWalFrames(pPager, pPg, 0, 0)
             self.subjournal_page_if_required(pgno).and_then(|()| self.pager_wal_frames_one(pgno))
-        } else if fl & PGHDR_NEED_SYNC != 0 || !self.db_file_modified {
-            self.sync_journal(true).and_then(|()| self.pager_write_pagelist(&[pgno]))
         } else {
-            self.pager_write_pagelist(&[pgno])
+            #[cfg(feature = "batch-atomic-write")]
+            if self.db_kind == DatabaseKind::NamedDisk && !self.uses_temp_file_semantics() {
+                if let Some(jfd) = &self.journal_file {
+                    jfd.journal_create()?;
+                }
+            }
+            if fl & PGHDR_NEED_SYNC != 0 || !self.db_file_modified {
+                self.sync_journal(true).and_then(|()| self.pager_write_pagelist(&[pgno]))
+            } else {
+                self.pager_write_pagelist(&[pgno])
+            }
         };
         match result {
             Ok(()) => {
@@ -3681,6 +3689,14 @@ impl Pager {
     }
 
     #[inline]
+    /// `SQLITE_FCNTL_NULL_IO` (`os_unix.c:4179-4183`, trunk `fe0b2bc`).
+    pub fn null_io(&self) -> Result<()> {
+        let Some(f) = self.file.as_deref() else {
+            return Err(SqliteError::new(ErrorCode::NotFound, ErrorCode::NotFound.as_str()));
+        };
+        f.null_io()
+    }
+
     pub fn vfs(&self) -> &Arc<dyn Vfs> {
         &self.vfs
     }
@@ -4847,6 +4863,34 @@ impl Pager {
 
     /// Lazily opens/initializes the rollback journal on the first page modification of a write
     /// transaction (`pager_open_journal` in `sqlite/src/pager.c:5893`).
+    /// `jrnlBufferSize(pPager)` (`pager.c:1194-1230`): returns `-1` for batch-atomic-write,
+    /// single-page journal size (`JOURNAL_HDR_SZ + JOURNAL_PG_SZ`) for atomic-write, or `0`
+    /// when neither optimization applies.
+    #[cfg(any(feature = "atomic-write", feature = "batch-atomic-write"))]
+    fn jrnl_buffer_size(&self) -> i32 {
+        let dc = self.file.as_deref().map_or(0, VfsFile::device_characteristics);
+        #[cfg(feature = "batch-atomic-write")]
+        if self.db_size > 0 && (dc & sqliters_vfs::IOCAP_BATCH_ATOMIC) != 0 {
+            return -1;
+        }
+        #[cfg(feature = "atomic-write")]
+        {
+            let n_sector = self.journal_sector_size;
+            let sz_page = self.header.page_size;
+            if (dc & (sqliters_vfs::IOCAP_ATOMIC | (sz_page >> 8))) != 0 && n_sector <= sz_page {
+                let hdr_sz = (n_sector as usize).max(MIN_JOURNAL_HEADER_BYTES);
+                let pg_sz = sz_page as usize + 8;
+                return (hdr_sz + pg_sz) as i32;
+            }
+        }
+        0
+    }
+
+    #[cfg(not(any(feature = "atomic-write", feature = "batch-atomic-write")))]
+    fn jrnl_buffer_size(&self) -> i32 {
+        0
+    }
+
     fn ensure_journal_started(&mut self) -> Result<()> {
         if self.journal_started_in_tx {
             return Ok(());
@@ -4892,9 +4936,13 @@ impl Pager {
                                 .journal_path
                                 .as_deref()
                                 .expect("NamedDisk has journal_path");
-                            self.vfs.open(
+                            // pager.c:5961-5968: use sqlite3JournalOpen with jrnlBufferSize(pPager).
+                            let n_spill = self.jrnl_buffer_size();
+                            memjournal::journal_open(
+                                &self.vfs,
                                 Some(jpath),
                                 OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MAIN_JOURNAL,
+                                n_spill,
                             )?
                         }
                         // pager.c:5948-5953 (`tempFile`): flags DELETEONCLOSE|TEMP_JOURNAL|
@@ -6588,27 +6636,124 @@ impl Pager {
             self.notify_backup_restart();
         }
         if needs_db_flush {
+            // pager.c:6648-6656 (`SQLITE_ENABLE_BATCH_ATOMIC_WRITE`): use batch-atomic commit
+            // when the device supports SQLITE_IOCAP_BATCH_ATOMIC, synchronous > 0, no super-journal,
+            // and the rollback journal is still entirely in memory.
+            #[cfg(feature = "batch-atomic-write")]
+            let mut b_batch = super_journal.is_none()
+                && self.db_kind == DatabaseKind::NamedDisk
+                && !self.is_memdb_backing
+                && !self.pager_no_sync()
+                && self.pending_byte_copy.is_none()
+                && self.file.as_deref().is_some_and(|f| {
+                    f.device_characteristics() & sqliters_vfs::IOCAP_BATCH_ATOMIC != 0
+                })
+                && self
+                    .journal_file
+                    .as_deref()
+                    .is_some_and(VfsFile::is_in_memory_journal);
+            #[cfg(not(feature = "batch-atomic-write"))]
+            let b_batch = false;
+
+            // pager.c:6658-6716: decide whether atomic-write direct change-counter update applies
+            // (`SQLITE_ENABLE_ATOMIC_WRITE`), or materialize an in-memory journal onto disk.
+            #[cfg(feature = "atomic-write")]
+            let atomic_direct = if !b_batch {
+                let single_dirty = self.cache.dirty_pgnos_sorted().len() <= 1;
+                let can_direct = super_journal.is_none()
+                    && self.journal_file.is_some()
+                    && self.db_kind == DatabaseKind::NamedDisk
+                    && !self.is_memdb_backing
+                    && self.pending_byte_copy.is_none()
+                    && self.page_count > 0
+                    && self.db_file_size > 0
+                    && self.journal_off == self.jrnl_buffer_size() as u64
+                    && self.page_count >= self.tx_orig_page_count
+                    && single_dirty;
+                if !can_direct {
+                    if let Some(jfd) = &self.journal_file {
+                        jfd.journal_create()?;
+                    }
+                }
+                can_direct
+            } else {
+                false
+            };
+            #[cfg(not(feature = "atomic-write"))]
+            let atomic_direct = false;
+
+            #[cfg(all(not(feature = "atomic-write"), feature = "batch-atomic-write"))]
+            if super_journal.is_some() {
+                if let Some(jfd) = &self.journal_file {
+                    jfd.journal_create()?;
+                }
+            }
+
             // Bump file change counter & version_valid_for on Page 1 (at most once per tx
             // so retrying `commit` after `SQLITE_BUSY` does not double-increment).
             // Skip overwriting Page 1 header when `pending_byte_copy` is active so Page 1
             // retains its serialized `pgsz_src` header while `self.header` remains `pgsz_dest`.
-            if self.page_count > 0 && self.pending_byte_copy.is_none()
-                && (!self.change_count_done || self.cache.is_dirty(1) || self.page_count != self.tx_orig_page_count)
+            if !b_batch
+                && self.page_count > 0
+                && self.pending_byte_copy.is_none()
+                && (!self.change_count_done
+                    || self.cache.is_dirty(1)
+                    || self.page_count != self.tx_orig_page_count)
+            {
+                if atomic_direct {
+                    // pager.c:6465-6506 (`pager_incr_changecounter(pPager, 1)`): direct-write
+                    // page 1 without marking it writable in the journal.
+                    let p1_slot = self.ensure_page_cached(1)?;
+                    if self.page1_raw.as_ref().is_none_or(|(_, n)| *n != self.page_count) {
+                        self.header.database_size_pages = self.page_count;
+                    }
+                    if !self.change_counter_bumped && !self.change_count_done {
+                        self.header.change_counter = self.db_file_vers_cc.wrapping_add(1);
+                        self.header.version_valid_for = self.header.change_counter;
+                        self.header.sqlite_version_number = SQLITE_VERSION_NUMBER;
+                        self.change_counter_bumped = true;
+                    }
+                    self.stamp_page1_header(p1_slot);
+                    let page1_bytes = self.cache.entry_data(p1_slot).to_vec();
+                    self.db_file()?.write_at(&page1_bytes, 0)?;
+                    self.a_stat[PAGER_STAT_WRITE] += 1;
+                    self.db_file_vers_cc =
+                        u32::from_be_bytes(page1_bytes[24..28].try_into().unwrap());
+                    self.db_file_vers.copy_from_slice(&page1_bytes[24..40]);
+                    self.change_count_done = true;
+                } else {
+                    let p1_slot = self.mark_page_writable(1)?;
+                    if self.page1_raw.as_ref().is_none_or(|(_, n)| *n != self.page_count) {
+                        self.header.database_size_pages = self.page_count;
+                    }
+                    if !self.change_counter_bumped && !self.change_count_done {
+                        // `pager_incr_changecounter` → `pager_write_changecounter`:
+                        // `dbFileVers + 1`; `pager_write_pagelist` then copies page 1's bytes
+                        // 24..39 back into `dbFileVers`.
+                        self.header.change_counter = self.db_file_vers_cc.wrapping_add(1);
+                        self.header.version_valid_for = self.header.change_counter;
+                        self.header.sqlite_version_number = SQLITE_VERSION_NUMBER;
+                        self.change_counter_bumped = true;
+                    }
+
+                    self.stamp_page1_header(p1_slot);
+                }
+            } else if b_batch
+                && self.page_count > 0
+                && (!self.change_count_done
+                    || self.cache.is_dirty(1)
+                    || self.page_count != self.tx_orig_page_count)
             {
                 let p1_slot = self.mark_page_writable(1)?;
                 if self.page1_raw.as_ref().is_none_or(|(_, n)| *n != self.page_count) {
                     self.header.database_size_pages = self.page_count;
                 }
                 if !self.change_counter_bumped && !self.change_count_done {
-                    // `pager_incr_changecounter` → `pager_write_changecounter`:
-                    // `dbFileVers + 1`; `pager_write_pagelist` then copies page 1's bytes
-                    // 24..39 back into `dbFileVers`.
                     self.header.change_counter = self.db_file_vers_cc.wrapping_add(1);
                     self.header.version_valid_for = self.header.change_counter;
                     self.header.sqlite_version_number = SQLITE_VERSION_NUMBER;
                     self.change_counter_bumped = true;
                 }
-
                 self.stamp_page1_header(p1_slot);
             }
 
@@ -6625,15 +6770,74 @@ impl Pager {
             // ascending page-number order; pages past the end of the image and pages marked
             // `PGHDR_DONT_WRITE` are skipped.
             let dirty_pgnos = self.cache.dirty_pgnos_sorted();
-            if let Err(error) = self.pager_write_pagelist(&dirty_pgnos) {
-                if let Some(failed) = failed_db_write
-                    && self.vacuum_has_synced_delete_journal()
-                    && error.code == ErrorCode::IoErr
-                    && error.extended_code == extended::SQLITE_IOERR_WRITE
-                {
-                    *failed = true;
+            #[cfg(feature = "batch-atomic-write")]
+            if b_batch {
+                // pager.c:6741-6777 (including trunk 1a4affa): attempt F2FS-style batch atomic
+                // commit; on SQLITE_IOERR (except IOERR_NOMEM), fall back to rollback journal
+                // commit by creating the journal on disk and syncing it BEFORE writing db pages.
+                let batch_res: Result<()> = match self.db_file()?.begin_atomic_write() {
+                    Ok(()) => {
+                        let inner = (|| -> Result<()> {
+                            self.pager_write_pagelist(&dirty_pgnos)?;
+                            if self.page_count > self.db_file_size {
+                                let ps = u64::from(self.header.page_size);
+                                let zero_page = vec![0u8; ps as usize];
+                                let off = u64::from(self.page_count) * ps - ps;
+                                self.db_file()?.write_at(&zero_page, off)?;
+                            }
+                            self.db_file()?.commit_atomic_write()?;
+                            Ok(())
+                        })();
+                        if inner.is_err() {
+                            let _ = self.db_file()?.rollback_atomic_write();
+                        }
+                        inner
+                    }
+                    Err(e) => Err(e),
+                };
+                match batch_res {
+                    Ok(()) => {
+                        if let Some(mut j) = self.journal_file.take() {
+                            let _ = j.close();
+                        }
+                    }
+                    Err(err)
+                        if err.code == ErrorCode::IoErr
+                            && err.extended_code != extended::SQLITE_IOERR_NOMEM =>
+                    {
+                        if let Some(jfd) = &self.journal_file {
+                            if let Err(je) = jfd.journal_create() {
+                                if let Some(mut j) = self.journal_file.take() {
+                                    let _ = j.close();
+                                }
+                                return Err(je);
+                            }
+                        }
+                        b_batch = false;
+                        // trunk 1a4affa (pager.c:6770-6773): sync the newly created on-disk
+                        // journal BEFORE writing any pages to the database file.
+                        self.sync_journal(false)?;
+                    }
+                    Err(err) => {
+                        if let Some(mut j) = self.journal_file.take() {
+                            let _ = j.close();
+                        }
+                        return Err(err);
+                    }
                 }
-                return Err(error);
+            }
+
+            if !b_batch {
+                if let Err(error) = self.pager_write_pagelist(&dirty_pgnos) {
+                    if let Some(failed) = failed_db_write
+                        && self.vacuum_has_synced_delete_journal()
+                        && error.code == ErrorCode::IoErr
+                        && error.extended_code == extended::SQLITE_IOERR_WRITE
+                    {
+                        *failed = true;
+                    }
+                    return Err(error);
+                }
             }
             // sqlite3PcacheCleanAll
             self.cache.clean_all();
@@ -7519,11 +7723,19 @@ impl Pager {
     fn remove_delete_journal(&mut self) -> Result<()> {
         self.journal_off = 0;
         if let Some(mut journal) = self.journal_file.take() {
+            let in_mem = journal.is_in_memory_journal();
             let _ = journal.close();
-            if self.db_kind == DatabaseKind::NamedDisk
+            if !in_mem
+                && self.db_kind == DatabaseKind::NamedDisk
                 && let Some(path) = &self.journal_path
             {
-                self.vfs.delete_existing(path, self.synchronous == 3)?;
+                let extra_sync = self.synchronous == 3
+                    || (cfg!(feature = "batch-atomic-write")
+                        && self.synchronous > 0
+                        && self.file.as_deref().is_some_and(|f| {
+                            f.device_characteristics() & sqliters_vfs::IOCAP_BATCH_ATOMIC != 0
+                        }));
+                self.vfs.delete_existing(path, extra_sync)?;
             }
         }
         Ok(())
@@ -7531,6 +7743,21 @@ impl Pager {
 
     /// pager_end_transaction (pager.c:2117–2161).
     fn finalize_journal_after_tx(&mut self, has_super: bool) -> Result<()> {
+        if self.journal_file.is_none() {
+            self.journal_off = 0;
+            return Ok(());
+        }
+        if self
+            .journal_file
+            .as_deref()
+            .is_some_and(VfsFile::is_in_memory_journal)
+        {
+            self.journal_off = 0;
+            if let Some(mut journal) = self.journal_file.take() {
+                journal.close()?;
+            }
+            return Ok(());
+        }
         if matches!(self.pending_sql_journal_mode,
             Some(SqlJournalModeTransition { target: JournalMode::Wal, .. }))
         {
@@ -11779,6 +12006,117 @@ mod tests {
         assert!(
             last("db-sync").is_some_and(|i| i > last_write && i < delete),
             "the database must be synced before the log is removed: {events:?}"
+        );
+    }
+
+    #[cfg(feature = "atomic-write")]
+    #[test]
+    fn atomic_write_single_page_skips_disk_journal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct AtomicVfs {
+            inner: Arc<MemoryVfs>,
+            journal_opens: Arc<AtomicUsize>,
+        }
+        struct AtomicFile {
+            inner: Box<dyn VfsFile>,
+        }
+        impl VfsFile for AtomicFile {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
+                self.inner.read_at(buf, offset)
+            }
+            fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+                self.inner.write_at(buf, offset)
+            }
+            fn truncate(&self, size: u64) -> Result<()> {
+                self.inner.truncate(size)
+            }
+            fn sync(&self, flags: SyncFlags) -> Result<()> {
+                self.inner.sync(flags)
+            }
+            fn file_size(&self) -> Result<u64> {
+                self.inner.file_size()
+            }
+            fn lock(&self, level: LockLevel) -> Result<()> {
+                self.inner.lock(level)
+            }
+            fn unlock(&self, level: LockLevel) -> Result<()> {
+                self.inner.unlock(level)
+            }
+            fn lock_level(&self) -> LockLevel {
+                self.inner.lock_level()
+            }
+            fn is_readonly(&self) -> bool {
+                self.inner.is_readonly()
+            }
+            fn device_characteristics(&self) -> u32 {
+                sqliters_vfs::IOCAP_ATOMIC
+            }
+            fn sector_size(&self) -> u32 {
+                4096
+            }
+        }
+        impl Vfs for AtomicVfs {
+            fn name(&self) -> &str {
+                "atomic-test"
+            }
+            fn open(&self, path: Option<&Path>, flags: OpenFlags) -> Result<Box<dyn VfsFile>> {
+                if flags.contains(OpenFlags::MAIN_JOURNAL) {
+                    self.journal_opens.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(Box::new(AtomicFile {
+                    inner: self.inner.open(path, flags)?,
+                }))
+            }
+            fn delete(&self, path: &Path, sync_dir: bool) -> Result<()> {
+                self.inner.delete(path, sync_dir)
+            }
+            fn exists(&self, path: &Path) -> Result<bool> {
+                self.inner.exists(path)
+            }
+            fn full_pathname(&self, path: &Path) -> Result<PathBuf> {
+                self.inner.full_pathname(path)
+            }
+        }
+
+        let journal_opens = Arc::new(AtomicUsize::new(0));
+        let vfs: Arc<dyn Vfs> = Arc::new(AtomicVfs {
+            inner: Arc::new(MemoryVfs::new()),
+            journal_opens: Arc::clone(&journal_opens),
+        });
+        let db = Path::new("atomic.db");
+        let mut pager = Pager::open_with_vfs(
+            Arc::clone(&vfs),
+            Some(db),
+            OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MAIN_DB,
+        )
+        .unwrap();
+        // Initial 2-page commit creates the database.
+        pager.begin_write().unwrap();
+        let p1 = pager.allocate_raw_page().unwrap();
+        let p2 = pager.allocate_raw_page().unwrap();
+        assert_eq!((p1, p2), (2, 3));
+        pager.commit().unwrap();
+
+        // Single-page update on IOCAP_ATOMIC device: direct change-counter write, 0 disk journal opens!
+        let before = journal_opens.load(Ordering::Relaxed);
+        pager.begin_write().unwrap();
+        stamp_page(&mut pager, 2, 0x42);
+        pager.commit().unwrap();
+        assert_eq!(
+            journal_opens.load(Ordering::Relaxed),
+            before,
+            "single-page atomic-write commit must not open on-disk journal"
+        );
+
+        // Multi-page update spills to disk journal as usual.
+        pager.begin_write().unwrap();
+        stamp_page(&mut pager, 1, 0x55);
+        stamp_page(&mut pager, 2, 0x56);
+        pager.commit().unwrap();
+        assert!(
+            journal_opens.load(Ordering::Relaxed) > before,
+            "multi-page update must materialize disk journal"
         );
     }
 }
