@@ -47,6 +47,21 @@ pub trait WindowAggregateInstance: Send {
     /// Feeds one row of arguments into this accumulator (`xStep`).
     fn step(&mut self, args: &[RuntimeValue]) -> Result<()>;
 
+    /// True if `step_scoped` / `finalize_scoped` need lent SQL access to the connection
+    /// (`sqlite3_context_db_handle` inside an aggregate such as `vec1_train`).
+    fn needs_scoped_sql(&self) -> bool {
+        false
+    }
+
+    /// Scoped variant of [`Self::step`] receiving temporary access to the active connection.
+    fn step_scoped(
+        &mut self,
+        args: &[RuntimeValue],
+        _sql: Option<&mut dyn crate::ScopedScalarSql>,
+    ) -> Result<()> {
+        self.step(args)
+    }
+
     /// Reads the current window value without consuming accumulator state (`xValue`).
     fn value(&self) -> Result<RuntimeValue> {
         Err(SqliteError::misuse("aggregate does not implement xValue"))
@@ -59,6 +74,14 @@ pub trait WindowAggregateInstance: Send {
 
     /// Finalizes and consumes this accumulator (`xFinal`).
     fn finalize(&mut self) -> Result<RuntimeValue>;
+
+    /// Scoped variant of [`Self::finalize`] receiving temporary access to the active connection.
+    fn finalize_scoped(
+        &mut self,
+        _sql: Option<&mut dyn crate::ScopedScalarSql>,
+    ) -> Result<RuntimeValue> {
+        self.finalize()
+    }
 }
 
 /// Thread-safe factory producing fresh [`WindowAggregateInstance`] states.
@@ -1221,7 +1244,7 @@ struct ProgressHandlerState {
     callback: ScopedProgressCallback,
 }
 
-enum OpenAccumulatorSlot {
+pub(crate) enum OpenAccumulatorSlot {
     Builtin {
         name: String,
         flags: FunctionFlags,
@@ -1238,6 +1261,45 @@ enum OpenAccumulatorSlot {
     },
 }
 
+impl OpenAccumulatorSlot {
+    pub(crate) fn needs_scoped_sql(&self) -> bool {
+        matches!(self, Self::Custom { instance, .. } if instance.needs_scoped_sql())
+    }
+
+    pub(crate) fn step_scoped(
+        &mut self,
+        args: &[RuntimeValue],
+        sql: Option<&mut dyn crate::ScopedScalarSql>,
+    ) -> Result<()> {
+        match self {
+            Self::Custom { name, instance, .. } => {
+                let fn_name = name.as_str();
+                catch_callback_panic(fn_name, || instance.step_scoped(args, sql))
+            }
+            Self::Builtin { .. } => unreachable!("builtin aggregate does not need scoped sql"),
+        }
+    }
+
+    pub(crate) fn finalize_scoped(
+        self,
+        strict_subtype: bool,
+        sql: Option<&mut dyn crate::ScopedScalarSql>,
+    ) -> Result<RuntimeValue> {
+        match self {
+            Self::Custom {
+                name,
+                flags,
+                mut instance,
+                ..
+            } => {
+                let rv = catch_callback_panic(&name, || instance.finalize_scoped(sql))?;
+                enforce_result_subtype_contract(&name, flags, strict_subtype, rv)
+            }
+            Self::Builtin { .. } => unreachable!("builtin aggregate does not need scoped sql"),
+        }
+    }
+}
+
 /// Tracks logical execution steps across both `VdbeVm` opcode execution and relational interpreter
 /// loops, optionally invoking a progress handler callback every `interval` steps, and holds open
 /// stateful aggregate/window accumulators for [`ExecutionContext`].
@@ -1245,7 +1307,7 @@ enum OpenAccumulatorSlot {
 pub struct ProgressTracker {
     op_count: u64,
     handler: Option<ProgressHandlerState>,
-    open_accumulators: Vec<Option<OpenAccumulatorSlot>>,
+    pub(crate) open_accumulators: Vec<Option<OpenAccumulatorSlot>>,
 }
 
 impl std::fmt::Debug for ProgressTracker {

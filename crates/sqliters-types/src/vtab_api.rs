@@ -393,6 +393,14 @@ pub trait VTabHostContext {
     fn defensive(&self) -> bool {
         false
     }
+    /// Sets `SQLITE_DBCONFIG_DEFENSIVE` and returns the previous value.
+    fn set_defensive(&mut self, _on: bool) -> bool {
+        false
+    }
+    /// Sets `SQLITE_DBCONFIG_WRITABLE_SCHEMA` and returns the previous value.
+    fn set_writable_schema(&mut self, _on: bool) -> bool {
+        false
+    }
     /// Live prepared statements on this connection (`sqlite3_next_stmt` order: newest first),
     /// for the `sqlite_stmt` virtual table (`ext/misc/stmt.c:218`).
     fn stmt_vtab_rows(&mut self) -> Vec<StmtVtabRow> {

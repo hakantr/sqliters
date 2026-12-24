@@ -101,6 +101,8 @@ filestat = []
 walstat = []
 # SQLITE_ENABLE_RBU (ext/rbu/sqlite3rbu.c, off by default)
 rbu = []
+# ext/vec1 (sqlite/ext/vec1/vec1.c, off by default)
+vec1 = []
 
 [lints]
 workspace = true

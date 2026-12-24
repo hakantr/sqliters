@@ -8,6 +8,8 @@ pub mod backup;
 pub mod blob;
 #[cfg(feature = "rbu-code")]
 pub mod rbu;
+#[cfg(feature = "vec1")]
+pub mod vec1;
 pub mod session;
 pub(crate) mod attach;
 pub(crate) mod busy;
@@ -1079,6 +1081,35 @@ impl ScopedScalarSql for ScopedScalarSession<'_> {
     }
 }
 
+pub(crate) fn load_extension_in_inner(
+    inner: &mut ConnectionInner,
+    file: &str,
+    _proc_name: Option<&str>,
+) -> Result<()> {
+    #[cfg(feature = "vec1")]
+    {
+        let raw = file.trim();
+        let tail = Path::new(raw)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(raw);
+        let stem = tail
+            .strip_suffix(".so")
+            .or_else(|| tail.strip_suffix(".dylib"))
+            .or_else(|| tail.strip_suffix(".dll"))
+            .unwrap_or(tail);
+        if stem.eq_ignore_ascii_case("vec1") || stem.eq_ignore_ascii_case("vec1testscalar") {
+            return crate::vec1::register_vec1_in_inner(inner);
+        }
+    }
+    #[cfg(not(feature = "vec1"))]
+    let _ = (inner, file);
+    Err(SqliteError::new(
+        ErrorCode::Error,
+        format!("{file}: cannot open shared object file: No such file or directory"),
+    ))
+}
+
 pub(crate) fn call_scoped_scalar_in_session(
     shared: &Arc<ConnectionShared>,
     inner: &mut ConnectionInner,
@@ -1877,6 +1908,8 @@ pub(crate) struct ConnectionInner {
     c_builtin_collation_expire_seq: Option<u64>,
     pub(crate) default_locking_mode: LockingMode,
     pub(crate) writable_schema: bool,
+    pub(crate) load_ext_enabled: bool,
+    pub(crate) load_ext_sql_enabled: bool,
     pub(crate) working_dir: Option<PathBuf>,
     pub(crate) busy_policy: BusyPolicy,
     /// The read transactions a read program began itself (OP_Transaction:
@@ -5471,6 +5504,8 @@ impl Connection {
             c_builtin_collation_expire_seq: None,
             default_locking_mode: LockingMode::Normal,
             writable_schema: false,
+            load_ext_enabled: false,
+            load_ext_sql_enabled: false,
             working_dir: None,
             busy_policy: BusyPolicy::default(),
             machine_lazy_reads: Vec::new(),
@@ -5538,6 +5573,15 @@ impl Connection {
         let conn = Self { shared };
         #[cfg(feature = "memory-management")]
         register_live_connection_for_memory_mgmt(&conn.shared);
+        #[cfg(feature = "vec1")]
+        {
+            if let Err(err) = crate::vec1::register_vec1(&conn) {
+                return Err(SqliteError::with_extended(
+                    err.extended_code,
+                    format!("automatic extension loading failed: {}", err.message),
+                ));
+            }
+        }
         // openDatabase(): sqlite3AutoLoadExtensions(db) runs the automatic extensions in the
         // order they were registered; the first that fails makes the open fail
         for ext in auto_extensions() {
@@ -8609,6 +8653,42 @@ impl Connection {
         } else {
             false
         }
+    }
+
+    /// Enables or disables extension loading (`sqlite3_enable_load_extension`, loadext.c:833).
+    pub fn enable_load_extension(&self, enabled: bool) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        inner.load_ext_enabled = enabled;
+        inner.load_ext_sql_enabled = enabled;
+        Ok(())
+    }
+
+    /// Queries or sets `SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION` (C API only, main.c:4714).
+    pub fn db_config_enable_load_extension(&self, enabled: Option<bool>) -> bool {
+        if let Ok(mut session) = self.shared.enter() {
+            if session.inner().ensure_usable().is_err() {
+                return false;
+            }
+            if let Some(flag) = enabled {
+                session.inner_mut().load_ext_enabled = flag;
+            }
+            session.inner().load_ext_enabled
+        } else {
+            false
+        }
+    }
+
+    /// Loads a built-in loadable extension by file path (`sqlite3_load_extension`, loadext.c:800).
+    pub fn load_extension(&self, file: &str, proc_name: Option<&str>) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        if !inner.load_ext_enabled {
+            return Err(SqliteError::new(ErrorCode::Error, "not authorized"));
+        }
+        load_extension_in_inner(inner, file, proc_name)
     }
 
     /// Enables or disables `PRAGMA trusted_schema` (`SQLITE_DBCONFIG_TRUSTED_SCHEMA`) on this connection.
@@ -13512,7 +13592,11 @@ impl Statement {
         let file_reader = self.category == Some(StmtCategory::Read)
             && self.c_machine.as_ref().map_or(self.requires_schema, |program| program.b_is_reader);
         if file_reader && !self.read_io_during_prepare
-            && let Err(error) = &result && error.code == ErrorCode::IoErr
+            && let Err(error) = &result
+            // vdbeaux.c:3474-3512 `sqlite3VdbeHalt`: on a read-only statement with `bIsReader`,
+            // `SQLITE_NOMEM`, `SQLITE_IOERR`, and `SQLITE_FULL` are special errors that force
+            // `sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK)` (unlike INTERRUPT/TOOBIG/CORRUPT).
+            && matches!(error.code, ErrorCode::IoErr | ErrorCode::NoMem | ErrorCode::Full)
             && !self.c_machine_vm.as_ref().is_some_and(|vm| vm.has_sort_callback_error())
             && let Some(hid) = self.handle_id
         {
