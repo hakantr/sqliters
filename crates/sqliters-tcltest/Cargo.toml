@@ -78,6 +78,8 @@ filestat = ["sqliters-core/filestat", "sqliters-btree/filestat", "sqliters-pager
 walstat = ["sqliters-core/walstat", "sqliters-btree/walstat", "sqliters-pager/walstat", "sqliters-types/walstat"]
 # SQLITE_ENABLE_RBU (off by default)
 rbu = ["sqliters-core/rbu", "sqliters-vfs/rbu", "sqliters-types/rbu"]
+# ext/vec1 (off by default)
+vec1 = ["sqliters-core/vec1", "sqliters-types/vec1"]
 
 [[bin]]
 name = "testfixture"

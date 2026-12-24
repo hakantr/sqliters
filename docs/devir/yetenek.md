@@ -1484,3 +1484,44 @@ Koordinatör Tur 26 yönergesindeki **Görev 26A** (`F2.20` C trunk `9c488afe` h
   - Varsayılan `tclsuite`: `with2` **78/78**, `memsubsys1` **23/23**, `ctime` **90/90**, `imposter1` **11/11**, `wal2` **265/265** — **5/5 dosya %100 PASS**.
   - CLI & birim testler: `fptest01.sql` **18/18 (0 hata)**, bağımsız `target/debug/rbu` (güncelleme + `-vacuum` + `integrity_check: ok`) **PASS**, `sqliters-pager --lib` **38/38 PASS**, `sqliters-types --lib` **18/18 PASS**.
 - **Süreç & çalışma ağacı:** `ps` ile bu worktree'ye ait sahipsiz süreç **0**; yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli.
+
+
+---
+
+# Tur 36 (Koordinatör Tur 27 — `F4.10` `ext/vec1` Vektör ANN Arama Eklentisi Portu, 2026-12-24)
+
+Koordinatör Tur 27 yönergesindeki `F4.10` (`sqlite/ext/vec1/vec1.c`, 13.333 satır, v0.8) eklentisi, `#![forbid(unsafe_code)]`, yalnız `std` (sıfır harici crate, SIMD `unsafe` yok, skaler çok-iş-parçacıklı C yolu), R+ `membudget` bellek muhasebesi ve varsayılan kapalı `vec1` Cargo feature'ı altında (hem varsayılan hem `--features vec1` derlemesinde **0 `PRAGMA compile_options` farkı**) eksiksiz port edilip 3 mantıksal commit hâlinde doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `acdad5b3..HEAD`, baz `main` = `dd1bcd4e`):**
+
+1. `acdad5b3` — **`vec1` çekirdek portu ve alt-yapı kancaları (`crates/sqliters-core/src/vec1/` + `sqliters-{types,core,cli}`, `src/lib.rs`):**
+   - `Cargo.toml`, `crates/sqliters-{types,core,cli}/Cargo.toml`: varsayılan kapalı `vec1` feature'ı (`compile_options.rs`'ye eklenmez, C'deki gibi yüklenebilir eklenti).
+   - `crates/sqliters-types/src/vtab_api.rs` & `crates/sqliters-core/src/vtab.rs`: `VTabHostContext::{set_defensive, set_writable_schema}` (`vec1RenameMethod` / `vec1alter.test`).
+   - `crates/sqliters-core/src/{execution_context.rs,vdbe_host.rs,lib.rs,cgen.rs}` & `src/lib.rs`:
+     - `WindowAggregateInstance::{needs_scoped_sql, step_scoped, finalize_scoped}` (`vec1_train` içinde `json_each` ve `progress`/`profile` SQL geri çağrıları).
+     - `Connection::{enable_load_extension, db_config_enable_load_extension, load_extension}` ve SQL `load_extension(...)` kancası (`vec1` / `vec1testscalar` statik yükleme + `VEC1_STATIC` eşliği).
+     - `cgen.rs`: `has_integrity` listesine `"vec1"` eklendi (`PRAGMA integrity_check` → `OP_VIntegrity`).
+     - `crates/sqliters-core/src/lib.rs`: `sqlite3VdbeHalt` (`vdbeaux.c:3474-3512`) okuyucu özel-hata kuralı tamamlandı: `b_is_reader` okuyucu deyimlerinde `SQLITE_IOERR` yanında `SQLITE_NOMEM` ve `SQLITE_FULL` da etkin işlemi geri alır (`vec1faultA` OOM tutarlılığı).
+   - `crates/sqliters-core/src/vec1/` (~8.300 satır, `#![forbid(unsafe_code)]`):
+     - `mod.rs`: `Vec1TabList`, skaler fonksiyonlar (`vec1_info`, `vec1_from_json`, `vec1_to_json`, `vec1_to_json_f`, `vec1_to_json_i`, `vec1_l2_distance`, `vec1_cos_distance`, `vec1_config`), `json_each` yapılandırma ayrıştırıcısı, `register_vec1`.
+     - `math.rs`: sabitler, R+ `membudget::charge` / `Vec1Buffer`, BE u32/u64 & güvenli varint (`VEC1_META_PADDING` sıfır tampon eşliği), skaler vektör matematiği (L2/cos, WHT, OPQ döndürme, PQ/BQ kodlama ve LUT), PCG32 `Vec1Random`, ANN yığını + birleştirme sıralaması, ikili model kodlayıcı/çözücü.
+     - `meta.rs`: `VEC1_META_*` üst-veri sıkıştırma, filtreleme ve bütünlük doğrulaması.
+     - `train.rs`: `vec1_train` yığın işlevi (`TrainVectors`, K-means++/||, Lloyd, `std::thread::scope` çok-iş-parçacıklı PQ kod kitabı eğitimi, bloklu Jacobi SVD + `svd_self_test`, OPQ kovaryans/döndürme, WHT, `progress`/`profile` SQL geri çağrıları).
+     - `vtab.rs`: `vec1` ve ad-verimsiz (`eponymous`) `vec1cat` sanal tabloları (`xCreate`/`xConnect`/`xBestIndex` + `vtab_in`/`collation`/`LIMIT`/`SQLITE_CONSTRAINT`, `xFilter`/`xNext`/`xColumn`/`xRowid` flat/PQ/BQ/streaming/SQL yedek yolu + `distance` istatistikleri, `xUpdate` + `rebuild`/`blocksize`/`blocksize-min`, `xBegin`/`xSync`/`xRollback`/`xSavepoint`/`xRelease`/`xRollbackTo`, `xRename`, `xIntegrity`).
+2. `a0abaedb` — **`sqliters-tcltest` kancaları, saf `bytearray` koruması ve `lmap` (`crates/sqliters-tcltest/`):**
+   - Varsayılan kapalı `vec1` feature'ı, `$db enable_load_extension`, `SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION`, `sqlite3_load_extension`, statik `vec1`/`vec1testscalar`.
+   - `interp.rs`/`harness.rs`: `db eval` liste öğelerinde `Rep::PureByteArray` (`foreach`/`lindex`), saf bytearray üzerinde `string range`/`string replace` (Tcl 8.6 `StringRangeCmd`/`StringReplaceCmd` eşliği) ve Tcl 8.6 `lmap` komutu.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Tam `sqlite/ext/vec1/test/vec1*.test` süiti (`--features vec1` `tclsuite`, 56 dosya = 55 `.test` + `vec1_common.tcl`):** **55/55 dosya %100 PASS (14.036/14.036 alt test, 0 hata, 0 betik hatası, 0 panik):**
+  - **Normal 45 dosya (7.054 alt test):** `vec1aa` (39), `vec1ab` (41), `vec1ac` (13), `vec1alter` (15), `vec1binary` (1029), `vec1binary2` (824), `vec1blocksize` (11), `vec1bqcos` (8), `vec1bucket` (20), `vec1cat` (32), `vec1cat2` (21), `vec1config` (48), `vec1corrupt` (264), `vec1create` (24), `vec1delete` (55), `vec1error` (12), `vec1fixed` (16), `vec1flat` (98), `vec1func` (29), `vec1growth` (137), `vec1intck` (43), `vec1intck2` (5), `vec1ivf` (5), `vec1join` (4), `vec1limit` (31), `vec1meta` (44), `vec1meta2` (275), `vec1meta3` (45), `vec1nan` (8), `vec1overflow` (4), `vec1pq` (19), `vec1query` (8), `vec1rebuild` (603), `vec1rollback` (24), `vec1rotate` (11), `vec1rotate2` (4), `vec1round` (7), `vec1rowid` (41), `vec1scalar` (7), `vec1stream` (27), `vec1stream2` (2971), `vec1train` (37), `vec1update` (20), `vec1update2` (7), `vec1version` (68).
+  - **Faultsim 10 dosya (6.982 alt test):** `vec1fault1` (2656), `vec1fault2` (157), `vec1fault3` (2626), `vec1fault4` (285), `vec1fault5` (137), `vec1fault6` (189), `vec1fault7` (158), `vec1fault8` (316), `vec1fault9` (148), `vec1faultA` (310).
+- **Clippy & `PRAGMA compile_options`:**
+  - `cargo clippy --no-deps --features vec1`: tüm `vec1/` dosyalarında **0 uyarı, 0 hata**.
+  - `diff -u` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters` `PRAGMA compile_options`): hem `--features vec1` CLI hem varsayılan CLI'de **0 fark (0 sızıntı)**.
+  - `--features vec1` CLI: `SELECT vec1_info();` → `version 0.8 (Scalar, multi-threaded)`; varsayılan CLI'de `no such function: vec1_info`.
+- **Varsayılan ikililer & regresyon doğrulaması:**
+  - `nice -n 19 cargo build -j 4 -p sqliters-cli -p sqliters-tcltest --bins`: **0 hata, 0 uyarı**.
+  - Varsayılan `tclsuite`: `memsubsys1` **23/23**, `ctime` **90/90**, `types3` **18/18**, `malloc4` **28/28** — **%100 PASS**.
+- **Süreç & çalışma ağacı:** `ps` ile bu worktree'ye ait sahipsiz süreç **0**; `/tmp/v1*` temiz; yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli.

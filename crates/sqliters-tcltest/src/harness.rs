@@ -702,6 +702,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("register_box_geom", "register_box_geom"),
     ("register_box_query", "register_box_query"),
     ("load_static_extension", "load_static_extension"),
+    ("sqlite3_load_extension", "sqlite3_load_extension"),
     ("sqlite3_declare_vtab", "sqlite3_declare_vtab"),
     ("sqlite3_fts5_may_be_corrupt", "sqlite3_fts5_may_be_corrupt"),
     ("sqlite3_fts5_create_function", "sqlite3_fts5_create_function"),
@@ -5609,7 +5610,7 @@ fn dispatch_host_builtin(
                     Rep::Int => "int",
                     Rep::Double => "double",
                     Rep::List => "list",
-                    Rep::ByteArray => "bytearray",
+                    Rep::ByteArray | Rep::PureByteArray => "bytearray",
                     Rep::Infer | Rep::Str | Rep::Lit => "",
                 }
             }
@@ -5898,6 +5899,7 @@ fn dispatch_host_builtin(
         }
         "sqlite3_busy_timeout" => cmd_busy_timeout(host, invoked_name, args),
         "load_static_extension" => cmd_load_static_extension(host, invoked_name, args),
+        "sqlite3_load_extension" => cmd_sqlite3_load_extension(host, invoked_name, args),
         "register_dbstat_vtab" => cmd_register_dbstat_vtab(host, invoked_name, args),
         "register_wholenumber_module" => cmd_register_wholenumber_module(host, invoked_name, args),
         "register_schema_module" => cmd_register_schema_module(host, invoked_name, args),
@@ -7515,8 +7517,14 @@ fn dispatch_db_method(
             }
             Ok(String::new())
         }
-        "enable_load_extension"
-        | "rekey"
+        "enable_load_extension" => {
+            let on = parse_tcl_bool(&args[1]).map_err(TclControl::Error)?;
+            let (conn, _) = checkout_db_conn(host, db_id)?;
+            conn.enable_load_extension(on)
+                .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+            Ok(String::new())
+        }
+        "rekey"
         | "key" => Ok(String::new()),
         other => Err(TclControl::Error(format!(
             "bad option \"{other}\" to db handle \"{db_name}\""
@@ -8609,7 +8617,7 @@ fn db_eval(
                         // (dbEvalColumnValue: a BLOB is a Tcl byte array, one character per byte)
                         for v in row.values() {
                             let scalar = value_to_tcl_scalar(v, &nv);
-                            flat_types.push(if scalar.bytearray { crate::interp::Rep::Infer } else { scalar.rep });
+                            flat_types.push(if scalar.bytearray { crate::interp::Rep::PureByteArray } else { scalar.rep });
                             flat_out.push(scalar.text);
                         }
                     }
@@ -11340,6 +11348,19 @@ fn cmd_sqlite3_db_config(host: &SharedHost, cmd_name: &str, args: &[String]) -> 
             None => None,
         };
         return Ok(i32::from(conn.db_config_enable_fts3_tokenizer(set)).to_string());
+    }
+    if opt == "ENABLE_LOAD_EXTENSION" {
+        let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+        let set = match args.get(2) {
+            Some(v) => {
+                let v = parse_tcl_int(v.trim()).ok_or_else(|| {
+                    TclControl::Error(format!("expected integer but got \"{v}\""))
+                })?;
+                (v >= 0).then_some(v > 0)
+            }
+            None => None,
+        };
+        return Ok(i32::from(conn.db_config_enable_load_extension(set)).to_string());
     }
     if opt == "LEGACY_FILE_FORMAT" {
         let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
@@ -15612,6 +15633,23 @@ pub(crate) fn resolve_db_conn_and_cmd_name(
     Ok((id, Arc::clone(&db.conn), cmd_name))
 }
 
+fn cmd_sqlite3_load_extension(
+    host: &SharedHost,
+    invoked_name: &str,
+    args: &[String],
+) -> TclResult<String> {
+    if args.len() < 2 || args.len() > 3 {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{invoked_name} DB FILE ?PROC?\""
+        )));
+    }
+    let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+    let proc_name = args.get(2).map(String::as_str);
+    conn.load_extension(&args[1], proc_name)
+        .map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
+    Ok(String::new())
+}
+
 fn cmd_load_static_extension(
     host: &SharedHost,
     invoked_name: &str,
@@ -15689,6 +15727,8 @@ fn cmd_load_static_extension(
             "diskused" => sqliters_core::misc_ext::diskused::register_diskused(&conn),
             "zipfile" => sqliters_core::misc_ext::zipfile::register_zipfile(&conn),
             "sqlar" => sqliters_core::misc_ext::sqlar::register_sqlar(&conn),
+            #[cfg(feature = "vec1")]
+            "vec1" | "vec1testscalar" => sqliters_core::vec1::register_vec1(&conn),
             "vtablog" => conn.register_module(Arc::new(crate::vtab_helpers::VtabLogModule)),
             other => {
                 return Err(TclControl::Error(format!(

@@ -127,6 +127,8 @@ filestat = ["sqliters/filestat"]
 walstat = ["sqliters/walstat"]
 # SQLITE_ENABLE_RBU (off by default)
 rbu = ["sqliters/rbu"]
+# ext/vec1 (off by default)
+vec1 = ["sqliters/vec1"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

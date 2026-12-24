@@ -623,6 +623,66 @@ impl<'a> MachineHost<'a> {
         crate::call_scoped_scalar_in_session(shared, self.inner, invocation, args)
     }
 
+    fn agg_step_scoped(&mut self, id: usize, args: &[RuntimeValue]) -> Result<()> {
+        let Some(mut slot) = self
+            .inner
+            .progress
+            .open_accumulators
+            .get_mut(id)
+            .and_then(Option::take)
+        else {
+            return Err(SqliteError::misuse("aggregate step on unopened accumulator"));
+        };
+        let res = if let Some(shared) = self.scoped_connection {
+            let mut session = crate::ScopedScalarSession {
+                shared,
+                inner: &mut *self.inner,
+            };
+            slot.step_scoped(args, Some(&mut session))
+        } else {
+            slot.step_scoped(args, None)
+        };
+        if let Some(cell) = self.inner.progress.open_accumulators.get_mut(id) {
+            *cell = Some(slot);
+        }
+        res
+    }
+
+    fn agg_finalize_scoped(&mut self, id: usize) -> Result<RuntimeValue> {
+        let Some(slot) = self
+            .inner
+            .progress
+            .open_accumulators
+            .get_mut(id)
+            .and_then(Option::take)
+        else {
+            return Err(SqliteError::misuse("aggregate finalize on unopened accumulator"));
+        };
+        let strict = self.inner.strict_subtype;
+        if let Some(shared) = self.scoped_connection {
+            let mut session = crate::ScopedScalarSession {
+                shared,
+                inner: &mut *self.inner,
+            };
+            slot.finalize_scoped(strict, Some(&mut session))
+        } else {
+            slot.finalize_scoped(strict, None)
+        }
+    }
+
+    fn call_load_extension(&mut self, args: &[RuntimeValue]) -> Result<RuntimeValue> {
+        if !self.inner.load_ext_sql_enabled {
+            return Err(SqliteError::new(ErrorCode::Error, "not authorized"));
+        }
+        let file = args[0].value.to_text_lossy();
+        let proc_name = args.get(1).and_then(|v| match &v.value {
+            Value::Null => None,
+            other => Some(other.to_text_lossy()),
+        });
+        crate::load_extension_in_inner(self.inner, &file, proc_name.as_deref())?;
+        Ok(RuntimeValue::plain(Value::Null))
+    }
+
     fn custom_collation_impl(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32> {
         if let Some(shared) = self.scoped_connection
             && let Some(callback) = self.inner.collations.get_scoped(&coll.name)
@@ -749,6 +809,12 @@ macro_rules! host_common {
             if let Some(result) = self.call_scoped_function(func, args) {
                 return result;
             }
+            if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
+                && func.name.eq_ignore_ascii_case("load_extension")
+                && (args.len() == 1 || args.len() == 2)
+            {
+                return self.call_load_extension(args);
+            }
             #[cfg(feature = "filestat")]
             if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
                 && func.name.eq_ignore_ascii_case("sqlite_filestat")
@@ -868,6 +934,16 @@ macro_rules! host_common {
         }
 
         fn agg_step(&mut self, id: usize, args: &[RuntimeValue]) -> Result<()> {
+            if self
+                .host_inner()
+                .progress
+                .open_accumulators
+                .get(id)
+                .and_then(Option::as_ref)
+                .is_some_and(crate::execution_context::OpenAccumulatorSlot::needs_scoped_sql)
+            {
+                return self.agg_step_scoped(id, args);
+            }
             self.svc().agg_step(AggregateStepId(id), args)
         }
 
@@ -880,6 +956,16 @@ macro_rules! host_common {
         }
 
         fn agg_finalize(&mut self, id: usize) -> Result<RuntimeValue> {
+            if self
+                .host_inner()
+                .progress
+                .open_accumulators
+                .get(id)
+                .and_then(Option::as_ref)
+                .is_some_and(crate::execution_context::OpenAccumulatorSlot::needs_scoped_sql)
+            {
+                return self.agg_finalize_scoped(id);
+            }
             self.svc().agg_finalize(AggregateStepId(id))
         }
 
@@ -1571,6 +1657,64 @@ impl WriteHost<'_, '_> {
             shared: &shared,
             inner: &mut *self.ctx.inner,
         }))
+    }
+
+    fn agg_step_scoped(&mut self, id: usize, args: &[RuntimeValue]) -> Result<()> {
+        let Some(mut slot) = self
+            .ctx
+            .inner
+            .progress
+            .open_accumulators
+            .get_mut(id)
+            .and_then(Option::take)
+        else {
+            return Err(SqliteError::misuse("aggregate step on unopened accumulator"));
+        };
+        self.ctx.publish();
+        let shared = self.ctx.shared.arc();
+        let mut session = crate::ScopedScalarSession {
+            shared: &shared,
+            inner: &mut *self.ctx.inner,
+        };
+        let res = slot.step_scoped(args, Some(&mut session));
+        if let Some(cell) = self.ctx.inner.progress.open_accumulators.get_mut(id) {
+            *cell = Some(slot);
+        }
+        res
+    }
+
+    fn agg_finalize_scoped(&mut self, id: usize) -> Result<RuntimeValue> {
+        let Some(slot) = self
+            .ctx
+            .inner
+            .progress
+            .open_accumulators
+            .get_mut(id)
+            .and_then(Option::take)
+        else {
+            return Err(SqliteError::misuse("aggregate finalize on unopened accumulator"));
+        };
+        self.ctx.publish();
+        let strict = self.ctx.strict_subtype;
+        let shared = self.ctx.shared.arc();
+        let mut session = crate::ScopedScalarSession {
+            shared: &shared,
+            inner: &mut *self.ctx.inner,
+        };
+        slot.finalize_scoped(strict, Some(&mut session))
+    }
+
+    fn call_load_extension(&mut self, args: &[RuntimeValue]) -> Result<RuntimeValue> {
+        if !self.ctx.inner.load_ext_sql_enabled {
+            return Err(SqliteError::new(ErrorCode::Error, "not authorized"));
+        }
+        let file = args[0].value.to_text_lossy();
+        let proc_name = args.get(1).and_then(|v| match &v.value {
+            Value::Null => None,
+            other => Some(other.to_text_lossy()),
+        });
+        crate::load_extension_in_inner(&mut *self.ctx.inner, &file, proc_name.as_deref())?;
+        Ok(RuntimeValue::plain(Value::Null))
     }
 
     fn custom_collation_impl(&mut self, coll: &CollRt, a: &[u8], b: &[u8]) -> Result<i32> {

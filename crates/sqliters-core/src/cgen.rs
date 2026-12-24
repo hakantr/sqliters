@@ -1167,7 +1167,7 @@ impl Host for CgenHost<'_> {
             }
             None => return None,
         };
-        let has_integrity = ["fts3", "fts4", "fts5", "rtree", "rtree_i32", "vtablog"]
+        let has_integrity = ["fts3", "fts4", "fts5", "rtree", "rtree_i32", "vtablog", "vec1"]
             .iter()
             .any(|m| reg_name.eq_ignore_ascii_case(m));
         Some(VtabModule {

@@ -1585,6 +1585,28 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     fn defensive(&self) -> bool {
         self.ctx.inner.db_set.defensive()
     }
+    fn set_defensive(&mut self, on: bool) -> bool {
+        let prev = self.ctx.inner.db_set.defensive();
+        let cur = self.ctx.inner.db_set.set_defensive(on);
+        self.ctx.inner.sync_writable_schema();
+        if prev != cur {
+            self.ctx.inner.schema_generation += 1;
+            self.ctx.inner.db_set.c_expire_all();
+            self.ctx.inner.v1_expire_generation += 1;
+        }
+        prev
+    }
+    fn set_writable_schema(&mut self, on: bool) -> bool {
+        let prev = self.ctx.inner.db_set.writable_schema_flag();
+        self.ctx.inner.db_set.set_writable_schema_flag(on);
+        self.ctx.inner.sync_writable_schema();
+        if prev != on {
+            self.ctx.inner.schema_generation += 1;
+            self.ctx.inner.db_set.c_expire_all();
+            self.ctx.inner.v1_expire_generation += 1;
+        }
+        prev
+    }
     fn stmt_vtab_rows(&mut self) -> Vec<sqliters_types::StmtVtabRow> {
         self.ctx.inner.stmt_vtab_rows()
     }

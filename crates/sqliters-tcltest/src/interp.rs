@@ -77,6 +77,9 @@ pub(crate) enum Rep {
     /// to it, Tcl_GetByteArrayFromObj): `typePtr` is the byte-array type but `bytes` is set, so
     /// tclsqlite binds it as TEXT (tclsqlite.c:1524).
     ByteArray,
+    /// A pure byte-array element inside a list (e.g. a BLOB returned by `db eval`): no string
+    /// representation yet, so extracting it via `foreach`/`lindex` restores `bytearray = true`.
+    PureByteArray,
 }
 
 impl From<String> for TclScalar {
@@ -422,6 +425,7 @@ const DEFAULT_TCL_BUILTINS: &[(&str, &str)] = &[
     ("if", "if"),
     ("for", "for"),
     ("foreach", "foreach"),
+    ("lmap", "lmap"),
     ("while", "while"),
     ("switch", "switch"),
     ("break", "break"),
@@ -1985,6 +1989,10 @@ impl<'scope> TclInterp<'scope> {
                 let elem: Vec<Rep> = word_reps.iter().skip(1).map(|r| elem_rep(Some(r))).collect();
                 self.cmd_foreach(args, &elem)
             }
+            "lmap" => {
+                let elem: Vec<Rep> = word_reps.iter().skip(1).map(|r| elem_rep(Some(r))).collect();
+                self.cmd_lmap(args, &elem)
+            }
             "while" => self.cmd_while(args),
             "switch" => self.cmd_switch(args),
             "break" => Err(TclControl::Break),
@@ -2076,7 +2084,12 @@ impl<'scope> TclInterp<'scope> {
                     && let Ok(idx) = args[1].trim().parse::<usize>()
                     && let Some(r) = self.list_elem_type(&args[0], idx)
                 {
-                    self.last_result_rep = r;
+                    if r == Rep::PureByteArray {
+                        self.last_result_is_bytearray = true;
+                        self.last_result_rep = Rep::Infer;
+                    } else {
+                        self.last_result_rep = r;
+                    }
                 }
                 Ok(out)
             }
@@ -2128,6 +2141,23 @@ impl<'scope> TclInterp<'scope> {
                     }
                 }
                 let out = self.cmd_string(args)?;
+                // (Tcl 8.6 StringRangeCmd / StringReplaceCmd: operating on a pure byte-array
+                // produces a pure byte-array when the replacement, if any, is also byte-array)
+                if args.first().map(String::as_str) == Some("range")
+                    && arg_types.get(1).copied().unwrap_or(false)
+                {
+                    self.last_result_is_bytearray = true;
+                    self.last_result_rep = Rep::Infer;
+                    return Ok(out);
+                }
+                if args.first().map(String::as_str) == Some("replace")
+                    && arg_types.get(1).copied().unwrap_or(false)
+                    && (args.len() < 5 || arg_types.get(4).copied().unwrap_or(false))
+                {
+                    self.last_result_is_bytearray = true;
+                    self.last_result_rep = Rep::Infer;
+                    return Ok(out);
+                }
                 // (length/first/last/compare/... return numbers; the others new string objects)
                 self.last_result_rep = if matches!(
                     args.first().map(String::as_str),
@@ -2842,7 +2872,12 @@ impl<'scope> TclInterp<'scope> {
                     } else {
                         *elem
                     };
-                    self.set_scalar(vname, TclScalar { text: val, bytearray: false, canonical_list: false, rep })
+                    let (bytearray, rep) = if rep == Rep::PureByteArray {
+                        (true, Rep::Infer)
+                    } else {
+                        (false, rep)
+                    };
+                    self.set_scalar(vname, TclScalar { text: val, bytearray, canonical_list: false, rep })
                         .map_err(TclControl::Error)?;
                 }
             }
@@ -2857,6 +2892,67 @@ impl<'scope> TclInterp<'scope> {
             }
         }
         Ok(String::new())
+    }
+
+    fn cmd_lmap(&mut self, args: &[String], elem_reps: &[Rep]) -> TclResult<String> {
+        if args.len() < 3 || args.len().is_multiple_of(2) {
+            return Err(TclControl::Error(
+                "wrong # args: should be \"lmap varList list ?varList list ...? command\""
+                    .to_string(),
+            ));
+        }
+        let body = args.last().unwrap();
+        let pairs_slice = &args[..args.len() - 1];
+        let mut specs: Vec<(Vec<String>, Vec<String>, Rep)> = Vec::new();
+        let mut max_iters = 0usize;
+
+        for (pair_idx, pair) in pairs_slice.as_chunks::<2>().0.iter().enumerate() {
+            let vars = parse_list(&pair[0]).map_err(TclControl::Error)?;
+            if vars.is_empty() {
+                return Err(TclControl::Error("lmap varlist is empty".to_string()));
+            }
+            let vals = parse_list(&pair[1]).map_err(TclControl::Error)?;
+            let iters = vals.len().div_ceil(vars.len());
+            if iters > max_iters {
+                max_iters = iters;
+            }
+            specs.push((vars, vals, elem_reps.get(pair_idx * 2 + 1).copied().unwrap_or_default()));
+        }
+
+        let types: Vec<Option<Vec<Rep>>> = pairs_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| self.list_types.iter().rev().find(|(t, _)| *t == pair[1]).map(|(_, v)| v.clone()))
+            .collect();
+        let mut results: Vec<String> = Vec::with_capacity(max_iters);
+        for iter_idx in 0..max_iters {
+            for (spec_idx, (vars, vals, elem)) in specs.iter().enumerate() {
+                let base = iter_idx * vars.len();
+                for (vi, vname) in vars.iter().enumerate() {
+                    let val = vals.get(base + vi).cloned().unwrap_or_default();
+                    let rep = if *elem == Rep::Infer {
+                        types[spec_idx].as_ref().and_then(|t| t.get(base + vi)).copied().unwrap_or(Rep::Infer)
+                    } else {
+                        *elem
+                    };
+                    let (bytearray, rep) = if rep == Rep::PureByteArray {
+                        (true, Rep::Infer)
+                    } else {
+                        (false, rep)
+                    };
+                    self.set_scalar(vname, TclScalar { text: val, bytearray, canonical_list: false, rep })
+                        .map_err(TclControl::Error)?;
+                }
+            }
+            match self.eval(body) {
+                Ok(val) => results.push(val),
+                Err(TclControl::Continue) => {}
+                Err(TclControl::Break) => break,
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(format_list(&results))
     }
 
     fn cmd_while(&mut self, args: &[String]) -> TclResult<String> {
