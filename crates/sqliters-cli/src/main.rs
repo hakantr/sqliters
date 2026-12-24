@@ -2128,68 +2128,6 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
         }
         return Ok(());
     }
-    // (The "count" mode prints a row count for every statement, also those without rows.)
-    let plain = p.mode.auto_eqp == 0
-        && p.m_stats == 0
-        && p.mode.scanstats_on == 0
-        && mode_info(p.mode.e_mode).e_style != qrf::QRF_STYLE_COUNT;
-    // Statements that produce no rows and take no parameters go through the core's batch
-    // executor: the observable behaviour is the same, error classification included.
-    // (with `PRAGMA count_changes` on, INSERT / UPDATE / DELETE return a row: not a batch)
-    if plain && util::is_pure_non_returning_batch_sql(z_sql) && !p.db().count_changes() {
-        let _ = p.take_safe_mode_violation();
-        let res = p.db().execute_batch(z_sql);
-        if let Some(msg) = p.take_safe_mode_violation()
-            && p.b_safe_mode
-        {
-            p.fail_if_safe_mode(&msg);
-            return Ok(());
-        }
-        return match res {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                let db = p.db();
-                let mut rest = z_sql;
-                loop {
-                    rest = rest.trim_start_matches(|c: char| c.is_ascii() && is_space(c as u8));
-                    if rest.is_empty() {
-                        break;
-                    }
-                    // (this prepare only re-checks what the batch reported: not logged again)
-                    let quiet = sqliters::types::log::suppress();
-                    let prepared = db.prepare(rest);
-                    drop(quiet);
-                    match prepared {
-                        // (a statement after the one that failed was never prepared by the
-                        // batch: only a prepare error that is the batch's error counts)
-                        Err(pe) if pe.message != err.message || pe.code != err.code => break,
-                        Err(pe) => {
-                            return Err(ShellSqlError {
-                                err: pe,
-                                in_prepare: true,
-                                sql: rest.to_owned(),
-                                stepping: false,
-                            });
-                        }
-                        Ok(stmt) => {
-                            let tail_len = stmt.tail().len();
-                            let _ = stmt.finalize();
-                            if tail_len >= rest.len() {
-                                break;
-                            }
-                            rest = &rest[rest.len() - tail_len..];
-                        }
-                    }
-                }
-                Err(ShellSqlError {
-                    err,
-                    in_prepare: false,
-                    sql: String::new(),
-                    stepping: false,
-                })
-            }
-        };
-    }
     let mut spec = p.mode.spec.clone();
     if p.mode.e_mode == MODE_INSERT && p.has_flag(SHFLG_PRESERVE_ROWID) {
         spec.b_titles = QRF_YES;
