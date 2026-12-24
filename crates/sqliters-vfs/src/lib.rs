@@ -4,6 +4,7 @@
 #![deny(unsafe_code, unsafe_op_in_unsafe_fn)]
 
 mod sys {
+    pub(crate) mod localtime;
     #[cfg(target_os = "macos")]
     pub(crate) mod macos;
     #[cfg(unix)]
@@ -12,64 +13,6 @@ mod sys {
     pub(crate) mod unix;
     #[cfg(windows)]
     pub(crate) mod windows;
-
-    pub(crate) mod localtime {
-        //! Platform C runtime boundary for conversion to local civil time.
-        #![allow(unsafe_code)]
-
-        use std::ffi::c_int;
-        use std::mem::MaybeUninit;
-
-        #[repr(C)]
-        struct BrokenDownTime {
-            second: c_int,
-            minute: c_int,
-            hour: c_int,
-            day: c_int,
-            month: c_int,
-            year: c_int,
-            weekday: c_int,
-            yearday: c_int,
-            daylight_saving: c_int,
-            #[cfg(unix)]
-            utc_offset: std::ffi::c_long,
-            #[cfg(unix)]
-            zone: *const std::ffi::c_char,
-        }
-
-        #[cfg(unix)]
-        unsafe extern "C" {
-            fn localtime_r(time: *const i64, result: *mut BrokenDownTime) -> *mut BrokenDownTime;
-        }
-
-        #[cfg(windows)]
-        unsafe extern "C" {
-            fn _localtime64_s(result: *mut BrokenDownTime, time: *const i64) -> c_int;
-        }
-
-        /// Converts Unix epoch seconds to local year, month, day, hour, minute and second.
-        pub fn local_time_parts(unix_seconds: i64) -> Option<(i32, u32, u32, u32, u32, u32)> {
-            let mut result = MaybeUninit::<BrokenDownTime>::uninit();
-            // These runtimes accept a 64-bit time and write into the caller's C-layout buffer.
-            #[cfg(unix)]
-            let success = unsafe { !localtime_r(&unix_seconds, result.as_mut_ptr()).is_null() };
-            #[cfg(windows)]
-            let success = unsafe { _localtime64_s(result.as_mut_ptr(), &unix_seconds) == 0 };
-            if !success {
-                return None;
-            }
-            // The C runtime initialized the fields on success.
-            let result = unsafe { result.assume_init() };
-            Some((
-                result.year + 1900,
-                result.month as u32 + 1,
-                result.day as u32,
-                result.hour as u32,
-                result.minute as u32,
-                result.second as u32,
-            ))
-        }
-    }
 }
 
 pub use sqliters_types::prng;

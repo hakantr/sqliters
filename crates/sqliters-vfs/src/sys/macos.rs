@@ -74,6 +74,8 @@ struct DarwinStatfs {
     f_reserved: [u32; 7],
 }
 
+// SAFETY: Standard Darwin libSystem C ABI declarations for `fcntl`, `fsync`, and `fstatfs`;
+// every call site in this module validates file descriptors and struct alignment/lifetimes.
 unsafe extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn fsync(fd: i32) -> i32;

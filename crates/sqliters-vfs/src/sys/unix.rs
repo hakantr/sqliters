@@ -303,6 +303,9 @@ struct ProcessIoVec {
     len: usize,
 }
 
+// SAFETY: Standard POSIX/Linux libc C ABI declarations for file locking, ftruncate, fsync,
+// mmap/munmap, sysconf, fstatfs, access, and process_vm_readv; every call site validates
+// descriptors, pointer alignment, and buffer bounds.
 unsafe extern "C" {
     #[cfg(target_os = "linux")]
     fn getpid() -> i32;
@@ -1700,6 +1703,8 @@ struct PollFd {
     revents: i16,
 }
 
+// SAFETY: Standard POSIX/Linux libc C ABI declarations for `signal`, `poll`, `read`, and
+// `inotify_*` used by `sqlite3_rsync`; every call site validates descriptors and buffer lengths.
 unsafe extern "C" {
     fn signal(sig: std::ffi::c_int, handler: usize) -> usize;
     fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: std::ffi::c_int) -> std::ffi::c_int;
