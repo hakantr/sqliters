@@ -72,12 +72,12 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `STAT4` | `stat4` | 68 | yok | Kullanıcının yayın sonrası ilk önceliği (`ileriPlanlama/oncelikler.md`). `sqlite_stat4`, `analyze3/5/6/8/9/B/C/D/E/F/G` testleri, dengesiz veri planları. |
 | `UPDATE_DELETE_LIMIT` | `update-delete-limit` | 14 | var (Cargo feature; varsayılan kapalı) | `UPDATE/DELETE … ORDER BY … LIMIT` (`SQLITE_UDL_CAPABLE_PARSER`, `wherelimit`/`wherelimit2`/`wherelfault` 338/338 PASS, `99b64993`) |
 | `ORDERED_SET_AGGREGATES` | `ordered-set-aggregates` | 2 | var (Cargo feature; varsayılan kapalı) | `WITHIN GROUP (ORDER BY ...)` (`parse.y`, `percentile`/`median`/`percentile_cont`/`percentile_disc`; `percentile.test` 215/215 PASS, `0feb7121`) |
-| `NULL_TRIM` | `null-trim` | 9 | doğrulanacak | Kayıt sonundaki NULL'ların kırpılması (dosya baytları değişir) |
+| `NULL_TRIM` | `null-trim` | 9 | var (Cargo feature; varsayılan kapalı) | Kayıt sonundaki NULL'ların kırpılması (`insert.c:2801`, `vdbe.c:3707`; C `-DSQLITE_ENABLE_NULL_TRIM` ile disk baytları birebir eşit, `2612812b`) |
 | `SORTER_REFERENCES` | `sorter-references` | 16 | doğrulanacak | |
-| `CURSOR_HINTS` | `cursor-hints` | 16 | yok | |
-| `COSTMULT` | `costmult` | 4 | yok | |
-| `QPSG` | `qpsg` | 1 | yok | Sorgu planlayıcı kararlılık garantisi |
-| `COLUMN_USED_MASK` | `column-used-mask` | 6 | yok | |
+| `CURSOR_HINTS` | `cursor-hints` | 16 | var (Cargo feature; varsayılan kapalı) | `OP_CursorHint` + `P4_EXPR` (`wherecode.c:1052`, `vdbeaux.c:1895`; `cursorhint`/`cursorhint2` 37/37 PASS, `1251ee02`) |
+| `COSTMULT` | `costmult` | 4 | var (Cargo feature; varsayılan kapalı) | `sqlite_stat1` `costmult=N` tablo maliyet çarpanı (`analyze.c:1571`, `where.c:3305`, `b31f23ad`) |
+| `QPSG` | `qpsg` | 1 | var (Cargo feature; varsayılan kapalı) | Sorgu planlayıcı kararlılık garantisi yeni bağlantılarda varsayılan açık (`main.c:3584`, `b31f23ad`) |
+| `COLUMN_USED_MASK` | `column-used-mask` | 6 | var (Cargo feature; varsayılan kapalı) | `OP_ColumnsUsed` ve `VdbeCursor.mask_used` (`expr.c:3730`, `where.c:7530, 7598`, `vdbe.c:4939`, `b31f23ad`) |
 | `HIDDEN_COLUMNS` | `hidden-columns` | 5 | var (Cargo feature; varsayılan kapalı) | `__hidden__` sütunları (`hidden.test` 28/28 PASS, `59e2ae8d`) |
 | `OFFSET_SQL_FUNC` | `offset-sql-func` | 6 | var (Cargo feature; varsayılan kapalı) | `sqlite_offset(X)` (`func6.test` 11/11, `offset1.test` 27/27 PASS, `76188b55`) |
 | `UNKNOWN_SQL_FUNCTION` | `unknown-sql-function` | 8 | var (Cargo feature; varsayılan kapalı) | `EXPLAIN` sırasında tanımsız fonksiyonlara `unknown(-1)` bağlama (`cf028b1e`) |
@@ -85,7 +85,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `NORMALIZE` | `normalize` | 14 | var (Cargo feature; varsayılan kapalı) | `sqlite3_normalized_sql` + CLI `.trace --normalized` (`normalize.test` 69/69 PASS, `5ab2c597`) |
 | `MATH_FUNCTIONS` | `math-functions` | 5 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | `ceil`…`pi` (func.c:3587): kapalıyken `BUILTIN_FUNCS` girdileri `sqliters-codegen/src/builtin_gate.rs` ile elenir (bağlama, `pragma_function_list`, `no such function`). `PRAGMA compile_options`'ta `ENABLE_MATH_FUNCTIONS` yalnız açıkken |
 | `PERCENTILE` | `percentile` | 4 | var | |
-| `COLUMN_METADATA` | `column-metadata` | 13 | kısmi | sanal tablolar eksik |
+| `COLUMN_METADATA` | `column-metadata` | 13 | var (Cargo feature; varsayılan kapalı) | `COLNAME_N=5`, `sqlite3_column_{database,table,origin}_name[16]`, sanal tablo `sqlite3_table_column_metadata`, CLI `.stats stmt` (`colmeta`/`capi2`/`capi3`/`capi3c`/`thread004` 809/809 PASS, `c4772296`) |
 | `EXPLAIN_COMMENTS` | `explain-comments` | 18 | yok | testfixture'da açık; `EXPLAIN` çıktısı değişir |
 | `STMT_SCANSTATUS` | `stmt-scanstatus` | 32 | kısmi | yalnız seçenek biti ve `IS_STMT_SCANSTATUS(db)` karar koşulu (`sqliters-codegen/src/build.rs` `is_stmt_scanstatus`); `sqlite3_stmt_scanstatus*`, `OP_Explain` sayaçları, `explainAutomaticIndex` (where.c:1014) ve `DBCONFIG_STMT_SCANSTATUS` etkisi port edilmedi. Hiçbir C referans ikilisinde (CLI, testfixture) açık değil |
 | `TUNING` | `tuning` | 3 | yok | |
