@@ -223,7 +223,7 @@ pub fn session_enabled() -> bool {
 // shell is not; the Tcl test binaries switch the option on at start, as the options above.
 // SQLITE_DEBUG changes the program the code generator emits (OP_Explain always, OP_Abortable,
 // OP_ReleaseReg, the OPFLAG_NOCHNG_MAGIC p5 flag).
-const BUILD_BITS: [(&str, u8); 1] = [("DEBUG", 1)];
+const BUILD_BITS: [(&str, u8); 2] = [("DEBUG", 1), ("ENABLE_STMT_SCANSTATUS", 2)];
 static BUILD_OPTIONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
     (cfg!(feature = "debug") as u8) | ((cfg!(feature = "stmt-scanstatus") as u8) << 1),
 );
@@ -273,6 +273,21 @@ pub fn bytecode_vtab_enabled() -> bool {
     BYTECODE_VTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// SQLITE_ENABLE_EXPLAIN_COMMENTS (`vdbeaux.c:1762`): EXPLAIN / bytecode() comment column.
+static EXPLAIN_COMMENTS_OPTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(cfg!(feature = "explain-comments"));
+
+/// Sets `SQLITE_ENABLE_EXPLAIN_COMMENTS` (`vdbeaux.c:1762`).
+pub fn set_explain_comments_option(on: bool) {
+    EXPLAIN_COMMENTS_OPTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `SQLITE_ENABLE_EXPLAIN_COMMENTS`
+#[inline]
+pub fn explain_comments_enabled() -> bool {
+    EXPLAIN_COMMENTS_OPTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION` (`func.c`/`resolve.c`/`expr.c`).
 pub const fn unknown_sql_function_enabled() -> bool {
     cfg!(feature = "unknown-sql-function")
@@ -283,11 +298,133 @@ pub const fn offset_sql_func_enabled() -> bool {
     cfg!(feature = "offset-sql-func")
 }
 
+/// `SQLITE_DEFAULT_SORTERREF_SIZE` (`sqliteInt.h:806`): default `0x7fffffff` until configured
+/// via `SQLITE_CONFIG_SORTERREF_SIZE` (`main.c:739-748`).
+pub const SQLITE_DEFAULT_SORTERREF_SIZE: u32 = 0x7fff_ffff;
+
+static SORTERREF_SIZE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(SQLITE_DEFAULT_SORTERREF_SIZE);
+
+/// `sqlite3GlobalConfig.szSorterRef` (`global.c:297`, `SQLITE_ENABLE_SORTER_REFERENCES`).
+#[inline]
+pub fn sorterref_size() -> u32 {
+    SORTERREF_SIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `sqlite3_config(SQLITE_CONFIG_SORTERREF_SIZE, iVal)` (`main.c:739-748`).
+pub fn set_sorterref_size(val: i32) {
+    let sz = if val < 0 {
+        SQLITE_DEFAULT_SORTERREF_SIZE
+    } else {
+        val as u32
+    };
+    SORTERREF_SIZE.store(sz, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `sqlite3Tuning[28]` (`global.c:350-379`, `SQLITE_DEBUG || SQLITE_ENABLE_TUNING`):
+/// index 0 holds the parameter count (`27`), indices `1..=27` hold the query planner tuning
+/// defaults synchronized with `Tuning(D, ID)` in `select.c` and `where.c`.
+pub const SQLITE_TUNING_DEFAULTS: [i32; 28] = [
+    27, // 0: Number of tuning parameters
+    30, // 1: select.c:8860
+    20, // 2: where.c:2300
+    20, // 3: where.c:2333
+    46, // 4: where.c:3441
+    10, // 5: where.c:3493
+    10, // 6: where.c:3613
+    10, // 7: where.c:3642
+    42, // 8: where.c:3733
+    5,  // 9: where.c:3747
+    16, // 10: where.c:4332
+    3,  // 11: where.c:4215
+    28, // 12: where.c:4260
+    25, // 13: where.c:4262
+    43, // 14: where.c:4272
+    1,  // 15: where.c:5111
+    10, // 16: where.c:5775
+    6,  // 17: where.c:5777
+    10, // 18: where.c:5785-5786
+    5,  // 19: where.c:6082
+    3,  // 20: where.c:6199
+    2,  // 21: where.c:6207
+    33, // 22: where.c:6603
+    39, // 23: where.c:6629
+    30, // 24: where.c:7343
+    18, // 25: where.c:6005
+    12, // 26: where.c:6007
+    48, // 27: where.c:6131
+];
+
+static SQLITE_TUNING: [std::sync::atomic::AtomicI32; 28] = [
+    std::sync::atomic::AtomicI32::new(27),
+    std::sync::atomic::AtomicI32::new(30),
+    std::sync::atomic::AtomicI32::new(20),
+    std::sync::atomic::AtomicI32::new(20),
+    std::sync::atomic::AtomicI32::new(46),
+    std::sync::atomic::AtomicI32::new(10),
+    std::sync::atomic::AtomicI32::new(10),
+    std::sync::atomic::AtomicI32::new(10),
+    std::sync::atomic::AtomicI32::new(42),
+    std::sync::atomic::AtomicI32::new(5),
+    std::sync::atomic::AtomicI32::new(16),
+    std::sync::atomic::AtomicI32::new(3),
+    std::sync::atomic::AtomicI32::new(28),
+    std::sync::atomic::AtomicI32::new(25),
+    std::sync::atomic::AtomicI32::new(43),
+    std::sync::atomic::AtomicI32::new(1),
+    std::sync::atomic::AtomicI32::new(10),
+    std::sync::atomic::AtomicI32::new(6),
+    std::sync::atomic::AtomicI32::new(10),
+    std::sync::atomic::AtomicI32::new(5),
+    std::sync::atomic::AtomicI32::new(3),
+    std::sync::atomic::AtomicI32::new(2),
+    std::sync::atomic::AtomicI32::new(33),
+    std::sync::atomic::AtomicI32::new(39),
+    std::sync::atomic::AtomicI32::new(30),
+    std::sync::atomic::AtomicI32::new(18),
+    std::sync::atomic::AtomicI32::new(12),
+    std::sync::atomic::AtomicI32::new(48),
+];
+
+/// Whether runtime query planner tuning is active (`SQLITE_DEBUG || SQLITE_ENABLE_TUNING`).
+#[inline]
+pub fn tuning_enabled() -> bool {
+    cfg!(feature = "tuning") || debug_enabled()
+}
+
+/// `Tuning(D, ID)` (`sqliteInt.h:4425-4435`): read parameter `id` (`1..=27`) when tuning is
+/// enabled, or return the compile-time default `default` directly otherwise.
+#[inline]
+pub fn tuning(default: i32, id: usize) -> i32 {
+    if tuning_enabled() {
+        SQLITE_TUNING[id].load(std::sync::atomic::Ordering::Relaxed)
+    } else {
+        default
+    }
+}
+
+/// `sqlite3_test_control(SQLITE_TESTCTRL_TUNE, id, piValue)` (`main.c:4899-4912`):
+/// returns `true` (`SQLITE_OK`) or `false` (`SQLITE_NOTFOUND` / disabled).
+pub fn test_control_tune(id: i32, value: &mut i32) -> bool {
+    if !tuning_enabled() {
+        return false;
+    }
+    let n = SQLITE_TUNING[0].load(std::sync::atomic::Ordering::Relaxed);
+    if id > n || id < -n {
+        return false;
+    }
+    if id > 0 {
+        SQLITE_TUNING[id as usize].store(*value, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        *value = SQLITE_TUNING[(-id) as usize].load(std::sync::atomic::Ordering::Relaxed);
+    }
+    true
+}
+
 // Testfixture-only compile-time options present in C's `testfixture` (`main.mk` TESTFIXTURE_FLAGS
 // + `ctime.c`) but not in the bare reference CLI `sqlite3`. Switched on at start only by the
 // Tcl test binaries (`tclsuite` / `testfixture`), matching `set_debug_option` / `set_dbpage_option`.
 const TESTFIXTURE_EXTRA_OPTIONS: &[&str] = &[
-    "ENABLE_EXPLAIN_COMMENTS",
     "ENABLE_MEMSYS5",
     "ENABLE_PERCENTILE",
     "ENABLE_WHERETRACE",
@@ -343,6 +480,11 @@ pub fn compile_options() -> Vec<&'static str> {
     }
     if BYTECODE_VTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
         let name = "ENABLE_BYTECODE_VTAB";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if EXPLAIN_COMMENTS_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
+        let name = "ENABLE_EXPLAIN_COMMENTS";
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }
@@ -413,6 +555,16 @@ pub fn compile_options() -> Vec<&'static str> {
     }
     if cfg!(feature = "stat4") {
         let name = "ENABLE_STAT4";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "sorter-references") {
+        let name = "ENABLE_SORTER_REFERENCES";
+        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
+        v.insert(at, name);
+    }
+    if cfg!(feature = "tuning") {
+        let name = "ENABLE_TUNING";
         let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
         v.insert(at, name);
     }

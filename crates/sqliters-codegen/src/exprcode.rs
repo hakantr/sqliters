@@ -662,6 +662,14 @@ pub fn sqlite3_code_rhs_of_in(p: &mut Parse, e: ExprId, i_tab: i32, mut allow_bl
     // Construct the ephemeral table that will contain the content of RHS of the IN operator.
     p.em(e).i_table = i_tab;
     let addr = p.v.add_op2(OP_OpenEphemeral, i_tab, n_val);
+    if sqliters_types::explain_comments_enabled() {
+        if p.e(e).use_x_select() {
+            let sid = p.s(p.e(e).x_select()).sel_id;
+            p.v.comment(format!("Result of SELECT {sid}"));
+        } else {
+            p.v.comment("RHS of IN operator");
+        }
+    }
     let mut key_info: Option<KeyInfo> = Some(KeyInfo::alloc(p.enc(), n_val as usize, 1));
 
     if p.e(e).use_x_select() {
@@ -821,11 +829,13 @@ pub fn sqlite3_code_subselect(p: &mut Parse, e: ExprId) -> i32 {
     // array of registers and return the index of the first register. If this is an EXISTS,
     // write an integer 0 (not exists) or 1 (exists) into a memory cell and record that memory
     // cell in iColumn.
-    {
+    let addr_explain = {
         let id = p.s(sel).sel_id;
         let corr = if addr_once != 0 { "" } else { "CORRELATED " };
-        crate::build::sqlite3_vdbe_explain(p, true, format!("{corr}SCALAR SUBQUERY {id}"));
-    }
+        let a = crate::build::sqlite3_vdbe_explain(p, true, format!("{corr}SCALAR SUBQUERY {id}"));
+        crate::build::sqlite3_vdbe_scan_status_counters(p, a, a, -1);
+        a
+    };
     let n_reg = if p.e(e).op == TK_SELECT { p.l(p.s(sel).p_e_list).n_expr() } else { 1 };
     let mut dest = SelectDest { e_dest: 0, i_sd_parm: p.n_mem + 1, ..SelectDest::default() };
     p.n_mem += n_reg;
@@ -878,6 +888,10 @@ pub fn sqlite3_code_subselect(p: &mut Parse, e: ExprId) -> i32 {
     if addr_once != 0 {
         p.v.jump_here(addr_once);
     }
+    #[cfg(feature = "stmt-scanstatus")]
+    crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, addr_explain, -1);
+    #[cfg(not(feature = "stmt-scanstatus"))]
+    let _ = addr_explain;
     if dest.e_dest == SRT_Mem as u8 {
         let first = p.l(p.s(sel).p_e_list).a[0].p_expr;
         // (trunk 02f0219) 1. Always run OP_ClrSubtype on a compound. 2. We only check the
@@ -1248,10 +1262,21 @@ pub fn sqlite3_expr_code_generated_column(p: &mut Parse, tab: TableId, i_col: us
 pub fn sqlite3_expr_code_get_column_of_table(p: &mut Parse, tab: TableId, i_tab_cur: i32, i_col: i32, reg_out: i32) {
     if i_col < 0 || i_col == p.tab(tab).i_p_key as i32 {
         p.v.add_op2(OP_Rowid, i_tab_cur, reg_out);
+        if sqliters_types::explain_comments_enabled() {
+            let t = p.tab(tab);
+            let cname = if i_col >= 0 { t.a_col[i_col as usize].z_cn_name.as_str() } else { "rowid" };
+            let msg = format!("{}.{cname}", t.z_name);
+            p.v.comment(msg);
+        }
     } else {
         let x;
         if p.tab(tab).is_virtual() {
             p.v.add_op3(OP_VColumn, i_tab_cur, i_col, reg_out);
+            if sqliters_types::explain_comments_enabled() {
+                let t = p.tab(tab);
+                let msg = format!("{}.{}", t.z_name, t.a_col[i_col as usize].z_cn_name);
+                p.v.comment(msg);
+            }
             return;
         } else if p.tab(tab).a_col[i_col as usize].col_flags & COLFLAG_VIRTUAL as u16 != 0 {
             if p.tab(tab).a_col[i_col as usize].col_flags & COLFLAG_BUSY as u16 != 0 {
@@ -1273,6 +1298,11 @@ pub fn sqlite3_expr_code_get_column_of_table(p: &mut Parse, tab: TableId, i_tab_
             x = crate::schema::sqlite3_table_column_to_storage(p.tab(tab), i_col);
         }
         p.v.add_op3(OP_Column, i_tab_cur, x, reg_out);
+        if sqliters_types::explain_comments_enabled() {
+            let t = p.tab(tab);
+            let msg = format!("{}.{}", t.z_name, t.a_col[i_col as usize].z_cn_name);
+            p.v.comment(msg);
+        }
         sqlite3_column_default(p, tab, i_col, reg_out);
     }
 }
@@ -2475,10 +2505,19 @@ pub fn sqlite3_expr_code_expr_list(p: &mut Parse, list: ExprListId, target: i32,
     let cnt = p.l(list).a.len();
     let mut i: i32 = 0;
     for idx in 0..cnt {
-        let (e, j) = {
+        let (e, j, b_sorter_ref) = {
             let it = &p.l(list).a[idx];
-            (it.p_expr, it.i_order_by_col as i32)
+            (it.p_expr, it.i_order_by_col as i32, it.b_sorter_ref)
         };
+        #[cfg(feature = "sorter-references")]
+        if b_sorter_ref {
+            i -= 1;
+            n -= 1;
+            i += 1;
+            continue;
+        }
+        #[cfg(not(feature = "sorter-references"))]
+        let _ = b_sorter_ref;
         if (flags & SQLITE_ECEL_REF as u8) != 0 && j > 0 {
             if flags & SQLITE_ECEL_OMITREF as u8 != 0 {
                 i -= 1;

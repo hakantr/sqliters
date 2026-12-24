@@ -21,9 +21,10 @@ use crate::callback::*;
 use crate::consts::*;
 use crate::sqliteint::*;
 
-/// `sqlite3AffinityType(zIn, pCol)`: the column affinity of a declared type and the size
-/// estimate `Column.szEst` (scaled so that the size of an integer is 1).
-pub fn sqlite3_affinity_type_sz(z_in: &str) -> (u8, u8) {
+/// `sqlite3AffinityType(zIn, pCol)`: the column affinity of a declared type, the size
+/// estimate `Column.szEst` (scaled so that the size of an integer is 1), and whether
+/// `COLFLAG_SORTERREF` should be set (`build.c:1832`, `SQLITE_ENABLE_SORTER_REFERENCES`).
+pub fn sqlite3_affinity_type_sz_ref(z_in: &str) -> (u8, u8, bool) {
     let b = z_in.as_bytes();
     let mut h: u32 = 0;
     let mut aff = SQLITE_AFF_NUMERIC;
@@ -74,11 +75,22 @@ pub fn sqlite3_affinity_type_sz(z_in: &str) -> (u8, u8) {
             v = 16; // BLOB, TEXT, CLOB -> r=5  (approx 20 bytes)
         }
     }
+    #[cfg(feature = "sorter-references")]
+    let is_sorter_ref = (v as u32) >= sqliters_types::sorterref_size();
+    #[cfg(not(feature = "sorter-references"))]
+    let is_sorter_ref = false;
     v = v / 4 + 1;
     if v > 255 {
         v = 255;
     }
-    (aff, v as u8)
+    (aff, v as u8, is_sorter_ref)
+}
+
+/// `sqlite3AffinityType(zIn, pCol)`: the column affinity of a declared type and the size
+/// estimate `Column.szEst` (scaled so that the size of an integer is 1).
+pub fn sqlite3_affinity_type_sz(z_in: &str) -> (u8, u8) {
+    let (aff, sz, _) = sqlite3_affinity_type_sz_ref(z_in);
+    (aff, sz)
 }
 
 /// `sqlite3StdType[]` / `sqlite3StdTypeAffinity[]`

@@ -21,6 +21,10 @@ column-used-mask = ["sqliters-types/column-used-mask"]
 column-metadata = ["sqliters-types/column-metadata"]
 # SQLITE_ENABLE_STAT4 (analyze.c stat_init/stat_push/stat_get sampling, off by default)
 stat4 = ["sqliters-types/stat4"]
+# SQLITE_ENABLE_STMT_SCANSTATUS (vdbeaux.c/vdbe.c statement scan counters, off by default)
+stmt-scanstatus = ["sqliters-types/stmt-scanstatus"]
+# SQLITE_ENABLE_EXPLAIN_COMMENTS (vdbeaux.c EXPLAIN comment column, off by default)
+explain-comments = ["sqliters-types/explain-comments"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

@@ -1552,3 +1552,47 @@ fn column_metadata_origin_and_vtab_support() {
         assert_eq!(vstmt.column_origin_name(0).as_deref(), Some("title"));
     }
 }
+
+#[cfg(feature = "tuning")]
+#[test]
+fn tuning_testctrl_and_compile_option() {
+    use sqliters_types::{SQLITE_TUNING_DEFAULTS, Value, test_control_tune, tuning};
+    let conn = crate::Connection::open_in_memory().unwrap();
+    let opts: Vec<String> = conn
+        .query("PRAGMA compile_options", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|mut r| match r.values.pop() {
+            Some(Value::Text(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(opts.iter().any(|s| s == "ENABLE_TUNING"));
+
+    // id == 0 returns N = 27 (`main.c:4899-4912`)
+    let mut n = 0;
+    assert!(test_control_tune(0, &mut n));
+    assert_eq!(n, 27);
+
+    // Negative ids -1..-27 read defaults matching `global.c:350-379`
+    for id in 1..=27i32 {
+        let mut v = -1;
+        assert!(test_control_tune(-id, &mut v));
+        assert_eq!(v, SQLITE_TUNING_DEFAULTS[id as usize]);
+        assert_eq!(tuning(SQLITE_TUNING_DEFAULTS[id as usize], id as usize), v);
+    }
+    // Out-of-range ids return false (`SQLITE_NOTFOUND`)
+    let mut oob = 0;
+    assert!(!test_control_tune(28, &mut oob));
+    assert!(!test_control_tune(-28, &mut oob));
+
+    // Setting id=10 updates the runtime tuning parameter and restores cleanly
+    let mut orig = 0;
+    assert!(test_control_tune(-10, &mut orig));
+    let mut updated = 42;
+    assert!(test_control_tune(10, &mut updated));
+    assert_eq!(tuning(16, 10), 42);
+    assert!(test_control_tune(10, &mut orig));
+    assert_eq!(tuning(16, 10), SQLITE_TUNING_DEFAULTS[10]);
+}

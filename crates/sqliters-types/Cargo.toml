@@ -63,6 +63,12 @@ column-used-mask = []
 column-metadata = []
 # SQLITE_ENABLE_STAT4 (analyze.c/vdbemem.c/where.c histogram statistics, off by default)
 stat4 = []
+# SQLITE_ENABLE_SORTER_REFERENCES (build.c/expr.c/select.c deferred sorter refs, off by default)
+sorter-references = []
+# SQLITE_ENABLE_EXPLAIN_COMMENTS (vdbeaux.c EXPLAIN comment column, off by default)
+explain-comments = []
+# SQLITE_ENABLE_TUNING (global.c sqlite3Tuning[28] + SQLITE_TESTCTRL_TUNE, off by default)
+tuning = []
 
 [lints]
 workspace = true

@@ -1308,6 +1308,7 @@ impl ShellState {
                 }
                 let _ = db.set_trusted_schema(testmode_on);
                 let _ = db.db_config_defensive(Some(!testmode_on));
+                let _ = db.db_config_stmt_scanstatus(Some(self.mode.scanstats_on != 0));
                 if self.busy_timeout > 0 {
                     let _ = db.busy_timeout(self.busy_timeout as u64);
                 }
@@ -2302,17 +2303,25 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
             dotcmd::display_stats(p, Some(&mut stmt));
         }
         if p.mode.scanstats_on != 0 {
-            // The scan-status styles are "not available in this build" of the C shell either:
-            // the message goes to stderr and the SQL line fails with the connection's
-            // (unset) error message.
-            ceprintln!("Stats query failed: not available in this build");
-            let _ = stmt.finalize();
-            return Err(ShellSqlError {
-                err: SqliteError::new(sqliters::ErrorCode::Error, "not an error"),
-                in_prepare: false,
-                sql: String::new(),
-                stepping: true,
-            });
+            #[cfg(feature = "stmt-scanstatus")]
+            {
+                let _ = stmt.reset();
+                render_scanstats(p, &stmt);
+            }
+            #[cfg(not(feature = "stmt-scanstatus"))]
+            {
+                // The scan-status styles are "not available in this build" of the C shell either:
+                // the message goes to stderr and the SQL line fails with the connection's
+                // (unset) error message.
+                ceprintln!("Stats query failed: not available in this build");
+                let _ = stmt.finalize();
+                return Err(ShellSqlError {
+                    err: SqliteError::new(sqliters::ErrorCode::Error, "not an error"),
+                    in_prepare: false,
+                    sql: String::new(),
+                    stepping: true,
+                });
+            }
         }
         let fin = stmt.finalize();
         if let Some(msg) = p.take_safe_mode_violation()
@@ -2340,6 +2349,241 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
 }
 
 /// The `.eqp` output goes to `p->zEqpFile` (appended) when there is one, else to `p->out`.
+#[cfg(feature = "stmt-scanstatus")]
+fn qrf_approx_int64(out: &mut String, mut n: i64) {
+    const SUFFIX: [char; 6] = ['K', 'M', 'G', 'T', 'P', 'E'];
+    if n < 0 {
+        n = if n == i64::MIN { i64::MAX } else { -n };
+        out.push('-');
+    }
+    if n < 10_000 {
+        use std::fmt::Write;
+        let _ = write!(out, "{n:4} ");
+        return;
+    }
+    if n >= 9_223_372_036_854_775_800 {
+        use std::fmt::Write;
+        let _ = write!(out, "{:.2}E", 1e-18 * (n as f64));
+        return;
+    }
+    for i in 1..=18usize {
+        n = (n + 5) / 10;
+        if n < 10_000 {
+            use std::fmt::Write;
+            match i % 3 {
+                0 => {
+                    let _ = write!(out, "{}.{:02}", n / 1000, (n % 1000) / 10);
+                }
+                1 => {
+                    let _ = write!(out, "{:2}.{}", n / 100, (n % 100) / 10);
+                }
+                _ => {
+                    let _ = write!(out, "{:4}", n / 10);
+                }
+            }
+            out.push(SUFFIX[i / 3]);
+            break;
+        }
+    }
+}
+
+/// `.scanstats on|est` (`qrf.c:366-505`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+#[cfg(feature = "stmt-scanstatus")]
+fn render_scanstats(p: &mut ShellState, stmt: &sqliters::Statement) {
+    use sqliters::core::{
+        ScanStatusValue, SQLITE_SCANSTAT_COMPLEX, SQLITE_SCANSTAT_EST, SQLITE_SCANSTAT_EXPLAIN,
+        SQLITE_SCANSTAT_NCYCLE, SQLITE_SCANSTAT_NLOOP, SQLITE_SCANSTAT_NVISIT,
+        SQLITE_SCANSTAT_PARENTID, SQLITE_SCANSTAT_SELECTID,
+    };
+    if p.mode.scanstats_on == 3 {
+        if !sqliters::types::bytecode_vtab_enabled() {
+            ceprintln!("Stats query failed: not available in this build");
+        }
+        return;
+    }
+    let f = SQLITE_SCANSTAT_COMPLEX;
+    let is_est = p.mode.scanstats_on == 2;
+
+    let stats_height = |i_entry: i32| -> usize {
+        let mut i_pid = match stmt.scanstatus_v2(i_entry, SQLITE_SCANSTAT_SELECTID, f) {
+            Some(ScanStatusValue::Int32(v)) => v,
+            _ => 0,
+        };
+        let mut ret = 1usize;
+        let mut guard = 0usize;
+        while i_pid != 0 && guard < 128 {
+            guard += 1;
+            let mut ii = 0i32;
+            while let Some(ScanStatusValue::Int32(i_id)) =
+                stmt.scanstatus_v2(ii, SQLITE_SCANSTAT_SELECTID, f)
+            {
+                if i_id == i_pid {
+                    if let Some(ScanStatusValue::Int32(par)) =
+                        stmt.scanstatus_v2(ii, SQLITE_SCANSTAT_PARENTID, f)
+                    {
+                        i_pid = par;
+                    }
+                    break;
+                }
+                ii += 1;
+            }
+            ret += 1;
+        }
+        ret
+    };
+
+    let mut n_width = 0usize;
+    let mut i = 0i32;
+    while let Some(ScanStatusValue::Text(z_opt)) = stmt.scanstatus_v2(i, SQLITE_SCANSTAT_EXPLAIN, f)
+    {
+        let n = z_opt.as_ref().map_or(0, String::len) + stats_height(i) * 3;
+        if n > n_width {
+            n_width = n;
+        }
+        i += 1;
+    }
+    if i == 0 {
+        return;
+    }
+    n_width += 2;
+
+    let n_total = match stmt.scanstatus_v2(-1, SQLITE_SCANSTAT_NCYCLE, f) {
+        Some(ScanStatusValue::Int64(v)) => v,
+        _ => 0,
+    };
+
+    let mut rows: Vec<(i32, i32, String)> = Vec::new();
+    let mut prev_pid = -1i32;
+    let mut r_est_cum = 1.0_f64;
+    let mut i = 0i32;
+    while let Some(ScanStatusValue::Text(zo_opt)) =
+        stmt.scanstatus_v2(i, SQLITE_SCANSTAT_EXPLAIN, f)
+    {
+        let zo = zo_opt.unwrap_or_default();
+        let i_pid = match stmt.scanstatus_v2(i, SQLITE_SCANSTAT_PARENTID, f) {
+            Some(ScanStatusValue::Int32(v)) => v,
+            _ => 0,
+        };
+        if i_pid != prev_pid {
+            prev_pid = i_pid;
+            r_est_cum = 1.0;
+        }
+        let r_est = match stmt.scanstatus_v2(i, SQLITE_SCANSTAT_EST, f) {
+            Some(ScanStatusValue::Float(v)) => v,
+            _ => 0.0,
+        };
+        r_est_cum *= r_est;
+        let n_loop = match stmt.scanstatus_v2(i, SQLITE_SCANSTAT_NLOOP, f) {
+            Some(ScanStatusValue::Int64(v)) => v,
+            _ => -1,
+        };
+        let n_row = match stmt.scanstatus_v2(i, SQLITE_SCANSTAT_NVISIT, f) {
+            Some(ScanStatusValue::Int64(v)) => v,
+            _ => -1,
+        };
+        let n_cycle = match stmt.scanstatus_v2(i, SQLITE_SCANSTAT_NCYCLE, f) {
+            Some(ScanStatusValue::Int64(v)) => v,
+            _ => -1,
+        };
+        let i_id = match stmt.scanstatus_v2(i, SQLITE_SCANSTAT_SELECTID, f) {
+            Some(ScanStatusValue::Int32(v)) => v,
+            _ => 0,
+        };
+        if n_cycle >= 0 || n_loop >= 0 || n_row >= 0 {
+            let mut stats = String::new();
+            let mut n_sp = 0usize;
+            if n_cycle >= 0 && n_total > 0 {
+                qrf_approx_int64(&mut stats, n_cycle);
+                use std::fmt::Write;
+                let pct = ((100.0 * (n_cycle as f64)) + (n_total as f64) / 2.0) / (n_total as f64);
+                let _ = write!(stats, " {pct:3.0}%");
+                n_sp = 2;
+            }
+            if n_loop >= 0 {
+                for _ in 0..n_sp {
+                    stats.push(' ');
+                }
+                qrf_approx_int64(&mut stats, n_loop);
+                n_sp = 2;
+                if is_est {
+                    stats.push_str("  ");
+                    qrf_approx_int64(&mut stats, (r_est_cum / r_est) as i64);
+                }
+            }
+            if n_row >= 0 {
+                for _ in 0..n_sp {
+                    stats.push(' ');
+                }
+                qrf_approx_int64(&mut stats, n_row);
+                if is_est {
+                    stats.push_str("  ");
+                    qrf_approx_int64(&mut stats, r_est_cum as i64);
+                }
+            }
+            let pad_w = n_width.saturating_sub(stats_height(i) * 3);
+            let line = format!("{zo:<pad_w$} {stats}");
+            rows.push((i_id, i_pid, line));
+        } else {
+            rows.push((i_id, i_pid, zo));
+        }
+        i += 1;
+    }
+
+    let mut out = String::new();
+    if n_total > 0 {
+        let n_sp = n_width.saturating_sub(2);
+        let sp: String = " ".repeat(n_sp);
+        if is_est {
+            out.push_str(&sp);
+            out.push_str("Cycles      Loops  (est)  Rows   (est)\n");
+            out.push_str(&sp);
+            out.push_str("----------  ------------  ------------\n");
+        } else {
+            out.push_str(&sp);
+            out.push_str("Cycles      Loops  Rows \n");
+            out.push_str(&sp);
+            out.push_str("----------  -----  -----\n");
+        }
+        out.push_str("QUERY PLAN");
+        for _ in 0..n_sp.saturating_sub(10) {
+            out.push(' ');
+        }
+        qrf_approx_int64(&mut out, n_total);
+        out.push_str(" 100%\n");
+    } else {
+        out.push_str("QUERY PLAN\n");
+    }
+
+    fn render_level(
+        out: &mut String,
+        rows: &[(i32, i32, String)],
+        parent_id: i32,
+        prefix: &str,
+    ) {
+        let children: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, pid, _))| *pid == parent_id)
+            .map(|(idx, _)| idx)
+            .collect();
+        for (pos, &idx) in children.iter().enumerate() {
+            let has_next = pos + 1 < children.len();
+            let (id, _, ref text) = rows[idx];
+            out.push_str(prefix);
+            out.push_str(if has_next { "|--" } else { "`--" });
+            out.push_str(text);
+            out.push('\n');
+            if prefix.len() < 90 {
+                let mut next_prefix = prefix.to_owned();
+                next_prefix.push_str(if has_next { "|  " } else { "   " });
+                render_level(out, rows, id, &next_prefix);
+            }
+        }
+    }
+    render_level(&mut out, &rows, 0, "");
+    p.outs(&out);
+}
+
 fn eqp_write(p: &mut ShellState, buf: &[u8]) {
     if let Some(f) = p.z_eqp_file.clone() {
         match std::fs::OpenOptions::new().append(true).create(true).open(&f) {
@@ -2897,6 +3141,12 @@ const Z_OPTIONS: &str = concat!(
     "   -safe                enable safe-mode\n",
     "   -screenwidth N       use N as the default screenwidth \n",
     "   -separator SEP       set output column separator. Default: '|'\n",
+);
+#[cfg(feature = "sorter-references")]
+const Z_OPT_SORTERREF: &str = "   -sorterref SIZE      sorter references threshold size\n";
+#[cfg(not(feature = "sorter-references"))]
+const Z_OPT_SORTERREF: &str = "";
+const Z_OPTIONS_POST: &str = concat!(
     "   -stats               print memory stats before each finalize\n",
     "   -table               set '.mode table'\n",
     "   -tabs                set '.mode tabs'\n",
@@ -2916,7 +3166,7 @@ fn usage(argv0: &str, show_detail: bool) {
          if the file does not previously exist. Defaults to :memory:.\n"
     );
     if show_detail {
-        ceprint!("OPTIONS include:\n{Z_OPTIONS}");
+        ceprint!("OPTIONS include:\n{Z_OPTIONS}{Z_OPT_SORTERREF}{Z_OPTIONS_POST}");
     } else {
         ceprintln!("Use the -help option for additional information");
     }
@@ -3113,6 +3363,12 @@ fn shell_main(argv: &[String]) -> i32 {
                     return 1;
                 }
                 p.stdout_tty_width = n;
+            }
+            #[cfg(feature = "sorter-references")]
+            "-sorterref" => {
+                i += 1;
+                let sz = integer_value(option_value!(i));
+                sqliters::types::set_sorterref_size(sz as i32);
             }
             "-heap" | "-mmap" | "-vfs" | "-nonce" | "-cmdline-edit" | "-threadsafe" => {
                 i += 1;
@@ -3338,6 +3594,8 @@ fn shell_main(argv: &[String]) -> i32 {
                 return finish(&mut p, 0);
             }
             "-interactive" => p.stdin_is_interactive = true,
+            #[cfg(feature = "sorter-references")]
+            "-sorterref" => i += 1,
             "-screenwidth" | "-heap" | "-mmap" | "-memtrace" | "-pcachetrace" | "-vfs"
             | "-vfstrace" | "-nonce" | "-cmdline-edit" | "-threadsafe" => i += 1,
             "-pagecache" | "-lookaside" => i += 2,

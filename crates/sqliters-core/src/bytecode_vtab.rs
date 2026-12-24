@@ -299,6 +299,29 @@ pub(crate) fn format_rows(
                 },
                 None => Value::Null,
             };
+            #[cfg(feature = "stmt-scanstatus")]
+            let (nexec, ncycle) = if subprog_val.is_null() {
+                (
+                    prog.scan_counters.exec_at(item.addr),
+                    prog.scan_counters.cycle_at(item.addr),
+                )
+            } else {
+                (0, 0)
+            };
+            #[cfg(not(feature = "stmt-scanstatus"))]
+            let (nexec, ncycle) = (0, 0);
+            let comment_val = if sqliters_types::explain_comments_enabled() {
+                let p4_str = match &p4_val {
+                    Value::Text(s) => s.as_str(),
+                    _ => "",
+                };
+                match sqliters_vdbe::vdbeaux::sqlite3_vdbe_display_comment(&item.op, p4_str) {
+                    Some(c) => Value::Text(c),
+                    None => Value::Null,
+                }
+            } else {
+                Value::Null
+            };
             out.push((
                 item.rowid,
                 vec![
@@ -309,10 +332,10 @@ pub(crate) fn format_rows(
                     Value::Integer(i64::from(item.op.p3)),
                     p4_val,
                     Value::Integer(i64::from(item.op.p5)),
-                    Value::Null, // comment
+                    comment_val,
                     subprog_val,
-                    Value::Integer(0), // nexec
-                    Value::Integer(0), // ncycle
+                    Value::Integer(nexec),
+                    Value::Integer(ncycle),
                 ],
             ));
         }

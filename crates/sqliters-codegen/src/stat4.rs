@@ -658,7 +658,7 @@ pub fn where_range_scan_est_stat4<'a>(
                 let n_new = if i_upper > i_lower {
                     let mut nn = sqlite3_log_est(i_upper - i_lower) as i32;
                     if i_lwr_idx == i_upr_idx {
-                        nn -= 20;
+                        nn -= sqliters_types::tuning(20, 2);
                     }
                     nn
                 } else {

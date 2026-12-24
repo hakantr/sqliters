@@ -278,6 +278,7 @@ fn main() {
     // testfixture is built with --debug (SQLITE_DEBUG); the reference CLI is not. Set here, not in
     // the shared harness: in-process script runs (cargo tests) must not flip it for other tests.
     sqliters_types::set_debug_option(true);
+    sqliters_types::set_explain_comments_option(true);
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let mut verbose = false;
     let mut list_only = false;

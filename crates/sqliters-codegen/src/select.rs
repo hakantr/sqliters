@@ -39,6 +39,19 @@ pub struct DistinctCtx {
     pub addr_tnct: i32,
 }
 
+/// `struct DeferredCsr` (`select.c:60-65`, `SQLITE_ENABLE_SORTER_REFERENCES`): a table whose
+/// large columns are deferred out of the sorter record and reloaded via PK after sorting.
+#[cfg(feature = "sorter-references")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeferredCsr {
+    /// Table definition
+    pub p_tab: TableId,
+    /// Cursor number for table
+    pub i_csr: i32,
+    /// Number of PK columns for table `p_tab` (>=1)
+    pub n_key: i32,
+}
+
 /// `struct SortCtx`: context for ORDER BY processing.
 #[derive(Debug, Clone, Default)]
 pub struct SortCtx {
@@ -60,8 +73,20 @@ pub struct SortCtx {
     pub label_ob_lopt: i32,
     /// Zero or more SORTFLAG_* bits
     pub sort_flags: u8,
+    /// Number of valid entries in `a_defer[]` (`select.c:60`, `SQLITE_ENABLE_SORTER_REFERENCES`)
+    #[cfg(feature = "sorter-references")]
+    pub n_defer: u8,
+    /// Tables deferred for sorter-reference reloading (`select.c:61-65`)
+    #[cfg(feature = "sorter-references")]
+    pub a_defer: [DeferredCsr; 4],
     /// Deferred row loading info or NULL
     pub p_deferred_row_load: Option<RowLoadInfo>,
+    /// Start address of sorter push instructions (`select.c:69`, `SQLITE_ENABLE_STMT_SCANSTATUS`)
+    #[cfg(feature = "stmt-scanstatus")]
+    pub addr_push: i32,
+    /// End address of sorter push instructions (`select.c:70`, `SQLITE_ENABLE_STMT_SCANSTATUS`)
+    #[cfg(feature = "stmt-scanstatus")]
+    pub addr_push_end: i32,
 }
 
 /// `SORTFLAG_UseSorter`: use SorterOpen instead of OpenEphemeral
@@ -2205,6 +2230,7 @@ pub fn sqlite3_select_wrong_num_terms_error(p: &mut Parse, sel: SelectId) {
 fn code_offset(p: &mut Parse, i_offset: i32, i_continue: i32) {
     if i_offset > 0 {
         p.v.add_op3(OP_IfPos, i_offset, i_continue, 1);
+        p.v.comment("OFFSET");
     }
 }
 
@@ -2287,6 +2313,12 @@ pub struct RowLoadInfo {
     pub reg_result: i32,
     /// Flag argument to ExprCodeExprList()
     pub ecel_flags: u8,
+    /// Extra PK columns needed by sorter refs (`select.c:742`, `SQLITE_ENABLE_SORTER_REFERENCES`)
+    #[cfg(feature = "sorter-references")]
+    pub p_extra: ExprListId,
+    /// Where to load the extra columns (`select.c:743`)
+    #[cfg(feature = "sorter-references")]
+    pub reg_extra_result: i32,
 }
 
 /// `innerLoopLoadRow(pParse, pSelect, pInfo)`: this routine does the work of loading query
@@ -2294,6 +2326,93 @@ pub struct RowLoadInfo {
 fn inner_loop_load_row(p: &mut Parse, sel: SelectId, info: &RowLoadInfo) {
     let el = p.s(sel).p_e_list;
     sqlite3_expr_code_expr_list(p, el, info.reg_result, 0, info.ecel_flags);
+    #[cfg(feature = "sorter-references")]
+    if info.p_extra.nn() {
+        sqlite3_expr_code_expr_list(p, info.p_extra, info.reg_extra_result, 0, 0);
+    }
+}
+
+/// `selectExprDefer()` (`select.c:1114-1193` + trunk `07c55dd`, `SQLITE_ENABLE_SORTER_REFERENCES`):
+/// determine expressions for which the sorter-reference optimization should be used, populate
+/// `sort.a_defer[]`, and return the list of extra PK expressions to append to sorter records.
+#[cfg(feature = "sorter-references")]
+fn select_expr_defer(
+    p: &mut Parse,
+    sort: &mut SortCtx,
+    e_list: ExprListId,
+    mx_extra: i32,
+) -> ExprListId {
+    let mut n_defer = 0usize;
+    let mut n_extra = 0i32;
+    let mut p_extra = ExprListId::NULL;
+    let n_expr = p.l(e_list).a.len();
+    for i in 0..n_expr {
+        let (ob_col, expr_id) = {
+            let item = &p.l(e_list).a[i];
+            (item.i_order_by_col, item.p_expr)
+        };
+        if ob_col != 0 {
+            continue;
+        }
+        let (e_op, i_col, i_table, tab_id) = {
+            let ex = p.e(expr_id);
+            (ex.op, ex.i_column, ex.i_table, ex.y_tab)
+        };
+        if e_op == TK_COLUMN
+            && i_col >= 0
+            && tab_id.nn()
+            && p.tab(tab_id).is_ordinary()
+            && (p.tab(tab_id).a_col[i_col as usize].col_flags & COLFLAG_SORTERREF as u16) != 0
+        {
+            let mut j = 0usize;
+            while j < n_defer {
+                if sort.a_defer[j].i_csr == i_table {
+                    break;
+                }
+                j += 1;
+            }
+            if j == n_defer {
+                if n_defer == sort.a_defer.len() {
+                    continue;
+                }
+                let mut n_key = 1i32;
+                let mut pk = IndexId::NULL;
+                if !p.tab(tab_id).has_rowid() {
+                    pk = crate::schema::sqlite3_primary_key_index(p, tab_id);
+                    n_key = p.idx(pk).n_key_col as i32;
+                }
+                if n_extra + n_key > mx_extra {
+                    // Too many fields for the sorter record. Do not defer. (trunk 07c55dd)
+                    continue;
+                }
+                n_extra += n_key;
+                for k in 0..n_key {
+                    let new_e = sqlite3_p_expr(p, TK_COLUMN, ExprId::NULL, ExprId::NULL);
+                    if new_e.nn() {
+                        let col_idx = if pk.nn() {
+                            p.idx(pk).ai_column[k as usize]
+                        } else {
+                            -1
+                        };
+                        let em = p.em(new_e);
+                        em.i_table = i_table;
+                        em.y_tab = tab_id;
+                        em.i_column = col_idx;
+                        p_extra = sqlite3_expr_list_append(p, p_extra, new_e);
+                    }
+                }
+                sort.a_defer[n_defer] = DeferredCsr {
+                    p_tab: tab_id,
+                    i_csr: i_table,
+                    n_key,
+                };
+                n_defer += 1;
+            }
+            p.lm(e_list).a[i].b_sorter_ref = true;
+        }
+    }
+    sort.n_defer = n_defer as u8;
+    p_extra
 }
 
 /// `makeSorterRecord(pParse, pSort, pSelect, regBase, nBase)`: code the OP_MakeRecord
@@ -2335,6 +2454,10 @@ fn push_onto_sorter(p: &mut Parse, sort: &mut SortCtx, sel: SelectId, reg_data: 
     //       optimization, or due to the SortCtx.pDeferredRowLoad optimization. In any of
     //       these cases regOrigData is 0 to prevent this routine from trying to copy values
     //       that might not yet exist.
+    #[cfg(feature = "stmt-scanstatus")]
+    {
+        sort.addr_push = p.v.current_addr();
+    }
     if n_prefix_reg != 0 {
         reg_base = reg_data - n_prefix_reg;
     } else {
@@ -2429,6 +2552,10 @@ fn push_onto_sorter(p: &mut Parse, sort: &mut SortCtx, sel: SelectId, reg_data: 
         let t = if sort.label_ob_lopt != 0 { sort.label_ob_lopt } else { p.v.current_addr() };
         p.v.change_p2(i_skip, t);
     }
+    #[cfg(feature = "stmt-scanstatus")]
+    {
+        sort.addr_push_end = p.v.current_addr() - 1;
+    }
 }
 
 /// `selectInnerLoop(pParse, p, srcTab, pSort, pDistinct, pDest, iContinue, iBreak)`: this
@@ -2497,12 +2624,14 @@ fn select_inner_loop(
     } else if e_dest != SRT_Exists || has_distinct != 0 {
         // If the destination is an EXISTS(...) expression, the actual values returned by the
         // SELECT are only required if the query is DISTINCT. (trunk 0665865)
+        #[cfg(feature = "sorter-references")]
+        let mut p_extra = ExprListId::NULL;
         let mut ecel_flags: u8 = if e_dest == SRT_Mem || e_dest == SRT_Output || e_dest == SRT_Coroutine {
             SQLITE_ECEL_DUP as u8
         } else {
             0
         };
-        if let Some(s) = sort.as_deref()
+        if let Some(s) = sort.as_deref_mut()
             && has_distinct == 0
             && e_dest != SRT_EphemTab
             && e_dest != SRT_Table
@@ -2520,16 +2649,60 @@ fn select_inner_loop(
                     p.lm(el).a[(j - 1) as usize].i_order_by_col = (i + 1 - s.n_ob_sat) as u16;
                 }
             }
+            #[cfg(feature = "sorter-references")]
+            {
+                // select.c:1326-1357 + trunk 07c55dd: keep the sorter record within the
+                // 32767-field limit of VdbeCursor.nField and enlarge KeyInfo for composite PKs.
+                let cur_p2 = p.v.get_op(s.addr_sort_index).p2;
+                p_extra = select_expr_defer(p, s, el, 32767 - cur_p2);
+                if p_extra.nn() {
+                    let n_extra = p.l(p_extra).n_expr();
+                    let n_add = n_extra - i32::from(s.n_defer);
+                    let op = p.v.get_op_mut(s.addr_sort_index);
+                    op.p2 += n_add;
+                    if n_add > 0
+                        && let P4::KeyInfo(ref old_ki) = op.p4
+                    {
+                        let n_key = old_ki.n_key_field as usize;
+                        let old_all = old_ki.n_all_field as usize;
+                        let mut new_ki =
+                            KeyInfo::alloc(old_ki.enc, n_key, old_all - n_key + n_add as usize);
+                        new_ki.a_coll[..old_all].clone_from_slice(&old_ki.a_coll[..old_all]);
+                        new_ki.a_sort_flags[..old_all]
+                            .copy_from_slice(&old_ki.a_sort_flags[..old_all]);
+                        op.p4 = P4::KeyInfo(Arc::new(new_ki));
+                    }
+                    p.n_mem += n_extra;
+                }
+            }
 
             // Adjust nResultCol to account for columns that are omitted from the sorter by
             // the optimizations in this branch
             for i in 0..p.l(el).a.len() {
-                if p.l(el).a[i].i_order_by_col > 0 {
+                #[cfg(feature = "sorter-references")]
+                let omit = p.l(el).a[i].i_order_by_col > 0 || p.l(el).a[i].b_sorter_ref;
+                #[cfg(not(feature = "sorter-references"))]
+                let omit = p.l(el).a[i].i_order_by_col > 0;
+                if omit {
                     n_result_col -= 1;
                     reg_orig = 0;
                 }
             }
         }
+        #[cfg(feature = "sorter-references")]
+        let s_row_load_info = {
+            let reg_extra_result = reg_result + n_result_col;
+            if p_extra.nn() {
+                n_result_col += p.l(p_extra).n_expr();
+            }
+            RowLoadInfo {
+                reg_result,
+                ecel_flags,
+                p_extra,
+                reg_extra_result,
+            }
+        };
+        #[cfg(not(feature = "sorter-references"))]
         let s_row_load_info = RowLoadInfo { reg_result, ecel_flags };
         if p.s(sel).i_limit != 0 && (ecel_flags & SQLITE_ECEL_OMITREF as u8) != 0 && n_prefix_reg > 0 {
             sort.as_deref_mut().expect("sorter").p_deferred_row_load = Some(s_row_load_info);
@@ -2714,8 +2887,8 @@ fn select_inner_loop(
 ///
 /// where xxx is one of "DISTINCT", "ORDER BY" or "GROUP BY". Exactly which is determined by
 /// the zUsage argument.
-fn explain_temp_table(p: &mut Parse, z_usage: &str) {
-    crate::build::sqlite3_vdbe_explain(p, false, format!("USE TEMP B-TREE FOR {z_usage}"));
+fn explain_temp_table(p: &mut Parse, z_usage: &str) -> i32 {
+    crate::build::sqlite3_vdbe_explain(p, false, format!("USE TEMP B-TREE FOR {z_usage}"))
 }
 
 /// `generateSortTail(pParse, p, pSort, nColumn, pDest)`: if the inner loop was generated
@@ -2733,24 +2906,52 @@ fn generate_sort_tail(p: &mut Parse, sel: SelectId, sort: &mut SortCtx, n_column
     let (reg_row, reg_rowid);
     let i_sort_tab; // Sorter cursor to read from
     let b_seq; // True if sorter record includes seq. no.
-    let n_ref_key = 0;
+    #[cfg(feature = "sorter-references")]
+    let mut n_ref_key = 0i32; // Largest PK among deferred tables (trunk 07c55dd)
+    let mut n_ref_col = 0i32; // Total PK columns of deferred tables (trunk 07c55dd)
     let e_list = p.s(sel).p_e_list;
 
     let n_key = p.l(order_by).n_expr() - sort.n_ob_sat; // Number of key columns in sorter record
-    if sort.n_ob_sat == 0 || n_key == 1 {
+    let addr_explain = if sort.n_ob_sat == 0 || n_key == 1 {
         crate::build::sqlite3_vdbe_explain(
             p,
             false,
             format!("USE TEMP B-TREE FOR {}ORDER BY", if sort.n_ob_sat != 0 { "LAST TERM OF " } else { "" }),
-        );
+        )
     } else {
-        crate::build::sqlite3_vdbe_explain(p, false, format!("USE TEMP B-TREE FOR LAST {n_key} TERMS OF ORDER BY"));
+        crate::build::sqlite3_vdbe_explain(p, false, format!("USE TEMP B-TREE FOR LAST {n_key} TERMS OF ORDER BY"))
+    };
+    #[cfg(feature = "stmt-scanstatus")]
+    {
+        crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, sort.addr_push, sort.addr_push_end);
+        crate::build::sqlite3_vdbe_scan_status_counters(p, addr_explain, addr_explain, sort.addr_push);
     }
+    #[cfg(not(feature = "stmt-scanstatus"))]
+    let _ = addr_explain;
 
     if sort.label_bk_out != 0 {
         p.v.add_op2(OP_Gosub, sort.reg_return, sort.label_bk_out);
         p.v.goto(addr_break);
         p.v.resolve_label(sort.label_bk_out);
+    }
+
+    #[cfg(feature = "sorter-references")]
+    {
+        // select.c:1858-1869 + trunk 07c55dd + ff62274: open cursors needed for
+        // sorter-reference expressions and initialize each via OP_Rewind.
+        for i in 0..sort.n_defer as usize {
+            let d = sort.a_defer[i];
+            let i_db = p.tab(d.p_tab).i_db;
+            crate::schema::sqlite3_open_table(p, d.i_csr, i_db, d.p_tab, OP_OpenRead);
+            let next_addr = p.v.current_addr() + 1;
+            p.v.add_op2(OP_Rewind, d.i_csr, next_addr);
+            n_ref_key = n_ref_key.max(d.n_key);
+            n_ref_col += d.n_key;
+        }
+    }
+    #[cfg(not(feature = "sorter-references"))]
+    {
+        let _ = &mut n_ref_col;
     }
 
     let i_tab = sort.i_e_cursor;
@@ -2778,7 +2979,7 @@ fn generate_sort_tail(p: &mut Parse, sel: SelectId, sort: &mut SortCtx, n_column
         if sort.label_bk_out != 0 {
             addr_once = p.v.add_op0(OP_Once);
         }
-        p.v.add_op3(OP_OpenPseudo, i_sort_tab, reg_sort_out, n_key + 1 + n_column + n_ref_key);
+        p.v.add_op3(OP_OpenPseudo, i_sort_tab, reg_sort_out, n_key + 1 + n_column + n_ref_col);
         if addr_once != 0 {
             p.v.jump_here(addr_once);
         }
@@ -2798,21 +2999,67 @@ fn generate_sort_tail(p: &mut Parse, sel: SelectId, sort: &mut SortCtx, n_column
     }
     let mut i_col = n_key + b_seq - 1;
     for i in 0..n_column {
+        #[cfg(feature = "sorter-references")]
+        if p.l(e_list).a[i as usize].b_sorter_ref {
+            continue;
+        }
         if p.l(e_list).a[i as usize].i_order_by_col == 0 {
             i_col += 1;
         }
     }
-    for i in (0..n_column).rev() {
-        let ob_col = p.l(e_list).a[i as usize].i_order_by_col as i32;
-        let i_read;
-        if ob_col != 0 {
-            i_read = ob_col - 1;
-        } else {
-            i_read = i_col;
-            i_col -= 1;
+    #[cfg(feature = "sorter-references")]
+    if sort.n_defer != 0 {
+        // select.c:1917-1946: seek each deferred table cursor using its PK from the sorter record
+        let mut i_key = i_col + 1;
+        let reg_key = sqlite3_get_temp_range(p, n_ref_key);
+        for i in 0..sort.n_defer as usize {
+            let d = sort.a_defer[i];
+            p.v.add_op1(OP_NullRow, d.i_csr);
+            if p.tab(d.p_tab).has_rowid() {
+                p.v.add_op3(OP_Column, i_sort_tab, i_key, reg_key);
+                i_key += 1;
+                let next_addr = p.v.current_addr() + 1;
+                p.v.add_op3(OP_SeekRowid, d.i_csr, next_addr, reg_key);
+            } else {
+                for k in 0..d.n_key {
+                    p.v.add_op3(OP_Column, i_sort_tab, i_key, reg_key + k);
+                    i_key += 1;
+                }
+                let i_jmp = p.v.current_addr();
+                p.v.add_op4_int(OP_SeekGE, d.i_csr, i_jmp + 2, reg_key, d.n_key);
+                p.v.add_op4_int(OP_IdxLE, d.i_csr, i_jmp + 3, reg_key, d.n_key);
+                p.v.add_op1(OP_NullRow, d.i_csr);
+            }
         }
-        p.v.add_op3(OP_Column, i_sort_tab, i_read, reg_row + i);
+        sqlite3_release_temp_range(p, reg_key, n_ref_key);
     }
+    for i in (0..n_column).rev() {
+        #[cfg(feature = "sorter-references")]
+        let b_sorter_ref = p.l(e_list).a[i as usize].b_sorter_ref;
+        #[cfg(not(feature = "sorter-references"))]
+        let b_sorter_ref = false;
+        if b_sorter_ref {
+            let ex = p.l(e_list).a[i as usize].p_expr;
+            sqlite3_expr_code(p, ex, reg_row + i);
+        } else {
+            let ob_col = p.l(e_list).a[i as usize].i_order_by_col as i32;
+            let i_read;
+            if ob_col != 0 {
+                i_read = ob_col - 1;
+            } else {
+                i_read = i_col;
+                i_col -= 1;
+            }
+            p.v.add_op3(OP_Column, i_sort_tab, i_read, reg_row + i);
+            if sqliters_types::explain_comments_enabled()
+                && let Some(ename) = p.l(e_list).a[i as usize].z_e_name.clone()
+            {
+                p.v.comment(ename);
+            }
+        }
+    }
+    #[cfg(feature = "stmt-scanstatus")]
+    crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, addr_explain, -1);
     match e_dest {
         SRT_Table | SRT_EphemTab => {
             p.v.add_op3(OP_Column, i_sort_tab, n_key + b_seq, reg_row);
@@ -2862,6 +3109,11 @@ fn generate_sort_tail(p: &mut Parse, sel: SelectId, sort: &mut SortCtx, n_column
         p.v.add_op2(OP_SorterNext, i_tab, addr);
     } else {
         p.v.add_op2(OP_Next, i_tab, addr);
+    }
+    #[cfg(feature = "stmt-scanstatus")]
+    {
+        let end_op = p.v.current_addr() - 1;
+        crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, end_op, -1);
     }
     if sort.reg_return != 0 {
         p.v.add_op1(OP_Return, sort.reg_return);
@@ -4478,7 +4730,7 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
             let i_cursor = p.src(tab_list).a[i].i_cursor;
             let mut d = sqlite3_select_dest_init(SRT_EphemTab, i_cursor);
             let name = crate::wherecode::src_item_name(p, tab_list, i, true);
-            crate::build::sqlite3_vdbe_explain(p, true, format!("MATERIALIZE {name}"));
+            let addr_explain = crate::build::sqlite3_vdbe_explain(p, true, format!("MATERIALIZE {name}"));
             sqlite3_select(p, sub, &mut d);
             let n_row = p.s(sub).n_select_row;
             let stab = p.src(tab_list).a[i].p_s_tab;
@@ -4487,6 +4739,10 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 p.v.jump_here(once_addr);
             }
             p.v.add_op2(OP_Return, reg_return, top_addr + 1);
+            #[cfg(feature = "stmt-scanstatus")]
+            crate::build::sqlite3_vdbe_scan_status_range(p, addr_explain, addr_explain, -1);
+            #[cfg(not(feature = "stmt-scanstatus"))]
+            let _ = addr_explain;
             p.v.jump_here(top_addr);
             sqlite3_clear_temp_reg_cache(p);
             if p.src(tab_list).a[i].is_cte && !p.src(tab_list).a[i].is_correlated {
@@ -4632,7 +4888,7 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 // TUNING: For a UNION CTE, because UNION is implies DISTINCT, reduce the
                 // estimated output row count by 8 (LogEst 30). Search for tag-20250414a to
                 // see other cases
-                p.sm(sel).n_select_row -= 30;
+                p.sm(sel).n_select_row -= sqliters_types::tuning(30, 1) as LogEst;
             }
         }
         if s_distinct.is_tnct != 0 && winfo.is_distinct() != 0 {
@@ -4824,7 +5080,9 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 // sorting index, terminate the first loop, then loop over the sorting index
                 // in order to get the output in sorted order
                 let usage = if s_distinct.is_tnct != 0 && (p.s(sel).sel_flags & SF_Distinct) == 0 { "DISTINCT" } else { "GROUP BY" };
-                explain_temp_table(p, usage);
+                let addr_exp = explain_temp_table(p, usage);
+                #[cfg(not(feature = "stmt-scanstatus"))]
+                let _ = addr_exp;
 
                 group_by_sort = true;
                 let mut n_col = n_group_by;
@@ -4851,8 +5109,18 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 }
                 p.aggm(agg).direct_mode = 0;
                 let reg_record = sqlite3_get_temp_reg(p);
+                #[cfg(feature = "stmt-scanstatus")]
+                {
+                    let cur = p.v.current_addr();
+                    crate::build::sqlite3_vdbe_scan_status_counters(p, addr_exp, 0, cur);
+                }
                 p.v.add_op3(OP_MakeRecord, reg_base, n_col, reg_record);
                 p.v.add_op2(OP_SorterInsert, sorting_idx, reg_record);
+                #[cfg(feature = "stmt-scanstatus")]
+                {
+                    let start = p.v.current_addr() - 2;
+                    crate::build::sqlite3_vdbe_scan_status_range(p, addr_exp, start, -1);
+                }
                 sqlite3_release_temp_reg(p, reg_record);
                 sqlite3_release_temp_range(p, reg_base, n_col);
                 sqlite3_where_end(p, winfo.take().expect("where info"));
@@ -4860,9 +5128,20 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 p.n_tab += 1;
                 p.aggm(agg).sorting_idx_p_tab = sort_p_tab;
                 sort_out = sqlite3_get_temp_reg(p);
+                #[cfg(feature = "stmt-scanstatus")]
+                {
+                    let cur = p.v.current_addr();
+                    crate::build::sqlite3_vdbe_scan_status_counters(p, addr_exp, cur, 0);
+                }
                 p.v.add_op3(OP_OpenPseudo, sort_p_tab, sort_out, n_col);
                 p.v.add_op2(OP_SorterSort, sorting_idx, addr_end);
+                p.v.comment("GROUP BY sort");
                 p.aggm(agg).use_sorting_idx = 1;
+                #[cfg(feature = "stmt-scanstatus")]
+                {
+                    crate::build::sqlite3_vdbe_scan_status_range(p, addr_exp, -1, sort_p_tab);
+                    crate::build::sqlite3_vdbe_scan_status_range(p, addr_exp, -1, sorting_idx);
+                }
             }
 
             // If there are entries in pAgggInfo->aFunc[] that contain subexpressions that are

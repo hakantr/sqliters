@@ -1143,6 +1143,13 @@ impl VdbeHost for MachineHost<'_> {
     fn stat4_opt_enabled(&self) -> bool {
         (self.inner.c_test_optimization_disable_mask & sqliters_codegen::consts::SQLITE_Stat4) == 0
     }
+    #[cfg(feature = "stmt-scanstatus")]
+    fn stmt_scanstatus_enabled(&self) -> bool {
+        sqliters_types::stmt_scanstatus_enabled()
+            && (self.inner.db_set.c_flags_toggled()
+                & sqliters_codegen::consts::SQLITE_StmtScanStatus)
+                != 0
+    }
     fn table_lock(&mut self, i_db: usize, table: i32, write: bool) -> Result<()> {
         match self.inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) {
             Some(bt) => bt.lock_table(table as u32, write),
@@ -1833,6 +1840,13 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
     fn stat4_opt_enabled(&self) -> bool {
         (self.ctx.inner.c_test_optimization_disable_mask & sqliters_codegen::consts::SQLITE_Stat4) == 0
+    }
+    #[cfg(feature = "stmt-scanstatus")]
+    fn stmt_scanstatus_enabled(&self) -> bool {
+        sqliters_types::stmt_scanstatus_enabled()
+            && (self.ctx.inner.db_set.c_flags_toggled()
+                & sqliters_codegen::consts::SQLITE_StmtScanStatus)
+                != 0
     }
     fn table_lock(&mut self, i_db: usize, table: i32, write: bool) -> Result<()> {
         match self.ctx.inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()) {

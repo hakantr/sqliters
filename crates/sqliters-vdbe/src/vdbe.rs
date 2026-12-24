@@ -629,6 +629,11 @@ pub trait VdbeHost {
     fn parse_schema(&mut self, _i_db: usize, _z_where: Option<&[u8]>, _p5: u16) -> Result<()> {
         Err(internal("OP_ParseSchema is not supported on this host"))
     }
+    /// `IS_STMT_SCANSTATUS(db)` (`vdbe.c:939`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+    #[cfg(feature = "stmt-scanstatus")]
+    fn stmt_scanstatus_enabled(&self) -> bool {
+        false
+    }
     /// `OP_Expire` with `p1 == 0`: expire all prepared statements on the connection.
     fn expire_prepared_statements(&mut self, _advisory: bool) {}
     /// `OP_Destroy`: "if( db->nVdbeRead > db->nVDestroy+1 ) rc = SQLITE_LOCKED", else
@@ -4141,6 +4146,10 @@ impl Vdbe {
         let limit_length = host.limit_length();
         // vdbe.c:925 (trunk 4d0c238): u8 encoding = p->enc;
         let stmt_enc = self.enc;
+        #[cfg(feature = "stmt-scanstatus")]
+        let b_stmt_scanstatus = host.stmt_scanstatus_enabled();
+        #[cfg(feature = "stmt-scanstatus")]
+        let scan_counters = Arc::clone(&prog.scan_counters);
         #[cfg(sqliters_dtrace)]
         let mut tr_prev: Option<usize> = None;
 
@@ -4242,6 +4251,33 @@ impl Vdbe {
             self.n_vm_step += 1;
             self.call_steps += 1;
             self.err_pc = pc;
+            // vdbe.c:1009-1015, 9672-9676, 9761-9765 (`SQLITE_ENABLE_STMT_SCANSTATUS`):
+            // count per-instruction executions and elapsed time via RAII drop guard.
+            #[cfg(feature = "stmt-scanstatus")]
+            struct CycleGuard<'a> {
+                slot: Option<(&'a std::sync::atomic::AtomicI64, std::time::Instant)>,
+            }
+            #[cfg(feature = "stmt-scanstatus")]
+            impl Drop for CycleGuard<'_> {
+                #[inline]
+                fn drop(&mut self) {
+                    if let Some((counter, t0)) = self.slot {
+                        let dt = (t0.elapsed().as_nanos() as i64).max(1);
+                        counter.fetch_add(dt, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            #[cfg(feature = "stmt-scanstatus")]
+            let _scan_cycle_guard = if b_stmt_scanstatus && hold_sub.is_none() {
+                if let Some(exec_slot) = scan_counters.n_exec.get(pc) {
+                    exec_slot.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                CycleGuard {
+                    slot: scan_counters.n_cycle.get(pc).map(|c| (c, std::time::Instant::now())),
+                }
+            } else {
+                CycleGuard { slot: None }
+            };
             // "Check to see if we need to simulate an interrupt" (SQLITE_TEST)
             if crate::functions::test_interrupt_tick() {
                 host.interrupt_connection();

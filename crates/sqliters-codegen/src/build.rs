@@ -639,8 +639,53 @@ pub fn sqlite3_vdbe_explain(p: &mut Parse, b_push: bool, z_msg: String) -> i32 {
         if b_push {
             p.addr_explain = i_this;
         }
+        sqlite3_vdbe_scan_status(p, i_this, -1, -1, 0, None);
     }
     addr
+}
+
+/// `sqlite3VdbeScanStatus()` (`vdbeaux.c:1240-1263`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+#[inline]
+pub fn sqlite3_vdbe_scan_status(
+    #[allow(unused_variables)] p: &mut Parse,
+    #[allow(unused_variables)] addr_explain: i32,
+    #[allow(unused_variables)] addr_loop: i32,
+    #[allow(unused_variables)] addr_visit: i32,
+    #[allow(unused_variables)] n_est: i16,
+    #[allow(unused_variables)] z_name: Option<&str>,
+) {
+    #[cfg(feature = "stmt-scanstatus")]
+    if is_stmt_scanstatus(p.db.flags) {
+        p.v.scan_status(addr_explain, addr_loop, addr_visit, n_est, z_name);
+    }
+}
+
+/// `sqlite3VdbeScanStatusRange()` (`vdbeaux.c:1272-1297`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+#[inline]
+pub fn sqlite3_vdbe_scan_status_range(
+    #[allow(unused_variables)] p: &mut Parse,
+    #[allow(unused_variables)] addr_explain: i32,
+    #[allow(unused_variables)] addr_start: i32,
+    #[allow(unused_variables)] addr_end: i32,
+) {
+    #[cfg(feature = "stmt-scanstatus")]
+    if is_stmt_scanstatus(p.db.flags) {
+        p.v.scan_status_range(addr_explain, addr_start, addr_end);
+    }
+}
+
+/// `sqlite3VdbeScanStatusCounters()` (`vdbeaux.c:1304-1323`, `SQLITE_ENABLE_STMT_SCANSTATUS`).
+#[inline]
+pub fn sqlite3_vdbe_scan_status_counters(
+    #[allow(unused_variables)] p: &mut Parse,
+    #[allow(unused_variables)] addr_explain: i32,
+    #[allow(unused_variables)] addr_loop: i32,
+    #[allow(unused_variables)] addr_visit: i32,
+) {
+    #[cfg(feature = "stmt-scanstatus")]
+    if is_stmt_scanstatus(p.db.flags) {
+        p.v.scan_status_counters(addr_explain, addr_loop, addr_visit);
+    }
 }
 
 /// `sqlite3VdbeVerifyAbortable(v, onError)` (vdbeaux.c:1139, `#if defined(SQLITE_DEBUG)`): code
@@ -652,12 +697,29 @@ pub fn sqlite3_vdbe_verify_abortable(p: &mut Parse, on_error: i32) {
     }
 }
 
-/// `sqlite3VdbeNoopComment(v, ...)` (vdbeaux.c:1693, `SQLITE_ENABLE_EXPLAIN_COMMENTS`, which
-/// sqliteInt.h:486 turns on with SQLITE_DEBUG): add an OP_Noop that carries the comment. The
-/// comment text itself is not kept (the EXPLAIN comment column is not ported).
+/// `sqlite3VdbeNoopComment(v, ...)` (`vdbeaux.c:1707`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`, which
+/// `sqliteInt.h:498` turns on with `SQLITE_DEBUG`): add an `OP_Noop` that carries a comment.
 pub fn sqlite3_vdbe_noop_comment(p: &mut Parse) {
-    if sqliters_types::debug_enabled() {
+    if sqliters_types::debug_enabled() || sqliters_types::explain_comments_enabled() {
         p.v.add_op0(OP_Noop);
+    }
+}
+
+/// `sqlite3VdbeNoopComment(v, msg)` with an explicit comment string (`vdbeaux.c:1707`).
+#[inline]
+pub fn sqlite3_vdbe_noop_comment_msg(p: &mut Parse, msg: impl FnOnce() -> String) {
+    if sqliters_types::explain_comments_enabled() {
+        p.v.noop_comment(msg());
+    } else if sqliters_types::debug_enabled() {
+        p.v.add_op0(OP_Noop);
+    }
+}
+
+/// `sqlite3VdbeComment(v, msg)` (`vdbeaux.c:1693`, `SQLITE_ENABLE_EXPLAIN_COMMENTS`).
+#[inline]
+pub fn sqlite3_vdbe_comment(p: &mut Parse, msg: impl FnOnce() -> String) {
+    if sqliters_types::explain_comments_enabled() {
+        p.v.comment(msg());
     }
 }
 
