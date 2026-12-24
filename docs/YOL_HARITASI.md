@@ -257,6 +257,9 @@ Değişen satır sayısıyla `src/` dosyaları:
     - performans; gözlenebilir sonuç aynı, C satırlarıyla gösterildi: e29d448, 26f2c75, b9f1efe, f95832f, ff8c3cc, 38e34e9, 72f5e7b, d0f9199, e524460;
     - yalnız test ya da derleme: 86b64a7, 6b4ea0a, 994d594.
   - **Doğrulama:** koord-r58 (1463 dosya) d30 ile aynı.
+- [ ] **F2.20 Trunk `d277650d` → `9c488afe` (2 commit, 2026-12-23 18:17 - 20:54 UTC, d34 öncesi).**
+  - `5f0981a` `SQLITE_DEFAULT_CTES` (`50000`, yeni bağlantı varsayılanı `db->aLimit[SQLITE_LIMIT_CTES]`) ve `SQLITE_MAX_CTES` (`1000000`, `sqlite3_limit` üst sınırı; `src/main.c:3512`, `src/sqliteLimit.h:330-343`, `src/test_config.c:845-846`, `test/with2.test` 15.1..15.4, `test/sandbox1.sql` 190): **port edilecek (Tur 26)**.
+  - `9c488af` `sqlite3FpDecode` (`src/util.c:1464-1479`) 16+ anlamlı basamaklı kayan nokta → metin dönüşümünde çift yuvarlamayı önleyen basamak sayısı seçimi + `test/fptest01.sql` testcase 30 + `SQLITE_SOURCE_ID` (`2026-12-23 20:54:27 20e58403...`): **port edilecek (Tur 26)**.
 - [x] **F2.19 Trunk `27b37bc5` → `d277650d` (5 commit, 2026-12-23 08:58 - 18:17 UTC, d33 öncesi).**
   - `8fb239e` WASM `/fiddle` uygulamasının Emscripten'den düz clang'e ilk portu (`ext/wasm/*`, `src/shell.c.in` `#ifdef SQLITE_SHELL_FIDDLE` muhafazaları): **geçerli değil** (yalnız WASM fiddle hedefi).
   - `90919d6` Fiddle `.safe` kipinde OPFS için otomatik salt-okunur uygulamama (`src/shell.c.in` `#ifndef SQLITE_SHELL_FIDDLE`): **geçerli değil** (yerel CLI'da davranış değişmedi).
@@ -364,7 +367,7 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 - [ ] F5.1 `docs/ACIK_MADDELER.md` K-01…K-05.
 - [x] F5.2 zlib'in saf Rust portu (inflate/deflate). `zipfile`, `sqlar` ve `.archive` buna bağlı. (`5cd7e159`, `77163cae`, `76166efb`, birleştirme `a35a31c0`, `591cfb79`: saf `std` RFC 1951 Deflate/Inflate + CRC-32 + Adler-32 + RFC 1950 `zlib`, `ext-zipfile` `zipfile.test` 157/157 + `zipfile2.test` 88/88 + `zipfile3.sql` 3/0, `ext-sqlar` + CLI `.archive`/`.ar`/`-A`/`-zip`/`.open --zip` `shell8.test` 30/30 = C.)
 - [x] F5.3 `.recover` (`ext/recover`, `dbdata`), `.expert` (`ext/expert`). (`ext-recover` + `ext-dbdata` `recover1`/`recoverold`/`dbdata`/`recover.test` 20/20; `ext-expert` `64b290a1`, birleştirme `70d018ae`, `expert1.test` 131/131 PASS ve CLI `.expert` C ile bayt-bayt eşit.)
-- [ ] F5.4 `sqlite3_analyzer` (`tool/spaceanal.tcl` mantığı), `sqldiff`, `dbhash`, `sqlite3_rsync`.
+- [x] F5.4 `sqlite3_analyzer` (`tool/spaceanal.tcl` mantığı, `3216df28`: varsayılan/`--pageinfo`/`--stats` C ile 0 satır fark), `sqldiff` (`5befa90f`: `sqldiff1.test` 22/22, `sessiondiff.test` 3/3, ikili `--changeset` C ile bayt-bayt eşit), `dbhash` (`3ffccae4`: UTF-8/UTF-16 ve farklı `page_size` altında C ile aynı SHA-1), `sqlite3_rsync` (`de817983`, `d828f2b9`, birleştirme `efcc6605`: `rsync1..6.test` 6/6 = 253/253 PASS, C ↔ Rust çift yönlü kablo protokolü %100 uyumlu).
 - [ ] F5.5 CLI eşlik testleri: `./sqltest` (168 doğruluk işi) ve `shell*.test`.
 - [x] F5.6 `sqlite/test/*.sql` CLI test betikleri (31 dosya, testrunner `add_sql_jobs`: `sqlite3 DOSYA`). `d33-sql` (`08cc39a9`, referans `d277650d`): **31/31 `.sql` betiğinin tamamı `ok` (`0` hata)** (`btree01.sql` 12/0, `zipfile3.sql` 3/0, `misc001..misc007.sql` tamamı 0 hata).
 

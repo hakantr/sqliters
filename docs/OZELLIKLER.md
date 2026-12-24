@@ -186,9 +186,9 @@ Bu uzantılar `sqliters-cli` (ve gerekirse `sqliters-ext`) içinde ayrı feature
 
 | C aracı | Durum |
 |---|---|
-| `sqlite3` CLI (`shell.c.in`) | kısmi: `.archive`, `.load`, `.recover`, `.expert`, `.selftest`, `.testctrl`, `.filectrl`, `.progress`, `.auth`, `.vfs*` eksik veya doğrulanmadı |
-| `sqlite3_analyzer` | yok |
-| `sqldiff` | yok (`session` ister) |
-| `dbhash` | yok |
-| `sqlite3_rsync` | yok |
+| `sqlite3` CLI (`shell.c.in`) | büyük ölçüde var (`31/31` CLI `.sql` betiği 0 hata; `.archive`, `.recover`, `.expert`, `.filectrl`, `.scanstats`, `.testctrl tune`, `-vfstrace`, `-multiplex`, `-sorterref` var; `.selftest` ve `.open --deserialize` kalan) |
+| `sqlite3_analyzer` | var (`crates/sqliters-cli/src/bin/sqlite3_analyzer.rs`, `3216df28`; C `sqlite3_analyzer` ile 0 satır fark) |
+| `sqldiff` | var (`crates/sqliters-cli/src/bin/sqldiff.rs`, `5befa90f`; `sqldiff1.test` 22/22, `sessiondiff.test` 3/3 PASS) |
+| `dbhash` | var (`crates/sqliters-cli/src/bin/dbhash.rs`, `3ffccae4`; C `dbhash` ile bayt-bayt aynı SHA-1) |
+| `sqlite3_rsync` | var (`crates/sqliters-cli/src/bin/sqlite3_rsync.rs`, `d828f2b9`; `rsync1..6.test` 6/6 = 253/253 PASS) |
 | `speedtest1` | performans ölçümü için C'de koşulur; Rust karşılığı Faz 7'de |
