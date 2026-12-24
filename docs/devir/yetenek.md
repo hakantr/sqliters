@@ -1645,3 +1645,29 @@ Koordinatör Tur 30 yönergesindeki **Paket 30A** (`profile_probe.rs` Clippy dü
 
 - **Süreç hijyeni:** `ps` ile `sqliters-wt` / `tclsuite` kaynaklı sahipsiz süreç **0**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; `git push` yapılmadı.
+
+# Tur 40 (Koordinatör Tur 31 — Faz 4 & Faz 5 Son 2 Mikro İş: `.auth`/`.vfs*` + Kalan 7 `SQLITE_ENABLE_*`, 2026-12-24)
+
+Koordinatör Tur 31 yönergesindeki **Paket 31A** (`sqliters-cli` içindeki son 2 `unsupported()` nokta komutu: `.auth` ve `.vfsinfo`/`.vfslist`/`.vfsname`) ve **Paket 31B** (kalan son 7 taşınabilir `SQLITE_ENABLE_*` Cargo feature'ı) tamamlandı ve doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `a45449b7..f53e5068`, baz `ee7dbd5f`):**
+
+1. `a45449b7` — **Paket 31A (`.auth` + `.vfsinfo`/`.vfslist`/`.vfsname` + `fn unsupported()` silindi):**
+   - `crates/sqliters-cli/src/main.rs` & `dotcmd.rs`:
+     - `.auth ON|OFF [--deny GLOB] [--ignore GLOB]` (`shell.c.in:3292-3328, 10986-11044`): C `azAction[1..=33]` + `sqlite3_mprintf("%Q")` biçimi, `sqlite_glob_match` ile `DENY`/`IGNORE`/`OK`, `OutSink` yönlendirmesi ve `b_safe_mode`/`b_safe_mode_persist` uyumu.
+     - `.vfsinfo ?DB?`, `.vfslist`, `.vfsname ?DB?` (`shell.c.in:14209-14254`): `file_control_vfsname` + `vfs_list()` + yerleşik VFS metaverileri, `<--- CURRENT` işaretlemesi.
+     - `fn unsupported(...)` tamamen silindi (`grep -rn "unsupported(" crates/sqliters-cli/` **0 eşleşme**).
+   - **Doğrulama:** Canlı `target/sqlite-ref/sqlite3_ext` ile `:memory:` `.vfs*`, dosya DB `.vfs*`, `.auth ON`/`--ignore`/`--deny`/`OFF` ve `.auth` hata durumları **bayt-bayt 0 fark**; yeni fonksiyonlarda **0 Clippy uyarısı**.
+2. `f53e5068` — **Paket 31B (Kalan son 7 taşınabilir `SQLITE_ENABLE_*` Cargo feature'ı):**
+   - Varsayılan kapalı 7 feature tüm çalışma alanına bağlandı: `percentile` (`ENABLE_PERCENTILE` + `percentile::register`), `stmtvtab` (`ENABLE_STMTVTAB` + `STMTVTAB_OPTION` varsayılanı), `expensive-assert` (`ENABLE_EXPENSIVE_ASSERT` + WAL tutarlılık assertion'ları), `internal-functions` (`main.c:3732` `test_internal_functions`), `module-comments` (`vdbe.h:351` `sqlite3_vdbe_module_comment`), `multithreaded-checks`, `orderedsetfunc` (`ordered-set-aggregates` takma adı).
+   - `tools/c-ref/check-profiles.sh` `full` profili güncellendi.
+   - **Doğrulama:**
+     - `python3 tools/c-ref/feature_inventory.py`: **`Summary: ENABLE 57/65 mapped, OMIT 61/68 mapped (total Cargo features discovered: 167)`** (kalan 8 ENABLE yalnızca `locking-style`, `zipvfs`, `memsys3`, `memsys5`, `icu`, `icu-collations`, `cerod`, `qrf-in-tcl`).
+     - `bash tools/c-ref/check-profiles.sh`: **4/4 profil PASS (0 fark)**.
+     - `profile_probe --features percentile,stmtvtab,internal-functions,orderedsetfunc`: `median`/`percentile`/`percentile_cont` (`20.0|20.0|20.0`), `sqlite_stmt` (`1`), `expr_compare(1, 1)` (`0`), `pragma_compile_options` (`ENABLE_ORDERED_SET_AGGREGATES`, `ENABLE_PERCENTILE`, `ENABLE_STMTVTAB`) doğrulandı.
+     - Varsayılan `tclsuite`: `stmtvtab1.test` **7/7 PASS**; varsayılan `sqliters` `PRAGMA compile_options` vs `sqlite3_ext` **0 fark**; `python3 tools/c-ref/safety_audit.py` **PASS**.
+
+## 1. Çalışma Ağacı ve Süreç Durumu
+
+- **Süreç hijyeni:** `ps` ile sahipsiz süreç **0**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; push yapılmadı.
