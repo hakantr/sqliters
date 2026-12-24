@@ -77,6 +77,8 @@ explain-comments = ["sqliters/explain-comments"]
 tuning = ["sqliters/tuning"]
 # SQLITE_ENABLE_SNAPSHOT (off by default)
 snapshot = ["sqliters/snapshot"]
+# SQLITE_ENABLE_UNLOCK_NOTIFY (off by default)
+unlock-notify = ["sqliters/unlock-notify"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER

@@ -48,6 +48,8 @@ explain-comments = ["sqliters-core/explain-comments", "sqliters-types/explain-co
 tuning = ["sqliters-core/tuning", "sqliters-types/tuning"]
 # SQLITE_ENABLE_SNAPSHOT (off by default)
 snapshot = ["sqliters-core/snapshot", "sqliters-btree/snapshot", "sqliters-pager/snapshot", "sqliters-vfs/snapshot", "sqliters-types/snapshot"]
+# SQLITE_ENABLE_UNLOCK_NOTIFY (off by default)
+unlock-notify = ["sqliters-core/unlock-notify", "sqliters-btree/unlock-notify", "sqliters-types/unlock-notify"]
 
 [[bin]]
 name = "testfixture"

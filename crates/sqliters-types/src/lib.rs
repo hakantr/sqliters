@@ -52,6 +52,8 @@ pub mod log;
 pub mod runtime_api;
 #[cfg(feature = "test-diagnostics")]
 pub mod test_diagnostics;
+#[cfg(feature = "unlock-notify")]
+pub mod unlock_notify;
 pub mod value;
 pub mod varint;
 pub mod vtab_api;

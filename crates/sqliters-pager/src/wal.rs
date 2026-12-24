@@ -829,6 +829,7 @@ impl Wal {
             }
         }
 
+        #[allow(unused_mut)]
         let mut res: Result<()> = loop {
             match self.wal_try_begin_read(db_file, &mut changed, false, &mut cnt) {
                 Ok(TryBeginOutcome::Ok) => break Ok(()),

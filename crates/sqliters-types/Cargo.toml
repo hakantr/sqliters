@@ -71,6 +71,8 @@ explain-comments = []
 tuning = []
 # SQLITE_ENABLE_SNAPSHOT (wal.c/pager.c/main.c sqlite3_snapshot_* APIs, off by default)
 snapshot = []
+# SQLITE_ENABLE_UNLOCK_NOTIFY (notify.c sqlite3_unlock_notify, off by default)
+unlock-notify = []
 
 [lints]
 workspace = true

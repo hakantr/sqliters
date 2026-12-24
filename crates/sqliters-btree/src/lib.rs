@@ -312,6 +312,9 @@ pub struct BtShared {
     pub(crate) sc_locks: Vec<BtLock>,
     /// `BtShared.pWriter`: the handle (by id) with the write transaction.
     pub(crate) sc_writer: Option<u64>,
+    /// Connection ID owning `sc_writer` (`pBt->pWriter->db`, `btree.c:364, 3684`).
+    #[cfg(feature = "unlock-notify")]
+    pub(crate) sc_writer_conn_id: Option<u64>,
     /// `BTS_EXCLUSIVE` / `BTS_PENDING` of `BtShared.btsFlags`.
     pub(crate) sc_exclusive: bool,
     pub(crate) sc_pending: bool,
@@ -325,6 +328,8 @@ pub struct BtShared {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BtLock {
     pub(crate) owner: u64,
+    #[cfg(feature = "unlock-notify")]
+    pub(crate) owner_conn_id: u64,
     pub(crate) table: Pgno,
     pub(crate) write: bool,
 }
@@ -506,6 +511,9 @@ pub struct Btree {
     closed: bool,
     /// Identity of the handle in the lock list (`BtLock.pBtree`).
     id: u64,
+    /// Owning connection ID (`p->db` in `btree.c:364, 381, 3696`) for `SQLITE_ENABLE_UNLOCK_NOTIFY`.
+    #[cfg(feature = "unlock-notify")]
+    owner_conn_id: u64,
     /// `Btree.inTrans` (0 none, 1 read, 2 write), kept for sharable handles.
     in_trans: u8,
     /// `-Btree.iBDataVersion` (btree.c:4454): the commits of this handle, which
@@ -518,13 +526,43 @@ static NEXT_HANDLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 impl Btree {
     /// A handle that owns its `BtShared` (`sqlite3BtreeOpen` without `p->sharable`).
     pub fn from_shared(shared: BtShared) -> Self {
-        Self { shared: Some(shared), slot: None, sharable: false, locked: false, want_to_lock: 0, closed: false, id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), in_trans: 0, b_commits: 0 }
+        Self {
+            shared: Some(shared),
+            slot: None,
+            sharable: false,
+            locked: false,
+            want_to_lock: 0,
+            closed: false,
+            id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            #[cfg(feature = "unlock-notify")]
+            owner_conn_id: 0,
+            in_trans: 0,
+            b_commits: 0,
+        }
     }
 
     /// A sharable handle on a registry entry (`p->sharable=1`, `p->pBt=pBt`, btree.c:2685-2824);
     /// it holds nothing until [`Self::enter`].
     pub fn attach(slot: Arc<SharedSlot>) -> Self {
-        Self { shared: None, slot: Some(slot), sharable: true, locked: false, want_to_lock: 0, closed: false, id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), in_trans: 0, b_commits: 0 }
+        Self {
+            shared: None,
+            slot: Some(slot),
+            sharable: true,
+            locked: false,
+            want_to_lock: 0,
+            closed: false,
+            id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            #[cfg(feature = "unlock-notify")]
+            owner_conn_id: 0,
+            in_trans: 0,
+            b_commits: 0,
+        }
+    }
+
+    /// Records the owning connection ID (`p->db`) for `SQLITE_ENABLE_UNLOCK_NOTIFY`.
+    #[cfg(feature = "unlock-notify")]
+    pub fn set_owner_conn_id(&mut self, conn_id: u64) {
+        self.owner_conn_id = conn_id;
     }
 
     /// The sharing part of `sqlite3BtreeOpen` (btree.c:2622-2824): looks for a `BtShared` on
@@ -663,12 +701,20 @@ impl Btree {
             return Ok(());
         }
         let me = self.id;
+        #[cfg(feature = "unlock-notify")]
+        let my_conn = self.owner_conn_id;
         let sh = self.shared_mut();
         if sh.sc_writer != Some(me) && sh.sc_exclusive {
+            #[cfg(feature = "unlock-notify")]
+            if let Some(blocker) = sh.sc_writer_conn_id {
+                sqliters_types::unlock_notify::connection_blocked(my_conn, blocker);
+            }
             return Err(locked_sharedcache());
         }
         for lock in &sh.sc_locks {
             if lock.owner != me && lock.table == i_tab && lock.write != write {
+                #[cfg(feature = "unlock-notify")]
+                sqliters_types::unlock_notify::connection_blocked(my_conn, lock.owner_conn_id);
                 if write {
                     sh.sc_pending = true;
                 }
@@ -681,11 +727,22 @@ impl Btree {
     /// `setSharedCacheTableLock` (btree.c:411-466).
     fn set_table_lock(&mut self, i_tab: Pgno, write: bool) {
         let me = self.id;
+        #[cfg(feature = "unlock-notify")]
+        let my_conn = self.owner_conn_id;
         let sh = self.shared_mut();
         if let Some(lock) = sh.sc_locks.iter_mut().find(|l| l.owner == me && l.table == i_tab) {
             lock.write |= write;
         } else {
-            sh.sc_locks.insert(0, BtLock { owner: me, table: i_tab, write });
+            sh.sc_locks.insert(
+                0,
+                BtLock {
+                    owner: me,
+                    #[cfg(feature = "unlock-notify")]
+                    owner_conn_id: my_conn,
+                    table: i_tab,
+                    write,
+                },
+            );
         }
     }
 
@@ -708,10 +765,19 @@ impl Btree {
         }
         let Some(sh) = self.shared.as_ref() else { return Ok(()) };
         if sh.sc_writer != Some(self.id) && sh.sc_exclusive {
+            #[cfg(feature = "unlock-notify")]
+            if let Some(blocker) = sh.sc_writer_conn_id {
+                sqliters_types::unlock_notify::connection_blocked(self.owner_conn_id, blocker);
+            }
             return Err(locked_sharedcache());
         }
         for lock in &sh.sc_locks {
             if lock.owner != self.id && lock.table == 1 && lock.write {
+                #[cfg(feature = "unlock-notify")]
+                sqliters_types::unlock_notify::connection_blocked(
+                    self.owner_conn_id,
+                    lock.owner_conn_id,
+                );
                 return Err(locked_sharedcache());
             }
         }
@@ -733,14 +799,36 @@ impl Btree {
             return Ok(());
         }
         let me = self.id;
+        #[cfg(feature = "unlock-notify")]
+        let my_conn = self.owner_conn_id;
         {
             let sh = self.shared_mut();
-            let blocked = if (wrflag > 0 && sh.sc_in_transaction == 2) || sh.sc_pending {
-                true
+            let (blocked, blocker_conn) = if (wrflag > 0 && sh.sc_in_transaction == 2) || sh.sc_pending {
+                #[cfg(feature = "unlock-notify")]
+                let bc = sh.sc_writer_conn_id;
+                #[cfg(not(feature = "unlock-notify"))]
+                let bc: Option<u64> = None;
+                (true, bc)
+            } else if wrflag > 1 {
+                if let Some(other) = sh.sc_locks.iter().find(|l| l.owner != me) {
+                    #[cfg(feature = "unlock-notify")]
+                    let bc = Some(other.owner_conn_id);
+                    #[cfg(not(feature = "unlock-notify"))]
+                    let bc: Option<u64> = None;
+                    let _ = other;
+                    (true, bc)
+                } else {
+                    (false, None)
+                }
             } else {
-                wrflag > 1 && sh.sc_locks.iter().any(|l| l.owner != me)
+                (false, None)
             };
             if blocked {
+                #[cfg(feature = "unlock-notify")]
+                if let Some(bc) = blocker_conn {
+                    sqliters_types::unlock_notify::connection_blocked(my_conn, bc);
+                }
+                let _ = blocker_conn;
                 return Err(locked_sharedcache());
             }
         }
@@ -749,7 +837,16 @@ impl Btree {
         if self.in_trans == 0 {
             let sh = self.shared_mut();
             sh.sc_n_transaction += 1;
-            sh.sc_locks.insert(0, BtLock { owner: me, table: 1, write: false });
+            sh.sc_locks.insert(
+                0,
+                BtLock {
+                    owner: me,
+                    #[cfg(feature = "unlock-notify")]
+                    owner_conn_id: my_conn,
+                    table: 1,
+                    write: false,
+                },
+            );
         }
         self.in_trans = if wrflag > 0 { 2 } else { 1 };
         let in_trans = self.in_trans;
@@ -757,6 +854,10 @@ impl Btree {
         sh.sc_in_transaction = sh.sc_in_transaction.max(in_trans);
         if wrflag > 0 {
             sh.sc_writer = Some(me);
+            #[cfg(feature = "unlock-notify")]
+            {
+                sh.sc_writer_conn_id = Some(my_conn);
+            }
             sh.sc_exclusive = wrflag > 1;
         }
         Ok(())
@@ -773,6 +874,10 @@ impl Btree {
         sh.sc_locks.retain(|l| l.owner != me);
         if sh.sc_writer == Some(me) {
             sh.sc_writer = None;
+            #[cfg(feature = "unlock-notify")]
+            {
+                sh.sc_writer_conn_id = None;
+            }
             sh.sc_exclusive = false;
             sh.sc_pending = false;
         } else if sh.sc_n_transaction == 2 {
@@ -1256,6 +1361,8 @@ impl BtShared {
             vc_keep: usize::MAX,
             sc_locks: Vec::new(),
             sc_writer: None,
+            #[cfg(feature = "unlock-notify")]
+            sc_writer_conn_id: None,
             sc_exclusive: false,
             sc_pending: false,
             sc_n_transaction: 0,

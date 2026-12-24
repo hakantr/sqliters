@@ -2502,13 +2502,18 @@ impl VdbeHost for WriteHost<'_, '_> {
     fn attach(&mut self, z_file: &str, z_name: &str) -> Result<()> {
         // attach.c:213-220: the slot is bound, then "rc = sqlite3Init(db, &zErrDyn)" (attach.c:271)
         crate::attach::attach_func(self.ctx, z_file, z_name)?;
-        if let Err(e) = self.init_attached_schema(z_name) {
+        if let Err(mut e) = self.init_attached_schema(z_name) {
             // attach.c:276-290: "sqlite3BtreeClose(db->aDb[iDb].pBt); ... sqlite3ResetAllSchemasOfConnection(db);
             // db->nDb = iDb;" the entry is removed again
             if let Some(id) = self.ctx.inner.db_set.find_db_id(z_name) {
                 let _ = self.ctx.inner.db_set.detach_slot(id);
             }
             self.ctx.inner.db_set.c_reset_all_schemas();
+            // attach.c:285-291: when sqlite3Init fails with no custom zErrDyn (e.g. SQLITE_LOCKED_SHAREDCACHE),
+            // keep rc (SQLITE_LOCKED_SHAREDCACHE) and report "unable to open database: %s".
+            if e.extended_code == sqliters_btree::SQLITE_LOCKED_SHAREDCACHE {
+                e.message = format!("unable to open database: {z_file}");
+            }
             return Err(e);
         }
         crate::attach::attach_loaded(self.ctx);
@@ -4201,6 +4206,16 @@ impl WriteHost<'_, '_> {
     /// vdbe.c:1025) and the commit of the read transaction (prepare.c:410-417).
     fn init_attached_schema(&mut self, z_name: &str) -> Result<()> {
         let Some(id) = self.ctx.inner.db_set.find_db_id(z_name) else { return Ok(()) };
+        // prepare.c:390-405 (`sqlite3Init`): in shared-cache mode, if another connection sharing
+        // this `BtShared` already loaded the shared schema (`DB_SchemaLoaded`), sync from it
+        // without opening a read transaction on the locked table (notify3.test:1.4, 2.2..2.7).
+        if let Some(slot) = self.ctx.inner.db_set.slot_mut(id) {
+            slot.sync_from_shared_schema();
+            if slot.c_loaded {
+                slot.schema.rebind_collations(&self.ctx.inner.collations);
+                return Ok(());
+            }
+        }
         let opened = self.ctx.inner.db_set.slot(id).and_then(|s| s.btree.as_ref())
             .is_some_and(|b| b.transaction_state() == TransactionState::Open);
         let res = self.init_attached_schema_in_tx(id, z_name);
@@ -4257,6 +4272,8 @@ impl WriteHost<'_, '_> {
         if let Some(slot) = self.ctx.inner.db_set.slot_mut(id) {
             slot.schema = schema;
             slot.c_store_schema_rows(load);
+            slot.c_loaded = true;
+            slot.publish_to_shared_schema(None);
         }
         Ok(())
     }

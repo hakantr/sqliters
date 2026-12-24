@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 test-diagnostics = ["sqliters-types/test-diagnostics"]
 snapshot = ["sqliters-pager/snapshot", "sqliters-vfs/snapshot", "sqliters-types/snapshot"]
+unlock-notify = ["sqliters-types/unlock-notify"]
 
 [lints]
 workspace = true

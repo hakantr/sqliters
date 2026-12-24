@@ -74,6 +74,8 @@ explain-comments = ["sqliters-codegen/explain-comments", "sqliters-vdbe/explain-
 tuning = ["sqliters-codegen/tuning", "sqliters-types/tuning"]
 # SQLITE_ENABLE_SNAPSHOT
 snapshot = ["sqliters-btree/snapshot", "sqliters-pager/snapshot", "sqliters-vfs/snapshot", "sqliters-types/snapshot"]
+# SQLITE_ENABLE_UNLOCK_NOTIFY
+unlock-notify = ["sqliters-btree/unlock-notify", "sqliters-types/unlock-notify"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []
