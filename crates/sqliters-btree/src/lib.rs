@@ -1009,6 +1009,12 @@ impl Btree {
         }
     }
 
+    /// Updates `db->setlkTimeout` on the underlying pager/WAL (`SQLITE_ENABLE_SETLK_TIMEOUT`).
+    #[cfg(feature = "setlk-timeout")]
+    pub fn set_setlk_timeout(&mut self, ms: i32) {
+        self.shared_mut().set_setlk_timeout(ms);
+    }
+
     /// `sqlite3BtreeCommitPhaseOne` (btree.c:4343): only a write transaction has work.
     pub fn commit_phase_one(&mut self, super_journal: Option<&str>) -> Result<()> {
         if self.sharable && self.in_trans != 2 {
@@ -1905,6 +1911,11 @@ impl BtShared {
     #[inline]
     pub const fn transaction_state(&self) -> TransactionState {
         self.pager.transaction_state()
+    }
+
+    #[cfg(feature = "setlk-timeout")]
+    pub fn set_setlk_timeout(&mut self, ms: i32) {
+        self.pager.set_setlk_timeout(ms);
     }
 
     #[inline]

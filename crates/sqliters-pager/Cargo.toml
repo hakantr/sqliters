@@ -18,6 +18,7 @@ batch-atomic-write = ["sqliters-vfs/batch-atomic-write", "sqliters-types/batch-a
 filestat = ["sqliters-vfs/filestat", "sqliters-types/filestat"]
 walstat = ["sqliters-types/walstat"]
 iotrace = ["sqliters-types/iotrace"]
+setlk-timeout = ["sqliters-vfs/setlk-timeout", "sqliters-types/setlk-timeout"]
 
 [lints]
 workspace = true

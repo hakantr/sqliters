@@ -245,6 +245,8 @@ wheretrace = ["sqliters-codegen/wheretrace", "sqliters-types/wheretrace"]
 iotrace = ["sqliters-btree/iotrace", "sqliters-pager/iotrace", "sqliters-types/iotrace"]
 sqllog = ["sqliters-types/sqllog"]
 api-armor = ["sqliters-types/api-armor"]
+# SQLITE_ENABLE_SETLK_TIMEOUT=1 (main.c/btree.c/pager.c/wal.c/os_unix.c, off by default)
+setlk-timeout = ["sqliters-btree/setlk-timeout", "sqliters-pager/setlk-timeout", "sqliters-vfs/setlk-timeout", "sqliters-types/setlk-timeout"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

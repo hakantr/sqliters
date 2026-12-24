@@ -14,6 +14,7 @@ pub(crate) const F_UNLCK: i16 = 2;
 pub(crate) const F_WRLCK: i16 = 3;
 pub(crate) const F_GETLK: i32 = 7;
 pub(crate) const F_SETLK: i32 = 8;
+pub(crate) const F_SETLKW: i32 = 9;
 pub(crate) const F_FULLFSYNC: i32 = 51;
 
 pub(crate) const EINTR: i32 = 4;

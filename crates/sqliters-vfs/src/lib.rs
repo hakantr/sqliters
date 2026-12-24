@@ -130,6 +130,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+#[cfg(all(unix, feature = "setlk-timeout"))]
+use std::sync::atomic::AtomicU32;
 #[cfg(windows)]
 use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -888,7 +890,7 @@ impl InProcessShmLocks {
             }
             ShmLockKind::Exclusive => {
                 if slot_state != 0 {
-                    Err(SqliteError::new(ErrorCode::Busy, "WAL lock is busy"))
+                    Err(SqliteError::new(ErrorCode::Busy, ErrorCode::Busy.as_str()))
                 } else {
                     Ok(LocalLockAction::AcquireOsLock)
                 }
@@ -1909,6 +1911,11 @@ struct UnixShmNode {
     shm_init_lock: Arc<Mutex<()>>,
     backing: Arc<sys::unix::SysShmBacking>,
     state: Mutex<UnixShmNodeState>,
+    /// Per-slot lock mutexes matching `UnixShmNode::aMutex[SQLITE_SHM_NLOCK]`
+    /// (`os_unix.c:5380-5405`) so blocking `F_SETLK` retries on one slot do not stall
+    /// other slots or deadlock sibling threads in the same process.
+    #[cfg(feature = "setlk-timeout")]
+    slot_mutexes: [Mutex<()>; 8],
     /// Lock-free mirror of `!state.is_unlocked`. `is_unlocked` only ever transitions
     /// `true -> false` (the shared DMS lock is then held until the node is torn down), and this
     /// flag is raised under the `state` mutex right after that transition, so a `true` reading
@@ -1919,16 +1926,19 @@ struct UnixShmNode {
 #[cfg(unix)]
 impl UnixShmNode {
     #[inline]
-    fn ensure_dms_locked(&self) -> Result<()> {
+    fn ensure_dms_locked(&self, #[cfg(feature = "setlk-timeout")] timeout_ms: u32) -> Result<()> {
         if self.dms_locked.load(AtomicOrdering::Acquire) {
             return Ok(());
         }
-        self.ensure_dms_locked_slow()
+        self.ensure_dms_locked_slow(
+            #[cfg(feature = "setlk-timeout")]
+            timeout_ms,
+        )
     }
 
     #[cold]
     #[inline(never)]
-    fn ensure_dms_locked_slow(&self) -> Result<()> {
+    fn ensure_dms_locked_slow(&self, #[cfg(feature = "setlk-timeout")] timeout_ms: u32) -> Result<()> {
         use std::os::fd::AsRawFd;
 
         let mut guard = self
@@ -1978,6 +1988,18 @@ impl UnixShmNode {
                     return Err(e);
                 }
             }
+            #[cfg(feature = "setlk-timeout")]
+            {
+                sys::unix::set_posix_lock_timeout(
+                    fd,
+                    sys::unix::F_RDLCK,
+                    sys::unix::UNIX_SHM_DMS,
+                    1,
+                    timeout_ms,
+                    extended::SQLITE_IOERR_SHMLOCK,
+                )
+            }
+            #[cfg(not(feature = "setlk-timeout"))]
             sys::unix::set_posix_lock(
                 fd,
                 sys::unix::F_RDLCK,
@@ -1998,6 +2020,8 @@ impl UnixShmNode {
 struct UnixShmSession {
     node: Arc<UnixShmNode>,
     db_fd: std::os::fd::RawFd,
+    #[cfg(feature = "setlk-timeout")]
+    busy_timeout: Arc<AtomicU32>,
 }
 
 #[cfg(unix)]
@@ -2037,18 +2061,43 @@ impl shm::ShmBackend for UnixShmSession {
     }
 
     fn ensure_dms_ready(&self) -> Result<()> {
-        self.node.ensure_dms_locked()
+        self.node.ensure_dms_locked(
+            #[cfg(feature = "setlk-timeout")]
+            self.busy_timeout.load(AtomicOrdering::Relaxed),
+        )
     }
 
     fn lock_slot(&self, connection_id: u64, lock_idx: u8, kind: ShmLockKind) -> Result<()> {
         use std::os::fd::AsRawFd;
 
-        let mut guard = self
-            .node
-            .state
-            .lock()
-            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
-        let action = guard.locks.precheck_lock(connection_id, lock_idx, kind)?;
+        #[cfg(feature = "setlk-timeout")]
+        let _slot_guard = {
+            let slot_mtx = &self.node.slot_mutexes[usize::from(lock_idx)];
+            if kind == ShmLockKind::Exclusive {
+                match slot_mtx.try_lock() {
+                    Ok(g) => g,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Err(SqliteError::new(ErrorCode::Busy, ErrorCode::Busy.as_str()));
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode slot mutex"));
+                    }
+                }
+            } else {
+                slot_mtx
+                    .lock()
+                    .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode slot mutex"))?
+            }
+        };
+
+        let action = {
+            let guard = self
+                .node
+                .state
+                .lock()
+                .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
+            guard.locks.precheck_lock(connection_id, lock_idx, kind)?
+        };
         if action == LocalLockAction::AcquireOsLock {
             let l_type = match kind {
                 ShmLockKind::Shared => sys::unix::F_RDLCK,
@@ -2056,6 +2105,19 @@ impl shm::ShmBackend for UnixShmSession {
             };
             let offset = sys::unix::UNIX_SHM_BASE + i64::from(lock_idx);
             self.node.backing.with_file(|file| {
+                #[cfg(feature = "setlk-timeout")]
+                {
+                    let tm = self.busy_timeout.load(AtomicOrdering::Relaxed);
+                    sys::unix::set_posix_lock_timeout(
+                        file.as_raw_fd(),
+                        l_type,
+                        offset,
+                        1,
+                        tm,
+                        extended::SQLITE_IOERR_SHMLOCK,
+                    )
+                }
+                #[cfg(not(feature = "setlk-timeout"))]
                 sys::unix::set_posix_lock(
                     file.as_raw_fd(),
                     l_type,
@@ -2065,6 +2127,11 @@ impl shm::ShmBackend for UnixShmSession {
                 )
             })?;
         }
+        let mut guard = self
+            .node
+            .state
+            .lock()
+            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
         guard.locks.commit_lock(connection_id, lock_idx, kind);
         Ok(())
     }
@@ -2072,12 +2139,19 @@ impl shm::ShmBackend for UnixShmSession {
     fn unlock_slot(&self, connection_id: u64, lock_idx: u8, kind: ShmLockKind) -> Result<()> {
         use std::os::fd::AsRawFd;
 
-        let mut guard = self
-            .node
-            .state
+        #[cfg(feature = "setlk-timeout")]
+        let _slot_guard = self.node.slot_mutexes[usize::from(lock_idx)]
             .lock()
-            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
-        let action = guard.locks.precheck_unlock(connection_id, lock_idx, kind)?;
+            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode slot mutex"))?;
+
+        let action = {
+            let guard = self
+                .node
+                .state
+                .lock()
+                .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
+            guard.locks.precheck_unlock(connection_id, lock_idx, kind)?
+        };
         if action == LocalUnlockAction::ReleaseOsLock {
             let offset = sys::unix::UNIX_SHM_BASE + i64::from(lock_idx);
             self.node.backing.with_file(|file| {
@@ -2090,13 +2164,21 @@ impl shm::ShmBackend for UnixShmSession {
                 )
             })?;
         }
+        let mut guard = self
+            .node
+            .state
+            .lock()
+            .map_err(|_| SqliteError::new(ErrorCode::Internal, "poisoned UnixShmNode"))?;
         guard.locks.commit_unlock(connection_id, lock_idx, kind);
         Ok(())
     }
 
     fn map_region(&self, region: u32, extend: bool) -> Result<Option<ShmChunk>> {
         let _ = checked_region_byte_range(region, 1)?;
-        self.node.ensure_dms_locked()?;
+        self.node.ensure_dms_locked(
+            #[cfg(feature = "setlk-timeout")]
+            self.busy_timeout.load(AtomicOrdering::Relaxed),
+        )?;
 
         let mut guard = self
             .node
@@ -2878,6 +2960,10 @@ struct OsFile {
     lock_geometry: LockGeometry,
     min_shm_granularity: usize,
     lock_level: Mutex<LockLevel>,
+    #[cfg(feature = "setlk-timeout")]
+    busy_timeout: Arc<AtomicU32>,
+    #[cfg(feature = "setlk-timeout")]
+    block_on_connect: AtomicBool,
     #[cfg(unix)]
     inode_key: (u64, u64),
     #[cfg(unix)]
@@ -2938,19 +3024,47 @@ impl OsFile {
         };
         if self.style == UnixLockStyle::Excl && !self.readonly {
             if !inode.b_process_lock {
-                sys::unix::set_posix_lock(
+                #[cfg(feature = "setlk-timeout")]
+                let res = {
+                    let tm = self.busy_timeout.load(AtomicOrdering::Relaxed);
+                    sys::unix::set_posix_lock_timeout(
+                        fd,
+                        sys::unix::F_WRLCK,
+                        self.lock_geometry.shared_first_offset() as i64,
+                        self.lock_geometry.shared_size() as i64,
+                        tm,
+                        fallback_ioerr,
+                    )
+                };
+                #[cfg(not(feature = "setlk-timeout"))]
+                let res = sys::unix::set_posix_lock(
                     fd,
                     sys::unix::F_WRLCK,
                     self.lock_geometry.shared_first_offset() as i64,
                     self.lock_geometry.shared_size() as i64,
                     fallback_ioerr,
-                )
-                .map_err(on_unlock_failure)?;
+                );
+                res.map_err(on_unlock_failure)?;
                 inode.b_process_lock = true;
                 inode.n_lock += 1;
             }
             return Ok(());
         }
+        #[cfg(feature = "setlk-timeout")]
+        {
+            if self.block_on_connect.load(AtomicOrdering::Relaxed)
+                && l_type == sys::unix::F_RDLCK
+                && l_start == self.lock_geometry.shared_first_offset() as i64
+                && l_len == self.lock_geometry.shared_size() as i64
+            {
+                return sys::unix::set_posix_lock_blocking(fd, l_type, l_start, l_len, fallback_ioerr)
+                    .map_err(on_unlock_failure);
+            }
+            let tm = self.busy_timeout.load(AtomicOrdering::Relaxed);
+            return sys::unix::set_posix_lock_timeout(fd, l_type, l_start, l_len, tm, fallback_ioerr)
+                .map_err(on_unlock_failure);
+        }
+        #[cfg(not(feature = "setlk-timeout"))]
         sys::unix::set_posix_lock(fd, l_type, l_start, l_len, fallback_ioerr).map_err(on_unlock_failure)
     }
 }
@@ -3228,6 +3342,25 @@ impl VfsFile for OsFile {
             // inode recorded from the open descriptor.
             std::fs::metadata(path).map_or(true, |meta| meta.ino() != self.inode_key.1)
         }))
+    }
+
+    #[cfg(feature = "setlk-timeout")]
+    fn file_control_int(&self, op: i32, arg: &mut i32) -> Option<Result<()>> {
+        // os_unix.c:4227-4244 (`SQLITE_ENABLE_SETLK_TIMEOUT=1`)
+        match op {
+            sqliters_types::SQLITE_FCNTL_LOCK_TIMEOUT => {
+                let old = self.busy_timeout.load(AtomicOrdering::Relaxed) as i32;
+                let new_val = if *arg < 0 { 0x7fff_ffff } else { *arg as u32 };
+                self.busy_timeout.store(new_val, AtomicOrdering::Relaxed);
+                *arg = old;
+                Some(Ok(()))
+            }
+            sqliters_types::SQLITE_FCNTL_BLOCK_ON_CONNECT => {
+                self.block_on_connect.store(*arg != 0, AtomicOrdering::Relaxed);
+                Some(Ok(()))
+            }
+            _ => None,
+        }
     }
 
     fn set_chunk_size(&self, size: u32) -> Result<()> {
@@ -4230,7 +4363,10 @@ impl VfsFile for OsFile {
                     ));
                 }
 
-                if let Err(err) = node.ensure_dms_locked()
+                if let Err(err) = node.ensure_dms_locked(
+                    #[cfg(feature = "setlk-timeout")]
+                    self.busy_timeout.load(AtomicOrdering::Relaxed),
+                )
                     && (err.extended_code != extended::SQLITE_READONLY_CANTINIT
                         || !options.allow_unreliable_readonly)
                 {
@@ -4243,7 +4379,12 @@ impl VfsFile for OsFile {
                     })?;
                     st.locks.register_connection(conn_id);
                 }
-                let session = Arc::new(UnixShmSession { node, db_fd: db_file.as_raw_fd() });
+                let session = Arc::new(UnixShmSession {
+                    node,
+                    db_fd: db_file.as_raw_fd(),
+                    #[cfg(feature = "setlk-timeout")]
+                    busy_timeout: Arc::clone(&self.busy_timeout),
+                });
                 return Ok(WalShm::new(conn_id, session));
             }
 
@@ -4393,6 +4534,19 @@ impl VfsFile for OsFile {
                         return Err(e);
                     }
                 }
+                #[cfg(feature = "setlk-timeout")]
+                {
+                    let tm = self.busy_timeout.load(AtomicOrdering::Relaxed);
+                    sys::unix::set_posix_lock_timeout(
+                        fd,
+                        sys::unix::F_RDLCK,
+                        sys::unix::UNIX_SHM_DMS,
+                        1,
+                        tm,
+                        extended::SQLITE_IOERR_SHMLOCK,
+                    )
+                }
+                #[cfg(not(feature = "setlk-timeout"))]
                 sys::unix::set_posix_lock(
                     fd,
                     sys::unix::F_RDLCK,
@@ -4456,6 +4610,8 @@ impl VfsFile for OsFile {
                     chunks: Vec::new(),
                     regions_per_map,
                 }),
+                #[cfg(feature = "setlk-timeout")]
+                slot_mutexes: std::array::from_fn(|_| Mutex::new(())),
                 dms_locked: AtomicBool::new(!is_unlocked),
             });
 
@@ -4467,7 +4623,12 @@ impl VfsFile for OsFile {
                 inode.shm_node = Some(Arc::clone(&node));
             }
 
-            let session = Arc::new(UnixShmSession { node, db_fd: db_file.as_raw_fd() });
+            let session = Arc::new(UnixShmSession {
+                node,
+                db_fd: db_file.as_raw_fd(),
+                #[cfg(feature = "setlk-timeout")]
+                busy_timeout: Arc::clone(&self.busy_timeout),
+            });
             Ok(WalShm::new(conn_id, session))
         }
 
@@ -4518,7 +4679,10 @@ impl VfsFile for OsFile {
                         "-shm file identity mismatch on secondary Windows handle",
                     ));
                 }
-                if let Err(err) = node.ensure_dms_locked()
+                if let Err(err) = node.ensure_dms_locked(
+                    #[cfg(feature = "setlk-timeout")]
+                    self.busy_timeout.load(AtomicOrdering::Relaxed),
+                )
                     && (err.extended_code != extended::SQLITE_READONLY_CANTINIT
                         || !options.allow_unreliable_readonly)
                 {
@@ -5334,6 +5498,10 @@ impl Vfs for OsVfs {
             lock_geometry: self.lock_geometry,
             min_shm_granularity: self.min_shm_granularity,
             lock_level: Mutex::new(LockLevel::NoLock),
+            #[cfg(feature = "setlk-timeout")]
+            busy_timeout: Arc::new(AtomicU32::new(0)),
+            #[cfg(feature = "setlk-timeout")]
+            block_on_connect: AtomicBool::new(false),
             #[cfg(unix)]
             inode_key,
             #[cfg(unix)]

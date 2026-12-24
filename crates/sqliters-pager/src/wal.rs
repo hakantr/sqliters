@@ -498,6 +498,11 @@ impl WalSnapshot {
     }
 }
 
+/// `WAL_RETRY_BLOCKED_MASK` (`wal.c:551`): high bit in `walTryBeginRead`'s `cnt` indicating
+/// the previous iteration timed out inside a blocking `F_SETLK` (`SQLITE_BUSY_TIMEOUT`).
+#[cfg(feature = "setlk-timeout")]
+const WAL_RETRY_BLOCKED_MASK: u32 = 0x1000_0000;
+
 /// Per-connection WAL state (`struct Wal` in `sqlite/src/wal.c:515-550`).
 pub struct Wal {
     vfs: Arc<dyn Vfs>,
@@ -524,6 +529,8 @@ pub struct Wal {
     write_lock: bool,
     i_re_cksum: u32,
     i_callback: u32,
+    #[cfg(feature = "setlk-timeout")]
+    setlk_timeout_ms: i32,
     #[cfg(feature = "snapshot-code")]
     snapshot: Option<WalIndexHeaderData>,
     #[cfg(feature = "snapshot-code")]
@@ -634,6 +641,8 @@ impl Wal {
             write_lock: false,
             i_re_cksum: 0,
             i_callback: 0,
+            #[cfg(feature = "setlk-timeout")]
+            setlk_timeout_ms: 0,
             #[cfg(feature = "snapshot-code")]
             snapshot: None,
             #[cfg(feature = "snapshot-code")]
@@ -671,6 +680,84 @@ impl Wal {
     #[inline]
     pub const fn holds_write_lock(&self) -> bool {
         self.write_lock
+    }
+
+    #[inline]
+    pub const fn holds_read_lock(&self) -> bool {
+        self.read_lock.is_some()
+    }
+
+    /// Configures the `SQLITE_ENABLE_SETLK_TIMEOUT` blocking timeout (`db->setlkTimeout`,
+    /// `wal.c:2131, 2178`).
+    #[cfg(feature = "setlk-timeout")]
+    #[inline]
+    pub fn set_setlk_timeout(&mut self, ms: i32) {
+        self.setlk_timeout_ms = ms;
+    }
+
+    /// `walEnableBlockingMs(pWal, nMs)` (`wal.c:2115-2120`).
+    #[cfg(feature = "setlk-timeout")]
+    fn wal_enable_blocking_ms(db_file: &dyn VfsFile, mut ms: i32) -> bool {
+        matches!(
+            db_file.file_control_int(sqliters_types::SQLITE_FCNTL_LOCK_TIMEOUT, &mut ms),
+            Some(Ok(()))
+        )
+    }
+
+    /// `walEnableBlocking(pWal)` (`wal.c:2128-2137`).
+    #[cfg(feature = "setlk-timeout")]
+    fn wal_enable_blocking(&self, db_file: &dyn VfsFile) -> bool {
+        let tmout = self.setlk_timeout_ms;
+        if tmout != 0 {
+            Self::wal_enable_blocking_ms(db_file, tmout)
+        } else {
+            false
+        }
+    }
+
+    /// `walDisableBlocking(pWal)` (`wal.c:2142-2145`).
+    #[cfg(feature = "setlk-timeout")]
+    fn wal_disable_blocking(db_file: &dyn VfsFile) {
+        let mut zero = 0i32;
+        let _ = db_file.file_control_int(sqliters_types::SQLITE_FCNTL_LOCK_TIMEOUT, &mut zero);
+    }
+
+    /// `sqlite3WalWriteLock(pWal, bLock)` (`wal.c:2158-2175`): when `b_lock` is true and no
+    /// read transaction is active, enables blocking locks, takes `EXCLUSIVE WAL_WRITE_LOCK`,
+    /// and disables blocking locks. When `b_lock` is false, releases `WAL_WRITE_LOCK` if held.
+    #[cfg(feature = "setlk-timeout")]
+    pub fn write_lock(&mut self, db_file: &dyn VfsFile, b_lock: bool) -> Result<()> {
+        if b_lock {
+            if self.exclusive_mode != WalExclusiveMode::Normal
+                || self.write_lock
+                || self.read_lock.is_some()
+                || self.read_only_flags != WAL_RDWR
+                || self.immutable
+            {
+                return Ok(());
+            }
+            if self.wal_enable_blocking(db_file) {
+                let res = (|| -> Result<()> {
+                    let shm = self.ensure_shm_attached(db_file)?;
+                    let wg = WalShm::acquire_owned_write_only(&shm, false)?;
+                    self.active_lock = ActiveShmLock::Writer(wg);
+                    self.set_write_lock(true);
+                    Ok(())
+                })();
+                Self::wal_disable_blocking(db_file);
+                return res.map_err(|mut e| {
+                    if e.code == ErrorCode::Busy {
+                        e.message = ErrorCode::Busy.as_str().to_owned();
+                    }
+                    e
+                });
+            }
+            Ok(())
+        } else if self.write_lock {
+            self.end_write_transaction()
+        } else {
+            Ok(())
+        }
     }
 
     #[inline]
@@ -824,7 +911,12 @@ impl Wal {
                 && !self.snapshot_ckpt_shared_locked
             {
                 let shm = self.ensure_shm_attached(db_file)?;
-                shm.lock_ckpt_shared()?;
+                #[cfg(feature = "setlk-timeout")]
+                let _ = self.wal_enable_blocking(db_file);
+                let ckpt_res = shm.lock_ckpt_shared();
+                #[cfg(feature = "setlk-timeout")]
+                Self::wal_disable_blocking(db_file);
+                ckpt_res?;
                 ckpt_lock_here = true;
             }
         }
@@ -1108,23 +1200,47 @@ impl Wal {
         res
     }
 
-    fn retry_sleep_if_needed(&self, cnt: &mut u32) -> Result<()> {
+    fn retry_sleep_if_needed(
+        &self,
+        #[allow(unused_variables)] db_file: &dyn VfsFile,
+        #[allow(unused_variables)] use_wal: bool,
+        cnt: &mut u32,
+    ) -> Result<i32> {
         *cnt = cnt.saturating_add(1);
-        if *cnt > WAL_RETRY_PROTOCOL_LIMIT {
+        #[cfg(feature = "setlk-timeout")]
+        let count_only = *cnt & !WAL_RETRY_BLOCKED_MASK;
+        #[cfg(not(feature = "setlk-timeout"))]
+        let count_only = *cnt;
+        if count_only > WAL_RETRY_PROTOCOL_LIMIT {
             return Err(SqliteError::new(
                 ErrorCode::Protocol,
                 ErrorCode::Protocol.as_str(),
             ));
         }
-        let mut delay_us: u64 = 1;
-        if *cnt >= 10 {
-            let d = u64::from(*cnt - 9);
-            delay_us = d.saturating_mul(d).saturating_mul(39);
-        }
+        #[allow(unused_mut)]
+        let mut n_block_tmout: i32 = 0;
         if *cnt > 5 {
+            let mut delay_us: u64 = 1;
+            if *cnt >= 10 {
+                let d = u64::from(count_only - 9);
+                delay_us = d.saturating_mul(d).saturating_mul(39);
+            }
+            #[cfg(feature = "setlk-timeout")]
+            {
+                n_block_tmout = ((delay_us + 998) / 1000) as i32;
+                if !use_wal && Self::wal_enable_blocking_ms(db_file, n_block_tmout) {
+                    if (*cnt & WAL_RETRY_BLOCKED_MASK) != 0 {
+                        delay_us = 1;
+                    }
+                }
+            }
             self.vfs.sleep(delay_us);
+            #[cfg(feature = "setlk-timeout")]
+            {
+                *cnt &= !WAL_RETRY_BLOCKED_MASK;
+            }
         }
-        Ok(())
+        Ok(n_block_tmout)
     }
 
     fn wal_try_begin_read(
@@ -1134,7 +1250,8 @@ impl Wal {
         use_wal: bool,
         cnt: &mut u32,
     ) -> Result<TryBeginOutcome> {
-        self.retry_sleep_if_needed(cnt)?;
+        #[allow(unused_variables)]
+        let n_block_tmout = self.retry_sleep_if_needed(db_file, use_wal, cnt)?;
 
         // Heap-memory mode (`locking_mode=EXCLUSIVE` at open or `immutable=1`).
         if self.exclusive_mode == WalExclusiveMode::HeapMemory {
@@ -1174,12 +1291,33 @@ impl Wal {
         let mut prefetched_ckpt: Option<WalCkptInfoSnapshot> = None;
         if !use_wal {
             if !self.b_shm_unreliable {
-                match self.wal_index_read_hdr(db_file, changed)? {
+                let hdr_res = self.wal_index_read_hdr(db_file, changed);
+                #[cfg(feature = "setlk-timeout")]
+                let hdr_res = match hdr_res {
+                    Ok(v) => Ok(v),
+                    Err(e) if e.extended_code == extended::SQLITE_BUSY_TIMEOUT => {
+                        *cnt |= WAL_RETRY_BLOCKED_MASK;
+                        let _ = self.wal_enable_blocking(db_file);
+                        let outcome = if let Some(ref shm) = self.shm {
+                            Self::retry_after_busy_header(shm)
+                        } else {
+                            Ok(TryBeginOutcome::Retry)
+                        };
+                        outcome.map(|o| (o, None))
+                    }
+                    Err(e) => Err(e),
+                };
+                #[cfg(feature = "setlk-timeout")]
+                Self::wal_disable_blocking(db_file);
+                match hdr_res? {
                     (TryBeginOutcome::Ok, snap) => {
                         prefetched_ckpt = snap;
                     }
                     (TryBeginOutcome::Retry, _) => return Ok(TryBeginOutcome::Retry),
                 }
+            } else {
+                #[cfg(feature = "setlk-timeout")]
+                Self::wal_disable_blocking(db_file);
             }
             if self.b_shm_unreliable {
                 return self.wal_begin_shm_unreliable(db_file, changed);
@@ -1213,6 +1351,42 @@ impl Wal {
         #[cfg(not(feature = "snapshot-code"))]
         let allow_read0 = true;
         if !use_wal && ckpt_info.n_backfill == self.hdr.mx_frame && allow_read0 {
+            #[cfg(feature = "setlk-timeout")]
+            if let ActiveShmLock::Writer(ref mut wg) = self.active_lock {
+                match wg.acquire_read_slot_zero_under_write() {
+                    Ok(()) => {
+                        if !wg.verify_post_read_lock(None, &self.hdr)? {
+                            wg.release_read_slot_zero_under_write()?;
+                            return Ok(TryBeginOutcome::Retry);
+                        }
+                        self.read_lock = Some(0);
+                        self.min_frame = 0;
+                        return Ok(TryBeginOutcome::Ok);
+                    }
+                    Err(e) if e.code == ErrorCode::Busy => {
+                        // Fall through to `READ(1..=4)` selection just like `wal.c:3246-3249`!
+                    }
+                    Err(other) => return Err(other),
+                }
+            } else {
+                match WalShm::acquire_owned_read_slot_with_mark(shm_ref, 0, None, exclusive_db) {
+                    Ok(rg) => {
+                        if !rg.verify_post_lock(None, &self.hdr)? {
+                            rg.unlock()?;
+                            return Ok(TryBeginOutcome::Retry);
+                        }
+                        self.read_lock = Some(0);
+                        self.min_frame = 0;
+                        self.active_lock = ActiveShmLock::Reader(rg);
+                        return Ok(TryBeginOutcome::Ok);
+                    }
+                    Err(e) if e.code == ErrorCode::Busy => {
+                        // Fall through to `READ(1..=4)` selection just like `wal.c:3246-3249`!
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+            #[cfg(not(feature = "setlk-timeout"))]
             match WalShm::acquire_owned_read_slot_with_mark(shm_ref, 0, None, exclusive_db) {
                 Ok(rg) => {
                     if !rg.verify_post_lock(None, &self.hdr)? {
@@ -1302,7 +1476,9 @@ impl Wal {
             return Ok(TryBeginOutcome::Retry);
         }
 
-        // Step A.3b (`wal.c:3294-3306`): Acquire `SHARED WAL_READ_LOCK(mx_i)` as a distinct step.
+        // Step A.3b (`wal.c:3294-3323`): Acquire `SHARED WAL_READ_LOCK(mx_i)` as a distinct step.
+        #[cfg(feature = "setlk-timeout")]
+        let _ = Self::wal_enable_blocking_ms(db_file, n_block_tmout);
         let lock_res = match &mut self.active_lock {
             ActiveShmLock::Writer(wg) => wg.acquire_positive_read_slot_under_write(mx_i, None),
             ActiveShmLock::None => {
@@ -1315,13 +1491,21 @@ impl Wal {
                 }
             }
             ActiveShmLock::Reader(_) => {
+                #[cfg(feature = "setlk-timeout")]
+                Self::wal_disable_blocking(db_file);
                 return Err(SqliteError::misuse(
                     "unexpected active Reader guard before shared read lock",
                 ));
             }
         };
+        #[cfg(feature = "setlk-timeout")]
+        Self::wal_disable_blocking(db_file);
         if let Err(err) = lock_res {
             if err.code == ErrorCode::Busy {
+                #[cfg(feature = "setlk-timeout")]
+                if err.extended_code == extended::SQLITE_BUSY_TIMEOUT {
+                    *cnt |= WAL_RETRY_BLOCKED_MASK;
+                }
                 return Ok(TryBeginOutcome::Retry);
             }
             return Err(err);
@@ -1441,10 +1625,60 @@ impl Wal {
             };
         }
 
-        // Writable `-shm`: acquire `EXCLUSIVE WAL_WRITE_LOCK`, extend region 0, retry header, else recover!
+        // Writable `-shm`: if `WAL_WRITE_LOCK` is already held (from pre-read `sqlite3WalWriteLock`),
+        // reuse it without re-acquiring or unlocking (`wal.c:2808-2831`); otherwise acquire a
+        // temporary `OwnedInitWriteGuard` (`writeLock = 2`).
+        #[cfg(feature = "setlk-timeout")]
+        if self.write_lock && matches!(self.active_lock, ActiveShmLock::Writer(_)) {
+            let mut wg = match std::mem::replace(&mut self.active_lock, ActiveShmLock::None) {
+                ActiveShmLock::Writer(w) => w,
+                other => {
+                    self.active_lock = other;
+                    unreachable!()
+                }
+            };
+            let mut post_ckpt: Option<WalCkptInfoSnapshot> = None;
+            let res: Result<()> = (|| {
+                match wg.extend_and_try_read_header()? {
+                    Some((live_hdr, info)) => {
+                        if !self.hdr_valid || live_hdr != self.hdr {
+                            self.apply_loaded_header(live_hdr);
+                            *changed = true;
+                        }
+                        post_ckpt = Some(info);
+                    }
+                    None => {
+                        Self::wal_disable_blocking(db_file);
+                        let recovered = self.recover_into_shm_from_writer(&mut wg)?;
+                        self.apply_loaded_header(recovered);
+                        *changed = true;
+                    }
+                }
+                Ok(())
+            })();
+            self.active_lock = ActiveShmLock::Writer(wg);
+            if let Err(err) = res {
+                if err.code == ErrorCode::Busy {
+                    if err.extended_code == extended::SQLITE_BUSY_TIMEOUT {
+                        return Err(err);
+                    }
+                    let _ = self.wal_enable_blocking(db_file);
+                    return Self::retry_after_busy_header(&shm).map(|outcome| (outcome, None));
+                }
+                return Err(err);
+            }
+            return Ok((TryBeginOutcome::Ok, post_ckpt));
+        }
+
         let mut init_write = match WalShm::acquire_owned_init_write(&shm) {
             Ok(g) => g,
             Err(e) if e.code == ErrorCode::Busy => {
+                #[cfg(feature = "setlk-timeout")]
+                if e.extended_code == extended::SQLITE_BUSY_TIMEOUT {
+                    return Err(e);
+                }
+                #[cfg(feature = "setlk-timeout")]
+                let _ = self.wal_enable_blocking(db_file);
                 return Self::retry_after_busy_header(&shm).map(|outcome| (outcome, None));
             }
             Err(other) => return Err(other),
@@ -1461,6 +1695,8 @@ impl Wal {
                     post_ckpt = Some(info);
                 }
                 None => {
+                    #[cfg(feature = "setlk-timeout")]
+                    Self::wal_disable_blocking(db_file);
                     let recovered = self.recover_into_shm_from_init_write(&mut init_write)?;
                     self.apply_loaded_header(recovered);
                     *changed = true;
@@ -1469,8 +1705,16 @@ impl Wal {
             Ok(())
         })();
         let release_res = init_write.release();
-        if res.as_ref().is_err_and(|error| error.code == ErrorCode::Busy) {
+        if let Err(ref error) = res
+            && error.code == ErrorCode::Busy
+        {
             release_res?;
+            #[cfg(feature = "setlk-timeout")]
+            if error.extended_code == extended::SQLITE_BUSY_TIMEOUT {
+                return Err(res.unwrap_err());
+            }
+            #[cfg(feature = "setlk-timeout")]
+            let _ = self.wal_enable_blocking(db_file);
             return Self::retry_after_busy_header(&shm).map(|outcome| (outcome, None));
         }
         res?;
@@ -1711,6 +1955,14 @@ impl Wal {
             ));
         }
         if self.write_lock {
+            // sqlite3WalBeginWriteTransaction (wal.c:3810-3815): if the write-lock was already
+            // obtained before the read-transaction opened (`sqlite3WalWriteLock`), this is a no-op.
+            #[cfg(feature = "setlk-timeout")]
+            {
+                self.i_re_cksum = 0;
+                return Ok(());
+            }
+            #[cfg(not(feature = "setlk-timeout"))]
             return Err(SqliteError::misuse(
                 "WAL write transaction is already active",
             ));
@@ -1794,9 +2046,13 @@ impl Wal {
         let prev = std::mem::replace(&mut self.active_lock, ActiveShmLock::None);
         match prev {
             ActiveShmLock::Writer(wg) => {
-                let rg = wg.downgrade_to_reader()?;
-                self.read_lock = Some(rg.slot());
-                self.active_lock = ActiveShmLock::Reader(rg);
+                if wg.reader_slot().is_none() {
+                    wg.unlock_all()?;
+                } else {
+                    let rg = wg.downgrade_to_reader()?;
+                    self.read_lock = Some(rg.slot());
+                    self.active_lock = ActiveShmLock::Reader(rg);
+                }
                 self.set_write_lock(false);
                 self.i_re_cksum = 0;
                 self.truncate_on_commit = false;
@@ -2548,7 +2804,23 @@ impl Wal {
         &mut self,
         init_write: &mut sqliters_vfs::OwnedInitWriteGuard,
     ) -> Result<WalIndexHeaderData> {
-        let mut rec_guard = init_write.begin_recovery()?;
+        let rec_guard = init_write.begin_recovery()?;
+        self.run_recovery_with_init_guard(rec_guard)
+    }
+
+    #[cfg(feature = "setlk-timeout")]
+    fn recover_into_shm_from_writer(
+        &mut self,
+        writer: &mut sqliters_vfs::OwnedWriterTxnGuard,
+    ) -> Result<WalIndexHeaderData> {
+        let rec_guard = writer.begin_recovery()?;
+        self.run_recovery_with_init_guard(rec_guard)
+    }
+
+    fn run_recovery_with_init_guard(
+        &mut self,
+        mut rec_guard: sqliters_vfs::InitRecoveryGuard<'_>,
+    ) -> Result<WalIndexHeaderData> {
         let scan_res = self.scan_wal_file_for_recovery();
         let (rec_hdr, n_ckpt, sz_page, committed_pgnos) = match scan_res {
             Ok(v) => v,
@@ -2827,6 +3099,12 @@ impl Wal {
         let shm = self.ensure_shm_attached(db_file)?;
         let shm_mode = mode.to_shm_mode().unwrap();
 
+        // Enable blocking locks before acquiring CKPT/WRITE locks (`wal.c:4453`).
+        #[cfg(feature = "setlk-timeout")]
+        if mode > WalCheckpointMode::Passive && busy_handler.is_some() {
+            let _ = self.wal_enable_blocking(db_file);
+        }
+
         // Acquire `WAL_CKPT_LOCK` WITHOUT busy_handler (`R-53820-33897`), and (if `mode > Passive`)
         // try `WAL_WRITE_LOCK` WITH busy_handler, downgrading to `Passive` if `WRITE` stays `Busy`!
         let (mut ckpt_guard, downgraded_busy) = match shm.acquire_checkpoint_with_busy(
@@ -2842,6 +3120,8 @@ impl Wal {
         ) {
             Ok(pair) => pair,
             Err(e) if e.code == ErrorCode::Busy => {
+                #[cfg(feature = "setlk-timeout")]
+                Self::wal_disable_blocking(db_file);
                 // `WAL_CKPT_LOCK` contended by another checkpointer: return `Busy` immediately!
                 return Ok((
                     WalCheckpointResult {
@@ -2852,7 +3132,11 @@ impl Wal {
                     false,
                 ));
             }
-            Err(other) => return Err(other),
+            Err(other) => {
+                #[cfg(feature = "setlk-timeout")]
+                Self::wal_disable_blocking(db_file);
+                return Err(other);
+            }
         };
 
         let effective_mode = if downgraded_busy {
@@ -2878,12 +3162,21 @@ impl Wal {
             lent,
             malloc_failed,
         );
+        #[cfg(feature = "setlk-timeout")]
+        Self::wal_disable_blocking(db_file);
         let release_res = ckpt_guard.release();
 
         if is_changed {
             self.hdr_valid = false;
         }
 
+        #[cfg(feature = "setlk-timeout")]
+        let run_res = run_res.map_err(|mut e| {
+            if e.extended_code == extended::SQLITE_BUSY_TIMEOUT {
+                e.extended_code = ErrorCode::Busy as i32;
+            }
+            e
+        });
         let out = run_res?;
         release_res?;
         Ok((out, is_changed))
@@ -2904,7 +3197,9 @@ impl Wal {
         lent: Option<&mut dyn sqliters_types::LentSql>,
         malloc_failed: Option<&AtomicBool>,
     ) -> Result<WalCheckpointResult> {
-        // Step 1: Read/recover `WalIndexHdr` (`walIndexReadHdr`, `wal.c:4459`).
+        // Step 1: Read/recover `WalIndexHdr` (`walIndexReadHdr`, `wal.c:4503-4505`).
+        #[cfg(feature = "setlk-timeout")]
+        Self::wal_disable_blocking(db_file);
         match ckpt_guard.try_read_header_and_ckpt_info()? {
             Some((live_hdr, _)) => {
                 if !self.hdr_valid || live_hdr != self.hdr {
@@ -2954,6 +3249,11 @@ impl Wal {
             }
         }
 
+        #[cfg(feature = "setlk-timeout")]
+        if effective_mode > WalCheckpointMode::Passive {
+            let _ = self.wal_enable_blocking(db_file);
+        }
+
         if let Some(hook) = after_read_hdr_hook {
             hook();
         }
@@ -2975,6 +3275,8 @@ impl Wal {
             if mx_safe_frame < self.hdr.mx_frame {
                 // At least one reader slot was busy and clamped `mx_safe_frame`; disable `xBusy2` (`wal.c:2330`).
                 x_busy2 = None;
+                #[cfg(feature = "setlk-timeout")]
+                Self::wal_disable_blocking(db_file);
             }
 
             let pre_info = ckpt_guard.read_ckpt_info()?;

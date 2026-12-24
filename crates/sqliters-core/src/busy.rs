@@ -72,13 +72,34 @@ impl BusyPolicy {
     where
         F: FnMut(&mut Btree) -> Result<T>,
     {
+        #[cfg(feature = "setlk-timeout")]
+        let normalize_timeout = |res: Result<T>| {
+            res.map_err(|mut e| {
+                if e.extended_code == extended::SQLITE_BUSY_TIMEOUT {
+                    e.extended_code = ErrorCode::Busy as i32;
+                    e.message = ErrorCode::Busy.as_str().to_owned();
+                }
+                e
+            })
+        };
         if !self.has_handler() || btree.transaction_state() == TransactionState::Read {
+            #[cfg(feature = "setlk-timeout")]
+            return normalize_timeout(op(btree));
+            #[cfg(not(feature = "setlk-timeout"))]
             return op(btree);
         }
         let mut count = 0u32;
         loop {
             match op(btree) {
                 Ok(v) => return Ok(v),
+                #[cfg(feature = "setlk-timeout")]
+                Err(mut e) if e.extended_code == extended::SQLITE_BUSY_TIMEOUT => {
+                    // btree.c:3777-3789: a blocking lock timed out — do NOT invoke the busy
+                    // handler and convert SQLITE_BUSY_TIMEOUT to plain SQLITE_BUSY.
+                    e.extended_code = ErrorCode::Busy as i32;
+                    e.message = ErrorCode::Busy.as_str().to_owned();
+                    return Err(e);
+                }
                 Err(e)
                     if e.code == ErrorCode::Busy
                         && e.extended_code != extended::SQLITE_BUSY_SNAPSHOT =>

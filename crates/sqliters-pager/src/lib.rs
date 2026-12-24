@@ -457,6 +457,9 @@ pub struct Pager {
     /// The b-tree layer's reference on page 1 (`BtShared.pPage1`), held from the start of a
     /// transaction to its end.
     page1_ref: bool,
+    /// `db->setlkTimeout` mirrored into the pager/WAL (`SQLITE_ENABLE_SETLK_TIMEOUT`).
+    #[cfg(feature = "setlk-timeout")]
+    setlk_timeout_ms: i32,
     /// The read transaction being opened only looks at the file header (page size, page
     /// count); C has no transaction there and fetches nothing.
     header_probe: bool,
@@ -881,6 +884,8 @@ impl Pager {
             mapped_pages: HashMap::new(),
             next_mapped_id: 0,
             page1_ref: false,
+            #[cfg(feature = "setlk-timeout")]
+            setlk_timeout_ms: 0,
             header_probe: false,
             pcache_epoch: 0,
             db_size: 0,
@@ -1081,6 +1086,16 @@ impl Pager {
     #[inline]
     pub fn wal_mut(&mut self) -> Option<&mut Wal> {
         self.wal.as_mut()
+    }
+
+    /// Updates `db->setlkTimeout` on this pager and its active WAL handle
+    /// (`sqlite3PagerWalDb` / `sqlite3WalDb`, `pager.c:7862`, `wal.c:2178`).
+    #[cfg(feature = "setlk-timeout")]
+    pub fn set_setlk_timeout(&mut self, ms: i32) {
+        self.setlk_timeout_ms = ms;
+        if let Some(ref mut wal) = self.wal {
+            wal.set_setlk_timeout(ms);
+        }
     }
 
     #[inline]
@@ -3046,7 +3061,8 @@ impl Pager {
             .as_deref()
             .ok_or_else(|| SqliteError::misuse("NamedDisk database missing file"))?;
         let no_shm = self.locking_mode == LockingMode::Exclusive || self.immutable;
-        let wal = Wal::open(
+        #[allow(unused_mut)]
+        let mut wal = Wal::open(
             Arc::clone(&self.vfs),
             db_file,
             wpath,
@@ -3058,6 +3074,8 @@ impl Pager {
             },
             self.immutable,
         )?;
+        #[cfg(feature = "setlk-timeout")]
+        wal.set_setlk_timeout(self.setlk_timeout_ms);
         if wal.is_readonly() {
             self.readonly = true;
         }
@@ -4480,7 +4498,11 @@ impl Pager {
         }
 
         // Active WAL path (`pagerBeginReadTransaction` + `pagerPagecount` + Page 1 read under WAL snapshot).
-        self.wal.as_mut().unwrap().end_read_transaction()?;
+        // Only clear an existing read lock — a pre-acquired `WAL_WRITE_LOCK` (from
+        // `sqlite3WalWriteLock` under `SQLITE_ENABLE_SETLK_TIMEOUT`) must stay held across `begin_read`.
+        if self.wal.as_ref().unwrap().holds_read_lock() {
+            self.wal.as_mut().unwrap().end_read_transaction()?;
+        }
         let changed = {
             let db_f = self
                 .file
@@ -4780,8 +4802,28 @@ impl Pager {
 
         let acquired_read_here = self.state == TransactionState::Open;
 
+        // sqlite3BtreeBeginTrans (`btree.c:3714-3720`) + sqlite3PagerWalWriteLock (`pager.c:7852`):
+        // when transitioning directly from Open -> Write in WAL normal mode, attempt to acquire
+        // WAL_WRITE_LOCK with blocking timeout BEFORE opening the read snapshot.
+        #[cfg(feature = "setlk-timeout")]
+        if acquired_read_here && self.use_wal() && self.locking_mode != LockingMode::Exclusive {
+            if let (Some(wal), Some(file)) = (self.wal.as_mut(), self.file.as_deref()) {
+                if let Err(e) = wal.write_lock(file, true) {
+                    return Err(e);
+                }
+            }
+        }
+
         if acquired_read_here {
-            self.begin_read()?;
+            if let Err(e) = self.begin_read() {
+                #[cfg(feature = "setlk-timeout")]
+                if self.use_wal() {
+                    if let (Some(wal), Some(file)) = (self.wal.as_mut(), self.file.as_deref()) {
+                        let _ = wal.write_lock(file, false);
+                    }
+                }
+                return Err(e);
+            }
         }
 
         // Re-check `self.readonly` after `begin_read` (e.g. `write_version > 2` or read-only WAL/SHM)!

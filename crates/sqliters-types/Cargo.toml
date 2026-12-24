@@ -244,6 +244,8 @@ iotrace = []
 sqllog = []
 # SQLITE_ENABLE_API_ARMOR (public API SQLITE_MISUSE checks incl. ef1ce9f, off by default)
 api-armor = []
+# SQLITE_ENABLE_SETLK_TIMEOUT=1 (blocking advisory lock timeouts, off by default)
+setlk-timeout = []
 
 [lints]
 workspace = true

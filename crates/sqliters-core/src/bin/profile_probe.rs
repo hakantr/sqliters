@@ -1,7 +1,7 @@
 //! Minimal profile probe binary for `tools/c-ref/check-profiles.sh`.
 //!
 //! Built from `sqliters-core` (which has no `[dev-dependencies]`), so `--no-default-features`
-//! + explicit `--features ...` compiles the exact requested `SQLITE_OMIT_*` / `SQLITE_ENABLE_*`
+//! and explicit `--features ...` compile the exact requested `SQLITE_OMIT_*` / `SQLITE_ENABLE_*`
 //! subset without Cargo unifying workspace dev-dependencies.
 #![forbid(unsafe_code)]
 

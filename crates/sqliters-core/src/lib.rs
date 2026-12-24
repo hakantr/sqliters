@@ -1935,6 +1935,10 @@ pub(crate) struct ConnectionInner {
     pub(crate) load_ext_sql_enabled: bool,
     pub(crate) working_dir: Option<PathBuf>,
     pub(crate) busy_policy: BusyPolicy,
+    #[cfg(feature = "setlk-timeout")]
+    pub(crate) setlk_timeout: i32,
+    #[cfg(feature = "setlk-timeout")]
+    pub(crate) setlk_flags: i32,
     /// The read transactions a read program began itself (OP_Transaction:
     /// `sqlite3BtreeBeginTrans(pBt, 0)` on a database the statement's step had not begun one
     /// on); `vdbe_host::step` adds them to the statement's activity.
@@ -5626,6 +5630,10 @@ impl Connection {
             load_ext_sql_enabled: false,
             working_dir: None,
             busy_policy: BusyPolicy::default(),
+            #[cfg(feature = "setlk-timeout")]
+            setlk_timeout: 0,
+            #[cfg(feature = "setlk-timeout")]
+            setlk_flags: 0,
             machine_lazy_reads: Vec::new(),
             rollback_count: 0,
             deferred_fk_suspects: crate::txn::FkSuspects::default(),
@@ -7187,7 +7195,7 @@ impl Connection {
             rc = bt.snapshot_open(Some(*snapshot));
         }
         if rc.is_ok() {
-            rc = bt.begin_read();
+            rc = inner.busy_policy.retry_btree(bt, Btree::begin_read);
             let _ = bt.snapshot_open(None);
         }
         if b_unlock {
@@ -7213,7 +7221,7 @@ impl Connection {
         if bt.transaction_state() != TransactionState::Open {
             return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
         }
-        bt.begin_read()?;
+        inner.busy_policy.retry_btree(bt, Btree::begin_read)?;
         let rc = bt.snapshot_recover();
         let _ = bt.commit();
         rc
@@ -9083,6 +9091,55 @@ impl Connection {
         } else {
             BusyPolicy::TimeoutMs(ms, Arc::clone(inner.db_set.disk_vfs()))
         };
+        #[cfg(feature = "setlk-timeout")]
+        {
+            let setlk_ms = ms.min(i32::MAX as u64) as i32;
+            inner.setlk_timeout = setlk_ms;
+            for slot in inner.db_set.slots_mut() {
+                if let Some(bt) = slot.btree.as_mut() {
+                    bt.set_setlk_timeout(setlk_ms);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Configures the `SQLITE_ENABLE_SETLK_TIMEOUT` blocking lock timeout and flags
+    /// (`sqlite3_setlk_timeout`, `main.c:1909-1934`).
+    ///
+    /// Passing `ms < -1` returns `ErrorCode::Range`. Passing `0` disables blocking locks;
+    /// passing `-1` requests indefinite blocking. `SQLITE_SETLK_BLOCK_ON_CONNECT` (`0x01`)
+    /// enables blocking `F_SETLKW` when acquiring the initial `SHARED` lock on database files.
+    pub fn setlk_timeout(&self, ms: i32, flags: i32) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        inner.ensure_usable()?;
+        if ms < -1 {
+            return Err(SqliteError::new(
+                ErrorCode::Range,
+                ErrorCode::Range.as_str(),
+            ));
+        }
+        #[cfg(feature = "setlk-timeout")]
+        {
+            inner.setlk_timeout = ms;
+            inner.setlk_flags = flags;
+            let b_boc = i32::from((flags & sqliters_types::SQLITE_SETLK_BLOCK_ON_CONNECT) != 0);
+            for slot in inner.db_set.slots_mut() {
+                if let Some(bt) = slot.btree.as_mut() {
+                    bt.set_setlk_timeout(ms);
+                    if let Some(file) = bt.pager().backing_file() {
+                        let mut arg = b_boc;
+                        let _ = file.file_control_int(
+                            sqliters_types::SQLITE_FCNTL_BLOCK_ON_CONNECT,
+                            &mut arg,
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "setlk-timeout"))]
+        let _ = flags;
         Ok(())
     }
 
@@ -9097,6 +9154,15 @@ impl Connection {
             Some(cb) => BusyPolicy::Custom(cb),
             None => BusyPolicy::None,
         };
+        #[cfg(feature = "setlk-timeout")]
+        {
+            inner.setlk_timeout = 0;
+            for slot in inner.db_set.slots_mut() {
+                if let Some(bt) = slot.btree.as_mut() {
+                    bt.set_setlk_timeout(0);
+                }
+            }
+        }
         Ok(())
     }
 
