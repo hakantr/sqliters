@@ -1,47 +1,23 @@
-//! Diagnostic profile of the pinned SQLite 3.54.1 C reference build.
-//! COMPILER describes that compatibility target; the Rust toolchain is pinned separately.
+//! Port of `sqlite/tool/mkctimec.tcl` / `ctime.c` (`sqlite3CompileOptions`,
+//! `sqlite3_compileoption_get`, `sqlite3_compileoption_used`).
+//!
+//! Valued compile-time options (`SQLITE_DEFAULT_*`, `SQLITE_MAX_*`, `SQLITE_TEMP_STORE`,
+//! `SQLITE_THREADSAFE`, `SQLITE_COMPILER`, etc.) are read at compile time via `option_env!`,
+//! falling back to the C reference defaults when unset. Boolean `ENABLE_*`, `DEBUG`, and
+//! `OMIT_*` options are emitted from `cfg!(feature = ...)` and runtime testfixture switches
+//! in alphabetical `ctime.c` order (`lsort [array names options]`).
 
-pub const SQLITE_REFERENCE_COMPILE_OPTIONS: &[&str] = &[
-    "ATOMIC_INTRINSICS=1",
-    "COMPILER=gcc-15.2.0",
-    "DEFAULT_AUTOVACUUM",
-    "DEFAULT_CACHE_SIZE=-2000",
-    "DEFAULT_FILE_FORMAT=4",
-    "DEFAULT_JOURNAL_SIZE_LIMIT=-1",
-    "DEFAULT_MMAP_SIZE=0",
-    "DEFAULT_PAGE_SIZE=4096",
-    "DEFAULT_PCACHE_INITSZ=20",
-    "DEFAULT_RECURSIVE_TRIGGERS",
-    "DEFAULT_SECTOR_SIZE=4096",
-    "DEFAULT_SYNCHRONOUS=2",
-    "DEFAULT_WAL_AUTOCHECKPOINT=1000",
-    "DEFAULT_WAL_SYNCHRONOUS=2",
-    "DEFAULT_WORKER_THREADS=0",
-    "DIRECT_OVERFLOW_READ",
-    "MALLOC_SOFT_LIMIT=1024",
-    "MAX_ATTACHED=10",
-    "MAX_COLUMN=2000",
-    "MAX_COMPOUND_SELECT=500",
-    "MAX_DEFAULT_PAGE_SIZE=8192",
-    "MAX_EXPR_DEPTH=1000",
-    "MAX_FUNCTION_ARG=1000",
-    "MAX_LENGTH=1000000000",
-    "MAX_LIKE_PATTERN_LENGTH=50000",
-    "MAX_MMAP_SIZE=0x1000000000",
-    "MAX_PAGE_COUNT=0xfffffffe",
-    "MAX_PAGE_SIZE=65536",
-    "MAX_RECURSION=1000",
-    "MAX_SCHEMA=10000000",
-    "MAX_SQL_LENGTH=1000000000",
-    "MAX_TRIGGER_DEPTH=1000",
-    "MAX_VARIABLE_NUMBER=32766",
-    "MAX_VDBE_OP=250000000",
-    "MAX_WORKER_THREADS=8",
-    "MUTEX_PTHREADS",
-    "SYSTEM_MALLOC",
-    "TEMP_STORE=1",
-    "THREADSAFE=1",
-];
+/// Emits `"<NAME>=<VALUE>"` as `&'static str`, reading `option_env!($env)` at compile time
+/// and falling back to `$default` when unset (zero `unsafe`, zero heap allocation when unset).
+macro_rules! ctime_valued_opt {
+    ($name:literal, $env:literal, $default:literal) => {{
+        static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        match option_env!($env) {
+            Some(val) if !val.is_empty() => CACHE.get_or_init(|| format!("{}={}", $name, val)).as_str(),
+            _ => concat!($name, "=", $default),
+        }
+    }};
+}
 
 // SQLITE_ENABLE_FTS3 / _FTS4 / _FTS3_PARENTHESIS / _FTS3_TOKENIZER: compile-time options of C
 // (the `fts3`, `fts4`, `fts3-parenthesis` and `fts3-tokenizer` features). The Tcl test binaries
@@ -509,251 +485,154 @@ pub fn set_testfixture_options(on: bool) {
     TESTFIXTURE_OPTIONS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// ctime.c: the options in the sorted order of `sqlite3azCompileOpt`.
+/// `sqlite3CompileOptions()` (`ctime.c` / `mkctimec.tcl`): dynamically generates the
+/// alphabetically sorted list of active compile-time options.
 pub fn compile_options() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = Vec::with_capacity(80);
+
+    // Valued compile-time options (`mkctimec.tcl` `value_options` + `COMPILER` + `THREADSAFE`).
+    v.push(ctime_valued_opt!("ATOMIC_INTRINSICS", "SQLITE_ATOMIC_INTRINSICS", "1"));
+    v.push(ctime_valued_opt!("COMPILER", "SQLITE_COMPILER", "gcc-15.2.0"));
+    v.push("DEFAULT_AUTOVACUUM");
+    v.push(ctime_valued_opt!("DEFAULT_CACHE_SIZE", "SQLITE_DEFAULT_CACHE_SIZE", "-2000"));
+    v.push(ctime_valued_opt!("DEFAULT_FILE_FORMAT", "SQLITE_DEFAULT_FILE_FORMAT", "4"));
+    v.push(ctime_valued_opt!("DEFAULT_JOURNAL_SIZE_LIMIT", "SQLITE_DEFAULT_JOURNAL_SIZE_LIMIT", "-1"));
+    v.push(ctime_valued_opt!("DEFAULT_MMAP_SIZE", "SQLITE_DEFAULT_MMAP_SIZE", "0"));
+    v.push(ctime_valued_opt!("DEFAULT_PAGE_SIZE", "SQLITE_DEFAULT_PAGE_SIZE", "4096"));
+    v.push(ctime_valued_opt!("DEFAULT_PCACHE_INITSZ", "SQLITE_DEFAULT_PCACHE_INITSZ", "20"));
+    v.push("DEFAULT_RECURSIVE_TRIGGERS");
+    v.push(ctime_valued_opt!("DEFAULT_SECTOR_SIZE", "SQLITE_DEFAULT_SECTOR_SIZE", "4096"));
+    v.push(ctime_valued_opt!("DEFAULT_SYNCHRONOUS", "SQLITE_DEFAULT_SYNCHRONOUS", "2"));
+    v.push(ctime_valued_opt!("DEFAULT_WAL_AUTOCHECKPOINT", "SQLITE_DEFAULT_WAL_AUTOCHECKPOINT", "1000"));
+    v.push(ctime_valued_opt!("DEFAULT_WAL_SYNCHRONOUS", "SQLITE_DEFAULT_WAL_SYNCHRONOUS", "2"));
+    v.push(ctime_valued_opt!("DEFAULT_WORKER_THREADS", "SQLITE_DEFAULT_WORKER_THREADS", "0"));
+    v.push("DIRECT_OVERFLOW_READ");
+    v.push(ctime_valued_opt!("MALLOC_SOFT_LIMIT", "SQLITE_MALLOC_SOFT_LIMIT", "1024"));
+    v.push(ctime_valued_opt!("MAX_ATTACHED", "SQLITE_MAX_ATTACHED", "10"));
+    v.push(ctime_valued_opt!("MAX_COLUMN", "SQLITE_MAX_COLUMN", "2000"));
+    v.push(ctime_valued_opt!("MAX_COMPOUND_SELECT", "SQLITE_MAX_COMPOUND_SELECT", "500"));
+    v.push(ctime_valued_opt!("MAX_DEFAULT_PAGE_SIZE", "SQLITE_MAX_DEFAULT_PAGE_SIZE", "8192"));
+    v.push(ctime_valued_opt!("MAX_EXPR_DEPTH", "SQLITE_MAX_EXPR_DEPTH", "1000"));
+    v.push(ctime_valued_opt!("MAX_FUNCTION_ARG", "SQLITE_MAX_FUNCTION_ARG", "1000"));
+    v.push(ctime_valued_opt!("MAX_LENGTH", "SQLITE_MAX_LENGTH", "1000000000"));
+    v.push(ctime_valued_opt!("MAX_LIKE_PATTERN_LENGTH", "SQLITE_MAX_LIKE_PATTERN_LENGTH", "50000"));
+    v.push(ctime_valued_opt!("MAX_MMAP_SIZE", "SQLITE_MAX_MMAP_SIZE", "0x1000000000"));
+    v.push(ctime_valued_opt!("MAX_PAGE_COUNT", "SQLITE_MAX_PAGE_COUNT", "0xfffffffe"));
+    v.push(ctime_valued_opt!("MAX_PAGE_SIZE", "SQLITE_MAX_PAGE_SIZE", "65536"));
+    v.push(ctime_valued_opt!("MAX_RECURSION", "SQLITE_MAX_RECURSION", "1000"));
+    v.push(ctime_valued_opt!("MAX_SCHEMA", "SQLITE_MAX_SCHEMA", "10000000"));
+    v.push(ctime_valued_opt!("MAX_SQL_LENGTH", "SQLITE_MAX_SQL_LENGTH", "1000000000"));
+    v.push(ctime_valued_opt!("MAX_TRIGGER_DEPTH", "SQLITE_MAX_TRIGGER_DEPTH", "1000"));
+    v.push(ctime_valued_opt!("MAX_VARIABLE_NUMBER", "SQLITE_MAX_VARIABLE_NUMBER", "32766"));
+    v.push(ctime_valued_opt!("MAX_VDBE_OP", "SQLITE_MAX_VDBE_OP", "250000000"));
+    v.push(ctime_valued_opt!("MAX_WORKER_THREADS", "SQLITE_MAX_WORKER_THREADS", "8"));
+    #[cfg(unix)]
+    v.push("MUTEX_PTHREADS");
+    #[cfg(windows)]
+    v.push("MUTEX_W32");
+    v.push("SYSTEM_MALLOC");
+    v.push(ctime_valued_opt!("TEMP_STORE", "SQLITE_TEMP_STORE", "1"));
+    v.push(ctime_valued_opt!("THREADSAFE", "SQLITE_THREADSAFE", "1"));
+
+    // Runtime-toggled + feature-gated ENABLE_* / DEBUG options.
     let sess = SESSION_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
     let fts3 = FTS3_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
     let ext = EXT_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
-    let mut v: Vec<&'static str> = SQLITE_REFERENCE_COMPILE_OPTIONS.to_vec();
+    let build = BUILD_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
+
     for (name, bit) in FTS3_BITS {
         if fts3 & bit != 0 {
-            let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-            v.insert(at, name);
+            v.push(name);
         }
     }
     for (name, bit) in EXT_BITS {
         if ext & bit != 0 {
-            let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-            v.insert(at, name);
+            v.push(name);
         }
     }
-    let build = BUILD_OPTIONS.load(std::sync::atomic::Ordering::Relaxed);
     for (name, bit) in BUILD_BITS {
         if build & bit != 0 {
-            let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-            v.insert(at, name);
+            v.push(name);
         }
     }
     for (name, bit) in SESSION_BITS {
         if sess & bit != 0 {
-            let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-            v.insert(at, name);
+            v.push(name);
         }
     }
     if STMTVTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
-        let name = "ENABLE_STMTVTAB";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
+        v.push("ENABLE_STMTVTAB");
     }
     if BYTECODE_VTAB_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
-        let name = "ENABLE_BYTECODE_VTAB";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
+        v.push("ENABLE_BYTECODE_VTAB");
     }
     if EXPLAIN_COMMENTS_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
-        let name = "ENABLE_EXPLAIN_COMMENTS";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "sandbox-function") {
-        let name = "ENABLE_SANDBOX_FUNCTION";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "unknown-sql-function") {
-        let name = "ENABLE_UNKNOWN_SQL_FUNCTION";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "ordered-set-aggregates") {
-        let name = "ENABLE_ORDERED_SET_AGGREGATES";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "hidden-columns") {
-        let name = "ENABLE_HIDDEN_COLUMNS";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "offset-sql-func") {
-        let name = "ENABLE_OFFSET_SQL_FUNC";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "update-delete-limit") {
-        let name = "ENABLE_UPDATE_DELETE_LIMIT";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "normalize") {
-        let name = "ENABLE_NORMALIZE";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "cursor-hints") {
-        let name = "ENABLE_CURSOR_HINTS";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "null-trim") {
-        let name = "ENABLE_NULL_TRIM";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "qpsg") {
-        let name = "ENABLE_QPSG";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "costmult") {
-        let name = "ENABLE_COSTMULT";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "column-used-mask") {
-        let name = "ENABLE_COLUMN_USED_MASK";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "column-metadata") {
-        let name = "ENABLE_COLUMN_METADATA";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "stat4") {
-        let name = "ENABLE_STAT4";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "sorter-references") {
-        let name = "ENABLE_SORTER_REFERENCES";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "tuning") {
-        let name = "ENABLE_TUNING";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
+        v.push("ENABLE_EXPLAIN_COMMENTS");
     }
     if SNAPSHOT_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
-        let name = "ENABLE_SNAPSHOT";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
+        v.push("ENABLE_SNAPSHOT");
     }
     if RBU_OPTION.load(std::sync::atomic::Ordering::Relaxed) {
-        // mkctimec.tcl:170: SQLITE_ENABLE_RBU -> "ENABLE_RBU"
-        let name = "ENABLE_RBU";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
+        v.push("ENABLE_RBU");
     }
-    if cfg!(feature = "unlock-notify") {
-        let name = "ENABLE_UNLOCK_NOTIFY";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "memory-management") {
-        let name = "ENABLE_MEMORY_MANAGEMENT";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "8-3-names") {
-        // ctime.c:202: "ENABLE_8_3_NAMES=" CTIMEOPT_VAL(SQLITE_ENABLE_8_3_NAMES)
-        let name = "ENABLE_8_3_NAMES=1";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "oversize-cell-check") {
-        let name = "ENABLE_OVERSIZE_CELL_CHECK";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "uri-00-error") {
-        let name = "ENABLE_URI_00_ERROR";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "corrupt-pgno") {
-        let name = "ENABLE_CORRUPT_PGNO";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "sorter-mmap") {
-        let name = "ENABLE_SORTER_MMAP";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "atomic-write") {
-        // ctime.c:208-209
-        let name = "ENABLE_ATOMIC_WRITE";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "batch-atomic-write") {
-        // ctime.c:211-212
-        let name = "ENABLE_BATCH_ATOMIC_WRITE";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "multiplex") {
-        // ctime.c:292-293
-        let name = "ENABLE_MULTIPLEX";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "vfstrace") {
-        // ctime.c:367-368
-        let name = "ENABLE_VFSTRACE";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "memstatvtab") {
-        // ext/misc/memstat.c: SQLITE_ENABLE_MEMSTATVTAB
-        let name = "ENABLE_MEMSTATVTAB";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "treetrace") {
-        // ctime.c: SQLITE_ENABLE_TREETRACE
-        let name = "ENABLE_TREETRACE";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "wheretrace") {
-        // ctime.c: SQLITE_ENABLE_WHERETRACE
-        let name = "ENABLE_WHERETRACE";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "iotrace") {
-        // ctime.c: SQLITE_ENABLE_IOTRACE
-        let name = "ENABLE_IOTRACE";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "sqllog") {
-        // ctime.c: SQLITE_ENABLE_SQLLOG
-        let name = "ENABLE_SQLLOG";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if cfg!(feature = "api-armor") {
-        // ctime.c: SQLITE_ENABLE_API_ARMOR
-        let name = "ENABLE_API_ARMOR";
-        let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-        v.insert(at, name);
-    }
-    if TESTFIXTURE_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) {
-        for &name in TESTFIXTURE_EXTRA_OPTIONS {
-            let at = v.iter().position(|&o| o > name).unwrap_or(v.len());
-            v.insert(at, name);
+
+    // Opt-in Cargo feature flags (`SQLITE_ENABLE_*`).
+    const FEATURE_OPTS: &[(&str, bool)] = &[
+        ("ENABLE_8_3_NAMES=1", cfg!(feature = "8-3-names")),
+        ("ENABLE_API_ARMOR", cfg!(feature = "api-armor")),
+        ("ENABLE_ATOMIC_WRITE", cfg!(feature = "atomic-write")),
+        ("ENABLE_BATCH_ATOMIC_WRITE", cfg!(feature = "batch-atomic-write")),
+        ("ENABLE_COLUMN_METADATA", cfg!(feature = "column-metadata")),
+        ("ENABLE_COLUMN_USED_MASK", cfg!(feature = "column-used-mask")),
+        ("ENABLE_CORRUPT_PGNO", cfg!(feature = "corrupt-pgno")),
+        ("ENABLE_COSTMULT", cfg!(feature = "costmult")),
+        ("ENABLE_CURSOR_HINTS", cfg!(feature = "cursor-hints")),
+        ("ENABLE_HIDDEN_COLUMNS", cfg!(feature = "hidden-columns")),
+        ("ENABLE_IOTRACE", cfg!(feature = "iotrace")),
+        ("ENABLE_MEMORY_MANAGEMENT", cfg!(feature = "memory-management")),
+        ("ENABLE_MEMSTATVTAB", cfg!(feature = "memstatvtab")),
+        ("ENABLE_MULTIPLEX", cfg!(feature = "multiplex")),
+        ("ENABLE_NORMALIZE", cfg!(feature = "normalize")),
+        ("ENABLE_NULL_TRIM", cfg!(feature = "null-trim")),
+        ("ENABLE_OFFSET_SQL_FUNC", cfg!(feature = "offset-sql-func")),
+        ("ENABLE_ORDERED_SET_AGGREGATES", cfg!(feature = "ordered-set-aggregates")),
+        ("ENABLE_OVERSIZE_CELL_CHECK", cfg!(feature = "oversize-cell-check")),
+        ("ENABLE_QPSG", cfg!(feature = "qpsg")),
+        ("ENABLE_SANDBOX_FUNCTION", cfg!(feature = "sandbox-function")),
+        ("ENABLE_SORTER_MMAP", cfg!(feature = "sorter-mmap")),
+        ("ENABLE_SORTER_REFERENCES", cfg!(feature = "sorter-references")),
+        ("ENABLE_SQLLOG", cfg!(feature = "sqllog")),
+        ("ENABLE_STAT4", cfg!(feature = "stat4")),
+        ("ENABLE_TREETRACE", cfg!(feature = "treetrace")),
+        ("ENABLE_TUNING", cfg!(feature = "tuning")),
+        ("ENABLE_UNKNOWN_SQL_FUNCTION", cfg!(feature = "unknown-sql-function")),
+        ("ENABLE_UNLOCK_NOTIFY", cfg!(feature = "unlock-notify")),
+        ("ENABLE_UPDATE_DELETE_LIMIT", cfg!(feature = "update-delete-limit")),
+        ("ENABLE_URI_00_ERROR", cfg!(feature = "uri-00-error")),
+        ("ENABLE_VFSTRACE", cfg!(feature = "vfstrace")),
+        ("ENABLE_WHERETRACE", cfg!(feature = "wheretrace")),
+    ];
+    for &(name, enabled) in FEATURE_OPTS {
+        if enabled {
+            v.push(name);
         }
     }
+
+    if TESTFIXTURE_OPTIONS.load(std::sync::atomic::Ordering::Relaxed) {
+        v.extend_from_slice(TESTFIXTURE_EXTRA_OPTIONS);
+    }
+
+    // `mkctimec.tcl`: `lsort [array names options]`
+    v.sort_unstable();
+    v.dedup();
     v
 }
 
 /// main.c:5264: NULL outside the compiled option array.
 pub fn sqlite_compileoption_get(index: i32) -> Option<&'static str> {
-    usize::try_from(index).ok().and_then(|i| compile_options().get(i).copied())
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| compile_options().get(i).copied())
 }
 
 /// main.c:5231: ASCII case-insensitive prefix, optional SQLITE_, identifier boundary.
@@ -773,4 +652,26 @@ pub fn sqlite_compileoption_used(name: &[u8]) -> bool {
                 !(c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80)
             })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compile_options_sorted_unique_and_lookup_rules() {
+        let opts = compile_options();
+        assert!(!opts.is_empty());
+        for w in opts.windows(2) {
+            assert!(w[0] < w[1], "compile_options not strictly sorted: {:?}", w);
+        }
+        assert_eq!(sqlite_compileoption_get(-1), None);
+        assert_eq!(sqlite_compileoption_get(opts.len() as i32), None);
+        assert_eq!(sqlite_compileoption_get(0), Some(opts[0]));
+        assert!(sqlite_compileoption_used(b"THREADSAFE"));
+        assert!(sqlite_compileoption_used(b"SQLITE_THREADSAFE=1"));
+        assert!(sqlite_compileoption_used(b"sqlite_max_attached"));
+        assert!(!sqlite_compileoption_used(b"THREADSAFE$"));
+        assert!(!sqlite_compileoption_used(b"NONEXISTENT_OPTION"));
+    }
 }

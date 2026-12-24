@@ -779,7 +779,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("allow_rowid_in_view", false),
     ("altertable", true),
     ("analyze", true),
-    ("api_armor", false),
+    ("api_armor", cfg!(feature = "api-armor")),
     ("atomicwrite", cfg!(feature = "atomic-write")),
     ("attach", true),
     ("auth", true),
@@ -916,6 +916,103 @@ pub fn phase1_capability(name: &str) -> Option<bool> {
         .iter()
         .find(|&&(k, _)| k == name)
         .map(|&(_, v)| v)
+}
+
+/// Synchronizes a `sqlite_options(<cap>)` entry (`test_config.c`) with the active `ctime.c`
+/// compile-option table (`sqliters_types::sqlite_compileoption_used`), so both compile-time
+/// `cfg!(feature = ...)` flags (including `SQLITE_OMIT_*`) and runtime testfixture switches
+/// agree identically with `PRAGMA compile_options`.
+fn sync_capability_from_ctime(cap: &str, fallback: bool) -> bool {
+    use sqliters_types::sqlite_compileoption_used as used;
+    match cap {
+        // Runtime/feature ENABLE_* flags mirrored from ctime.c
+        "8_3_names" => used(b"ENABLE_8_3_NAMES"),
+        "api_armor" => used(b"ENABLE_API_ARMOR"),
+        "atomicwrite" => used(b"ENABLE_ATOMIC_WRITE"),
+        "batchatomicwrite" => used(b"ENABLE_BATCH_ATOMIC_WRITE"),
+        "carray" => used(b"ENABLE_CARRAY"),
+        "columnmetadata" => used(b"ENABLE_COLUMN_METADATA"),
+        "cursorhints" => used(b"ENABLE_CURSOR_HINTS"),
+        "debug" => used(b"DEBUG"),
+        "fts3" => used(b"ENABLE_FTS3") || used(b"ENABLE_FTS4"),
+        "fts5" => used(b"ENABLE_FTS5"),
+        "geopoly" => used(b"ENABLE_GEOPOLY") && used(b"ENABLE_RTREE"),
+        "hiddencolumns" => used(b"ENABLE_HIDDEN_COLUMNS"),
+        "mathlib" => used(b"ENABLE_MATH_FUNCTIONS"),
+        "memorymanage" => used(b"ENABLE_MEMORY_MANAGEMENT"),
+        "normalize" => used(b"ENABLE_NORMALIZE"),
+        "null_trim" => used(b"ENABLE_NULL_TRIM"),
+        "offset_sql_func" => used(b"ENABLE_OFFSET_SQL_FUNC"),
+        "ordered_set_aggregates" => used(b"ENABLE_ORDERED_SET_AGGREGATES"),
+        "oversize_cell_check" => used(b"ENABLE_OVERSIZE_CELL_CHECK"),
+        "preupdate" => used(b"ENABLE_PREUPDATE_HOOK"),
+        "rbu" => used(b"ENABLE_RBU"),
+        "rtree" => used(b"ENABLE_RTREE"),
+        "sandbox" => used(b"ENABLE_SANDBOX_FUNCTION"),
+        "scanstatus" => used(b"ENABLE_STMT_SCANSTATUS"),
+        "session" => used(b"ENABLE_SESSION"),
+        "snapshot" => used(b"ENABLE_SNAPSHOT"),
+        "sqllog" => used(b"ENABLE_SQLLOG"),
+        "stat4" => used(b"ENABLE_STAT4"),
+        "stmtvtab" => used(b"ENABLE_STMTVTAB"),
+        "unknown_sql_function" => used(b"ENABLE_UNKNOWN_SQL_FUNCTION"),
+        "unlock_notify" => used(b"ENABLE_UNLOCK_NOTIFY"),
+        "update_delete_limit" => used(b"ENABLE_UPDATE_DELETE_LIMIT"),
+        "uri_00_error" => used(b"ENABLE_URI_00_ERROR"),
+        // OMIT_* capabilities (`test_config.c`: 1 unless SQLITE_OMIT_* is defined)
+        "altertable" => !used(b"OMIT_ALTERTABLE"),
+        "analyze" => !used(b"OMIT_ANALYZE"),
+        "attach" => !used(b"OMIT_ATTACH"),
+        "auth" => !used(b"OMIT_AUTHORIZATION"),
+        "autoinc" => !used(b"OMIT_AUTOINCREMENT"),
+        "autoindex" => !used(b"OMIT_AUTOMATIC_INDEX"),
+        "autoreset" => !used(b"OMIT_AUTORESET"),
+        "autovacuum" => !used(b"OMIT_AUTOVACUUM"),
+        "between_opt" => !used(b"OMIT_BETWEEN_OPTIMIZATION"),
+        "bloblit" => !used(b"OMIT_BLOB_LITERAL"),
+        "cast" => !used(b"OMIT_CAST"),
+        "check" => !used(b"OMIT_CHECK"),
+        "compileoption_diags" => !used(b"OMIT_COMPILEOPTION_DIAGS"),
+        "complete" => !used(b"OMIT_COMPLETE"),
+        "compound" => !used(b"OMIT_COMPOUND_SELECT"),
+        "cte" => !used(b"OMIT_CTE"),
+        "datetime" => !used(b"OMIT_DATETIME_FUNCS") && !used(b"OMIT_FLOATING_POINT"),
+        "decltype" => !used(b"OMIT_DECLTYPE"),
+        "deprecated" => !used(b"OMIT_DEPRECATED"),
+        "deserialize" => !used(b"OMIT_DESERIALIZE"),
+        "diskio" => !used(b"OMIT_DISKIO"),
+        "explain" => !used(b"OMIT_EXPLAIN"),
+        "floatingpoint" => !used(b"OMIT_FLOATING_POINT"),
+        "foreignkey" => !used(b"OMIT_FOREIGN_KEY"),
+        "gettable" => !used(b"OMIT_GET_TABLE"),
+        "incrblob" => !used(b"OMIT_INCRBLOB"),
+        "integrityck" => !used(b"OMIT_INTEGRITY_CHECK"),
+        "json1" => !used(b"OMIT_JSON"),
+        "like_opt" => !used(b"OMIT_LIKE_OPTIMIZATION"),
+        "localtime" => !used(b"OMIT_LOCALTIME"),
+        "memorydb" => !used(b"OMIT_MEMORYDB"),
+        "or_opt" => !used(b"OMIT_OR_OPTIMIZATION"),
+        "pager_pragmas" => !used(b"OMIT_PAGER_PRAGMAS"),
+        "pragma" => !used(b"OMIT_PRAGMA"),
+        "progress" => !used(b"OMIT_PROGRESS_CALLBACK"),
+        "reindex" => !used(b"OMIT_REINDEX"),
+        "schema_pragmas" => !used(b"OMIT_SCHEMA_PRAGMAS"),
+        "schema_version" => !used(b"OMIT_SCHEMA_VERSION_PRAGMAS"),
+        "shared_cache" => !used(b"OMIT_SHARED_CACHE"),
+        "subquery" => !used(b"OMIT_SUBQUERY"),
+        "tclvar" => !used(b"OMIT_TCL_VARIABLE"),
+        "tempdb" => !used(b"OMIT_TEMPDB"),
+        "trace" => !used(b"OMIT_TRACE"),
+        "trigger" => !used(b"OMIT_TRIGGER"),
+        "truncate_opt" => !used(b"OMIT_TRUNCATE_OPTIMIZATION"),
+        "utf16" => !used(b"OMIT_UTF16"),
+        "vacuum" => !used(b"OMIT_VACUUM"),
+        "view" => !used(b"OMIT_VIEW"),
+        "vtab" => !used(b"OMIT_VIRTUALTABLE"),
+        "wal" => !used(b"OMIT_WAL"),
+        "windowfunc" => !used(b"OMIT_WINDOWFUNC"),
+        _ => fallback,
+    }
 }
 
 #[derive(Default)]
@@ -3712,7 +3809,9 @@ pub fn bootstrap_tester(
     let tester_script = host.borrow().sqlite_test_dir.join("tester.tcl");
     interp.set_array_entry("cmdlinearg", "INFO_SCRIPT", tester_script.to_string_lossy().into_owned());
 
-    for &(cap, enabled) in PHASE1_CAPABILITY_TABLE {
+    // Sync `sqlite_options` with `ctime.c` (`sqlite_compileoption_used`) + `test_config.c`.
+    for &(cap, default_enabled) in PHASE1_CAPABILITY_TABLE {
+        let enabled = sync_capability_from_ctime(cap, default_enabled);
         interp.set_array_entry(
             "sqlite_options",
             cap,
@@ -3721,7 +3820,14 @@ pub fn bootstrap_tester(
     }
     // test_config.c: the entries that carry a value rather than 0/1
     interp.set_array_entry("sqlite_options", "configslower", "1.0".to_string()); // no CONFIG_SLOWDOWN_FACTOR
-    interp.set_array_entry("sqlite_options", "worker_threads", "8".to_string()); // SQLITE_MAX_WORKER_THREADS
+    interp.set_array_entry(
+        "sqlite_options",
+        "worker_threads",
+        option_env!("SQLITE_MAX_WORKER_THREADS")
+            .filter(|s| !s.is_empty())
+            .unwrap_or("8")
+            .to_string(),
+    ); // SQLITE_MAX_WORKER_THREADS
 
     let db_path = temp_dir.join("test.db");
     let _ = fs::remove_file(&db_path);
