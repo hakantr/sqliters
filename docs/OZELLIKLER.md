@@ -69,7 +69,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 
 | C seçeneği | Cargo | C blok | Durum | Not |
 |---|---|---|---|---|
-| `STAT4` | `stat4` | 68 | yok | Kullanıcının yayın sonrası ilk önceliği (`ileriPlanlama/oncelikler.md`). `sqlite_stat4`, `analyze3/5/6/8/9/B/C/D/E/F/G` testleri, dengesiz veri planları. |
+| `STAT4` | `stat4` | 68 | var (Cargo feature; varsayılan kapalı) | `sqlite_stat4` örnekleme (`analyze.c`), yükleme (`loadStat4`/`initAvgEq`), probe çıkarımı (`vdbemem.c`) ve `whereKeyStats`/range/skip-scan/eq/IN kestirimcileri (`where.c` + `SQLITE_BLDF2_2NDPASS`); 13/13 doğrudan STAT4 süiti (`analyze3/5/6/8/9/D/E/F/G`, `skipscan5/6`, `tkt-cbd054fa6b`, `whereJ`) 548/548 PASS ve C `-DSQLITE_ENABLE_STAT4` ile bayt-bayt eşit (`d0fcfad8`, `520354e5`) |
 | `UPDATE_DELETE_LIMIT` | `update-delete-limit` | 14 | var (Cargo feature; varsayılan kapalı) | `UPDATE/DELETE … ORDER BY … LIMIT` (`SQLITE_UDL_CAPABLE_PARSER`, `wherelimit`/`wherelimit2`/`wherelfault` 338/338 PASS, `99b64993`) |
 | `ORDERED_SET_AGGREGATES` | `ordered-set-aggregates` | 2 | var (Cargo feature; varsayılan kapalı) | `WITHIN GROUP (ORDER BY ...)` (`parse.y`, `percentile`/`median`/`percentile_cont`/`percentile_disc`; `percentile.test` 215/215 PASS, `0feb7121`) |
 | `NULL_TRIM` | `null-trim` | 9 | var (Cargo feature; varsayılan kapalı) | Kayıt sonundaki NULL'ların kırpılması (`insert.c:2801`, `vdbe.c:3707`; C `-DSQLITE_ENABLE_NULL_TRIM` ile disk baytları birebir eşit, `2612812b`) |
