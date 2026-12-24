@@ -187,8 +187,8 @@ pub(crate) fn find_create_file_mode(
     use std::os::unix::fs::MetadataExt;
     if is_journal_or_wal {
         let bytes = path.as_os_str().as_bytes();
-        let cut = bytes.iter().rposition(|&b| b == b'-')?;
-        let db_path = Path::new(OsStr::from_bytes(&bytes[..cut]));
+        let (db_bytes, _) = bytes.rsplit_once(|&b| b == b'-')?;
+        let db_path = Path::new(OsStr::from_bytes(db_bytes));
         let meta = fs::metadata(db_path).ok()?;
         return Some((meta.mode() & 0o777, Some((meta.uid(), meta.gid()))));
     }

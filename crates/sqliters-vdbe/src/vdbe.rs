@@ -8103,7 +8103,10 @@ impl Vdbe {
                     // (the main program's OP_Init trace is made when the statement starts)
                     if op.opcode == OP_Trace || !self.frames.is_empty() {
                         let text = match &op.p4 {
-                            P4::Dynamic(z) => Some(String::from_utf8_lossy(z.split(|&b| b == 0).next().unwrap_or(&[])).into_owned()),
+                            P4::Dynamic(z) => {
+                                let prefix = z.split_once(|&b| b == 0).map_or(z.as_slice(), |(h, _)| h);
+                                Some(String::from_utf8_lossy(prefix).into_owned())
+                            }
                             P4::Static(z) => Some((*z).to_owned()),
                             _ => None,
                         };

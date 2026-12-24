@@ -1299,8 +1299,8 @@ impl Fts3Csr {
             let text = row.as_ref().and_then(|r| r.get(i + 1)).and_then(value_text_bytes);
             let Some(text) = text else { continue };
             // sqlite3Fts3OpenTokenizer(pT, iLangid, zText, -1, &pTC): strlen
-            let text = text.split(|&c| c == 0).next().unwrap_or(&[]).to_vec();
-            let mut cur = tokenizer.open(&text)?;
+            let prefix = text.split_once(|&c| c == 0).map_or(text.as_slice(), |(h, _)| h);
+            let mut cur = tokenizer.open(prefix)?;
             if tokenizer.version() >= 1 {
                 cur.set_languageid(self.lang)?;
             }

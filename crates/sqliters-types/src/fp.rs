@@ -117,7 +117,7 @@ fn power_of_ten(p: i32) -> (u64, u32) {
     }
     let (mut x, mut lo) = multiply160(s, s_lo, BASE[n as usize]);
     if (x & (1u64 << 63)) == 0 {
-        x = (x << 1) | u64::from((lo >> 31) & 1);
+        x = x.funnel_shl(u64::from(lo) << 32, 1);
         lo = (lo << 1) | 1;
     }
     (x, lo)

@@ -945,7 +945,9 @@ impl Default for CollationRegistry {
 impl std::fmt::Debug for CollationRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CollationRegistry")
-            .field("custom_names", &self.custom.keys().collect::<Vec<_>>())
+            .field_with("custom_names", |f| {
+                f.debug_list().entries(self.custom.keys()).finish()
+            })
             .finish()
     }
 }
