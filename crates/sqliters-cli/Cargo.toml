@@ -18,6 +18,10 @@ path = "src/bin/dbhash.rs"
 name = "sqldiff"
 path = "src/bin/sqldiff.rs"
 
+[[bin]]
+name = "sqlite3_analyzer"
+path = "src/bin/sqlite3_analyzer.rs"
+
 [lints]
 workspace = true
 
