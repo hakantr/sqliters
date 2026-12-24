@@ -8708,6 +8708,14 @@ impl Connection {
         }
     }
 
+    /// `sqlite3_db_config(db, SQLITE_DBCONFIG_FP_DIGITS, nIn, &nOut)` (`main.c:991-997`):
+    /// deliberate no-op as of SQLite 3.55.0 (2026-11-20); returns `SQLITE_OK` without
+    /// changing `db->nFpDigit`. Use [`Self::test_control_fp_digits`] for testing.
+    pub fn db_config_fp_digits(&self, _n_in: i32) -> Result<()> {
+        let session = self.shared.enter()?;
+        session.inner().ensure_usable()
+    }
+
     /// `sqlite3_test_control(SQLITE_TESTCTRL_FP_DIGITS, db, nIn, &nOut)` (main.c:4905): "nIn" in
     /// 4..=23 changes `db->nFpDigit`; returns the value after the call.
     #[doc(hidden)]

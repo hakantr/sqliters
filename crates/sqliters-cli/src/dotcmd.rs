@@ -27,8 +27,8 @@ use crate::{
 pub const QRF_ESC_NAMES: [&str; 4] = ["auto", "off", "ascii", "symbol"];
 const QRF_QUOTE_NAMES: [&str; 8] = ["off", "off", "sql", "csv", "html", "tcl", "json", "relaxed"];
 
-/// The `.dbconfig` options in the order of the C table.
-const A_DBCONFIG: [&str; 21] = [
+/// The `.dbconfig` options in the order of the C table (`shell.c.in:11303-11331`).
+const A_DBCONFIG: &[&str] = &[
     "attach_create",
     "attach_write",
     "comments",
@@ -49,13 +49,38 @@ const A_DBCONFIG: [&str; 21] = [
     "stmt_scanstatus",
     "trigger_eqp",
     "trusted_schema",
+    #[cfg(feature = "debug")]
+    "vdbe_trace",
     "writable_schema",
 ];
+pub const DBCFG_LEN: usize = A_DBCONFIG.len();
 pub const DBCFG_DQS_DDL: usize = 4;
 /// Values of a freshly opened connection in the C shell (for the options that only exist as
 /// shell-side copies here).
-pub const DBCFG_DEFAULTS: [i32; 21] = [
-    1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+pub const DBCFG_DEFAULTS: [i32; DBCFG_LEN] = [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    0,
+    0,
+    1,
+    1,
+    0,
+    0,
+    0,
+    1,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    #[cfg(feature = "debug")]
+    0,
+    0,
 ];
 
 const A_LIMIT: [&str; 17] = [
@@ -6100,6 +6125,8 @@ fn dbconfig_access(p: &mut ShellState, ii: usize, set: Option<i32>) -> i32 {
             db_int(p.db(), "PRAGMA foreign_keys") as i32
         }
         "writable_schema" => i32::from(p.db().db_config_writable_schema(b)),
+        #[cfg(feature = "debug")]
+        "vdbe_trace" => i32::from(p.db().db_config_vdbe_trace(b)),
         "fts3_tokenizer" => i32::from(p.db().db_config_enable_fts3_tokenizer(b)),
         "reverse_scanorder" => {
             if let Some(v) = b {
