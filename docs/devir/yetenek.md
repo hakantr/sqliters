@@ -1334,3 +1334,44 @@ Koordinatör Tur 22 yönergesindeki **4 son §2.1 özelliği** (`SQLITE_ENABLE_S
   - Varsayılan `tclsuite`: `ctime` **90/90**, `in3` **36/36**, `e_expr` **16.618/16.618**, `scanstatus` **0/0 SKIP**, `sorterref` **8/8** — tümü **PASS**.
 - **Rust testleri:** `PATH="$PWD/target/sqlite-ref/cbin:$PATH" cargo test -j 8 -p sqliters-cli` ve `cargo test --workspace --lib -j 8` (`explain_tests` 5/5 dâhil): **tüm crate'ler 0 hata ile PASS**; değiştirilen dosyalarda **0 derleyici / 0 Clippy uyarısı**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; arka plan süreci yok.
+
+
+---
+
+# Tur 32 (Koordinatör Tur 23 — `docs/OZELLIKLER.md` §2.3 Depolama & Eşzamanlılık Paketi + `F2.3` Trunk Yamaları: `snapshot`, `unlock-notify`, `memory-management`, `8-3-names`, `oversize-cell-check`, `uri-00-error`, `corrupt-pgno`, `sorter-mmap`, 2026-12-24)
+
+Koordinatör Tur 23 yönergesindeki **8 isteğe bağlı depolama ve eşzamanlılık özelliği** (`docs/OZELLIKLER.md` §2.3, `docs/YOL_HARITASI.md` `F4.8` / `F2.3`), tamamı **varsayılan kapalı** Cargo feature'ları olarak (`#![forbid(unsafe_code)]`, sıfır harici crate, 0 sızıntı), 4 mantıksal commit hâlinde port edilip doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `eeb2ac12..HEAD`, baz `main` = `d5f9fc46`):**
+1. `eeb2ac12` — **Görev 23A (`SQLITE_ENABLE_SNAPSHOT` ↔ `snapshot` + `F2.3` trunk `e485cae`):**
+   - `Cargo.toml`, `crates/sqliters-{types,vfs,pager,btree,core,cli,tcltest}/Cargo.toml`, `compile_options.rs` (`"ENABLE_SNAPSHOT"`).
+   - `crates/sqliters-vfs/src/shm/{mod.rs,locks.rs}`: `WalIndexHeaderData::{to_raw_bytes, from_raw_bytes}` (48-bayt `WalIndexHdr` ham kodlama), `WalShm::{lock_ckpt_shared, unlock_ckpt_shared, acquire_snapshot_recover_lock}` (`SnapshotRecoverGuard`), `begin_idle_transition_locked` içinde `SHARED WAL_CKPT_LOCK` desteği (`wal.c:2569`).
+   - `crates/sqliters-pager/src/{wal.rs,lib.rs}`, `crates/sqliters-btree/src/lib.rs`, `crates/sqliters-core/src/lib.rs`: `WalSnapshot` (`dummy` `iVersion==0`, `WalSnapshot::cmp` trunk `e485cae` big-endian `aSalt[0]` taşmalı işaretli farkı), `Wal::{snapshot_get, snapshot_open, snapshot_check, snapshot_unlock, snapshot_recover}` (`aFrameCksum`+`aSalt` 16-bayt sıfır denetimi, `READ_LOCK(0)` kaçınması `wal.c:3230`, `mxFrame` kırpması `wal.c:3272`, `SQLITE_ERROR_SNAPSHOT`, `membudget` OOM enjeksiyon noktaları), `Pager`/`Btree`/`Connection` köprüleri (`pager.c:7879-7955`, `main.c:5190-5325`).
+   - `crates/sqliters-tcltest/src/harness.rs`: `("snapshot", cfg!(feature = "snapshot"))` ve 8 Tcl komutu (`sqlite3_snapshot_{get,open,free,cmp,recover}`, `sqlite3_snapshot_{get,open,cmp}_blob`, `test1.c:2683-2935`).
+   - **Doğrulama (`--features snapshot` `tclsuite`):** `snapshot` **126/126**, `snapshot2` **32/32** (trunk `e485cae` 300-restart `6.1` dâhil), `snapshot3` **17/17**, `snapshot4` **5/5**, `snapshot_up` **22/22**, `snapshot_fault` **352/352**, `ctime` **91/91** — **7/7 dosya %100 PASS**.
+2. `5b6b7de2` — **Görev 23B (`SQLITE_ENABLE_UNLOCK_NOTIFY` ↔ `unlock-notify`):**
+   - `Cargo.toml`, `crates/sqliters-{types,btree,core,cli,tcltest}/Cargo.toml`, `compile_options.rs` (`"ENABLE_UNLOCK_NOTIFY"`).
+   - `crates/sqliters-types/src/unlock_notify.rs` (yeni): `notify.c:1-335` saf Rust portu (`register` iptal/anında çağrı/deadlock tespiti `"database is deadlocked"`, `connection_blocked`, `group_id` kümelemeli `connection_unlocked`, `connection_closed`).
+   - `crates/sqliters-btree/src/lib.rs`: `owner_conn_id`, `BtLock.owner_conn_id`, `sc_writer_conn_id` ve 3 `SQLITE_LOCKED_SHAREDCACHE` kanca noktası (`btree.c:364, 381, 3696`).
+   - `crates/sqliters-core/src/{db_set.rs,lib.rs,vdbe_host.rs}`: `Connection::unlock_notify`, `Statement::{step,reset,finalize}` (`vdbeaux.c:3640`) ve `Connection::{try_close,Drop}` (`main.c:1458`) kancaları; ayrıca çoklu iş parçacıklı `notify2` için `OP_Transaction` yeniden hazırlamada `with_all_btrees` kilitlemesi ve `notify3` paylaşımlı şema `ATTACH` uyumu (`prepare.c:390-405`, `attach.c:285-291`: `publish_loaded_shared_schemas` + `"unable to open database: %s"`).
+   - `crates/sqliters-tcltest/src/harness.rs`: `("unlock_notify", cfg!(feature = "unlock-notify"))`, `$db unlock_notify ?script?` (`tclsqlite.c:883, 4070`, `sqlite_unlock_notify_arg`/`argcount`), `sqlite3_unlock_notify` (`test1.c:7751`), `sqlite3_blocking_step` / `sqlite3_blocking_prepare_v2` / `sqlite3_nonblocking_prepare_v2` (`test_thread.c:462-655`, `Condvar` tabanlı `wait_for_unlock_notify`).
+   - **Doğrulama (`--features unlock-notify` `tclsuite`):** `notify1` **272/272**, `notify2` **19/19** (6 eşzamanlı iş parçacığı), `notify3` **33/33**, `shared8` **10/10**, `ctime` **91/91** — **5/5 dosya %100 PASS**.
+3. `c74c1265` — **Görev 23C (`SQLITE_ENABLE_MEMORY_MANAGEMENT` ↔ `memory-management` + trunk `4460306`, `SQLITE_ENABLE_8_3_NAMES` ↔ `8-3-names`):**
+   - **`memory-management`:** `"ENABLE_MEMORY_MANAGEMENT"`, `membudget.rs` (`release_memory`, `set_release_memory_hook`, `soft_heap_limit64` / `charge` / `alloc_zeroed` geri dönüşüm entegrasyonu, `GROUP_N_PURGEABLE`/`GROUP_N_MAX_PAGE`/`group_over_max_page`), `pcache.rs` (`release_memory` LRU boşaltma + trunk `4460306` `pGroup->nPurgeable + 1 >= pGroup->nMaxPage` koşulu `pcache1.c:934`), `Pager`/`Btree::{release_memory, try_enter_for_release}`, `sqliters-core` kilitlenmesiz `LIVE_CONNECTIONS` geri çağrısı ve `harness.rs` (`("memorymanage", ...)`, `sqlite3_release_memory`).
+   - **`8-3-names`:** `"ENABLE_8_3_NAMES=1"` (`sqlite/bld/ctime.c:202`), `super_journal::ENABLE_8_3_NAMES = cfg!(feature = "8-3-names")`, `PagerOpenOptions.enable_8_3_names` + `.nal`/`.wal`/`.shm` kısaltma (`pager.c:5033, 5047`), `OsFile.enable_8_3_names` (`os_unix.c:4544` `.shm` kısaltma), `uri.rs` ve `harness.rs` (`("8_3_names", ...)`).
+   - **Doğrulama (`--features memory-management,8-3-names` `tclsuite`):** `softheap1` **7/7**, `memdb` **333/333**, `8_3_names` **19/19**, `ctime` **92/92** — **4/4 dosya %100 PASS**.
+4. `143575b3` — **Görev 23D (`oversize-cell-check`, `uri-00-error`, `corrupt-pgno`, `sorter-mmap`):**
+   - `oversize-cell-check`: `"ENABLE_OVERSIZE_CELL_CHECK"`, `DatabaseSet::new` içinde `main`/`temp`/`ATTACH` için varsayılan `cell_size_check = true` (`main.c:3578`), `harness.rs` `("oversize_cell_check", ...)`.
+   - `uri-00-error`: `"ENABLE_URI_00_ERROR"`, `uri.rs` içinde `#` öncesi `%00` için `SQLITE_ERROR` `"unexpected %00 in uri"` (`main.c:3250`), `harness.rs` `("uri_00_error", ...)`.
+   - `corrupt-pgno`: `"ENABLE_CORRUPT_PGNO"`, `SqliteError::corrupt_pgno` (`"database corruption page %d of %s"`, `main.c:4075`, `sqliteInt.h:4863`) + `btree/lib.rs` bağlantısı.
+   - `sorter-mmap`: `"ENABLE_SORTER_MMAP"`, `DatabaseSet::DEFAULT_SORTER_MMAP_LIMIT = 0x7fff_ffff` (`main.c:3514`).
+   - **Doğrulama:** `--features oversize-cell-check,uri-00-error,corrupt-pgno,sorter-mmap` `tclsuite`: `uri` **104/104**, `uri2` **21/21**, `ctime` **94/94**; `sqliters-core --lib` birim testleri: `oversize_cell_check_default_enabled`, `corrupt_pgno_logs_and_compile_option`, `sorter_mmap_default_and_compile_option` (**3/3 PASS**).
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Birleşik feature derleme:** `cargo check -j 8 -p sqliters-cli --features ...` (27 özellik: 19 §2.1 + 8 §2.3) ve `cargo check -j 8 -p sqliters-tcltest --features ...` (26 özellik): **0 hata, 0 uyarı**.
+- **Varsayılan ikililer & sızıntı denetimi:** `cargo build -j 8 -p sqliters-tcltest --bins -p sqliters-cli` (`tclsuite`, `testfixture`, `sqliters`) **0 uyarı**:
+  - `diff` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters` `PRAGMA compile_options`): **birebir eşit (0 fark / 0 sızıntı)**.
+  - Varsayılan `tclsuite`: `ctime` **90/90**, `uri` **122/122**, `uri2` **0/0 SKIP**, `8_3_names` **0/0 SKIP**, `snapshot` **0/0 SKIP**, `notify1` **0/0 SKIP** — tümü **PASS**.
+- **Rust testleri:** `PATH="$PWD/target/sqlite-ref/cbin:$PATH" cargo test -j 8 -p sqliters-cli` (**100/100 PASS**) ve `cargo test --workspace --lib -j 8` (**582/582 PASS**); Tur 23'te eklenen/değiştirilen tüm satırlarda **0 derleyici / 0 Clippy uyarısı**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; arka plan süreci yok.

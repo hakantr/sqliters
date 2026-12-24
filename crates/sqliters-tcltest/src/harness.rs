@@ -367,6 +367,30 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_stmt_scanstatus", "sqlite3_stmt_scanstatus"),
     #[cfg(feature = "stmt-scanstatus")]
     ("sqlite3_stmt_scanstatus_reset", "sqlite3_stmt_scanstatus_reset"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_get", "sqlite3_snapshot_get"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_open", "sqlite3_snapshot_open"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_free", "sqlite3_snapshot_free"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_cmp", "sqlite3_snapshot_cmp"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_recover", "sqlite3_snapshot_recover"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_get_blob", "sqlite3_snapshot_get_blob"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_open_blob", "sqlite3_snapshot_open_blob"),
+    #[cfg(feature = "snapshot")]
+    ("sqlite3_snapshot_cmp_blob", "sqlite3_snapshot_cmp_blob"),
+    #[cfg(feature = "unlock-notify")]
+    ("sqlite3_unlock_notify", "sqlite3_unlock_notify"),
+    #[cfg(feature = "unlock-notify")]
+    ("sqlite3_blocking_step", "sqlite3_blocking_step"),
+    #[cfg(feature = "unlock-notify")]
+    ("sqlite3_blocking_prepare_v2", "sqlite3_blocking_prepare_v2"),
+    #[cfg(feature = "unlock-notify")]
+    ("sqlite3_nonblocking_prepare_v2", "sqlite3_nonblocking_prepare_v2"),
     ("sqlite3_normalize", "sqlite3_normalize"),
     ("btree_varint_test", "btree_varint_test"),
     ("sqlite3_expanded_sql", "sqlite3_expanded_sql"),
@@ -735,7 +759,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
 /// in C ("no such element in array"). Entries marked "C: 1. Port: 0" are documented decisions
 /// (docs/OZELLIKLER.md), not omissions.
 pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
-    ("8_3_names", false),
+    ("8_3_names", cfg!(feature = "8-3-names")),
     ("allow_rowid_in_view", false),
     ("altertable", true),
     ("analyze", true),
@@ -808,7 +832,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("mem5", false),
     ("memdebug", false),
     ("memorydb", true),
-    ("memorymanage", false),
+    ("memorymanage", cfg!(feature = "memory-management")),
     ("mergesort", true),
     ("mmap", true),
     ("multiplex_ext_overwrite", false),
@@ -820,7 +844,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("or_opt", true),
     ("ordered_set_aggregates", cfg!(feature = "ordered-set-aggregates")),
     ("ordered_set_funcs", false),
-    ("oversize_cell_check", false),
+    ("oversize_cell_check", cfg!(feature = "oversize-cell-check")),
     ("pagecache_overflow_stats", true),
     ("pager_pragmas", true),
     ("pragma", true),
@@ -840,7 +864,7 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("session", true),
     ("setlk_timeout", false),
     ("shared_cache", true),
-    ("snapshot", false),
+    ("snapshot", cfg!(feature = "snapshot")),
     ("sqllog", false),
     ("stat4", cfg!(feature = "stat4")),
     // C: 1. ext/misc/stmt.c, not yet ported
@@ -856,9 +880,9 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("trigger", true),
     ("truncate_opt", true),
     ("unknown_sql_function", cfg!(feature = "unknown-sql-function")),
-    ("unlock_notify", false),
+    ("unlock_notify", cfg!(feature = "unlock-notify")),
     ("update_delete_limit", cfg!(feature = "update-delete-limit")),
-    ("uri_00_error", false),
+    ("uri_00_error", cfg!(feature = "uri-00-error")),
     ("utf16", true),
     ("vacuum", true),
     ("view", true),
@@ -1896,6 +1920,10 @@ pub struct SqliteTestHost {
     /// test4.c worker threads (`A`..`Z`).
     pub(crate) test4: crate::test4::Test4Threads,
     next_backup_id: u64,
+    #[cfg(feature = "snapshot")]
+    snapshots: HashMap<String, sqliters_core::WalSnapshot>,
+    #[cfg(feature = "snapshot")]
+    next_snapshot_id: u64,
     active_evals: usize,
     default_page_size: u32,
     lock_geometry: LockGeometry,
@@ -2397,6 +2425,10 @@ impl SqliteTestHost {
             next_test_btree_id: 1,
             test4: crate::test4::Test4Threads::default(),
             next_backup_id: 1,
+            #[cfg(feature = "snapshot")]
+            snapshots: HashMap::new(),
+            #[cfg(feature = "snapshot")]
+            next_snapshot_id: 1,
             active_evals: 0,
             default_page_size: TESTFIXTURE_DEFAULT_PAGE_SIZE,
             lock_geometry,
@@ -5056,6 +5088,165 @@ fn dispatch_host_builtin(
         // test1.c:2555 test_stmt_scanstatus_reset (`SQLITE_ENABLE_STMT_SCANSTATUS`)
         #[cfg(feature = "stmt-scanstatus")]
         "sqlite3_stmt_scanstatus_reset" => cmd_sqlite3_stmt_scanstatus_reset(host, args),
+        // test1.c:2683-2935 (`SQLITE_ENABLE_SNAPSHOT`)
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_get" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB DBNAME\""
+                )));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            match conn.snapshot_get(&args[1]) {
+                Ok(snap) => {
+                    let mut h = host.borrow_mut();
+                    let id = h.next_snapshot_id;
+                    h.next_snapshot_id += 1;
+                    let ptr = format!("0x{:08x}", 0x7000_0000u64 + id);
+                    h.snapshots.insert(ptr.clone(), snap);
+                    Ok(ptr)
+                }
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_recover" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB DBNAME\""
+                )));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            match conn.snapshot_recover(&args[1]) {
+                Ok(()) => Ok(String::new()),
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_open" => {
+            if args.len() != 3 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB DBNAME SNAPSHOT\""
+                )));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            let snap = host
+                .borrow()
+                .snapshots
+                .get(&args[2])
+                .copied()
+                .ok_or_else(|| TclControl::Error("bad SNAPSHOT".to_owned()))?;
+            match conn.snapshot_open(&args[1], &snap) {
+                Ok(()) => Ok(String::new()),
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_free" => {
+            if args.len() != 1 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} SNAPSHOT\""
+                )));
+            }
+            host.borrow_mut().snapshots.remove(&args[0]);
+            Ok(String::new())
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_cmp" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} SNAPSHOT1 SNAPSHOT2\""
+                )));
+            }
+            let (s1, s2) = {
+                let h = host.borrow();
+                let s1 = h
+                    .snapshots
+                    .get(&args[0])
+                    .copied()
+                    .ok_or_else(|| TclControl::Error("bad SNAPSHOT".to_owned()))?;
+                let s2 = h
+                    .snapshots
+                    .get(&args[1])
+                    .copied()
+                    .ok_or_else(|| TclControl::Error("bad SNAPSHOT".to_owned()))?;
+                (s1, s2)
+            };
+            Ok(Connection::snapshot_cmp(&s1, &s2).to_string())
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_get_blob" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB DBNAME\""
+                )));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            match conn.snapshot_get(&args[1]) {
+                Ok(snap) => {
+                    let bytes = snap.to_bytes();
+                    Ok(bytes.iter().map(|&b| b as char).collect())
+                }
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_open_blob" => {
+            if args.len() != 3 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} DB DBNAME SNAPSHOT\""
+                )));
+            }
+            let (_, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+            let raw_bytes: Vec<u8> = if args[2].chars().all(|c| (c as u32) <= 0xff) {
+                args[2].chars().map(|c| c as u8).collect()
+            } else {
+                return Err(TclControl::Error("bad SNAPSHOT".to_owned()));
+            };
+            let Ok(arr): std::result::Result<[u8; sqliters_core::WalSnapshot::SIZE], _> =
+                raw_bytes.try_into()
+            else {
+                return Err(TclControl::Error("bad SNAPSHOT".to_owned()));
+            };
+            let snap = sqliters_core::WalSnapshot::from_bytes(&arr);
+            match conn.snapshot_open(&args[1], &snap) {
+                Ok(()) => Ok(String::new()),
+                Err(e) => Err(TclControl::Error(sqlite_err_name(e.extended_code).to_owned())),
+            }
+        }
+        #[cfg(feature = "snapshot")]
+        "sqlite3_snapshot_cmp_blob" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} SNAPSHOT1 SNAPSHOT2\""
+                )));
+            }
+            let decode = |s: &str| -> TclResult<sqliters_core::WalSnapshot> {
+                if !s.chars().all(|c| (c as u32) <= 0xff) {
+                    return Err(TclControl::Error("bad SNAPSHOT".to_owned()));
+                }
+                let raw: Vec<u8> = s.chars().map(|c| c as u8).collect();
+                let Ok(arr): std::result::Result<[u8; sqliters_core::WalSnapshot::SIZE], _> =
+                    raw.try_into()
+                else {
+                    return Err(TclControl::Error("bad SNAPSHOT".to_owned()));
+                };
+                Ok(sqliters_core::WalSnapshot::from_bytes(&arr))
+            };
+            let s1 = decode(&args[0])?;
+            let s2 = decode(&args[1])?;
+            Ok(Connection::snapshot_cmp(&s1, &s2).to_string())
+        }
+        // test1.c:7751 (`SQLITE_ENABLE_UNLOCK_NOTIFY`)
+        #[cfg(feature = "unlock-notify")]
+        "sqlite3_unlock_notify" => cmd_sqlite3_unlock_notify(host, interp, args),
+        // test_thread.c:550, 574 (`SQLITE_ENABLE_UNLOCK_NOTIFY`)
+        #[cfg(feature = "unlock-notify")]
+        "sqlite3_blocking_step" => cmd_blocking_step(host, interp, args),
+        #[cfg(feature = "unlock-notify")]
+        "sqlite3_blocking_prepare_v2" => cmd_blocking_prepare_v2(host, interp, invoked_name, true, args),
+        #[cfg(feature = "unlock-notify")]
+        "sqlite3_nonblocking_prepare_v2" => cmd_blocking_prepare_v2(host, interp, invoked_name, false, args),
         // test1.c test_stmt_status: STMT PARAMETER RESETFLAG
         "sqlite3_stmt_status" => {
             let [id, op_name, reset] = args else {
@@ -5844,10 +6035,30 @@ fn dispatch_host_builtin(
             }
             Ok(format_list(&items))
         }
-        // test1.c:6422 test_release_memory: the body is compiled only under
-        // SQLITE_ENABLE_MEMORY_MANAGEMENT (not set in this build), so the command checks no
-        // arguments and returns the empty result
-        "sqlite3_release_memory" => Ok(String::new()),
+        // test1.c:6422 test_release_memory (`SQLITE_ENABLE_MEMORY_MANAGEMENT`)
+        "sqlite3_release_memory" => {
+            #[cfg(not(feature = "memory-management"))]
+            {
+                Ok(String::new())
+            }
+            #[cfg(feature = "memory-management")]
+            {
+                if args.len() > 1 {
+                    return Err(TclControl::Error(format!(
+                        "wrong # args: should be \"{invoked_name} ?N?\""
+                    )));
+                }
+                let n = match args.first() {
+                    Some(raw) => parse_tcl_int(raw.trim())
+                        .and_then(|v| i32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            TclControl::Error(format!("expected integer but got \"{raw}\""))
+                        })?,
+                    None => -1,
+                };
+                Ok(Connection::release_memory(n).to_string())
+            }
+        }
         // test1.c test_thread_cleanup: sqlite3_thread_cleanup() is a no-op (main.c:4078)
         "sqlite3_thread_cleanup" => Ok(String::new()),
         // test_malloc.c test_malloc / test_realloc / test_free: raw sqlite3_malloc() & co on the
@@ -7087,6 +7298,7 @@ fn dispatch_db_method(
         "trace" => db_trace_cmd(host, db_name, db_id, &args[1..]),
         "trace_v2" => db_trace_v2_cmd(host, db_name, db_id, &args[1..]),
         "wal_hook" => db_wal_hook_cmd(host, db_name, db_id, &args[1..]),
+        "unlock_notify" => db_unlock_notify_cmd(host, interp, db_name, db_id, &args[1..]),
         "incrblob" => {
             // (sqlite3_blob_open runs the test VFS's xAccess script: the interpreter is in scope)
             let _interp = enter_interp_scope(interp);
@@ -7163,6 +7375,331 @@ fn dispatch_db_method(
         other => Err(TclControl::Error(format!(
             "bad option \"{other}\" to db handle \"{db_name}\""
         ))),
+    }
+}
+
+/// tclsqlite.c:4070 `DB_UNLOCK_NOTIFY`: `$db unlock_notify ?script?`.
+#[allow(unused_variables)]
+fn db_unlock_notify_cmd(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    db_name: &str,
+    db_id: DbId,
+    args: &[String],
+) -> TclResult<String> {
+    #[cfg(not(feature = "unlock-notify"))]
+    {
+        Err(TclControl::Error(
+            "unlock_notify not available in this build".to_owned(),
+        ))
+    }
+    #[cfg(feature = "unlock-notify")]
+    {
+        if args.len() > 1 {
+            return Err(TclControl::Error(format!(
+                "wrong # args: should be \"{db_name} unlock_notify ?SCRIPT?\""
+            )));
+        }
+        let (conn, _) = checkout_db_conn(host, db_id)?;
+        let reg = args.first().map(|script| {
+            let script_owned = script.clone();
+            sqliters_core::UnlockNotifyRegistration {
+                group_id: 1,
+                notify_fn: Arc::new(|batch: &[Box<dyn std::any::Any + Send>]| {
+                    let n_arg = batch.len();
+                    for (i, item) in batch.iter().enumerate() {
+                        if let Some(script) = item.downcast_ref::<String>() {
+                            let _ = with_active_interp(|interp| {
+                                let _ = interp.set_var("::sqlite_unlock_notify_arg", i.to_string());
+                                let _ = interp
+                                    .set_var("::sqlite_unlock_notify_argcount", n_arg.to_string());
+                            });
+                            let _ = eval_global_in_active_interp(script);
+                        }
+                    }
+                }),
+                arg: Box::new(script_owned),
+            }
+        });
+        let _interp = enter_interp_scope(interp);
+        if let Err(e) = conn.unlock_notify(reg) {
+            let msg = sqlite_err_text(&e);
+            host.borrow_mut()
+                .set_db_error(db_id, e.code as i32, e.extended_code, msg.clone());
+            return Err(TclControl::Error(msg));
+        }
+        Ok(String::new())
+    }
+}
+
+/// test1.c:7751 `test_unlock_notify`: `sqlite3_unlock_notify DB`.
+#[cfg(feature = "unlock-notify")]
+fn cmd_sqlite3_unlock_notify(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    args: &[String],
+) -> TclResult<String> {
+    if args.len() != 1 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_unlock_notify DB\"".to_owned(),
+        ));
+    }
+    let (db_id, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+    let reg = sqliters_core::UnlockNotifyRegistration {
+        group_id: 2,
+        notify_fn: Arc::new(|batch: &[Box<dyn std::any::Any + Send>]| {
+            for _ in batch {
+                let _ = eval_global_in_active_interp("unlock_notify");
+            }
+        }),
+        arg: Box::new(()),
+    };
+    let _interp = enter_interp_scope(interp);
+    match conn.unlock_notify(Some(reg)) {
+        Ok(()) => Ok("SQLITE_OK".to_owned()),
+        Err(e) => {
+            let msg = sqlite_err_text(&e);
+            let rc = host.borrow_mut().set_db_error(
+                db_id,
+                e.code as i32,
+                e.extended_code,
+                msg,
+            );
+            Ok(sqlite_err_name(rc).to_owned())
+        }
+    }
+}
+
+/// test_thread.c:462 `wait_for_unlock_notify`: blocks current thread until unlock-notify fires
+/// or returns `SQLITE_LOCKED` on deadlock.
+#[cfg(feature = "unlock-notify")]
+fn wait_for_unlock_notify(conn: &Connection) -> sqliters_types::Result<()> {
+    let pair = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let reg = sqliters_core::UnlockNotifyRegistration {
+        group_id: 3,
+        notify_fn: Arc::new(|batch: &[Box<dyn std::any::Any + Send>]| {
+            for item in batch {
+                if let Some(p) =
+                    item.downcast_ref::<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>()
+                {
+                    let mut fired = p.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *fired = true;
+                    p.1.notify_one();
+                }
+            }
+        }),
+        arg: Box::new(Arc::clone(&pair)),
+    };
+    conn.unlock_notify(Some(reg))?;
+    let mut fired = pair
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !*fired {
+        fired = pair
+            .1
+            .wait(fired)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    Ok(())
+}
+
+/// test_thread.c:550 `blocking_step_proc`: `sqlite3_blocking_step STMT`.
+#[cfg(feature = "unlock-notify")]
+fn cmd_blocking_step(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    args: &[String],
+) -> TclResult<String> {
+    if args.len() != 1 {
+        return Err(TclControl::Error(
+            "wrong # args: should be \"sqlite3_blocking_step STMT\"".to_owned(),
+        ));
+    }
+    let id = args[0].as_str();
+    if id.is_empty() {
+        return Ok("SQLITE_MISUSE".to_owned());
+    }
+    let mut rec = {
+        let h = host.borrow();
+        let mut st = h.lock_stmts();
+        let Some(slot) = st.get_mut(id) else {
+            return Ok("SQLITE_MISUSE".to_owned());
+        };
+        let StmtSlot::Present(ref mut cur) = *slot else {
+            return Ok("SQLITE_MISUSE".to_owned());
+        };
+        let checked_out_names = std::mem::take(&mut cur.column_names);
+        let prev = std::mem::replace(
+            slot,
+            StmtSlot::CheckedOut {
+                column_names: checked_out_names,
+            },
+        );
+        let StmtSlot::Present(owned) = prev else {
+            unreachable!()
+        };
+        owned
+    };
+    let owner_db_id = rec.owner_db_id;
+    let conn = {
+        let h = host.borrow();
+        match h.dbs.get(&owner_db_id) {
+            Some(DbSlot::Present(db)) => Arc::clone(&db.conn),
+            _ => {
+                h.lock_stmts()
+                    .insert(id.to_owned(), StmtSlot::Present(rec));
+                return Ok("SQLITE_MISUSE".to_owned());
+            }
+        }
+    };
+    let extended = matches!(
+        host.borrow().dbs.get(&owner_db_id),
+        Some(DbSlot::Present(db)) if db.extended_result_codes
+    );
+    rec.stmt.set_c_nested_extended_codes(extended);
+    let ret_code_name = loop {
+        let step_res = step_in_interp(host, interp, owner_db_id, &mut rec.stmt, None);
+        match step_res {
+            Ok(StepResult::Row(row)) => {
+                rec.current_row = Some(row);
+                host.borrow_mut()
+                    .set_db_step_status(owner_db_id, ErrorCode::Row as i32);
+                break "SQLITE_ROW".to_owned();
+            }
+            Ok(StepResult::Done) => {
+                rec.current_row = None;
+                host.borrow_mut()
+                    .set_db_step_status(owner_db_id, ErrorCode::Done as i32);
+                break "SQLITE_DONE".to_owned();
+            }
+            Err(e) if e.code == ErrorCode::Locked => {
+                rec.current_row = None;
+                if let Err(dl) = wait_for_unlock_notify(&conn) {
+                    let msg = sqlite_err_text(&dl);
+                    let rc = host.borrow_mut().set_db_error(
+                        owner_db_id,
+                        dl.code as i32,
+                        dl.extended_code,
+                        msg,
+                    );
+                    break sqlite_err_name(rc).to_owned();
+                }
+                let _ = rec.stmt.reset();
+            }
+            Err(e) => {
+                rec.current_row = None;
+                let msg = sqlite_err_text(&e);
+                let rc = host.borrow_mut().set_db_error(
+                    owner_db_id,
+                    e.code as i32,
+                    e.extended_code,
+                    msg,
+                );
+                break sqlite_err_name(rc).to_owned();
+            }
+        }
+    };
+    host.borrow()
+        .lock_stmts()
+        .insert(id.to_owned(), StmtSlot::Present(rec));
+    Ok(ret_code_name)
+}
+
+/// test_thread.c:574 `blocking_prepare_v2_proc`:
+/// `sqlite3_blocking_prepare_v2 DB sql bytes ?tailvar?` and
+/// `sqlite3_nonblocking_prepare_v2 DB sql bytes ?tailvar?`.
+#[cfg(feature = "unlock-notify")]
+fn cmd_blocking_prepare_v2(
+    host: &SharedHost,
+    interp: &mut TclInterp,
+    cmd_name: &str,
+    is_blocking: bool,
+    args: &[String],
+) -> TclResult<String> {
+    if args.len() != 3 && args.len() != 4 {
+        return Err(TclControl::Error(format!(
+            "wrong # args: should be \"{cmd_name} DB sql bytes tailvar"
+        )));
+    }
+    let (db_id, conn, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
+    let full_sql = &args[1];
+    let n_bytes = parse_tcl_int(args[2].trim())
+        .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{}\"", args[2])))?;
+    let tail_var = args.get(3);
+
+    let (slice_sql, raw_limit) = if n_bytes < 0 {
+        (full_sql.as_str(), full_sql.len())
+    } else {
+        let requested = (n_bytes as usize).min(full_sql.len());
+        let valid_end = floor_utf8_boundary(full_sql, requested);
+        (&full_sql[..valid_end], requested)
+    };
+    let parsed_preview = sqliters_syntax::parse_one(slice_sql);
+    let prep_res = loop {
+        let res = {
+            let _interp_guard = enter_interp_scope(interp);
+            conn.prepare_with_mode(slice_sql, PrepareMode::V2)
+        };
+        match res {
+            Err(e) if is_blocking && e.code == ErrorCode::Locked => {
+                if let Err(dl) = wait_for_unlock_notify(&conn) {
+                    break Err(dl);
+                }
+            }
+            other => break other,
+        }
+    };
+
+    match prep_res {
+        Ok(stmt) => {
+            let unparsed_in_slice = stmt.tail().len();
+            let consumed_len = slice_sql.len().saturating_sub(unparsed_in_slice);
+            let computed_tail = if raw_limit == slice_sql.len() {
+                slice_sql[consumed_len..].to_string()
+            } else {
+                String::from_utf8_lossy(&full_sql.as_bytes()[consumed_len..raw_limit]).into_owned()
+            };
+            if let Some(tv) = tail_var {
+                interp.set_var(tv, computed_tail).map_err(TclControl::Error)?;
+            }
+            if matches!(parsed_preview, Ok((None, _))) {
+                let _ = stmt.finalize();
+                host.borrow_mut().clear_db_error(db_id);
+                return Ok(String::new());
+            }
+            let col_names = stmt.column_names().to_vec();
+            let stmt_id = {
+                let mut h = host.borrow_mut();
+                h.clear_db_error(db_id);
+                let id = h.alloc_stmt_id();
+                h.lock_stmts().insert(
+                    id.clone(),
+                    StmtSlot::Present(Box::new(PreparedStmtRecord {
+                        stmt,
+                        owner_db_id: db_id,
+                        current_row: None,
+                        column_names: col_names,
+                    })),
+                );
+                id
+            };
+            Ok(stmt_id)
+        }
+        Err(e) => {
+            let msg = sqlite_err_text(&e);
+            let effective_rc = host.borrow_mut().set_db_error(
+                db_id,
+                e.code as i32,
+                e.extended_code,
+                msg.clone(),
+            );
+            Err(TclControl::Error(format!(
+                "{} {}",
+                sqlite_err_name(effective_rc),
+                msg
+            )))
+        }
     }
 }
 

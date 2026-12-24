@@ -97,6 +97,22 @@ sorter-references = ["sqliters-core/sorter-references"]
 explain-comments = ["sqliters-core/explain-comments"]
 # SQLITE_ENABLE_TUNING
 tuning = ["sqliters-core/tuning"]
+# SQLITE_ENABLE_SNAPSHOT
+snapshot = ["sqliters-core/snapshot"]
+# SQLITE_ENABLE_UNLOCK_NOTIFY
+unlock-notify = ["sqliters-core/unlock-notify"]
+# SQLITE_ENABLE_MEMORY_MANAGEMENT
+memory-management = ["sqliters-core/memory-management"]
+# SQLITE_ENABLE_8_3_NAMES
+8-3-names = ["sqliters-core/8-3-names"]
+# SQLITE_ENABLE_OVERSIZE_CELL_CHECK
+oversize-cell-check = ["sqliters-core/oversize-cell-check"]
+# SQLITE_ENABLE_URI_00_ERROR
+uri-00-error = ["sqliters-core/uri-00-error"]
+# SQLITE_ENABLE_CORRUPT_PGNO
+corrupt-pgno = ["sqliters-core/corrupt-pgno"]
+# SQLITE_ENABLE_SORTER_MMAP
+sorter-mmap = ["sqliters-core/sorter-mmap"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2); none is in the C library
 ext-decimal = ["sqliters-core/ext-decimal"]
 ext-ieee754 = ["sqliters-core/ext-ieee754"]

@@ -927,6 +927,8 @@ pub struct DatabaseSet {
     /// (`sqliters_codegen::sqliteint::Parse::with_schema_lent`).
     pub(crate) c_schema_lent: std::sync::Mutex<Option<Box<sqliters_codegen::sqliteint::SchemaCache>>>,
     slots: Vec<DbSlot>,
+    #[cfg(feature = "unlock-notify")]
+    owner_conn_id: u64,
     max_attached: usize,
     enable_view: bool,
     enable_trigger: bool,
@@ -1206,7 +1208,7 @@ impl DatabaseSet {
     /// Creates a new [`DatabaseSet`] with open `"main"` in slot `0` and lazy `"temp"` reserved in slot `1`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        main_btree: Btree,
+        mut main_btree: Btree,
         main_schema: Schema,
         disk_vfs: Arc<dyn Vfs>,
         default_page_size: u32,
@@ -1215,6 +1217,10 @@ impl DatabaseSet {
         main_enable_8_3_names: bool,
         interrupt_flag: Arc<AtomicBool>,
     ) -> Self {
+        // main.c:3578 (`SQLITE_ENABLE_OVERSIZE_CELL_CHECK`): enable SQLITE_CellSizeCk by default.
+        if cfg!(feature = "oversize-cell-check") {
+            main_btree.set_cell_size_check(true);
+        }
         let slots = vec![
             DbSlot {
                 name: "main".to_owned(),
@@ -1292,6 +1298,8 @@ impl DatabaseSet {
             vacuum: None,
             c_schema_cache: std::sync::Mutex::new(None),
             c_schema_lent: std::sync::Mutex::new(None),
+            #[cfg(feature = "unlock-notify")]
+            owner_conn_id: 0,
             expr_depth_limit: SQLITE_MAX_EXPR_DEPTH,
             max_column_ceiling: SQLITE_MAX_COLUMN,
             column_limit: SQLITE_MAX_COLUMN,
@@ -1315,7 +1323,7 @@ impl DatabaseSet {
             sorter_spill: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             c_limits: SQLITE_LIMIT_DEFAULTS,
             recursion: Arc::new(RecursionState::new()),
-            cell_size_check: false,
+            cell_size_check: cfg!(feature = "oversize-cell-check"),
             c_flags_toggled: {
                 let mut f = 0u64;
                 if cfg!(feature = "qpsg") {
@@ -1411,6 +1419,17 @@ impl DatabaseSet {
             }
         }
         self.auto_vacuum_pages = callback;
+    }
+
+    /// Propagates the owning connection ID (`db`) to all b-trees for `SQLITE_ENABLE_UNLOCK_NOTIFY`.
+    #[cfg(feature = "unlock-notify")]
+    pub(crate) fn set_owner_conn_id(&mut self, conn_id: u64) {
+        self.owner_conn_id = conn_id;
+        for slot in &mut self.slots {
+            if let Some(btree) = &mut slot.btree {
+                btree.set_owner_conn_id(conn_id);
+            }
+        }
     }
 
     pub(crate) fn pragma_file_control(
@@ -2295,6 +2314,28 @@ impl DatabaseSet {
         }
     }
 
+    /// Publishes any loaded sharable slot whose `SharedSlot::shared_schema` is not yet marked
+    /// loaded (`prepare.c:390-405`: `DB_SchemaLoaded` on `BtShared.pSchema`).
+    pub(crate) fn publish_loaded_shared_schemas(&mut self) {
+        for slot in &mut self.slots {
+            if slot.c_loaded
+                && slot.schema.loaded
+                && let Some(shared_slot) = slot.btree.as_ref().and_then(|bt| bt.shared_slot())
+            {
+                let already_shared_loaded = shared_slot
+                    .with_shared_schema(SharedSchemaState::default, |st| st.c_loaded);
+                if !already_shared_loaded {
+                    let cached = slot.c_peek_schema_rows();
+                    if cached.is_some() {
+                        slot.publish_to_shared_schema(cached);
+                    } else if slot.btree.as_ref().is_some_and(|bt| bt.holds_mutex()) {
+                        slot.publish_shared_schema_from_btree();
+                    }
+                }
+            }
+        }
+    }
+
     /// True if `sqlite3Init()` has work to do (some schema is not loaded).
     pub fn c_any_schema_unloaded(&self) -> bool {
         self.slots.iter().any(|s| !s.c_loaded)
@@ -2337,12 +2378,26 @@ impl DatabaseSet {
         }
     }
 
+    /// `db->nMaxSorterMmap` default (`main.c:3514`, `SQLITE_ENABLE_SORTER_MMAP`).
+    const DEFAULT_SORTER_MMAP_LIMIT: i32 = if cfg!(feature = "sorter-mmap") {
+        0x7fff_ffff
+    } else {
+        0
+    };
+
     pub(crate) fn sorter_mmap_limit(&self) -> i32 {
-        self.sorter_mmap_limit.as_ref().map_or(0, |limit| limit.load(Ordering::Relaxed))
+        self.sorter_mmap_limit
+            .as_ref()
+            .map_or(Self::DEFAULT_SORTER_MMAP_LIMIT, |limit| {
+                limit.load(Ordering::Relaxed)
+            })
     }
 
     pub(crate) fn share_sorter_mmap_limit(&mut self) -> Arc<AtomicI32> {
-        Arc::clone(self.sorter_mmap_limit.get_or_insert_with(|| Arc::new(AtomicI32::new(0))))
+        Arc::clone(
+            self.sorter_mmap_limit
+                .get_or_insert_with(|| Arc::new(AtomicI32::new(Self::DEFAULT_SORTER_MMAP_LIMIT))),
+        )
     }
 
     pub(crate) fn set_sorter_mmap_limit(&mut self, limit: i32) {
@@ -2612,6 +2667,8 @@ impl DatabaseSet {
                 ..PagerOpenOptions::default()
             };
             let mut bt = Btree::open_private_temporary(Arc::clone(&self.disk_vfs), opts)?;
+            #[cfg(feature = "unlock-notify")]
+            bt.set_owner_conn_id(self.owner_conn_id);
             bt.set_auto_vacuum_pages("temp", self.auto_vacuum_pages.as_ref());
             // btree.c:2715 initializes Pager.szMmap even when its TEMP fd is
             // unopened. pagerOpentemp does not later apply it to the new fd.
@@ -3143,6 +3200,8 @@ impl DatabaseSet {
             ));
         }
         btree.set_interrupt_flag(Some(Arc::clone(&self.interrupt_flag)));
+        #[cfg(feature = "unlock-notify")]
+        btree.set_owner_conn_id(self.owner_conn_id);
         btree.set_auto_vacuum_pages(&name, self.auto_vacuum_pages.as_ref());
         // attach.c: "sqlite3BtreeSetPagerFlags(pNew->pBt, PAGER_SYNCHRONOUS_FULL | (db->flags &
         // PAGER_FLAGS_MASK))" — the new database takes the connection's `cache_spill` setting.

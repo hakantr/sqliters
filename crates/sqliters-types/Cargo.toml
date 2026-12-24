@@ -69,6 +69,22 @@ sorter-references = []
 explain-comments = []
 # SQLITE_ENABLE_TUNING (global.c sqlite3Tuning[28] + SQLITE_TESTCTRL_TUNE, off by default)
 tuning = []
+# SQLITE_ENABLE_SNAPSHOT (wal.c/pager.c/main.c sqlite3_snapshot_* APIs, off by default)
+snapshot = []
+# SQLITE_ENABLE_UNLOCK_NOTIFY (notify.c sqlite3_unlock_notify, off by default)
+unlock-notify = []
+# SQLITE_ENABLE_MEMORY_MANAGEMENT (malloc.c/pcache1.c sqlite3_release_memory + 4460306, off by default)
+memory-management = []
+# SQLITE_ENABLE_8_3_NAMES (util.c sqlite3FileSuffix3 / 8_3_names URI parameter, off by default)
+8-3-names = []
+# SQLITE_ENABLE_OVERSIZE_CELL_CHECK (main.c default SQLITE_CellSizeCk, off by default)
+oversize-cell-check = []
+# SQLITE_ENABLE_URI_00_ERROR (main.c reject %00 in URI, off by default)
+uri-00-error = []
+# SQLITE_ENABLE_CORRUPT_PGNO (main.c sqlite3CorruptPgnoError diagnostic log, off by default)
+corrupt-pgno = []
+# SQLITE_ENABLE_SORTER_MMAP (main.c default nMaxSorterMmap=0x7FFFFFFF, off by default)
+sorter-mmap = []
 
 [lints]
 workspace = true

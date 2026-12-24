@@ -79,6 +79,10 @@ pub use sqliters_pager::{
     AutoVacuumMode, DatabaseHeader, JournalMode, LockingMode, WalCheckpointMode,
     WalCheckpointResult,
 };
+#[cfg(feature = "snapshot")]
+pub use sqliters_pager::WalSnapshot;
+#[cfg(feature = "unlock-notify")]
+pub use sqliters_types::unlock_notify::{UnlockNotifyFn, UnlockNotifyRegistration};
 use sqliters_pager::{PagerOpenOptions, TransactionState};
 use sqliters_syntax::{
     BindParam, Expr, FromClause, InsertSource, PragmaValue, ResultColumn, SelectCore,
@@ -159,6 +163,70 @@ pub use vtab::{DbStatModule, DeclaredVTabSchema, PragmaVTabModule, VTabInstanceK
 const SQLITE_MAX_SCHEMA_RETRY: usize = 50;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "memory-management")]
+static LIVE_CONNECTIONS: Mutex<Vec<std::sync::Weak<ConnectionShared>>> = Mutex::new(Vec::new());
+
+#[cfg(feature = "memory-management")]
+fn register_live_connection_for_memory_mgmt(shared: &Arc<ConnectionShared>) {
+    static HOOK_INIT: std::sync::Once = std::sync::Once::new();
+    HOOK_INIT.call_once(|| {
+        sqliters_types::membudget::set_release_memory_hook(release_memory_all_connections);
+    });
+    let mut list = LIVE_CONNECTIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    list.retain(|w| w.strong_count() > 0);
+    list.push(Arc::downgrade(shared));
+}
+
+#[cfg(feature = "memory-management")]
+fn release_memory_all_connections(n_req: i32) -> i32 {
+    let conns: Vec<Arc<ConnectionShared>> = {
+        let mut list = LIVE_CONNECTIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut live = Vec::with_capacity(list.len());
+        list.retain(|w| match w.upgrade() {
+            Some(c) => {
+                live.push(c);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    let mut total_freed: i32 = 0;
+    for shared in conns {
+        if n_req >= 0 && total_freed >= n_req {
+            break;
+        }
+        if shared.conn_state.load(Ordering::Acquire) != CONN_STATE_OPEN {
+            continue;
+        }
+        let Ok(mut inner) = shared.inner.try_lock() else {
+            continue;
+        };
+        for slot in inner.db_set.slots_mut() {
+            if n_req >= 0 && total_freed >= n_req {
+                break;
+            }
+            let Some(bt) = slot.btree.as_mut() else {
+                continue;
+            };
+            let Some(needs_leave) = bt.try_enter_for_release() else {
+                continue;
+            };
+            let remaining = if n_req < 0 { -1 } else { n_req - total_freed };
+            let freed = bt.release_memory(remaining);
+            if needs_leave {
+                bt.leave();
+            }
+            total_freed = total_freed.saturating_add(freed);
+        }
+    }
+    total_freed
+}
 
 /// Parking place of the threads waiting for a connection's execution gate
 /// ([`ConnectionShared::acquire_gate_blocking`]). Only the two-connection backup entry ever waits,
@@ -2640,6 +2708,8 @@ impl Drop for ConnectionShared {
             inner.state = ConnectionState::Closed;
         }
         inner.db_set.leave_btrees();
+        #[cfg(feature = "unlock-notify")]
+        sqliters_types::unlock_notify::connection_closed(self.conn_id);
     }
 }
 
@@ -3555,7 +3625,7 @@ impl ConnectionInner {
             let Some(ref mut bt) = slot.btree else {
                 continue;
             };
-            if bt.transaction_state() == TransactionState::Open {
+            if !bt.holds_mutex() || bt.transaction_state() == TransactionState::Open {
                 continue;
             }
             // A write lock on an empty database allocates page 1 before OP_Transaction
@@ -5397,9 +5467,14 @@ impl Connection {
         };
 
         let recursion = Arc::clone(&inner.db_set.recursion);
+        let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "unlock-notify")]
+        let mut inner = inner;
+        #[cfg(feature = "unlock-notify")]
+        inner.db_set.set_owner_conn_id(conn_id);
         let shared = Arc::new_cyclic(|weak_self| ConnectionShared {
             weak_self: weak_self.clone(),
-            conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
+            conn_id,
             db_path,
             database_kind,
             is_readonly,
@@ -5440,6 +5515,8 @@ impl Connection {
         });
 
         let conn = Self { shared };
+        #[cfg(feature = "memory-management")]
+        register_live_connection_for_memory_mgmt(&conn.shared);
         // openDatabase(): sqlite3AutoLoadExtensions(db) runs the automatic extensions in the
         // order they were registered; the first that fails makes the open fail
         for ext in auto_extensions() {
@@ -5545,6 +5622,8 @@ impl Connection {
         let _ = inner.db_set.close_all();
         inner.state = ConnectionState::Closed;
         drop(session);
+        #[cfg(feature = "unlock-notify")]
+        sqliters_types::unlock_notify::connection_closed(shared.conn_id);
         Ok(())
     }
 
@@ -6395,6 +6474,15 @@ impl Connection {
         Ok(())
     }
 
+    /// `sqlite3_release_memory(n)` (`malloc.c:110-124`, `SQLITE_ENABLE_MEMORY_MANAGEMENT`):
+    /// releases up to `n` bytes of clean unpinned page-cache memory across open connections
+    /// (or all clean unpinned pages when `n < 0`), returning actual bytes freed (`0` when the
+    /// `memory-management` feature is disabled).
+    #[inline]
+    pub fn release_memory(n: i32) -> i32 {
+        sqliters_types::membudget::release_memory(n)
+    }
+
     /// Pager bytes currently in use across the connection's databases.
     #[doc(hidden)]
     #[cfg(feature = "test-diagnostics")]
@@ -6770,6 +6858,136 @@ impl Connection {
             },
             None => inner.db_set.slots().iter().map(state_of).max().unwrap_or(0),
         })
+    }
+
+    /// `sqlite3_snapshot_get(db, zDb, &pSnapshot)` (`main.c:5196-5228`, `SQLITE_ENABLE_SNAPSHOT`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_get(&self, db_name: &str) -> Result<WalSnapshot> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        if inner.is_autocommit() {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        let Some(i_db) = inner.db_set.find_db_id(db_name) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        if i_db == DatabaseId(1) {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        let Some(bt) = inner.db_set.slot_mut(i_db).and_then(|s| s.btree.as_mut()) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        if bt.transaction_state() == TransactionState::Write {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        // main.c:5213-5217: ignore return of dummy snapshot_open (pWal may not exist yet).
+        let _ = bt.snapshot_open(Some(WalSnapshot::dummy()));
+        let rc = bt.begin_read();
+        let _ = bt.snapshot_open(None);
+        rc?;
+        bt.snapshot_get()
+    }
+
+    /// `sqlite3_snapshot_open(db, zDb, pSnapshot)` (`main.c:5234-5282`, `SQLITE_ENABLE_SNAPSHOT`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_open(&self, db_name: &str, snapshot: &WalSnapshot) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        if inner.is_autocommit() {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        let Some(i_db) = inner.db_set.find_db_id(db_name) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        if i_db == DatabaseId(1) {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        let n_active = inner
+            .activity
+            .summary_excluding(HandleId(0), &inner.db_set)
+            .other_active;
+        let Some(bt) = inner.db_set.slot_mut(i_db).and_then(|s| s.btree.as_mut()) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        if bt.transaction_state() == TransactionState::Write {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        let mut b_unlock = false;
+        let mut rc: Result<()> = if bt.transaction_state() != TransactionState::Open {
+            if n_active == 0 {
+                match bt.snapshot_check(snapshot) {
+                    Ok(()) => {
+                        b_unlock = true;
+                        bt.commit()
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()))
+            }
+        } else {
+            Ok(())
+        };
+        if rc.is_ok() {
+            rc = bt.snapshot_open(Some(*snapshot));
+        }
+        if rc.is_ok() {
+            rc = bt.begin_read();
+            let _ = bt.snapshot_open(None);
+        }
+        if b_unlock {
+            bt.snapshot_unlock();
+        }
+        rc
+    }
+
+    /// `sqlite3_snapshot_recover(db, zDb)` (`main.c:5289-5317`, `SQLITE_ENABLE_SNAPSHOT`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_recover(&self, db_name: &str) -> Result<()> {
+        let mut session = self.shared.enter()?;
+        let inner = session.inner_mut();
+        let Some(i_db) = inner.db_set.find_db_id(db_name) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        if i_db == DatabaseId(1) {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        let Some(bt) = inner.db_set.slot_mut(i_db).and_then(|s| s.btree.as_mut()) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        if bt.transaction_state() != TransactionState::Open {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        }
+        bt.begin_read()?;
+        let rc = bt.snapshot_recover();
+        let _ = bt.commit();
+        rc
+    }
+
+    /// `sqlite3_snapshot_cmp(p1, p2)` (`wal.c:4696-4716`, trunk `e485cae`).
+    #[cfg(feature = "snapshot")]
+    #[inline]
+    pub fn snapshot_cmp(p1: &WalSnapshot, p2: &WalSnapshot) -> i32 {
+        WalSnapshot::cmp(p1, p2)
+    }
+
+    /// `sqlite3_unlock_notify(db, xNotify, pArg)` (`notify.c:148-193`, `SQLITE_ENABLE_UNLOCK_NOTIFY`).
+    #[cfg(feature = "unlock-notify")]
+    pub fn unlock_notify(&self, reg: Option<UnlockNotifyRegistration>) -> Result<()> {
+        let immediate = {
+            let _session = self.shared.enter()?;
+            match sqliters_types::unlock_notify::register(self.shared.conn_id, reg) {
+                Ok(imm) => imm,
+                Err(e) => {
+                    drop(_session);
+                    return Err(self.shared.c_errmsg(e));
+                }
+            }
+        };
+        if let Some(imm) = immediate {
+            (imm.notify_fn)(&[imm.arg]);
+        }
+        Ok(())
     }
 
     /// Monotonic counter incremented on every transaction/savepoint `ROLLBACK`.
@@ -10807,33 +11025,29 @@ impl Statement {
                 // prepares the statement on the new schema (`reprepare_in_open_tx`), and runs it
                 // again, at most SQLITE_MAX_SCHEMA_RETRY times (vdbeapi.c sqlite3_step)
                 if schema_retries < SQLITE_MAX_SCHEMA_RETRY {
-                    // sqlite3Step: the failed run halted first (sqlite3VdbeHalt ends the read
-                    // transaction of an autocommit statement), sqlite3Reprepare then prepares
-                    // outside of it and the retry begins a transaction of its own (vdbeapi.c
-                    // sqlite3Step, sqlite3_step)
-                    let retry_cursors = lease_cursors.clone();
-                    let retry_instances = read_instances.clone();
-                    // OP_Transaction: "sqlite3ResetOneSchema(db, pOp->p1)": a schema whose cookie
-                    // another connection changed is read again; the catalog is brought up to the
-                    // file while the transaction that found it is open
-                    let refreshed = self.refresh_open_tx_schemas_as_current(inner);
-                    let _ = inner.finish_activity(
-                        hid,
-                        ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
-                        shared,
-                    );
-                    let (lease_cursors, read_instances) = (retry_cursors, retry_instances);
-                    if let Err(e) = refreshed.map(|_| ()).and_then(|()| self.reprepare_in_open_tx(inner)) {
-                        // "rc = sqlite3Reprepare(v); if( rc!=SQLITE_OK ){": the error of the
-                        // compiler is the result of the step
-                        self.read_io_during_prepare = true;
-                        return MachineStart::Stepped(Err(self.finish_read_machine_error(inner, e, None)));
-                    }
-                    if self.c_machine.is_some() {
-                        inner.activity.start_with_instances(hid, self.c_is_reader, false, read_instances.clone(), Vec::new());
-                        return self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, None, schema_retries + 1);
-                    }
-                    return MachineStart::Fallback(lease_cursors, read_instances);
+                    // Enter all sharable btrees carefully (btmutex.c:90-136) before refreshing
+                    // schemas, repreparing, and retrying, because the initial step may have
+                    // entered only `prog.btree_mask` (vdbeaux.c:2125-2142).
+                    return inner.with_all_btrees(|inner| {
+                        let retry_cursors = lease_cursors.clone();
+                        let retry_instances = read_instances.clone();
+                        let refreshed = self.refresh_open_tx_schemas_as_current(inner);
+                        let _ = inner.finish_activity(
+                            hid,
+                            ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
+                            shared,
+                        );
+                        let (lease_cursors, read_instances) = (retry_cursors, retry_instances);
+                        if let Err(e) = refreshed.map(|_| ()).and_then(|()| self.reprepare_in_open_tx(inner)) {
+                            self.read_io_during_prepare = true;
+                            return MachineStart::Stepped(Err(self.finish_read_machine_error(inner, e, None)));
+                        }
+                        if self.c_machine.is_some() {
+                            inner.activity.start_with_instances(hid, self.c_is_reader, false, read_instances.clone(), Vec::new());
+                            return self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, None, schema_retries + 1);
+                        }
+                        MachineStart::Fallback(lease_cursors, read_instances)
+                    });
                 }
                 MachineStart::Fallback(lease_cursors, read_instances)
             }
@@ -11421,6 +11635,7 @@ impl Statement {
         if needs_schema && !c_prepare_failed && c_unloaded_bt
         {
             let _ = inner.ensure_schemas_loaded_for_prepare(false)?;
+            inner.db_set.publish_loaded_shared_schemas();
         }
 
         let VtabReadPrepare { machine: mut prepared_vtab } =
@@ -12541,9 +12756,16 @@ impl Statement {
             return Ok(());
         }
         let shared = Arc::clone(&self.shared);
-        let mask = if matches!(self.lifecycle, StatementLifecycle::Running(_)) { None } else { Some(0) };
+        let was_running = matches!(self.lifecycle, StatementLifecycle::Running(_));
+        let mask = if was_running { None } else { Some(0) };
         let mut session = shared.enter_with_btree_mask(mask)?;
-        self.reset_in_session(&shared, session.inner_mut())
+        let res = self.reset_in_session(&shared, session.inner_mut());
+        drop(session);
+        #[cfg(feature = "unlock-notify")]
+        if was_running && shared.mirror_autocommit.load(Ordering::Acquire) {
+            sqliters_types::unlock_notify::connection_unlocked(shared.conn_id);
+        }
+        res
     }
 
     fn reset_in_session(
@@ -12607,9 +12829,16 @@ impl Statement {
     /// no-op), and returning any prior execution or halt/cleanup error.
     pub fn finalize(mut self) -> Result<()> {
         let shared = Arc::clone(&self.shared);
-        let mask = if matches!(self.lifecycle, StatementLifecycle::Running(_)) { None } else { Some(0) };
+        let was_running = matches!(self.lifecycle, StatementLifecycle::Running(_));
+        let mask = if was_running { None } else { Some(0) };
         let mut session = shared.enter_with_btree_mask(mask)?;
-        self.finalize_in_session(&shared, session.inner_mut())
+        let res = self.finalize_in_session(&shared, session.inner_mut());
+        drop(session);
+        #[cfg(feature = "unlock-notify")]
+        if was_running && shared.mirror_autocommit.load(Ordering::Acquire) {
+            sqliters_types::unlock_notify::connection_unlocked(shared.conn_id);
+        }
+        res
     }
 
     pub(crate) fn finalize_in_session(
@@ -12989,6 +13218,12 @@ impl Statement {
     pub fn step(&mut self) -> Result<StepResult> {
         let res = self.step_inner();
         self.shared.mirror_error_offset.store(-1, Ordering::Relaxed);
+        #[cfg(feature = "unlock-notify")]
+        if !matches!(res, Ok(StepResult::Row(_)))
+            && self.shared.mirror_autocommit.load(Ordering::Acquire)
+        {
+            sqliters_types::unlock_notify::connection_unlocked(self.shared.conn_id);
+        }
         res.map_err(|e| self.shared.c_errmsg(e))
     }
 
@@ -17889,19 +18124,19 @@ mod c_parity_tests {
             ("PRAGMA analysis_limit='0X1f'", Some(31)),
             ("PRAGMA analysis_limit='12abc'", Some(31)),
             ("PRAGMA analysis_limit=0", Some(0)),
-            ("PRAGMA cell_size_check", Some(0)),
+            ("PRAGMA cell_size_check", Some(i64::from(cfg!(feature = "oversize-cell-check")))),
             ("PRAGMA cell_size_check=1", None),
             ("PRAGMA cell_size_check", Some(1)),
             ("PRAGMA cell_size_check=off", None),
-            ("PRAGMA cell_size_check", Some(0)),
+            ("PRAGMA cell_size_check", Some(i64::from(cfg!(feature = "oversize-cell-check")))),
             ("PRAGMA main.cell_size_check=yes", None),
             ("PRAGMA temp.cell_size_check", Some(1)),
             ("PRAGMA cell_size_check=foo", None),
-            ("PRAGMA cell_size_check", Some(0)),
+            ("PRAGMA cell_size_check", Some(i64::from(cfg!(feature = "oversize-cell-check")))),
             ("PRAGMA cell_size_check(true)", None),
             ("PRAGMA cell_size_check", Some(1)),
             ("PRAGMA cell_size_check=-1", None),
-            ("PRAGMA cell_size_check", Some(0)),
+            ("PRAGMA cell_size_check", Some(i64::from(cfg!(feature = "oversize-cell-check")))),
             ("PRAGMA mmap_size", None),
             ("PRAGMA mmap_size=1048576", None),
             ("PRAGMA main.mmap_size", None),

@@ -95,9 +95,9 @@ pub fn memory_highwater(reset: bool) -> i64 {
     status(STATUS_MEMORY_USED, reset).map_or(0, |(_, hi)| hi)
 }
 
-/// `sqlite3_soft_heap_limit64(n)` (`malloc.c`): the prior soft limit; a negative `n` only reads.
-/// (C then calls `sqlite3_release_memory(excess)`, a no-op without
-/// `SQLITE_ENABLE_MEMORY_MANAGEMENT`, as in the reference build.)
+/// `sqlite3_soft_heap_limit64(n)` (`malloc.c:546`): the prior soft limit; a negative `n` only
+/// reads. Under `SQLITE_ENABLE_MEMORY_MANAGEMENT`, calls `sqlite3_release_memory(excess)` when
+/// current usage exceeds the new positive soft limit.
 pub fn soft_heap_limit64(n: i64) -> i64 {
     let prior = SOFT_LIMIT.load(Ordering::Relaxed);
     if n < 0 {
@@ -106,8 +106,81 @@ pub fn soft_heap_limit64(n: i64) -> i64 {
     let hard = HARD_LIMIT.load(Ordering::Relaxed);
     let n = if hard > 0 && (n > hard || n == 0) { hard } else { n };
     SOFT_LIMIT.store(n, Ordering::Relaxed);
+    #[cfg(feature = "memory-management")]
+    if n > 0 {
+        let used = memory_used();
+        if used > n {
+            let excess = (used - n).min(i64::from(i32::MAX)) as i32;
+            let _ = release_memory(excess);
+        }
+    }
     NEARLY_FULL.store(n > 0 && n <= memory_used(), Ordering::Relaxed);
     prior
+}
+
+#[cfg(feature = "memory-management")]
+static RELEASE_MEMORY_HOOK: Mutex<Option<fn(i32) -> i32>> = Mutex::new(None);
+#[cfg(feature = "memory-management")]
+static GROUP_N_PURGEABLE: AtomicI64 = AtomicI64::new(0);
+#[cfg(feature = "memory-management")]
+static GROUP_N_MAX_PAGE: AtomicI64 = AtomicI64::new(0);
+
+/// Registers the page-cache memory releaser called by [`release_memory`]
+/// (`sqlite3PcacheReleaseMemory`, `pcache1.c:1285`).
+#[cfg(feature = "memory-management")]
+pub fn set_release_memory_hook(hook: fn(i32) -> i32) {
+    *RELEASE_MEMORY_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+}
+
+/// Adjusts global purgeable page count (`pGroup->nPurgeable`, `pcache1.c:276, 438, 470, 481`).
+#[cfg(feature = "memory-management")]
+#[inline]
+pub fn group_add_purgeable(delta: i64) {
+    GROUP_N_PURGEABLE.fetch_add(delta, Ordering::Relaxed);
+}
+
+/// Adjusts global purgeable `nMaxPage` sum (`pGroup->nMaxPage`, `pcache1.c:747`).
+#[cfg(feature = "memory-management")]
+#[inline]
+pub fn group_add_max_page(delta: i64) {
+    GROUP_N_MAX_PAGE.fetch_add(delta, Ordering::Relaxed);
+}
+
+/// `pGroup->nPurgeable + 1 >= pGroup->nMaxPage` (`pcache1.c:934`, trunk `4460306`).
+#[cfg(feature = "memory-management")]
+#[inline]
+pub fn group_over_max_page() -> bool {
+    let max_p = GROUP_N_MAX_PAGE.load(Ordering::Relaxed);
+    max_p > 0 && GROUP_N_PURGEABLE.load(Ordering::Relaxed) + 1 >= max_p
+}
+
+/// `sqlite3_release_memory(n)` (`malloc.c:110-124`): releases up to `n` bytes of clean unpinned
+/// page-cache memory when `SQLITE_ENABLE_MEMORY_MANAGEMENT` is enabled, or returns `0` otherwise.
+#[allow(unused_variables)]
+pub fn release_memory(n: i32) -> i32 {
+    #[cfg(not(feature = "memory-management"))]
+    {
+        0
+    }
+    #[cfg(feature = "memory-management")]
+    {
+        thread_local! {
+            static IN_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        IN_RELEASE.with(|in_rel| {
+            if in_rel.replace(true) {
+                return 0;
+            }
+            let hook = *RELEASE_MEMORY_HOOK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let freed = hook.map_or(0, |f| f(n));
+            in_rel.set(false);
+            freed
+        })
+    }
 }
 
 /// `sqlite3_hard_heap_limit64(n)` (`malloc.c`): the prior hard limit; a negative `n` only
@@ -376,6 +449,11 @@ pub fn charge(n: usize, kind: Kind) -> Result<MemGuard, NoMem> {
         let used = memory_used();
         if used >= soft - n as i64 {
             NEARLY_FULL.store(true, Ordering::Relaxed);
+            #[cfg(feature = "memory-management")]
+            {
+                let req = n.min(i32::MAX as usize) as i32;
+                let _ = release_memory(req);
+            }
             let hard = HARD_LIMIT.load(Ordering::Relaxed);
             if hard != 0 && memory_used() >= hard - n as i64 {
                 return Err(NoMem);
@@ -402,6 +480,14 @@ pub fn alloc_zeroed(len: usize, kind: Kind) -> Result<(Vec<u8>, MemGuard), NoMem
     let guard = charge(len, kind)?;
     let mut v: Vec<u8> = Vec::new();
     if v.try_reserve_exact(len).is_err() {
+        #[cfg(feature = "memory-management")]
+        if SOFT_LIMIT.load(Ordering::Relaxed) > 0 {
+            let _ = release_memory(len.min(i32::MAX as usize) as i32);
+            if v.try_reserve_exact(len).is_ok() {
+                v.resize(len, 0);
+                return Ok((v, guard));
+            }
+        }
         return Err(NoMem);
     }
     v.resize(len, 0);

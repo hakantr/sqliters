@@ -1596,3 +1596,81 @@ fn tuning_testctrl_and_compile_option() {
     assert!(test_control_tune(10, &mut orig));
     assert_eq!(tuning(16, 10), SQLITE_TUNING_DEFAULTS[10]);
 }
+
+#[cfg(feature = "oversize-cell-check")]
+#[test]
+fn oversize_cell_check_default_enabled() {
+    use sqliters_types::Value;
+    let conn = crate::Connection::open_in_memory().unwrap();
+    let opts: Vec<String> = conn
+        .query("PRAGMA compile_options", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|mut r| match r.values.pop() {
+            Some(Value::Text(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(opts.iter().any(|s| s == "ENABLE_OVERSIZE_CELL_CHECK"));
+    let row = conn.query("PRAGMA cell_size_check", &[]).unwrap();
+    assert_eq!(row.rows[0].values[0], Value::Integer(1));
+    // Verify ATTACH inherits cell_size_check=1 as well (`attach.rs:190`).
+    conn.execute("ATTACH ':memory:' AS aux").unwrap();
+    let row_aux = conn.query("PRAGMA aux.cell_size_check", &[]).unwrap();
+    assert_eq!(row_aux.rows[0].values[0], Value::Integer(1));
+}
+
+#[cfg(feature = "corrupt-pgno")]
+#[test]
+fn corrupt_pgno_logs_and_compile_option() {
+    use std::sync::{Arc, Mutex};
+    use sqliters_types::{ErrorCode, SqliteError, Value};
+    let conn = crate::Connection::open_in_memory().unwrap();
+    let opts: Vec<String> = conn
+        .query("PRAGMA compile_options", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|mut r| match r.values.pop() {
+            Some(Value::Text(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(opts.iter().any(|s| s == "ENABLE_CORRUPT_PGNO"));
+    let captured: Arc<Mutex<Vec<(i32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    sqliters_types::log::config_log(Some(Arc::new(move |code, msg| {
+        cap_clone.lock().unwrap().push((code, msg.to_owned()));
+    })));
+    let err = SqliteError::corrupt_pgno(42, "btree.rs");
+    sqliters_types::log::config_log(None);
+    assert_eq!(err.code, ErrorCode::Corrupt);
+    let logs = captured.lock().unwrap();
+    assert!(
+        logs.iter().any(|(c, m)| *c == ErrorCode::Corrupt as i32
+            && m == "database corruption page 42 of btree.rs"),
+        "expected corrupt-pgno log entry, got {logs:?}"
+    );
+}
+
+#[cfg(feature = "sorter-mmap")]
+#[test]
+fn sorter_mmap_default_and_compile_option() {
+    use sqliters_types::Value;
+    let conn = crate::Connection::open_in_memory().unwrap();
+    let opts: Vec<String> = conn
+        .query("PRAGMA compile_options", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|mut r| match r.values.pop() {
+            Some(Value::Text(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(opts.iter().any(|s| s == "ENABLE_SORTER_MMAP"));
+    // main.c:3514: SQLITE_ENABLE_SORTER_MMAP sets nMaxSorterMmap = 0x7FFFFFFF on new connections.
+    let session = conn.shared.enter().unwrap();
+    assert_eq!(session.inner().db_set.sorter_mmap_limit(), 0x7fff_ffff);
+}

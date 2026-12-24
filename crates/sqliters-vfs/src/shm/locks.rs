@@ -1557,3 +1557,56 @@ impl Drop for OwnedWriterTxnGuard {
         }
     }
 }
+
+/// RAII guard holding `EXCLUSIVE WAL_CKPT_LOCK` during `sqlite3WalSnapshotRecover` (`wal.c:3448`)
+/// without disturbing the caller's active `WAL_READ_LOCK`.
+#[cfg(feature = "snapshot")]
+pub struct SnapshotRecoverGuard<'a> {
+    shm: &'a WalShm,
+    active: bool,
+}
+
+#[cfg(feature = "snapshot")]
+impl<'a> SnapshotRecoverGuard<'a> {
+    pub(crate) fn new(shm: &'a WalShm) -> Self {
+        Self { shm, active: true }
+    }
+
+    /// Reads an owned snapshot of `WalCkptInfo`.
+    pub fn read_ckpt_info(&self) -> Result<WalCkptInfoSnapshot> {
+        self.shm.read_ckpt_info_internal()
+    }
+
+    /// Reads the page number stored in the WAL-index for 1-based `frame_no` (`walHashGet`).
+    pub fn read_frame_pgno(&self, frame_no: u32) -> Result<u32> {
+        self.shm.read_frame_pgno_internal(frame_no)
+    }
+
+    /// Updates `WalCkptInfo.nBackfillAttempted` (`@128..132`) (`wal.c:3422`).
+    pub fn set_backfill_attempted(&mut self, frame: u32) -> Result<()> {
+        self.shm.write_backfill_attempted_internal(frame)
+    }
+
+    /// Releases `EXCLUSIVE WAL_CKPT_LOCK` (`wal.c:3468`).
+    pub fn release(mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        self.shm.unlock_single_exclusive_internal(WAL_CKPT_LOCK)
+    }
+}
+
+#[cfg(feature = "snapshot")]
+impl Drop for SnapshotRecoverGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            if let Err(err) = self.shm.unlock_single_exclusive_internal(WAL_CKPT_LOCK) {
+                self.shm.poison_connection(format!(
+                    "failed to unlock WAL_CKPT_LOCK after snapshot recover: {err}"
+                ));
+            }
+        }
+    }
+}

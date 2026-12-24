@@ -52,6 +52,7 @@ impl ParsedOpenTarget {
     ) -> Result<Btree> {
         options.immutable = self.immutable;
         options.readonly_shm = self.readonly_shm;
+        options.enable_8_3_names = self.enable_8_3_names;
         sqliters_vfs::set_open_uri_params(self.uri_params.clone());
         let opened = match sharing {
             Some(already) => Btree::open_with_options_sharing(vfs, path, flags, options, already),
@@ -194,6 +195,29 @@ pub(crate) fn parse_sqlite_uri(
 
     let rest = &z_file[5..];
     let before_frag = rest.split('#').next().unwrap_or("");
+    #[cfg(feature = "uri-00-error")]
+    {
+        // main.c:3241-3270 (`SQLITE_ENABLE_URI_00_ERROR`): reject "%00" anywhere in the URI
+        // path or query (before '#') with SQLITE_ERROR ("unexpected %00 in uri").
+        let b = before_frag.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%'
+                && i + 2 < b.len()
+                && let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2]))
+            {
+                if ((hi << 4) | lo) == 0 {
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        "unexpected %00 in uri",
+                    ));
+                }
+                i += 3;
+                continue;
+            }
+            i += 1;
+        }
+    }
     let (raw_path_part, query_opt) = match before_frag.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (before_frag, None),

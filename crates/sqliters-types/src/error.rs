@@ -350,6 +350,22 @@ impl SqliteError {
         Self::new_owned(ErrorCode::Corrupt, ErrorCode::Corrupt.as_str().to_owned())
     }
 
+    /// `SQLITE_CORRUPT_PGNO(pgno)` (`main.c:4075`, `sqliteInt.h:4863`):
+    /// under `SQLITE_ENABLE_CORRUPT_PGNO` (or `SQLITE_DEBUG`), logs
+    /// `"database corruption page <pgno> of <why>"` via `sqlite3_log` before returning
+    /// `SQLITE_CORRUPT`.
+    #[cold]
+    #[inline(never)]
+    pub fn corrupt_pgno(pgno: u32, why: impl Into<String>) -> Self {
+        let why_str = why.into();
+        if cfg!(feature = "corrupt-pgno") || crate::compile_options::debug_enabled() {
+            crate::log::log(ErrorCode::Corrupt as i32, || {
+                format!("database corruption page {pgno} of {why_str}")
+            });
+        }
+        Self::new_owned(ErrorCode::Corrupt, ErrorCode::Corrupt.as_str().to_owned())
+    }
+
     #[cold]
     #[inline(never)]
     pub fn constraint(extended_code: i32, message: impl Into<String>) -> Self {

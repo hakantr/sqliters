@@ -2763,6 +2763,9 @@ struct OsFile {
     pending_dir_sync: AtomicBool,
     /// `!(ctrlFlags & UNIXFILE_NOLOCK)`: only a main database (`verifyDbFile()` runs for it).
     verify_db_file: bool,
+    /// `8_3_names=1` URI flag (`SQLITE_ENABLE_8_3_NAMES`, `os_unix.c:4544` -> `sqlite3FileSuffix3`).
+    #[cfg(feature = "8-3-names")]
+    enable_8_3_names: bool,
     #[cfg(windows)]
     mmap_size_max: AtomicI64,
     #[cfg(unix)]
@@ -3893,6 +3896,14 @@ impl VfsFile for OsFile {
 
         let mut shm_os = db_path.as_os_str().to_os_string();
         shm_os.push("-shm");
+        #[cfg(feature = "8-3-names")]
+        if self.enable_8_3_names
+            && let Some(s) = shm_os.to_str()
+        {
+            let mut shortened = s.to_owned();
+            apply_8_3_suffix_vfs(&mut shortened);
+            shm_os = std::ffi::OsString::from(shortened);
+        }
         let shm_path = PathBuf::from(shm_os);
         let conn_id = NEXT_CONNECTION_ID.fetch_add(1, AtomicOrdering::Relaxed);
 
@@ -4583,6 +4594,27 @@ pub fn uri_boolean(params: &[(String, String)], key: &str, default: bool) -> boo
     }
 }
 
+/// `sqlite3FileSuffix3` (`util.c:2047`, `SQLITE_ENABLE_8_3_NAMES`): shortens an extension longer
+/// than 3 characters to its last 3 ASCII bytes (e.g. `test.db-shm` -> `test.shm`).
+#[cfg(feature = "8-3-names")]
+fn apply_8_3_suffix_vfs(target: &mut String) {
+    let bytes = target.as_bytes();
+    let sz = bytes.len();
+    if sz == 0 {
+        return;
+    }
+    let mut i = sz - 1;
+    while i > 0 && bytes[i] != b'/' && bytes[i] != b'\\' && bytes[i] != b'.' {
+        i -= 1;
+    }
+    if bytes[i] == b'.' && sz > i + 4 && target.is_char_boundary(sz - 3) {
+        let tail = [bytes[sz - 3], bytes[sz - 2], bytes[sz - 1]];
+        if let Ok(tail_str) = std::str::from_utf8(&tail) {
+            target.replace_range((i + 1)..sz, tail_str);
+        }
+    }
+}
+
 /// See [`set_open_uri_params`].
 #[must_use]
 pub fn open_uri_params() -> Vec<(String, String)> {
@@ -5011,6 +5043,9 @@ impl Vfs for OsVfs {
             psow: AtomicBool::new(!flags.contains(OpenFlags::MAIN_DB) || uri_boolean(&open_uri_params(), "psow", true)),
             pending_dir_sync: AtomicBool::new(pending_dir_sync),
             verify_db_file: flags.contains(OpenFlags::MAIN_DB),
+            #[cfg(feature = "8-3-names")]
+            enable_8_3_names: flags.contains(OpenFlags::MAIN_DB)
+                && uri_boolean(&open_uri_params(), "8_3_names", false),
             #[cfg(windows)]
             mmap_size_max: AtomicI64::new(0),
             #[cfg(unix)]

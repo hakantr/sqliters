@@ -346,6 +346,24 @@ pub(crate) struct PageCache {
     alt_rand: u32,
     /// Pages read without a reference (see [`Shadow`]).
     pub(crate) shadow: Shadow,
+    #[cfg(feature = "memory-management")]
+    group_max_added: i64,
+    #[cfg(feature = "memory-management")]
+    group_purgeable_added: i64,
+}
+
+#[cfg(feature = "memory-management")]
+impl Drop for PageCache {
+    fn drop(&mut self) {
+        if self.group_purgeable_added != 0 {
+            sqliters_types::membudget::group_add_purgeable(-self.group_purgeable_added);
+            self.group_purgeable_added = 0;
+        }
+        if self.group_max_added != 0 {
+            sqliters_types::membudget::group_add_max_page(-self.group_max_added);
+            self.group_max_added = 0;
+        }
+    }
 }
 
 /// Process-global configuration of the alternative test page cache (`test_pcache.c`,
@@ -431,6 +449,10 @@ impl PageCache {
             alt_high_stress: alt.high_stress,
             alt_rand: alt.prng_seed,
             shadow: Shadow::new(),
+            #[cfg(feature = "memory-management")]
+            group_max_added: 0,
+            #[cfg(feature = "memory-management")]
+            group_purgeable_added: 0,
         };
         let n = c.number_of_cache_pages();
         c.pcache1_cachesize(n);
@@ -611,6 +633,11 @@ impl PageCache {
         let pgno = self.entries[slot as usize].pgno;
         self.hash_clear(pgno);
         self.n_page -= 1;
+        #[cfg(feature = "memory-management")]
+        if self.b_purgeable {
+            self.group_purgeable_added -= 1;
+            sqliters_types::membudget::group_add_purgeable(-1);
+        }
         let e = &mut self.entries[slot as usize];
         e.occupied = false;
         e.flags = 0;
@@ -654,6 +681,14 @@ impl PageCache {
             // `pGroup->mxPinned = pGroup->nMaxPage + 10 - pGroup->nMinPage`
             self.mx_pinned = n.wrapping_add(10).wrapping_sub(self.n_min);
             self.n_max = n;
+            #[cfg(feature = "memory-management")]
+            {
+                let delta = i64::from(n) - self.group_max_added;
+                if delta != 0 {
+                    sqliters_types::membudget::group_add_max_page(delta);
+                    self.group_max_added = i64::from(n);
+                }
+            }
             self.shadow.set_cap(n as usize);
             self.n90pct = (u64::from(n) * 9 / 10) as u32;
             pctr!(
@@ -674,6 +709,26 @@ impl PageCache {
         if self.b_purgeable {
             self.pcache1_enforce_max_page(0);
         }
+    }
+
+    /// `sqlite3PcacheReleaseMemory(nReq)` (`pcache1.c:1285-1305`, `SQLITE_ENABLE_MEMORY_MANAGEMENT`):
+    /// evicts unpinned clean LRU pages up to `n_req` bytes (or all if `n_req < 0`), returning
+    /// the actual number of bytes freed.
+    #[cfg(feature = "memory-management")]
+    pub(crate) fn release_memory(&mut self, n_req: i32) -> i32 {
+        if !self.b_purgeable {
+            return 0;
+        }
+        let mut n_free: i32 = 0;
+        while (n_req < 0 || n_free < n_req) && self.lru_tail != NIL {
+            let id = self.lru_tail;
+            let slot = self.idents[id as usize].slot;
+            let freed = self.entries[slot as usize].guard.tracked_bytes() as i32;
+            self.pcache1_pin_page(id);
+            self.pcache1_remove_from_hash_free(slot);
+            n_free = n_free.saturating_add(freed);
+        }
+        n_free
     }
 
     /// FNV-1a over the LRU list from the most recently unpinned page to the victim (trace).
@@ -739,7 +794,13 @@ impl PageCache {
             let n_free = TESTPCACHE_NPAGE.saturating_sub(self.n_page);
             !(n_free > TESTPCACHE_RESERVE || (create_flag == 2 && n_free > 0))
         } else {
-            self.n_page + 1 >= self.n_max || pressure
+            // pcache1.c:930-940 (trunk 4460306): under SQLITE_ENABLE_MEMORY_MANAGEMENT, also
+            // recycle when pGroup->nPurgeable + 1 >= pGroup->nMaxPage.
+            #[cfg(feature = "memory-management")]
+            let group_full = self.b_purgeable && sqliters_types::membudget::group_over_max_page();
+            #[cfg(not(feature = "memory-management"))]
+            let group_full = false;
+            self.n_page + 1 >= self.n_max || group_full || pressure
         };
         if self.b_purgeable && self.lru_tail != NIL && should_recycle {
             let id = self.lru_tail;
@@ -765,6 +826,11 @@ impl PageCache {
             let old = self.entries[slot as usize].pgno;
             self.hash_clear(old);
             self.n_page -= 1;
+            #[cfg(feature = "memory-management")]
+            if self.b_purgeable {
+                self.group_purgeable_added -= 1;
+                sqliters_types::membudget::group_add_purgeable(-1);
+            }
             self.pcache1_pin_page(id);
         } else {
             // Step 5: "attempt to allocate a new one".
@@ -811,6 +877,11 @@ impl PageCache {
             };
         }
         self.n_page += 1;
+        #[cfg(feature = "memory-management")]
+        if self.b_purgeable {
+            self.group_purgeable_added += 1;
+            sqliters_types::membudget::group_add_purgeable(1);
+        }
         let e = &mut self.entries[slot as usize];
         if let Some((buf, guard)) = fresh {
             e.data = buf;
@@ -1444,6 +1515,11 @@ impl PageCache {
         self.e_create = 2;
         self.n_dirty = 0;
         self.n_page = 0;
+        #[cfg(feature = "memory-management")]
+        if self.group_purgeable_added != 0 {
+            sqliters_types::membudget::group_add_purgeable(-self.group_purgeable_added);
+            self.group_purgeable_added = 0;
+        }
         self.n_recyclable = 0;
         self.lru_head = NIL;
         self.lru_tail = NIL;

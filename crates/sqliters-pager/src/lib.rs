@@ -36,6 +36,8 @@ pub use wal::{
     WalExclusiveMode, WalFileHeader, WalFrameInput, wal_decode_frame, wal_encode_frame_header,
     wal_frame_offset,
 };
+#[cfg(feature = "snapshot")]
+pub use wal::WalSnapshot;
 
 /// Magic 8-byte string at the start of an SQLite rollback journal (`aJournalMagic` in `pager.c`).
 pub const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
@@ -201,6 +203,8 @@ pub struct PagerOpenOptions {
     pub default_wal_synchronous: u8,
     /// Retains `<db>-wal` and `<db>-shm` on last-connection close (`SQLITE_FCNTL_PERSIST_WAL`).
     pub persist_wal: bool,
+    /// Enables 8.3 sidecar filename shortening (`8_3_names=1` URI parameter, `SQLITE_ENABLE_8_3_NAMES`).
+    pub enable_8_3_names: bool,
 }
 
 impl Default for PagerOpenOptions {
@@ -214,6 +218,7 @@ impl Default for PagerOpenOptions {
             readonly_shm: false,
             default_wal_synchronous: 2,
             persist_wal: false,
+            enable_8_3_names: false,
         }
     }
 }
@@ -683,9 +688,22 @@ impl Pager {
                 if canonical.as_os_str().len() + 8 > vfs.max_pathname() {
                     return Err(SqliteError::new(ErrorCode::CantOpen, ErrorCode::CantOpen.as_str()));
                 }
-                let jpath = derive_sidecar_path(&canonical, "-journal");
-                let wpath = derive_sidecar_path(&canonical, "-wal");
-                let spath = derive_sidecar_path(&canonical, "-shm");
+                let mut jpath = derive_sidecar_path(&canonical, "-journal");
+                let mut wpath = derive_sidecar_path(&canonical, "-wal");
+                let mut spath = derive_sidecar_path(&canonical, "-shm");
+                if super_journal::ENABLE_8_3_NAMES && options.enable_8_3_names {
+                    // pager.c:5033, 5047 (`sqlite3FileSuffix3`): shorten journal/wal/shm extensions.
+                    let shorten = |p: &mut PathBuf| {
+                        if let Some(s) = p.to_str() {
+                            let mut owned = s.to_owned();
+                            apply_8_3_suffix(&mut owned);
+                            *p = PathBuf::from(owned);
+                        }
+                    };
+                    shorten(&mut jpath);
+                    shorten(&mut wpath);
+                    shorten(&mut spath);
+                }
 
                 let open_target = if flags.contains(OpenFlags::NOFOLLOW) {
                     raw_path
@@ -1210,6 +1228,51 @@ impl Pager {
         })
     }
 
+    /// `sqlite3PagerSnapshotGet` (`pager.c:7884-7890`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_get(&self) -> Result<WalSnapshot> {
+        let Some(ref wal) = self.wal else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        wal.snapshot_get()
+    }
+
+    /// `sqlite3PagerSnapshotOpen` (`pager.c:7897-7908`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_open(&mut self, snapshot: Option<WalSnapshot>) -> Result<()> {
+        let Some(ref mut wal) = self.wal else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        wal.snapshot_open(snapshot);
+        Ok(())
+    }
+
+    /// `sqlite3PagerSnapshotRecover` (`pager.c:7914-7922`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_recover(&mut self) -> Result<()> {
+        let (Some(wal), Some(db_file)) = (self.wal.as_mut(), self.file.as_deref()) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        wal.snapshot_recover(db_file)
+    }
+
+    /// `sqlite3PagerSnapshotCheck` (`pager.c:7935-7943`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_check(&mut self, snapshot: &WalSnapshot) -> Result<()> {
+        let (Some(wal), Some(db_file)) = (self.wal.as_mut(), self.file.as_deref()) else {
+            return Err(SqliteError::new(ErrorCode::Error, ErrorCode::Error.as_str()));
+        };
+        wal.snapshot_check(db_file, snapshot)
+    }
+
+    /// `sqlite3PagerSnapshotUnlock` (`pager.c:7949-7952`).
+    #[cfg(feature = "snapshot")]
+    pub fn snapshot_unlock(&mut self) {
+        if let Some(ref mut wal) = self.wal {
+            wal.snapshot_unlock();
+        }
+    }
+
     /// Attaches a leaf [`BackupTracker`] to receive dirty-page and restart notifications.
     pub fn attach_backup_tracker(&mut self, tracker: Arc<Mutex<BackupTracker>>) {
         if !self
@@ -1687,6 +1750,13 @@ impl Pager {
         self.release_transient();
         pcache::pctr!(self.cache, "TR|pc|shrink|c={}", self.cache.tr_id);
         self.cache.shrink();
+    }
+
+    /// `sqlite3PcacheReleaseMemory(n_req)` (`pcache1.c:1285`, `SQLITE_ENABLE_MEMORY_MANAGEMENT`).
+    #[cfg(feature = "memory-management")]
+    pub fn release_memory(&mut self, n_req: i32) -> i32 {
+        self.release_transient();
+        self.cache.release_memory(n_req)
     }
 
     /// `Pager.aStat[]` for `sqlite3_db_status`: `[CACHE_HIT, CACHE_MISS, CACHE_WRITE,
