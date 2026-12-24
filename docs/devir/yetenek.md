@@ -1449,3 +1449,38 @@ Koordinatör Tur 25 yönergesindeki `F5.4` kapsamındaki 4 bağımsız SQLite ar
 - **Clippy:** 4 yeni ikilinin tamamında (`cargo clippy --no-deps -- -D warnings`) ve `vfs`/`types`/`tcltest` içinde değiştirilen tüm satırlarda **0 uyarı**.
 - **Varsayılan `tclsuite` doğrulaması:** `memsubsys1` **23/23**, `ctime` **90/90**, `sqldiff1` **22/22**, `ext/session/sessiondiff` **3/3**, `rsync1..6` **253/253** — **10/10 dosya %100 PASS**.
 - **Süreç & çalışma ağacı:** `ps` ile sahipsiz `sqlite3_rsync`/`tclsuite`/`testfixture` süreci **0**; yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli.
+
+
+---
+
+# Tur 35 (Koordinatör Tur 26 — `F2.20` C Trunk `9c488afe` Hizalaması + `F4.6` `ext/rbu` Resumable Bulk Update Portu, 2026-12-24)
+
+Koordinatör Tur 26 yönergesindeki **Görev 26A** (`F2.20` C trunk `9c488afe` hizalaması: `SQLITE_SOURCE_ID` / `FTS5_SOURCE_ID`, `SQLITE_LIMIT_CTES` üst sınırı `1_000_000` / varsayılan `50_000`, `fp_decode` `9c488af`) ve **Görev 26B** (`F4.6` `ext/rbu`: `sqlite3rbu.c` + `rbu_vfs` + `test_rbu.c` + bağımsız `rbu` CLI ikilisi; `#![forbid(unsafe_code)]`, sıfır harici crate, varsayılan kapalı `rbu`/`rbu-code` feature ayrımı, 0 `compile_options` sızıntısı) tamamlanıp 4 mantıksal commit hâlinde doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `159b7da9..ac2597a5`, baz `main` = `89f82f39`):**
+
+1. `159b7da9` — **Görev 26A (`F2.20` C trunk `9c488afe` hizalaması):**
+   - `SQLITE_SOURCE_ID` ve `FTS5_SOURCE_ID` (`2026-12-23 20:54:27 20e58403bd6cdde06ce1c538feb725d3b67469f66c4e2d7beb2f2b6eeb60fa47`), `SQLITE_LIMIT_CTES` sert sınırı `1_000_000` (varsayılan `50_000`), Tcl değişkenleri `SQLITE_DEFAULT_CTES=50000` / `SQLITE_MAX_CTES=1000000` ve `fp_decode` (`9c488af`) güncellendi.
+   - **Doğrulama:** `fp::tests` **2/2**, `with2.test` **78/78**, `fpconv1.test` **10/10**, `nan.test` **47/47**, `printf.test` **1436/1436**, `printf2.test` **50/50**, `fptest01.sql` **18/18 (0 hata)**, `--features sandbox-function` `sandbox1.sql` **13/13 (0 hata)**.
+2. `780affac` — **Görev 26B-1 (`rbu-code`/`rbu` feature ayrımı, çekirdek pager/codegen C eşlik düzeltmeleri ve RBU VFS katmanı):**
+   - `crates/sqliters-types/{Cargo.toml,src/{error.rs,compile_options.rs,lib.rs}}`: varsayılan kapalı `rbu-code`/`rbu` feature'ları, `SQLITE_NOTICE_RBU`, `set_rbu_option`/`rbu_enabled` ve `"ENABLE_RBU"` (`mkctimec.tcl:170`).
+   - `crates/sqliters-vfs/src/rbu_vfs.rs` (yeni, ~1500 satır, `#![forbid(unsafe_code)]`) + `lib.rs`/`shm/mod.rs`/sarmalayıcı VFS'ler: `sqlite3rbu.c:4650-5576` tam portu (`RbuVfs`, `RbuFile`, `RbuShmBackend` yığın tabanlı 32 KiB OAL SHM + `RBU_STAGE_CAPTURE` kilit yakalama + atomik aralık kilidi, `rbu_memory=1` adsız geçici dosya ve sayfa-1 sentezi, `rbu_exclusive_checkpoint` kilit tutma, `temp_size`/`temp_size_limit`, `SQLITE_FCNTL_RBU`/`RBUCNT`/`ZIPVFS`, `membudget::charge` R+ muhasebesi).
+   - RBU'nun ortaya çıkardığı 3 çekirdek C eşlik düzeltmesi: `crates/sqliters-codegen/src/build_tab.rs:1132` (`if !imposter { x.uniq_not_null = true; }`, `build.c:2585`), `crates/sqliters-pager/src/lib.rs:6522` (`pagerWalFrames` içinde sayfa-1 `(1,1)` sürüm baytlarının korunması) ve `crates/sqliters-pager/src/wal.rs:3448` (`Wal::close_inner` içinde koşulsuz `db_file.lock(Exclusive)`, `wal.c:2580`).
+3. `766b2411` — **Görev 26B-2 (Çekirdek `Sqlite3Rbu` motoru — `crates/sqliters-core/src/rbu/`):**
+   - `delta.rs` (Fossil delta uygulayıcı `rbu_fossil_delta`, `rbu_target_name`, SQL kaçış yardımcıları), `iter.rs` (`RbuObjIter`, `rbu_imp_*`/`rbu_imposter2` imposter tabloları, geçici tetikleyiciler ve `rbu_tmp_*`, 16'lık UPDATE LRU önbelleği, kısmi/ifade indeksleri, `WITHOUT ROWID`, sanal tablolar, `STRICT` `ANY`, vacuum yeniden başlatma koşulları), `mod.rs` (`Sqlite3Rbu` tam API: `open`/`open_in_dir`/`vacuum`/`vacuum_in_dir`/`step`/`savestate`/`close`/`db`/`state`/`progress`/`bp_progress`/`temp_size`/`temp_size_limit`/`set_rename_handler`/VFS yönetimi, `rbu_state` kalıcılığı, `rbu_count`, OAL→WAL taşıma ve artımlı checkpoint, hedef şema oluşturma ve şema çerezi artırımı).
+4. `ac2597a5` — **Görev 26B-3 (RBU Tcl test komutları + bağımsız `rbu` CLI ikilisi):**
+   - `crates/sqliters-tcltest/src/rbu_cmds.rs` (`#[cfg(feature = "rbu")]`): `sqlite/ext/rbu/test_rbu.c` tam portu (`sqlite3rbu`, `sqlite3rbu_vacuum`, `sqlite3rbu_create_vfs`, `sqlite3rbu_destroy_vfs`, `sqlite3rbu_internal_test` ve tüm alt komutlar) + `harness.rs`/`crash.rs`/`interp.rs` (`file_control_zipvfs`, `crashsql` RBU kancaları ve çalışma dizini, çok argümanlı `eval`'de `Tcl_ConcatObj` boşluk kırpması).
+   - `crates/sqliters-cli/src/bin/rbu.rs` (`[[bin]] name = "rbu"`, `rbu-code` ile): `sqlite/ext/rbu/rbu.c` tam portu; varsayılan `sqliters` CLI'de `"ENABLE_RBU"` sızıntısı yok.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Tam `sqlite/ext/rbu/*.test` süiti (`--features rbu` `tclsuite` + `testfixture`):** **43/43 etkin dosya %100 PASS (38.358 alt test, 0 hata, 0 betik hatası)** + 2 beklenen atlama (`rbucollate` ICU, `rbupass` demovfs — C ile aynı):
+  - **Normal 37 dosya (5.571 alt test):** `rbu1` (2430), `rbu3` (24), `rbu5` (18), `rbu6` (88), `rbu7` (11), `rbu8` (10), `rbu9` (18), `rbu10` (19), `rbu11` (28), `rbu12` (90), `rbu13` (5), `rbu14` (20), `rbuA` (5), `rbuB` (4), `rbuC` (29), `rbubusy` (7), `rbucorrupt` (11), `rbudiff` (38), `rbudor` (5), `rbuexlock` (63), `rbuexpr` (9), `rbufts` (11), `rbugen` (14), `rbumisc` (70), `rbumulti` (48), `rbupartial` (48), `rbuprogress` (101), `rburename` (4), `rburesume` (1675), `rbusave` (62), `rbusplit` (6), `rbustrict` (18), `rbutemplimit` (14), `rbuvacuum` (328), `rbuvacuum2` (216), `rbuvacuum3` (4), `rbuvacuum4` (20).
+  - **Çökme & faultsim 6 dosya (32.787 alt test):** `rbucrash` (371), `rbucrash2` (1781), `rbufault` (26431), `rbufault2` (305), `rbufault3` (2339), `rbufault4` (1560).
+- **Varsayılan derleme, Clippy & regresyon doğrulaması:**
+  - `cargo build -j 4 -p sqliters-cli -p sqliters-tcltest --bins`: **0 hata, 0 uyarı** (`sqliters`, `rbu`, `dbhash`, `sqldiff`, `sqlite3_analyzer`, `sqlite3_rsync`, `tclsuite`, `testfixture`).
+  - `cargo clippy --no-deps`: tüm yeni RBU dosyalarında (`rbu_vfs.rs`, `src/rbu/*.rs`, `rbu_cmds.rs`, `bin/rbu.rs`) **0 uyarı** (`sqliters-cli --bin rbu -- -D warnings` temiz).
+  - `diff -u` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters` `PRAGMA compile_options`): **0 fark (0 sızıntı)**. (Not: `sqlite_source_id()` birebir eşit; mevcut `target/sqlite-ref/sqlite3_ext` artımlı derlendiği için `fts5_source_id()`'de eski `d277650` tarihini taşıyor, temiz `9c488afe` derlemesinde `SQLITE_SOURCE_ID` ile eşleşir.)
+  - Varsayılan `tclsuite`: `with2` **78/78**, `memsubsys1` **23/23**, `ctime` **90/90**, `imposter1` **11/11**, `wal2` **265/265** — **5/5 dosya %100 PASS**.
+  - CLI & birim testler: `fptest01.sql` **18/18 (0 hata)**, bağımsız `target/debug/rbu` (güncelleme + `-vacuum` + `integrity_check: ok`) **PASS**, `sqliters-pager --lib` **38/38 PASS**, `sqliters-types --lib` **18/18 PASS**.
+- **Süreç & çalışma ağacı:** `ps` ile bu worktree'ye ait sahipsiz süreç **0**; yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli.
