@@ -1612,6 +1612,79 @@ pub fn sqlite3_columns_from_expr_list(p: &mut Parse, e_list: ExprListId) -> Vec<
 ///   SELECT (SELECT col FROM tbl);
 ///   SELECT abc FROM (SELECT col AS abc FROM tbl);
 ///
+/// `columnTypeImpl(pNC, pExpr, ...)` (`sqlite/src/select.c:2058-2206`): return
+/// `(decltype, orig_db, orig_table, orig_col)` for `e`.
+#[cfg(feature = "column-metadata")]
+fn column_type_meta(
+    p: &Parse,
+    nc: &[SrcListId],
+    e: ExprId,
+) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let x = p.e(e);
+    match x.op {
+        TK_COLUMN => {
+            let i_col = x.i_column as i32;
+            let mut k = 0;
+            let mut found: Option<(TableId, Option<SelectId>, usize)> = None;
+            while k < nc.len() && found.is_none() {
+                let tl = p.src(nc[k]);
+                if let Some(it) = tl.a.iter().find(|it| it.i_cursor == x.i_table) {
+                    let s = if it.is_subquery { it.p_subq.as_ref().map(|q| q.p_select) } else { None };
+                    found = Some((it.p_s_tab, s, k));
+                } else {
+                    k += 1;
+                }
+            }
+            let Some((tab, sub, k)) = found else {
+                return (None, None, None, None);
+            };
+            if tab.is_null() {
+                return (None, None, None, None);
+            }
+            if let Some(s) = sub {
+                if i_col >= 0 && i_col < p.l(p.s(s).p_e_list).n_expr() {
+                    let sub_e = p.l(p.s(s).p_e_list).a[i_col as usize].p_expr;
+                    let mut chain = vec![p.s(s).p_src];
+                    chain.extend_from_slice(&nc[k..]);
+                    return column_type_meta(p, &chain, sub_e);
+                }
+                (None, None, None, None)
+            } else {
+                // select.c:2147-2167: real table, virtual table, or CTE table
+                let t = p.tab(tab);
+                let mut col_idx = i_col;
+                if col_idx < 0 {
+                    col_idx = i32::from(t.i_p_key);
+                }
+                let (z_type, z_orig_col) = if col_idx < 0 {
+                    (Some("INTEGER".to_owned()), Some("rowid".to_owned()))
+                } else {
+                    let c = &t.a_col[col_idx as usize];
+                    (
+                        crate::schema::sqlite3_column_type(c, None).map(str::to_owned),
+                        Some(c.z_cn_name.clone()),
+                    )
+                };
+                let z_orig_tab = Some(t.z_name.clone());
+                let z_orig_db = if t.i_db >= 0 {
+                    p.db.a_db.get(t.i_db as usize).map(|d| d.z_db_s_name.clone())
+                } else {
+                    None
+                };
+                (z_type, z_orig_db, z_orig_tab, z_orig_col)
+            }
+        }
+        TK_SELECT => {
+            let s = x.x_select();
+            let sub_e = p.l(p.s(s).p_e_list).a[0].p_expr;
+            let mut chain = vec![p.s(s).p_src];
+            chain.extend_from_slice(nc);
+            column_type_meta(p, &chain, sub_e)
+        }
+        _ => (None, None, None, None),
+    }
+}
+
 /// The declaration type for any expression other than a column is NULL.
 ///
 /// `nc` is the chain of FROM clauses (C's NameContext list `pNC`, innermost first).
@@ -1996,6 +2069,16 @@ pub fn sqlite3_generate_column_names(p: &mut Parse, select: SelectId) {
         p.v.set_col_name(i as i32, sqliters_vdbe::vdbeaux::COLNAME_NAME, Some(name.as_str()));
     }
     // generateColumnTypes(pParse, pTabList, pEList)
+    #[cfg(feature = "column-metadata")]
+    for i in 0..n as usize {
+        let e = p.l(e_list).a[i].p_expr;
+        let (z_type, z_orig_db, z_orig_tab, z_orig_col) = column_type_meta(p, &[tab_list], e);
+        p.v.set_col_name(i as i32, sqliters_vdbe::vdbeaux::COLNAME_DATABASE, z_orig_db.as_deref());
+        p.v.set_col_name(i as i32, sqliters_vdbe::vdbeaux::COLNAME_TABLE, z_orig_tab.as_deref());
+        p.v.set_col_name(i as i32, sqliters_vdbe::vdbeaux::COLNAME_COLUMN, z_orig_col.as_deref());
+        p.v.set_col_name(i as i32, sqliters_vdbe::vdbeaux::COLNAME_DECLTYPE, z_type.as_deref());
+    }
+    #[cfg(not(feature = "column-metadata"))]
     for i in 0..n as usize {
         let e = p.l(e_list).a[i].p_expr;
         let z_type = column_type(p, &[tab_list], e);
@@ -2479,6 +2562,7 @@ fn select_inner_loop(
             // SRT_Table and a non-zero iSDParm2 parameter means that this is an "UPDATE ...
             // FROM" on a virtual table or view. In this case set the p5 parameter of the
             // OP_MakeRecord to OPFLAG_NOCHNG_MAGIC.
+            #[cfg(not(feature = "null-trim"))]
             if sqliters_types::debug_enabled() && e_dest == SRT_Table && dest.i_sd_parm2 != 0 {
                 p.v.change_p5(OPFLAG_NOCHNG_MAGIC as u16);
             }

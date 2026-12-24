@@ -1048,6 +1048,7 @@ fn update_virtual_table(
             // update.c:1352 (`SQLITE_DEBUG && !SQLITE_ENABLE_NULL_TRIM`): signal an assert()
             // within OP_MakeRecord that it is allowed to accept no-change records with
             // serial_type 10
+            #[cfg(not(feature = "null-trim"))]
             if sqliters_types::debug_enabled() {
                 p.v.change_p5(OPFLAG_NOCHNG_MAGIC as u16);
             }

@@ -169,6 +169,29 @@ pub struct P4Vtab {
     pub module_name: String,
 }
 
+/// Expression tree stored in `P4::Expr` for `OP_CursorHint` (`SQLITE_ENABLE_CURSOR_HINTS`,
+/// `wherecode.c:1163`, `vdbeaux.c:1895`).
+#[cfg(feature = "cursor-hints")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum CursorHintExpr {
+    /// `TK_STRING` (`%Q`)
+    String(String),
+    /// `TK_INTEGER` (`%d`)
+    Integer(i32),
+    /// `TK_NULL` (`NULL`)
+    Null,
+    /// `TK_REGISTER` (`r[N]`)
+    Register(i32),
+    /// `TK_COLUMN` (`rowid` if `< 0`, else `cN`)
+    Column(i16),
+    /// Unary operator (`OP(left)`)
+    Unary { op: &'static str, left: Box<CursorHintExpr> },
+    /// Binary operator (`OP(left,right)`)
+    Binary { op: &'static str, left: Box<CursorHintExpr>, right: Box<CursorHintExpr> },
+    /// Any other expression node (`expr`)
+    Other,
+}
+
 /// The P4 operand of an instruction: `p4type` and the `p4` union of C's `struct VdbeOp`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum P4 {
@@ -206,6 +229,9 @@ pub enum P4 {
     FuncCtx(Box<FuncCtx>),
     /// `P4_SUBRTNSIG`
     SubrtnSig(Box<SubrtnSig>),
+    /// `P4_EXPR` (`SQLITE_ENABLE_CURSOR_HINTS`)
+    #[cfg(feature = "cursor-hints")]
+    Expr(Box<CursorHintExpr>),
 }
 
 impl P4 {
@@ -300,8 +326,11 @@ pub const COLNAME_DECLTYPE: usize = 1;
 pub const COLNAME_DATABASE: usize = 2;
 pub const COLNAME_TABLE: usize = 3;
 pub const COLNAME_COLUMN: usize = 4;
-/// Number of `COLNAME_*` slots kept per result column (`SQLITE_ENABLE_COLUMN_METADATA` is off
-/// in the reference build, so only NAME and DECLTYPE are stored).
+/// Number of `COLNAME_*` slots kept per result column (5 with `SQLITE_ENABLE_COLUMN_METADATA`,
+/// 2 without: NAME and DECLTYPE).
+#[cfg(feature = "column-metadata")]
+pub const COLNAME_N: usize = 5;
+#[cfg(not(feature = "column-metadata"))]
 pub const COLNAME_N: usize = 2;
 
 /// `VList`: the names of the SQL parameters (`sqlite3VListAdd` / `sqlite3VListNumToName` /
@@ -1309,8 +1338,65 @@ pub fn sqlite3_vdbe_display_p4_bytes(op: &VdbeOp) -> Option<Vec<u8>> {
         P4::Table(t) => text(t.name.clone()),
         P4::Index(t) => text(t.name.clone()),
         P4::SubrtnSig(s) => text(format!("subrtnsig:{},{}", s.sel_id, s.z_aff)),
+        #[cfg(feature = "cursor-hints")]
+        P4::Expr(e) => {
+            let mut x = String::new();
+            display_p4_expr(&mut x, e);
+            text(x)
+        }
         P4::Static(s) => text((*s).to_owned()),
         P4::Dynamic(b) => Some(cstr(b)),
+    }
+}
+
+/// `displayP4Expr(p, pExpr)` (`sqlite/src/vdbeaux.c:1895-1961`): format the `P4_EXPR` operand
+/// of an `OP_CursorHint` instruction for `EXPLAIN` output.
+#[cfg(feature = "cursor-hints")]
+fn display_p4_expr(out: &mut String, expr: &CursorHintExpr) {
+    use std::fmt::Write as _;
+    match expr {
+        CursorHintExpr::String(s) => {
+            out.push('\'');
+            for b in s.chars() {
+                if b == '\0' {
+                    break;
+                }
+                if b == '\'' {
+                    out.push('\'');
+                }
+                out.push(b);
+            }
+            out.push('\'');
+        }
+        CursorHintExpr::Integer(i) => {
+            let _ = write!(out, "{i}");
+        }
+        CursorHintExpr::Null => out.push_str("NULL"),
+        CursorHintExpr::Register(r) => {
+            let _ = write!(out, "r[{r}]");
+        }
+        CursorHintExpr::Column(c) => {
+            if *c < 0 {
+                out.push_str("rowid");
+            } else {
+                let _ = write!(out, "c{c}");
+            }
+        }
+        CursorHintExpr::Unary { op, left } => {
+            out.push_str(op);
+            out.push('(');
+            display_p4_expr(out, left);
+            out.push(')');
+        }
+        CursorHintExpr::Binary { op, left, right } => {
+            out.push_str(op);
+            out.push('(');
+            display_p4_expr(out, left);
+            out.push(',');
+            display_p4_expr(out, right);
+            out.push(')');
+        }
+        CursorHintExpr::Other => out.push_str("expr"),
     }
 }
 

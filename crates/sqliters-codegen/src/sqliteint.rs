@@ -934,6 +934,9 @@ pub struct Table {
     pub n_nv_col: i16,
     pub n_row_log_est: LogEst,
     pub sz_tab_row: LogEst,
+    /// `costMult` (`sqliteInt.h:2556`, `SQLITE_ENABLE_COSTMULT`)
+    #[cfg(feature = "costmult")]
+    pub cost_mult: LogEst,
     pub key_conf: u8,
     /// 0: normal, 1: virtual, 2: view (`TABTYP_*`)
     pub e_tab_type: u8,

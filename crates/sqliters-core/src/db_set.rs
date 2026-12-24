@@ -1214,7 +1214,12 @@ impl DatabaseSet {
             c_limits: SQLITE_LIMIT_DEFAULTS,
             recursion: Arc::new(RecursionState::new()),
             cell_size_check: false,
-            c_flags_toggled: 0,
+            c_flags_toggled: if cfg!(feature = "qpsg") {
+                // main.c:3584: SQLITE_ENABLE_QPSG enables SQLITE_EnableQPSG on new connections
+                sqliters_codegen::consts::SQLITE_EnableQPSG
+            } else {
+                0
+            },
             n_no_vtab_exec: 0,
             c_case_sensitive_like: false,
             c_prepare_unloaded: false,

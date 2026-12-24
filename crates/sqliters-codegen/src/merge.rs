@@ -153,6 +153,13 @@ fn generate_output_subroutine(
             let r2 = sqlite3_get_temp_reg(p);
             let i_parm = dest.i_sd_parm;
             p.v.add_op3(OP_MakeRecord, p_in.i_sdst, p_in.n_sdst, r1);
+            #[cfg(all(feature = "update-delete-limit", not(feature = "null-trim")))]
+            if sqliters_types::debug_enabled()
+                && dest.e_dest as i32 == SRT_Table
+                && dest.i_sd_parm2 != 0
+            {
+                p.v.change_p5(OPFLAG_NOCHNG_MAGIC as u16);
+            }
             if dest.e_dest as i32 == SRT_DistFifo {
                 // If the destination is DistFifo, then cursor (iParm+1) is open on an
                 // ephemeral index. Add the current row to that index.

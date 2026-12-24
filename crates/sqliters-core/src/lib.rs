@@ -11968,6 +11968,39 @@ impl Statement {
         None
     }
 
+    /// Origin database name (`sqlite3_column_database_name`, `vdbeapi.c:1681`) for result
+    /// column `col_idx`. Available when built with the `column-metadata` feature.
+    pub fn column_database_name(&self, col_idx: usize) -> Option<String> {
+        #[cfg(feature = "column-metadata")]
+        if let Some(prog) = self.c_machine.as_deref() {
+            return vdbe_host::column_meta_slot(prog, col_idx, sqliters_vdbe::vdbeaux::COLNAME_DATABASE);
+        }
+        let _ = col_idx;
+        None
+    }
+
+    /// Origin table name (`sqlite3_column_table_name`, `vdbeapi.c:1696`) for result column
+    /// `col_idx`. Available when built with the `column-metadata` feature.
+    pub fn column_table_name(&self, col_idx: usize) -> Option<String> {
+        #[cfg(feature = "column-metadata")]
+        if let Some(prog) = self.c_machine.as_deref() {
+            return vdbe_host::column_meta_slot(prog, col_idx, sqliters_vdbe::vdbeaux::COLNAME_TABLE);
+        }
+        let _ = col_idx;
+        None
+    }
+
+    /// Origin column name (`sqlite3_column_origin_name`, `vdbeapi.c:1711`) for result column
+    /// `col_idx`. Available when built with the `column-metadata` feature.
+    pub fn column_origin_name(&self, col_idx: usize) -> Option<String> {
+        #[cfg(feature = "column-metadata")]
+        if let Some(prog) = self.c_machine.as_deref() {
+            return vdbe_host::column_meta_slot(prog, col_idx, sqliters_vdbe::vdbeaux::COLNAME_COLUMN);
+        }
+        let _ = col_idx;
+        None
+    }
+
     /// Returns `true` if this statement is currently paused in `Running` (`SQLITE_ROW` / retryable `Busy`)
     /// (`sqlite3_stmt_busy`).
     #[inline]

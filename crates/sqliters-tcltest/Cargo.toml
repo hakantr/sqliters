@@ -24,6 +24,18 @@ offset-sql-func = ["sqliters-core/offset-sql-func", "sqliters-types/offset-sql-f
 update-delete-limit = ["sqliters-core/update-delete-limit", "sqliters-types/update-delete-limit"]
 # SQLITE_ENABLE_NORMALIZE (off by default)
 normalize = ["sqliters-core/normalize", "sqliters-types/normalize"]
+# SQLITE_ENABLE_CURSOR_HINTS (off by default)
+cursor-hints = ["sqliters-core/cursor-hints", "sqliters-types/cursor-hints"]
+# SQLITE_ENABLE_NULL_TRIM (off by default)
+null-trim = ["sqliters-core/null-trim", "sqliters-types/null-trim"]
+# SQLITE_ENABLE_QPSG (off by default)
+qpsg = ["sqliters-core/qpsg", "sqliters-types/qpsg"]
+# SQLITE_ENABLE_COSTMULT (off by default)
+costmult = ["sqliters-core/costmult", "sqliters-types/costmult"]
+# SQLITE_ENABLE_COLUMN_USED_MASK (off by default)
+column-used-mask = ["sqliters-core/column-used-mask", "sqliters-types/column-used-mask"]
+# SQLITE_ENABLE_COLUMN_METADATA (off by default)
+column-metadata = ["sqliters-core/column-metadata", "sqliters-types/column-metadata"]
 
 [[bin]]
 name = "testfixture"

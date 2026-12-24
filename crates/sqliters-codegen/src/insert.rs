@@ -1430,7 +1430,12 @@ pub fn sqlite3_generate_constraint_checks(
             }
         }
         p.v.add_op3(OP_MakeRecord, reg_idx, n_column, a_reg_idx[ix]);
-        // (sqlite3SetMakeRecordP5: SQLITE_ENABLE_NULL_TRIM is not part of the build)
+        #[cfg(feature = "null-trim")]
+        if p.idx(idx).idx_type == SQLITE_IDXTYPE_PRIMARYKEY as u8 {
+            // insert.c:2519-2523
+            let p_table = p.idx(idx).p_table;
+            sqlite3_set_make_record_p5(p, p_table);
+        }
         crate::build::sqlite3_vdbe_release_registers(p, reg_idx, n_column, 0, false); // insert.c:2524
 
         // In an UPDATE operation, if this index is the PRIMARY KEY index of a WITHOUT ROWID
@@ -1636,13 +1641,41 @@ pub fn sqlite3_generate_constraint_checks(
         let reg_rec = a_reg_idx[ix];
         let nnv = p.tab(tab).n_nv_col as i32;
         p.v.add_op3(OP_MakeRecord, reg_new_data + 1, nnv, reg_rec);
-        // (sqlite3SetMakeRecordP5: not part of the build)
+        #[cfg(feature = "null-trim")]
+        sqlite3_set_make_record_p5(p, tab); // insert.c:2784
         if !b_affinity_done {
             sqlite3_table_affinity(p, tab, 0);
         }
     }
 
     *pb_may_replace = seen_replace;
+}
+
+/// `sqlite3SetMakeRecordP5(v, pTab)` (`sqlite/src/insert.c:2801-2814`): change the P5
+/// operand on the last opcode (`OP_MakeRecord`) to be the number of columns in `pTab`
+/// that must not be NULL-trimmed, or leave P5 at zero if schema format < 2.
+#[cfg(feature = "null-trim")]
+fn sqlite3_set_make_record_p5(p: &mut Parse, tab: TableId) {
+    let t = p.tab(tab);
+    let i_db = t.i_db as usize;
+    if p.db.a_db.get(i_db).map_or(0, |d| d.file_format) < 2 {
+        return;
+    }
+    let n_col = t.a_col.len();
+    if n_col == 0 {
+        return;
+    }
+    let mut i = n_col - 1;
+    while i > 0 {
+        if t.a_col[i].i_dflt != 0 {
+            break;
+        }
+        if (t.a_col[i].col_flags & COLFLAG_PRIMKEY as u16) != 0 {
+            break;
+        }
+        i -= 1;
+    }
+    p.v.change_p5((i + 1) as u16);
 }
 
 /// `sqlite3CompleteInsertion(pParse, pTab, iDataCur, iIdxCur, regNewData, aRegIdx,

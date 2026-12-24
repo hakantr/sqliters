@@ -25,6 +25,18 @@ offset-sql-func = ["sqliters-types/offset-sql-func"]
 update-delete-limit = ["sqliters-types/update-delete-limit"]
 # SQLITE_ENABLE_NORMALIZE (tokenize.c sqlite3Normalize / resolve.c DQS tracking, off by default)
 normalize = ["sqliters-types/normalize"]
+# SQLITE_ENABLE_CURSOR_HINTS (wherecode.c codeCursorHint / where.c OP_CursorHint, off by default)
+cursor-hints = ["sqliters-vdbe/cursor-hints", "sqliters-types/cursor-hints"]
+# SQLITE_ENABLE_NULL_TRIM (insert.c sqlite3SetMakeRecordP5, off by default)
+null-trim = ["sqliters-vdbe/null-trim", "sqliters-types/null-trim"]
+# SQLITE_ENABLE_QPSG (main.c default SQLITE_EnableQPSG, off by default)
+qpsg = ["sqliters-types/qpsg"]
+# SQLITE_ENABLE_COSTMULT (analyze.c/where.c sqlite_stat1 costmult=N, off by default)
+costmult = ["sqliters-types/costmult"]
+# SQLITE_ENABLE_COLUMN_USED_MASK (where.c/expr.c OP_ColumnsUsed, off by default)
+column-used-mask = ["sqliters-vdbe/column-used-mask", "sqliters-types/column-used-mask"]
+# SQLITE_ENABLE_COLUMN_METADATA (select.c columnType origin db/table/column, off by default)
+column-metadata = ["sqliters-vdbe/column-metadata", "sqliters-types/column-metadata"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types" }

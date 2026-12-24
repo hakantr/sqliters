@@ -49,6 +49,18 @@ offset-sql-func = []
 update-delete-limit = []
 # SQLITE_ENABLE_NORMALIZE (tokenize.c sqlite3Normalize / sqlite3_normalized_sql, off by default)
 normalize = []
+# SQLITE_ENABLE_CURSOR_HINTS (wherecode.c/where.c/vdbeaux.c/vdbe.c OP_CursorHint, off by default)
+cursor-hints = []
+# SQLITE_ENABLE_NULL_TRIM (insert.c sqlite3SetMakeRecordP5 / vdbe.c OP_MakeRecord, off by default)
+null-trim = []
+# SQLITE_ENABLE_QPSG (main.c default SQLITE_EnableQPSG on new connections, off by default)
+qpsg = []
+# SQLITE_ENABLE_COSTMULT (analyze.c/where.c sqlite_stat1 costmult=N, off by default)
+costmult = []
+# SQLITE_ENABLE_COLUMN_USED_MASK (where.c/expr.c/vdbe.c OP_ColumnsUsed, off by default)
+column-used-mask = []
+# SQLITE_ENABLE_COLUMN_METADATA (select.c/vdbeapi.c/shell.c.in column origin metadata, off by default)
+column-metadata = []
 
 [lints]
 workspace = true

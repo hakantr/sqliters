@@ -1210,3 +1210,46 @@ Koordinatör Tur 19 yönergesindeki `sqlite3TableLock`/`DbInfo.sharable` hizalam
   - Varsayılan `tclsuite`: `ctime.test` **90/90**, `offset1.test` **27/27**, `normalize.test` **10/10** (`!normalize` dalı) — tümü PASS.
 - **Rust testleri:** `cargo test -j 8 -p sqliters-cli` (**100/100 PASS**) ve `cargo test --workspace --lib -j 8` (**tüm crate'ler 0 hata ile PASS**); değiştirilen dosyalarda **0 derleyici / 0 Clippy uyarısı**.
 - **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; geçici klasör ve bu oturuma ait arka plan süreci yok.
+
+
+---
+
+# Tur 29 (Koordinatör Tur 20 — 6 İsteğe Bağlı C Derleme Özelliği: `cursor-hints`, `null-trim`, `qpsg`, `costmult`, `column-used-mask`, `column-metadata`, 2026-12-24)
+
+Koordinatör Tur 20 yönergesindeki **6 isteğe bağlı C derleme özelliği** (`SQLITE_ENABLE_CURSOR_HINTS`, `SQLITE_ENABLE_NULL_TRIM`, `SQLITE_ENABLE_QPSG`, `SQLITE_ENABLE_COSTMULT`, `SQLITE_ENABLE_COLUMN_USED_MASK`, `SQLITE_ENABLE_COLUMN_METADATA`), tamamı **varsayılan kapalı** Cargo feature'ları olarak, 4 mantıksal commit (`20A`..`20D`) hâlinde port edildi ve C referansı ile doğrulandı.
+
+**Bu turdaki commit'ler (`yetenek`, `1251ee02..HEAD`, baz `main` = `a0e04940`):**
+1. `1251ee02` — **Görev 20A (`SQLITE_ENABLE_CURSOR_HINTS` ↔ `cursor-hints`):**
+   - `Cargo.toml`, `crates/sqliters-{types,vdbe,codegen,core,cli,tcltest}/Cargo.toml`, `compile_options.rs` (`"ENABLE_CURSOR_HINTS"`), `harness.rs` (`cursorhints`).
+   - `crates/sqliters-vdbe/src/{vdbeaux.rs,progdump.rs,vdbe.rs}`: `CursorHintExpr`, `P4::Expr(Box<CursorHintExpr>)`, `display_p4_expr` (`vdbeaux.c:1895-1961`: `EQ(...)`, `AND(...)`, `r[N]`, `cN`, `rowid`, `%Q`), `OP_CursorHint` yürütmesi (`vdbe.c:9543-9561`, `btree.c:1004-1030`: `BTREE_HINT_RANGE` + `BTREE_HINT_TABLECURSOR`).
+   - `crates/sqliters-codegen/src/{where_.rs,wherecode.rs}`: `OPFLAG_SEEKEQ` (`where.c:7522`), `OP_CursorHint(iIndexCur, 0, iTabCur)` (`where.c:7613`), `code_cursor_hint` / `code_cursor_hint_check_expr` / `code_cursor_hint_is_or_function` / `code_cursor_hint_fix_expr` (`wherecode.c:1052-1265, 1923, 2166, 2788`).
+   - **Doğrulama:** `--features cursor-hints` `tclsuite`: `cursorhint.test` **21/21 PASS**, `cursorhint2.test` **16/16 PASS**, `ctime.test` **91/91 PASS** (0 hata).
+2. `2612812b` — **Görev 20B (`SQLITE_ENABLE_NULL_TRIM` ↔ `null-trim`):**
+   - `Cargo.toml`, `crates/sqliters-{types,vdbe,codegen,core,cli,tcltest}/Cargo.toml`, `compile_options.rs` (`"ENABLE_NULL_TRIM"`), `harness.rs` (`null_trim`).
+   - `crates/sqliters-codegen/src/{insert.rs,select.rs,merge.rs,update.rs}`: `sqlite3_set_make_record_p5` (`insert.c:2519, 2784, 2801-2814`: `file_format >= 2`, `i_dflt != 0` ve `COLFLAG_PRIMKEY` sınır koruması) ve `!null-trim` altında `OPFLAG_NOCHNG_MAGIC` korumaları (`select.c:1448, 3398`, `update.c:1362`).
+   - `crates/sqliters-vdbe/src/vdbe.rs`: `OP_MakeRecord` (`vdbe.c:3707-3718`) içinde `p5 != 0` iken sondaki `MEM_NULL` alanlarının `p5` sınırına kadar kırpılması.
+   - `crates/sqliters-core/src/c_align_h4_tests.rs`: `null_trim_trims_trailing_nulls_and_respects_defaults` birim testi eklendi.
+   - **Doğrulama:** C `-DSQLITE_ENABLE_NULL_TRIM -DSQLITE_ENABLE_DBPAGE_VTAB` ikilisi ile Rust `--features null-trim` `sqliters` arasında disk veritabanı dosyası (`cmp`), `sqlite_dbpage` ham sayfaları ve `SELECT` çıktıları (rowid, `DEFAULT`, `WITHOUT ROWID`, `STRICT` tablolar) **bayt-birebir eşit**; birim testi **PASS**; `--features null-trim` `tclsuite`: `ctime` **91/91**, `insert` **83/83**, `insert2` **31/31**, `insert3` **18/18**, `corrupt` **12287/12287**, `tkt-9a8b09f8e6` **49/49** — tümü **PASS**.
+3. `b31f23ad` — **Görev 20C (`SQLITE_ENABLE_QPSG` ↔ `qpsg`, `SQLITE_ENABLE_COSTMULT` ↔ `costmult`, `SQLITE_ENABLE_COLUMN_USED_MASK` ↔ `column-used-mask`):**
+   - **`qpsg` (`main.c:3584`):** `crates/sqliters-core/src/db_set.rs` yeni bağlantılarda `SQLITE_EnableQPSG` açık başlar; `"ENABLE_QPSG"` `compile_options`'ta; `qpsg_default_enabled_and_plan_stability` **PASS**.
+   - **`costmult` (`sqliteInt.h:2556`, `analyze.c:1571, 1641`, `where.c:3305, 3677, 4266, 4336, 4457`):** `Table.cost_mult`, `build_tab.rs::decode_int_array` + `analysis_loader` (`costmult=N` ayrıştırma ve hem indeks hem tablo `sqlite_stat1` girdilerinde uygulama), `where_.rs` 4 `ApplyCostMultiplier` noktası, `"ENABLE_COSTMULT"`; `costmult_stat1_multiplier_affects_join_order` **PASS**.
+   - **`column-used-mask` (`expr.c:3730`, `vdbeInt.h:131`, `vdbe.c:4939`, `where.c:7530, 7598-7612`):** `where_.rs` (tablo + indeks imleci) ve `exprcode.rs` (`IN` indeks `OP_ColumnsUsed`), `VdbeCursor.mask_used` ve `OP_ColumnsUsed` yürütmesi (`vdbe.rs`), `"ENABLE_COLUMN_USED_MASK"`; `column_used_mask_emits_op_columns_used` **PASS**.
+4. `c4772296` — **Görev 20D (`SQLITE_ENABLE_COLUMN_METADATA` ↔ `column-metadata`):**
+   - `Cargo.toml`, `crates/sqliters-{types,vdbe,codegen,core,cli,tcltest}/Cargo.toml`, `compile_options.rs` (`"ENABLE_COLUMN_METADATA"`), `harness.rs` (`columnmetadata`).
+   - `crates/sqliters-vdbe/src/vdbeaux.rs`: `COLNAME_N = 5` (`column-metadata` açıkken) / `2` (kapalıyken).
+   - `crates/sqliters-codegen/src/select.rs`: `column_type_meta` (`select.c:2058-2236`: `COLNAME_DATABASE`, `COLNAME_TABLE`, `COLNAME_COLUMN`, `COLNAME_DECLTYPE` gerçek/sanal/alt sorgu/görünüm tabloları için).
+   - `crates/sqliters-codegen/src/mainapi.rs`: `sqlite3_table_column_metadata` içinde sanal tablolar için `sqlite3_vtab_call_connect` ile sütun yükleme desteği eklendi.
+   - `crates/sqliters-core/src/{vdbe_host.rs,lib.rs}`: `Statement::column_database_name`, `column_table_name`, `column_origin_name` (`vdbeapi.c:1675-1717`).
+   - `crates/sqliters-cli/src/dotcmd.rs`: `.stats stmt` çıktısında `database name:` / `table name:` / `origin name:` (`shell.c.in:3899-3907`).
+   - `crates/sqliters-tcltest/src/harness.rs`: `sqlite3_column_{database,table,origin}_name[16]` Tcl komutları (`test1.c:9540, 9554`).
+   - `crates/sqliters-core/src/c_align_h4_tests.rs`: `column_metadata_origin_and_vtab_support` (FTS5 sanal tablosu dâhil) **PASS**.
+   - **Doğrulama:** `--features column-metadata` `tclsuite`: `colmeta` **51/51**, `capi2` **144/144**, `capi3` **292/292**, `capi3c` **320/320**, `ctime` **91/91**, `thread004` **2/2** — **6/6 dosya 900/900 PASS (0 hata)**.
+
+## 1. Doğrulama Özeti ve Çalışma Ağacı Durumu
+
+- **Birleşik feature derleme:** `cargo check -j 8 -p sqliters-cli --features bytecode-vtab,unknown-sql-function,ordered-set-aggregates,hidden-columns,offset-sql-func,update-delete-limit,normalize,cursor-hints,null-trim,qpsg,costmult,column-used-mask,column-metadata` (13 özellik) ve `cargo check -j 8 -p sqliters-tcltest --features ...` (12 özellik): **0 hata, 0 uyarı**.
+- **Varsayılan ikililer & sızıntı denetimi:** `cargo build -j 8 -p sqliters-tcltest --bins -p sqliters-cli` (`tclsuite`, `testfixture`, `sqliters`) **0 uyarı**:
+  - `diff` (`target/sqlite-ref/sqlite3_ext` vs `target/debug/sqliters` `PRAGMA compile_options`): **birebir eşit (0 fark / 0 sızıntı)**.
+  - Varsayılan `tclsuite`: `ctime` **90/90**, `colmeta` **51/51**, `capi2` **115/115**, `capi3` **256/256**, `capi3c` **290/290** — tümü **PASS**.
+- **Rust testleri:** `cargo test -j 8 -p sqliters-cli` ve `cargo test --workspace --lib -j 8`: **tüm crate'ler 0 hata ile PASS**; değiştirilen dosyalarda **0 derleyici / 0 Clippy uyarısı**.
+- **Çalışma ağacı:** Yalnız yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; arka plan süreci yok.

@@ -2930,8 +2930,8 @@ pub fn sqlite3_init(p: &mut Parse) {
 /// of these into the array aLog[] as LogEst values. If the list has more entries, the
 /// "unordered", "sz=N" and "noskipscan" arguments are applied to the index.
 ///
-/// Returns (unordered, noskipscan, sz) as found in the tail when `has_index`.
-fn decode_int_array(z: &str, n_out: usize, a_log: &mut [LogEst]) -> (bool, bool, Option<LogEst>) {
+/// Returns `(unordered, noskipscan, sz, cost_mult)` as found in the tail.
+fn decode_int_array(z: &str, n_out: usize, a_log: &mut [LogEst]) -> (bool, bool, Option<LogEst>, Option<LogEst>) {
     let b = z.as_bytes();
     let mut pos = 0;
     let mut i = 0;
@@ -2948,6 +2948,8 @@ fn decode_int_array(z: &str, n_out: usize, a_log: &mut [LogEst]) -> (bool, bool,
         }
     }
     let (mut unordered, mut noskip, mut sz) = (false, false, None);
+    #[cfg_attr(not(feature = "costmult"), allow(unused_mut))]
+    let mut cost_mult: Option<LogEst> = None;
     while pos < b.len() {
         let rest = &z[pos..];
         if sqlite3_strglob_prefix(rest, "unordered") {
@@ -2968,6 +2970,21 @@ fn decode_int_array(z: &str, n_out: usize, a_log: &mut [LogEst]) -> (bool, bool,
             sz = Some(sqlite3_log_est(v as u64));
         } else if sqlite3_strglob_prefix(rest, "noskipscan") {
             noskip = true;
+        } else if cfg!(feature = "costmult")
+            && rest.len() >= 10
+            && rest.as_bytes()[..9] == *b"costmult="
+            && rest.as_bytes()[9].is_ascii_digit()
+        {
+            // analyze.c:1571-1574: sqlite3_strglob("costmult=[0-9]*", z)==0
+            let mut v: i64 = 0;
+            for &c in &rest.as_bytes()[9..] {
+                if !c.is_ascii_digit() {
+                    break;
+                }
+                v = v.saturating_mul(10).saturating_add((c - b'0') as i64);
+            }
+            let v = if v > i32::MAX as i64 { 0 } else { v };
+            cost_mult = Some(sqlite3_log_est(v as u64));
         }
         while pos < b.len() && b[pos] != b' ' {
             pos += 1;
@@ -2976,7 +2993,7 @@ fn decode_int_array(z: &str, n_out: usize, a_log: &mut [LogEst]) -> (bool, bool,
             pos += 1;
         }
     }
-    (unordered, noskip, sz)
+    (unordered, noskip, sz, cost_mult)
 }
 
 /// `sqlite3_strglob("<word>*", z)==0`: z starts with the word (case sensitive, as GLOB).
@@ -3010,7 +3027,7 @@ fn analysis_loader(p: &mut Parse, i_db: usize, tbl: &str, idx: Option<&str>, sta
             a.resize(n_col, 0);
         }
         // pIndex->bUnordered = 0; pIndex->noSkipScan = 0 (decodeIntArray)
-        let (un, ns, sz) = decode_int_array(stat, n_col, &mut a);
+        let (un, ns, sz, cost_mult) = decode_int_array(stat, n_col, &mut a);
         let x = p.idxm(ix);
         x.ai_row_log_est = a;
         x.b_unordered = un;
@@ -3019,8 +3036,14 @@ fn analysis_loader(p: &mut Parse, i_db: usize, tbl: &str, idx: Option<&str>, sta
             x.sz_idx_row = s;
         }
         x.has_stat1 = true;
-        if x.p_part_idx_where.is_null() {
-            let n = x.ai_row_log_est[0];
+        #[cfg(feature = "costmult")]
+        if let Some(cm) = cost_mult {
+            p.tabm(tab).cost_mult = cm;
+        }
+        #[cfg(not(feature = "costmult"))]
+        let _ = cost_mult;
+        if p.idx(ix).p_part_idx_where.is_null() {
+            let n = p.idx(ix).ai_row_log_est[0];
             let t = p.tabm(tab);
             t.n_row_log_est = n;
             t.tab_flags |= TF_HasStat1;
@@ -3029,12 +3052,18 @@ fn analysis_loader(p: &mut Parse, i_db: usize, tbl: &str, idx: Option<&str>, sta
         // fakeIdx.szIdxRow = pTable->szTabRow; decodeIntArray(z, 1, 0, &pTable->nRowLogEst,
         // &fakeIdx); pTable->szTabRow = fakeIdx.szIdxRow
         let mut a = [p.tab(tab).n_row_log_est];
-        let (_, _, sz) = decode_int_array(stat, 1, &mut a);
+        let (_, _, sz, cost_mult) = decode_int_array(stat, 1, &mut a);
         let t = p.tabm(tab);
         t.n_row_log_est = a[0];
         if let Some(s) = sz {
             t.sz_tab_row = s;
         }
+        #[cfg(feature = "costmult")]
+        if let Some(cm) = cost_mult {
+            t.cost_mult = cm;
+        }
+        #[cfg(not(feature = "costmult"))]
+        let _ = cost_mult;
         t.tab_flags |= TF_HasStat1;
     }
 }

@@ -1877,6 +1877,11 @@ fn where_loop_add_btree_index(
         if (b.p_new.ws_flags & (WHERE_IDX_ONLY | WHERE_IPK | WHERE_EXPRIDX) as u32) == 0 {
             b.p_new.r_run = sqlite3_log_est_add(b.p_new.r_run, b.p_new.n_out + 16);
         }
+        #[cfg(feature = "costmult")]
+        {
+            // where.c:3677: ApplyCostMultiplier(pNew->rRun, pProbe->pTable->costMult)
+            b.p_new.r_run += p.tab(p.idx(probe).p_table).cost_mult;
+        }
 
         let n_out_unadjusted = b.p_new.n_out; // nOut before IN() and WHERE adjustments
         b.p_new.r_run += n_in_mul + n_in;
@@ -2378,6 +2383,11 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
                     // materializations of views
                     b.p_new.r_setup -= 25;
                 }
+                #[cfg(feature = "costmult")]
+                {
+                    // where.c:4266: ApplyCostMultiplier(pNew->rSetup, pTab->costMult)
+                    b.p_new.r_setup += p.tab(tab).cost_mult;
+                }
                 if b.p_new.r_setup < 0 {
                     b.p_new.r_setup = 0;
                 }
@@ -2437,6 +2447,11 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
             // penalty slightly (1/3) to help counter the fact that we do not yet know how
             // many rows will be filtered by the WHERE clause.
             b.p_new.r_run = r_size + 16;
+            #[cfg(feature = "costmult")]
+            {
+                // where.c:4336: ApplyCostMultiplier(pNew->rRun, pTab->costMult)
+                b.p_new.r_run += p.tab(tab).cost_mult;
+            }
             {
                 let mut l = std::mem::take(&mut b.p_new);
                 where_loop_output_adjust(p, w, wc, &mut l, r_size);
@@ -2542,6 +2557,11 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
                         }
                     }
                     b.p_new.r_run = sqlite3_log_est_add(b.p_new.r_run, n_lookup);
+                }
+                #[cfg(feature = "costmult")]
+                {
+                    // where.c:4457: ApplyCostMultiplier(pNew->rRun, pTab->costMult)
+                    b.p_new.r_run += p.tab(tab).cost_mult;
                 }
                 {
                     let mut l = std::mem::take(&mut b.p_new);
@@ -5290,7 +5310,22 @@ pub fn sqlite3_where_begin(
                 }
                 p.v.change_p4(-1, P4::Int32(n));
             }
-            p.v.change_p5(b_fordelete);
+            #[cfg(feature = "cursor-hints")]
+            if w.loops[k].p_index.nn() && (p.tab(tab).tab_flags & TF_WithoutRowid) == 0 {
+                // where.c:7522-7525
+                p.v.change_p5(OPFLAG_SEEKEQ as u16 | b_fordelete);
+            } else {
+                p.v.change_p5(b_fordelete);
+            }
+            #[cfg(not(feature = "cursor-hints"))]
+            {
+                p.v.change_p5(b_fordelete);
+            }
+            #[cfg(feature = "column-used-mask")]
+            {
+                // where.c:7530-7533
+                p.v.add_op3(OP_ColumnsUsed, i_cursor, col_used as u32 as i32, (col_used >> 32) as u32 as i32);
+            }
             if ii >= 2 && (jointype & (JT_LTORJ | JT_LEFT)) == 0 && w.a[ii].addr_halt == w.a[0].addr_halt {
                 p.v.add_op2(OP_IfEmpty, i_cursor, w.i_break);
             }
@@ -5347,6 +5382,36 @@ pub fn sqlite3_where_begin(
                     && w.e_distinct as i32 != WHERE_DISTINCT_ORDERED
                 {
                     p.v.change_p5(OPFLAG_SEEKEQ as u16);
+                }
+                #[cfg(feature = "column-used-mask")]
+                {
+                    // where.c:7598-7612
+                    let mut idx_col_used: u64 = 0;
+                    let n_col = p.idx(ix).n_column as usize;
+                    for ii_col in 0..n_col {
+                        let mut jj = p.idx(ix).ai_column[ii_col] as i32;
+                        if jj < 0 {
+                            continue;
+                        }
+                        if jj > 63 {
+                            jj = 63;
+                        }
+                        if (col_used & (1u64 << jj)) == 0 {
+                            continue;
+                        }
+                        idx_col_used |= 1u64 << ii_col.min(63);
+                    }
+                    p.v.add_op3(
+                        OP_ColumnsUsed,
+                        i_index_cur,
+                        idx_col_used as u32 as i32,
+                        (idx_col_used >> 32) as u32 as i32,
+                    );
+                }
+                #[cfg(feature = "cursor-hints")]
+                if p.tab(tab).has_rowid() {
+                    // where.c:7613-7617
+                    p.v.add_op3(OP_CursorHint, i_index_cur, 0, i_cursor);
                 }
             }
         }
