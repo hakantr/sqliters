@@ -127,21 +127,21 @@ C'de bunlar kütüphanenin (`sqlite3.c`) parçası değildir; kabuk (`shell.c.in
 
 | C seçeneği | Cargo | C blok | Durum | Not |
 |---|---|---|---|---|
-| `SNAPSHOT` | `snapshot` | 23 | doğrulanacak | `sqlite3_snapshot_*` |
-| `UNLOCK_NOTIFY` | `unlock-notify` | 15 | yok | paylaşımlı önbellek gerekir |
+| `SNAPSHOT` | `snapshot` | 23 | var (Cargo feature; varsayılan kapalı) | `sqlite3_snapshot_{get,open,cmp,recover,free}` + trunk `e485cae` (`snapshot`, `snapshot2/3/4/up/fault` 554/554 PASS, `eeb2ac12`) |
+| `UNLOCK_NOTIFY` | `unlock-notify` | 15 | var (Cargo feature; varsayılan kapalı) | `notify.c` `sqlite3_unlock_notify` + paylaşımlı önbellek engelleme/kilit açma kancaları (`notify1/2/3` 324/324 PASS, `5b6b7de2`) |
 | `SETLK_TIMEOUT` | `setlk-timeout` | 56 | doğrulanacak | |
 | `LOCKING_STYLE` | `locking-style` | 42 | yok | macOS/AFP kilit stilleri |
-| `8_3_NAMES` | `8-3-names` | 11 | kısmi | kod var; C referansı gibi derleme sabitiyle kapalı |
+| `8_3_NAMES` | `8-3-names` | 11 | var (Cargo feature; varsayılan kapalı) | `ENABLE_8_3_NAMES=1`, `.nal`/`.wal`/`.shm`/super-journal 8.3 sonek dönüşümü (`8_3_names.test` 19/19 PASS, `c74c1265`) |
 | `ATOMIC_WRITE`, `BATCH_ATOMIC_WRITE` | `atomic-write`, `batch-atomic-write` | 21 | yok | F2FS batch atomic |
-| `MEMORY_MANAGEMENT` | `memory-management` | 13 | yok | `sqlite3_release_memory` |
-| `OVERSIZE_CELL_CHECK` | `oversize-cell-check` | 2 | yok | |
-| `URI_00_ERROR` | `uri-00-error` | 2 | yok | |
+| `MEMORY_MANAGEMENT` | `memory-management` | 13 | var (Cargo feature; varsayılan kapalı) | `sqlite3_release_memory` + `pcache` LRU boşaltma + trunk `4460306` (`softheap1` 7/7, `memdb` 333/333 PASS, `c74c1265`) |
+| `OVERSIZE_CELL_CHECK` | `oversize-cell-check` | 2 | var (Cargo feature; varsayılan kapalı) | Yeni bağlantılarda `cell_size_check` varsayılan açık (`main.c:3578`, `143575b3`) |
+| `URI_00_ERROR` | `uri-00-error` | 2 | var (Cargo feature; varsayılan kapalı) | URI `%00` hata kontrolü (`main.c:3250`, `uri` 104/104, `uri2` 21/21 PASS, `143575b3`) |
 | `MULTIPLEX` (test VFS) | `multiplex` | – | yok | `multiplex.test` |
 | `VFSTRACE` | `vfstrace` | – | yok | CLI `.vfstrace` |
 | `os_kv.c` (kvvfs, `SQLITE_ENABLE_...` yok: her zaman derlenir, `sqlite3_vfs_find("kvvfs")`) | `kvvfs` | – | yok | bb144c77/033e67e (bozuk sayfalarda bellek taşması) bu özellik gelince portlanır; testfixture'da kvvfs testi yok, CLI `--vfs kvvfs` ve `kvvfs*.test` ister |
 | `FILESTAT`, `WALSTAT` | `filestat`, `walstat` | 13 | yok | |
-| `SORTER_MMAP` | `sorter-mmap` | 1 | yok | |
-| `CORRUPT_PGNO` | `corrupt-pgno` | 2 | yok | |
+| `SORTER_MMAP` | `sorter-mmap` | 1 | var (Cargo feature; varsayılan kapalı) | Sıralayıcı mmap sınırı varsayılan `0x7fffffff` (`main.c:3514`, `143575b3`) |
+| `CORRUPT_PGNO` | `corrupt-pgno` | 2 | var (Cargo feature; varsayılan kapalı) | `"database corruption page %d of %s"` tanı kaydı (`main.c:4075`, `143575b3`) |
 
 ### 2.4 Bellek, tanı ve hata ayıklama
 
