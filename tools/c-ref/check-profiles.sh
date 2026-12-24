@@ -83,7 +83,7 @@ diff -u \
 echo "PASS cli-ref: compile_options 0 diff + smoke SQL equal"
 
 echo "=== [3/4] Profile: full (all portable ENABLE_* vs C gcc -DSQLITE_ENABLE_*) ==="
-FULL_RUST_FEATS="dbpage-vtab,fts5,rtree,geopoly,carray,dbstat-vtab,math-functions,fts3,fts4,fts3-parenthesis,fts3-tokenizer,preupdate-hook,session,bytecode-vtab,sandbox-function,unknown-sql-function,ordered-set-aggregates,hidden-columns,offset-sql-func,update-delete-limit,normalize,cursor-hints,null-trim,qpsg,costmult,column-used-mask,column-metadata,stat4,stmt-scanstatus,sorter-references,explain-comments,snapshot,unlock-notify,memory-management,8-3-names,oversize-cell-check,uri-00-error,atomic-write,batch-atomic-write,treetrace,wheretrace,iotrace,api-armor,setlk-timeout"
+FULL_RUST_FEATS="dbpage-vtab,fts5,rtree,geopoly,carray,dbstat-vtab,math-functions,fts3,fts4,fts3-parenthesis,fts3-tokenizer,preupdate-hook,session,bytecode-vtab,sandbox-function,unknown-sql-function,ordered-set-aggregates,hidden-columns,offset-sql-func,update-delete-limit,normalize,cursor-hints,null-trim,qpsg,costmult,column-used-mask,column-metadata,stat4,stmt-scanstatus,sorter-references,explain-comments,snapshot,unlock-notify,memory-management,8-3-names,oversize-cell-check,uri-00-error,atomic-write,batch-atomic-write,treetrace,wheretrace,iotrace,api-armor,setlk-timeout,percentile,expensive-assert,internal-functions,module-comments,multithreaded-checks,orderedsetfunc"
 nice -n 19 cargo build -j 4 -p sqliters-core --features "$FULL_RUST_FEATS" --bin profile_probe >/dev/null
 gcc -O1 -I"$(dirname "$AMALG")" \
   -DSQLITE_ENABLE_DBPAGE_VTAB \
@@ -129,6 +129,12 @@ gcc -O1 -I"$(dirname "$AMALG")" \
   -DSQLITE_ENABLE_WHERETRACE \
   -DSQLITE_ENABLE_IOTRACE \
   -DSQLITE_ENABLE_SETLK_TIMEOUT=1 \
+  -DSQLITE_ENABLE_PERCENTILE \
+  -DSQLITE_ENABLE_EXPENSIVE_ASSERT \
+  -DSQLITE_ENABLE_INTERNAL_FUNCTIONS \
+  -DSQLITE_ENABLE_MODULE_COMMENTS \
+  -DSQLITE_ENABLE_MULTITHREADED_CHECKS \
+  -DSQLITE_ENABLE_ORDEREDSETFUNC \
   -DSQLITE_ENABLE_API_ARMOR \
   "$AMALG" "$TMPDIR_WORK/c_probe.c" -lm -lpthread -ldl -o "$TMPDIR_WORK/c_full"
 diff -u \

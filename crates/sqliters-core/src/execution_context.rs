@@ -225,7 +225,10 @@ impl FunctionRegistry {
     /// Creates an empty function registry.
     #[inline]
     pub fn new() -> Self {
-        Self::default()
+        let mut reg = Self::default();
+        // main.c:3732: `#ifdef SQLITE_ENABLE_INTERNAL_FUNCTIONS db->mDbFlags |= DBFLAG_InternalFunc;`
+        reg.test_internal_functions = cfg!(feature = "internal-functions");
+        reg
     }
 
     /// Marks the aggregates of `name` as built-ins of the build (see `builtin_tier`).

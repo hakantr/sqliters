@@ -247,6 +247,20 @@ sqllog = ["sqliters-types/sqllog"]
 api-armor = ["sqliters-types/api-armor"]
 # SQLITE_ENABLE_SETLK_TIMEOUT=1 (main.c/btree.c/pager.c/wal.c/os_unix.c, off by default)
 setlk-timeout = ["sqliters-btree/setlk-timeout", "sqliters-pager/setlk-timeout", "sqliters-vfs/setlk-timeout", "sqliters-types/setlk-timeout"]
+# SQLITE_ENABLE_PERCENTILE (func.c median/percentile/percentile_cont/percentile_disc, off by default)
+percentile = ["sqliters-types/percentile"]
+# SQLITE_ENABLE_STMTVTAB (ext/misc/stmt.c sqlite_stmt virtual table, off by default)
+stmtvtab = ["sqliters-types/stmtvtab"]
+# SQLITE_ENABLE_EXPENSIVE_ASSERT (wal.c/pcache.c extra invariant assertions, off by default)
+expensive-assert = ["sqliters-pager/expensive-assert", "sqliters-types/expensive-assert"]
+# SQLITE_ENABLE_INTERNAL_FUNCTIONS (main.c default SQLITE_InternalFunc, off by default)
+internal-functions = ["sqliters-types/internal-functions"]
+# SQLITE_ENABLE_MODULE_COMMENTS (vdbe.h VdbeModuleComment, off by default)
+module-comments = ["sqliters-codegen/module-comments", "sqliters-types/module-comments"]
+# SQLITE_ENABLE_MULTITHREADED_CHECKS (sqliteInt.h thread-safety checks, off by default)
+multithreaded-checks = ["sqliters-types/multithreaded-checks"]
+# SQLITE_ENABLE_ORDEREDSETFUNC (test_config.c compat alias for ordered-set-aggregates, off by default)
+orderedsetfunc = ["ordered-set-aggregates", "sqliters-codegen/orderedsetfunc", "sqliters-types/orderedsetfunc"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

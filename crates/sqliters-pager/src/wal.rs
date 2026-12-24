@@ -1540,6 +1540,14 @@ impl Wal {
 
         self.min_frame = post_n_backfill + 1;
         self.read_lock = Some(mx_i);
+        // SQLITE_ENABLE_EXPENSIVE_ASSERT (`wal.c:1314, 1381, 3712`): extra WAL-index header
+        // and backfill invariant checks when enabled at compile time.
+        #[cfg(feature = "expensive-assert")]
+        {
+            debug_assert!(self.hdr_valid);
+            debug_assert_eq!(self.hdr.version, WALINDEX_MAX_VERSION);
+            debug_assert!(post_n_backfill <= self.hdr.mx_frame);
+        }
         Ok(TryBeginOutcome::Ok)
     }
 

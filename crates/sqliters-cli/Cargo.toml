@@ -141,6 +141,20 @@ sqllog = ["sqliters/sqllog"]
 api-armor = ["sqliters/api-armor"]
 # SQLITE_ENABLE_SETLK_TIMEOUT=1 (off by default)
 setlk-timeout = ["sqliters/setlk-timeout"]
+# SQLITE_ENABLE_PERCENTILE (off by default)
+percentile = ["sqliters/percentile"]
+# SQLITE_ENABLE_STMTVTAB (off by default)
+stmtvtab = ["sqliters/stmtvtab"]
+# SQLITE_ENABLE_EXPENSIVE_ASSERT (off by default)
+expensive-assert = ["sqliters/expensive-assert"]
+# SQLITE_ENABLE_INTERNAL_FUNCTIONS (off by default)
+internal-functions = ["sqliters/internal-functions"]
+# SQLITE_ENABLE_MODULE_COMMENTS (off by default)
+module-comments = ["sqliters/module-comments"]
+# SQLITE_ENABLE_MULTITHREADED_CHECKS (off by default)
+multithreaded-checks = ["sqliters/multithreaded-checks"]
+# SQLITE_ENABLE_ORDEREDSETFUNC (compat alias for ordered-set-aggregates, off by default)
+orderedsetfunc = ["ordered-set-aggregates", "sqliters/orderedsetfunc"]
 
 [dependencies]
 # The ext/misc extensions shell.c.in INCLUDEs (its open_db() registers them, SQLITE_SHELL_HAVE_RECOVER
