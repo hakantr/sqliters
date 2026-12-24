@@ -73,7 +73,7 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `UPDATE_DELETE_LIMIT` | `update-delete-limit` | 14 | var (Cargo feature; varsayılan kapalı) | `UPDATE/DELETE … ORDER BY … LIMIT` (`SQLITE_UDL_CAPABLE_PARSER`, `wherelimit`/`wherelimit2`/`wherelfault` 338/338 PASS, `99b64993`) |
 | `ORDERED_SET_AGGREGATES` | `ordered-set-aggregates` | 2 | var (Cargo feature; varsayılan kapalı) | `WITHIN GROUP (ORDER BY ...)` (`parse.y`, `percentile`/`median`/`percentile_cont`/`percentile_disc`; `percentile.test` 215/215 PASS, `0feb7121`) |
 | `NULL_TRIM` | `null-trim` | 9 | var (Cargo feature; varsayılan kapalı) | Kayıt sonundaki NULL'ların kırpılması (`insert.c:2801`, `vdbe.c:3707`; C `-DSQLITE_ENABLE_NULL_TRIM` ile disk baytları birebir eşit, `2612812b`) |
-| `SORTER_REFERENCES` | `sorter-references` | 16 | doğrulanacak | |
+| `SORTER_REFERENCES` | `sorter-references` | 16 | var (Cargo feature; varsayılan kapalı) | Sıralayıcıda büyük sütunlar yerine ertelenmiş rowid/PK referansı (`build.c:1696`, `select.c:1318`, trunk `07c55dd` & `ff62274`, CLI `-sorterref SIZE`; `sorterref.test` 8/8 PASS, `ac3a48b3`) |
 | `CURSOR_HINTS` | `cursor-hints` | 16 | var (Cargo feature; varsayılan kapalı) | `OP_CursorHint` + `P4_EXPR` (`wherecode.c:1052`, `vdbeaux.c:1895`; `cursorhint`/`cursorhint2` 37/37 PASS, `1251ee02`) |
 | `COSTMULT` | `costmult` | 4 | var (Cargo feature; varsayılan kapalı) | `sqlite_stat1` `costmult=N` tablo maliyet çarpanı (`analyze.c:1571`, `where.c:3305`, `b31f23ad`) |
 | `QPSG` | `qpsg` | 1 | var (Cargo feature; varsayılan kapalı) | Sorgu planlayıcı kararlılık garantisi yeni bağlantılarda varsayılan açık (`main.c:3584`, `b31f23ad`) |
@@ -86,9 +86,9 @@ Codegen/VDBE portu, eski referans derlemenin seçenekleriyle yapıldı. Bu yüzd
 | `MATH_FUNCTIONS` | `math-functions` | 5 | var (Cargo feature; `default` kapalı, `cli-ref` açık) | `ceil`…`pi` (func.c:3587): kapalıyken `BUILTIN_FUNCS` girdileri `sqliters-codegen/src/builtin_gate.rs` ile elenir (bağlama, `pragma_function_list`, `no such function`). `PRAGMA compile_options`'ta `ENABLE_MATH_FUNCTIONS` yalnız açıkken |
 | `PERCENTILE` | `percentile` | 4 | var | |
 | `COLUMN_METADATA` | `column-metadata` | 13 | var (Cargo feature; varsayılan kapalı) | `COLNAME_N=5`, `sqlite3_column_{database,table,origin}_name[16]`, sanal tablo `sqlite3_table_column_metadata`, CLI `.stats stmt` (`colmeta`/`capi2`/`capi3`/`capi3c`/`thread004` 809/809 PASS, `c4772296`) |
-| `EXPLAIN_COMMENTS` | `explain-comments` | 18 | yok | testfixture'da açık; `EXPLAIN` çıktısı değişir |
-| `STMT_SCANSTATUS` | `stmt-scanstatus` | 32 | kısmi | yalnız seçenek biti ve `IS_STMT_SCANSTATUS(db)` karar koşulu (`sqliters-codegen/src/build.rs` `is_stmt_scanstatus`); `sqlite3_stmt_scanstatus*`, `OP_Explain` sayaçları, `explainAutomaticIndex` (where.c:1014) ve `DBCONFIG_STMT_SCANSTATUS` etkisi port edilmedi. Hiçbir C referans ikilisinde (CLI, testfixture) açık değil |
-| `TUNING` | `tuning` | 3 | yok | |
+| `EXPLAIN_COMMENTS` | `explain-comments` | 18 | var (Cargo feature + `set_explain_comments_option`; varsayılan kapalı, testfixture açık) | `VdbeOp.z_comment`, `OPCODE_SYNOPSIS`, `displayComment` (`vdbeaux.c:1762`), `EXPLAIN` ve `bytecode()` `comment` sütunu (`a5b29674`; varsayılan `explain_tests` 5/5 PASS) |
+| `STMT_SCANSTATUS` | `stmt-scanstatus` | 32 | var (Cargo feature; varsayılan kapalı) | `sqlite3_stmt_scanstatus[_v2|_reset]`, `DBCONFIG_STMT_SCANSTATUS`, `bytecode()` `nexec`/`ncycle`, CLI `.scanstats on|est` (`scanstatus` 62/62, `scanstatus2` 23/23 PASS, `02962ae0`) |
+| `TUNING` | `tuning` | 3 | var (Cargo feature; varsayılan kapalı) | `sqlite3Tuning[28]` (27/27 `Tuning(D,ID)` noktası), `SQLITE_TESTCTRL_TUNE`, CLI `.testctrl tune` (`35f43079`) |
 
 ### 2.2 Sanal tablolar ve uzantılar
 
