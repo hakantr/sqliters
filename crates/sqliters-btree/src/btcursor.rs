@@ -398,6 +398,12 @@ impl BtCursor {
         if self.i_page < 0 { 0 } else { self.ap[self.i_page as usize].pgno }
     }
 
+    /// Fault code when `e_state == CURSOR_FAULT` (`pCur->skipNext` in `btree.c`).
+    #[inline]
+    pub fn fault_code(&self) -> Option<i32> {
+        (self.e_state == CURSOR_FAULT).then_some(self.skip_next)
+    }
+
     /// `ix` — for traces.
     #[inline]
     pub fn cell_index(&self) -> u16 {
@@ -526,6 +532,16 @@ impl BtShared {
     /// Number of cursors of suspended statements on this b-tree.
     pub fn bc_parked_count(&self) -> usize {
         self.bcs.iter().filter(|s| s.in_use).count()
+    }
+
+    /// Remaps `pgno_root` on any parked cursor matching `old_root` (used by `auto_vacuum`
+    /// root-page relocation).
+    pub(crate) fn bc_remap_parked_roots(&mut self, old_root: Pgno, new_root: Pgno) {
+        for slot in &mut self.bcs {
+            if slot.in_use && slot.cur.pgno_root == old_root {
+                slot.cur.pgno_root = new_root;
+            }
+        }
     }
 
     /// The references of the cursor are still the ones the cache knows about.
@@ -2079,7 +2095,7 @@ impl BtShared {
             debug_assert_eq!(cur.ap[i].source, PageSource::CACHE);
             *p = cur.ap[i].pgno;
         }
-        let vc = self.vc_lend(cur.pgno_root, &pages[..n], &cur.ai_idx[..n], cur.has_key_info);
+        let vc = self.vc_lend(cur.pgno_root, &pages[..n], &cur.ai_idx[..n]);
         let mut bal = crate::balance::BalCursor::new(cur.pgno_root);
         bal.pg[..n].copy_from_slice(&pages[..n]);
         bal.ai[..n].copy_from_slice(&cur.ai_idx[..n]);
@@ -2184,7 +2200,6 @@ impl BtShared {
         self.tr_ins = true;
         // "if( pCur->curFlags & BTCF_Multiple ){ rc = saveAllCursors(pBt, pCur->pgnoRoot, pCur);
         //  if( loc && pCur->iPage<0 ) return SQLITE_CORRUPT_PGNO(pCur->pgnoRoot); }"
-        self.vc_keep = usize::MAX;
         self.save_cursors_for_mutation(Some(root), None)?;
         self.bc_live(cur);
         if loc != 0 && cur.i_page < 0 {
@@ -2356,7 +2371,6 @@ impl BtShared {
         }
         // (interior page: `sqlite3BtreePrevious` is the descent of the page work below)
         // "if( pCur->curFlags & BTCF_Multiple ) rc = saveAllCursors(pBt, pCur->pgnoRoot, pCur);"
-        self.vc_keep = usize::MAX;
         self.save_cursors_for_mutation(Some(root), None)?;
         let (vc, mut bal) = self.bc_lend(cur);
         let res = if kind.leaf {
@@ -2405,7 +2419,6 @@ impl BtShared {
     /// `sqlite3BtreeClearTable(p, iTable, pnChange)`; the caller has saved or invalidated its
     /// own cursors on the b-tree.
     pub fn bc_clear_table(&mut self, root: Pgno, count: bool) -> Result<u64> {
-        self.vc_keep = usize::MAX;
         self.save_cursors_for_mutation(Some(root), None)?;
         if count {
             self.clear_tree_counting(root)

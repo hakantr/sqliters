@@ -384,35 +384,6 @@ pub(crate) fn page_state_with_cached(
     Ok((kind, n_cell, n_free))
 }
 
-/// `true` when the page — a leaf a cell was just removed from — is more than two thirds free,
-/// the test `sqlite3BtreeDelete` makes before calling `balance()`
-/// (`pPage->nFree*3 > usableSize*2`). `Err` for a page whose free-space bookkeeping is corrupt.
-#[inline]
-pub(crate) fn leaf_needs_balance(d: &[u8], hdr: usize, usable: usize) -> Result<bool> {
-    let n_cell = get2(d, hdr + 3);
-    let i_cell_first = hdr + 8 + 2 * n_cell;
-    // Cheap bound first: every cell takes at least 4 bytes, so the page cannot be two thirds
-    // free once pointer array and minimum cell bytes already fill a third of it.
-    if (i_cell_first + 4 * n_cell) * 3 >= usable {
-        return Ok(false);
-    }
-    let n_free = if at(d, hdr + 1) == 0 && at(d, hdr + 2) == 0 {
-        // No freeblock: gap plus fragments.
-        let top = {
-            let t = get2(d, hdr + 5);
-            if t == 0 { 65_536 } else { t }
-        };
-        let n = usize::from(d[hdr + 7]) + top;
-        if n > usable || n < i_cell_first {
-            return Err(corrupt("free space of page out of range"));
-        }
-        (n - i_cell_first) as i32
-    } else {
-        compute_free_space(d, hdr, 0, n_cell, usable)?
-    };
-    Ok(n_free as usize * 3 > usable * 2)
-}
-
 /// `pageFindSlot`: a freeblock of at least `n_byte` bytes, unlinked or shortened. The second
 /// value is C's `*pRc = SQLITE_CORRUPT`.
 fn page_find_slot(d: &mut [u8], hdr: usize, usable: usize, n_byte: usize) -> (Option<usize>, bool) {
@@ -1371,8 +1342,8 @@ impl BtShared {
     fn another_valid_cursor(&self, pgno: Pgno) -> Result<()> {
         for entry in &self.cursor_slots {
             if let Some(cur) = &entry.cursor
-                && let BtreeCursorState::Valid { stack, .. } = &cur.state
-                && stack.last().is_some_and(|top| top.pgno == pgno)
+                && cur.bt.e_state == crate::btcursor::CURSOR_VALID
+                && cur.bt.page_no() == pgno
             {
                 return Err(corrupt("another valid cursor on the page being balanced"));
             }

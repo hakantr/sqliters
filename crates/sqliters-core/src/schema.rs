@@ -2857,33 +2857,37 @@ pub(crate) fn c_hash_iteration_order(keys: &[&str]) -> Vec<usize> {
     out
 }
 
-/// Scans all `(rowid, payload)` entries of a Table B+Tree using an incremental `BtreeCursor`,
+/// Scans all `(rowid, payload)` entries of a Table B+Tree using C's `BtCursor`,
 /// checking the connection interrupt flag on every row and closing the cursor before returning.
 pub(crate) fn scan_table_incremental(
     btree: &mut Btree,
     root_pgno: Pgno,
 ) -> Result<Vec<(i64, Vec<u8>)>> {
-    if root_pgno == 0 {
+    if root_pgno == 0 || btree.pager().page_count() == 0 {
         return Ok(Vec::new());
     }
-    let cid = btree.open_table_cursor(root_pgno, false);
-    btree.cursor_mark_c(cid);
+    let mut cur = btree.bc_cursor(root_pgno, false, false)?;
     let res = (|| {
         let mut out = Vec::new();
-        if !btree.cursor_first(cid)? {
+        if btree.bc_first(&mut cur)? {
             return Ok(out);
         }
         loop {
-            let rowid = btree.cursor_rowid(cid)?;
-            let payload = btree.cursor_payload(cid)?;
+            btree.check_interrupted()?;
+            let rowid = btree.bc_integer_key(&mut cur)?;
+            let size = btree.bc_payload_size(&mut cur)? as usize;
+            let mut payload = vec![0u8; size];
+            if size > 0 {
+                btree.bc_payload(&mut cur, 0, &mut payload)?;
+            }
             out.push((rowid, payload));
-            if !btree.cursor_next(cid)? {
+            if !btree.bc_next(&mut cur)? {
                 break;
             }
         }
         Ok(out)
     })();
-    btree.close_cursor(cid);
+    btree.bc_close_cursor(&mut cur);
     res
 }
 

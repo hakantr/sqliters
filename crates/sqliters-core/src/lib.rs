@@ -53,7 +53,8 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use sqliters_btree::{Btree, BtreeCursorState, CursorId};
+use sqliters_btree::Btree;
+use sqliters_btree::btcursor::BcParked;
 pub use sqliters_btree::AutoVacuumPagesCallback;
 pub use sqliters_ext::{
     Fts5AuxRegistry, Fts5Module, Fts5VocabModule, JsonEachModule,
@@ -1754,7 +1755,6 @@ pub(crate) enum RunningExec {
     MaterializedRead {
         rows: std::vec::IntoIter<Vec<Value>>,
         vm_steps: Option<std::vec::IntoIter<u32>>,
-        lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
     },
     /// The statement is suspended at a result row of C's virtual machine (`sqlite3_step`
@@ -1762,7 +1762,6 @@ pub(crate) enum RunningExec {
     Machine {
         vm: Box<sqliters_vdbe::vdbe::Vdbe>,
         no_lock: bool,
-        lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
         function_generation: u64,
     },
@@ -1845,7 +1844,7 @@ pub(crate) enum PendingDrop {
     },
     TestBlob {
         handle_id: HandleId,
-        lease_cursor: Option<(SchemaInstanceId, CursorId)>,
+        lease_cursor: Option<(SchemaInstanceId, BcParked)>,
         writable: bool,
     },
 }
@@ -1855,11 +1854,9 @@ pub(crate) enum ActivityFinish {
     /// EXPLAIN's transaction and change counters were handled by `finish_explain`.
     ExplainHalted,
     ReadDone {
-        lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
     },
     ReadAborted {
-        lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
     },
     WriteCompleted {
@@ -2666,22 +2663,8 @@ impl Drop for ConnectionShared {
             match item {
                 PendingDrop::Statement { handle_id, running } => {
                     if let Some(boxed_run) = running {
-                        let lease_cursors = match *boxed_run {
-                            RunningExec::Machine { mut vm, lease_cursors, .. } => {
-                                vdbe_host::halt(inner, &mut vm);
-                                lease_cursors
-                            }
-                            RunningExec::MaterializedRead { lease_cursors, .. } => {
-                                lease_cursors
-                            }
-                            _ => Vec::new(),
-                        };
-                        for (inst, cid) in lease_cursors {
-                            if let Some(slot) = inner.db_set.slot_by_instance_mut(inst)
-                                && let Some(ref mut bt) = slot.btree
-                            {
-                                bt.close_cursor(cid);
-                            }
+                        if let RunningExec::Machine { mut vm, .. } = *boxed_run {
+                            vdbe_host::halt(inner, &mut vm);
                         }
                     }
                     inner.activity.remove(handle_id);
@@ -2734,11 +2717,11 @@ impl Drop for ConnectionShared {
                     lease_cursor,
                     ..
                 } => {
-                    if let Some((inst, cid)) = lease_cursor
+                    if let Some((inst, parked)) = lease_cursor
                         && let Some(slot) = inner.db_set.slot_by_instance_mut(inst)
                         && let Some(ref mut bt) = slot.btree
                     {
-                        bt.close_cursor(cid);
+                        bt.bc_close_parked(parked);
                     }
                     inner.activity.remove(handle_id);
                     inner.open_handles.remove(&handle_id);
@@ -3296,7 +3279,6 @@ impl ConnectionInner {
             self.finish_activity(
                 hid,
                 ActivityFinish::ReadDone {
-                    lease_cursors: Vec::new(),
                     read_instances: SmallInstVec::single(inst),
                 },
                 shared,
@@ -3945,13 +3927,13 @@ impl ConnectionInner {
         // (the read transactions the statement's program began itself are ended as those its
         // step began: `vdbe_host::step` recorded them in the statement's activity)
         let outcome = match (outcome, _removed.as_ref()) {
-            (ActivityFinish::ReadDone { lease_cursors, mut read_instances }, Some(lease)) => {
+            (ActivityFinish::ReadDone { mut read_instances }, Some(lease)) => {
                 read_instances.merge_slice(&lease.read_instances);
-                ActivityFinish::ReadDone { lease_cursors, read_instances }
+                ActivityFinish::ReadDone { read_instances }
             }
-            (ActivityFinish::ReadAborted { lease_cursors, mut read_instances }, Some(lease)) => {
+            (ActivityFinish::ReadAborted { mut read_instances }, Some(lease)) => {
                 read_instances.merge_slice(&lease.read_instances);
-                ActivityFinish::ReadAborted { lease_cursors, read_instances }
+                ActivityFinish::ReadAborted { read_instances }
             }
             (outcome, _) => outcome,
         };
@@ -3974,19 +3956,6 @@ impl ConnectionInner {
         }
 
         if let Some(sim_err) = self.take_simulated_cleanup_error() {
-            match outcome {
-                ActivityFinish::ReadDone { lease_cursors, .. }
-                | ActivityFinish::ReadAborted { lease_cursors, .. } => {
-                    for (inst, cid) in lease_cursors {
-                        if let Some(slot) = self.db_set.slot_by_instance_mut(inst)
-                            && let Some(ref mut bt) = slot.btree
-                        {
-                            bt.close_cursor(cid);
-                        }
-                    }
-                }
-                _ => {}
-            }
             return Err(sim_err);
         }
 
@@ -3997,21 +3966,8 @@ impl ConnectionInner {
             }
             ActivityFinish::PendingCommitAborted | ActivityFinish::ExplainHalted => Ok(()),
 
-            ActivityFinish::ReadDone {
-                lease_cursors,
-                read_instances,
-            }
-            | ActivityFinish::ReadAborted {
-                lease_cursors,
-                read_instances,
-            } => {
-                for (inst, cid) in lease_cursors {
-                    if let Some(slot) = self.db_set.slot_by_instance_mut(inst)
-                        && let Some(ref mut bt) = slot.btree
-                    {
-                        bt.close_cursor(cid);
-                    }
-                }
+            ActivityFinish::ReadDone { read_instances }
+            | ActivityFinish::ReadAborted { read_instances } => {
                 if !self.in_user_btree_tx && self.is_autocommit() {
                     let has_explicit_insts = !read_instances.is_empty();
                     let active_mask = summary.other_read_db_mask | summary.other_write_db_mask;
@@ -4853,16 +4809,15 @@ impl ConnectionInner {
     fn machine_activity_finish(
         no_lock: bool,
         aborted: bool,
-        lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
     ) -> ActivityFinish {
         if no_lock {
-            debug_assert!(lease_cursors.is_empty() && read_instances.is_empty());
+            debug_assert!(read_instances.is_empty());
             ActivityFinish::NoLock
         } else if aborted {
-            ActivityFinish::ReadAborted { lease_cursors, read_instances }
+            ActivityFinish::ReadAborted { read_instances }
         } else {
-            ActivityFinish::ReadDone { lease_cursors, read_instances }
+            ActivityFinish::ReadDone { read_instances }
         }
     }
 
@@ -4876,27 +4831,19 @@ impl ConnectionInner {
             RunningExec::Machine {
                 mut vm,
                 no_lock,
-                lease_cursors,
                 read_instances,
                 ..
             } => {
                 vdbe_host::halt(self, &mut vm);
                 self.finish_activity(
                     hid,
-                    Self::machine_activity_finish(no_lock, false, lease_cursors, read_instances),
+                    Self::machine_activity_finish(no_lock, false, read_instances),
                     shared,
                 )
             }
-            RunningExec::MaterializedRead {
-                lease_cursors,
-                read_instances,
-                ..
-            } => self.finish_activity(
+            RunningExec::MaterializedRead { read_instances, .. } => self.finish_activity(
                 hid,
-                ActivityFinish::ReadDone {
-                    lease_cursors,
-                    read_instances,
-                },
+                ActivityFinish::ReadDone { read_instances },
                 shared,
             ),
             RunningExec::MaterializedNoLock { explain, .. } => match explain {
@@ -5021,14 +4968,19 @@ impl ConnectionInner {
                         );
                     } else {
                         let read_insts = match lease_cursor {
-                            Some((inst, _)) => SmallInstVec::single(inst),
+                            Some((inst, parked)) => {
+                                if let Some(slot) = self.db_set.slot_by_instance_mut(inst)
+                                    && let Some(ref mut bt) = slot.btree
+                                {
+                                    bt.bc_close_parked(parked);
+                                }
+                                SmallInstVec::single(inst)
+                            }
                             None => SmallInstVec::single(main_inst),
                         };
-                        let cursors = lease_cursor.into_iter().collect();
                         let _ = self.finish_activity(
                             handle_id,
                             ActivityFinish::ReadDone {
-                                lease_cursors: cursors,
                                 read_instances: read_insts,
                             },
                             shared,
@@ -9686,10 +9638,12 @@ impl Connection {
             if !inner.is_autocommit() {
                 inner.in_user_btree_tx = true;
             }
-            let cid = inner.db_set.main_btree_mut().open_table_cursor(1, false);
-            if inner.db_set.main_btree().pager().page_count() >= 1 {
-                let _ = inner.db_set.main_btree_mut().cursor_first(cid);
+            let bt = inner.db_set.main_btree_mut();
+            let mut cur = Box::new(bt.bc_cursor(1, false, false)?);
+            if bt.pager().page_count() >= 1 {
+                let _ = bt.bc_first(&mut cur);
             }
+            let parked = bt.bc_park(&mut cur);
             let hid = inner.register_handle(HandleKind::TestBlob { writable: false });
             inner
                 .activity
@@ -9697,7 +9651,7 @@ impl Connection {
             Ok(TestBlobHandle {
                 shared: Arc::clone(&self.shared),
                 handle_id: Some(hid),
-                lease_cursor: Some((main_inst, cid)),
+                lease_cursor: Some((main_inst, parked)),
                 writable: false,
             })
         }
@@ -9726,7 +9680,7 @@ impl Connection {
             .slots()
             .iter()
             .filter_map(|s| s.btree.as_ref())
-            .map(|b| b.open_cursor_count())
+            .map(|b| b.open_cursor_count() + b.bc_parked_count())
             .sum())
     }
 
@@ -9771,7 +9725,7 @@ impl Connection {
 pub struct TestBlobHandle {
     shared: Arc<ConnectionShared>,
     handle_id: Option<HandleId>,
-    lease_cursor: Option<(SchemaInstanceId, CursorId)>,
+    lease_cursor: Option<(SchemaInstanceId, BcParked)>,
     writable: bool,
 }
 
@@ -9808,13 +9762,19 @@ impl TestBlobHandle {
             )
         } else {
             let read_insts = match lc {
-                Some((inst, _)) => SmallInstVec::single(inst),
+                Some((inst, parked)) => {
+                    if let Some(slot) = inner.db_set.slot_by_instance_mut(inst)
+                        && let Some(ref mut bt) = slot.btree
+                    {
+                        bt.bc_close_parked(parked);
+                    }
+                    SmallInstVec::single(inst)
+                }
                 None => SmallInstVec::single(main_inst),
             };
             inner.finish_activity(
                 hid,
                 ActivityFinish::ReadDone {
-                    lease_cursors: lc.into_iter().collect(),
                     read_instances: read_insts,
                 },
                 &self.shared,
@@ -11163,8 +11123,8 @@ impl ConnectionInner {
 enum MachineStart {
     /// The machine ran the first step.
     Stepped(Result<StepResult>),
-    /// The statement goes to the core's executor; the cursors and instances are handed back.
-    Fallback(Vec<(SchemaInstanceId, CursorId)>, SmallInstVec),
+    /// The statement goes to the core's executor; the instances are handed back.
+    Fallback(SmallInstVec),
 }
 
 impl Statement {
@@ -11405,11 +11365,10 @@ impl Statement {
         hid: HandleId,
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
-        lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
         mapped_program: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
     ) -> MachineStart {
-        self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, mapped_program, 0)
+        self.machine_start_inner(hid, shared, inner, read_instances, mapped_program, 0)
     }
 
     fn machine_start_inner(
@@ -11417,14 +11376,13 @@ impl Statement {
         hid: HandleId,
         shared: &Arc<ConnectionShared>,
         inner: &mut ConnectionInner,
-        lease_cursors: Vec<(SchemaInstanceId, CursorId)>,
         read_instances: SmallInstVec,
         mapped_program: Option<Arc<sqliters_vdbe::vdbeaux::Program>>,
         // sqlite3_step: "while( (rc = sqlite3Step(v))==SQLITE_SCHEMA && cnt++ < SQLITE_MAX_SCHEMA_RETRY )"
         schema_retries: usize,
     ) -> MachineStart {
         let Some(prog) = mapped_program.or_else(|| self.c_machine.clone()) else {
-            return MachineStart::Fallback(lease_cursors, read_instances);
+            return MachineStart::Fallback(read_instances);
         };
         let mut vm = match self.c_machine_vm.take() {
             Some(vm) if Arc::ptr_eq(&vm.prog, &prog) => vm,
@@ -11446,7 +11404,6 @@ impl Statement {
                 self.lifecycle = StatementLifecycle::Running(RunningExec::Machine {
                     vm,
                     no_lock,
-                    lease_cursors,
                     read_instances,
                     function_generation,
                 });
@@ -11456,7 +11413,7 @@ impl Statement {
                 self.c_machine_vm = Some(vm);
                 let fin_res = inner.finish_activity(
                     hid,
-                    ConnectionInner::machine_activity_finish(no_lock, false, lease_cursors, read_instances),
+                    ConnectionInner::machine_activity_finish(no_lock, false, read_instances),
                     shared,
                 );
                 self.lifecycle = StatementLifecycle::Halted {
@@ -11478,7 +11435,7 @@ impl Statement {
                 let _ = self.refresh_open_tx_schemas_as_current(inner);
                 let _ = inner.finish_activity(
                     hid,
-                    ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
+                    ConnectionInner::machine_activity_finish(no_lock, true, read_instances),
                     shared,
                 );
                 MachineStart::Stepped(Err(self.finish_read_machine_error(inner, e, pragma_schema_error_offset)))
@@ -11500,33 +11457,32 @@ impl Statement {
                     // schemas, repreparing, and retrying, because the initial step may have
                     // entered only `prog.btree_mask` (vdbeaux.c:2125-2142).
                     return inner.with_all_btrees(|inner| {
-                        let retry_cursors = lease_cursors.clone();
                         let retry_instances = read_instances.clone();
                         let refreshed = self.refresh_open_tx_schemas_as_current(inner);
                         let _ = inner.finish_activity(
                             hid,
-                            ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
+                            ConnectionInner::machine_activity_finish(no_lock, true, read_instances),
                             shared,
                         );
-                        let (lease_cursors, read_instances) = (retry_cursors, retry_instances);
+                        let read_instances = retry_instances;
                         if let Err(e) = refreshed.map(|_| ()).and_then(|()| self.reprepare_in_open_tx(inner)) {
                             self.read_io_during_prepare = true;
                             return MachineStart::Stepped(Err(self.finish_read_machine_error(inner, e, None)));
                         }
                         if self.c_machine.is_some() {
                             inner.activity.start_with_instances(hid, self.c_is_reader, false, read_instances.clone(), Vec::new());
-                            return self.machine_start_inner(hid, shared, inner, lease_cursors, read_instances, None, schema_retries + 1);
+                            return self.machine_start_inner(hid, shared, inner, read_instances, None, schema_retries + 1);
                         }
-                        MachineStart::Fallback(lease_cursors, read_instances)
+                        MachineStart::Fallback(read_instances)
                     });
                 }
-                MachineStart::Fallback(lease_cursors, read_instances)
+                MachineStart::Fallback(read_instances)
             }
             Err(e) => {
                 self.c_machine_vm = Some(vm);
                 let _ = inner.finish_activity(
                     hid,
-                    ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
+                    ConnectionInner::machine_activity_finish(no_lock, true, read_instances),
                     shared,
                 );
                 MachineStart::Stepped(Err(self.finish_read_machine_error(inner, e, pragma_schema_error_offset)))
@@ -11581,7 +11537,6 @@ impl Statement {
         let StatementLifecycle::Running(RunningExec::Machine {
             vm,
             no_lock,
-            lease_cursors,
             read_instances,
             ..
         }) = prev
@@ -11593,7 +11548,7 @@ impl Statement {
             Err(e) => {
                 let _ = inner.finish_activity(
                     hid,
-                    ConnectionInner::machine_activity_finish(no_lock, true, lease_cursors, read_instances),
+                    ConnectionInner::machine_activity_finish(no_lock, true, read_instances),
                     shared,
                 );
                 Err(self.finish_read_machine_error(inner, e, pragma_schema_error_offset))
@@ -11601,7 +11556,7 @@ impl Statement {
             _ => {
                 let fin_res = inner.finish_activity(
                     hid,
-                    ConnectionInner::machine_activity_finish(no_lock, false, lease_cursors, read_instances),
+                    ConnectionInner::machine_activity_finish(no_lock, false, read_instances),
                     shared,
                 );
                 self.lifecycle = StatementLifecycle::Halted {
@@ -13266,7 +13221,6 @@ impl Statement {
             StatementLifecycle::Running(RunningExec::Machine {
                 mut vm,
                 no_lock,
-                lease_cursors,
                 read_instances,
                 ..
             }) => {
@@ -13275,7 +13229,7 @@ impl Statement {
                 self.c_machine_vm = Some(vm);
                 inner.finish_activity(
                     hid,
-                    ConnectionInner::machine_activity_finish(no_lock, false, lease_cursors, read_instances),
+                    ConnectionInner::machine_activity_finish(no_lock, false, read_instances),
                     shared,
                 )
             }
@@ -14261,7 +14215,7 @@ impl Statement {
 
             StmtCategory::NoLockPragma if self.has_function_list_no_lock_program() => {
                 inner.activity.start(hid, self.c_is_reader, false);
-                match self.machine_start(hid, shared, inner, Vec::new(), SmallInstVec::new(), None) {
+                match self.machine_start(hid, shared, inner, SmallInstVec::new(), None) {
                     MachineStart::Stepped(result) => result,
                     MachineStart::Fallback(..) => unreachable!("prepared function_list program"),
                 }
@@ -14619,22 +14573,19 @@ impl Statement {
                 if point_read {
                     // The machine's SeekGE positions its own cursor. A legacy
                     // lease would read the unrelated leftmost path before the seek.
-                    match self.machine_start(hid, shared, inner, Vec::new(), read_instances, None) {
+                    match self.machine_start(hid, shared, inner, read_instances, None) {
                         MachineStart::Stepped(result) => return result,
-                        MachineStart::Fallback(_, instances) => read_instances = instances,
+                        MachineStart::Fallback(instances) => read_instances = instances,
                     }
                 }
 
-                let mut lease_cursors: Vec<(SchemaInstanceId, CursorId)> = Vec::new();
-
                 // Run the compiled VDBE program one row per step.
                 if !point_read && (self.c_machine.is_some() || mapped_program.is_some()) {
-                    match self.machine_start(hid, shared, inner, lease_cursors, read_instances, mapped_program) {
+                    match self.machine_start(hid, shared, inner, read_instances, mapped_program) {
                         MachineStart::Stepped(r) => return r,
                         // (the program is of another schema version, or names a database the
                         // engine did not put in a transaction: the core's executor)
-                        MachineStart::Fallback(lc, ri) => {
-                            lease_cursors = lc;
+                        MachineStart::Fallback(ri) => {
                             read_instances = ri;
                         }
                     }
@@ -14726,17 +14677,13 @@ impl Statement {
                                 StatementLifecycle::Running(RunningExec::MaterializedRead {
                                     rows: iter,
                                     vm_steps,
-                                    lease_cursors,
                                     read_instances,
                                 });
                             Ok(StepResult::Row(Row::new(first_row)))
                         } else {
                             let fin_res = inner.finish_activity(
                                 hid,
-                                ActivityFinish::ReadDone {
-                                    lease_cursors,
-                                    read_instances,
-                                },
+                                ActivityFinish::ReadDone { read_instances },
                                 shared,
                             );
                             if let Err(e) = fin_res {
@@ -14752,10 +14699,7 @@ impl Statement {
                     Err(e) => {
                         let _ = inner.finish_activity(
                             hid,
-                            ActivityFinish::ReadAborted {
-                                lease_cursors,
-                                read_instances,
-                            },
+                            ActivityFinish::ReadAborted { read_instances },
                             shared,
                         );
                         self.lifecycle = StatementLifecycle::Halted {
@@ -14940,7 +14884,6 @@ impl Statement {
                     let cleanup = inner.finish_activity(
                         hid,
                         ActivityFinish::ReadAborted {
-                            lease_cursors: Vec::new(),
                             read_instances: started_read_instances,
                         },
                         shared,
@@ -15254,16 +15197,13 @@ impl Statement {
             RunningExec::MaterializedRead {
                 rows,
                 vm_steps,
-                lease_cursors,
                 read_instances,
             } => {
                 if let Err(e) = inner.check_any_interrupted() {
-                    let cursors = std::mem::take(lease_cursors);
                     let r_insts = std::mem::take(read_instances);
                     let _ = inner.finish_activity(
                         hid,
                         ActivityFinish::ReadAborted {
-                            lease_cursors: cursors,
                             read_instances: r_insts,
                         },
                         shared,
@@ -15272,53 +15212,6 @@ impl Statement {
                         last_error: Some(e.clone()),
                     };
                     return Err(e);
-                }
-
-                for &(inst, cid) in lease_cursors.iter() {
-                    let Some(slot) = inner.db_set.slot_by_instance_mut(inst) else {
-                        continue;
-                    };
-                    let Some(ref mut bt) = slot.btree else {
-                        continue;
-                    };
-                    if let Some(&BtreeCursorState::Fault(code)) = bt.cursor_state(cid) {
-                        let msg = if code == extended::SQLITE_ABORT_ROLLBACK {
-                            "abort due to ROLLBACK"
-                        } else {
-                            ErrorCode::from_raw_primary(code).as_str()
-                        };
-                        let err = SqliteError::with_extended(code, msg);
-                        let cursors = std::mem::take(lease_cursors);
-                        let r_insts = std::mem::take(read_instances);
-                        let _ = inner.finish_activity(
-                            hid,
-                            ActivityFinish::ReadAborted {
-                                lease_cursors: cursors,
-                                read_instances: r_insts,
-                            },
-                            shared,
-                        );
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(err.clone()),
-                        };
-                        return Err(err);
-                    }
-                    if let Err(e) = bt.restore_cursor_position(cid) {
-                        let cursors = std::mem::take(lease_cursors);
-                        let r_insts = std::mem::take(read_instances);
-                        let _ = inner.finish_activity(
-                            hid,
-                            ActivityFinish::ReadAborted {
-                                lease_cursors: cursors,
-                                read_instances: r_insts,
-                            },
-                            shared,
-                        );
-                        self.lifecycle = StatementLifecycle::Halted {
-                            last_error: Some(e.clone()),
-                        };
-                        return Err(e);
-                    }
                 }
 
                 if let Some(ops) = vm_steps.as_mut().and_then(Iterator::next) {
@@ -15330,12 +15223,10 @@ impl Statement {
                 if let Some(vals) = rows.next() {
                     Ok(StepResult::Row(Row::new(vals)))
                 } else if let Some(e) = self.deferred_error.take() {
-                    let cursors = std::mem::take(lease_cursors);
                     let r_insts = std::mem::take(read_instances);
                     let _ = inner.finish_activity(
                         hid,
                         ActivityFinish::ReadAborted {
-                            lease_cursors: cursors,
                             read_instances: r_insts,
                         },
                         shared,
@@ -15345,12 +15236,10 @@ impl Statement {
                     };
                     Err(e)
                 } else {
-                    let cursors = std::mem::take(lease_cursors);
                     let r_insts = std::mem::take(read_instances);
                     let fin_res = inner.finish_activity(
                         hid,
                         ActivityFinish::ReadDone {
-                            lease_cursors: cursors,
                             read_instances: r_insts,
                         },
                         shared,

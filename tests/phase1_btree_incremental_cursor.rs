@@ -18,9 +18,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sqliters::btree::{
-    Btree, BtreeCursorState, BtreePageType, CursorKind, ParsedPage, SkipNext, raw_page_header,
+use sqliters::btree::btcursor::{
+    CURSOR_FAULT, CURSOR_INVALID, CURSOR_REQUIRESEEK, CURSOR_SKIPNEXT, CURSOR_VALID,
 };
+use sqliters::btree::{Btree, BtreePageType, CursorKind, ParsedPage, raw_page_header};
 use sqliters::pager::TransactionState;
 use sqliters::types::{
     Collation, ErrorCode, KeySortOrder, LockGeometry, Pgno, Result, Value, decode_record,
@@ -812,11 +813,8 @@ fn test_table_cursor_mid_scan_mutations_forward_and_reverse_match_c_sqlite() {
                 for del_id in 26..=40i64 {
                     bt.delete_table(tbl_root, del_id).unwrap();
                 }
-                // Verify mutation invalidated `cur` into `RequireSeek`
-                assert!(matches!(
-                    bt.cursor_state(cur),
-                    Some(BtreeCursorState::RequireSeek { .. })
-                ));
+                // Verify mutation invalidated `cur` into `CURSOR_REQUIRESEEK`
+                assert_eq!(bt.cursor_e_state(cur), Some(CURSOR_REQUIRESEEK));
                 for k in -20..=-1i64 {
                     let rec = encode_record(&[Value::Null, Value::Blob(vec![0u8; 900])]);
                     bt.insert_table(tbl_root, k, &rec).unwrap();
@@ -994,10 +992,8 @@ fn test_index_cursor_mid_scan_delete_interior_and_leaf_cells_and_splits() {
     let mut ok = bt.cursor_first(cur).unwrap();
     while ok {
         let on_interior = {
-            let Some(BtreeCursorState::Valid { stack, .. }) = bt.cursor_state(cur) else {
-                panic!("expected Valid cursor");
-            };
-            let top_pgno = stack.last().unwrap().pgno;
+            assert_eq!(bt.cursor_e_state(cur), Some(CURSOR_VALID));
+            let top_pgno = bt.cursor_current_pgno(cur).expect("valid cursor page");
             let usable = bt.pager().usable_size();
             let raw = bt.pager_mut().read_page(top_pgno).unwrap();
             raw_page_header(top_pgno, usable, raw).unwrap().0 == BtreePageType::IndexInterior
@@ -1030,10 +1026,10 @@ fn test_index_cursor_mid_scan_delete_interior_and_leaf_cells_and_splits() {
                 bt.delete_index(idx_root, &[Value::Integer(k), Value::Integer(rid)], &orders,)
                     .unwrap()
             );
-            // Verify `restore_cursor_position` lands with `SkipForward` when probed via `cursor_is_eof`
+            // Verify `restore_cursor_position` lands in `CURSOR_SKIPNEXT` when probed via `cursor_is_eof`
             let _ = bt.cursor_is_eof(cur).unwrap();
-            if let Some(BtreeCursorState::Valid { skip_next, .. }) = bt.cursor_state(cur) {
-                assert_eq!(*skip_next, SkipNext::SkipForward);
+            if bt.cursor_e_state(cur) == Some(CURSOR_SKIPNEXT) {
+                assert_ne!(bt.cursor_skip_next(cur).unwrap_or(0), 0);
             }
         }
 
@@ -1216,8 +1212,9 @@ fn test_multilevel_index_btree_inorder_asc_desc_nulls_and_overflow_keys() {
     let mut interior_visited = 0usize;
     let mut ok = bt.cursor_first(cur).unwrap();
     while ok {
-        if let Some(BtreeCursorState::Valid { stack, .. }) = bt.cursor_state(cur) {
-            let pgno = stack.last().unwrap().pgno;
+        if bt.cursor_e_state(cur) == Some(CURSOR_VALID)
+            && let Some(pgno) = bt.cursor_current_pgno(cur)
+        {
             let usable = bt.pager().usable_size();
             let raw = bt.pager_mut().read_page(pgno).unwrap();
             if raw_page_header(pgno, usable, raw).unwrap().0 == BtreePageType::IndexInterior {
@@ -1418,11 +1415,8 @@ fn test_rollback_trip_cursors_full_and_write_only_abort_rollback() {
         assert_eq!(wr_err.extended_code, extended::SQLITE_ABORT_ROLLBACK);
         bt.close_cursor(wr_cur);
 
-        // Read-only cursor MUST be in `RequireSeek` and seamlessly resume from 25 -> 26..=60!
-        assert!(matches!(
-            bt.cursor_state(ro_cur),
-            Some(BtreeCursorState::RequireSeek { .. })
-        ));
+        // Read-only cursor MUST be in `CURSOR_REQUIRESEEK` and seamlessly resume from 25 -> 26..=60!
+        assert_eq!(bt.cursor_e_state(ro_cur), Some(CURSOR_REQUIRESEEK));
         assert_eq!(bt.cursor_rowid(ro_cur).unwrap(), 25);
         let mut tail_ids = Vec::new();
         while bt.cursor_next(ro_cur).unwrap() {
@@ -1663,23 +1657,14 @@ fn test_trip_cursors_write_only_save_error_propagates_and_faults_all_cursors() {
         let ro_already_saved = bt.open_table_cursor(tbl_root, false);
         assert!(bt.cursor_first(ro_already_saved).unwrap());
         assert!(bt.save_cursor_position(ro_already_saved).unwrap());
-        assert!(matches!(
-            bt.cursor_state(ro_already_saved),
-            Some(BtreeCursorState::RequireSeek { .. })
-        ));
+        assert_eq!(bt.cursor_e_state(ro_already_saved), Some(CURSOR_REQUIRESEEK));
 
         let ro_unpositioned = bt.open_table_cursor(tbl_root, false);
-        assert_eq!(
-            bt.cursor_state(ro_unpositioned),
-            Some(&BtreeCursorState::Invalid)
-        );
+        assert_eq!(bt.cursor_e_state(ro_unpositioned), Some(CURSOR_INVALID));
 
         let ro_overflow = bt.open_index_cursor(idx_root, Vec::new(), false);
         assert!(bt.cursor_first(ro_overflow).unwrap());
-        assert!(matches!(
-            bt.cursor_state(ro_overflow),
-            Some(BtreeCursorState::Valid { .. })
-        ));
+        assert_eq!(bt.cursor_e_state(ro_overflow), Some(CURSOR_VALID));
 
         let wr_cur = bt.open_table_cursor(tbl_root, true);
         assert!(bt.cursor_last(wr_cur).unwrap());
@@ -1698,8 +1683,13 @@ fn test_trip_cursors_write_only_save_error_propagates_and_faults_all_cursors() {
 
         for cid in [ro_already_saved, ro_unpositioned, ro_overflow, wr_cur] {
             assert_eq!(
-                bt.cursor_state(cid),
-                Some(&BtreeCursorState::Fault(ErrorCode::Interrupt as i32)),
+                bt.cursor_e_state(cid),
+                Some(CURSOR_FAULT),
+                "every open cursor must escalate to CURSOR_FAULT"
+            );
+            assert_eq!(
+                bt.cursor_fault_code(cid),
+                Some(ErrorCode::Interrupt as i32),
                 "every open cursor must escalate to Fault(err.extended_code)"
             );
             let step_err = bt.cursor_next(cid).unwrap_err();
@@ -1763,10 +1753,8 @@ fn test_trip_cursors_write_only_save_error_propagates_and_faults_all_cursors() {
         assert_eq!(bt.transaction_state(), TransactionState::Read);
 
         for cid in [ro_saved, ro_corrupt, wr_cur] {
-            assert_eq!(
-                bt.cursor_state(cid),
-                Some(&BtreeCursorState::Fault(ErrorCode::Corrupt as i32))
-            );
+            assert_eq!(bt.cursor_e_state(cid), Some(CURSOR_FAULT));
+            assert_eq!(bt.cursor_fault_code(cid), Some(ErrorCode::Corrupt as i32));
         }
     }
 }

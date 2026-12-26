@@ -12,7 +12,6 @@ mod pins;
 pub mod ptrmap;
 
 use std::cmp::Ordering;
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -41,11 +40,9 @@ use sqliters_pager::{
     WalCheckpointMode, WalCheckpointResult, create_super_journal_file,
 };
 use sqliters_types::{
-    ErrorCode, IntRangeProbe, KeySortOrder, Pgno, RawRecordKey, Result, SqliteError,
-    TextEncoding, Value, compare_raw_record_range, compare_raw_records_with_encoding,
-    compare_records_with_encoding, decode_record_with_encoding,
-    extended, get_varint, get_varint_i64, push_varint, put_varint,
-    varint_len,
+    ErrorCode, KeySortOrder, Pgno, Result, SqliteError, TextEncoding, Value,
+    compare_raw_records_with_encoding, extended, get_varint_i64, push_varint,
+    put_varint, varint_len,
 };
 use sqliters_vfs::{OpenFlags, Vfs};
 
@@ -132,12 +129,11 @@ impl BtShared {
     }
 }
 
-pub use cursor::{
-    BTCURSOR_MAX_DEPTH, BtreeCursorState, CursorId, CursorKind, CursorPagePos, CursorStack,
-    SavedCursorKey, SkipNext,
+pub use btcursor::{
+    CURSOR_FAULT, CURSOR_INVALID, CURSOR_REQUIRESEEK, CURSOR_SKIPNEXT, CURSOR_VALID, TransferSrc,
 };
-pub use insert::{AppendCursor, TransferDest};
-pub use btcursor::TransferSrc;
+pub use cursor::{BTCURSOR_MAX_DEPTH, CursorId, CursorKind};
+pub use insert::TransferDest;
 pub use integrity::IntegrityReport;
 pub use page::{
     BtreePageType, IndexInteriorCell, IndexLeafCell, ParsedPage, PayloadBounds, RawIndexCell,
@@ -151,21 +147,7 @@ pub use page::{
     seek_table_leaf_cell, table_interior_right_child, table_leaf_cell_has_rowid,
     try_delete_table_leaf_in_place,
 };
-pub use pins::{IdxScan, VC_READ, VC_READ2, VC_WRITE};
 pub use ptrmap::{PtrmapType, RootPageMove, is_ptrmap_page, ptrmap_offset, ptrmap_pageno};
-
-/// Column projection descriptor for single-row `rowid` point `SELECT` fast path.
-#[derive(Clone, Debug)]
-pub enum PointProjCol {
-    /// Projects the row's `rowid` / `INTEGER PRIMARY KEY` (`Value::Integer(rowid)`).
-    Rowid,
-    /// Projects stored record column `col_idx` (0-based within the physical table record),
-    /// substituting `default_val` (or `Value::Null` when `None`) if the stored record omits it.
-    Column {
-        col_idx: u16,
-        default_val: Option<Value>,
-    },
-}
 
 /// Page allocation search policy (`BTALLOC_ANY`, `BTALLOC_EXACT`, `BTALLOC_LE` in `btree.c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,40 +159,6 @@ pub enum AllocMode {
     Near(Pgno),
     Exact(Pgno),
     Le(Pgno),
-}
-
-/// Outcome of [`Btree::seek_table_row_local`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TableRowSeek {
-    /// No row with that `rowid`.
-    Missing,
-    /// Row found with its whole record on the leaf (copied out); `(leaf_pgno, cell_idx)` is
-    /// where it sits.
-    Local { leaf_pgno: Pgno, cell_idx: usize },
-    /// Row found, but its record is not available as one in-page slice (nothing copied): it
-    /// continues on overflow pages, or the page is a 64 KiB page.
-    Spilled,
-}
-
-/// [`compare_raw_record_range`] with the all-integer shortcut of an [`IntRangeProbe`] built
-/// from the same arguments: the probe answers for the records it can decide, and every other
-/// record takes the general comparison.
-#[inline(always)]
-fn compare_index_cell_range(
-    probe: Option<&IntRangeProbe>,
-    rec: &[u8],
-    prefix_values: &[Value],
-    lower_bound: Option<(&Value, bool)>,
-    upper_bound: Option<(&Value, bool)>,
-    orders: &[KeySortOrder],
-    enc: TextEncoding,
-) -> Result<Ordering> {
-    if let Some(p) = probe
-        && let Some(ord) = p.compare(rec)
-    {
-        return Ok(ord);
-    }
-    compare_raw_record_range(rec, prefix_values, lower_bound, upper_bound, orders, enc)
 }
 
 /// Chooses how many free pages to reclaim, given schema name, page count,
@@ -256,13 +204,6 @@ pub struct BtShared {
     bal_sz: Vec<u16>,
     /// Decision trace only: an insert (not a delete) is running.
     tr_ins: bool,
-    /// `(table root, rowid, serial)` of rows a table insert replaced where they were, without
-    /// `balance()`, while no later write touched that tree: C's write cursor is then still
-    /// valid on the row with `BTCF_ValidNKey` set ([`Self::in_place_row`]). At most one entry
-    /// per tree; any modification of the tree drops its entry (`saveAllCursors`).
-    in_place_rows: Vec<(Pgno, i64, u64)>,
-    /// Source of the serial numbers in `in_place_rows`.
-    in_place_serial: u64,
     /// The insert being run stores a cell prepared by `sqlite3BtreeTransferRow`
     /// (`BTREE_PREFORMAT`): its overflow pages are allocated with `nearby = 0`.
     preformat: bool,
@@ -278,43 +219,13 @@ pub struct BtShared {
     /// The cursors of suspended statements of the machine (`BtShared.pCursor`, see
     /// `btcursor.rs`).
     pub(crate) bcs: Vec<btcursor::BcSlot>,
-    /// The page stacks of the C cursors of the running statement (see `pins.rs`).
+    /// Temporary cursor page-pin stacks borrowed by the balancer (see `pins.rs`).
     pub(crate) vcursors: Vec<pins::VCursor>,
-    /// Start index in `vcursors` of each nested statement frame.
-    pub(crate) vc_frames: Vec<usize>,
     /// `Schema.cache_size != 0`: the cache size of this database was set — by the first
     /// schema load (`sqlite3InitOne`) or by `PRAGMA cache_size`.
     schema_cache_size_set: bool,
-    /// `(table root, rowid)` that `OP_NewRowid` just produced on the statement's write cursor:
-    /// the `OP_Insert` of exactly that row uses the cursor where `sqlite3BtreeLast` left it
-    /// (`OPFLAG_USESEEKRESULT`) instead of seeking.
-    pub(crate) new_rowid_hint: Option<(Pgno, i64)>,
-    /// `OPFLAG_SAVEPOSITION` of the `OP_Insert` / `OP_Delete` the statement runs on its table
-    /// write cursor (a one-pass UPDATE / DELETE over several rows).
-    pub(crate) c_save_position: Option<Pgno>,
-    /// `sqlite3BtreeIndexMoveto` took its first shortcut (the cursor is on the last cell of
-    /// the index and the key is not smaller): the search of that leaf that follows here only
-    /// places the cursor, C compared no other cell.
-    pub(crate) c_idx_search_quiet: bool,
-    /// Index scans run while the read functions were not moving C's cursors.
-    pub(crate) idx_scans: Vec<pins::IdxScan>,
-    pub(crate) c_defer_idx: bool,
-    /// Root of the index whose write cursor `OP_NoConflict` just placed for the key that is
-    /// about to be inserted (`OPFLAG_USESEEKRESULT`).
-    pub(crate) idx_seek_hint: Vec<Pgno>,
-    /// Roots of PRIMARY KEY b-trees of WITHOUT ROWID tables the statements touched.
-    pub(crate) wr_roots: Vec<Pgno>,
     /// `BtShared.openFlags & BTREE_SINGLE`: an ephemeral table (`OP_OpenEphemeral`).
     pub(crate) single: bool,
-    /// Index roots in `pTab->pIndex` order, for the tables the statement writes.
-    pub(crate) idx_order: Vec<Pgno>,
-    /// Per nested program frame: what `vc_frame_pop` puts back.
-    pub(crate) frame_saved: Vec<(Option<Pgno>, usize)>,
-    /// Roots of the b-trees whose scans are delivering rows right now (innermost last).
-    pub(crate) read_scans: Vec<Pgno>,
-    /// The cursor (index into `vcursors`) the write that is starting goes through: it keeps
-    /// its pages when the other cursors on the tree are saved (`usize::MAX`: none).
-    pub(crate) vc_keep: usize,
     /// `BtShared.pLock` (btreeInt.h:452): the table locks of the sharable handles.
     pub(crate) sc_locks: Vec<BtLock>,
     /// `BtShared.pWriter`: the handle (by id) with the write transaction.
@@ -1373,20 +1284,8 @@ impl BtShared {
             auto_vacuum_pages: None,
             bcs: Vec::new(),
             vcursors: Vec::new(),
-            vc_frames: Vec::new(),
             schema_cache_size_set: false,
-            new_rowid_hint: None,
-            c_save_position: None,
-            c_idx_search_quiet: false,
-            idx_scans: Vec::new(),
-            c_defer_idx: false,
-            idx_seek_hint: Vec::new(),
-            wr_roots: Vec::new(),
             single: false,
-            idx_order: Vec::new(),
-            frame_saved: Vec::new(),
-            read_scans: Vec::new(),
-            vc_keep: usize::MAX,
             sc_locks: Vec::new(),
             sc_writer: None,
             #[cfg(feature = "unlock-notify")]
@@ -1413,8 +1312,6 @@ impl BtShared {
             bal_ap: Vec::new(),
             bal_sz: Vec::new(),
             tr_ins: false,
-            in_place_rows: Vec::new(),
-            in_place_serial: 0,
             preformat: false,
             transfer_cell: None,
             pay_zero: 0,
@@ -1857,7 +1754,7 @@ impl BtShared {
         // saved (they go on after the rollback); they are tripped only if saving fails.
         let (trip_code, write_only, save_res) = if trip_code == 0 {
             match self.save_cursors_for_mutation(None, None) {
-                Ok(()) => (0, write_only, Ok(())),
+                Ok(_) => (0, write_only, Ok(())),
                 Err(e) => (e.extended_code, false, Err(e)),
             }
         } else {
@@ -2643,108 +2540,6 @@ impl BtShared {
         Ok(())
     }
 
-    /// `accessPayload(pCur, 0, nKey, buf, 0)` for a cell whose payload continues on overflow
-    /// pages (the key comparison of `sqlite3BtreeIndexMoveto`): each overflow page that holds
-    /// part of the `remaining` bytes is fetched through the page cache and released again
-    /// (`sqlite3PagerGet(.., PAGER_GET_READONLY)`, `sqlite3PagerUnref`) — unless it can be
-    /// read directly from the file (`sqlite3PagerDirectReadOk`).
-    pub(crate) fn c_overflow_refs(&mut self, first: Pgno, mut remaining: usize) -> Result<()> {
-        let usable = self.pager.usable_size() as usize;
-        let per_page = usable.saturating_sub(4).max(1);
-        let n_page = self.pager.page_count();
-        let mut next = first;
-        let mut hops = 0u32;
-        while remaining > 0 && next != 0 && next <= n_page && hops <= n_page {
-            hops += 1;
-            let direct = self.pager.direct_overflow_read_ok(next);
-            if !direct {
-                self.pager.page_ref(next)?;
-            }
-            let nxt = {
-                let raw = self.pager.read_page_unchecked(next)?;
-                u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
-            };
-            if !direct {
-                self.pager.page_unref(next);
-            }
-            remaining = remaining.saturating_sub(per_page);
-            next = nxt;
-        }
-        Ok(())
-    }
-
-    fn read_full_payload(
-        &mut self,
-        total_len: u32,
-        local_payload: &[u8],
-        mut next_ovfl: Option<Pgno>,
-    ) -> Result<Vec<u8>> {
-        let total = total_len as usize;
-        if local_payload.len() >= total {
-            return Ok(local_payload[..total].to_vec());
-        }
-        let usable = self.pager.usable_size() as usize;
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(local_payload);
-
-        let max_hops = self.pager.page_count() as usize + 1;
-        let mut hops = 0usize;
-        while out.len() < total {
-            self.check_interrupted()?;
-            let Some(ovfl_pgno) = next_ovfl.filter(|&p| p != 0) else {
-                return Err(crate::corrupt_bkpt(
-                    "overflow chain ended prematurely before payload length",
-                ));
-            };
-            hops += 1;
-            if hops > max_hops {
-                return Err(crate::corrupt_bkpt(
-                    "cycle detected in overflow page chain",
-                ));
-            }
-            let raw = self.pager.read_page_unchecked(ovfl_pgno)?;
-            let nxt = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-            let remaining = total - out.len();
-            let take = remaining.min(usable - 4);
-            out.extend_from_slice(&raw[4..4 + take]);
-            next_ovfl = if nxt == 0 { None } else { Some(nxt) };
-        }
-        Ok(out)
-    }
-
-    fn free_overflow_chain(&mut self, mut first_ovfl: Option<Pgno>) -> Result<()> {
-        let max_hops = self.pager.page_count() as usize + 1;
-        let mut hops = 0usize;
-        while let Some(pgno) = first_ovfl.filter(|&p| p != 0) {
-            hops += 1;
-            if hops > max_hops {
-                return Err(crate::corrupt_bkpt(
-                    "cycle detected freeing overflow chain",
-                ));
-            }
-            let nxt = {
-                let raw = self.pager.read_page_unchecked(pgno)?;
-                u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
-            };
-            // `clearCellOverflow`: every page but the last is fetched (`getOverflowPage`, for
-            // its next pointer) and freed while referenced; the last one is only looked up.
-            if nxt != 0 {
-                self.pin(pgno)?;
-                if self.pager.page_refcount(pgno) != 1 {
-                    self.unpin(pgno);
-                    return Err(Self::overflow_page_in_use(pgno));
-                }
-                let r = self.free_page_held(pgno);
-                self.unpin(pgno);
-                r?;
-            } else {
-                self.free_last_overflow_page(pgno)?;
-            }
-            first_ovfl = if nxt == 0 { None } else { Some(nxt) };
-        }
-        Ok(())
-    }
-
     fn read_parsed_page(&mut self, pgno: Pgno) -> Result<ParsedPage> {
         let usable = self.pager.usable_size();
         let raw = self.pager.read_page(pgno)?;
@@ -3174,189 +2969,48 @@ impl BtShared {
     // Table B+Tree Queries, Seeks, Inserts (with Splitting), and Deletes
     // ========================================================================
 
-    /// Scans all `(rowid, payload_bytes)` entries of a Table B+Tree in ascending `rowid` order.
+    /// Scans all `(rowid, payload_bytes)` entries of a Table B+Tree in ascending `rowid` order
+    /// using C's [`BtCursor`](btcursor::BtCursor).
     pub fn scan_table(&mut self, root_pgno: Pgno) -> Result<Vec<(i64, Vec<u8>)>> {
-        if self.pager.page_count() == 0 {
+        if self.pager.page_count() == 0 || root_pgno == 0 {
             return Ok(Vec::new());
         }
-        let mut out = Vec::new();
-        let vc = self.vc_open_read(root_pgno);
-        self.vc_move_to_root(vc)?;
-        self.collect_table_entries(root_pgno, &mut out)?;
-        Ok(out)
-    }
-
-    fn collect_table_entries(&mut self, pgno: Pgno, out: &mut Vec<(i64, Vec<u8>)>) -> Result<()> {
-        self.check_interrupted()?;
-        let parsed = self.read_parsed_page(pgno)?;
-        match parsed {
-            ParsedPage::TableLeaf { cells } => {
-                for c in cells {
-                    self.check_interrupted()?;
-                    let payload = self.read_full_payload(
-                        c.total_payload_len,
-                        &c.local_payload,
-                        c.overflow_page,
-                    )?;
-                    out.push((c.rowid, payload));
-                }
-                Ok(())
+        let mut cur = self.bc_cursor(root_pgno, false, false)?;
+        let res = (|| {
+            let mut out = Vec::new();
+            if self.bc_first(&mut cur)? {
+                return Ok(out);
             }
-            ParsedPage::TableInterior { cells, right_child } => {
-                for c in cells {
-                    self.pin(c.left_child)?;
-                    let r = self.collect_table_entries(c.left_child, out);
-                    self.unpin(c.left_child);
-                    r?;
+            loop {
+                self.check_interrupted()?;
+                let rowid = self.bc_integer_key(&mut cur)?;
+                let payload = self.read_bt_payload_interruptible(&mut cur)?;
+                out.push((rowid, payload));
+                if !self.bc_next(&mut cur)? {
+                    break;
                 }
-                self.pin(right_child)?;
-                let r = self.collect_table_entries(right_child, out);
-                self.unpin(right_child);
-                r
             }
-            _ => Err(crate::corrupt_bkpt(format!(
-                "expected table B-tree page at {pgno}, found {:?}",
-                parsed.page_type()
-            ))),
-        }
+            Ok(out)
+        })();
+        self.bc_close_cursor(&mut cur);
+        res
     }
 
     /// Point-lookup by `rowid` in O(log N) page reads (`sqlite3BtreeTableMoveto`).
     pub fn seek_table_rowid(&mut self, root_pgno: Pgno, rowid: i64) -> Result<Option<Vec<u8>>> {
-        // (the modelled cursor already found the row)
-        if let Some((pg, ix)) = self.emu_seek_rowid_pos(root_pgno, rowid)? {
-            let usable = self.pager.usable_size();
-            let hit = {
-                let raw = self.pager.read_page(pg)?;
-                let (_, n_cell, _) = raw_page_header(pg, usable, raw)?;
-                if ix < n_cell {
-                    let (_, start, len, total, ovfl) =
-                        table_leaf_cell_layout(pg, usable, raw, n_cell, ix)?;
-                    if ovfl.is_none() {
-                        return Ok(Some(raw[start..start + len].to_vec()));
-                    }
-                    Some((total, raw[start..start + len].to_vec(), ovfl))
-                } else {
-                    None
-                }
-            };
-            if let Some((total, local, ovfl)) = hit {
-                return self.read_full_payload(total, &local, ovfl).map(Some);
-            }
-        }
-        if self.pager.page_count() == 0 {
+        if self.pager.page_count() == 0 || root_pgno == 0 {
             return Ok(None);
         }
-        let usable = self.pager.usable_size();
-        let mut cur_pgno = root_pgno;
-        // (No cursor is modelled for this lookup: the core uses it both where C seeks a
-        // read cursor and where C positions the write cursor with `OP_NotExists`.)
-        loop {
-            self.check_interrupted()?;
-            let hit_or_next = {
-                let raw = self.pager.read_page(cur_pgno)?;
-                match peek_page_type(cur_pgno, usable, raw)? {
-                    BtreePageType::TableLeaf => {
-                        match seek_table_leaf_cell(cur_pgno, usable, raw, rowid)? {
-                            Some(cell_hit) => Ok(Some(cell_hit)),
-                            None => return Ok(None),
-                        }
-                    }
-                    BtreePageType::TableInterior => {
-                        let (_, next_pgno) =
-                            find_table_interior_child(cur_pgno, usable, raw, rowid)?;
-                        Err(next_pgno)
-                    }
-                    _ => {
-                        return Err(crate::corrupt_bkpt(format!(
-                            "expected table page at {cur_pgno}"
-                        )));
-                    }
-                }
-            };
-            match hit_or_next {
-                Ok(Some((total_payload_len, local_payload, overflow_page))) => {
-                    let full =
-                        self.read_full_payload(total_payload_len, &local_payload, overflow_page)?;
-                    return Ok(Some(full));
-                }
-                Ok(None) => return Ok(None),
-                Err(next_pgno) => cur_pgno = next_pgno,
+        self.check_interrupted()?;
+        let mut cur = self.bc_cursor(root_pgno, false, false)?;
+        let res = (|| {
+            if self.bc_table_moveto(&mut cur, rowid, false)? != 0 {
+                return Ok(None);
             }
-        }
-    }
-
-    /// Point lookup of `rowid` that follows the same descent as [`Self::cursor_seek_rowid`] and,
-    /// when the row's record is stored entirely on its leaf (and the page is smaller than
-    /// 64 KiB), copies it into `record` (cleared first) and reports where the row sits — the
-    /// position accepted by [`Self::insert_table_at`] / [`Self::delete_table_at`]. No cursor is
-    /// opened.
-    pub fn seek_table_row_local(
-        &mut self,
-        root_pgno: Pgno,
-        rowid: i64,
-        record: &mut Vec<u8>,
-    ) -> Result<TableRowSeek> {
-        record.clear();
-        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
-        // schema); only an empty file reads as an empty b-tree.
-        if root_pgno == 0 {
-            return Err(crate::corrupt_bkpt("database disk image is malformed"));
-        }
-        if self.pager.page_count() == 0 {
-            return Ok(TableRowSeek::Missing);
-        }
-        let usable = self.pager.usable_size();
-        let mut cur_pgno = root_pgno;
-        // (The caller placed the statement's write cursor with `OP_SeekRowid` /
-        // `OP_NotExists` — `cc_seek_rowid`; when it is on the row, the row is read from the
-        // leaf the cursor holds.)
-        {
-            let vc = self.vc_open(root_pgno, pins::VC_WRITE);
-            if self.vcursors[vc].valid
-                && self.vcursors[vc].nkey == Some(rowid)
-                && self.vc_depth(vc) > 0
-            {
-                cur_pgno = self.vc_path(vc)[self.vc_depth(vc) - 1];
-            }
-        }
-        for _ in 0..BTCURSOR_MAX_DEPTH {
-            let raw = self.pager.read_page(cur_pgno)?;
-            let (ptype, n_cell, _) = raw_page_header(cur_pgno, usable, raw)?;
-            match ptype {
-                BtreePageType::TableLeaf => {
-                    return Ok(
-                        match binary_search_table_leaf_with_span(
-                            cur_pgno, usable, raw, n_cell, rowid,
-                        )? {
-                            Ok((cell_idx, Some((p_start, p_end)))) => {
-                                record.extend_from_slice(
-                                    &raw[usize::from(p_start)..usize::from(p_end)],
-                                );
-                                TableRowSeek::Local {
-                                    leaf_pgno: cur_pgno,
-                                    cell_idx,
-                                }
-                            }
-                            Ok((_, None)) => TableRowSeek::Spilled,
-                            Err(_) => TableRowSeek::Missing,
-                        },
-                    );
-                }
-                BtreePageType::TableInterior => {
-                    let (_, child) = find_table_interior_child(cur_pgno, usable, raw, rowid)?;
-                    cur_pgno = child;
-                }
-                other => {
-                    return Err(crate::corrupt_bkpt(format!(
-                        "expected table B-tree page at {cur_pgno}, found {other:?}"
-                    )));
-                }
-            }
-        }
-        Err(crate::corrupt_bkpt(
-            "btree depth exceeded BTCURSOR_MAX_DEPTH in seek_table_row_local",
-        ))
+            self.read_bt_payload_interruptible(&mut cur).map(Some)
+        })();
+        self.bc_close_cursor(&mut cur);
+        res
     }
 
     /// Calls `f` with the whole record of `rowid` in the Table B+Tree rooted at `root_pgno`
@@ -3406,264 +3060,14 @@ impl BtShared {
         f(&full).map(Some)
     }
 
-    /// Returns the maximum existing `rowid` in a Table B+Tree (`None` if empty) in O(log N) page reads.
-    pub fn max_table_rowid(&mut self, root_pgno: Pgno) -> Result<Option<i64>> {
-        if self.pager.page_count() == 0 {
-            return Ok(None);
-        }
-        let usable = self.pager.usable_size();
-        let mut cur_pgno = root_pgno;
-        loop {
-            let raw = self.pager.read_page(cur_pgno)?;
-            match peek_page_type(cur_pgno, usable, raw)? {
-                BtreePageType::TableLeaf => return last_table_leaf_rowid(cur_pgno, usable, raw),
-                BtreePageType::TableInterior => {
-                    cur_pgno = table_interior_right_child(cur_pgno, usable, raw)?;
-                }
-                _ => {
-                    return Err(crate::corrupt_bkpt(
-                        "expected table page in max_table_rowid",
-                    ));
-                }
-            }
-        }
-    }
-
-    /// `sqlite3BtreeLast` on the statement's write cursor of table `root_pgno` (the first
-    /// step of `OP_NewRowid`): the cursor goes to the root (`moveToRoot`) and down the
-    /// right-most children (`moveToRightmost`), and stays on the last leaf. Returns the
-    /// largest rowid.
-    fn last_rowid_on_write_cursor(&mut self, root_pgno: Pgno) -> Result<Option<i64>> {
-        if self.pager.page_count() == 0 {
-            return Ok(None);
-        }
-        let usable = self.pager.usable_size();
-        let vc = self.vc_open(root_pgno, pins::VC_WRITE);
-        // "If the cursor already points to the last entry, this is a no-op."
-        if self.vcursors[vc].valid && self.vcursors[vc].at_last && self.vc_depth(vc) > 0 {
-            let leaf = *self.vc_path(vc).last().unwrap_or(&root_pgno);
-            let mut ai = [0u16; 20];
-            if leaf != 0 && leaf <= self.pager.page_count() && self.vc_on_last_page(vc, &mut ai)? {
-                let raw = self.pager.read_page(leaf)?;
-                if matches!(peek_page_type(leaf, usable, raw), Ok(BtreePageType::TableLeaf)) {
-                    let hdr = if leaf == 1 { 100 } else { 0 };
-                    let n_cell = usize::from(u16::from_be_bytes([raw[hdr + 3], raw[hdr + 4]]));
-                    let last = last_table_leaf_rowid(leaf, usable, raw)?;
-                    // (the cursor is on the last cell and knows its rowid: `OP_NewRowid` reads
-                    // it with `sqlite3BtreeIntegerKey`)
-                    let c = &mut self.vcursors[vc];
-                    c.ix = n_cell.saturating_sub(1) as u16;
-                    c.nkey = last;
-                    return Ok(last);
-                }
-            }
-        }
-        self.vc_move_to_root(vc)?;
-        let mut cur_pgno = root_pgno;
-        loop {
-            let raw = self.pager.read_page(cur_pgno)?;
-            match peek_page_type(cur_pgno, usable, raw)? {
-                BtreePageType::TableLeaf => {
-                    let last = last_table_leaf_rowid(cur_pgno, usable, raw)?;
-                    if last.is_some() {
-                        let hdr = if cur_pgno == 1 { 100 } else { 0 };
-                        let n_cell =
-                            usize::from(u16::from_be_bytes([raw[hdr + 3], raw[hdr + 4]]));
-                        // moveToRightmost succeeded: `pCur->curFlags |= BTCF_AtLast`
-                        let c = &mut self.vcursors[vc];
-                        c.valid = true;
-                        c.at_last = true;
-                        c.ix = n_cell.saturating_sub(1) as u16;
-                        c.nkey = last;
-                    }
-                    return Ok(last);
-                }
-                BtreePageType::TableInterior => {
-                    let hdr = if cur_pgno == 1 { 100 } else { 0 };
-                    let n_cell = usize::from(u16::from_be_bytes([raw[hdr + 3], raw[hdr + 4]]));
-                    cur_pgno = table_interior_right_child(cur_pgno, usable, raw)?;
-                    self.vc_move_to_child_at(vc, cur_pgno, n_cell)?;
-                }
-                _ => {
-                    return Err(crate::corrupt_bkpt(
-                        "expected table page in max_table_rowid",
-                    ));
-                }
-            }
-        }
-    }
-
-    /// `OP_NotExists` on the statement's write cursor of table `root_pgno` (the rowid check of
-    /// an INSERT with a given rowid, `sqlite3GenerateConstraintChecks`): the cursor seeks the
-    /// rowid (`sqlite3BtreeTableMoveto`: `moveToRoot`, then down) and stays there; the
-    /// `OP_Insert` of that rowid uses the position. Nothing happens for a rowid that
-    /// `OP_NewRowid` has just produced (C codes no check for it).
-    pub fn write_cursor_not_exists(&mut self, root_pgno: Pgno, rowid: i64) -> Result<()> {
-        if self.new_rowid_hint == Some((root_pgno, rowid)) || self.pager.page_count() == 0 {
-            return Ok(());
-        }
-        // `sqlite3BtreeTableMoveto` on the write cursor (with its shortcuts); a row that is
-        // found is known to the cursor (`BTCF_ValidNKey`), so that the `OP_Insert` of an
-        // UPSERT / REPLACE that follows writes through it without another search.
-        let vc = self.vc_open(root_pgno, pins::VC_WRITE);
-        self.vc_table_moveto(vc, rowid, false)?;
-        self.new_rowid_hint = Some((root_pgno, rowid));
-        Ok(())
-    }
-
-    /// Allocates the next available `rowid` as `OP_NewRowid` does (vdbe.c): largest rowid + 1,
-    /// or `1` for an empty table. When the largest rowid is already 2^63-1, up to 100 random
-    /// positive candidates (`v &= MAX_ROWID>>1; v++`) are tried; if every one of them exists the
-    /// result is `SQLITE_FULL`.
-    pub fn next_rowid(&mut self, root_pgno: Pgno) -> Result<i64> {
-        match self.last_rowid_on_write_cursor(root_pgno)? {
-            None => {
-                self.new_rowid_hint = Some((root_pgno, 1));
-                Ok(1)
-            }
-            Some(max_id) if max_id < i64::MAX => {
-                self.new_rowid_hint = Some((root_pgno, max_id + 1));
-                Ok(max_id + 1)
-            }
-            Some(_) => {
-                for _ in 0..100 {
-                    // sqlite3_randomness(sizeof(v), &v)
-                    let probe = (sqliters_vfs::prng::random_i64() & (i64::MAX >> 1)) + 1;
-                    if self.seek_table_rowid(root_pgno, probe)?.is_none() {
-                        return Ok(probe);
-                    }
-                }
-                Err(SqliteError::new(
-                    ErrorCode::Full,
-                    "database or disk is full",
-                ))
-            }
-        }
-    }
-
     /// Inserts or replaces `(rowid, payload)` in the Table B+Tree rooted at `root_pgno`
-    /// (`sqlite3BtreeInsert`, see `insert.rs`): overflow chains, page splits and deeper roots
-    /// are handled exactly as in C (`balance()`), `root_pgno` is preserved (including page 1).
+    /// (`sqlite3BtreeInsert` via [`BtCursor`](btcursor::BtCursor)).
     pub fn insert_table(&mut self, root_pgno: Pgno, rowid: i64, payload: &[u8]) -> Result<()> {
-        self.insert_table_at(root_pgno, rowid, payload, None)
-    }
-
-    /// `(rowid, serial)` of the row of table `root_pgno` that the last write to that tree
-    /// replaced where it was, without rebalancing; `None` when the last write to the tree was
-    /// anything else. C's write cursor then stays on that row (`CURSOR_VALID`,
-    /// `BTCF_ValidNKey`), and a following `OP_NotExists` for the next rowid reaches its row
-    /// with `sqlite3BtreeNext` + `getCellInfo` (`sqlite3BtreeTableMoveto`: "the requested key
-    /// is one more than the previous key") — i.e. with the cell parsed. The serial number
-    /// tells two replacements of the same row apart.
-    #[must_use]
-    #[inline(never)]
-    pub fn in_place_row(&self, root_pgno: Pgno) -> Option<(i64, u64)> {
-        self.in_place_rows
-            .iter()
-            .find(|e| e.0 == root_pgno)
-            .map(|e| (e.1, e.2))
-    }
-
-    /// [`Self::insert_table`] for a caller that already located `rowid`: `position` is the
-    /// `(leaf_pgno, cell_idx)` reported by [`Self::table_cursor_position`] for a cursor on
-    /// `root_pgno` that was positioned on `rowid` and has not been invalidated since. The
-    /// position only saves the descent and the leaf search — it is re-validated against the
-    /// page and ignored when it does not hold `rowid`; the resulting pages are the same.
-    pub fn insert_table_at(
-        &mut self,
-        root_pgno: Pgno,
-        rowid: i64,
-        payload: &[u8],
-        position: Option<(Pgno, usize)>,
-    ) -> Result<()> {
         record_length_check(payload.len())?;
-        self.insert_table_c(
-            root_pgno,
-            rowid,
-            payload,
-            position,
-            insert::TableInsertMode::Upsert { overwrite: true },
-        )?;
-        Ok(())
-    }
-
-    /// First half of an insert that has to write other b-trees before the table row (C:
-    /// `OP_NotExists` on the rowid, the index inserts, then `OP_Insert` reusing the seek):
-    /// returns the leaf `rowid` belongs on, or `None` when a row with that rowid exists.
-    /// Nothing is modified. Pass the leaf to [`Self::insert_table_at_leaf`].
-    pub fn probe_table_insert_leaf(&mut self, root_pgno: Pgno, rowid: i64) -> Result<Option<Pgno>> {
-        // OP_NotExists on the table's write cursor
-        self.write_cursor_not_exists(root_pgno, rowid)?;
-        let usable = self.pager.usable_size();
-        let mut cur_pgno = root_pgno;
-        for _ in 0..=BTCURSOR_MAX_DEPTH {
-            let raw = self.pager.read_page(cur_pgno)?;
-            match peek_page_type(cur_pgno, usable, raw)? {
-                BtreePageType::TableInterior => {
-                    let (_, child, _) =
-                        find_table_interior_child_append_hint(cur_pgno, usable, raw, rowid, false)?;
-                    cur_pgno = child;
-                }
-                BtreePageType::TableLeaf => {
-                    if page::last_table_leaf_rowid(cur_pgno, usable, raw)?
-                        .is_none_or(|last| last < rowid)
-                    {
-                        return Ok(Some(cur_pgno));
-                    }
-                    let (_, n_cell, _) = raw_page_header(cur_pgno, usable, raw)?;
-                    return Ok(
-                        match binary_search_table_leaf(cur_pgno, usable, raw, n_cell, rowid)? {
-                            Ok(_) => None,
-                            Err(_) => Some(cur_pgno),
-                        },
-                    );
-                }
-                _ => {
-                    return Err(crate::corrupt_bkpt(format!(
-                        "page {cur_pgno} is not part of a table b-tree"
-                    )));
-                }
-            }
-        }
-        Err(crate::corrupt_bkpt("table b-tree too deep"))
-    }
-
-    /// Second half of [`Self::probe_table_insert_leaf`]: inserts `(rowid, payload)`, which is
-    /// known to be absent, given the leaf found by the probe. The table must not have been
-    /// modified in between. When the cell does not simply fit on that leaf the general insert
-    /// runs; the resulting pages are the same either way.
-    pub fn insert_table_at_leaf(
-        &mut self,
-        root_pgno: Pgno,
-        rowid: i64,
-        payload: &[u8],
-        leaf_pgno: Pgno,
-    ) -> Result<()> {
-        record_length_check(payload.len())?;
-        if self.insert_table_on_leaf_c(root_pgno, rowid, payload, leaf_pgno)? {
-            return Ok(());
-        }
-        self.insert_table(root_pgno, rowid, payload)
-    }
-
-    // ------------------------------------------------------------------------------------
-    // C's cursor operations, for the statement executors (see `pins.rs`).
-    // ------------------------------------------------------------------------------------
-
-    /// `OPFLAG_SAVEPOSITION` for the inserts / deletes that follow on the b-tree `root` (the
-    /// one the loop of a one-pass UPDATE / DELETE over several rows runs on); `None`
-    /// switches it off again.
-    pub fn cc_save_position(&mut self, root: Option<Pgno>) {
-        self.c_save_position = root;
-    }
-
-    /// `OP_SeekRowid` / `OP_NotExists` on the cursor `(root, role)`: whether the row exists.
-    pub fn cc_seek_rowid(&mut self, root: Pgno, role: u8, rowid: i64) -> Result<bool> {
-        if self.pager.page_count() == 0 {
-            return Ok(false);
-        }
-        let vc = self.vc_open(root, role);
-        Ok(self.vc_table_moveto(vc, rowid, false)? == 0)
+        let mut cur = self.bc_cursor(root_pgno, true, false)?;
+        let res = self.bc_insert(&mut cur, rowid, payload, 0, 0, None);
+        self.bc_close_cursor(&mut cur);
+        res
     }
 
     /// The statement that held the read transaction is finished: its cursors are closed
@@ -3676,121 +3080,22 @@ impl BtShared {
         self.pager.end_read_if_unused()
     }
 
-    /// Deletes `rowid` from the Table B+Tree rooted at `root_pgno`. Returns `true` if a row was deleted.
+    /// Deletes `rowid` from the Table B+Tree rooted at `root_pgno` via [`BtCursor`](btcursor::BtCursor).
+    /// Returns `true` if a row was deleted.
     pub fn delete_table(&mut self, root_pgno: Pgno, rowid: i64) -> Result<bool> {
-        self.delete_table_at(root_pgno, rowid, None)
-    }
-
-    /// [`Self::delete_table`] for a caller that already located `rowid`; see
-    /// [`Self::insert_table_at`] for the meaning and validation of `position`.
-    ///
-    /// As in `sqlite3BtreeDelete` the cell is dropped from its leaf in place and, when the leaf
-    /// is then more than two thirds free (`nFree*3 > usableSize*2`), `balance()` redistributes
-    /// it with its siblings (see `balance.rs`).
-    pub fn delete_table_at(
-        &mut self,
-        root_pgno: Pgno,
-        rowid: i64,
-        position: Option<(Pgno, usize)>,
-    ) -> Result<bool> {
-        let _ = position;
-        self.tr_ins = false;
-        if self.dtrace_persistent() {
-            sqliters_types::dtrace!("TR|w|del|root={} rowid={}", root_pgno, rowid);
-        }
-        // OP_Delete: `sqlite3BtreeDelete` on the statement's write cursor, which is on the row
-        // (the one-pass scan is there, or `OP_NotExists` put it there; a caller that did
-        // neither gets the seek here).
-        let vc = self.vc_open(root_pgno, pins::VC_WRITE);
-        self.vc_keep = vc;
-        let saved = self.save_cursors_for_mutation(Some(root_pgno), None);
-        self.vc_keep = usize::MAX;
-        saved?;
-        if self.pager.page_count() == 0 {
+        if self.pager.page_count() == 0 || root_pgno == 0 {
             return Ok(false);
         }
-        if !(self.vcursors[vc].valid && self.vc_depth(vc) > 0) || self.vcursors[vc].nkey.is_none() {
-            if self.vcursors[vc].valid && self.vc_depth(vc) > 0 {
-                self.vc_note_rowid(vc)?;
-            }
-        }
-        if self.vc_table_moveto(vc, rowid, false)? != 0 {
-            return Ok(false);
-        }
-        if self.vc_depth(vc) == 0 || self.vc_rowid(vc)? != rowid {
-            // (the cursor's idea of where it is was out of date: search again)
-            let c = &mut self.vcursors[vc];
-            c.valid = false;
-            c.nkey = None;
-            if self.vc_table_moveto(vc, rowid, false)? != 0
-                || self.vc_depth(vc) == 0
-                || self.vc_rowid(vc)? != rowid
-            {
+        let mut cur = self.bc_cursor(root_pgno, true, false)?;
+        let res = (|| {
+            if self.bc_table_moveto(&mut cur, rowid, false)? != 0 {
                 return Ok(false);
             }
-        }
-        let usable = self.pager.usable_size() as usize;
-        let leaf = self.vc_path(vc)[self.vc_depth(vc) - 1];
-        let ix = usize::from(self.vcursors[vc].ix);
-        let is_root = self.vc_depth(vc) == 1;
-        let hdr_off = if leaf == 1 { 100 } else { 0 };
-        // "If the BTREE_SAVEPOSITION bit is on, then the cursor position must be preserved
-        // following this delete operation. If the current delete will cause a rebalance, then
-        // the cursor will need to be explicitly saved" (bPreserve 1), otherwise 2.
-        let mut preserve = 0u8;
-        if self.c_save_position == Some(root_pgno) {
-            let d = self.pager.read_page(leaf)?;
-            let (kind, n_cell, n_free) = balance::page_state(d, leaf, usable)?;
-            let p = hdr_off + 8 + 2 * ix;
-            let off = usize::from(u16::from_be_bytes([d[p], d[p + 1]]));
-            let sz = balance::cell_size(&kind, usable as u32, d, off);
-            preserve = if (n_free as usize + sz + 2) > usable * 2 / 3 || n_cell == 1 {
-                1
-            } else {
-                2
-            };
-        }
-        let mut needs_balance = match self.try_delete_table_row_at(root_pgno, leaf, ix, rowid)? {
-            Some(nb) => nb,
-            None => self.delete_leaf_cell_general(leaf, ix)? && !is_root,
-        };
-        if is_root {
-            needs_balance = false;
-        }
-        self.dtrace_delete_decision(root_pgno, leaf);
-        if needs_balance {
-            let mut cur = balance::BalCursor::new(root_pgno);
-            if !self.vc_to_bal_checked(vc, &mut cur)? {
-                return Err(crate::corrupt_bkpt(
-                    "table cursor does not describe the tree it deleted from",
-                ));
-            }
-            self.balance(&mut cur)?;
-        }
-        if preserve == 2 {
-            // CURSOR_SKIPNEXT: the entry after the deleted one moved into its slot.
-            let (_, n_cell) = {
-                let d = self.pager.read_page(leaf)?;
-                (d[hdr_off], balance::get2(d, hdr_off + 3))
-            };
-            let c = &mut self.vcursors[vc];
-            c.valid = false;
-            c.nkey = None;
-            if ix >= n_cell {
-                c.skip = -1;
-                c.ix = n_cell.saturating_sub(1) as u16;
-            } else {
-                c.skip = 1;
-            }
-        } else {
-            self.vc_move_to_root(vc)?;
-            if preserve == 1 {
-                // btreeReleaseAllCursorPages + CURSOR_REQUIRESSEEK with the saved key
-                self.vc_release_all(vc);
-                self.vcursors[vc].seek_rowid = Some(rowid);
-            }
-        }
-        Ok(true)
+            self.bc_delete(&mut cur, 0)?;
+            Ok(true)
+        })();
+        self.bc_close_cursor(&mut cur);
+        res
     }
 
     /// Decision trace only: the `nFree*3 > usableSize*2` test of `sqlite3BtreeDelete` for the
@@ -3826,61 +3131,6 @@ impl BtShared {
                     );
                 }
             }
-        }
-    }
-
-    /// Deletes row `rowid` sitting at `cell_idx` of table leaf `leaf_pgno` in place (`dropCell`).
-    /// Returns `Ok(None)` (nothing modified) when the position does not hold `rowid` or the
-    /// page needs the general path, else `Ok(Some(needs_balance))`: whether the leaf — not the
-    /// root — is now more than two thirds free, so that the caller must run `balance()`.
-    fn try_delete_table_row_at(
-        &mut self,
-        root_pgno: Pgno,
-        leaf_pgno: Pgno,
-        cell_idx: usize,
-        rowid: i64,
-    ) -> Result<Option<bool>> {
-        if leaf_pgno == 0
-            || leaf_pgno > self.pager.page_count()
-            || leaf_pgno == self.lock_byte_page()
-        {
-            return Ok(None);
-        }
-        let usable = self.pager.usable_size();
-        let is_root = leaf_pgno == root_pgno;
-        {
-            let raw = self.pager.read_page(leaf_pgno)?;
-            if !table_leaf_cell_has_rowid(leaf_pgno, usable, raw, cell_idx, rowid, is_root) {
-                return Ok(None);
-            }
-        }
-        let (outcome, needs_balance) = {
-            let secure = self.zero_freed_cells();
-            let raw_mut = self.pager.write_page(leaf_pgno)?;
-            let outcome = try_delete_table_leaf_in_place(
-                leaf_pgno,
-                usable,
-                raw_mut,
-                rowid,
-                is_root,
-                Some(cell_idx),
-                secure,
-            )?;
-            let needs = !is_root
-                && matches!(outcome, RawLeafDeleteOutcome::DeletedInPlace { .. })
-                && balance::leaf_needs_balance(raw_mut, 0, usable as usize)?;
-            (outcome, needs)
-        };
-        if matches!(outcome, RawLeafDeleteOutcome::DeletedInPlace { .. }) {
-            self.pager.set_page_n_free(leaf_pgno, -1);
-        }
-        match outcome {
-            RawLeafDeleteOutcome::DeletedInPlace { overflow_page, .. } => {
-                self.free_overflow_chain(overflow_page)?;
-                Ok(Some(needs_balance))
-            }
-            // `NotFound` and `Fallback` leave the page untouched: the general path takes over.
-            _ => Ok(None),
         }
     }
 
@@ -3943,1426 +3193,59 @@ impl BtShared {
     // Index B-Tree Queries, Seeks, Inserts (with Splitting), and Deletes
     // ========================================================================
 
-    /// Scans all serialized key records in an Index B-Tree in index sort order.
+    /// Scans all serialized key records in an Index B-Tree in index sort order via
+    /// [`BtCursor`](btcursor::BtCursor).
     pub fn scan_index(&mut self, root_pgno: Pgno) -> Result<Vec<Vec<u8>>> {
-        let mut out = Vec::new();
-        self.scan_index_raw_cells(root_pgno, false, |rec| {
-            out.push(rec.to_vec());
-            Ok(ControlFlow::Continue(()))
-        })?;
-        Ok(out)
-    }
-
-    /// Walks an Index B-Tree in forward (`!reverse`) or reverse (`reverse`) sort order,
-    /// borrowing raw cell slices directly from 4 KiB page buffers with zero heap allocations
-    /// for non-overflow cells and stopping immediately when `visit` returns `ControlFlow::Break(())`.
-    pub fn scan_index_raw_cells<F>(
-        &mut self,
-        root_pgno: Pgno,
-        reverse: bool,
-        mut visit: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&[u8]) -> Result<ControlFlow<()>>,
-    {
-        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
-        // schema); only an empty file reads as an empty b-tree.
-        if root_pgno == 0 {
-            return Err(crate::corrupt_bkpt("database disk image is malformed"));
+        if self.pager.page_count() == 0 || root_pgno == 0 {
+            return Ok(Vec::new());
         }
-        if self.pager.page_count() == 0 {
-            return Ok(());
-        }
-        let usable = self.pager.usable_size();
-        let max_pages = (self.pager.page_count() as usize).saturating_add(2);
-        let mut visited_pages = 0usize;
-        let vc = self.vc_open_read(root_pgno);
-        self.vc_move_to_root(vc)?;
-        let _ = self.scan_index_raw_rec(
-            root_pgno,
-            usable,
-            reverse,
-            &mut visited_pages,
-            max_pages,
-            &mut visit,
-        )?;
-        Ok(())
-    }
-
-    /// `moveToChild` .. `moveToParent` around the scan of one child page.
-    fn scan_index_raw_child<F>(
-        &mut self,
-        pgno: Pgno,
-        usable: u32,
-        reverse: bool,
-        visited_pages: &mut usize,
-        max_pages: usize,
-        visit: &mut F,
-    ) -> Result<ControlFlow<()>>
-    where
-        F: FnMut(&[u8]) -> Result<ControlFlow<()>>,
-    {
-        self.pin(pgno)?;
-        let r = self.scan_index_raw_rec(pgno, usable, reverse, visited_pages, max_pages, visit);
-        self.unpin(pgno);
-        r
-    }
-
-    fn scan_index_raw_rec<F>(
-        &mut self,
-        pgno: Pgno,
-        usable: u32,
-        reverse: bool,
-        visited_pages: &mut usize,
-        max_pages: usize,
-        visit: &mut F,
-    ) -> Result<ControlFlow<()>>
-    where
-        F: FnMut(&[u8]) -> Result<ControlFlow<()>>,
-    {
-        self.check_interrupted()?;
-        *visited_pages += 1;
-        if *visited_pages > max_pages {
-            return Err(crate::corrupt_bkpt("cycle detected in index B-Tree"));
-        }
-        let (ptype, n_cell, right_child) = {
-            let raw = self.pager.read_page(pgno)?;
-            raw_page_header(pgno, usable, raw)?
-        };
-        match ptype {
-            BtreePageType::IndexLeaf => {
-                if !reverse {
-                    let mut ci = 0usize;
-                    while ci < n_cell {
-                        enum LeafStep {
-                            Done,
-                            Broke,
-                            Overflow(u32, Vec<u8>, Option<Pgno>),
-                        }
-                        let step = {
-                            let raw = self.pager.read_page(pgno)?;
-                            let view = RawIndexLeafView::new(pgno, usable, raw, n_cell);
-                            let mut st = LeafStep::Done;
-                            while ci < n_cell {
-                                let cell = view.cell(ci)?;
-                                ci += 1;
-                                if cell.overflow_page.is_none() {
-                                    if visit(cell.local_payload)?.is_break() {
-                                        st = LeafStep::Broke;
-                                        break;
-                                    }
-                                } else {
-                                    st = LeafStep::Overflow(
-                                        cell.total_payload_len,
-                                        cell.local_payload.to_vec(),
-                                        cell.overflow_page,
-                                    );
-                                    break;
-                                }
-                            }
-                            st
-                        };
-                        match step {
-                            LeafStep::Done => break,
-                            LeafStep::Broke => return Ok(ControlFlow::Break(())),
-                            LeafStep::Overflow(tlen, local_copy, ovfl) => {
-                                let full = self.read_full_payload(tlen, &local_copy, ovfl)?;
-                                if visit(&full)?.is_break() {
-                                    return Ok(ControlFlow::Break(()));
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let mut rem = n_cell;
-                    while rem > 0 {
-                        enum LeafRevStep {
-                            Done,
-                            Broke,
-                            Overflow(u32, Vec<u8>, Option<Pgno>),
-                        }
-                        let step = {
-                            let raw = self.pager.read_page(pgno)?;
-                            let view = RawIndexLeafView::new(pgno, usable, raw, n_cell);
-                            let mut st = LeafRevStep::Done;
-                            while rem > 0 {
-                                rem -= 1;
-                                let cell = view.cell(rem)?;
-                                if cell.overflow_page.is_none() {
-                                    if visit(cell.local_payload)?.is_break() {
-                                        st = LeafRevStep::Broke;
-                                        break;
-                                    }
-                                } else {
-                                    st = LeafRevStep::Overflow(
-                                        cell.total_payload_len,
-                                        cell.local_payload.to_vec(),
-                                        cell.overflow_page,
-                                    );
-                                    break;
-                                }
-                            }
-                            st
-                        };
-                        match step {
-                            LeafRevStep::Done => break,
-                            LeafRevStep::Broke => return Ok(ControlFlow::Break(())),
-                            LeafRevStep::Overflow(tlen, local_copy, ovfl) => {
-                                let full = self.read_full_payload(tlen, &local_copy, ovfl)?;
-                                if visit(&full)?.is_break() {
-                                    return Ok(ControlFlow::Break(()));
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(ControlFlow::Continue(()))
+        let mut cur = self.bc_cursor(root_pgno, false, true)?;
+        let res = (|| {
+            let mut out = Vec::new();
+            if self.bc_first(&mut cur)? {
+                return Ok(out);
             }
-            BtreePageType::IndexInterior => {
-                if !reverse {
-                    for ci in 0..n_cell {
-                        let left_child = {
-                            let raw = self.pager.read_page(pgno)?;
-                            read_index_interior_cell(pgno, usable, raw, n_cell, ci)?.0
-                        };
-                        if self
-                            .scan_index_raw_child(
-                                left_child,
-                                usable,
-                                false,
-                                visited_pages,
-                                max_pages,
-                                visit,
-                            )?
-                            .is_break()
-                        {
-                            return Ok(ControlFlow::Break(()));
-                        }
-                        let ovfl = {
-                            let raw = self.pager.read_page(pgno)?;
-                            let (_, cell) =
-                                read_index_interior_cell(pgno, usable, raw, n_cell, ci)?;
-                            if cell.overflow_page.is_none() {
-                                if visit(cell.local_payload)?.is_break() {
-                                    return Ok(ControlFlow::Break(()));
-                                }
-                                None
-                            } else {
-                                Some((
-                                    cell.total_payload_len,
-                                    cell.local_payload.to_vec(),
-                                    cell.overflow_page,
-                                ))
-                            }
-                        };
-                        if let Some((tlen, local_copy, ovfl_pg)) = ovfl {
-                            let full = self.read_full_payload(tlen, &local_copy, ovfl_pg)?;
-                            if visit(&full)?.is_break() {
-                                return Ok(ControlFlow::Break(()));
-                            }
-                        }
-                    }
-                    self.scan_index_raw_child(
-                        right_child,
-                        usable,
-                        false,
-                        visited_pages,
-                        max_pages,
-                        visit,
-                    )
-                } else {
-                    if self
-                        .scan_index_raw_child(
-                            right_child,
-                            usable,
-                            true,
-                            visited_pages,
-                            max_pages,
-                            visit,
-                        )?
-                        .is_break()
-                    {
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    for ci in (0..n_cell).rev() {
-                        let (left_child, ovfl, broke_inline) = {
-                            let raw = self.pager.read_page(pgno)?;
-                            let (lc, cell) =
-                                read_index_interior_cell(pgno, usable, raw, n_cell, ci)?;
-                            if cell.overflow_page.is_none() {
-                                let brk = visit(cell.local_payload)?.is_break();
-                                (lc, None, brk)
-                            } else {
-                                (
-                                    lc,
-                                    Some((
-                                        cell.total_payload_len,
-                                        cell.local_payload.to_vec(),
-                                        cell.overflow_page,
-                                    )),
-                                    false,
-                                )
-                            }
-                        };
-                        if broke_inline {
-                            return Ok(ControlFlow::Break(()));
-                        }
-                        if let Some((tlen, local_copy, ovfl_pg)) = ovfl {
-                            let full = self.read_full_payload(tlen, &local_copy, ovfl_pg)?;
-                            if visit(&full)?.is_break() {
-                                return Ok(ControlFlow::Break(()));
-                            }
-                        }
-                        if self
-                            .scan_index_raw_child(
-                                left_child,
-                                usable,
-                                true,
-                                visited_pages,
-                                max_pages,
-                                visit,
-                            )?
-                            .is_break()
-                        {
-                            return Ok(ControlFlow::Break(()));
-                        }
-                    }
-                    Ok(ControlFlow::Continue(()))
+            loop {
+                self.check_interrupted()?;
+                out.push(self.read_bt_payload_interruptible(&mut cur)?);
+                if !self.bc_next(&mut cur)? {
+                    break;
                 }
             }
-            _ => Err(crate::corrupt_bkpt("expected index B-tree page")),
-        }
+            Ok(out)
+        })();
+        self.bc_close_cursor(&mut cur);
+        res
     }
 
-    /// Searches an Index B-Tree for all records whose leading columns match `prefix_values` under `orders`!
-    /// Runs in O(log N + K) page reads!
-    pub fn seek_index_equal(
+    fn insert_index_with_hints(
         &mut self,
         root_pgno: Pgno,
-        prefix_values: &[Value],
+        record_bytes: &[u8],
         orders: &[KeySortOrder],
-    ) -> Result<Vec<Vec<Value>>> {
+        hints: u8,
+    ) -> Result<()> {
+        record_length_check(record_bytes.len())?;
         let enc = self.encoding();
-        let mut out = Vec::new();
-        self.seek_index_range_raw_cells(
-            root_pgno,
-            prefix_values,
-            None,
-            None,
-            orders,
-            false,
-            |rec| {
-                out.push(decode_record_with_encoding(rec, enc)?);
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-        Ok(out)
-    }
-
-    /// Walks a Table B+Tree across optional `(min_rowid, max_rowid)` bounds in `O(log N + K)` page reads,
-    /// borrowing raw cell slices directly from 4 KiB `TableLeaf` pages with zero heap allocations
-    /// for non-overflow cells and stopping immediately when `visit` returns `ControlFlow::Break(())`.
-    pub fn scan_table_range_raw_cells<F>(
-        &mut self,
-        root_pgno: Pgno,
-        min_rowid: Option<(i64, bool)>,
-        max_rowid: Option<(i64, bool)>,
-        mut visit: F,
-    ) -> Result<()>
-    where
-        F: FnMut(i64, &[u8]) -> Result<ControlFlow<()>>,
-    {
-        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
-        // schema); only an empty file reads as an empty b-tree.
-        if root_pgno == 0 {
-            return Err(crate::corrupt_bkpt("database disk image is malformed"));
+        let mut cur = self.bc_cursor(root_pgno, true, true)?;
+        if hints != 0 {
+            cur.hints = hints;
         }
-        if self.pager.page_count() == 0 {
-            return Ok(());
-        }
-        let lo_inc = match min_rowid {
-            None => None,
-            Some((v, true)) => Some(v),
-            Some((v, false)) => match v.checked_add(1) {
-                Some(n) => Some(n),
-                None => return Ok(()),
-            },
-        };
-        let hi_inc = match max_rowid {
-            None => None,
-            Some((v, true)) => Some(v),
-            Some((v, false)) => match v.checked_sub(1) {
-                Some(n) => Some(n),
-                None => return Ok(()),
-            },
-        };
-        if let (Some(lo), Some(hi)) = (lo_inc, hi_inc)
-            && lo > hi
-        {
-            return Ok(());
-        }
-
-        let usable = self.pager.usable_size();
-        let bounds = PayloadBounds::for_table_leaf(usable);
-        let max_local = bounds.max_local as usize;
-        let max_pages = (self.pager.page_count() as usize).saturating_add(2);
-        let mut visited_pages = 0usize;
-        // The read cursor of the loop: OP_Rewind / OP_SeekGE / OP_SeekGT, then OP_Next.
-        let mut ss = self.ss_begin_table(root_pgno, min_rowid)?;
-        let flow = self.scan_table_range_raw_rec(
-            root_pgno,
-            usable,
-            bounds,
-            max_local,
-            lo_inc,
-            hi_inc,
-            &mut visited_pages,
-            max_pages,
-            &mut ss,
-            &mut visit,
-        );
-        let broke = !matches!(flow, Ok(ControlFlow::Continue(())));
-        self.ss_end(ss, broke)?;
-        let _ = flow?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn scan_table_range_raw_rec<F>(
-        &mut self,
-        pgno: Pgno,
-        usable: u32,
-        bounds: PayloadBounds,
-        max_local: usize,
-        lo_inc: Option<i64>,
-        hi_inc: Option<i64>,
-        visited_pages: &mut usize,
-        max_pages: usize,
-        ss: &mut pins::ScanSync,
-        visit: &mut F,
-    ) -> Result<ControlFlow<()>>
-    where
-        F: FnMut(i64, &[u8]) -> Result<ControlFlow<()>>,
-    {
-        self.check_interrupted()?;
-        *visited_pages += 1;
-        if *visited_pages > max_pages {
-            return Err(crate::corrupt_bkpt("cycle detected in table B+Tree"));
-        }
-        let usable_usize = usable as usize;
-        let (ptype, n_cell, right_child) = {
-            let raw = self.pager.read_page(pgno)?;
-            raw_page_header(pgno, usable, raw)?
-        };
-
-        match ptype {
-            BtreePageType::TableLeaf => {
-                let mut ci = if let Some(lo) = lo_inc {
-                    let raw = self.pager.read_page(pgno)?;
-                    match binary_search_table_leaf(pgno, usable, raw, n_cell, lo)? {
-                        Ok(exact) => exact,
-                        Err(ins) => ins,
-                    }
-                } else {
-                    0
-                };
-                let first_ci = ci;
-                if ci < n_cell {
-                    self.ss_enter(ss, pgno)?;
-                }
-
-                while ci < n_cell {
-                    enum TLeafStep {
-                        Done,
-                        Broke,
-                        Overflow(i64, u32, Vec<u8>, Option<Pgno>),
-                    }
-                    let step = {
-                        let raw = self.pager.read_page(pgno)?;
-                        let hdr_off: usize = if pgno == 1 { 100 } else { 0 };
-                        let ptr_base = hdr_off + 8;
-                        let ptr_end = ptr_base + 2 * n_cell;
-                        let mut st = TLeafStep::Done;
-                        while ci < n_cell {
-                            let p = ptr_base + 2 * ci;
-                            let off = u16::from_be_bytes([raw[p], raw[p + 1]]) as usize;
-                            if off < ptr_end || off >= usable_usize {
-                                return Err(crate::corrupt_bkpt("invalid cell offset"));
-                            }
-                            let (payload_u64, n1) = get_varint(&raw[off..usable_usize])?;
-                            let total_u32 = u32::try_from(payload_u64)
-                                .map_err(|_| crate::corrupt_bkpt("table cell payload > 4GiB"))?;
-                            let total_len = total_u32 as usize;
-                            let (rowid, n2) = get_varint_i64(&raw[off + n1..usable_usize])?;
-                            if let Some(hi) = hi_inc
-                                && rowid > hi
-                            {
-                                st = TLeafStep::Done;
-                                break;
-                            }
-                            ci += 1;
-                            let p_start = off + n1 + n2;
-                            if total_len <= max_local {
-                                let p_end = p_start + total_len;
-                                if p_end > usable_usize {
-                                    return Err(crate::corrupt_bkpt(
-                                        "table leaf cell extends past end of page",
-                                    ));
-                                }
-                                if visit(rowid, &raw[p_start..p_end])?.is_break() {
-                                    st = TLeafStep::Broke;
-                                    break;
-                                }
-                            } else {
-                                let local_len = bounds.local_len(total_u32);
-                                let local_end = p_start + local_len;
-                                if local_end + 4 > usable_usize {
-                                    return Err(crate::corrupt_bkpt(
-                                        "table leaf overflow cell extends past end of page",
-                                    ));
-                                }
-                                let ovfl_pgno = u32::from_be_bytes([
-                                    raw[local_end],
-                                    raw[local_end + 1],
-                                    raw[local_end + 2],
-                                    raw[local_end + 3],
-                                ]);
-                                st = TLeafStep::Overflow(
-                                    rowid,
-                                    total_u32,
-                                    raw[p_start..local_end].to_vec(),
-                                    Some(ovfl_pgno),
-                                );
-                                break;
-                            }
-                        }
-                        st
-                    };
-                    match step {
-                        TLeafStep::Done => break,
-                        TLeafStep::Broke => {
-                            self.ss_leave(ss, pgno, (ci > first_ci).then(|| ci - 1));
-                            return Ok(ControlFlow::Break(()));
-                        }
-                        TLeafStep::Overflow(rowid, tlen, local_copy, ovfl) => {
-                            let full = self.read_full_payload(tlen, &local_copy, ovfl)?;
-                            if visit(rowid, &full)?.is_break() {
-                                self.ss_leave(ss, pgno, (ci > first_ci).then(|| ci - 1));
-                                return Ok(ControlFlow::Break(()));
-                            }
-                        }
-                    }
-                }
-                self.ss_leave(ss, pgno, (ci > first_ci).then(|| ci - 1));
-                Ok(ControlFlow::Continue(()))
-            }
-            BtreePageType::TableInterior => {
-                let start_idx = if let Some(lo) = lo_inc {
-                    let raw = self.pager.read_page(pgno)?;
-                    let mut l = 0usize;
-                    let mut r = n_cell;
-                    while l < r {
-                        let mid = l + (r - l) / 2;
-                        let (_, key) = read_table_interior_cell(pgno, usable, raw, n_cell, mid)?;
-                        if key < lo {
-                            l = mid + 1;
-                        } else {
-                            r = mid;
-                        }
-                    }
-                    l
-                } else {
-                    0
-                };
-
-                let mut visit_right = true;
-                for idx in start_idx..n_cell {
-                    let (left_child, key) = {
-                        let raw = self.pager.read_page(pgno)?;
-                        read_table_interior_cell(pgno, usable, raw, n_cell, idx)?
-                    };
-                    if self
-                        .scan_table_range_raw_rec(
-                            left_child,
-                            usable,
-                            bounds,
-                            max_local,
-                            lo_inc,
-                            hi_inc,
-                            visited_pages,
-                            max_pages,
-                            ss,
-                            visit,
-                        )?
-                        .is_break()
-                    {
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    if let Some(hi) = hi_inc
-                        && key >= hi
-                    {
-                        visit_right = false;
-                        break;
-                    }
-                }
-                if visit_right {
-                    self.scan_table_range_raw_rec(
-                        right_child,
-                        usable,
-                        bounds,
-                        max_local,
-                        lo_inc,
-                        hi_inc,
-                        visited_pages,
-                        max_pages,
-                        ss,
-                        visit,
-                    )
-                } else {
-                    Ok(ControlFlow::Continue(()))
-                }
-            }
-            _ => Err(crate::corrupt_bkpt("expected table page in range seek")),
-        }
-    }
-
-    /// Searches an Index B-Tree across `prefix_values` + optional SQL lower/upper bounds on column
-    /// `prefix_values.len()` in forward (`!reverse`) or reverse (`reverse`) index order, borrowing
-    /// raw cell slices directly from 4 KiB pages with zero heap allocations for non-overflow cells
-    /// and stopping immediately when `visit` returns `ControlFlow::Break(())`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn seek_index_range_raw_cells<F>(
-        &mut self,
-        root_pgno: Pgno,
-        prefix_values: &[Value],
-        lower_bound: Option<(&Value, bool)>,
-        upper_bound: Option<(&Value, bool)>,
-        orders: &[KeySortOrder],
-        reverse: bool,
-        mut visit: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&[u8]) -> Result<ControlFlow<()>>,
-    {
-        // btreeCursor: a cursor on a root page below 1 is SQLITE_CORRUPT (a corrupt
-        // schema); only an empty file reads as an empty b-tree.
-        if root_pgno == 0 {
-            return Err(crate::corrupt_bkpt("database disk image is malformed"));
-        }
-        if self.pager.page_count() == 0 {
-            return Ok(());
-        }
-        let enc = self.encoding();
-        let usable = self.pager.usable_size();
-        let max_pages = (self.pager.page_count() as usize).saturating_add(2);
-        let mut visited_pages = 0usize;
-        let probe = IntRangeProbe::new(prefix_values, lower_bound, upper_bound, orders);
-        // (what the scan visits, for the C cursor of the loop — see `pins::IdxScan`)
-        let mut first: Option<Vec<u8>> = None;
-        let mut n_seen: u64 = 0;
-        let mut counted = |rec: &[u8]| -> Result<ControlFlow<()>> {
-            if n_seen == 0 {
-                first = Some(rec.to_vec());
-            }
-            n_seen += 1;
-            visit(rec)
-        };
-        let flow = self.seek_index_range_raw_cells_rec(
-            root_pgno,
-            usable,
-            prefix_values,
-            lower_bound,
-            upper_bound,
-            orders,
-            enc,
-            probe.as_ref(),
-            reverse,
-            &mut visited_pages,
-            max_pages,
-            &mut counted,
-        )?;
-        // (the lower bound as a record: needed only when nothing was in range)
-        let seek_rec = if n_seen == 0 {
-            let mut seek_vals: Vec<Value> = prefix_values.to_vec();
-            if let Some((v, _)) = if reverse { upper_bound } else { lower_bound } {
-                seek_vals.push(v.clone());
-            }
-            sqliters_types::record::encode_record_with_encoding(&seek_vals, enc)
-        } else {
-            Vec::new()
-        };
-        self.idx_scan_done(pins::IdxScan {
-            root: root_pgno,
-            first,
-            seek_rec,
-            orders: orders.to_vec(),
-            n: n_seen,
-            reverse,
-            eq_only: !prefix_values.is_empty() && lower_bound.is_none() && upper_bound.is_none(),
-            broke: flow.is_break(),
-            pos: 0,
-            started: false,
-            at_end: false,
-        })?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn compare_raw_index_cell_at(
-        &mut self,
-        pgno: Pgno,
-        usable: u32,
-        is_interior: bool,
-        n_cell: usize,
-        idx: usize,
-        prefix_values: &[Value],
-        lower_bound: Option<(&Value, bool)>,
-        upper_bound: Option<(&Value, bool)>,
-        orders: &[KeySortOrder],
-        enc: TextEncoding,
-    ) -> Result<(Pgno, Ordering)> {
-        let ovfl = {
-            let raw = self.pager.read_page(pgno)?;
-            if is_interior {
-                let (lc, cell) = read_index_interior_cell(pgno, usable, raw, n_cell, idx)?;
-                if cell.overflow_page.is_none() {
-                    let ord = compare_raw_record_range(
-                        cell.local_payload,
-                        prefix_values,
-                        lower_bound,
-                        upper_bound,
-                        orders,
-                        enc,
-                    )?;
-                    return Ok((lc, ord));
-                }
-                (
-                    lc,
-                    cell.total_payload_len,
-                    cell.local_payload.to_vec(),
-                    cell.overflow_page,
-                )
-            } else {
-                let cell = read_index_leaf_cell(pgno, usable, raw, n_cell, idx)?;
-                if cell.overflow_page.is_none() {
-                    let ord = compare_raw_record_range(
-                        cell.local_payload,
-                        prefix_values,
-                        lower_bound,
-                        upper_bound,
-                        orders,
-                        enc,
-                    )?;
-                    return Ok((0, ord));
-                }
-                (
-                    0,
-                    cell.total_payload_len,
-                    cell.local_payload.to_vec(),
-                    cell.overflow_page,
-                )
-            }
-        };
-        let full = self.read_full_payload(ovfl.1, &ovfl.2, ovfl.3)?;
-        let ord =
-            compare_raw_record_range(&full, prefix_values, lower_bound, upper_bound, orders, enc)?;
-        Ok((ovfl.0, ord))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn seek_index_range_raw_cells_rec<F>(
-        &mut self,
-        pgno: Pgno,
-        usable: u32,
-        prefix_values: &[Value],
-        lower_bound: Option<(&Value, bool)>,
-        upper_bound: Option<(&Value, bool)>,
-        orders: &[KeySortOrder],
-        enc: TextEncoding,
-        probe: Option<&IntRangeProbe>,
-        reverse: bool,
-        visited_pages: &mut usize,
-        max_pages: usize,
-        visit: &mut F,
-    ) -> Result<ControlFlow<()>>
-    where
-        F: FnMut(&[u8]) -> Result<ControlFlow<()>>,
-    {
-        self.check_interrupted()?;
-        *visited_pages += 1;
-        if *visited_pages > max_pages {
-            return Err(crate::corrupt_bkpt("cycle detected in index B-Tree"));
-        }
-        enum FastPageOutcome {
-            LeafCompleted(ControlFlow<()>),
-            SlowLeaf {
-                n_cell: usize,
-                resume_ci: Option<usize>,
-            },
-            InteriorBounds {
-                n_cell: usize,
-                lo: usize,
-                eq_end: usize,
-                child_after_eq: Pgno,
-            },
-            SlowInterior {
-                n_cell: usize,
-                right_child: Pgno,
-            },
-        }
-
-        let fast_outcome = {
-            let raw = self.pager.read_page(pgno)?;
-            let (ptype, n_cell, right_child) = raw_page_header(pgno, usable, raw)?;
-            match ptype {
-                BtreePageType::IndexLeaf => {
-                    let view = RawIndexLeafView::new(pgno, usable, raw, n_cell);
-                    let mut lo = 0usize;
-                    let mut hi = n_cell;
-                    let mut has_ovfl = false;
-                    while lo < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        let cell = view.cell(mid)?;
-                        if cell.overflow_page.is_some() {
-                            has_ovfl = true;
-                            break;
-                        }
-                        let ord = compare_index_cell_range(
-                            probe,
-                            cell.local_payload,
-                            prefix_values,
-                            lower_bound,
-                            upper_bound,
-                            orders,
-                            enc,
-                        )?;
-                        if ord == Ordering::Less {
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    if has_ovfl {
-                        FastPageOutcome::SlowLeaf {
-                            n_cell,
-                            resume_ci: None,
-                        }
-                    } else if !reverse {
-                        let mut cf = ControlFlow::Continue(());
-                        let mut ci = lo;
-                        let mut ovfl_at = None;
-                        while ci < n_cell {
-                            let cell = view.cell(ci)?;
-                            if cell.overflow_page.is_some() {
-                                ovfl_at = Some(ci);
-                                break;
-                            }
-                            ci += 1;
-                            match compare_index_cell_range(
-                                probe,
-                                cell.local_payload,
-                                prefix_values,
-                                lower_bound,
-                                upper_bound,
-                                orders,
-                                enc,
-                            )? {
-                                Ordering::Less => continue,
-                                Ordering::Equal => {
-                                    if visit(cell.local_payload)?.is_break() {
-                                        cf = ControlFlow::Break(());
-                                        break;
-                                    }
-                                }
-                                Ordering::Greater => break,
-                            }
-                        }
-                        if let Some(resume_idx) = ovfl_at {
-                            FastPageOutcome::SlowLeaf {
-                                n_cell,
-                                resume_ci: Some(resume_idx),
-                            }
-                        } else {
-                            FastPageOutcome::LeafCompleted(cf)
-                        }
-                    } else {
-                        let mut ulo = lo;
-                        let mut uhi = n_cell;
-                        while ulo < uhi {
-                            let mid = ulo + (uhi - ulo) / 2;
-                            let cell = view.cell(mid)?;
-                            if cell.overflow_page.is_some() {
-                                has_ovfl = true;
-                                break;
-                            }
-                            let ord = compare_index_cell_range(
-                                probe,
-                                cell.local_payload,
-                                prefix_values,
-                                lower_bound,
-                                upper_bound,
-                                orders,
-                                enc,
-                            )?;
-                            if ord == Ordering::Greater {
-                                uhi = mid;
-                            } else {
-                                ulo = mid + 1;
-                            }
-                        }
-                        if !has_ovfl {
-                            for idx in (lo..ulo).rev() {
-                                if view.cell(idx)?.overflow_page.is_some() {
-                                    has_ovfl = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if has_ovfl {
-                            FastPageOutcome::SlowLeaf {
-                                n_cell,
-                                resume_ci: None,
-                            }
-                        } else {
-                            let mut cf = ControlFlow::Continue(());
-                            for idx in (lo..ulo).rev() {
-                                let cell = view.cell(idx)?;
-                                if compare_index_cell_range(
-                                    probe,
-                                    cell.local_payload,
-                                    prefix_values,
-                                    lower_bound,
-                                    upper_bound,
-                                    orders,
-                                    enc,
-                                )? == Ordering::Equal
-                                    && visit(cell.local_payload)?.is_break()
-                                {
-                                    cf = ControlFlow::Break(());
-                                    break;
-                                }
-                            }
-                            FastPageOutcome::LeafCompleted(cf)
-                        }
-                    }
-                }
-                BtreePageType::IndexInterior => {
-                    let mut lo = 0usize;
-                    let mut hi = n_cell;
-                    let mut has_ovfl = false;
-                    while lo < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        let (_, cell) = read_index_interior_cell(pgno, usable, raw, n_cell, mid)?;
-                        if cell.overflow_page.is_some() {
-                            has_ovfl = true;
-                            break;
-                        }
-                        let ord = compare_index_cell_range(
-                            probe,
-                            cell.local_payload,
-                            prefix_values,
-                            lower_bound,
-                            upper_bound,
-                            orders,
-                            enc,
-                        )?;
-                        if ord == Ordering::Less {
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    if has_ovfl {
-                        FastPageOutcome::SlowInterior {
-                            n_cell,
-                            right_child,
-                        }
-                    } else {
-                        let mut ulo = lo;
-                        let mut uhi = n_cell;
-                        while ulo < uhi {
-                            let mid = ulo + (uhi - ulo) / 2;
-                            let (_, cell) =
-                                read_index_interior_cell(pgno, usable, raw, n_cell, mid)?;
-                            if cell.overflow_page.is_some() {
-                                has_ovfl = true;
-                                break;
-                            }
-                            let ord = compare_index_cell_range(
-                                probe,
-                                cell.local_payload,
-                                prefix_values,
-                                lower_bound,
-                                upper_bound,
-                                orders,
-                                enc,
-                            )?;
-                            if ord == Ordering::Greater {
-                                uhi = mid;
-                            } else {
-                                ulo = mid + 1;
-                            }
-                        }
-                        if has_ovfl {
-                            FastPageOutcome::SlowInterior {
-                                n_cell,
-                                right_child,
-                            }
-                        } else {
-                            let eq_end = ulo;
-                            let child_after_eq = if eq_end < n_cell {
-                                read_index_interior_cell(pgno, usable, raw, n_cell, eq_end)?.0
-                            } else {
-                                right_child
-                            };
-                            FastPageOutcome::InteriorBounds {
-                                n_cell,
-                                lo,
-                                eq_end,
-                                child_after_eq,
-                            }
-                        }
-                    }
-                }
-                _ => return Err(crate::corrupt_bkpt("expected index page in range seek")),
-            }
-        };
-
-        let (n_cell, lo, eq_end, child_after_eq) = match fast_outcome {
-            FastPageOutcome::LeafCompleted(cf) => return Ok(cf),
-            FastPageOutcome::SlowLeaf { n_cell, resume_ci } => {
-                let lo = if let Some(start_ci) = resume_ci {
-                    start_ci
-                } else {
-                    let mut lo = 0usize;
-                    let mut hi = n_cell;
-                    while lo < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        let (_, ord) = self.compare_raw_index_cell_at(
-                            pgno,
-                            usable,
-                            false,
-                            n_cell,
-                            mid,
-                            prefix_values,
-                            lower_bound,
-                            upper_bound,
-                            orders,
-                            enc,
-                        )?;
-                        if ord == Ordering::Less {
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    lo
-                };
-
-                if !reverse {
-                    let mut ci = lo;
-                    while ci < n_cell {
-                        enum LeafRangeStep {
-                            Done,
-                            Broke,
-                            Overflow(u32, Vec<u8>, Option<Pgno>),
-                        }
-                        let step = {
-                            let raw = self.pager.read_page(pgno)?;
-                            let mut st = LeafRangeStep::Done;
-                            while ci < n_cell {
-                                let cell = read_index_leaf_cell(pgno, usable, raw, n_cell, ci)?;
-                                ci += 1;
-                                if cell.overflow_page.is_none() {
-                                    match compare_raw_record_range(
-                                        cell.local_payload,
-                                        prefix_values,
-                                        lower_bound,
-                                        upper_bound,
-                                        orders,
-                                        enc,
-                                    )? {
-                                        Ordering::Less => continue,
-                                        Ordering::Equal => {
-                                            if visit(cell.local_payload)?.is_break() {
-                                                st = LeafRangeStep::Broke;
-                                                break;
-                                            }
-                                        }
-                                        Ordering::Greater => {
-                                            st = LeafRangeStep::Done;
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    st = LeafRangeStep::Overflow(
-                                        cell.total_payload_len,
-                                        cell.local_payload.to_vec(),
-                                        cell.overflow_page,
-                                    );
-                                    break;
-                                }
-                            }
-                            st
-                        };
-                        match step {
-                            LeafRangeStep::Done => break,
-                            LeafRangeStep::Broke => return Ok(ControlFlow::Break(())),
-                            LeafRangeStep::Overflow(tlen, local_copy, ovfl) => {
-                                let full = self.read_full_payload(tlen, &local_copy, ovfl)?;
-                                match compare_raw_record_range(
-                                    &full,
-                                    prefix_values,
-                                    lower_bound,
-                                    upper_bound,
-                                    orders,
-                                    enc,
-                                )? {
-                                    Ordering::Less => continue,
-                                    Ordering::Equal => {
-                                        if visit(&full)?.is_break() {
-                                            return Ok(ControlFlow::Break(()));
-                                        }
-                                    }
-                                    Ordering::Greater => break,
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let mut ulo = lo;
-                    let mut uhi = n_cell;
-                    while ulo < uhi {
-                        let mid = ulo + (uhi - ulo) / 2;
-                        let (_, ord) = self.compare_raw_index_cell_at(
-                            pgno,
-                            usable,
-                            false,
-                            n_cell,
-                            mid,
-                            prefix_values,
-                            lower_bound,
-                            upper_bound,
-                            orders,
-                            enc,
-                        )?;
-                        if ord == Ordering::Greater {
-                            uhi = mid;
-                        } else {
-                            ulo = mid + 1;
-                        }
-                    }
-                    let mut rem = ulo;
-                    while rem > lo {
-                        enum LeafRevRangeStep {
-                            Done,
-                            Broke,
-                            Overflow(u32, Vec<u8>, Option<Pgno>),
-                        }
-                        let step = {
-                            let raw = self.pager.read_page(pgno)?;
-                            let mut st = LeafRevRangeStep::Done;
-                            while rem > lo {
-                                rem -= 1;
-                                let cell = read_index_leaf_cell(pgno, usable, raw, n_cell, rem)?;
-                                if cell.overflow_page.is_none() {
-                                    if compare_raw_record_range(
-                                        cell.local_payload,
-                                        prefix_values,
-                                        lower_bound,
-                                        upper_bound,
-                                        orders,
-                                        enc,
-                                    )? == Ordering::Equal
-                                        && visit(cell.local_payload)?.is_break()
-                                    {
-                                        st = LeafRevRangeStep::Broke;
-                                        break;
-                                    }
-                                } else {
-                                    st = LeafRevRangeStep::Overflow(
-                                        cell.total_payload_len,
-                                        cell.local_payload.to_vec(),
-                                        cell.overflow_page,
-                                    );
-                                    break;
-                                }
-                            }
-                            st
-                        };
-                        match step {
-                            LeafRevRangeStep::Done => break,
-                            LeafRevRangeStep::Broke => return Ok(ControlFlow::Break(())),
-                            LeafRevRangeStep::Overflow(tlen, local_copy, ovfl) => {
-                                let full = self.read_full_payload(tlen, &local_copy, ovfl)?;
-                                if compare_raw_record_range(
-                                    &full,
-                                    prefix_values,
-                                    lower_bound,
-                                    upper_bound,
-                                    orders,
-                                    enc,
-                                )? == Ordering::Equal
-                                    && visit(&full)?.is_break()
-                                {
-                                    return Ok(ControlFlow::Break(()));
-                                }
-                            }
-                        }
-                    }
-                }
-                return Ok(ControlFlow::Continue(()));
-            }
-            FastPageOutcome::InteriorBounds {
-                n_cell,
-                lo,
-                eq_end,
-                child_after_eq,
-            } => (n_cell, lo, eq_end, child_after_eq),
-            FastPageOutcome::SlowInterior {
-                n_cell,
-                right_child,
-            } => {
-                let mut lo = 0usize;
-                let mut hi = n_cell;
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    let (_, ord) = self.compare_raw_index_cell_at(
-                        pgno,
-                        usable,
-                        true,
-                        n_cell,
-                        mid,
-                        prefix_values,
-                        lower_bound,
-                        upper_bound,
-                        orders,
-                        enc,
-                    )?;
-                    if ord == Ordering::Less {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                let mut ulo = lo;
-                let mut uhi = n_cell;
-                while ulo < uhi {
-                    let mid = ulo + (uhi - ulo) / 2;
-                    let (_, ord) = self.compare_raw_index_cell_at(
-                        pgno,
-                        usable,
-                        true,
-                        n_cell,
-                        mid,
-                        prefix_values,
-                        lower_bound,
-                        upper_bound,
-                        orders,
-                        enc,
-                    )?;
-                    if ord == Ordering::Greater {
-                        uhi = mid;
-                    } else {
-                        ulo = mid + 1;
-                    }
-                }
-                let eq_end = ulo;
-                let child_after_eq = if eq_end < n_cell {
-                    let raw = self.pager.read_page(pgno)?;
-                    read_index_interior_cell(pgno, usable, raw, n_cell, eq_end)?.0
-                } else {
-                    right_child
-                };
-                (n_cell, lo, eq_end, child_after_eq)
-            }
-        };
-
-        if !reverse {
-            for ci in lo..eq_end {
-                let left_child = {
-                    let raw = self.pager.read_page(pgno)?;
-                    read_index_interior_cell(pgno, usable, raw, n_cell, ci)?.0
-                };
-                if self
-                    .seek_index_range_raw_cells_rec(
-                        left_child,
-                        usable,
-                        prefix_values,
-                        lower_bound,
-                        upper_bound,
-                        orders,
-                        enc,
-                        probe,
-                        false,
-                        visited_pages,
-                        max_pages,
-                        visit,
-                    )?
-                    .is_break()
-                {
-                    return Ok(ControlFlow::Break(()));
-                }
-                let (ovfl, broke_inline) = {
-                    let raw = self.pager.read_page(pgno)?;
-                    let (_, cell) = read_index_interior_cell(pgno, usable, raw, n_cell, ci)?;
-                    if cell.overflow_page.is_none() {
-                        let brk = compare_raw_record_range(
-                            cell.local_payload,
-                            prefix_values,
-                            lower_bound,
-                            upper_bound,
-                            orders,
-                            enc,
-                        )? == Ordering::Equal
-                            && visit(cell.local_payload)?.is_break();
-                        (None, brk)
-                    } else {
-                        (
-                            Some((
-                                cell.total_payload_len,
-                                cell.local_payload.to_vec(),
-                                cell.overflow_page,
-                            )),
-                            false,
-                        )
-                    }
-                };
-                if broke_inline {
-                    return Ok(ControlFlow::Break(()));
-                }
-                if let Some((tlen, local_copy, ovfl_pg)) = ovfl {
-                    let full = self.read_full_payload(tlen, &local_copy, ovfl_pg)?;
-                    if compare_raw_record_range(
-                        &full,
-                        prefix_values,
-                        lower_bound,
-                        upper_bound,
-                        orders,
-                        enc,
-                    )? == Ordering::Equal
-                        && visit(&full)?.is_break()
-                    {
-                        return Ok(ControlFlow::Break(()));
-                    }
-                }
-            }
-            self.seek_index_range_raw_cells_rec(
-                child_after_eq,
-                usable,
-                prefix_values,
-                lower_bound,
-                upper_bound,
-                orders,
-                enc,
-                probe,
-                false,
-                visited_pages,
-                max_pages,
-                visit,
-            )
-        } else {
-            if self
-                .seek_index_range_raw_cells_rec(
-                    child_after_eq,
-                    usable,
-                    prefix_values,
-                    lower_bound,
-                    upper_bound,
-                    orders,
-                    enc,
-                    probe,
-                    true,
-                    visited_pages,
-                    max_pages,
-                    visit,
-                )?
-                .is_break()
-            {
-                return Ok(ControlFlow::Break(()));
-            }
-            for ci in (lo..eq_end).rev() {
-                let (left_child, ovfl, broke_inline) = {
-                    let raw = self.pager.read_page(pgno)?;
-                    let (lc, cell) = read_index_interior_cell(pgno, usable, raw, n_cell, ci)?;
-                    if cell.overflow_page.is_none() {
-                        let brk = compare_raw_record_range(
-                            cell.local_payload,
-                            prefix_values,
-                            lower_bound,
-                            upper_bound,
-                            orders,
-                            enc,
-                        )? == Ordering::Equal
-                            && visit(cell.local_payload)?.is_break();
-                        (lc, None, brk)
-                    } else {
-                        (
-                            lc,
-                            Some((
-                                cell.total_payload_len,
-                                cell.local_payload.to_vec(),
-                                cell.overflow_page,
-                            )),
-                            false,
-                        )
-                    }
-                };
-                if broke_inline {
-                    return Ok(ControlFlow::Break(()));
-                }
-                if let Some((tlen, local_copy, ovfl_pg)) = ovfl {
-                    let full = self.read_full_payload(tlen, &local_copy, ovfl_pg)?;
-                    if compare_raw_record_range(
-                        &full,
-                        prefix_values,
-                        lower_bound,
-                        upper_bound,
-                        orders,
-                        enc,
-                    )? == Ordering::Equal
-                        && visit(&full)?.is_break()
-                    {
-                        return Ok(ControlFlow::Break(()));
-                    }
-                }
-                if self
-                    .seek_index_range_raw_cells_rec(
-                        left_child,
-                        usable,
-                        prefix_values,
-                        lower_bound,
-                        upper_bound,
-                        orders,
-                        enc,
-                        probe,
-                        true,
-                        visited_pages,
-                        max_pages,
-                        visit,
-                    )?
-                    .is_break()
-                {
-                    return Ok(ControlFlow::Break(()));
-                }
-            }
-            Ok(ControlFlow::Continue(()))
-        }
+        let mut cmp = RawKeyCompare::new(record_bytes, orders, enc);
+        let res = self.bc_insert(&mut cur, 0, record_bytes, 0, 0, Some(&mut cmp));
+        self.bc_close_cursor(&mut cur);
+        res
     }
 
     /// Inserts a serialized index record (`[indexed_cols..., rowid]`) into an Index B-Tree
-    /// (`sqlite3BtreeInsert` on an index cursor, see `insert.rs`).
+    /// (`sqlite3BtreeInsert` via [`BtCursor`](btcursor::BtCursor)).
     pub fn insert_index(
         &mut self,
         root_pgno: Pgno,
         record_bytes: &[u8],
         orders: &[KeySortOrder],
     ) -> Result<()> {
-        record_length_check(record_bytes.len())?;
-        if self.dtrace_persistent() {
-            sqliters_types::dtrace!("TR|w|ins|root={} len={}", root_pgno, record_bytes.len());
-        }
-        self.insert_index_c(root_pgno, record_bytes, orders, false)
+        self.insert_index_with_hints(root_pgno, record_bytes, orders, 0)
     }
 
     /// [`Self::insert_index`] through a cursor with the `BTREE_BULKLOAD` hint (C: an index
@@ -5374,408 +3257,57 @@ impl BtShared {
         record_bytes: &[u8],
         orders: &[KeySortOrder],
     ) -> Result<()> {
-        record_length_check(record_bytes.len())?;
-        if self.dtrace_persistent() {
-            sqliters_types::dtrace!("TR|w|ins|root={} len={}", root_pgno, record_bytes.len());
-        }
-        self.insert_index_c(root_pgno, record_bytes, orders, true)
-    }
-
-    /// `OP_SeekEnd` + `OP_IdxInsert` with `OPFLAG_USESEEKRESULT`: appends `record_bytes` after
-    /// the last entry of the index `ac` was opened on, without comparing keys (C: the sorted
-    /// output of the sorter in `sqlite3RefillIndex`, the index copy of VACUUM). `preformat`:
-    /// the cell comes from `sqlite3BtreeTransferRow` (`OPFLAG_PREFORMAT`).
-    pub fn append_index(
-        &mut self,
-        ac: &mut AppendCursor,
-        record_bytes: &[u8],
-        preformat: bool,
-    ) -> Result<()> {
-        self.preformat = preformat;
-        let res = self.append_index_c(ac, record_bytes);
-        self.preformat = false;
-        res
+        self.insert_index_with_hints(root_pgno, record_bytes, orders, btcursor::BTREE_BULKLOAD)
     }
 
     /// Deletes a matching serialized entry `record_bytes` from an Index B-Tree rooted at `root_pgno`
-    /// without decoding cells into heap `Value`s on the common leaf/divider path.
-    ///
-    /// The steps are those of `sqlite3BtreeDelete`: a leaf entry is dropped in place; an entry
-    /// that is a divider on an interior page is replaced by its in-order predecessor (the last
-    /// cell of the right-most leaf below its left child); afterwards `balance()` runs when the
-    /// leaf is more than two thirds free, and again at the interior page when needed.
+    /// via [`BtCursor`](btcursor::BtCursor).
     pub fn delete_index_raw(
         &mut self,
         root_pgno: Pgno,
         record_bytes: &[u8],
         orders: &[KeySortOrder],
     ) -> Result<bool> {
-        self.tr_ins = false;
-        if self.dtrace_persistent() {
-            sqliters_types::dtrace!("TR|w|del|root={} len={}", root_pgno, record_bytes.len());
+        if self.pager.page_count() == 0 || root_pgno == 0 {
+            return Ok(false);
         }
-        let vc = self.vc_open(root_pgno, pins::VC_WRITE);
-        self.vcursors[vc].is_index = true;
-        self.vc_keep = vc;
-        let saved = self.save_cursors_for_mutation(Some(root_pgno), None);
-        self.vc_keep = usize::MAX;
-        saved?;
         let enc = self.encoding();
-        let usable = self.pager.usable_size();
-        let key = RawRecordKey::for_index_orders(record_bytes, orders);
-        let mut cur = balance::BalCursor::new(root_pgno);
-        self.idx_seek_hint.retain(|&r| r != root_pgno);
-        // OP_IdxDelete: sqlite3BtreeIndexMoveto, then sqlite3BtreeDelete(BTREE_AUXDELETE).
-        self.index_moveto_start(vc, &mut cur, record_bytes, orders)?;
-        // (this descent compares on the raw pages only; a cell that continues on overflow
-        // pages sends it to the general path below)
-        self.c_idx_search_quiet = false;
-        for _ in 0..BTCURSOR_MAX_DEPTH {
-            let cur_pgno = cur.page();
-            let hdr_off = if cur_pgno == 1 { 100 } else { 0 };
-            enum RawDelStep {
-                Descend(usize, Pgno),
-                DividerHit {
-                    cell_idx: usize,
-                },
-                LeafNotFound,
-                LeafHit {
-                    idx: usize,
-                    cell_off: usize,
-                    cell_len: usize,
-                },
-                Fallback,
+        let mut cur = self.bc_cursor(root_pgno, true, true)?;
+        let res = (|| {
+            let mut cmp = RawKeyCompare::new(record_bytes, orders, enc);
+            if self.bc_index_moveto(&mut cur, &mut cmp)? != 0 {
+                return Ok(false);
             }
-            let step = {
-                let raw = self.pager.read_page(cur_pgno)?;
-                if hdr_off < raw.len() {
-                    match raw[hdr_off] {
-                        x if x == BtreePageType::IndexInterior as u8 => {
-                            match probe_index_interior_slot_raw(
-                                cur_pgno, usable, raw, &key, orders, enc,
-                            )? {
-                                Some((RawIndexInteriorStep::Child(c), slot)) => {
-                                    RawDelStep::Descend(slot, c)
-                                }
-                                Some((RawIndexInteriorStep::EqualAt { cell_idx, .. }, _)) => {
-                                    RawDelStep::DividerHit { cell_idx }
-                                }
-                                None => RawDelStep::Fallback,
-                            }
-                        }
-                        x if x == BtreePageType::IndexLeaf as u8 => {
-                            match probe_delete_index_leaf_raw(
-                                cur_pgno, usable, raw, &key, orders, enc, true,
-                            )? {
-                                Some(None) => RawDelStep::LeafNotFound,
-                                Some(Some((idx, cell_off, cell_len, None))) => {
-                                    RawDelStep::LeafHit {
-                                        idx,
-                                        cell_off,
-                                        cell_len,
-                                    }
-                                }
-                                _ => RawDelStep::Fallback,
-                            }
-                        }
-                        _ => RawDelStep::Fallback,
-                    }
-                } else {
-                    RawDelStep::Fallback
-                }
-            };
-            match step {
-                RawDelStep::Descend(slot, child) => {
-                    if self.bc_descend(&mut cur, slot, child).is_err() {
-                        break;
-                    }
-                }
-                RawDelStep::LeafNotFound => return Ok(false),
-                RawDelStep::LeafHit {
-                    idx,
-                    cell_off,
-                    cell_len,
-                } => {
-                    let needs_balance = {
-                        let secure = self.zero_freed_cells();
-                        let raw_mut = self.pager.write_page(cur_pgno)?;
-                        apply_delete_index_leaf_in_place(
-                            cur_pgno, usable, raw_mut, idx, cell_off, cell_len, secure,
-                        );
-                        cur.i_page != 0
-                            && balance::leaf_needs_balance(raw_mut, hdr_off, usable as usize)?
-                    };
-                    self.pager.set_page_n_free(cur_pgno, -1);
-                    self.dtrace_delete_decision(root_pgno, cur_pgno);
-                    if needs_balance {
-                        self.balance(&mut cur)?;
-                    }
-                    self.vc_move_to_root(vc)?;
-                    return Ok(true);
-                }
-                RawDelStep::DividerHit { cell_idx } => {
-                    self.delete_index_interior_cell(&mut cur, cell_idx)?;
-                    self.vc_move_to_root(vc)?;
-                    return Ok(true);
-                }
-                RawDelStep::Fallback => break,
-            }
-        }
-
-        let vals = decode_record_with_encoding(record_bytes, enc)?;
-        let key_len = if orders.is_empty() {
-            vals.len()
-        } else {
-            orders.len().min(vals.len())
-        };
-        // (the general path searches again, from the root)
-        self.vc_move_to_root(vc)?;
-        self.delete_index_impl(root_pgno, &vals[..key_len], orders, false, false)
+            self.bc_delete(&mut cur, 0)?;
+            Ok(true)
+        })();
+        self.bc_close_cursor(&mut cur);
+        res
     }
 
-    /// Deletes a matching entry `key_vals` from an Index B-Tree rooted at `root_pgno`.
+    /// Deletes a matching entry `key_vals` from an Index B-Tree rooted at `root_pgno`
+    /// via [`BtCursor`](btcursor::BtCursor).
     pub fn delete_index(
         &mut self,
         root_pgno: Pgno,
         key_vals: &[Value],
         orders: &[KeySortOrder],
     ) -> Result<bool> {
-        if self.dtrace_persistent() {
-            sqliters_types::dtrace!("TR|w|del|root={} len=?", root_pgno);
+        if self.pager.page_count() == 0 || root_pgno == 0 {
+            return Ok(false);
         }
-        self.delete_index_impl(root_pgno, key_vals, orders, true, false)
-    }
-
-    /// General form of the index delete: locates the entry comparing decoded values (cells
-    /// with overflow pages included), then performs the same steps as [`Self::delete_index_raw`].
-    fn delete_index_impl(
-        &mut self,
-        root_pgno: Pgno,
-        key_vals: &[Value],
-        orders: &[KeySortOrder],
-        moveto: bool,
-        positioned: bool,
-    ) -> Result<bool> {
-        self.tr_ins = false;
-        let vc = self.vc_open(root_pgno, pins::VC_WRITE);
-        self.vcursors[vc].is_index = true;
-        self.vc_keep = vc;
-        let saved = self.save_cursors_for_mutation(Some(root_pgno), None);
-        self.vc_keep = usize::MAX;
-        saved?;
         let enc = self.encoding();
-        let usable = self.pager.usable_size();
-        let mut cur = balance::BalCursor::new(root_pgno);
-        cur.vc = vc;
-        self.idx_seek_hint.retain(|&r| r != root_pgno);
-        let mut on_entry = positioned && self.vcursors[vc].valid && self.vc_depth(vc) > 0;
-        if on_entry {
-            // the cursor must be on an entry with this key, else the entry is searched
-            let pg = self.vc_path(vc)[self.vc_depth(vc) - 1];
-            let ix = usize::from(self.vcursors[vc].ix);
-            let rec = sqliters_types::record::encode_record_with_encoding(key_vals, self.encoding());
-            on_entry = self.index_cell_equals(pg, ix, &rec, orders)?;
-        }
-        // bPreserve of sqlite3BtreeDelete (0: no BTREE_SAVEPOSITION)
-        let save = on_entry && self.c_save_position == Some(root_pgno);
-        let mut preserve: u8 = u8::from(save);
-        let key_rec = if save {
-            sqliters_types::record::encode_record_with_encoding(key_vals, enc)
-        } else {
-            Vec::new()
-        };
-        if on_entry && !self.vc_to_bal_checked(vc, &mut cur)? {
-            // (the cursor's stack is out of date: the entry is searched from the root)
-            on_entry = false;
-            cur = balance::BalCursor::new(root_pgno);
-            cur.vc = vc;
-        }
-        if on_entry {
-            // (the delete starts on the page the cursor is on)
-        } else if moveto {
-            // OP_IdxDelete: sqlite3BtreeIndexMoveto (the cursor may already be on the page;
-            // the key is needed as a record only to test that).
-            if self.vcursors[vc].valid && self.vc_depth(vc) > 0 {
-                let rec = sqliters_types::record::encode_record_with_encoding(key_vals, enc);
-                self.index_moveto_start(vc, &mut cur, &rec, orders)?;
-            } else {
-                self.index_moveto_start(vc, &mut cur, &[], orders)?;
+        let mut cur = self.bc_cursor(root_pgno, true, true)?;
+        let res = (|| {
+            let mut cmp = cursor::ValueKeyCompare::exact(key_vals, orders, enc);
+            if self.bc_index_moveto(&mut cur, &mut cmp)? != 0 {
+                return Ok(false);
             }
-        }
-        loop {
-            let pgno = cur.page();
-            // Raw probes first (no cell is decoded into heap values); pages they cannot judge
-            // (cells with overflow pages, an exact hit on a divider, ...) take the parsed path.
-            enum Step {
-                Descend(usize, Pgno),
-                NotFound,
-                LeafHit(usize, usize, usize),
-                Parsed,
-            }
-            let hdr_off = if pgno == 1 { 100 } else { 0 };
-            let step = {
-                let raw = self.pager.read_page(pgno)?;
-                match raw.get(hdr_off).copied() {
-                    Some(x) if x == BtreePageType::IndexInterior as u8 => {
-                        match page::find_index_interior_slot_in_place(
-                            pgno, usable, raw, key_vals, orders, enc,
-                        )? {
-                            Some((slot, child)) => Step::Descend(slot, child),
-                            None => Step::Parsed,
-                        }
-                    }
-                    Some(x) if x == BtreePageType::IndexLeaf as u8 => {
-                        match probe_delete_index_leaf_in_place(
-                            pgno, usable, raw, key_vals, orders, enc, true,
-                        )? {
-                            Some(None) => Step::NotFound,
-                            Some(Some((idx, off, len, None))) => Step::LeafHit(idx, off, len),
-                            _ => Step::Parsed,
-                        }
-                    }
-                    _ => Step::Parsed,
-                }
-            };
-            match step {
-                Step::Descend(slot, child) => {
-                    self.bc_descend(&mut cur, slot, child)?;
-                    continue;
-                }
-                Step::NotFound => return Ok(false),
-                Step::LeafHit(idx, cell_off, cell_len) => {
-                    if save {
-                        let d = self.pager.read_page(pgno)?;
-                        let (_, n_cell, n_free) = balance::page_state(d, pgno, usable as usize)?;
-                        preserve = if (n_free as usize + cell_len + 2) > usable as usize * 2 / 3
-                            || n_cell == 1
-                        {
-                            1
-                        } else {
-                            2
-                        };
-                    }
-                    let needs_balance = {
-                        let secure = self.zero_freed_cells();
-                        let raw_mut = self.pager.write_page(pgno)?;
-                        apply_delete_index_leaf_in_place(
-                            pgno, usable, raw_mut, idx, cell_off, cell_len, secure,
-                        );
-                        cur.i_page != 0
-                            && balance::leaf_needs_balance(raw_mut, hdr_off, usable as usize)?
-                    };
-                    self.pager.set_page_n_free(pgno, -1);
-                    self.dtrace_delete_decision(root_pgno, pgno);
-                    if needs_balance {
-                        self.balance(&mut cur)?;
-                    }
-                    self.idx_after_delete(vc, preserve, pgno, idx, &key_rec, orders)?;
-                    return Ok(true);
-                }
-                Step::Parsed => {
-                    // (a page with a cell that continues on overflow pages: C's binary search
-                    // reads each such cell it probes through the page cache — `accessPayload`
-                    // in `sqlite3BtreeIndexMoveto`; a cursor that is already on the entry
-                    // compares nothing)
-                    if !on_entry {
-                        let flag = self.pager.read_page(pgno)?.get(hdr_off).copied().unwrap_or(0);
-                        if flag == 0x0a || flag == 0x02 {
-                            let kind = crate::balance::PgKind::decode(flag, usable)?;
-                            let rec =
-                                sqliters_types::record::encode_record_with_encoding(key_vals, enc);
-                            let _ = self.index_page_search_full(pgno, &kind, &rec, orders, enc, true)?;
-                        }
-                    }
-                }
-            }
-            match self.read_parsed_page(pgno)? {
-                ParsedPage::IndexLeaf { cells } => {
-                    let mut found_idx = None;
-                    for (i, c) in cells.iter().enumerate() {
-                        let rec = self.read_full_payload(
-                            c.total_payload_len,
-                            &c.local_payload,
-                            c.overflow_page,
-                        )?;
-                        match compare_records_with_encoding(&rec, key_vals, orders, enc)? {
-                            Ordering::Less => {}
-                            Ordering::Equal => {
-                                found_idx = Some(i);
-                                break;
-                            }
-                            Ordering::Greater => break,
-                        }
-                    }
-                    let Some(idx) = found_idx else {
-                        return Ok(false);
-                    };
-                    let needs_balance = self.delete_leaf_cell_general(pgno, idx)?;
-                    self.dtrace_delete_decision(root_pgno, pgno);
-                    if needs_balance && cur.i_page != 0 {
-                        self.balance(&mut cur)?;
-                    }
-                    self.idx_after_delete(vc, preserve.min(1), pgno, idx, &key_rec, orders)?;
-                    return Ok(true);
-                }
-                ParsedPage::IndexInterior { cells, right_child } => {
-                    let mut next = (cells.len(), right_child);
-                    for (ci, c) in cells.iter().enumerate() {
-                        let rec = self.read_full_payload(
-                            c.total_payload_len,
-                            &c.local_payload,
-                            c.overflow_page,
-                        )?;
-                        match compare_records_with_encoding(&rec, key_vals, orders, enc)? {
-                            Ordering::Less => {}
-                            Ordering::Equal => {
-                                self.delete_index_interior_cell(&mut cur, ci)?;
-                                self.idx_after_delete(vc, preserve.min(1), pgno, ci, &key_rec, orders)?;
-                                return Ok(true);
-                            }
-                            Ordering::Greater => {
-                                next = (ci, c.left_child);
-                                break;
-                            }
-                        }
-                    }
-                    self.bc_descend(&mut cur, next.0, next.1)?;
-                }
-                _ => return Err(crate::corrupt_bkpt("expected index page")),
-            }
-        }
-    }
-
-    /// The end of `sqlite3BtreeDelete` for the index cursor `vc` (`preserve`: bPreserve).
-    fn idx_after_delete(
-        &mut self,
-        vc: usize,
-        preserve: u8,
-        pgno: Pgno,
-        idx: usize,
-        key_rec: &[u8],
-        orders: &[KeySortOrder],
-    ) -> Result<()> {
-        if preserve == 2 && self.vc_is_on(vc, pgno) {
-            // CURSOR_SKIPNEXT: the entry after the deleted one moved into its slot.
-            let hdr = if pgno == 1 { 100 } else { 0 };
-            let n_cell = balance::get2(self.pager.read_page(pgno)?, hdr + 3);
-            let c = &mut self.vcursors[vc];
-            c.valid = false;
-            if idx >= n_cell {
-                c.skip = -1;
-                c.ix = n_cell.saturating_sub(1) as u16;
-            } else {
-                c.skip = 1;
-                c.ix = idx as u16;
-            }
-            return Ok(());
-        }
-        self.vc_move_to_root(vc)?;
-        if preserve != 0 {
-            // btreeReleaseAllCursorPages + CURSOR_REQUIRESSEEK with the saved key
-            self.vc_release_all(vc);
-            self.vcursors[vc].seek_key = Some((key_rec.to_vec(), orders.to_vec()));
-        }
-        Ok(())
+            self.bc_delete(&mut cur, 0)?;
+            Ok(true)
+        })();
+        self.bc_close_cursor(&mut cur);
+        res
     }
 
     /// The interior-cell branch of `sqlite3BtreeDelete`: `cur` points at an interior index page
@@ -6185,313 +3717,6 @@ mod tests {
         }
     }
 
-    /// The raw index walkers (page-level leaf view, integer range probe) must visit exactly the
-    /// records the general record comparison selects, in index order: `scan_index_raw_cells`
-    /// against the sorted list of inserted records, `seek_index_range_raw_cells` (forward and
-    /// reverse) against a full scan filtered with `compare_raw_record_range`. Covers integer,
-    /// REAL, TEXT, BLOB and NULL keys and targets, the i64 extremes, inclusive / exclusive /
-    /// missing / inverted bounds, bounds on duplicate keys, DESC columns (no probe), early
-    /// `Break`, overflow cells and multi-level trees on 512-byte to 64 KiB pages.
-    #[test]
-    fn test_index_raw_scan_and_int_range_seek_match_general_compare() {
-        fn next(state: &mut u64) -> u64 {
-            *state ^= *state << 13;
-            *state ^= *state >> 7;
-            *state ^= *state << 17;
-            *state
-        }
-        fn key_value(state: &mut u64, span: u64, odd_per_32: u64) -> Value {
-            let r = next(state);
-            if (r >> 40) % 32 >= odd_per_32 {
-                return Value::Integer(((r >> 8) % span) as i64);
-            }
-            match (r >> 8) % 8 {
-                0 => Value::Null,
-                1 => Value::Real(((r >> 16) % span) as f64 + 0.5),
-                2 => Value::Real(((r >> 16) % span) as f64),
-                3 => Value::Text(["abc", "", "7", "Z"][((r >> 16) % 4) as usize].to_owned()),
-                4 => Value::Blob(vec![1u8; ((r >> 16) % 3) as usize]),
-                5 => Value::Integer([i64::MAX, i64::MIN, 1 << 40][((r >> 16) % 3) as usize]),
-                6 => Value::Text("w".repeat(100 + ((r >> 16) % 900) as usize)),
-                _ => Value::Integer(-(((r >> 16) % span) as i64)),
-            }
-        }
-        fn target(state: &mut u64, span: u64) -> Value {
-            let r = next(state);
-            let i = ((r >> 8) % (span + 2)) as i64 - 1;
-            match (r >> 40) % 20 {
-                0 => Value::Null,
-                1 => Value::Real(i as f64 + 0.5),
-                2 => Value::Real(i as f64),
-                3 => Value::Text("abc".to_owned()),
-                4 => Value::Integer([i64::MAX, i64::MIN][((r >> 16) % 2) as usize]),
-                _ => Value::Integer(i),
-            }
-        }
-
-        let enc = TextEncoding::Utf8;
-        let asc = KeySortOrder::default();
-        let desc = KeySortOrder {
-            desc: true,
-            ..KeySortOrder::default()
-        };
-        for (page_size, n_rows, odd_per_32, desc_col) in [
-            (512u32, 5_000i64, 0u64, None),
-            (512, 4_000, 3, None),
-            (4096, 12_000, 1, None),
-            (4096, 3_000, 2, Some(1usize)),
-            (1024, 3_000, 2, Some(0)),
-            (65_536, 4_000, 4, None),
-            (4096, 0, 0, None),
-            (512, 1, 0, None),
-        ] {
-            let mut bt = BtShared::open_in_memory().unwrap();
-            bt.pager_mut().set_page_size(page_size).unwrap();
-            bt.begin_write().unwrap();
-            let root = bt.create_index().unwrap();
-            let mut orders = [asc.clone(), asc.clone(), asc.clone()];
-            if let Some(col) = desc_col {
-                orders[col] = desc.clone();
-            }
-            let mut seed = 0xA076_1D64_78BD_642Fu64 ^ u64::from(page_size) ^ (n_rows as u64) << 24;
-            let mut inserted: Vec<Vec<u8>> = Vec::new();
-            for i in 1..=n_rows {
-                let rec = encode_record(&[
-                    key_value(&mut seed, 9, odd_per_32),
-                    key_value(&mut seed, 400, odd_per_32),
-                    Value::Integer(i),
-                ]);
-                bt.insert_index(root, &rec, &orders).unwrap();
-                inserted.push(rec);
-            }
-            if n_rows >= 3_000 && page_size <= 4096 {
-                assert!(bt.pager().page_count() > 8, "expected a multi-level tree");
-            }
-
-            // Full scans, both directions, against the sorted inserted records.
-            inserted.sort_by(|a, b| {
-                compare_raw_records_with_encoding(a, b, None, &orders, enc).unwrap()
-            });
-            let scan = |bt: &mut BtShared, reverse: bool, stop_after: usize| -> Vec<Vec<u8>> {
-                let mut out = Vec::new();
-                bt.scan_index_raw_cells(root, reverse, |rec| {
-                    out.push(rec.to_vec());
-                    Ok(if out.len() == stop_after {
-                        ControlFlow::Break(())
-                    } else {
-                        ControlFlow::Continue(())
-                    })
-                })
-                .unwrap();
-                out
-            };
-            let forward = scan(&mut bt, false, usize::MAX);
-            assert!(forward == inserted, "forward scan (page {page_size})");
-            let mut backward = scan(&mut bt, true, usize::MAX);
-            backward.reverse();
-            assert!(backward == inserted, "reverse scan (page {page_size})");
-            assert!(scan(&mut bt, false, 7) == inserted[..inserted.len().min(7)]);
-
-            // Range seeks against the general comparison applied to every record.
-            let mut probed = 0usize;
-            let mut matched = 0usize;
-            for round in 0..1_500usize {
-                let k = [1usize, 1, 1, 0, 2][round % 5];
-                let prefix: Vec<Value> =
-                    [target(&mut seed, 9), target(&mut seed, 400)][..k].to_vec();
-                let span = if k == 0 { 9 } else { 400 };
-                let bound = |seed: &mut u64| -> Option<(Value, bool)> {
-                    if next(seed).is_multiple_of(4) || k == 2 {
-                        return None;
-                    }
-                    Some((target(seed, span), next(seed).is_multiple_of(2)))
-                };
-                let lower = bound(&mut seed);
-                let upper = bound(&mut seed);
-                let lo_ref = lower.as_ref().map(|(v, inc)| (v, *inc));
-                let hi_ref = upper.as_ref().map(|(v, inc)| (v, *inc));
-                probed +=
-                    usize::from(IntRangeProbe::new(&prefix, lo_ref, hi_ref, &orders).is_some());
-                let expect: Vec<&Vec<u8>> = inserted
-                    .iter()
-                    .filter(|rec| {
-                        compare_raw_record_range(rec, &prefix, lo_ref, hi_ref, &orders, enc)
-                            .unwrap()
-                            == Ordering::Equal
-                    })
-                    .collect();
-                matched += expect.len();
-                for reverse in [false, true] {
-                    let stop_after = if round % 7 == 3 { 5 } else { usize::MAX };
-                    let mut got: Vec<Vec<u8>> = Vec::new();
-                    bt.seek_index_range_raw_cells(
-                        root,
-                        &prefix,
-                        lo_ref,
-                        hi_ref,
-                        &orders,
-                        reverse,
-                        |rec| {
-                            got.push(rec.to_vec());
-                            Ok(if got.len() == stop_after {
-                                ControlFlow::Break(())
-                            } else {
-                                ControlFlow::Continue(())
-                            })
-                        },
-                    )
-                    .unwrap();
-                    let want: Vec<&Vec<u8>> = if reverse {
-                        expect.iter().rev().take(stop_after).copied().collect()
-                    } else {
-                        expect.iter().take(stop_after).copied().collect()
-                    };
-                    assert!(
-                        got.iter().eq(want.iter().copied()),
-                        "page {page_size} reverse {reverse}: {prefix:?} {lower:?} {upper:?}: \
-                         {} records, expected {}",
-                        got.len(),
-                        want.len()
-                    );
-                }
-            }
-            if n_rows >= 3_000 {
-                if desc_col.is_none() {
-                    assert!(probed > 300, "only {probed} seeks used the integer probe");
-                }
-                assert!(matched > 20_000, "only {matched} records matched");
-            }
-        }
-    }
-
-    /// Row replacements / deletions addressed through a positioned cursor must leave every
-    /// page byte-identical to the path that descends from the root and searches the leaf — across full leaves, freeblocks, short padded
-    /// cells, overflow rows, splits, emptied leaves, Page-1 roots and auto-vacuum.
-    #[test]
-    fn test_table_positioned_ops_match_general_path_byte_for_byte() {
-        fn next(state: &mut u64) -> u64 {
-            *state ^= *state << 13;
-            *state ^= *state >> 7;
-            *state ^= *state << 17;
-            *state
-        }
-        fn payload(r: u64, page_size: u32) -> Vec<u8> {
-            let len = match r % 23 {
-                0 => 0,
-                1 => 1,
-                2 => page_size as usize, // overflows
-                3 => (page_size / 3) as usize,
-                _ => 20 + ((r >> 8) % 90) as usize,
-            };
-            let mut rec: Vec<u8> = (0..len).map(|j| (r >> (j % 56)) as u8).collect();
-            // `integrity_check` rejects a payload whose first byte (the record header size)
-            // is below 2, as C does ("Bad cell header size").
-            if let Some(first) = rec.first_mut() {
-                *first |= 2;
-            }
-            rec
-        }
-
-        for (page_size, auto_vacuum, n_rows, n_ops) in [
-            (512u32, false, 400i64, 12_000u32),
-            (1024, false, 1_500, 20_000),
-            (4096, false, 4_000, 30_000),
-            (4096, true, 2_000, 20_000),
-            (65_536, false, 3_000, 12_000),
-            (512, true, 40, 4_000),
-        ] {
-            let mut fast = BtShared::open_in_memory().unwrap();
-            let mut general = BtShared::open_in_memory().unwrap();
-            for bt in [&mut fast, &mut general] {
-                bt.pager_mut().set_page_size(page_size).unwrap();
-                if auto_vacuum {
-                    bt.set_configured_auto_vacuum(AutoVacuumMode::Full);
-                }
-                bt.begin_write().unwrap();
-            }
-            let root = fast.create_table().unwrap();
-            assert_eq!(root, general.create_table().unwrap());
-            assert_eq!(fast.is_auto_vacuum(), auto_vacuum);
-
-            let mut seed = 0xD1B5_4A32_D192_ED03u64 ^ u64::from(page_size) ^ (n_rows as u64);
-            // Sequential load packs the leaves full, like a bulk INSERT.
-            for rowid in 1..=n_rows {
-                let rec = payload(next(&mut seed) | 4, page_size);
-                fast.insert_table(root, rowid, &rec).unwrap();
-                general.insert_table(root, rowid, &rec).unwrap();
-            }
-
-            let mut positioned_hits = 0u32;
-            for op in 0..n_ops {
-                let r = next(&mut seed);
-                let rowid = 1 + ((r >> 16) % (n_rows as u64 + 20)) as i64;
-                let position = {
-                    let cur = fast.open_table_cursor(root, true);
-                    let pos = if fast.cursor_seek_rowid(cur, rowid).unwrap() {
-                        fast.table_cursor_position(cur, root)
-                    } else {
-                        None
-                    };
-                    fast.close_cursor(cur);
-                    pos
-                };
-                // A wrong position must be harmless: another cell of the leaf, another leaf of
-                // the tree, the root. (A page that is not part of the tree is out of contract:
-                // as in C, a page freed by a merge keeps the row images it held.)
-                let position = match (position, r % 97) {
-                    (Some((pg, idx)), 0) => Some((pg, idx + 1)),
-                    (Some((_, idx)), 1) => {
-                        let other = 1 + (rowid + 37) % n_rows;
-                        let cur = fast.open_table_cursor(root, true);
-                        let pos = if fast.cursor_seek_rowid(cur, other).unwrap() {
-                            fast.table_cursor_position(cur, root)
-                                .map(|(pg, _)| (pg, idx))
-                        } else {
-                            None
-                        };
-                        fast.close_cursor(cur);
-                        pos
-                    }
-                    (None, 2) => Some((root, 0)),
-                    (p, _) => p,
-                };
-                positioned_hits += u32::from(position.is_some());
-                if r.is_multiple_of(4) {
-                    let a = fast.delete_table_at(root, rowid, position).unwrap();
-                    let b = general.delete_table(root, rowid).unwrap();
-                    assert_eq!(a, b, "delete outcome differs at op {op}");
-                } else {
-                    let rec = payload(next(&mut seed), page_size);
-                    fast.insert_table_at(root, rowid, &rec, position).unwrap();
-                    general.insert_table(root, rowid, &rec).unwrap();
-                }
-                if op % 257 == 0 || op + 1 == n_ops {
-                    let n_pages = fast.pager().page_count();
-                    assert_eq!(n_pages, general.pager().page_count());
-                    let lock_pg = fast.lock_byte_page();
-                    for pgno in (1..=n_pages).filter(|&p| p != lock_pg) {
-                        let a = fast.pager_mut().read_page(pgno).unwrap().to_vec();
-                        let b = general.pager_mut().read_page(pgno).unwrap().to_vec();
-                        assert!(
-                            a == b,
-                            "page {pgno} differs after op {op} (page_size {page_size}, \
-                             auto_vacuum {auto_vacuum})"
-                        );
-                    }
-                }
-            }
-            assert!(positioned_hits > n_ops / 2);
-            assert_eq!(
-                fast.scan_table(root).unwrap(),
-                general.scan_table(root).unwrap()
-            );
-            assert_eq!(
-                fast.integrity_check(&[1, root]).unwrap(),
-                Vec::<String>::new()
-            );
-        }
-    }
-
     #[test]
     fn test_btree_multi_page_splits_overflows_deletes_and_integrity() {
         let mut bt = BtShared::open_in_memory().unwrap();
@@ -6534,9 +3759,18 @@ mod tests {
         }
 
         // Point-seek via secondary index
-        let hits = bt
-            .seek_index_equal(idx_root, &[Value::Text("item-0042".into())], &orders)
-            .unwrap();
+        let cur = bt.open_index_cursor(idx_root, orders.to_vec(), false);
+        let prefix = [Value::Text("item-0042".into())];
+        let mut hits = Vec::new();
+        if bt.cursor_seek_index_equal_first(cur, &prefix).unwrap() {
+            loop {
+                hits.push(decode_record(&bt.cursor_payload(cur).unwrap()).unwrap());
+                if !bt.cursor_next_index_matching(cur, &prefix).unwrap() {
+                    break;
+                }
+            }
+        }
+        bt.close_cursor(cur);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0][1], Value::Integer(42));
 
@@ -7558,44 +4792,50 @@ mod tests {
     }
 }
 
-/// Where the record of cell `cell_idx` of table-leaf page `pgno` lies: `(pgno, start of the
-/// local part, its length, total record length, first overflow page)`.
-#[allow(clippy::type_complexity)]
-fn table_leaf_cell_layout(
-    pgno: Pgno,
-    usable: u32,
-    raw: &[u8],
-    n_cell: usize,
-    cell_idx: usize,
-) -> Result<(Pgno, usize, usize, u32, Option<Pgno>)> {
-    let cell_off = raw_cell_offset(pgno, usable, raw, 8, n_cell, cell_idx)?;
-    let slice = &raw[cell_off..usable as usize];
-    let (payload_u64, n1) = get_varint(slice)?;
-    let total_payload_len = u32::try_from(payload_u64)
-        .map_err(|_| crate::corrupt_bkpt("table cell payload > 4GiB"))?;
-    let (_, n2) = get_varint_i64(&slice[n1..])?;
-    let bounds = PayloadBounds::for_table_leaf(usable);
-    let local_start = cell_off + n1 + n2;
-    let local_len = bounds.local_len(total_payload_len);
-    let local_end = local_start + local_len;
-    let has_ovfl = (local_len as u32) < total_payload_len;
-    let needed = local_end + if has_ovfl { 4 } else { 0 };
-    if needed > usable as usize {
-        return Err(crate::corrupt_bkpt(format!(
-            "table leaf cell extends past end of page {pgno}"
-        )));
+struct RawKeyCompare<'a> {
+    search_rec: &'a [u8],
+    orders: &'a [KeySortOrder],
+    enc: TextEncoding,
+    err: bool,
+}
+
+impl<'a> RawKeyCompare<'a> {
+    fn new(search_rec: &'a [u8], orders: &'a [KeySortOrder], enc: TextEncoding) -> Self {
+        Self { search_rec, orders, enc, err: false }
     }
-    let overflow_page = if has_ovfl {
-        Some(u32::from_be_bytes([
-            raw[local_end],
-            raw[local_end + 1],
-            raw[local_end + 2],
-            raw[local_end + 3],
-        ]))
-    } else {
-        None
-    };
-    Ok((pgno, local_start, local_len, total_payload_len, overflow_page))
+}
+
+impl btcursor::IdxKeyCompare for RawKeyCompare<'_> {
+    fn compare(&mut self, cell_key: &[u8]) -> i32 {
+        let max_fields = if self.orders.is_empty() {
+            None
+        } else {
+            Some(self.orders.len())
+        };
+        match compare_raw_records_with_encoding(
+            cell_key,
+            self.search_rec,
+            max_fields,
+            self.orders,
+            self.enc,
+        ) {
+            Ok(Ordering::Less) => -1,
+            Ok(Ordering::Greater) => 1,
+            Ok(Ordering::Equal) => 0,
+            Err(_) => {
+                self.err = true;
+                0
+            }
+        }
+    }
+
+    fn has_error(&self) -> bool {
+        self.err
+    }
+
+    fn clear_error(&mut self) {
+        self.err = false;
+    }
 }
 
 /// `OP_MakeRecord` / `OP_RowData`: a record longer than SQLITE_LIMIT_LENGTH is SQLITE_TOOBIG.
