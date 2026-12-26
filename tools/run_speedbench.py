@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Deterministic baseline performance comparison harness for `sqliters` vs C SQLite 3.54.1 (-O3).
+Deterministic baseline performance comparison harness for `sqliters` vs C SQLite 3.56.0 (-O3).
 
 Builds:
-  1. Rust `examples/speedbench.rs` (`--release`) and `target/release/sqliters` CLI
-  2. C SQLite 3.54.1 `-O3` amalgamation object (`target/sqlite-ref/sqlite3_o3_bench.o`),
+  1. Rust `examples/speedbench.rs` (`--release --features fts5,rtree,dbstat-vtab,math-functions`) and `target/release/sqliters` CLI
+  2. C SQLite 3.56.0 `-O3` amalgamation object (`target/sqlite-ref/sqlite3_o3_bench.o`),
      C API harness (`target/sqlite-ref/c_speedbench`), and C CLI (`target/sqlite-ref/sqlite3_o3`)
-     strictly inside `target/sqlite-ref/` from `target/sqlite-ref/amalg/{sqlite3.c,sqlite3.h,shell.c}`.
+     strictly inside `target/sqlite-ref/` from `target/sqlite-ref/amalg/{sqlite3.c,sqlite3.h,shell.c}`
+     (synced from `sqlite/bld` when missing or stale).
 
 Runs 1 warmup + 3 interleaved timed iterations across all 14 workloads (W01..W14),
 asserts 100% FNV-1a output digest equality between Rust and C on every trial, writes
@@ -1127,8 +1128,9 @@ int main(int argc, char **argv) {
         uint64_t suite_hwm_kib = 0;
         read_proc_mem_kib(&suite_rss_kib, &suite_hwm_kib);
         printf("{\n");
-        printf("  \"engine\": \"c-sqlite-3.54.1-O3\",\n");
+        printf("  \"engine\": \"c-sqlite-%s-O3\",\n", sqlite3_libversion());
         printf("  \"sqlite_version\": \"%s\",\n", sqlite3_libversion());
+        printf("  \"sqlite_source_id\": \"%s\",\n", sqlite3_sourceid());
         printf("  \"suite_rss_kib\": %" PRIu64 ",\n", suite_rss_kib);
         printf("  \"suite_hwm_kib\": %" PRIu64 ",\n", suite_hwm_kib);
         printf("  \"workloads\": [\n");
@@ -1211,12 +1213,24 @@ def detect_tool_version(cmd: list[str]) -> str:
 def ensure_rust_binaries(repo_root: Path) -> tuple[Path, Path]:
     sys.stderr.write("[1/4] Building Rust sqliters (--release: example speedbench + sqliters CLI)...\n")
     run_cmd(
-        ["cargo", "build", "--release", "-p", "sqliters", "--example", "speedbench"],
+        [
+            "cargo",
+            "build",
+            "--release",
+            "-j",
+            "8",
+            "-p",
+            "sqliters",
+            "--features",
+            "fts5,rtree,dbstat-vtab,math-functions",
+            "--example",
+            "speedbench",
+        ],
         cwd=repo_root,
         desc="cargo build --release --example speedbench",
     )
     run_cmd(
-        ["cargo", "build", "--release", "-p", "sqliters-cli", "--bin", "sqliters"],
+        ["cargo", "build", "--release", "-j", "8", "-p", "sqliters-cli", "--bin", "sqliters"],
         cwd=repo_root,
         desc="cargo build --release --bin sqliters",
     )
@@ -1227,9 +1241,32 @@ def ensure_rust_binaries(repo_root: Path) -> tuple[Path, Path]:
     return rust_bench, rust_cli
 
 
-def ensure_c_binaries(repo_root: Path) -> tuple[Path, Path]:
+def sync_amalgamation_sources(repo_root: Path, amalg_dir: Path) -> None:
+    amalg_dir.mkdir(parents=True, exist_ok=True)
+    candidates = [
+        repo_root / "sqlite" / "bld",
+        repo_root.parent / "sqliters" / "sqlite" / "bld",
+    ]
+    src_dir = next((d for d in candidates if (d / "sqlite3.c").exists()), None)
+    if src_dir is None:
+        return
+    for name in ("sqlite3.c", "sqlite3.h", "shell.c"):
+        src = src_dir / name
+        dst = amalg_dir / name
+        if not src.exists():
+            continue
+        if (
+            not dst.exists()
+            or dst.stat().st_size != src.stat().st_size
+            or dst.stat().st_mtime < src.stat().st_mtime
+        ):
+            shutil.copy2(src, dst)
+
+
+def ensure_c_binaries(repo_root: Path) -> tuple[Path, Path, str, str]:
     ref_dir = repo_root / "target" / "sqlite-ref"
     amalg_dir = ref_dir / "amalg"
+    sync_amalgamation_sources(repo_root, amalg_dir)
     sqlite3_c = amalg_dir / "sqlite3.c"
     sqlite3_h = amalg_dir / "sqlite3.h"
     shell_c = amalg_dir / "shell.c"
@@ -1243,7 +1280,7 @@ def ensure_c_binaries(repo_root: Path) -> tuple[Path, Path]:
     c_bench_src = ref_dir / "c_speedbench.c"
     c_bench_bin = ref_dir / "c_speedbench"
 
-    sys.stderr.write("[2/4] Building C SQLite 3.54.1 (-O3) reference binaries in target/sqlite-ref/...\n")
+    sys.stderr.write("[2/4] Building C SQLite 3.56.0 (-O3) reference binaries in target/sqlite-ref/...\n")
     if not sqlite3_obj.exists() or sqlite3_obj.stat().st_mtime < sqlite3_c.stat().st_mtime:
         run_cmd(
             [cc, *C_O3_FLAGS, f"-I{amalg_dir}", "-c", str(sqlite3_c), "-o", str(sqlite3_obj)],
@@ -1298,10 +1335,14 @@ def ensure_c_binaries(repo_root: Path) -> tuple[Path, Path]:
         )
 
     ver_proc = run_cmd([str(sqlite3_cli), "--version"], cwd=ref_dir, desc="verify sqlite3_o3 version")
-    if not ver_proc.stdout.strip().startswith("3.54.1"):
-        raise SystemExit(f"Unexpected C SQLite version: {ver_proc.stdout.strip()}")
+    ver_line = ver_proc.stdout.strip()
+    if not ver_line.startswith("3.56.0"):
+        raise SystemExit(f"Unexpected C SQLite version (expected 3.56.0): {ver_line}")
+    parts = ver_line.split()
+    c_ver = parts[0] if parts else "3.56.0"
+    c_src_id = " ".join(parts[1:4]) if len(parts) >= 4 else ver_line
 
-    return c_bench_bin, sqlite3_cli
+    return c_bench_bin, sqlite3_cli, c_ver, c_src_id
 
 
 def measure_binary_sections(bin_path: Path) -> dict[str, int]:
@@ -1425,7 +1466,7 @@ def geometric_mean(values: list[float]) -> float:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Run deterministic baseline benchmark comparing Rust sqliters vs C SQLite 3.54.1 (-O3)."
+        description="Run deterministic baseline benchmark comparing Rust sqliters vs C SQLite 3.56.0 (-O3)."
     )
     parser.add_argument("--warmup", type=int, default=1, help="Number of warmup iterations (default: 1)")
     parser.add_argument("--trials", type=int, default=3, help="Number of timed iterations (default: 3)")
@@ -1444,7 +1485,7 @@ def main() -> int:
     out_json = args.output_json or (ref_dir / "baseline_main_bench.json")
 
     rust_bench, rust_cli = ensure_rust_binaries(repo_root)
-    c_bench, c_cli = ensure_c_binaries(repo_root)
+    c_bench, c_cli, c_ver, c_src_id = ensure_c_binaries(repo_root)
 
     bench_scratch_parent = ref_dir / "bench_runs"
     if bench_scratch_parent.exists():
@@ -1641,7 +1682,8 @@ def main() -> int:
         "benchmark": "sqliters_speedbench",
         "git_branch": git_branch,
         "git_commit": git_head,
-        "sqlite_target_version": "3.54.1",
+        "sqlite_target_version": c_ver,
+        "sqlite_c_source_id": c_src_id,
         "binaries": {
             "rust_cli": rust_bin_info,
             "c_cli_o3": c_bin_info,
@@ -1694,7 +1736,7 @@ def main() -> int:
     sys.stderr.write(f"[4/4] Wrote structured results to {out_json}\n\n")
 
     # Print clean Markdown report to stdout
-    print(f"## Speedbench Comparison (`{git_branch}` @ `{git_head}` vs C SQLite 3.54.1 `-O3`)\n")
+    print(f"## Speedbench Comparison (`{git_branch}` @ `{git_head}` vs C SQLite {c_ver} `{c_src_id}` `-O3`)\n")
     print(
         f"- **Hardware / OS**: {report_doc['environment']['cpu']} "
         f"({report_doc['environment']['logical_cpus']} threads), {report_doc['environment']['os']}"
