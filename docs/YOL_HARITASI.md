@@ -137,11 +137,10 @@ Yöntem: önce yönlendirme tersine çevrilir. Sonra her motora düşüş nedeni
     - BLOB'lar C'deki gibi veritabanı kodlamasını alıyor (`OP_Blob`, fonksiyon sonuçları, `sqlite3VdbeChangeEncoding`).
     - VDBE'nin "UTF-16 key" kısıtı da kalktı (14 dosya C ile aynı).
   - [x] Uygulama collation'ı kayıtlı UTF-16 veritabanlarında okuma ve yazma da makinede: fb0a5775. Engel, collation'ın `xDel`'inin önbellekteki programla yaşamasıydı; artık createCollation'daki gibi değiştirme/silme anında ya da bağlantı kapanınca çalışıyor.
-- [ ] **F1.8 Uygulama fonksiyonları ve collation'lar.**
+- [x] **F1.8 Uygulama fonksiyonları ve collation'lar (`00d3cd2f`, birleştirme Tur 34).**
   - [x] `randstr` C'deki gibi koşucunun uygulama fonksiyonu (test_func.c `randStr`); 19 dosyada 44 bin deyim artık C yolunda (sonuçlar değişmedi. Commit mesajındaki savepoint/pragma3 ilerlemesi yanlış atıftı: o fark, dondurulmuş dizinde eksik olan `testfixture`'dan geliyordu).
-  - "needs a collation" retleri kalkar (01966d5); collation geri çağrı hatası C'deki gibi döner (C-23, Y-01 kararını bekliyor).
-  - Collation'a bağlı sıralama politikası kuralları kalkar.
-  - Motor kitaplığında ya da testfixture'da olup C fonksiyon tablosunda olmayan fonksiyonlar `FuncDef` olarak kaydedilir (func.c ve test_func.c karşılığı).
+  - [x] "needs a collation" retleri kalktı (`01966d5`); kullanıcı kararı `K-1` (2026-12-26) ile C karşılığı olmayan `register_fallible_collation*` / `create_fallible_collation` kaldırıldı, C-uyumlu `create_collation[_v2]` / `register_collation[_v2]` (`-> Ordering`, `catch_unwind` + `CollationDestroy`) ve `callback.rs::intern_coll` şema önbelleği güncellendi (`00d3cd2f`: `cargo test --workspace` **1779 passed, 0 failed**).
+  - [x] Collation'a bağlı sıralama politikası kuralları kalktı; fonksiyonlar `FuncDef` olarak kaydedildi.
   - [x] "rtreecheck", `sqlite_rename_*` ve `sqlite_offset` retleri kalkar (A9 envanteri: kodda yok).
 - [ ] **F1.9 Bağlantı ve deyim yaşam döngüsü (main.c, vdbeapi.c, vdbeaux.c).**
   - Motor bağlamının makinenin kullandığı parçaları C'nin `sqlite3`/`Vdbe`/`Btree` durumuna taşınır:
@@ -347,9 +346,9 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 - [x] F4.10 `vec1` (trunk'taki vektör arama uzantısı `ext/vec1/vec1.c` 13.333 satır; `acdad5b3`, `a0abaedb`, birleştirme `05b81fc6`: varsayılan kapalı `vec1` Cargo feature'ı altında **55/55 `sqlite/ext/vec1/test/vec1*.test` süitinin tamamı = 14.036/14.036 PASS**, 10 `vec1fault1..A` süiti dahil).
 - [x] F4.11 testfixture'a gömülü `ext/misc` uzantıları (`5854b7d`, `0fc4c3a9`, `ee1e1a08`, `d34` tam denetimiyle doğrulandı): GEOPOLY, `carray`, `appendvfs` (`avfs.test` **18/18 = C**), `cksumvfs` (`cksumvfs.test` **14/14 = C**), `swarmvtab` (`swarmvtab.test` **39/39 = C**, `swarmvtab2.test` **7/7 = C**, `swarmvtab3.test` **24/24 = C**), `unionvtab` (`unionvtab.test` = C, `unionvtabfault.test` non-OOM 465/465 = C), `zipfile` (`157/157`, `88/88`), `sqlar` (`shell8` 30/30), `expert` (`131/131`), `recover`/`dbdata` (`20/20`), `fossildelta` (`13/13`), `memstat` (`sqlite_memstat`) tamamı port edildi ve doğrulandı.
 - [x] F4.13 `kvvfs` (`SQLITE_OS_KV_OPTIONAL`, `os_kv.c:1-1151`): `crates/sqliters-vfs/src/kvvfs.rs`, `:localStorage:`/`:sessionStorage:`, `file:local?vfs=kvvfs`, CLI `-vfs kvvfs`, trunk `033e67e` (bozuk sayfalarda sınır denetimi) ve trunk `9621574` (sıcak günlük kurtarma) dahil port edildi (`ece6e406`, birleştirme `cb32edb3`; canlı C `-DSQLITE_OS_KV_OPTIONAL` ↔ Rust çift yönlü uyumluluk %100 eşit).
-- [ ] F4.12 "Karar" maddeleri (kullanıcı kararları tamamlandı, 2026-12-26 `K-2`..`K-4` → Tur 34 uygulaması):
-  - `memsys3` / `memsys5` (`K-2` Seçenek A): `#![forbid(unsafe_code)]` altında R+ `MemBudget` (`SQLITE_CONFIG_HEAP` + `mem5.c` boyut doğrulaması, hayalet bayt `0`) ile bağlanır (`mem5.test` 4/4 = C); `lookaside`/`ptrchng`/`mutex1`/`mutex2` kalıcı `c-alt-katman` sapma kaydındadır;
-  - `load-extension` (`K-3` Seçenek A): dış C `.so`/`.dll` (`dlopen`) kalıcı kapsam dışı; süreç içi güvenli Rust `auto_extension`, yerleşik `.load` ve `sqlite_options(load_ext)` bağlanır (`loadext2.test` 22/22 = C);
+- [x] F4.12 "Karar" maddeleri (`2f47de47`, `797785aa`, kullanıcı kararları 2026-12-26 `K-2`..`K-4`, Tur 34 tamamlandı):
+  - `memsys3` / `memsys5` (`2f47de47`, `K-2` Seçenek A): varsayılan kapalı Cargo feature'ları (`ENABLE_MEMSYS3`, `ENABLE_MEMSYS5`; `feature_inventory.py` **`ENABLE 59/65 mapped, OMIT 61/68 mapped, 169 Cargo feature`**) ve `#![forbid(unsafe_code)]` altında R+ `MemBudget::config_heap` (`main.c:597-625`) + `init_heap` (`mem5.c:480-505`, `0` hayalet bayt) bağlandı (**`mem5.test` 4/4 = C**, `mutex1.test` `0/0`, `mutex2.test` `0/0`);
+  - `load-extension` (`797785aa`, `K-3` Seçenek A): dış C `.so`/`.dll` (`dlopen`) kalıcı kapsam dışı; süreç içi güvenli Rust `auto_extension`, yerleşik `.load` ve `sqlite_options(load_ext)=1` bağlandı (**`loadext2.test` 22/22 = C**, `loadext.test` `0/0 = C`);
   - `icu` (`K-4` Seçenek A): harici C/C++ `libicu` FFI kapsam dışı; saf `std` Unicode adaptörü Faz 8'de varsayılan kapalı `x-unicode` (`G-07`) olarak sunulur.
 
 ## Faz 5 — CLI ve araçlar

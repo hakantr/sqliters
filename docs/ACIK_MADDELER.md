@@ -61,7 +61,7 @@ Kapatılan madde silinmez. `[x]` işaretlenir ve commit kimliği yazılır. Böy
 - [ ] **C-20** WAL başlıklı deserialize imajı EXCLUSIVE kipte WAL açmalı (memdb1-830).
 - [ ] **C-21** `VfsFile` `io_methods_version` eksik; `pagerFixMaplimit` buna bakıyor (sort5-1.0, testvfs `-iversion`).
 - [ ] **C-22** Collation'a verilen metnin C işaretçi hizası (utf16align-1.2). Mem tampon kimliği sınıfı.
-- [ ] **C-23** Uygulama collation'ının geri çağrı hatası makinede bir hata yoluyla dönmeli (collate4; vdbe.rs "application-defined collation"). Bugün program reddediliyor.
+- [x] **C-23** Uygulama collation'ının geri çağrı davranışı: C'de `xCmp` hata dönemez (`int` döner); kullanıcı kararı `K-1` (2026-12-26) ile C-dışı `register_fallible_collation*` kaldırılıp C-uyumlu `-> Ordering` (`catch_unwind` panik yalıtımlı) korundu (`00d3cd2f`).
 - [ ] **C-24 `sqlite3_log` eşliği.** C'nin log mesajlarının tamamı:
   - prepare hataları
   - "statement aborts at"
@@ -150,8 +150,8 @@ Kaynak 3.54.1'den trunk'a geçince Rust testlerinde ortaya çıkan farklar (F0.6
 
 Bu testler motor varsayılanken geçiyordu ve şimdi C yolunda başarısız. Tcl tam koşusunda (`f11`) bu dosyalar zaten C yolunda başarısızdı; yani F1.1 yeni hata getirmedi, motorun örttüğünü gösterdi.
 
-- [ ] **Y-01 Uygulama collation'ları (30 test).**
-  - Testler: `tests/phase*` içindeki `group64_*` (29) ve `test_group21_fallible_and_panicking_collation_error_propagation_and_rollback`.
+- [x] **Y-01 Uygulama collation'ları (`00d3cd2f`, kullanıcı kararı `K-1` 2026-12-26).** C karşılığı olmayan `register_fallible_collation*` / `create_fallible_collation` kaldırıldı, C-uyumlu `create_collation[_v2]` / `register_collation[_v2]` (`-> Ordering`, `catch_unwind` + `CollationDestroy`) ve `callback.rs::intern_coll` düzeltmesiyle `cargo test --workspace` **1779 passed, 0 failed** düzeyine ulaştı.
+  - Eski kayıt: `tests/phase*` içindeki `group64_*` (29) ve `test_group21_fallible_and_panicking_collation_error_propagation_and_rollback`.
   - Belirtiler:
     - hatalı ya da paniğe giren collation geri çağrısının hatası sorguya yansımıyor (`unwrap_err` → `Ok`);
     - tutulan geri çağrı sırası farklı;
