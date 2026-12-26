@@ -309,7 +309,7 @@ fn err_msg_of(e: &SqliteError) -> String {
     if e.message.is_empty() { e.code.as_str().to_owned() } else { e.message.clone() }
 }
 
-/// `recoverStrlen()` is `str::len`.
+// `recoverStrlen()` is `str::len`.
 
 /// `recoverReadI32()`: implementation of SQL scalar function "read_i32". The first argument to
 /// this function must be a blob. The second a non-negative integer. This function reads and

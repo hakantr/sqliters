@@ -446,7 +446,7 @@ pub struct ValueGuard {
     _data: Option<sqliters_types::membudget::MemGuard>,
 }
 
-/// `sessionSkipRecord()` (line 3525) is not needed by the code ported so far.
+// `sessionSkipRecord()` (line 3525) is not needed by the code ported so far.
 
 /// `sessionReadRecord()` (line 3592): deserialize a single record from the input into
 /// `ap_out` (`nCol` values; a value absent from the record stays `None`). With `ab_pk`,

@@ -1411,7 +1411,7 @@ impl ProgressTracker {
         self.handler.as_ref().map_or(0, |h| u64::from(h.interval))
     }
 
-    /// `db->xProgress(db->pProgressArg)`: `true` asks for an interrupt.
+    // `db->xProgress(db->pProgressArg)`: `true` asks for an interrupt.
 
     /// Batch-records `ticks` logical steps when no progress handler is installed.
     #[inline(always)]

@@ -140,6 +140,7 @@ fn union_isspace(c: u8) -> bool {
 }
 
 /// `union_isidchar()`: (sic) `'Z'` and `'_'` are not id characters.
+#[allow(clippy::almost_complete_range)]
 fn union_isidchar(c: u8) -> bool {
     c.is_ascii_lowercase() || (b'A'..b'Z').contains(&c) || c.is_ascii_digit()
 }

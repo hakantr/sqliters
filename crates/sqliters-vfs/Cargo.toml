@@ -10,6 +10,15 @@ license.workspace = true
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
+[lints.clippy]
+chunks_exact_to_as_chunks = "allow"
+collapsible_if = "allow"
+int_plus_one = "allow"
+needless_borrow = "allow"
+needless_range_loop = "allow"
+needless_return = "allow"
+redundant_closure = "allow"
+
 [features]
 default = ["sqliters-types/std-features"]
 # ext/misc/appendvfs.c (built into the shell)

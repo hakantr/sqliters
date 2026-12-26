@@ -123,14 +123,14 @@ use sqliters_vfs::{MemoryVfs, OpenFlags, OsVfs, Vfs};
 
 use crate::exec_ctx::{ActivitySummary, ExecContext, SqlSavepoint, StmtTxTracker};
 
-use crate::busy::{BusyPolicy};
+use crate::busy::BusyPolicy;
 
 use crate::txn::{CommitFailureDisposition, commit_all_databases, commit_transaction, release_savepoint_op, rollback_all_databases};
 
 
 use crate::stmt_class::{StmtCategory, classify_stmt_category, stmt_requires_schema};
 
-use crate::uri::{parse_sqlite_uri};
+use crate::uri::parse_sqlite_uri;
 pub use db_set::{
     DatabaseSet, DbSlot, ResolvedRelation, SQLITE_MAX_PAGE_COUNT, SchemaInstanceId, TempStoreMode,
     TempTriggerBinding,
@@ -10867,7 +10867,6 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
 }
 
 #[allow(non_upper_case_globals)]
-
 fn prepare_pragma_program(
     inner: &mut ConnectionInner, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
 ) -> Result<Option<Box<sqliters_vdbe::vdbeaux::Program>>> {

@@ -2,7 +2,7 @@
 //! on `Parse.prepFlags`. Expected results were taken from the C testfixture (trunk).
 
 use sqliters::{
-    Connection, ErrorCode, SQLITE_PREPARE_DONT_LOG, SQLITE_PREPARE_FROM_DDL, SQLITE_PREPARE_NO_VTAB,
+    Connection, SQLITE_PREPARE_DONT_LOG, SQLITE_PREPARE_FROM_DDL, SQLITE_PREPARE_NO_VTAB,
     SQLITE_PREPARE_PERSISTENT,
 };
 use std::sync::Mutex;

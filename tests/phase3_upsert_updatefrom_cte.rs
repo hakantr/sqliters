@@ -33,10 +33,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use sqliters::{
-    ConflictAction, Connection, ErrorCode, FunctionFlags, MutationOrigin, RuntimeValue, Value,
-    parse_one,
-};
+use sqliters::{Connection, ErrorCode, FunctionFlags, RuntimeValue, Value, parse_one};
 
 static NEXT_SANDBOX_ID: AtomicU64 = AtomicU64::new(1);
 

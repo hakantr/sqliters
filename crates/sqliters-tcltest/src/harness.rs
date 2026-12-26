@@ -13168,6 +13168,7 @@ fn cmd_fake_big_file(interp: &TclInterp, args: &[String]) -> TclResult<String> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&path)
         .map_err(|_| TclControl::Error("open failed: SQLITE_CANTOPEN".to_string()))?;
     let offset = (n.max(0) as u64) * 1024 * 1024;
