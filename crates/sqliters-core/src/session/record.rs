@@ -1634,21 +1634,22 @@ impl SessionState {
         }
         let mut z_expr = String::new();
         if rc == SQLITE_OK {
-            // sessionExprComparePK() (line 2090)
+            // sessionExprComparePK() (sqlite3session.c:2092, trunk 81b8a88):
+            // Rows match only if their PRIMARY KEY values are identical (same type and
+            // same bytes), while retaining plain "=" so the PK index may be used.
             let to = &self.tables[ti];
             let ab_pk = to.ab_pk.as_ref().expect("PK");
             let mut sep = "";
             for i in 0..to.n_col {
                 if ab_pk[i] != 0 {
+                    let db1 = w(&z_db);
+                    let db2 = w(z_from);
+                    let tab = w(&to.name);
+                    let col = w(&to.az_col[i]);
                     z_expr.push_str(&format!(
-                        "{}\"{}\".\"{}\".\"{}\"=\"{}\".\"{}\".\"{}\"",
-                        sep,
-                        w(&z_db),
-                        w(&to.name),
-                        w(&to.az_col[i]),
-                        w(z_from),
-                        w(&to.name),
-                        w(&to.az_col[i])
+                        "{sep}\"{db1}\".\"{tab}\".\"{col}\"=\"{db2}\".\"{tab}\".\"{col}\" \
+                         AND typeof(\"{db1}\".\"{tab}\".\"{col}\")=typeof(\"{db2}\".\"{tab}\".\"{col}\") \
+                         AND \"{db1}\".\"{tab}\".\"{col}\"=\"{db2}\".\"{tab}\".\"{col}\" COLLATE BINARY"
                     ));
                     sep = " AND ";
                 }
@@ -1690,22 +1691,21 @@ impl SessionState {
     fn diff_find_modified(&mut self, conn: &Connection, ti: usize, z_from: &str, z_expr: &str) -> i32 {
         let tab = &self.tables[ti];
         let ab_pk = tab.ab_pk.as_ref().expect("PK");
-        // sessionExprCompareOther() (line 2113)
+        // sessionExprCompareOther() (sqlite3session.c:2125, trunk 81b8a88):
+        // A column differs unless the values are identical, ignoring column collation.
         let mut z_expr2 = String::new();
         let mut sep = "";
         let mut b_have = false;
         for i in 0..tab.n_col {
             if ab_pk[i] == 0 {
                 b_have = true;
+                let db1 = w(&self.z_db);
+                let db2 = w(z_from);
+                let tname = w(&tab.name);
+                let col = w(&tab.az_col[i]);
                 z_expr2.push_str(&format!(
-                    "{}\"{}\".\"{}\".\"{}\" IS NOT \"{}\".\"{}\".\"{}\"",
-                    sep,
-                    w(&self.z_db),
-                    w(&tab.name),
-                    w(&tab.az_col[i]),
-                    w(z_from),
-                    w(&tab.name),
-                    w(&tab.az_col[i])
+                    "{sep}\"{db1}\".\"{tname}\".\"{col}\" IS NOT \"{db2}\".\"{tname}\".\"{col}\" COLLATE BINARY \
+                     OR typeof(\"{db1}\".\"{tname}\".\"{col}\")<>typeof(\"{db2}\".\"{tname}\".\"{col}\")"
                 ));
                 sep = " OR ";
             }

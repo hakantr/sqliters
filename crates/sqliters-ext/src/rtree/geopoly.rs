@@ -11,6 +11,7 @@ use super::*;
 const SQLITE_INDEX_CONSTRAINT_FUNCTION: u8 = 150;
 const SQLITE_OK: i32 = 0;
 const SQLITE_ERROR: i32 = 1;
+const SQLITE_NOMEM: i32 = 7;
 
 /// The text form `sqlite3_str_appendf` gives a `double` for the format `fmt` (`%g`, `%!0.17g`):
 /// the caller supplies the printf of the core.
@@ -138,6 +139,10 @@ impl GeoParse<'_> {
             j = 1;
             c = self.at(base + j);
         }
+        // geopoly.c:173 (trunk ae381e0): reject coordinates with no leading digit or decimal point.
+        if !c.is_ascii_digit() && c != b'.' {
+            return 0;
+        }
         if c == b'0' && self.at(base + j + 1).is_ascii_digit() {
             return 0;
         }
@@ -206,8 +211,17 @@ fn parse_json(z: &[u8]) -> std::result::Result<GeoPoly, i32> {
         let mut ii = 0usize;
         s.pos += 1;
         if s.n_vertex >= s.n_alloc {
-            s.n_alloc = s.n_alloc * 2 + 16;
-            s.a.resize(s.n_alloc * 2, 0.0);
+            let new_alloc = s.n_alloc * 2 + 16;
+            let bytes = new_alloc
+                .checked_mul(2 * std::mem::size_of::<f32>())
+                .ok_or(SQLITE_NOMEM)?;
+            let _guard = sqliters_types::membudget::charge(bytes, sqliters_types::membudget::Kind::Heap)
+                .map_err(|_| SQLITE_NOMEM)?;
+            let target_len = new_alloc * 2;
+            s.a.try_reserve(target_len.saturating_sub(s.a.len()))
+                .map_err(|_| SQLITE_NOMEM)?;
+            s.n_alloc = new_alloc;
+            s.a.resize(target_len, 0.0);
         }
         loop {
             let store = if ii <= 1 { Some(s.n_vertex * 2 + ii) } else { None };
@@ -248,6 +262,13 @@ fn parse_json(z: &[u8]) -> std::result::Result<GeoPoly, i32> {
     }
     // Remove the redundant vertex at the end
     s.n_vertex -= 1;
+    let out_bytes = s
+        .n_vertex
+        .checked_mul(2 * std::mem::size_of::<f32>())
+        .and_then(|b| b.checked_add(4))
+        .ok_or(SQLITE_NOMEM)?;
+    let _out_guard = sqliters_types::membudget::charge(out_bytes, sqliters_types::membudget::Kind::Heap)
+        .map_err(|_| SQLITE_NOMEM)?;
     s.a.truncate(s.n_vertex * 2);
     Ok(GeoPoly { a: s.a })
 }
@@ -674,16 +695,21 @@ fn int_result(i: i32) -> RuntimeValue {
     RuntimeValue::plain(Value::Integer(i64::from(i)))
 }
 
-/// The polygon of argument `i` or `None` (`geopolyFuncParam(context, argv[i], 0)`).
-fn arg_poly(args: &[RuntimeValue], i: usize) -> Option<GeoPoly> {
-    func_param(Param::of_runtime(&args[i])).ok()
+/// The polygon of argument `i` (`geopolyFuncParam`, `geopoly.c:314-353`, trunk `7c44f5b`):
+/// returns `Ok(None)` when the argument is not a valid polygon, or `Err(NoMem)` on OOM.
+fn arg_poly(args: &[RuntimeValue], i: usize) -> Result<Option<GeoPoly>> {
+    match func_param(Param::of_runtime(&args[i])) {
+        Ok(p) => Ok(Some(p)),
+        Err(rc) if rc == SQLITE_NOMEM => Err(SqliteError::new(ErrorCode::NoMem, "out of memory")),
+        Err(_) => Ok(None),
+    }
 }
 
 /// `geopolyOverlapFunc` / `geopolyWithinFunc`
-fn overlap_func(args: &[RuntimeValue], within: bool) -> RuntimeValue {
-    let p1 = arg_poly(args, 0);
-    let p2 = arg_poly(args, 1);
-    match (p1, p2) {
+fn overlap_func(args: &[RuntimeValue], within: bool) -> Result<RuntimeValue> {
+    let p1 = arg_poly(args, 0)?;
+    let p2 = arg_poly(args, 1)?;
+    Ok(match (p1, p2) {
         (Some(p1), Some(p2)) => {
             let x = overlap(&p1, &p2);
             int_result(if within {
@@ -697,7 +723,7 @@ fn overlap_func(args: &[RuntimeValue], within: bool) -> RuntimeValue {
             })
         }
         _ => null(),
-    }
+    })
 }
 
 /// `sqlite3_value_text(pVal)` of an argument (`None` for NULL)
@@ -714,9 +740,9 @@ fn value_text(v: &RuntimeValue) -> Option<Vec<u8>> {
 pub fn call_function(name: &str, args: &[RuntimeValue], printf: Printf<'_>) -> Result<RuntimeValue> {
     Ok(match name {
         // geopolyBlobFunc
-        "geopoly_blob" => arg_poly(args, 0).map_or_else(null, |p| blob_result(&p)),
+        "geopoly_blob" => arg_poly(args, 0)?.map_or_else(null, |p| blob_result(&p)),
         // geopolyJsonFunc: "[%!0.17g,%!0.17g],"
-        "geopoly_json" => match arg_poly(args, 0) {
+        "geopoly_json" => match arg_poly(args, 0)? {
             None => null(),
             Some(p) => {
                 let mut x = b"[".to_vec();
@@ -740,7 +766,7 @@ pub fn call_function(name: &str, args: &[RuntimeValue], printf: Printf<'_>) -> R
             if args.is_empty() {
                 return Ok(null());
             }
-            match arg_poly(args, 0) {
+            match arg_poly(args, 0)? {
                 None => null(),
                 Some(p) => {
                     let mut x = b"<polyline points=".to_vec();
@@ -774,7 +800,7 @@ pub fn call_function(name: &str, args: &[RuntimeValue], printf: Printf<'_>) -> R
         }
         // geopolyXformFunc
         "geopoly_xform" => {
-            let p = arg_poly(args, 0);
+            let p = arg_poly(args, 0)?;
             let [a, b, c, d, e, f] = [1, 2, 3, 4, 5, 6].map(|i| args[i].value.to_real_lossy());
             match p {
                 None => null(),
@@ -790,9 +816,9 @@ pub fn call_function(name: &str, args: &[RuntimeValue], printf: Printf<'_>) -> R
             }
         }
         // geopolyAreaFunc
-        "geopoly_area" => arg_poly(args, 0).map_or_else(null, |p| RuntimeValue::plain(Value::real(area(&p)))),
+        "geopoly_area" => arg_poly(args, 0)?.map_or_else(null, |p| RuntimeValue::plain(Value::real(area(&p)))),
         // geopolyCcwFunc
-        "geopoly_ccw" => match arg_poly(args, 0) {
+        "geopoly_ccw" => match arg_poly(args, 0)? {
             None => null(),
             Some(mut p) => {
                 if area(&p) < 0.0 {
@@ -830,11 +856,14 @@ pub fn call_function(name: &str, args: &[RuntimeValue], printf: Printf<'_>) -> R
         // geopolyBBoxFunc
         "geopoly_bbox" => match bbox_of(Param::of_runtime(&args[0])) {
             Ok(c) => blob_result(&bbox_poly(c)),
+            Err(rc) if rc == SQLITE_NOMEM => {
+                return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+            }
             Err(_) => null(),
         },
         // geopolyContainsPointFunc
         "geopoly_contains_point" => {
-            let p1 = arg_poly(args, 0);
+            let p1 = arg_poly(args, 0)?;
             let x0 = args[1].value.to_real_lossy();
             let y0 = args[2].value.to_real_lossy();
             let Some(p1) = p1 else { return Ok(null()) };
@@ -867,8 +896,8 @@ pub fn call_function(name: &str, args: &[RuntimeValue], printf: Printf<'_>) -> R
                 int_result(2)
             }
         }
-        "geopoly_within" => overlap_func(args, true),
-        "geopoly_overlap" => overlap_func(args, false),
+        "geopoly_within" => overlap_func(args, true)?,
+        "geopoly_overlap" => overlap_func(args, false)?,
         // geopolyDebugFunc: no result
         _ => null(),
     })
@@ -1033,9 +1062,14 @@ impl Rtree {
         if idx_num <= 3 {
             let bbox = match bbox_of(Param::of_value(argv.first().unwrap_or(&Value::Null))) {
                 Ok(b) => b,
-                Err(_) => {
+                Err(rc) => {
                     self.search_node_release(root);
-                    return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
+                    // geopoly.c:1430 (trunk 7c44f5b): for invalid argv[0],
+                    // geopoly_overlap() and geopoly_within() are NULL for every row.
+                    if rc == SQLITE_ERROR {
+                        return Ok(());
+                    }
+                    return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
                 }
             };
             // (op, iCoord, bbox index): an overlap query (2) or a within query (3). 'B' is
@@ -1205,12 +1239,12 @@ impl Rtree {
 pub(super) fn find_function(name: &str) -> Option<VTabScalarFunction> {
     if name.eq_ignore_ascii_case("geopoly_overlap") {
         return Some(VTabScalarFunction::new(i32::from(SQLITE_INDEX_CONSTRAINT_FUNCTION), |args| {
-            Ok(overlap_func(args, false))
+            overlap_func(args, false)
         }));
     }
     if name.eq_ignore_ascii_case("geopoly_within") {
         return Some(VTabScalarFunction::new(i32::from(SQLITE_INDEX_CONSTRAINT_FUNCTION) + 1, |args| {
-            Ok(overlap_func(args, true))
+            overlap_func(args, true)
         }));
     }
     None

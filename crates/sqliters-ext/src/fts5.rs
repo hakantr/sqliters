@@ -37,7 +37,7 @@ use sqliters_types::{
 
 pub(crate) const FTS5_MAX_EXPR_DEPTH: usize = 256;
 const FTS5_SOURCE_ID: &str =
-    "fts5: 2026-12-23 20:54:27 20e58403bd6cdde06ce1c538feb725d3b67469f66c4e2d7beb2f2b6eeb60fa47";
+    "fts5: 2026-12-26 16:04:48 0a9843de08bb9195a13703bbc11e5eb259f0c4923266463811bd69b718bfc951";
 
 const SHADOW_SUFFIXES: &[&str] = &["data", "idx", "content", "docsize", "config"];
 
@@ -2869,60 +2869,12 @@ fn config_value_is_valid(key: &str, val: &Value) -> bool {
     }
 }
 
-impl VirtualTable for Fts5Table {
-    /// `fts5BestIndexMethod`. `idxNum` carries the ORDER BY flags (`FTS5_BI_ORDER_*`), `idxStr`
-    /// one item per xFilter argument: `M<col>` (MATCH; col == number of columns for the table
-    /// itself), `r` (rank), `L<col>` / `G<col>` (LIKE / GLOB served by a trigram tokenizer),
-    /// `=`, `<`, `>` (rowid constraints).
-    fn best_index_calls(&self, info: &mut VTabIndexInfo, _calls: &mut dyn sqliters_types::VTabIndexInfoCalls) -> Result<()> {
-        // (C allocates idxStr before it looks at the constraints: needToFreeIdxStr is set)
-        self.best_index(info)?;
-        info.need_to_free_idx_str = true;
-        Ok(())
-    }
-
-    fn best_index_lent(
+impl Fts5Table {
+    fn best_index_inner(
         &self,
         info: &mut VTabIndexInfo,
-        calls: &mut dyn sqliters_types::VTabIndexInfoCalls,
-        sql: &mut dyn sqliters_types::LentSql,
+        mut calls: Option<&mut dyn sqliters_types::VTabIndexInfoCalls>,
     ) -> Result<()> {
-        if self.cfg.is_locked() {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                "recursively defined fts5 content table",
-            ));
-        }
-        // fts5_main.c:651 (trunk ef6e3ba): if this is an external content table, prepare
-        // FTS5_STMT_LOOKUP now if not yet prepared so recursively defined content tables
-        // are detected before any statement is cached.
-        if matches!(self.cfg.content_mode, ContentMode::External { .. })
-            && !self.lookup_prepared.load(Ordering::Relaxed)
-        {
-            let tbl_name = {
-                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.shadows.table_name.clone()
-            };
-            if let Some(lookup_sql) = self.cfg.lookup_sql(&self.db_name, &tbl_name) {
-                let _lock = self.cfg.lock_guard();
-                let stmt = sql.prepare_stmt(&lookup_sql, true, 0)?;
-                let _ = sql.finalize_stmt(stmt);
-                self.lookup_prepared.store(true, Ordering::Relaxed);
-            }
-        }
-        self.best_index_calls(info, calls)
-    }
-
-    fn reentrant_best_index_error(&self) -> Option<&'static str> {
-        if matches!(self.cfg.content_mode, ContentMode::External { .. }) {
-            Some("recursively defined fts5 content table")
-        } else {
-            None
-        }
-    }
-
-    /// `fts5BestIndexMethod` (see [`Self::best_index_calls`]).
-    fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
         if self.cfg.is_locked() {
             return Err(SqliteError::new(
                 ErrorCode::Error,
@@ -2954,6 +2906,15 @@ impl VirtualTable for Fts5Table {
                     return Err(SqliteError::new(
                         ErrorCode::Constraint,
                         "unusable fts5 match constraint",
+                    ));
+                }
+                if calls.as_deref_mut().is_some_and(|c| c.vtab_in(i, -1)) {
+                    // fts5_main.c:689 (trunk 755bcff): IN(...) or OR-connected "=" on full-text
+                    // queries would invoke xFilter per value and duplicate rows.
+                    info.idx_str = Some(idx_str);
+                    return Err(SqliteError::new(
+                        ErrorCode::Error,
+                        "fts5: IN(...) and OR-connected \"=\" are not supported by full-text queries - use MATCH",
                     ));
                 }
                 if i_col == rank_col {
@@ -3109,6 +3070,64 @@ impl VirtualTable for Fts5Table {
         info.idx_num = idx_flags;
         info.idx_str = Some(idx_str);
         Ok(())
+    }
+}
+
+impl VirtualTable for Fts5Table {
+    /// `fts5BestIndexMethod`. `idxNum` carries the ORDER BY flags (`FTS5_BI_ORDER_*`), `idxStr`
+    /// one item per xFilter argument: `M<col>` (MATCH; col == number of columns for the table
+    /// itself), `r` (rank), `L<col>` / `G<col>` (LIKE / GLOB served by a trigram tokenizer),
+    /// `=`, `<`, `>` (rowid constraints).
+    fn best_index_calls(&self, info: &mut VTabIndexInfo, calls: &mut dyn sqliters_types::VTabIndexInfoCalls) -> Result<()> {
+        // (C allocates idxStr before it looks at the constraints: needToFreeIdxStr is set)
+        self.best_index_inner(info, Some(calls))?;
+        info.need_to_free_idx_str = true;
+        Ok(())
+    }
+
+    fn best_index_lent(
+        &self,
+        info: &mut VTabIndexInfo,
+        calls: &mut dyn sqliters_types::VTabIndexInfoCalls,
+        sql: &mut dyn sqliters_types::LentSql,
+    ) -> Result<()> {
+        if self.cfg.is_locked() {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "recursively defined fts5 content table",
+            ));
+        }
+        // fts5_main.c:651 (trunk ef6e3ba): if this is an external content table, prepare
+        // FTS5_STMT_LOOKUP now if not yet prepared so recursively defined content tables
+        // are detected before any statement is cached.
+        if matches!(self.cfg.content_mode, ContentMode::External { .. })
+            && !self.lookup_prepared.load(Ordering::Relaxed)
+        {
+            let tbl_name = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.shadows.table_name.clone()
+            };
+            if let Some(lookup_sql) = self.cfg.lookup_sql(&self.db_name, &tbl_name) {
+                let _lock = self.cfg.lock_guard();
+                let stmt = sql.prepare_stmt(&lookup_sql, true, 0)?;
+                let _ = sql.finalize_stmt(stmt);
+                self.lookup_prepared.store(true, Ordering::Relaxed);
+            }
+        }
+        self.best_index_calls(info, calls)
+    }
+
+    fn reentrant_best_index_error(&self) -> Option<&'static str> {
+        if matches!(self.cfg.content_mode, ContentMode::External { .. }) {
+            Some("recursively defined fts5 content table")
+        } else {
+            None
+        }
+    }
+
+    /// `fts5BestIndexMethod` (see [`Self::best_index_calls`]).
+    fn best_index(&self, info: &mut VTabIndexInfo) -> Result<()> {
+        self.best_index_inner(info, None)
     }
 
     fn open(&self) -> Result<Box<dyn VirtualCursor>> {
