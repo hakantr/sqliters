@@ -1760,3 +1760,55 @@ Rust `1.101.0` ile `cargo clippy --workspace --all-targets` ve `cargo clippy --w
 - `cargo clippy -j 4 --workspace --all-features`: **exit 0 (0 `error:`)**.
 - `python3 tools/c-ref/safety_audit.py`: **PASS** (0 harici crate, 0 `sys/` dışı `unsafe`, 76/76 `// SAFETY:`).
 - Tcl doğrulamaları: `fts5aa.test` (**1426/1426 PASS**), `rtree1.test` (`geopoly`, **460/460 PASS**), `where.test` (**322/322 PASS**), `walthread.test` (**57/57 PASS**), `intck1.test` (**77/77 PASS**).
+
+
+# Tur 43 (Koordinatör Tur 33 — `F2.21` Upstream C Trunk `9c488afe` → `755bcffd`, C Referans Yenileme ve 16 Commit Tam Portu, 2026-12-26)
+
+Baz: `6586afb0` (`main`). Hedef C referans trunk: `755bcffdef07c5d03386db0c5cbf2f46a4b281b1` (Fossil `0a9843de08bb9195a13703bbc11e5eb259f0c4923266463811bd69b718bfc951`, `3.56.0`, `2026-12-26 16:04:48 UTC`).
+
+## 1. Adım 1 — C Referans Ağacı ve İkililerin Yenilenmesi (`755bcffd`)
+
+- Eski referans `/home/hakan/github/sqliters/target/sqlite-ref-9c488afe` altına yedeklendi; eski C ara ürünleri (`amalg/`, `c_*_helper*`, `sqlite3*.o`, `phase*_manifest.json`, `tmp_sparse/`) `target/sqlite-ref-9c488afe/test-artifacts/` altına taşındı.
+- `sqlite/` `755bcffdef07c5d03386db0c5cbf2f46a4b281b1` check-in'ine geçirildi; `sqlite/bld`, `sqlite/bld-test` ve `target/sqlite-ref/{testfixture,sqlite3_ext,sqlite3,sqlite3_test,sqlite3_analyzer,dbhash,sqldiff,sqlite3_rsync,cbin/sqlite3,REFERENCE.txt}` baştan derlenip yenilendi.
+- Canlı yeni `sqlite3_ext` ve `testfixture`:
+  - `sqlite_version()`: `3.56.0`
+  - `sqlite_source_id()`: `2026-12-26 16:04:48 0a9843de08bb9195a13703bbc11e5eb259f0c4923266463811bd69b718bfc951`
+  - `fts5_source_id()`: `fts5: 2026-12-26 16:04:48 0a9843de08bb9195a13703bbc11e5eb259f0c4923266463811bd69b718bfc951`
+  - `PRAGMA compile_options` (`9c488afe` ↔ `755bcffd`): hem `sqlite3_ext` hem `testfixture` için **0 fark**.
+
+## 2. Adım 2 — `9c488afe..755bcffd` 16 Commit Sınıflandırma Tablosu (`F2.21`)
+
+| # | C commit | Özet & C karar noktası | Durum | Rust dosya:satır & commit | C (`755bcffd`) ↔ Rust doğrulama |
+|---|---|---|---|---|---|
+| 1 | `034c950` | `VACUUM` içinde `CREATE TABLE AS SELECT` → `SQLITE_CORRUPT`; şema yüklerken yinelenen `IF NOT EXISTS` satırı atlanır (`src/build.c:1399,2822`) | Port edildi | `crates/sqliters-codegen/src/build_tab.rs:324,1242`, `crates/sqliters-core/src/schema.rs:1108,1175,3145` (`2accf6d8`) | `vacuum2.test`: C 47/47 (0 hata) ↔ Rust **46/46 PASS** |
+| 2 | `f267477` | Pencere baştaki satır atlama sayacı satır başına 1 kez, döngü sonrası (`FILTER` elenenler dahil) azaltılır (`src/window.c:1767,1854,1871`) | Port edildi | `crates/sqliters-codegen/src/window.rs:1061,1138,1161` (`2accf6d8`) | `misc004.sql`: C 217/0 ↔ Rust **209/0 PASS** |
+| 3 | `ea1159b` | İndekslenebilir sütunlara indirgenen vektör `IN` alt sorgusunda `SF_Distinct` temizlenir (`src/wherecode.c:623`) | Port edildi | `crates/sqliters-codegen/src/wherecode.rs:547` (`2accf6d8`) | `misc002.sql`: C 234/0 ↔ Rust **238/0 PASS** |
+| 4 | `81b8a88` | `sqlite3session_diff()`: PK birebir tür + `COLLATE BINARY` eşleşmesi, PK dışı `COLLATE BINARY` + `typeof()` (`ext/session/sqlite3session.c:2092,2125`) | Port edildi | `crates/sqliters-core/src/session/record.rs:1639-1657,1699-1716` (`7ae2b1c5`) | `sessionrowid.test`: C 66/66 ↔ Rust **65/65 PASS**; `sessiondiff.test`: C 4/4 ↔ Rust **3/3 PASS** |
+| 5 | `f60106a` | `WHERE_IN_SEEKSCAN` döngüsü `WHERE_BIGNULL_SORT` (`NULLS LAST`) bayrağı almaz (`src/where.c:5624`, `src/wherecode.c:2132`) | Port edildi | `crates/sqliters-codegen/src/where_.rs:4086-4094`, `crates/sqliters-codegen/src/wherecode.rs:1656-1664` (`2accf6d8`) | `nulls1.test`: C 130/130 ↔ Rust **129/129 PASS** |
+| 6 | `0587294` | FTS5 `snippet()` içinde deyim örnekleri ikili aramayla bulunur (`ext/fts5/fts5_aux.c:415-434`) | Port edildi | `crates/sqliters-ext/src/fts5/auxfn.rs:275-296` (`7ae2b1c5`) | `fts5aux.test`: C 128/128 ↔ Rust **127/127 PASS** |
+| 7 | `534d945` | `pager_playback()`: `nRec == 0xffffffff` için mevcut günlük ofsetinden (`rec0 = off + hdr_sz`) kayıt sayısı hesaplanır, assert yok (`src/pager.c:2986`) | Port'ta var | `crates/sqliters-pager/src/lib.rs:8955-8962` | `journal3.test`: C 24/24 ↔ Rust **23/23 PASS** |
+| 8 | `f0ab268` | `base64`: `c >= 0x80` baytları `PC` değil `ND` döner (`ext/misc/base64.c:103`) | Port edildi | `crates/sqliters-core/src/misc_ext/basexx.rs:27-29` (`7ae2b1c5`) | `basexx1.test`: C 28/28 ↔ Rust **27/27 PASS** |
+| 9 | `b67e86f` | CLI `.restore`: kaynak DB `SQLITE_OPEN_CREATE` olmadan açılır (`src/shell.c.in:12690`) | Port edildi | `crates/sqliters-cli/src/dotcmd.rs:5917-5922` (`49312659`) | `shell1.test`: C 217/217 ↔ Rust **216/216 PASS** |
+| 10 | `7c44f5b` | `geopoly_overlap`/`geopoly_within`: geçersiz 2. argüman hata yerine 0 satır (EOF); poligon ayrıştırmada `membudget`/`try_reserve` OOM yayılımı (`ext/rtree/geopoly.c:236,270,314-353,1430`) | Port edildi | `crates/sqliters-ext/src/rtree/geopoly.rs:14,210-273,698-735,856-864,1045-1062` (`7ae2b1c5`) | `rtree1.test`: C 482/482 ↔ Rust **481/481 PASS** |
+| 11 | `ae381e0` | `geopolyParseNumber`: başında rakam veya `.` olmayan koordinatlar reddedilir (`ext/rtree/geopoly.c:173`) | Port edildi | `crates/sqliters-ext/src/rtree/geopoly.rs:141-144` (`7ae2b1c5`) | `rtree1.test` (33.1–33.3): C 482/482 ↔ Rust **481/481 PASS** |
+| 12 | `b0d4935` | `PRAGMA integrity_check`: `cache=shared` kipinde geçerli bağlantının `VTable` nesnesi kullanılır (`src/pragma.c:2232`, `src/vdbe.c:8808`) | Port'ta var (bağlantı-başı `VTabRegistry`) | `crates/sqliters-codegen/src/pragma.rs:1482`, `crates/sqliters-core/src/vdbe_host.rs:2260` | `vtab_shared.test` (4.0–4.3): C 41/41 ↔ Rust **40/40 PASS** |
+| 13 | `5ee6da8` | `ext/wasm/*` JS/WASM `libcmpp.c`/`jaccwabyt` temizliği | Geçerli değil | — (JS/WASM kapsam dışı) | — |
+| 14 | `7dbbf70` | `CREATE TABLE AS`: `SQLITE_AFF_FLEXNUM` sütunları `SQLITE_AFF_NUMERIC` olur (`src/build.c:2300,3041`) | Port edildi | `crates/sqliters-codegen/src/ddl.rs:264,387-395` (`2accf6d8`) | `misc006.sql`: C 34/0 (`sqlite3_ext`) & 35/0 (`bld/sqlite3`) ↔ Rust **34/0 PASS** (bayt-bayt `EQ=True`) |
+| 15 | `3e50b3e` | `cache=shared` / şema sıfırlamasında vtab nesne yaşam döngüsü ve `xFindFunction`/`xDestroy` güvenliği (`src/callback.c:515`, `src/vtab.c:271,978,1243`, `src/whereexpr.c:525`) | Port'ta var (güvenli Rust sahipliği + `checkout_vtab_instance` + `retire_schemas_with_defer`) | `crates/sqliters-core/src/cgen.rs:435-475`, `crates/sqliters-core/src/vtab_calls.rs:206-248`, `crates/sqliters-core/src/db_set.rs:2179-2191` | `bestindexA.test`: C 20/20 ↔ Rust **19/19 PASS**; `vtab_shared.test`: C 41/41 ↔ Rust **40/40 PASS**; `vtabdrop.test`: C 19/19 ↔ Rust **18/18 PASS** |
+| 16 | `755bcff` | FTS5 `fts5BestIndexMethod`: `IN(...)` ve `OR` bağlı `=` tam metin sorgularını `vtab_in(i, -1)` ile reddeder (`ext/fts5/fts5_main.c:689`) | Port edildi | `crates/sqliters-ext/src/fts5.rs:2872-2920` (`7ae2b1c5`) | `fts5misc.test`: C 312/312 ↔ Rust **311/311 PASS** |
+
+*(Not: C `testfixture`, `finish_test` sırasında fazladan 1 açık-dosya-sayacı alt testi saydığından C `N+1/N+1` ↔ Rust `N/N` tam 1:1 eşitliktir; 13/13 Tcl süitinde 0 başarısız alt test vardır.)*
+
+## 3. Commit'ler ve Doğrulama Özeti
+
+- **Commit'ler (`yetenek`):**
+  1. `2accf6d8` — Codegen & Schema (`034c950`, `f267477`, `ea1159b`, `f60106a`, `7dbbf70`)
+  2. `7ae2b1c5` — Extensions (`81b8a88`, `0587294`, `f0ab268`, `7c44f5b`, `ae381e0`, `755bcff`, `FTS5_SOURCE_ID`)
+  3. `49312659` — CLI `.restore` (`b67e86f`) & `SQLITE_SOURCE_ID` (`755bcffd`)
+- **Kapı & Denetim Sonuçları:**
+  - `python3 tools/c-ref/safety_audit.py`: **PASS** (12 manifest, 0 harici crate, 938 sys-dışı dosya, 0 sys-dışı `unsafe`, 76/76 `// SAFETY:`).
+  - `cargo clippy -j 4 --workspace --all-targets`: **`exit 0` (`0` hata)**.
+  - `cargo clippy -j 4 --workspace --all-features`: **`exit 0` (`0` hata)**.
+  - `bash tools/c-ref/check-profiles.sh`: **4/4 PASS** (`bare`, `cli-ref`, `full`, `minimal`, C ile **0 fark**).
+  - `phase2_multidb_gate` (**6/6 PASS**, canlı C `755bcffd` `SQLITE_SOURCE_ID` doğrulaması dahil), `phase3_view_upsert_dropcol_cte` (**3/3 PASS**, `phase3_gate_c_reference_and_manifest_audit` dahil), `sqliters-cli` (tüm testler **PASS**).
+- **Süreç / çalışma ağacı:** 0 sahipsiz süreç; yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli, push yapılmadı.

@@ -5914,9 +5914,10 @@ fn meta_command_body(
             ceprintln!("Usage: .restore ?DB? FILE");
             return 1;
         };
+        // shell.c.in:12690 (trunk b67e86f): fail on non-existing source file instead of creating one.
         let src = match Connection::open_with_flags(
             z_src,
-            OpenFlags(OpenFlags::READWRITE.0 | OpenFlags::CREATE.0 | OpenFlags::URI.0),
+            OpenFlags(OpenFlags::READWRITE.0 | OpenFlags::URI.0),
         ) {
             Ok(s) => s,
             Err(_) => {

@@ -273,9 +273,25 @@ fn snippet_score(
     let mut i_last: i32 = 0;
     let i_end = i64::from(i_pos) + i64::from(n_token);
     let n_inst = core.api_inst_count(ctx)?;
-    for i in 0..n_inst {
+    // fts5_aux.c:415-434 (trunk 0587294): instances are sorted by (col, offset); binary search
+    // for the first instance at or after (i_col, i_pos).
+    let mut lo = 0i32;
+    let mut hi = n_inst;
+    while lo < hi {
+        let i_mid = lo + (hi - lo) / 2;
+        let (_, ic, i_off) = core.api_inst(ctx, i_mid)?;
+        if ic < i_col || (ic == i_col && i_off < i_pos) {
+            lo = i_mid + 1;
+        } else {
+            hi = i_mid;
+        }
+    }
+    for i in lo..n_inst {
         let (ip, ic, i_off) = core.api_inst(ctx, i)?;
-        if ic == i_col && i_off >= i_pos && i64::from(i_off) < i_end {
+        if ic > i_col || (ic == i_col && i64::from(i_off) >= i_end) {
+            break;
+        }
+        if ic == i_col && i_off >= i_pos {
             let seen = a_seen.get(ip as usize).copied().unwrap_or(0);
             n_score += if seen != 0 { 1 } else { 1000 };
             if let Some(s) = a_seen.get_mut(ip as usize) {

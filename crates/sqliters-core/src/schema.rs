@@ -1104,6 +1104,18 @@ impl Schema {
                     if let Some(sql_text) = sql_opt {
                         match take_parsed(&mut pre_parsed, &sql_text) {
                             Ok((Some(Stmt::CreateTable(ct)), true)) => {
+                                // build.c:1399-1413 (`sqlite3StartTable`): when loading a schema,
+                                // a duplicate `CREATE TABLE IF NOT EXISTS` entry is skipped before
+                                // `sqlite3EndTable` runs (even if it has `AS SELECT`, vacuum2-10.1).
+                                if ct.if_not_exists
+                                    && (tables.iter().any(|t| t.name.eq_ignore_ascii_case(&ct.name.name))
+                                        || views.iter().any(|v| v.name.eq_ignore_ascii_case(&ct.name.name))
+                                        || virtual_tables
+                                            .iter()
+                                            .any(|v| v.name.eq_ignore_ascii_case(&ct.name.name)))
+                                {
+                                    continue;
+                                }
                                 for col in &ct.columns {
                                     for constraint in &col.constraints {
                                         if let ColumnConstraint::Collate(name) = constraint {
@@ -1172,10 +1184,31 @@ impl Schema {
                                     sql: sql_text,
                                 });
                             }
+                            Ok((
+                                Some(Stmt::CreateTableAs {
+                                    if_not_exists: true,
+                                    name: ct_name,
+                                    ..
+                                }),
+                                true,
+                            )) if tables
+                                .iter()
+                                .any(|t| t.name.eq_ignore_ascii_case(&ct_name.name))
+                                || views
+                                    .iter()
+                                    .any(|v| v.name.eq_ignore_ascii_case(&ct_name.name))
+                                || virtual_tables
+                                    .iter()
+                                    .any(|v| v.name.eq_ignore_ascii_case(&ct_name.name)) =>
+                            {
+                                // build.c:1399-1413 (`sqlite3StartTable`): a duplicate
+                                // `CREATE TABLE IF NOT EXISTS ... AS SELECT` entry in
+                                // sqlite_schema is skipped during schema load (vacuum2-10.1),
+                                // and caught later by `VACUUM` (build.c:2822, trunk 034c950).
+                                continue;
+                            }
                             Ok((Some(_), _)) => {
-                                return Err(SqliteError::corrupt(
-                                    "database disk image is malformed",
-                                ));
+                                return Err(corrupt(None));
                             }
                             Ok((None, _)) => {
                                 return Err(corrupt_schema_ddl_err(&name, &sql_text, None));
@@ -3127,6 +3160,7 @@ fn created_object_identity(st: &Stmt) -> Option<(&'static str, &str, &str, bool)
     let q = |n: &QualifiedName| n.schema.is_some();
     match st {
         Stmt::CreateTable(ct) => Some(("table", &ct.name.name, &ct.name.name, q(&ct.name))),
+        Stmt::CreateTableAs { name, .. } => Some(("table", &name.name, &name.name, q(name))),
         Stmt::CreateVirtualTable { name, .. } => Some(("table", &name.name, &name.name, q(name))),
         Stmt::CreateView(cv) => Some(("view", &cv.name.name, &cv.name.name, q(&cv.name))),
         Stmt::CreateIndex(ci) => Some(("index", &ci.name.name, &ci.table_name, q(&ci.name))),

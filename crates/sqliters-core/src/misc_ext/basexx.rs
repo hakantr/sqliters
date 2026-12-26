@@ -24,9 +24,9 @@ const B64_DIGIT_VALUES: [u8; 128] = [
 const B64_NUMERALS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const B64_DARK_MAX: i32 = 72;
 
-/// `BX_DV_PROTO(c)`: a byte at or above 0x80 is 0x80 (PC).
+/// `BX_DV_PROTO(c)` (`ext/misc/base64.c:103`, trunk `f0ab268`): a byte at or above 0x80 is `ND`.
 fn bx_dv(c: u8) -> u8 {
-    if c < 0x80 { B64_DIGIT_VALUES[c as usize] } else { 0x80 }
+    if c < 0x80 { B64_DIGIT_VALUES[c as usize] } else { ND }
 }
 
 /// `toBase64()`: newline after each 72 output characters and at the end.

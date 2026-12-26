@@ -1058,6 +1058,7 @@ fn window_read_peer_values(p: &mut Parse, s: &WindowCodeArg, csr: i32, reg: i32)
 /// linked list starting at pMWin. Or, for built-in window functions that do not use the
 /// standard function API, generate the required inline VM code.
 fn window_agg_step(p: &mut Parse, s: &WindowCodeArg, m_win: WindowId, csr: i32, b_inverse: i32, reg: i32) {
+    let i_skip = if b_inverse != 0 { s.reg_skip_inv } else { s.reg_skip_step };
     let mut win = m_win;
     while win.nn() {
         let func = wfunc(p, win);
@@ -1131,11 +1132,11 @@ fn window_agg_step(p: &mut Parse, s: &WindowCodeArg, m_win: WindowId, csr: i32, 
             }
             let reg_accum = p.w(win).reg_accum;
             sqlite3_may_abort(p); // (trunk 83a2765)
-            // (trunk 705b52b) Rows that are in no frame must not reach xStep or xInverse.
-            let i_skip = if b_inverse != 0 { s.reg_skip_inv } else { s.reg_skip_step };
+            // window.c:1854 (trunk 705b52b, f267477): Rows that are in no frame must not reach
+            // xStep or xInverse. The counter is decremented once per row, after the loop.
             let mut addr_skip = 0;
             if i_skip != 0 {
-                addr_skip = p.v.add_op3(OP_IfPos, i_skip, 0, 1);
+                addr_skip = p.v.add_op3(OP_IfPos, i_skip, 0, 0);
             }
             p.v.add_op3(if b_inverse != 0 { OP_AggInverse } else { OP_AggStep }, b_inverse, reg_arg, reg_accum);
             p.v.append_p4(P4::FuncDef(func.clone()));
@@ -1152,6 +1153,12 @@ fn window_agg_step(p: &mut Parse, s: &WindowCodeArg, m_win: WindowId, csr: i32, 
             p.v.jump_here(addr_if);
         }
         win = p.w(win).p_next_win;
+    }
+    if i_skip != 0 {
+        // window.c:1871 (trunk f267477): Decrement the count of rows to skip, if it is still
+        // positive. This happens for every row, whether or not it passes FILTER.
+        let next_addr = p.v.current_addr() + 1;
+        p.v.add_op3(OP_IfPos, i_skip, next_addr, 1);
     }
 }
 

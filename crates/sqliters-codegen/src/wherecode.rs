@@ -540,10 +540,11 @@ fn remove_unindexable_in_clause_terms(p: &mut Parse, w: &WhereInfo, i_eq: usize,
                 n_rhs += 1;
             }
         }
-        // (trunk b1f3151) If terms on the SELECT on the RHS of a vector IN are removed, then
-        // the subquery cannot be reused for other things, since it is now different.
+        // (trunk b1f3151, ea1159b) If terms on the SELECT on the RHS of a vector IN are removed,
+        // the subquery cannot be reused and any DISTINCT on fewer columns must be cleared.
         if (n_rhs as usize) < p.l(orig_rhs).n_expr() as usize {
             p.em(new).flags &= !EP_Subrtn; // See bug 2026-10-16T22:07:15Z
+            p.sm(sel).sel_flags &= !SF_Distinct; // wherecode.c:623 (trunk ea1159b)
         }
         if orig_lhs.nn() {
             let left = p.e(new).p_left;
@@ -1654,9 +1655,12 @@ pub fn sqlite3_where_code_one_loop_start(p: &mut Parse, w: &mut WhereInfo, i_lev
         // "big-null" sort (either ASC NULLS LAST or DESC NULLS FIRST). For cases where the
         // cursor would iterate from the beginning of the index (no start constraints) the
         // range that includes the NULLs is scanned after the rest.
-        // (trunk 93f9f2f) do not run WHERE_IN_SEEKSCAN and WHERE_BIGNULL_SORT at the same time
+        // wherecode.c:2132 (trunk f60106a): the planner never uses this with WHERE_IN_SEEKSCAN.
+        debug_assert!(
+            (l_ws_flags & WHERE_IN_SEEKSCAN as u32) == 0
+                || (l_ws_flags & WHERE_BIGNULL_SORT as u32) == 0
+        );
         if (l_ws_flags & (WHERE_TOP_LIMIT | WHERE_BTM_LIMIT) as u32) == 0
-            && (l_ws_flags & WHERE_IN_SEEKSCAN as u32) == 0
             && (l_ws_flags & WHERE_BIGNULL_SORT as u32) != 0
         {
             n_extra_reg = 1;
