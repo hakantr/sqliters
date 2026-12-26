@@ -246,6 +246,10 @@ Değişen satır sayısıyla `src/` dosyaları:
     - performans; gözlenebilir sonuç aynı, C satırlarıyla gösterildi: e29d448, 26f2c75, b9f1efe, f95832f, ff8c3cc, 38e34e9, 72f5e7b, d0f9199, e524460;
     - yalnız test ya da derleme: 86b64a7, 6b4ea0a, 994d594.
   - **Doğrulama:** koord-r58 (1463 dosya) d30 ile aynı.
+- [x] **F2.21 Trunk `9c488afe` → `755bcffd` (16 commit, 2026-12-23 20:54 - 2026-12-26 16:04 UTC, Tur 33, birleştirme `5d176b81`).**
+  - **Port edildi (12):** `034c950` (`VACUUM` CTAS `SQLITE_CORRUPT` + yinelenen `IF NOT EXISTS` şema atlama, `vacuum2.test` 46/46 = C; `2accf6d8`), `f267477` (`window.rs` satır atlama sayacı `FILTER` sonrası, `misc004.sql` 209/0; `2accf6d8`), `ea1159b` (`wherecode.rs` indirgenmiş vektör `IN` `SF_Distinct` temizliği, `misc002.sql` 238/0; `2accf6d8`), `81b8a88` (`session/record.rs` `sqlite3session_diff` PK/non-PK `COLLATE BINARY` + `typeof()`, `sessionrowid.test` 65/65, `sessiondiff.test` 3/3 = C; `7ae2b1c5`), `f60106a` (`where_.rs`/`wherecode.rs` `WHERE_IN_SEEKSCAN` `WHERE_BIGNULL_SORT`, `nulls1.test` 129/129 = C; `2accf6d8`), `0587294` (`fts5/auxfn.rs` `snippet()` ikili arama, `fts5aux.test` 127/127 = C; `7ae2b1c5`), `f0ab268` (`basexx.rs` `c>=0x80` → `ND`, `basexx1.test` 27/27 = C; `7ae2b1c5`), `b67e86f` (`dotcmd.rs` `.restore` `OPEN_CREATE`'siz, `shell1.test` 216/216 = C; `49312659`), `7c44f5b` + `ae381e0` (`geopoly.rs` rakamsız koordinat reddi + `membudget`/`try_reserve` OOM + geçersiz 2. argüman 0 satır EOF, `rtree1.test` 481/481 = C; `7ae2b1c5`), `7dbbf70` (`ddl.rs` CTAS `FLEXNUM→NUMERIC`, `misc006.sql` 34/0 = C; `2accf6d8`), `755bcff` (`fts5.rs` `vtab_in(i,-1)` + `SQLITE_SOURCE_ID`/`FTS5_SOURCE_ID` `2026-12-26 16:04:48 0a9843de...`, `fts5misc.test` 311/311 = C; `7ae2b1c5`, `49312659`).
+  - **Port'ta var (3):** `534d945` (`pager_playback` `0xffffffff`, `journal3.test` 23/23 = C), `b0d4935` (`cache=shared` `PRAGMA integrity_check` bağlantı-başı `VTable`, `vtab_shared.test` 40/40 = C), `3e50b3e` (`cache=shared` vtab yaşam döngüsü, `bestindexA.test` 19/19, `vtabdrop.test` 18/18 = C).
+  - **Geçerli değil (1):** `5ee6da8` (`ext/wasm/*` JS/WASM).
 - [x] **F2.20 Trunk `d277650d` → `9c488afe` (2 commit, 2026-12-23 18:17 - 20:54 UTC, d34 öncesi).**
   - `5f0981a` `SQLITE_DEFAULT_CTES` (`50000`, yeni bağlantı varsayılanı `db->aLimit[SQLITE_LIMIT_CTES]`) ve `SQLITE_MAX_CTES` (`1000000`, `sqlite3_limit` üst sınırı; `src/main.c:3512`, `src/sqliteLimit.h:330-343`, `src/test_config.c:845-846`, `test/with2.test` 78/78, `test/sandbox1.sql` 13/0): **port edildi (`159b7da9`, birleştirme `e3971e5f`)**.
   - `9c488af` `sqlite3FpDecode` (`src/util.c:1464-1479`) 16+ anlamlı basamaklı kayan nokta → metin dönüşümünde çift yuvarlamayı önleyen basamak sayısı seçimi + `test/fptest01.sql` 18/0 + `SQLITE_SOURCE_ID` / `FTS5_SOURCE_ID` (`2026-12-23 20:54:27 20e58403...`): **port edildi (`159b7da9`, birleştirme `e3971e5f`)**.
@@ -343,7 +347,10 @@ Tasarım `docs/OZELLIKLER.md` §1'dedir.
 - [x] F4.10 `vec1` (trunk'taki vektör arama uzantısı `ext/vec1/vec1.c` 13.333 satır; `acdad5b3`, `a0abaedb`, birleştirme `05b81fc6`: varsayılan kapalı `vec1` Cargo feature'ı altında **55/55 `sqlite/ext/vec1/test/vec1*.test` süitinin tamamı = 14.036/14.036 PASS**, 10 `vec1fault1..A` süiti dahil).
 - [x] F4.11 testfixture'a gömülü `ext/misc` uzantıları (`5854b7d`, `0fc4c3a9`, `ee1e1a08`, `d34` tam denetimiyle doğrulandı): GEOPOLY, `carray`, `appendvfs` (`avfs.test` **18/18 = C**), `cksumvfs` (`cksumvfs.test` **14/14 = C**), `swarmvtab` (`swarmvtab.test` **39/39 = C**, `swarmvtab2.test` **7/7 = C**, `swarmvtab3.test` **24/24 = C**), `unionvtab` (`unionvtab.test` = C, `unionvtabfault.test` non-OOM 465/465 = C), `zipfile` (`157/157`, `88/88`), `sqlar` (`shell8` 30/30), `expert` (`131/131`), `recover`/`dbdata` (`20/20`), `fossildelta` (`13/13`), `memstat` (`sqlite_memstat`) tamamı port edildi ve doğrulandı.
 - [x] F4.13 `kvvfs` (`SQLITE_OS_KV_OPTIONAL`, `os_kv.c:1-1151`): `crates/sqliters-vfs/src/kvvfs.rs`, `:localStorage:`/`:sessionStorage:`, `file:local?vfs=kvvfs`, CLI `-vfs kvvfs`, trunk `033e67e` (bozuk sayfalarda sınır denetimi) ve trunk `9621574` (sıcak günlük kurtarma) dahil port edildi (`ece6e406`, birleştirme `cb32edb3`; canlı C `-DSQLITE_OS_KV_OPTIONAL` ↔ Rust çift yönlü uyumluluk %100 eşit).
-- [ ] F4.12 "Karar" maddeleri (`icu`, `memsys3/5`, `load-extension`), kullanıcı kararına göre.
+- [ ] F4.12 "Karar" maddeleri (kullanıcı kararları tamamlandı, 2026-12-26 `K-2`..`K-4` → Tur 34 uygulaması):
+  - `memsys3` / `memsys5` (`K-2` Seçenek A): `#![forbid(unsafe_code)]` altında R+ `MemBudget` (`SQLITE_CONFIG_HEAP` + `mem5.c` boyut doğrulaması, hayalet bayt `0`) ile bağlanır (`mem5.test` 4/4 = C); `lookaside`/`ptrchng`/`mutex1`/`mutex2` kalıcı `c-alt-katman` sapma kaydındadır;
+  - `load-extension` (`K-3` Seçenek A): dış C `.so`/`.dll` (`dlopen`) kalıcı kapsam dışı; süreç içi güvenli Rust `auto_extension`, yerleşik `.load` ve `sqlite_options(load_ext)` bağlanır (`loadext2.test` 22/22 = C);
+  - `icu` (`K-4` Seçenek A): harici C/C++ `libicu` FFI kapsam dışı; saf `std` Unicode adaptörü Faz 8'de varsayılan kapalı `x-unicode` (`G-07`) olarak sunulur.
 
 ## Faz 5 — CLI ve araçlar
 
@@ -378,7 +385,7 @@ Kullanıcı kararı (2026-12-02): tam C eşliği sağlanınca, yani Faz 1–6'n�
   - `(c)` kullanıcı şikâyeti (`U-C01`–`U-C09`),
   - `(d)` özellik isteği (`U-D01`–`U-D09`).
 - [x] FU.3 Ön rapor (`948c6c55`, `docs/upstream/on-rapor.md`): `(b)`+`(c)`+`(d)` sınıflarındaki 28 maddenin tamamı için giderilme yolu, gereklilik, yapılabilirlik (maliyet/risk), C uyumuna ve dosya biçimine etkisi (`x-*` feature vs `P3` biçim türevi) ve somut öneri ile 4 gruplu, 23 maddelik önceliklendirilmiş **`FU.4` görüşme gündemi** yazıldı.
-- [ ] FU.4 Ön rapor kullanıcıyla madde madde görüşülür (`docs/upstream/on-rapor.md` §5 gündem tablosu hazır). Kararlar `docs/DURUM.md` → "Karar bekleyen konular"a ve ilgili faz maddelerine yazılır.
+- [x] FU.4 Ön rapor kullanıcıyla madde madde görüşüldü (2026-12-26, `K-8.1`..`K-8.4`; tam kayıt `docs/DURUM.md` → "Verilen kararlar" ve `docs/ILERI_SURUM.md` §G): `U-B01` doğrudan çekirdek düzeltmesi (`Seçenek B` → Tur 34), `U-B02`..`U-B04` kalıcı yeniden giriş korumaları, Faz 8 İlk Dalga (8 adet C dosya biçimi %100 uyumlu `x-*` özelliği) ve Faz 8 İkinci Dalga (5 adet C dosya biçimi %100 uyumlu `x-*` / `K10` özelliği) onaylandı; C şema açılışını kıran `STRICT` yeni tip adları reddedildi, `WAL2` ve `PageCodec` (`K10-8`) C-uyumlu ana hattın dışında tutuldu, `BEGIN CONCURRENT` Faz 7 sonrasına ayrıldı.
 
 ## Faz G — Bellek ve disk güvencelerinin C düzeyine çıkarılması (uygulama tam çalıştıktan sonra)
 
@@ -391,9 +398,9 @@ Kullanıcı kararı (2026-12-05): bellek bütçesi (R+) tam eşlik çalışması
 
 ## Faz 7 — Performans ≤ C
 
-- [ ] F7.1 Taban: C'ye karşı `speedtest1` (C'nin `test/speedtest1.c`; Rust karşılığı API üzerinden), `speedbench` W01–W14 ve `./sqltest` CLI işleri. Süre, tepe RSS ve ikili boyutu ölçülür. Kayıt `benchmarks/tek-c-yolu/`'na.
+- [ ] F7.1 Taban (`K-6` Seçenek A sırası: `K-1`..`K-5` temizliklerinden hemen sonra, Faz G'den önce kurulur): C'ye karşı `speedtest1` (C'nin `test/speedtest1.c`; Rust karşılığı API üzerinden), `speedbench` W01–W14 ve `./sqltest` CLI işleri. Süre, tepe RSS ve ikili boyutu ölçülür. Kayıt `benchmarks/main/`'e.
 - [ ] F7.2 Profilleme: VDBE dağıtımı, `Mem` temsili, kayıt çözme, btree imleci, pager ve önbellek. Her adım tek değişiklik, tek ölçüm, tek commit.
-- [ ] F7.3 Deney izleri (`docs/ILERI_SURUM.md` §D): swar, morsel, io-mmap, pgo, hibrit. simd yalnız kullanıcı kararıyla. Her iz C çıktısını değiştirmeden ölçülür.
+- [ ] F7.3 Deney izleri (`docs/ILERI_SURUM.md` §D, kullanıcı kararı `K-7` Seçenek A, 2026-12-26): `swar`, `morsel`, `io-mmap`, `pgo` (`llvm-tools-preview` kuruldu), `hibrit`. Satır içi `asm!` yasaktır; çekirdek `%100 #![forbid(unsafe_code)]` korunur, tüm güvenli SIMD/SWAR/algoritmik yollar tüketilmeden `core::arch` `unsafe` yaprak `sqliters-simd` crate'i açılmaz. Her iz C çıktısını değiştirmeden ölçülür.
 - [ ] F7.5 Modül deyimlerinin maliyeti (2026-12-05 bulgusu): fts5/rtree gölge tablo erişimi C'nin kalıcı deyimleriyle makinede koşuyor (cd07a03, 42745ac). Doğrudan btree erişimine göre ~%55 yavaş (fts5corrupt2 30 → 47 sn, hata ayıklama derlemesi). C'de aynı deyimler hızlıdır: makinenin basit programları (tek satır okuma, REPLACE) koşturma maliyeti incelenecek: VM kurulumu, `Mem` kopyaları, imleç açma.
 - [ ] F7.4 Kapanış raporu: C'nin önde kaldığı her nokta için donanım ve bellek düzeyinde kanıtlı açıklama.
 

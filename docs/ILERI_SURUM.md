@@ -137,3 +137,20 @@ Kapanış raporu: C'nin CPU ve RAM'de önde kaldığı her nokta için donanım 
 - performans regresyon politikası
 
 Bunlardan C test paketinin gerektirdikleri (hata enjeksiyonu, testvfs, crash testleri) Faz 6'dadır. Geri kalanı burada sıra bekler. `mimari.md` §10'daki deterministik simülasyon testi (`dst`) de bu kapsamdadır.
+
+## G. Faz U (`FU.4`) Kullanıcı Kararları — Onaylı Faz 8 `x-*` Yol Haritası (2026-12-26, `K-8.1`..`K-8.4`)
+
+[hata-istek-listesi.md](upstream/hata-istek-listesi.md) ve [on-rapor.md](upstream/on-rapor.md) kapsamındaki 28 maddenin tamamı 2026-12-26 tarihinde kullanıcıyla madde madde görüşülerek karara bağlanmıştır:
+
+1. **Grup 1 — Açık C Hataları ve Güvenlik Korumaları (`K-8.1`: Seçenek B onaylı):**
+   - **`U-B01` (Doğrudan Çekirdek Düzeltmesi — Tur 34):** FTS5 `contentless_unindexed=1` (`UNINDEXED` sütunu yokken) `RENAME` hatası ve `DROP TABLE`'ın ilgisiz kullanıcı `ft_content` tablosunu sessizce silmesi hatası doğrudan `crates/sqliters-ext/src/fts5/storage.rs` içinde düzeltilir (`docs/SAPMALAR.md` + upstream repro kaydı).
+   - **`U-B02` (`U6`), `U-B03` (`U7`), `U-B04` (`U5`/`U1`):** C'de indeks bozulması, `SIGABRT` veya deadlock üreten iç içe yeniden giriş durumlarındaki mevcut tanımlı hata korumaları çekirdekte **kalıcı** olarak korunur.
+   - **`U-B05`:** Varsayılan derlemede C birebirliği korunur; düşük öncelikli varsayılan kapalı `x-strict-generated-no-subtype` ve upstream tutarsızlık notu olarak tutulur.
+2. **Grup 2 — Faz 8 İlk Dalga (`K-8.2`: Seçenek A onaylı; `.db`/`.wal` dosya biçimine `0` etki, varsayılan kapalı):**
+   - `x-detailed-fk-errors` (`U-C08`/`U-D03`), `x-safe-defaults` / `ConnectionOpenOptions::safe_defaults()` (`U-C01`/`U-C05`/`U-B10`/`U-D05`; **`.db` başlığı rezerv baytlarına özel bayt yazılmaz**), `x-default-immediate` (`U-C02`), `x-page-checksum` (`U-D06`, C `cksumvfs` uyumlu), `x-pk-not-null` (`U-B06`), `x-strict-fk-ddl` (`U-B09`), `x-integrity-check-fk` (`U-C09`), `x-json-strict-keys` (`U-B07`) ve `x-unicode` (`K-4` / `G-07`, saf `std` Unicode harmanlama/LIKE adaptörü).
+3. **Grup 3 — Faz 8 İkinci Dalga (`K-8.3`: Seçenek A onaylı; `.db`/`.wal` dosya biçimine `0` etki, varsayılan kapalı):**
+   - `x-rich-alter-table` (`U-C07`/`U-D02`: atomik 12-adımlı `ALTER COLUMN` ve `ADD/DROP CONSTRAINT`), `x-resource-governor` + `x-reader-timeout` + `x-cdc` (`U-D09` `K10-2`, `U-C04a`, `K10-3`), `x-deferred-unique` (`U-B08`), `x-default-strict` + `x-uuid` (`U-C06a`/`U-D04a`, saf `std` UUID v4/v7) ve anlık sorgularda `x-sql-qualify` (`U-D08`; C şema uyumunu bozmamak için kalıcı `CREATE VIEW`/`TRIGGER` metinlerinde kısıtlı). `LATERAL`, `PIVOT` ve `CREATE INDEX CONCURRENTLY` Faz 8 dışına ertelendi.
+4. **Grup 4 — C Dosya/Şema Uyumu Sınırı ve Faz 8 Sonrası Mimari Konular (`K-8.4`: Seçenek A onaylı):**
+   - **`STRICT` yeni tip anahtar sözcükleri (`UUID`/`DECIMAL`/`BOOLEAN`/`TIMESTAMP`, `U-C06b`/`U-D04b`):** `sqlite_schema`'da C SQLite açılışını `SQLITE_CORRUPT` ile kırdığı için **reddedildi** (C uyumlu `x-uuid`/`ext-decimal` fonksiyonları + standart `STRICT` + `CHECK` kullanılır).
+   - **`BEGIN CONCURRENT` (`U-C03`/`U-D01a`):** Dosya biçimini bozmadığı için **Faz 7 performans hedefleri tamamlandıktan sonra**, Faz 8 sonunda ayrı mimari fizibilite (`x-begin-concurrent`) olarak değerlendirilir.
+   - **`WAL2` (`U-C04b`/`U-D01b`) ve `PageCodec` / `io_uring` (`U-D07` / `K10-8`):** C-uyumlu ana hattın **dışında** tutulur; Faz 8 sonrasına ayrı `P3` biçim türevi / `K10-8` güvenlik-depolama araştırma projeleri olarak ayrılır.

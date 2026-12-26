@@ -142,6 +142,11 @@ def classify_one(c, r, rec):
     if kind == 'bellek-sayi':
         # both pass, no failing subtest, only the total differs
         ok = c[0] == 'pass' and r[0] == 'pass' and not c[4] and not r[4]
+    elif kind == 'c-alt-katman':
+        # C low-level raw pointer pool/table omitted by user decision (K-2):
+        # zero failures on both sides, and Rust passed/total matches `allowed` (e.g. "0/0" or "13/13").
+        ok = (c[0] in ('pass', 'empty') and r[0] in ('pass', 'empty')
+              and not c[4] and not r[4] and f'{r[1]}/{r[2]}' == allowed.strip())
     elif kind in ('bellek-bayt', 'limit-uzunluk-ayirici', 'bellek-adres'):
         import fnmatch
         pats = [x for x in re.split(r'[\s,]+', allowed) if x]
