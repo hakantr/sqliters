@@ -3,9 +3,9 @@
 //! issues on its `sqlite3 *`.
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
-
-use sqliters_syntax::{Stmt, parse_one};
+use sqliters_syntax::{
+    TokenKind, dequote, is_empty_or_comment, split_first_statement, tokenize,
+};
 use sqliters_types::{ErrorCode, Result, SqliteError, Value};
 
 use crate::exec_ctx::*;
@@ -52,38 +52,116 @@ pub(crate) fn note_nested_statement_changes(ctx: &mut ExecContext<'_>, n: u64) {
     ctx.inner.runtime.nested_changes += n;
 }
 
-/// A module statement the machine runs (F1.10): a query, a row change, the schema statements
-/// of xCreate / xDestroy / xRename (CREATE TABLE, DROP TABLE, ALTER TABLE), `PRAGMA
-/// data_version` (fts5's pDataVersion statement: OP_ReadCookie at run time) and the pragmas
-/// that read the schema (pragma.c codes their rows from it while it prepares them). The
-/// other pragmas stay on the core's path: a nested prepare does not apply the effects
-/// their prepare has (cache_size, ...) yet.
-pub(crate) fn is_module_dml_or_query(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
-        | Stmt::Explain { .. }
-        | Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable { .. }
-        // (spellfix1's xCreate: sqlite3_exec("CREATE INDEX IF NOT EXISTS ..."))
-        | Stmt::CreateIndex(_)
-        | Stmt::Savepoint(_) | Stmt::Release(_) | Stmt::Rollback { .. })
-        || matches!(stmt, Stmt::Pragma { name, .. } if [
-            "data_version", "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo",
-            "foreign_key_list", "database_list", "page_count", "table_list",
-        ].iter().any(|n| name.eq_ignore_ascii_case(n)))
-        // (a pragma read without a value - the form of the pragma_* tables, pragma.c's
-        // pragmaVtabFilter: its prepare changes nothing; PRAGMA shrink_memory does)
-        || matches!(stmt, Stmt::Pragma { name, value: None, .. } if !name.eq_ignore_ascii_case("shrink_memory"))
+/// Lightweight token-level classification of a single module SQL statement (no AST).
+enum ModuleStmtKind {
+    Supported,
+    Pragma {
+        schema: Option<String>,
+        name: String,
+        has_value: bool,
+    },
+    Unsupported(String),
 }
 
-/// SQLITERS_ROUTE_STATS: a module statement the core runs ("module sql: <kind>").
-/// A module's statement C's generator made no program for (the core ran these; its executor
-/// is gone, F1.12).
-pub(crate) fn module_statement_not_run(stmt: &Stmt) -> SqliteError {
-    let kind = format!("{stmt:?}");
-    let kind = match stmt {
-        Stmt::Pragma { name, .. } => format!("Pragma {}", name.to_ascii_lowercase()),
-        _ => kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned(),
+fn classify_module_sql(sql: &str) -> Result<Option<ModuleStmtKind>> {
+    let tokens = tokenize(sql)?;
+    let toks: Vec<&sqliters_syntax::Token<'_>> = tokens
+        .iter()
+        .filter(|t| !matches!(t.kind, TokenKind::Semi | TokenKind::Eof))
+        .collect();
+    let Some(first) = toks.first() else {
+        return Ok(None);
     };
-    SqliteError::new(ErrorCode::Error, format!("not ported: module sql: {kind}"))
+    let kind = match first.kind {
+        TokenKind::Select
+        | TokenKind::Values
+        | TokenKind::With
+        | TokenKind::Insert
+        | TokenKind::Replace
+        | TokenKind::Update
+        | TokenKind::Delete
+        | TokenKind::Explain
+        | TokenKind::Alter
+        | TokenKind::Savepoint
+        | TokenKind::Release
+        | TokenKind::Rollback => ModuleStmtKind::Supported,
+        TokenKind::Create => {
+            let mut i = 1;
+            if toks.get(i).is_some_and(|t| t.kind == TokenKind::Temp) {
+                i += 1;
+            }
+            if toks.get(i).is_some_and(|t| t.kind == TokenKind::Unique) {
+                i += 1;
+            }
+            match toks.get(i).map(|t| t.kind) {
+                Some(TokenKind::Table | TokenKind::Index) => ModuleStmtKind::Supported,
+                _ => ModuleStmtKind::Unsupported("Create".to_owned()),
+            }
+        }
+        TokenKind::Drop => match toks.get(1).map(|t| t.kind) {
+            Some(TokenKind::Table) => ModuleStmtKind::Supported,
+            _ => ModuleStmtKind::Unsupported("Drop".to_owned()),
+        },
+        TokenKind::Pragma => {
+            let mut i = 1;
+            let (schema, name) = if toks.get(i + 1).is_some_and(|t| t.kind == TokenKind::Dot) {
+                let s = toks.get(i).map(|t| dequote(t.text));
+                i += 2;
+                let n = toks.get(i).map(|t| dequote(t.text)).unwrap_or_default();
+                i += 1;
+                (s, n)
+            } else {
+                let n = toks.get(i).map(|t| dequote(t.text)).unwrap_or_default();
+                i += 1;
+                (None, n)
+            };
+            let has_value = toks
+                .get(i)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Eq | TokenKind::Lp));
+            ModuleStmtKind::Pragma {
+                schema,
+                name,
+                has_value,
+            }
+        }
+        _ => ModuleStmtKind::Unsupported(first.text.to_owned()),
+    };
+    Ok(Some(kind))
+}
+
+fn is_module_kind_runnable(kind: &ModuleStmtKind) -> bool {
+    match kind {
+        ModuleStmtKind::Supported => true,
+        ModuleStmtKind::Pragma {
+            name, has_value, ..
+        } => {
+            [
+                "data_version",
+                "table_info",
+                "table_xinfo",
+                "index_list",
+                "index_info",
+                "index_xinfo",
+                "foreign_key_list",
+                "database_list",
+                "page_count",
+                "table_list",
+            ]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+                || (!*has_value && !name.eq_ignore_ascii_case("shrink_memory"))
+        }
+        ModuleStmtKind::Unsupported(_) => false,
+    }
+}
+
+fn module_kind_not_run(kind: &ModuleStmtKind) -> SqliteError {
+    let label = match kind {
+        ModuleStmtKind::Pragma { name, .. } => format!("Pragma {}", name.to_ascii_lowercase()),
+        ModuleStmtKind::Unsupported(k) => k.clone(),
+        ModuleStmtKind::Supported => "Statement".to_owned(),
+    };
+    SqliteError::new(ErrorCode::Error, format!("not ported: module sql: {label}"))
 }
 
 pub(crate) fn execute_internal_vtab_sql_impl(
@@ -99,11 +177,11 @@ pub(crate) fn execute_internal_vtab_sql_impl(
     // in C's generator; the statement runs with the flag too)
     let _no_vtab = ordinary_only.then(|| {
         crate::cgen::ModulePrepFlagsScope::enter(
-            u32::from(crate::cgen::module_prep_flags()) | sqliters_codegen::consts::SQLITE_PREPARE_NO_VTAB as u32,
+            u32::from(crate::cgen::module_prep_flags())
+                | sqliters_codegen::consts::SQLITE_PREPARE_NO_VTAB as u32,
         )
     });
-    let prepare = |ctx: &mut ExecContext<'_>, stmt: &Stmt, stmt_sql: &str| {
-        let _ = stmt;
+    let prepare = |ctx: &mut ExecContext<'_>, stmt_sql: &str| {
         if ordinary_only {
             crate::vdbe_host::module_statement_prepare_check(ctx, stmt_sql).map_err(|e| {
                 // RTree's persistent shadow statements return the result of sqlite3_reset
@@ -120,20 +198,22 @@ pub(crate) fn execute_internal_vtab_sql_impl(
             Ok(())
         }
     };
-    let res = (|| match ctx
-        .inner.db_set
-        .vtab_registry_mut()
-        .get_or_parse_single_sub_sql(sql)?
-    {
-        crate::vtab::CachedSubSql::Empty => Ok(0),
-        crate::vtab::CachedSubSql::Single(stmt_arc) => {
-            prepare(ctx, &stmt_arc, sql)?;
+    let res = (|| {
+        let (first_sql, first_tail) = split_first_statement(sql);
+        if is_empty_or_comment(first_sql) && is_empty_or_comment(first_tail) {
+            return Ok(0);
+        }
+        if is_empty_or_comment(first_tail) {
+            let Some(kind) = classify_module_sql(first_sql)? else {
+                return Ok(0);
+            };
+            prepare(ctx, first_sql)?;
             let prev_last_changes = ctx.inner.runtime.last_changes;
             let prev_total_changes = ctx.inner.runtime.total_changes;
             let prev_last_rowid = ctx.inner.runtime.last_insert_rowid;
             ctx.inner.runtime.last_changes = 0;
             // (a query or a row change of the module: C's program on the machine)
-            let machine = if is_module_dml_or_query(&stmt_arc) {
+            let machine = if is_module_kind_runnable(&kind) {
                 crate::vdbe_host::run_module_statement(ctx, sql, params)
             } else {
                 None
@@ -143,9 +223,7 @@ pub(crate) fn execute_internal_vtab_sql_impl(
                     ctx.inner.runtime.last_changes = n;
                     QueryOutput::default()
                 }),
-                None => {
-                    Err(module_statement_not_run(&stmt_arc))
-                }
+                None => Err(module_kind_not_run(&kind)),
             };
             let sub_changes = ctx.inner.runtime.last_changes as usize;
             ctx.inner.runtime.total_changes = prev_total_changes;
@@ -163,26 +241,26 @@ pub(crate) fn execute_internal_vtab_sql_impl(
             ctx.inner.runtime.last_insert_rowid = prev_last_rowid;
             run_res?;
             Ok(sub_changes)
-        }
-        crate::vtab::CachedSubSql::Multi => {
+        } else {
             let mut total_changes = 0usize;
             let mut rest = sql;
             while !rest.trim().is_empty() {
-                let rest_before = rest;
-                let (opt_stmt, tail) = parse_one(rest)?;
+                let (stmt_sql, tail) = split_first_statement(rest);
                 rest = tail;
-                let Some(stmt) = opt_stmt else {
+                if is_empty_or_comment(stmt_sql) {
+                    continue;
+                }
+                let Some(kind) = classify_module_sql(stmt_sql)? else {
                     continue;
                 };
-                let stmt_sql = &sql[sql.len() - rest_before.len()..sql.len() - rest.len()];
-                prepare(ctx, &stmt, stmt_sql)?;
+                prepare(ctx, stmt_sql)?;
                 let prev_last_changes = ctx.inner.runtime.last_changes;
                 let prev_total_changes = ctx.inner.runtime.total_changes;
                 let prev_last_rowid = ctx.inner.runtime.last_insert_rowid;
                 ctx.inner.runtime.last_changes = 0;
                 // (sqlite3_exec(): each statement of the text is prepared and run on its own,
                 // C's program on the machine)
-                let machine = if is_module_dml_or_query(&stmt) {
+                let machine = if is_module_kind_runnable(&kind) {
                     crate::vdbe_host::run_module_statement(ctx, stmt_sql, params)
                 } else {
                     None
@@ -192,9 +270,7 @@ pub(crate) fn execute_internal_vtab_sql_impl(
                         ctx.inner.runtime.last_changes = n;
                         QueryOutput::default()
                     }),
-                    None => {
-                        Err(module_statement_not_run(&stmt))
-                    }
+                    None => Err(module_kind_not_run(&kind)),
                 };
                 let sub_changes = ctx.inner.runtime.last_changes as usize;
                 ctx.inner.runtime.last_changes = prev_last_changes;
@@ -208,7 +284,8 @@ pub(crate) fn execute_internal_vtab_sql_impl(
     })();
     ctx.prepared_functions = prepared_functions;
     ctx.inner.db_set.vtab_registry_mut().internal_sql_depth = ctx
-        .inner.db_set
+        .inner
+        .db_set
         .vtab_registry()
         .internal_sql_depth
         .saturating_sub(1);
@@ -225,29 +302,26 @@ pub fn query_internal_vtab_sql(
     let prepared_functions = ctx.prepared_functions.take();
     let res = (|| {
         // (a statement the module kept: run again, not parsed and prepared again)
-        let prev = (ctx.inner.runtime.last_changes, ctx.inner.runtime.total_changes, ctx.inner.runtime.last_insert_rowid);
+        let prev = (
+            ctx.inner.runtime.last_changes,
+            ctx.inner.runtime.total_changes,
+            ctx.inner.runtime.last_insert_rowid,
+        );
         if let Some(kept) = crate::vdbe_host::run_kept_module_statement(ctx, sql, params) {
             ctx.inner.runtime.last_changes = prev.0;
             ctx.inner.runtime.total_changes = prev.1;
             ctx.inner.runtime.last_insert_rowid = prev.2;
             return kept.map(|(rows, _)| rows);
         }
-        let stmt_arc = match ctx
-            .inner.db_set
-            .vtab_registry_mut()
-            .get_or_parse_single_sub_sql(sql)?
-        {
-            crate::vtab::CachedSubSql::Single(s) => s,
-            crate::vtab::CachedSubSql::Empty => return Ok(Vec::new()),
-            crate::vtab::CachedSubSql::Multi => {
-                let (opt_stmt, _) = parse_one(sql)?;
-                let Some(stmt) = opt_stmt else {
-                    return Ok(Vec::new());
-                };
-                Arc::new(stmt)
-            }
+        let (first_sql, _) = split_first_statement(sql);
+        let Some(kind) = classify_module_sql(first_sql)? else {
+            return Ok(Vec::new());
         };
-        if let Stmt::Pragma { schema: None, name, value: None } = stmt_arc.as_ref()
+        if let ModuleStmtKind::Pragma {
+            schema: None,
+            ref name,
+            has_value: false,
+        } = kind
             && name.eq_ignore_ascii_case("function_list")
         {
             // pragmaVtabFilter prepares this statement against the current
@@ -259,19 +333,28 @@ pub fn query_internal_vtab_sql(
                 Some(cb) => {
                     let shared = ctx.shared.arc();
                     ctx.inner.publish(&shared);
-                    let outcome = crate::execution_context::catch_infallible_callback_panic("authorizer", || {
-                        cb(
-                            &mut crate::ScopedScalarSession { shared: &shared, inner: &mut *ctx.inner },
-                            AuthorizerAction::Pragma,
-                            Some(name),
-                            None,
-                            None,
-                            None,
-                        )
-                    });
+                    let outcome = crate::execution_context::catch_infallible_callback_panic(
+                        "authorizer",
+                        || {
+                            cb(
+                                &mut crate::ScopedScalarSession {
+                                    shared: &shared,
+                                    inner: &mut *ctx.inner,
+                                },
+                                AuthorizerAction::Pragma,
+                                Some(name),
+                                None,
+                                None,
+                                None,
+                            )
+                        },
+                    );
                     crate::driver::AuthorizerSlot::decision(Some(outcome))?
                 }
-                None => ctx.inner.authorizer.check(AuthorizerAction::Pragma, Some(name), None, None, None)?,
+                None => ctx
+                    .inner
+                    .authorizer
+                    .check(AuthorizerAction::Pragma, Some(name), None, None, None)?,
             };
             if decision == AuthorizerResult::Ignore {
                 return Ok(Vec::new());
@@ -279,7 +362,11 @@ pub fn query_internal_vtab_sql(
         }
         // A PRAGMA whose result C's code generator computes while preparing it (a constant
         // result row): the nested statement returns that row, as the direct one does.
-        if let Stmt::Pragma { name, value: None, .. } = stmt_arc.as_ref()
+        if let ModuleStmtKind::Pragma {
+            ref name,
+            has_value: false,
+            ..
+        } = kind
             && sqliters_codegen::pragma::prepare_constant(name)
             && let Some(program) = crate::cgen::prepare_nested_pragma_program(ctx, sql)
             && let Some(rows) = constant_pragma_rows(&program)
@@ -290,16 +377,17 @@ pub fn query_internal_vtab_sql(
         let prev_total_changes = ctx.inner.runtime.total_changes;
         let prev_last_rowid = ctx.inner.runtime.last_insert_rowid;
         // (a query or a row change of the module: C's program on the machine)
-        let machine = if is_module_dml_or_query(&stmt_arc) {
+        let machine = if is_module_kind_runnable(&kind) {
             crate::vdbe_host::run_module_statement(ctx, sql, params)
         } else {
             None
         };
-        if machine.is_none() {
-        }
         let run_res = match machine {
-            Some(r) => r.map(|(rows, _)| QueryOutput { column_names: Vec::new(), rows }),
-            None => Err(module_statement_not_run(&stmt_arc)),
+            Some(r) => r.map(|(rows, _)| QueryOutput {
+                column_names: Vec::new(),
+                rows,
+            }),
+            None => Err(module_kind_not_run(&kind)),
         };
         ctx.inner.runtime.last_changes = prev_last_changes;
         ctx.inner.runtime.total_changes = prev_total_changes;
@@ -308,7 +396,8 @@ pub fn query_internal_vtab_sql(
     })();
     ctx.prepared_functions = prepared_functions;
     ctx.inner.db_set.vtab_registry_mut().internal_sql_depth = ctx
-        .inner.db_set
+        .inner
+        .db_set
         .vtab_registry()
         .internal_sql_depth
         .saturating_sub(1);
@@ -318,7 +407,9 @@ pub fn query_internal_vtab_sql(
 /// The result row of a PRAGMA program that only loads a constant into register 1 and returns
 /// it (none for a program without a result column).
 #[allow(non_upper_case_globals)]
-pub(crate) fn constant_pragma_rows(program: &sqliters_vdbe::vdbeaux::Program) -> Option<Vec<Vec<Value>>> {
+pub(crate) fn constant_pragma_rows(
+    program: &sqliters_vdbe::vdbeaux::Program,
+) -> Option<Vec<Vec<Value>>> {
     use sqliters_vdbe::opcodes::{OP_Int64, OP_Integer, OP_String8};
     use sqliters_vdbe::vdbeaux::P4;
     if program.n_res_column == 0 {
@@ -343,9 +434,3 @@ pub(crate) fn constant_pragma_rows(program: &sqliters_vdbe::vdbeaux::Program) ->
 pub(crate) fn quote_shadow_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
-
-// ============================================================================
-// Relational SELECT Engine (Joins, CTEs, Aggregates, Compounds, Subqueries)
-// ============================================================================
-
-

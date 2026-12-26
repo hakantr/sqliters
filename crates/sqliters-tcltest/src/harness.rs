@@ -8006,7 +8006,7 @@ fn cmd_blocking_prepare_v2(
         let valid_end = floor_utf8_boundary(full_sql, requested);
         (&full_sql[..valid_end], requested)
     };
-    let parsed_preview = sqliters_syntax::parse_one(slice_sql);
+    let is_empty_preview = sqliters_syntax::is_empty_or_comment(slice_sql);
     let prep_res = loop {
         let res = {
             let _interp_guard = enter_interp_scope(interp);
@@ -8034,7 +8034,7 @@ fn cmd_blocking_prepare_v2(
             if let Some(tv) = tail_var {
                 interp.set_var(tv, computed_tail).map_err(TclControl::Error)?;
             }
-            if matches!(parsed_preview, Ok((None, _))) {
+            if is_empty_preview {
                 let _ = stmt.finalize();
                 host.borrow_mut().clear_db_error(db_id);
                 return Ok(String::new());
@@ -8711,11 +8711,7 @@ fn db_eval(
     let mut flat_types: Vec<crate::interp::Rep> = Vec::new();
 
     while !rem.is_empty() {
-        let is_empty_stmt = match sqliters_syntax::parse_one(rem) {
-            Ok((None, _)) => true,
-            Ok((Some(_), _)) => false,
-            Err(_) => false,
-        };
+        let is_empty_stmt = sqliters_syntax::is_empty_or_comment(rem);
         if is_empty_stmt {
             // Check connection usability on empty/comment SQL, then finish.
             let (conn, _) = checkout_db_conn(host, db_id)?;
@@ -8743,10 +8739,7 @@ fn db_eval(
         let (conn, initial_nullvalue) = checkout_db_conn(host, db_id)?;
         // (the statement's own text, not the rest of the script after it: a script of 100000
         // statements would otherwise key and scan 100000 ever longer strings)
-        let stmt_text = match sqliters_syntax::parse_one(rem) {
-            Ok((Some(_), tail)) if tail.len() < rem.len() => &rem[..rem.len() - tail.len()],
-            _ => rem,
-        };
+        let stmt_text = sqliters_syntax::split_first_statement(rem).0;
         let (mut stmt, next_tail_len) = checkout_eval_statement(host, interp, db_id, conn, rem, stmt_text)?;
         let cur_rem_len = rem.len();
         let mut wrote_array_star = false;
@@ -8898,7 +8891,7 @@ fn db_eval_first(
     host.borrow_mut().clear_db_error(db_id);
     let mut rem = sql;
     while !rem.is_empty() {
-        if matches!(sqliters_syntax::parse_one(rem), Ok((None, _))) {
+        if sqliters_syntax::is_empty_or_comment(rem) {
             break;
         }
         rem = rem.trim_start_matches([' ', '\t', '\r', '\n']);
@@ -11821,7 +11814,7 @@ fn cmd_prepare_flags(
         (&full_sql[..valid_end], requested)
     };
 
-    let parsed_preview = sqliters_syntax::parse_one(slice_sql);
+    let is_empty_preview = sqliters_syntax::is_empty_or_comment(slice_sql);
     // sqlite3Prepare(): an SQL text given with its length (not ending at its terminator) is
     // checked against SQLITE_LIMIT_SQL_LENGTH before it is parsed
     let too_long = n_bytes >= 0
@@ -11850,7 +11843,7 @@ fn cmd_prepare_flags(
                 String::from_utf8_lossy(&full_sql.as_bytes()[consumed_len..raw_limit]).into_owned()
             };
 
-            let is_empty_stmt = matches!(parsed_preview, Ok((None, _)));
+            let is_empty_stmt = is_empty_preview;
             if is_empty_stmt {
                 // Empty/comment-only SQL returns `""` (`pStmt == NULL` in `test1.c:5155, 5229`)
                 // and must NOT leave an open statement handle registered on `db`.
@@ -11899,18 +11892,11 @@ fn cmd_prepare_flags(
             if mode == PrepareMode::V1
                 && let Some(tv) = tail_var
             {
-                let v1_tail = match parsed_preview {
-                    // the failed prepare's own `*pzTail` (sqlite3RunParser: where the parser stopped)
-                    _ if let Some(stopped) = e.tail => {
-                        let consumed = stopped.min(slice_sql.len());
-                        String::from_utf8_lossy(&full_sql.as_bytes()[consumed..raw_limit]).into_owned()
-                    }
-                    Ok((_, rem_tail)) => {
-                        let consumed = slice_sql.len().saturating_sub(rem_tail.len());
-                        String::from_utf8_lossy(&full_sql.as_bytes()[consumed..raw_limit])
-                            .into_owned()
-                    }
-                    Err(_) => String::new(),
+                let v1_tail = if let Some(stopped) = e.tail {
+                    let consumed = stopped.min(slice_sql.len());
+                    String::from_utf8_lossy(&full_sql.as_bytes()[consumed..raw_limit]).into_owned()
+                } else {
+                    String::new()
                 };
                 let _ = interp.set_var(tv, v1_tail);
             }

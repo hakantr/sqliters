@@ -513,6 +513,157 @@ pub fn has_declare_vtab_prefix(sql: &str) -> bool {
     true
 }
 
+/// Column metadata extracted by Lemon `parse.y` (`sqlite3_declare_vtab`).
+#[derive(Debug, Clone)]
+pub struct DeclaredVTabCol {
+    pub name: String,
+    pub type_name: String,
+    pub affinity: u8,
+    pub collation: Option<String>,
+    pub not_null: u8,
+    pub is_hidden: bool,
+    pub is_primary_key: bool,
+    pub is_unique: bool,
+    pub pk_order: usize,
+    pub default_src: Option<String>,
+}
+
+/// Table metadata extracted by Lemon `parse.y` for `sqlite3_declare_vtab`.
+#[derive(Debug, Clone)]
+pub struct DeclaredVTabInfo {
+    pub columns: Vec<DeclaredVTabCol>,
+    pub rowid_alias_col: Option<usize>,
+    pub without_rowid: bool,
+    pub strict: bool,
+    pub autoincrement: bool,
+}
+
+/// Standalone `sqlite3_declare_vtab` parser powered by Lemon `parse.y` (`build_tab::declare_vtab_parse`).
+pub fn parse_declare_vtab_standalone(
+    z_create_table: &str,
+) -> std::result::Result<DeclaredVTabInfo, (i32, String)> {
+    if z_create_table.trim().is_empty() {
+        return Err((SQLITE_ERROR, "vtable constructor did not declare schema".to_owned()));
+    }
+    if !has_declare_vtab_prefix(z_create_table) {
+        return Err((SQLITE_ERROR, "syntax error".to_owned()));
+    }
+    let host = crate::NoHost::default();
+    let db = Db::new(&host);
+    let mut p = Parse::new(db, z_create_table);
+    p.e_parse_mode = PARSE_MODE_DECLARE_VTAB as u8;
+    p.n_query_loop = 1;
+    crate::tokenize::sqlite3_run_parser(&mut p);
+    if p.z_err_msg.is_some() || p.n_err != 0 || p.unsupported.is_some() {
+        let rc = if p.rc != SQLITE_OK { p.rc } else { SQLITE_ERROR };
+        let msg = p
+            .z_err_msg
+            .clone()
+            .unwrap_or_else(|| "SQL logic error".to_owned());
+        return Err((rc, msg));
+    }
+    if p.z_tail < z_create_table.len() && !z_create_table[p.z_tail..].trim().is_empty() {
+        return Err((SQLITE_ERROR, "syntax error".to_owned()));
+    }
+    let tab_id = p.p_new_table;
+    if tab_id.is_null() {
+        return Err((SQLITE_ERROR, "syntax error".to_owned()));
+    }
+    if p.tab(tab_id).a_col.is_empty() {
+        return Err((SQLITE_ERROR, "SQL logic error".to_owned()));
+    }
+    // Strip `HIDDEN` keyword from declared column type names (vtab.c:1309-1335).
+    let n_cols = p.tab(tab_id).a_col.len();
+    for i_col in 0..n_cols {
+        let z_type = crate::schema::sqlite3_column_type(&p.tab(tab_id).a_col[i_col], Some(""))
+            .unwrap_or("")
+            .to_owned();
+        let zt = z_type.as_bytes();
+        let n_type = zt.len();
+        let mut i = 0;
+        while i < n_type {
+            if i + 6 <= n_type
+                && zt[i..i + 6].eq_ignore_ascii_case(b"hidden")
+                && (i == 0 || zt[i - 1] == b' ')
+                && (i + 6 == n_type || zt[i + 6] == b' ')
+            {
+                break;
+            }
+            i += 1;
+        }
+        if i < n_type {
+            let n_del = 6 + usize::from(i + 6 < n_type);
+            let mut nz: Vec<u8> = Vec::with_capacity(n_type);
+            nz.extend_from_slice(&zt[..i]);
+            nz.extend_from_slice(&zt[i + n_del..]);
+            if nz.len() == i && i > 0 {
+                nz.truncate(i - 1);
+            }
+            let t = p.tabm(tab_id);
+            t.a_col[i_col].z_type = Some(String::from_utf8_lossy(&nz).into_owned());
+            t.a_col[i_col].col_flags |= COLFLAG_HIDDEN as u16;
+            t.tab_flags |= TF_HasHidden;
+        }
+    }
+    let t = p.tab(tab_id);
+    let pk_idx_cols: Vec<i16> = t
+        .p_index
+        .iter()
+        .find(|&&ix| p.idx(ix).is_primary_key())
+        .map(|&ix| {
+            let idx = p.idx(ix);
+            idx.ai_column[..usize::from(idx.n_key_col)].to_vec()
+        })
+        .unwrap_or_default();
+    let rowid_alias_col = if t.i_p_key >= 0 {
+        Some(t.i_p_key as usize)
+    } else {
+        None
+    };
+    let mut columns = Vec::with_capacity(t.a_col.len());
+    for (ci, col) in t.a_col.iter().enumerate() {
+        let type_name = crate::schema::sqlite3_column_type(col, None)
+            .unwrap_or("")
+            .to_owned();
+        let pk_order = if rowid_alias_col == Some(ci) {
+            1
+        } else {
+            pk_idx_cols
+                .iter()
+                .position(|&c| c == ci as i16)
+                .map_or(0, |pos| pos + 1)
+        };
+        let default_src = if col.i_dflt > 0 && t.p_dflt_list.nn() {
+            p.l(t.p_dflt_list)
+                .a
+                .get((col.i_dflt - 1) as usize)
+                .and_then(|item| item.z_e_name.clone())
+        } else {
+            None
+        };
+        let cflags = i32::from(col.col_flags);
+        columns.push(DeclaredVTabCol {
+            name: col.z_cn_name.clone(),
+            type_name,
+            affinity: col.affinity,
+            collation: col.z_coll.clone(),
+            not_null: col.not_null,
+            is_hidden: cflags & COLFLAG_HIDDEN != 0,
+            is_primary_key: (cflags & COLFLAG_PRIMKEY != 0) || pk_order > 0,
+            is_unique: cflags & COLFLAG_UNIQUE != 0,
+            pk_order,
+            default_src,
+        });
+    }
+    Ok(DeclaredVTabInfo {
+        columns,
+        rowid_alias_col,
+        without_rowid: t.tab_flags & TF_WithoutRowid != 0,
+        strict: t.tab_flags & TF_Strict != 0,
+        autoincrement: t.tab_flags & TF_Autoincrement != 0,
+    })
+}
+
 /// `sqlite3_declare_vtab(db, zCreateTable)`: this function is used to set the schema of a
 /// virtual table. It is only valid to call this function from within the xCreate() or
 /// xConnect() of a virtual table module. Returns false if the text does not declare a table

@@ -432,6 +432,16 @@ impl Value {
         Self::Text(s.into())
     }
 
+    /// Builds a SQL TEXT value from raw UTF-8 bytes without corrupting invalid UTF-8 or lone
+    /// surrogate sequences into `U+FFFD` (`C-47`).
+    #[inline]
+    pub fn from_utf8_or_raw(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(s) => Self::Text(s),
+            Err(e) => Self::RawText(e.into_bytes()),
+        }
+    }
+
     #[inline]
     pub fn blob(b: impl Into<Vec<u8>>) -> Self {
         Self::Blob(b.into())
@@ -484,6 +494,29 @@ impl Value {
         match self {
             Self::Text(s) => Some(s.as_str()),
             _ => None,
+        }
+    }
+
+    /// Returns the raw bytes of a SQL TEXT value (`Value::Text` or `Value::RawText`) without
+    /// lossy UTF-8 replacement (`C-47`), or `None` for non-TEXT storage classes.
+    #[inline]
+    pub fn as_text_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Text(s) => Some(s.as_bytes()),
+            Self::RawText(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Converts a non-NULL value to SQL TEXT bytes (`sqlite3_column_text` / `sqlite3_value_text`)
+    /// without corrupting `Value::RawText` or `Value::Blob` byte sequences (`C-47`).
+    pub fn to_text_bytes(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            Self::Null => None,
+            Self::Text(s) => Some(std::borrow::Cow::Borrowed(s.as_bytes())),
+            Self::RawText(b) | Self::Blob(b) => Some(std::borrow::Cow::Borrowed(b.as_slice())),
+            Self::Integer(i) => Some(std::borrow::Cow::Owned(i.to_string().into_bytes())),
+            Self::Real(r) => Some(std::borrow::Cow::Owned(format_sqlite_real(*r).into_bytes())),
         }
     }
 

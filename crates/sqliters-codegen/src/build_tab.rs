@@ -1353,6 +1353,10 @@ pub fn sqlite3_end_table(
     //
     // If this is a TEMPORARY table, write the entry into the auxiliary file instead of into
     // the main database file.
+    if p.in_declare_vtab() && select.nn() {
+        p.error_msg("SQL logic error");
+        return;
+    }
     if !p.db.init_busy && !p.in_declare_vtab() {
         let n_err = p.n_err;
         crate::ddl::end_table_code(p, tab, select, tab_opts, end);
@@ -3657,6 +3661,734 @@ pub fn schema_dump(p: &mut Parse) -> Vec<String> {
         out.push(format!("LOADERR {e}"));
     }
     out
+}
+
+/// Metadata snapshot for one column extracted from Lemon `parse.y` (`build_tab.rs`).
+#[derive(Debug, Clone)]
+pub struct LoadedColumn {
+    pub name: String,
+    pub type_name: String,
+    pub affinity: u8,
+    pub collation: Option<String>,
+    pub not_null: u8,
+    pub default_src: Option<String>,
+    /// `None`: regular, `Some(true)`: STORED generated, `Some(false)`: VIRTUAL generated.
+    pub generated: Option<bool>,
+    pub is_primary_key: bool,
+    pub is_unique: bool,
+    pub pk_order: usize,
+}
+
+/// Metadata snapshot for one indexed column extracted from Lemon `parse.y`.
+#[derive(Debug, Clone)]
+pub struct LoadedIndexCol {
+    pub col_idx: Option<usize>,
+    pub is_expr: bool,
+    pub name: String,
+    pub desc: bool,
+    pub collation: String,
+}
+
+/// Metadata snapshot for one foreign key constraint extracted from Lemon `parse.y`.
+#[derive(Debug, Clone)]
+pub struct LoadedFKey {
+    pub from_cols: Vec<usize>,
+    pub to_table: String,
+    pub to_cols: Option<Vec<String>>,
+    pub on_delete: u8,
+    pub on_update: u8,
+    pub deferrable: bool,
+    pub initially_deferred: bool,
+}
+
+/// Metadata snapshot for one ordinary table extracted from Lemon `parse.y`.
+#[derive(Debug, Clone)]
+pub struct LoadedTable {
+    pub schema_rowid: i64,
+    pub name: String,
+    pub root_pgno: u32,
+    pub columns: Vec<LoadedColumn>,
+    pub rowid_alias_col: Option<usize>,
+    pub rowid_pk_conflict: u8,
+    pub autoincrement: bool,
+    pub without_rowid: bool,
+    pub without_rowid_pk_cols: Vec<LoadedIndexCol>,
+    pub without_rowid_extra_cols: Vec<usize>,
+    pub without_rowid_pk_conflict: u8,
+    pub without_rowid_pk_autoindex_name: String,
+    pub strict: bool,
+    pub foreign_keys: Vec<LoadedFKey>,
+    pub raw_sql: String,
+    pub imposter: u8,
+}
+
+/// Metadata snapshot for one index extracted from Lemon `parse.y`.
+#[derive(Debug, Clone)]
+pub struct LoadedIndex {
+    pub schema_rowid: i64,
+    pub name: String,
+    pub table_name: String,
+    pub root_pgno: u32,
+    pub unique: bool,
+    pub conflict: u8,
+    pub columns: Vec<LoadedIndexCol>,
+    pub has_where: bool,
+    pub is_autoindex: bool,
+    pub origin: &'static str,
+    pub raw_sql: Option<String>,
+    pub table_without_rowid: bool,
+    pub trailing_pk_cols: Vec<LoadedIndexCol>,
+}
+
+/// Metadata snapshot for one view extracted from Lemon `parse.y`.
+#[derive(Debug, Clone)]
+pub struct LoadedView {
+    pub schema_rowid: i64,
+    pub name: String,
+    pub columns: Option<Vec<String>>,
+    pub raw_sql: String,
+}
+
+/// Metadata snapshot for one virtual table extracted from Lemon `parse.y`.
+#[derive(Debug, Clone)]
+pub struct LoadedVTab {
+    pub schema_rowid: i64,
+    pub name: String,
+    pub module_name: String,
+    pub args: Vec<String>,
+    pub sql: String,
+}
+
+/// Metadata snapshot for one trigger extracted from Lemon `parse.y`.
+#[derive(Debug, Clone)]
+pub struct LoadedTrigger {
+    pub schema_rowid: i64,
+    pub name: String,
+    pub tbl_name: String,
+    pub on_table_schema: Option<String>,
+    /// `1` = BEFORE, `2` = AFTER, `3` = INSTEAD OF.
+    pub timing: u8,
+    /// `TK_INSERT`, `TK_DELETE`, or `TK_UPDATE`.
+    pub op: u8,
+    pub update_cols: Vec<String>,
+    pub raw_sql: String,
+}
+
+/// Complete schema catalog snapshot produced by running C's `sqlite3InitCallback` / Lemon `parse.y`.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedSchemaSnapshot {
+    pub tables: Vec<LoadedTable>,
+    pub virtual_tables: Vec<LoadedVTab>,
+    pub indexes: Vec<LoadedIndex>,
+    pub views: Vec<LoadedView>,
+    pub triggers: Vec<LoadedTrigger>,
+    pub c_collation_entries: Vec<String>,
+}
+
+fn snapshot_indexed_col(p: &Parse, tab: TableId, idx: &Index, pos: usize) -> LoadedIndexCol {
+    let col_i = idx.ai_column.get(pos).copied().unwrap_or(-2);
+    let (col_idx, is_expr, name) = if col_i >= 0 {
+        let ci = col_i as usize;
+        let cname = p
+            .tab(tab)
+            .a_col
+            .get(ci)
+            .map(|c| c.z_cn_name.clone())
+            .unwrap_or_default();
+        (Some(ci), false, cname)
+    } else {
+        (None, true, String::new())
+    };
+    let desc = idx.a_sort_order.get(pos).copied().unwrap_or(0) != 0;
+    let collation = idx
+        .az_coll
+        .get(pos)
+        .cloned()
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| "BINARY".to_owned());
+    LoadedIndexCol {
+        col_idx,
+        is_expr,
+        name,
+        desc,
+        collation,
+    }
+}
+
+fn snapshot_table_and_indexes(
+    p: &Parse,
+    tab: TableId,
+    schema_rowid: i64,
+    raw_sql: String,
+    imposter: u8,
+    idx_meta: &std::collections::HashMap<String, (i64, Option<String>)>,
+) -> (LoadedTable, Vec<LoadedIndex>, Vec<String>) {
+    let t = p.tab(tab);
+    let rowid_alias_col = if t.i_p_key >= 0 {
+        Some(t.i_p_key as usize)
+    } else {
+        None
+    };
+    let without_rowid = (t.tab_flags & TF_WithoutRowid) != 0;
+    let pk_idx_id = t
+        .p_index
+        .iter()
+        .copied()
+        .find(|&ix| p.idx(ix).idx_type == SQLITE_IDXTYPE_PRIMARYKEY as u8);
+    let pk_idx_cols: Vec<i16> = pk_idx_id
+        .map(|ix| {
+            let idx = p.idx(ix);
+            idx.ai_column[..usize::from(idx.n_key_col)].to_vec()
+        })
+        .unwrap_or_default();
+    let mut collations = Vec::new();
+    let mut columns = Vec::with_capacity(t.a_col.len());
+    for (ci, col) in t.a_col.iter().enumerate() {
+        let type_name = crate::schema::sqlite3_column_type(col, None)
+            .unwrap_or("")
+            .to_owned();
+        if let Some(ref c) = col.z_coll {
+            collations.push(c.clone());
+        }
+        let generated = if (col.col_flags & COLFLAG_STORED as u16) != 0 {
+            Some(true)
+        } else if (col.col_flags & COLFLAG_VIRTUAL as u16) != 0 {
+            Some(false)
+        } else {
+            None
+        };
+        let default_src = if generated.is_none() && col.i_dflt > 0 && t.p_dflt_list.nn() {
+            p.l(t.p_dflt_list)
+                .a
+                .get((col.i_dflt - 1) as usize)
+                .and_then(|item| item.z_e_name.clone())
+        } else {
+            None
+        };
+        let pk_order = if rowid_alias_col == Some(ci) {
+            1
+        } else if let Some(pos) = pk_idx_cols.iter().position(|&c| c == ci as i16) {
+            pos + 1
+        } else if (col.col_flags & COLFLAG_PRIMKEY as u16) != 0 {
+            1
+        } else {
+            0
+        };
+        columns.push(LoadedColumn {
+            name: col.z_cn_name.clone(),
+            type_name,
+            affinity: col.affinity,
+            collation: col.z_coll.clone(),
+            not_null: col.not_null,
+            default_src,
+            generated,
+            is_primary_key: pk_order > 0,
+            is_unique: (col.col_flags & COLFLAG_UNIQUE as u16) != 0,
+            pk_order,
+        });
+    }
+
+    let (without_rowid_pk_cols, without_rowid_extra_cols, without_rowid_pk_conflict, without_rowid_pk_autoindex_name) =
+        if without_rowid && let Some(pk_ix) = pk_idx_id {
+            let idx = p.idx(pk_ix);
+            let n_key = usize::from(idx.n_key_col);
+            let n_col = usize::from(idx.n_column).min(idx.ai_column.len());
+            let pk_cols = (0..n_key)
+                .map(|k| snapshot_indexed_col(p, tab, idx, k))
+                .collect();
+            let extra_cols = (n_key..n_col)
+                .filter_map(|k| {
+                    let c = idx.ai_column[k];
+                    (c >= 0).then_some(c as usize)
+                })
+                .collect();
+            (pk_cols, extra_cols, idx.on_error, idx.z_name.clone())
+        } else {
+            (Vec::new(), Vec::new(), OE_Abort as u8, String::new())
+        };
+
+    let foreign_keys = t
+        .p_fkey
+        .iter()
+        .rev()
+        .map(|fk| {
+            let from_cols: Vec<usize> = fk
+                .a_col
+                .iter()
+                .filter_map(|(c, _)| (*c >= 0).then_some(*c as usize))
+                .collect();
+            let has_to_cols = fk.a_col.iter().any(|(_, to)| to.is_some());
+            let to_cols = has_to_cols.then(|| {
+                fk.a_col
+                    .iter()
+                    .map(|(_, to)| to.clone().unwrap_or_default())
+                    .collect()
+            });
+            LoadedFKey {
+                from_cols,
+                to_table: fk.z_to.clone(),
+                to_cols,
+                on_delete: fk.a_action[0],
+                on_update: fk.a_action[1],
+                deferrable: fk.is_deferred,
+                initially_deferred: fk.is_deferred,
+            }
+        })
+        .collect();
+
+    let mut indexes = Vec::new();
+    for &ix in t.p_index.iter().rev() {
+        let idx = p.idx(ix);
+        if without_rowid && idx.idx_type == SQLITE_IDXTYPE_PRIMARYKEY as u8 {
+            continue;
+        }
+        let n_key = usize::from(idx.n_key_col);
+        let n_col = usize::from(idx.n_column).min(idx.ai_column.len());
+        let cols: Vec<LoadedIndexCol> = (0..n_key)
+            .map(|k| snapshot_indexed_col(p, tab, idx, k))
+            .collect();
+        let trailing_pk_cols: Vec<LoadedIndexCol> = if without_rowid {
+            (n_key..n_col)
+                .map(|k| snapshot_indexed_col(p, tab, idx, k))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let origin = match i32::from(idx.idx_type) {
+            SQLITE_IDXTYPE_PRIMARYKEY => "pk",
+            SQLITE_IDXTYPE_UNIQUE => "u",
+            _ => "c",
+        };
+        let is_autoindex = idx.idx_type != SQLITE_IDXTYPE_APPDEF as u8;
+        let unique = idx.on_error != OE_None as u8
+            || matches!(
+                i32::from(idx.idx_type),
+                SQLITE_IDXTYPE_PRIMARYKEY | SQLITE_IDXTYPE_UNIQUE
+            );
+        let (idx_rowid, idx_sql) = idx_meta
+            .get(&idx.z_name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or((0, None));
+        indexes.push(LoadedIndex {
+            schema_rowid: idx_rowid,
+            name: idx.z_name.clone(),
+            table_name: t.z_name.clone(),
+            root_pgno: idx.tnum,
+            unique,
+            conflict: if idx.on_error == OE_None as u8 {
+                OE_Abort as u8
+            } else {
+                idx.on_error
+            },
+            columns: cols,
+            has_where: idx.p_part_idx_where.nn(),
+            is_autoindex,
+            origin,
+            raw_sql: idx_sql,
+            table_without_rowid: without_rowid,
+            trailing_pk_cols,
+        });
+    }
+
+    let tbl = LoadedTable {
+        schema_rowid,
+        name: t.z_name.clone(),
+        root_pgno: t.tnum,
+        columns,
+        rowid_alias_col,
+        rowid_pk_conflict: if t.key_conf == 0 {
+            OE_Abort as u8
+        } else {
+            t.key_conf
+        },
+        autoincrement: (t.tab_flags & TF_Autoincrement) != 0,
+        without_rowid,
+        without_rowid_pk_cols,
+        without_rowid_extra_cols,
+        without_rowid_pk_conflict,
+        without_rowid_pk_autoindex_name,
+        strict: (t.tab_flags & TF_Strict) != 0,
+        foreign_keys,
+        raw_sql,
+        imposter,
+    };
+    (tbl, indexes, collations)
+}
+
+fn scan_orphan_trigger_header(sql: &str) -> (u8, u8, Vec<String>, Option<String>) {
+    let bytes = sql.as_bytes();
+    let mut ofs = 0usize;
+    let mut toks: Vec<(u8, String)> = Vec::new();
+    while ofs < bytes.len() && toks.len() < 64 {
+        let (n, tt) = crate::tokenize::sqlite3_get_token(&bytes[ofs..]);
+        if n == 0 {
+            break;
+        }
+        let s = String::from_utf8_lossy(&bytes[ofs..ofs + n]).into_owned();
+        ofs += n;
+        if tt != TK_SPACE && tt != TK_ILLEGAL {
+            toks.push((tt, s));
+        }
+    }
+    let mut timing = TRIGGER_BEFORE as u8;
+    let mut op = TK_INSERT;
+    let mut update_cols = Vec::new();
+    let mut on_schema = None;
+    let mut i = 0usize;
+    while i < toks.len() {
+        match toks[i].0 {
+            TK_BEFORE => timing = TRIGGER_BEFORE as u8,
+            TK_AFTER => timing = TRIGGER_AFTER as u8,
+            TK_INSTEAD => timing = 3,
+            TK_INSERT => {
+                op = TK_INSERT;
+                break;
+            }
+            TK_DELETE => {
+                op = TK_DELETE;
+                break;
+            }
+            TK_UPDATE => {
+                op = TK_UPDATE;
+                if toks.get(i + 1).is_some_and(|(t, _)| *t == TK_OF) {
+                    let mut j = i + 2;
+                    while j < toks.len() && toks[j].0 != TK_ON {
+                        if toks[j].0 != TK_COMMA {
+                            update_cols.push(unquote_ident(&toks[j].1));
+                        }
+                        j += 1;
+                    }
+                }
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some(on_pos) = toks.iter().position(|(t, _)| *t == TK_ON)
+        && toks.get(on_pos + 2).is_some_and(|(t, _)| *t == TK_DOT)
+        && let Some((_, s)) = toks.get(on_pos + 1)
+    {
+        on_schema = Some(unquote_ident(s));
+    }
+    (timing, op, update_cols, on_schema)
+}
+
+fn unquote_ident(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() >= 2 {
+        let (first, last) = (b[0], b[b.len() - 1]);
+        if first == b'[' && last == b']' {
+            return s[1..s.len() - 1].to_owned();
+        }
+        if (first == b'"' || first == b'\'' || first == b'`') && last == first {
+            let q = first as char;
+            let mut qq = String::with_capacity(2);
+            qq.push(q);
+            qq.push(q);
+            let mut single = String::with_capacity(1);
+            single.push(q);
+            return s[1..s.len() - 1].replace(&qq, &single);
+        }
+    }
+    s.to_owned()
+}
+
+/// Parses one schema's `sqlite_schema` rows through C's `sqlite3InitCallback` + Lemon `parse.y`
+/// and returns a metadata-only [`LoadedSchemaSnapshot`] (no AST nodes).
+#[allow(clippy::too_many_arguments)]
+pub fn parse_schema_rows_snapshot(
+    rows: Vec<(i64, SchemaRow)>,
+    db_name: &str,
+    file_format: u8,
+    writable_schema: bool,
+    is_readonly: bool,
+    sql_length_limit: i32,
+    column_limit: i32,
+    mx_page: u32,
+) -> Result<LoadedSchemaSnapshot, (i32, String)> {
+    let is_temp = db_name.eq_ignore_ascii_case("temp");
+    let i_db = usize::from(is_temp);
+    let schema_tab = if is_temp {
+        "sqlite_temp_master"
+    } else {
+        "sqlite_master"
+    };
+    let host = crate::NoHost::default();
+    let mut db = Db::new(&host);
+    db.a_db[0].z_db_s_name = if is_temp {
+        "main".to_owned()
+    } else {
+        db_name.to_owned()
+    };
+    db.a_db[0].has_bt = true;
+    db.a_db[0].read_only = is_readonly;
+    db.a_db[0].file_format = file_format.max(1);
+    db.a_db[1].z_db_s_name = "temp".to_owned();
+    db.a_db[1].has_bt = true;
+    db.a_db[1].read_only = is_readonly;
+    db.a_db[1].file_format = file_format.max(1);
+    db.flags |= SQLITE_TrustedSchema;
+    if writable_schema {
+        db.flags |= SQLITE_WriteSchema;
+    }
+    db.a_limit[SQLITE_LIMIT_SQL_LENGTH as usize] = sql_length_limit;
+    db.a_limit[SQLITE_LIMIT_COLUMN as usize] = column_limit;
+    db.init_busy = true;
+
+    let mut p = Parse::new(db, "");
+    while p.a_schema.len() <= i_db {
+        p.a_schema.push(SchemaState::default());
+    }
+    p.init_check = Some(InitCheck {
+        m_init_flags: 0,
+        mx_page,
+        rc: SQLITE_OK,
+        err: None,
+    });
+
+    let row0 = SchemaRow {
+        ty: "table".to_owned(),
+        name: schema_tab.to_owned(),
+        tbl_name: schema_tab.to_owned(),
+        rootpage: 1,
+        sql: Some(
+            "CREATE TABLE x(type text,name text,tbl_name text,rootpage int,sql text)".to_owned(),
+        ),
+        ..Default::default()
+    };
+    sqlite3_init_callback(&mut p, i_db, &row0);
+    if let Some(ck) = p.init_check.as_ref()
+        && ck.rc != SQLITE_OK
+        && !writable_schema
+    {
+        return Err((
+            ck.rc,
+            ck.err
+                .clone()
+                .unwrap_or_else(|| format!("malformed database schema ({schema_tab})")),
+        ));
+    }
+
+    let mut tbl_meta: std::collections::HashMap<String, (i64, String)> =
+        std::collections::HashMap::new();
+    let mut idx_meta: std::collections::HashMap<String, (i64, Option<String>)> =
+        std::collections::HashMap::new();
+    let mut view_meta: std::collections::HashMap<String, (i64, String)> =
+        std::collections::HashMap::new();
+    let mut trig_meta: std::collections::HashMap<String, (i64, String)> =
+        std::collections::HashMap::new();
+    let mut row_order_names: Vec<String> = Vec::new();
+    let mut orphan_triggers: Vec<LoadedTrigger> = Vec::new();
+
+    for (rowid, row) in &rows {
+        let key = row.name.to_ascii_lowercase();
+        if row.ty.eq_ignore_ascii_case("table") {
+            tbl_meta
+                .entry(key.clone())
+                .or_insert_with(|| (*rowid, row.sql.clone().unwrap_or_default()));
+            row_order_names.push(key);
+        } else if row.ty.eq_ignore_ascii_case("view") {
+            view_meta
+                .entry(key.clone())
+                .or_insert_with(|| (*rowid, row.sql.clone().unwrap_or_default()));
+            row_order_names.push(key);
+        } else if row.ty.eq_ignore_ascii_case("index") {
+            idx_meta
+                .entry(key)
+                .or_insert_with(|| (*rowid, row.sql.clone()));
+        } else if row.ty.eq_ignore_ascii_case("trigger") {
+            trig_meta
+                .entry(key)
+                .or_insert_with(|| (*rowid, row.sql.clone().unwrap_or_default()));
+        }
+        p.init_orphan_trigger = false;
+        sqlite3_init_callback(&mut p, i_db, row);
+        if p.init_orphan_trigger && row.ty.eq_ignore_ascii_case("trigger") {
+            let raw_sql = row.sql.clone().unwrap_or_default();
+            let (timing, op, update_cols, on_table_schema) = scan_orphan_trigger_header(&raw_sql);
+            orphan_triggers.push(LoadedTrigger {
+                schema_rowid: *rowid,
+                name: row.name.clone(),
+                tbl_name: row.tbl_name.clone(),
+                on_table_schema,
+                timing,
+                op,
+                update_cols,
+                raw_sql,
+            });
+        }
+        if let Some(ck) = p.init_check.as_ref()
+            && ck.rc != SQLITE_OK
+            && !writable_schema
+        {
+            return Err((
+                ck.rc,
+                ck.err
+                    .clone()
+                    .unwrap_or_else(|| format!("malformed database schema ({})", row.name)),
+            ));
+        }
+    }
+
+    let mut snap = LoadedSchemaSnapshot::default();
+    let mut seen_tables: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let ordered_keys: Vec<String> = {
+        let mut v = Vec::new();
+        for k in row_order_names {
+            if seen_tables.insert(k.clone()) {
+                v.push(k);
+            }
+        }
+        for k in p.a_schema[i_db].tbl_hash.keys() {
+            if seen_tables.insert(k.clone()) {
+                v.push(k.clone());
+            }
+        }
+        v
+    };
+
+    for key in ordered_keys {
+        if key.eq_ignore_ascii_case("sqlite_master")
+            || key.eq_ignore_ascii_case("sqlite_temp_master")
+            || key.eq_ignore_ascii_case("sqlite_schema")
+            || key.eq_ignore_ascii_case("sqlite_temp_schema")
+        {
+            continue;
+        }
+        let Some(&tab_id) = p.a_schema[i_db].tbl_hash.get(&key) else {
+            continue;
+        };
+        let t = p.tab(tab_id);
+        match t.e_tab_type as i32 {
+            TABTYP_NORM => {
+                let (rowid, raw_sql) = tbl_meta
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or((0, String::new()));
+                let (tbl, idxs, colls) =
+                    snapshot_table_and_indexes(&p, tab_id, rowid, raw_sql, 0, &idx_meta);
+                snap.c_collation_entries.extend(colls);
+                snap.tables.push(tbl);
+                snap.indexes.extend(idxs);
+            }
+            TABTYP_VTAB => {
+                let (rowid, sql) = tbl_meta
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or((0, String::new()));
+                let module_name = t
+                    .vtab_args
+                    .first()
+                    .and_then(|a| a.clone())
+                    .unwrap_or_default();
+                let args = if t.vtab_args.len() > 3 {
+                    t.vtab_args[3..]
+                        .iter()
+                        .map(|a| a.clone().unwrap_or_default())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                snap.virtual_tables.push(LoadedVTab {
+                    schema_rowid: rowid,
+                    name: t.z_name.clone(),
+                    module_name,
+                    args,
+                    sql,
+                });
+            }
+            TABTYP_VIEW => {
+                let (rowid, raw_sql) = view_meta
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or((0, String::new()));
+                let columns = t.p_check.nn().then(|| {
+                    p.l(t.p_check)
+                        .a
+                        .iter()
+                        .map(|it| it.z_e_name.clone().unwrap_or_default())
+                        .collect()
+                });
+                snap.views.push(LoadedView {
+                    schema_rowid: rowid,
+                    name: t.z_name.clone(),
+                    columns,
+                    raw_sql,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    for tr_id in p.a_schema[i_db].trig_hash.ids() {
+        let tr = p.trig(tr_id);
+        let name = tr.z_name.clone().unwrap_or_default();
+        let (rowid, raw_sql) = trig_meta
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or((0, String::new()));
+        let update_cols = if tr.p_columns.nn() {
+            p.a_idlist[tr.p_columns.ix()].a.clone()
+        } else {
+            Vec::new()
+        };
+        let timing = if p
+            .a_schema[i_db]
+            .tbl_hash
+            .get(&tr.table.to_ascii_lowercase())
+            .is_some_and(|&tid| p.tab(tid).is_view())
+        {
+            3
+        } else {
+            tr.tr_tm
+        };
+        snap.triggers.push(LoadedTrigger {
+            schema_rowid: rowid,
+            name,
+            tbl_name: tr.table.clone(),
+            on_table_schema: None,
+            timing,
+            op: tr.op,
+            update_cols,
+            raw_sql,
+        });
+    }
+    snap.triggers.extend(orphan_triggers);
+    Ok(snap)
+}
+
+/// Parses a single `CREATE TABLE` DDL in `SQLITE_TESTCTRL_IMPOSTER` mode through Lemon `parse.y`.
+pub fn parse_imposter_table_snapshot(
+    sql: &str,
+    tnum: u32,
+    imposter: u8,
+) -> Result<LoadedTable, (i32, String)> {
+    let host = crate::NoHost::default();
+    let mut db = Db::new(&host);
+    db.flags |= SQLITE_TrustedSchema;
+    db.init_busy = true;
+    let mut p = Parse::new(db, "");
+    p.a_schema.push(SchemaState::default());
+    p.init_i_db = 0;
+    p.init_new_tnum = tnum;
+    p.init_imposter = true;
+    p.init_imposter_readonly = imposter >= 2;
+    let ok = init_parse(&mut p, sql, None);
+    if !ok {
+        let (rc, msg) = p
+            .init_last_err
+            .take()
+            .map(|(rc, m, _)| (rc, m))
+            .unwrap_or((SQLITE_ERROR, "syntax error".to_owned()));
+        return Err((rc, msg));
+    }
+    let Some(&tab_id) = p.a_schema[0].tbl_hash.values().next() else {
+        return Err((SQLITE_ERROR, "imposter requires CREATE TABLE".to_owned()));
+    };
+    let empty = std::collections::HashMap::new();
+    let (tbl, _, _) = snapshot_table_and_indexes(&p, tab_id, 0, sql.to_owned(), imposter, &empty);
+    Ok(tbl)
 }
 
 #[cfg(test)]

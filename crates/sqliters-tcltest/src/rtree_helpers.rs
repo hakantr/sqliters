@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sqliters_core::{
     Connection, RTreeGeometryCallback, RTreeGeometryState, RTreeQueryCallback, RTreeQueryInfo,
-    RTreeWithin, rtree_geometry_argument, rtree_query_argument, test_sql_parameter_metadata,
+    RTreeWithin, rtree_geometry_argument, rtree_query_argument,
 };
-use sqliters_syntax::{Stmt, parse_one};
+use sqliters_syntax::{TokenKind, is_empty_or_comment, scan_sql_parameters, split_first_statement, tokenize};
 use sqliters_types::{
     ErrorCode, FunctionFlags, Result, SQLITE_MAX_VARIABLE_NUMBER, SqliteError, VTabHostContext,
     Value, parse_leading_f64,
@@ -282,13 +282,20 @@ impl ScopedTclCommand for QueryConnection<'_> {
             return Err(wrong_args());
         }
         let sql_error = |error| TclControl::Error(sqlite_err_text(&error));
-        let (statement, tail) = parse_one(sql).map_err(sql_error)?;
-        let Some(statement @ Stmt::Select(_)) = statement else { return Err(wrong_args()); };
-        if parse_one(tail).map_err(sql_error)?.0.is_some() {
+        let (first_sql, tail) = split_first_statement(sql);
+        if is_empty_or_comment(first_sql) || !is_empty_or_comment(tail) {
+            return Err(wrong_args());
+        }
+        let tokens = tokenize(first_sql).map_err(sql_error)?;
+        let first_kind = tokens
+            .iter()
+            .find(|t| !matches!(t.kind, TokenKind::Semi))
+            .map(|t| t.kind);
+        if !matches!(first_kind, Some(TokenKind::Select | TokenKind::Values | TokenKind::With)) {
             return Err(wrong_args());
         }
         self.host.validate_ordinary_sql(sql).map_err(sql_error)?;
-        let (count, named) = test_sql_parameter_metadata(&statement);
+        let (count, named) = scan_sql_parameters(first_sql).map_err(sql_error)?;
         if count > SQLITE_MAX_VARIABLE_NUMBER {
             return Err(TclControl::Error("variable number out of range".to_owned()));
         }
@@ -298,7 +305,7 @@ impl ScopedTclCommand for QueryConnection<'_> {
                 bindings[index - 1] = value;
             }
         }
-        let query = sql[..sql.len() - tail.len()].trim_end().trim_end_matches(';');
+        let query = first_sql.trim_end().trim_end_matches(';');
         let sql = format!("SELECT * FROM (\n{query}\n) LIMIT 1");
         let rows = self.host.query_sql(&sql, &bindings).map_err(sql_error)?;
         let value = rows.first().and_then(|row| row.first()).unwrap_or(&Value::Null);

@@ -1861,7 +1861,7 @@ pub fn sqlite3_vdbe_display_p4_bytes(op: &VdbeOp) -> Option<Vec<u8>> {
             }
             Value::Null => text("NULL".to_owned()),
             Value::Blob(_) => text("(blob)".to_owned()),
-            Value::RawText(b) => text(String::from_utf8_lossy(b).into_owned()),
+            Value::RawText(b) => Some(b.clone()),
         },
         // vdbeaux.c:2019 (trunk b3b5265): "vtab:%s", pOp->p4.pVtab->pMod->zName
         P4::Vtab(v) => text(format!("vtab:{}", v.module_name)),

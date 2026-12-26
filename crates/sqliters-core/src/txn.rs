@@ -66,7 +66,7 @@ fn rollback_all_databases_trip_inner(
                 TransactionState::Read => {
                     let trip_res = if trip_code == 0 {
                         match bt.save_cursors_for_mutation(None, None) {
-                            Ok(()) => Ok(()),
+                            Ok(_) => Ok(()),
                             Err(e) => bt.trip_cursors(e.extended_code, false).and(Err(e)),
                         }
                     } else {

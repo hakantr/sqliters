@@ -10,7 +10,7 @@ use sqliters_ext::{
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, RTreeModule,
 };
 use sqliters_syntax::{
-    Stmt, dequote, parse_one,
+    QualifiedName, TokenKind, dequote, is_empty_or_comment, split_first_statement, tokenize,
 };
 use sqliters_types::{
     DatabaseId, ErrorCode, Result, SqliteError, VTabConfigOption, VTabConflictMode,
@@ -21,7 +21,7 @@ use sqliters_types::{
 use crate::db_set::DatabaseSet;
 use crate::exec_ctx::{ExecContext, StmtTxTracker};
 pub use crate::execution_context::catch_callback_panic;
-use crate::schema::{ColumnSchema, TableSchema, build_table_schema_from_ast};
+use crate::schema::{ColumnSchema, TableSchema};
 
 /// Alias for [`VTabDeclaredSchema`].
 pub type DeclaredVTabSchema = VTabDeclaredSchema;
@@ -81,55 +81,107 @@ pub fn strip_hidden_from_type_name(type_name: &str) -> (String, bool) {
     (kept.join(" "), is_hidden)
 }
 
-/// Parses a `CREATE TABLE ...` declaration passed to `declare_vtab`.
+/// Parses a `CREATE TABLE ...` declaration passed to `declare_vtab` using Lemon `parse.y`
+/// (`sqliters_codegen::vtab::parse_declare_vtab_standalone`).
 pub fn parse_declare_vtab_sql(
     table_name: &str,
     create_table_sql: &str,
 ) -> Result<(TableSchema, Vec<bool>)> {
-    if create_table_sql.trim().is_empty() {
-        return Err(SqliteError::new(
-            ErrorCode::Error,
-            "vtable constructor did not declare schema",
-        ));
-    }
-    if !sqliters_codegen::vtab::has_declare_vtab_prefix(create_table_sql) {
-        return Err(SqliteError::new(ErrorCode::Error, "syntax error"));
-    }
-    // sqlite3_declare_vtab forwards the nested parser's message after checking the prefix.
-    let parsed = parse_one(create_table_sql)
-        .map_err(|err| SqliteError::new(ErrorCode::Error, err.message))?;
-    let mut ct = match parsed {
-        (Some(Stmt::CreateTable(ct)), tail) => {
-            if !tail.trim().is_empty() {
-                return Err(SqliteError::new(ErrorCode::Error, "syntax error"));
-            }
-            ct
-        }
-        (Some(Stmt::CreateTableAs { .. }), _) => {
-            return Err(SqliteError::new(ErrorCode::Error, "SQL logic error"));
-        }
-        _ => return Err(SqliteError::new(ErrorCode::Error, "syntax error")),
-    };
-    let mut hidden_cols = Vec::with_capacity(ct.columns.len());
-    for cdef in &mut ct.columns {
-        let raw_trimmed = cdef.type_name.trim();
-        let pre_std = match raw_trimmed.to_ascii_uppercase().as_str() {
-            "TEXT" | "INT" | "INTEGER" | "REAL" | "BLOB" | "NUM" => {
-                raw_trimmed.to_ascii_uppercase()
-            }
-            _ => cdef.type_name.clone(),
+    use sqliters_codegen::consts::*;
+    use sqliters_syntax::ConflictAction;
+    use sqliters_types::{Collation, TypeAffinity};
+
+    let info = sqliters_codegen::vtab::parse_declare_vtab_standalone(create_table_sql)
+        .map_err(|(_rc, msg)| SqliteError::new(ErrorCode::Error, msg))?;
+
+    let mut hidden_cols = Vec::with_capacity(info.columns.len());
+    let mut columns = Vec::with_capacity(info.columns.len());
+    for col in info.columns {
+        hidden_cols.push(col.is_hidden);
+        let affinity = match col.affinity {
+            SQLITE_AFF_INTEGER => TypeAffinity::Integer,
+            SQLITE_AFF_TEXT => TypeAffinity::Text,
+            SQLITE_AFF_BLOB => TypeAffinity::Blob,
+            SQLITE_AFF_REAL => TypeAffinity::Real,
+            _ => TypeAffinity::Numeric,
         };
-        let (cleaned, is_hidden) = strip_hidden_from_type_name(&pre_std);
-        cdef.type_name = cleaned;
-        hidden_cols.push(is_hidden);
+        let (collation, custom_collation, collation_spelling) = match col.collation {
+            Some(ref cname) if cname.eq_ignore_ascii_case("BINARY") => {
+                (Collation::Binary, None, Some(cname.clone()))
+            }
+            Some(ref cname) if cname.eq_ignore_ascii_case("NOCASE") => {
+                (Collation::NoCase, None, Some(cname.clone()))
+            }
+            Some(ref cname) if cname.eq_ignore_ascii_case("RTRIM") => {
+                (Collation::RTrim, None, Some(cname.clone()))
+            }
+            Some(cname) => (Collation::Binary, Some(cname.clone()), Some(cname)),
+            None => (Collation::Binary, None, None),
+        };
+        #[allow(non_upper_case_globals)]
+        let not_null = match i32::from(col.not_null) {
+            0 => None,
+            OE_Rollback => Some(ConflictAction::Rollback),
+            OE_Fail => Some(ConflictAction::Fail),
+            OE_Ignore => Some(ConflictAction::Ignore),
+            OE_Replace => Some(ConflictAction::Replace),
+            _ => Some(ConflictAction::Abort),
+        };
+        columns.push(ColumnSchema {
+            name: col.name,
+            type_name: col.type_name,
+            affinity,
+            collation,
+            custom_collation,
+            collation_spelling,
+            not_null,
+            default_src: col.default_src,
+            generated: None,
+            is_primary_key: col.is_primary_key,
+            is_unique: col.is_unique,
+            pk_order: col.pk_order,
+        });
     }
-    let (mut tbl, _) = build_table_schema_from_ast(&ct, 0)?;
-    // The standard-type spelling was decided above on the type as declared (before the
-    // HIDDEN keyword was removed): "b integer hidden" stays "integer", like in C.
-    for (col, cdef) in tbl.columns.iter_mut().zip(&ct.columns) {
-        col.type_name.clone_from(&cdef.type_name);
-    }
-    tbl.name = table_name.to_owned();
+    let without_rowid_pk_cols = if info.without_rowid {
+        let mut pk_pairs: Vec<(usize, usize)> = columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.pk_order > 0)
+            .map(|(ci, c)| (c.pk_order, ci))
+            .collect();
+        pk_pairs.sort_by_key(|&(ord, _)| ord);
+        pk_pairs
+            .into_iter()
+            .map(|(_, ci)| crate::schema::IndexedColSchema {
+                col_idx: Some(ci),
+                is_expr: false,
+                name: columns[ci].name.clone(),
+                sort_order: columns[ci].key_sort_order(false, false),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tbl = TableSchema {
+        schema_rowid: 0,
+        name: table_name.to_owned(),
+        root_pgno: 0,
+        columns,
+        rowid_alias_col: info.rowid_alias_col,
+        rowid_pk_conflict: ConflictAction::Abort,
+        autoincrement: info.autoincrement,
+        without_rowid: info.without_rowid,
+        without_rowid_pk_cols,
+        without_rowid_extra_cols: Vec::new(),
+        without_rowid_pk_conflict: ConflictAction::Abort,
+        without_rowid_pk_autoindex_name: String::new(),
+        strict: info.strict,
+        foreign_keys: Vec::new(),
+        raw_sql: create_table_sql.to_owned(),
+        stat1: Default::default(),
+        without_rowid_pk_stat1: None,
+        imposter: 0,
+    };
     Ok((tbl, hidden_cols))
 }
 
@@ -215,18 +267,9 @@ fn vt_box_addr(vt: &Box<dyn VirtualTable>) -> usize {
     std::ptr::from_ref::<dyn VirtualTable>(&**vt).cast::<()>() as usize
 }
 
-const MAX_SUB_SQL_CACHE_ENTRIES: usize = 128;
-
 /// Up to this many distinct connected table names, [`VTabRegistry`] lookups scan the keys
 /// instead of hashing the requested name.
 const SMALL_REGISTRY_SCAN_LIMIT: usize = 4;
-
-/// Cached parse outcome for internal `VTabHostContext` sub-SQL.
-pub enum CachedSubSql {
-    Empty,
-    Single(Arc<Stmt>),
-    Multi,
-}
 
 struct RegisteredModule {
     name: String,
@@ -239,7 +282,6 @@ pub struct VTabRegistry {
     modules: BTreeMap<String, RegisteredModule>,
     module_order: sqliters_codegen::trigger::CHash<()>,
     connected: HashMap<String, Vec<ConnectedVTabEntry>>,
-    sub_sql_cache: HashMap<String, Arc<Stmt>>,
     /// The programs of the modules' own statements (C: the statements a module prepares once
     /// and keeps, e.g. fts5's and rtree's), with the key of the connection state they were
     /// coded in ([`crate::cgen::nested_prepare_key`]).
@@ -288,7 +330,6 @@ impl std::fmt::Debug for VTabRegistry {
         f.debug_struct("VTabRegistry")
             .field("module_count", &self.modules.len())
             .field("connected", &self.connected)
-            .field("sub_sql_cache_len", &self.sub_sql_cache.len())
             .field("trusted_schema", &self.trusted_schema)
             .field("defensive_mode", &self.defensive_mode)
             .field("internal_sql_depth", &self.internal_sql_depth)
@@ -349,7 +390,6 @@ impl VTabRegistry {
             modules: BTreeMap::new(),
             module_order: Default::default(),
             connected: HashMap::new(),
-            sub_sql_cache: HashMap::new(),
             module_programs: HashMap::new(),
             module_vms: HashMap::new(),
             blob_garbage: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1260,27 +1300,6 @@ impl VTabRegistry {
     pub fn recycle_tx_vtab_names(&mut self, names: Vec<(u64, u64, String, String)>) {
         self.tx_names_scratch = names;
     }
-
-    /// Looks up a cached single-statement AST for internal `VTabHostContext` sub-SQL, or parses and
-    /// caches it when `sql` consists of a single statement with no trailing statements.
-    pub fn get_or_parse_single_sub_sql(&mut self, sql: &str) -> Result<CachedSubSql> {
-        if let Some(cached) = self.sub_sql_cache.get(sql) {
-            return Ok(CachedSubSql::Single(Arc::clone(cached)));
-        }
-        let (opt_stmt, tail) = parse_one(sql)?;
-        if !tail.trim().is_empty() {
-            return Ok(CachedSubSql::Multi);
-        }
-        let Some(stmt) = opt_stmt else {
-            return Ok(CachedSubSql::Empty);
-        };
-        let arc = Arc::new(stmt);
-        if self.sub_sql_cache.len() >= MAX_SUB_SQL_CACHE_ENTRIES {
-            self.sub_sql_cache.clear();
-        }
-        self.sub_sql_cache.insert(sql.to_owned(), Arc::clone(&arc));
-        Ok(CachedSubSql::Single(arc))
-    }
 }
 
 /// Concrete [`VTabHostContext`] passed to virtual table callbacks with controlled internal sub-SQL access.
@@ -1895,20 +1914,106 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         if !self.syncing || self.ctx.inner.authorizer.is_some() || self.ctx.inner.writable_schema {
             return Err(locked());
         }
-        let (Some(stmt), tail) = parse_one(sql)? else {
+        let (first_sql, tail) = split_first_statement(sql);
+        if is_empty_or_comment(first_sql) {
             return Ok(Vec::new());
-        };
-        if parse_one(tail)?.0.is_some() {
+        }
+        if !is_empty_or_comment(tail) {
             return Err(locked());
         }
-        let write_target = match &stmt {
-            Stmt::Insert(insert) if insert.returning.is_empty() => Some(&insert.table),
-            Stmt::Update(update) if update.returning.is_empty() => Some(&update.table),
-            Stmt::Delete(delete) if delete.returning.is_empty() => Some(&delete.table),
-            Stmt::Select(_) | Stmt::CreateTable(_) => None,
+        let tokens = tokenize(first_sql)?;
+        let toks: Vec<&sqliters_syntax::Token<'_>> = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, TokenKind::Semi | TokenKind::Eof))
+            .collect();
+        let Some(first) = toks.first() else {
+            return Ok(Vec::new());
+        };
+        let has_returning = toks
+            .iter()
+            .any(|t| t.kind == TokenKind::Id && t.text.eq_ignore_ascii_case("returning"));
+        let parse_qname = |idx: usize| -> Option<QualifiedName> {
+            let t0 = toks.get(idx)?;
+            let name0 = dequote(t0.text);
+            if toks.get(idx + 1).is_some_and(|t| t.kind == TokenKind::Dot)
+                && let Some(t2) = toks.get(idx + 2)
+            {
+                Some(QualifiedName::qualified(name0, dequote(t2.text)))
+            } else {
+                Some(QualifiedName::unqualified(name0))
+            }
+        };
+        let (is_select, write_target) = match first.kind {
+            TokenKind::Select | TokenKind::Values => (true, None),
+            TokenKind::With => {
+                // WITH ... SELECT / INSERT / UPDATE / DELETE: treat SELECT as read, DML as write
+                let mut depth = 0usize;
+                let mut verb_idx = None;
+                for (i, t) in toks.iter().enumerate().skip(1) {
+                    match t.kind {
+                        TokenKind::Lp => depth += 1,
+                        TokenKind::Rp => depth = depth.saturating_sub(1),
+                        TokenKind::Select | TokenKind::Values | TokenKind::Insert | TokenKind::Replace | TokenKind::Update | TokenKind::Delete
+                            if depth == 0 =>
+                        {
+                            verb_idx = Some(i);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                match verb_idx.map(|i| toks[i].kind) {
+                    Some(TokenKind::Select | TokenKind::Values) => (true, None),
+                    _ => return Err(locked()),
+                }
+            }
+            TokenKind::Create => {
+                let mut i = 1;
+                if toks.get(i).is_some_and(|t| t.kind == TokenKind::Temp) {
+                    i += 1;
+                }
+                if toks.get(i).is_some_and(|t| t.kind == TokenKind::Table) {
+                    (false, None)
+                } else {
+                    return Err(locked());
+                }
+            }
+            TokenKind::Insert | TokenKind::Replace => {
+                if has_returning {
+                    return Err(locked());
+                }
+                let mut i = 1;
+                if first.kind == TokenKind::Insert && toks.get(i).is_some_and(|t| t.kind == TokenKind::Or) {
+                    i += 2;
+                }
+                if toks.get(i).is_some_and(|t| t.kind == TokenKind::Into) {
+                    i += 1;
+                }
+                (false, parse_qname(i))
+            }
+            TokenKind::Update => {
+                if has_returning {
+                    return Err(locked());
+                }
+                let mut i = 1;
+                if toks.get(i).is_some_and(|t| t.kind == TokenKind::Or) {
+                    i += 2;
+                }
+                (false, parse_qname(i))
+            }
+            TokenKind::Delete => {
+                if has_returning {
+                    return Err(locked());
+                }
+                let mut i = 1;
+                if toks.get(i).is_some_and(|t| t.kind == TokenKind::From) {
+                    i += 1;
+                }
+                (false, parse_qname(i))
+            }
             _ => return Err(locked()),
         };
-        if write_target.is_some_and(|target| self.ctx.inner.db_set.find_virtual_table_in_set(target).is_some()) {
+        if write_target.as_ref().is_some_and(|target| self.ctx.inner.db_set.find_virtual_table_in_set(target).is_some()) {
             return Err(locked());
         }
         // (the module prepares it with SQLITE_PREPARE_NO_VTAB: C's generator refuses a virtual table)
@@ -1916,7 +2021,7 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             u32::from(crate::cgen::module_prep_flags()) | sqliters_codegen::consts::SQLITE_PREPARE_NO_VTAB as u32,
         );
         crate::vdbe_host::module_statement_prepare_check(self.ctx, sql)?;
-        if matches!(stmt, Stmt::Select(_)) {
+        if is_select {
             self.query_sql(sql, params)
         } else {
             self.refuse_write_after_corruption(true)?;

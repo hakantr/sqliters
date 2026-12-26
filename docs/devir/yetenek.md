@@ -1856,3 +1856,45 @@ Baz: `37d257e6` (`main`). Koordinatör Tur 34 yönergesindeki 4 görev (`K-1`, `
 - **`bash tools/c-ref/check-profiles.sh`:** **4/4 PASS** (`bare`, `cli-ref`, `full`, `minimal`, C ile **0 fark**).
 - **`python3 tools/c-ref/feature_inventory.py`:** **ENABLE 59/65 mapped, OMIT 61/68 mapped**.
 - **Süreç / çalışma ağacı:** `ps` ile sahipsiz süreç **0**; yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; `git push` yapılmadı.
+
+
+---
+
+# Tur 45 (Koordinatör Tur 35 / Adım 2 — `K-5` İç Mimari Tekleştirme: `Y-67`, `F1.14 + C-47`, `F1.13`, 2026-12-27)
+
+Baz: `bcafb6ad` (`main`). Koordinatör Tur 35 (`K-5` İç Mimari Tekleştirme) yönergesindeki 3 mantıksal iş paketi (`Y-67`, `F1.14 + C-47`, `F1.13`) tamamlandı; toplam ~17.600 net satır paralel/çift iç motor kodu silindi ve 5 final doğrulama kapısının tamamı **`0` hata / `0` uyarı / `0 failed`** ile geçti.
+
+## 1. Commit'ler (`yetenek`, baz `bcafb6ad`)
+
+1. **`4117de67` — `Y-67` (`sqliters-btree` eski paralel imleç/ekleme yolunun kaldırılması, `BtCursor` tekleştirmesi):**
+   - `10 files changed, 884 insertions(+), 8626 deletions(-)` (net `-7.742` satır).
+   - `crates/sqliters-btree`: eski paralel `BtreeCursor` / `table_insert` / `index_insert` / `delete` / `balance` yolları tamamen kaldırıldı; kalan tüm tarama/ekleme/silme/sayım girişleri C'nin `btree.c` portu `BtCursor` (`bc_cursor`/`bc_first`/`bc_last`/`bc_next`/`bc_previous`/`bc_insert`/`bc_delete`/`bc_payload_fetch`) üzerine tekleştirildi.
+   - `crates/sqliters-core` (`schema.rs`, `cursor.rs`, `lib.rs`): `bc_first`/`bc_last` ↔ `bc_next`/`bc_previous` polarite eşlemesi, tembel taşma sütun okuması ve indeks imleç `rowid` çözümlemesi doğrulandı.
+   - Doğrulama: `sqliters-btree --lib` **22/22**, `phase1_btree_incremental_cursor` **11/11**, `phase1_pager_journal_modes` **13/13**, `phase1_wal_protocol` **8/8**, `phase2_super_journal_2pc` **6/6**, `c_align_h2_tests` **11/11**, `corrupt.test` **12.287/12.287**, `corruptH.test` **9/9**, `insert.test` **83/83**, `delete.test` **67/67**, `btree01.sql` **PASS**.
+
+2. **`75e6a861` — `F1.14 + C-47` (Genel `Connection`/`Statement`/`Row` C-API hizalaması ve kayıpsız `RawText` sınırları):**
+   - `9 files changed, 545 insertions(+), 38 deletions(-)`.
+   - `crates/sqliters-types`, `crates/sqliters-vdbe`, `crates/sqliters-core`, `crates/sqliters-cli`: `decode_serial_value_with_encoding`, `decode_serial_value_pooled`, `Mem::to_value`, `P4::Mem`, `json_each` (`fullkey`/`path`/`json`/`root`), `PRINTF`/`FORMAT`, `QUOTE`, `GROUP_CONCAT` (`AggregateAccumulator` `value_with_raw_text`) ve CLI `edit()` içindeki `from_utf8_lossy` veri bozulmaları giderildi; `Value::{from_utf8_or_raw, as_text_bytes, to_text_bytes}` eklendi.
+   - C-API uyumlu `Connection::{prepare_v2, changes64, total_changes64, db_status, get_autocommit}`, `Row::{get_text_bytes, column_count/type/int/int64/double/text/text_bytes/bytes/blob/value}`, `Statement::{column_name, current_row, data_count, column_* , bind_null/int/int64/double/blob/raw_text}` eklendi.
+   - `tests/phase1_api_and_raw_text.rs` (**4/4 PASS**, CLI ham stdout baytları dahil) eklendi; `badutf.test` **36/36**, `badutf2.test` **49/49**, `json101..106.test` **45.718/45.718**, `misc004.sql` **PASS**.
+
+3. **`31391317` — `F1.13` (İkinci el yazması SQL ayrıştırıcı/AST'nin kaldırılması ve tek Lemon `parse.y` tekleştirmesi):**
+   - `26 files changed, 3043 insertions(+), 12887 deletions(-)` (net `-9.844` satır).
+   - `crates/sqliters-syntax`: `parser.rs`, `ast.rs`, `rewrite.rs` tamamen silindi; yalnızca `token.rs` (`tokenize.c` + `split_first_statement`, `is_empty_or_comment`, `scan_sql_parameters`), `complete.rs` (`complete.c` DFA) ve 5 hafif katalog değer tipi (`QualifiedName`, `ColumnRef`, `ConflictAction`, `FkAction`, `TriggerTiming`) kaldı.
+   - `crates/sqliters-codegen`: `build_tab.rs` (`parse_schema_rows_snapshot`, `parse_imposter_table_snapshot` — `SQLITE_LIMIT_COLUMN` + `SQLITE_LIMIT_SQL_LENGTH` uyumlu) ve `vtab.rs` (`parse_declare_vtab_standalone` — `HIDDEN` sıyırma, `WITHOUT ROWID` PK çıkarımı, CTAS reddi) eklendi.
+   - `crates/sqliters-core`: `ast_util.rs` ve `ast_window.rs` silindi; `stmt_class.rs` sıfır-AST `StmtHead` token sınıflandırıcısına dönüştürüldü; `lib.rs`, `cgen.rs`, `schema.rs`, `trigger.rs`, `vdbe_host.rs`, `vtab.rs`, `vtab_sql.rs`, `exec_ctx.rs` tek geçişli Lemon `parse.y` + `pzTail` yoluna geçirildi.
+   - `crates/sqliters-types/src/record.rs`: UTF-8 ham kayıt metin karşılaştırması (`compare_utf8_text_bytes`) ve `raw_field_is_roundtrip_stable` kayıpsız `Value::RawText` baytlarıyla hizalandı (`C-47`).
+   - `crates/sqliters-tcltest`, `src/lib.rs`, `tests/{phase2_ast_runtime_subtype.rs,phase3_upsert_updatefrom_cte.rs,phase4_trigger_ddl_isolation_and_alter.rs}`: `parse_one`/`parse_statements` bağımlılıkları kaldırıldı.
+   - Doğrulama: `alter.test` **122/122**, `altertab2.test` **49/49**, `table.test` **96/96**, `vtab1.test` **222/222**, `vtab2`/`vtabE`/`vtabJ`/`vtabL` **4/4**, `trigger1.test` **93/93**, `imposter1.test` **11/11**, `rtree1.test` **481/481**, `fts5aa.test` **1.426/1.426**, `corrupt.test` **12.287/12.287**, `misc001.sql..misc007.sql` **833/833 (0 errors)**.
+
+## 2. Final Doğrulama Kapıları (Tümü `31391317` üzerinde)
+
+- **`cargo clippy -j 4 --workspace --all-targets -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+- **`cargo clippy -j 4 --workspace --all-features -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+- **`python3 tools/c-ref/safety_audit.py`:** **PASS** (`12` manifest, `0` harici crate, `934` sys-dışı dosya / `0` `unsafe`, `5` `sys/` dosyası / `76` `unsafe` noktası / `0` eksik `// SAFETY:`).
+- **`bash tools/c-ref/check-profiles.sh`:** **4/4 PASS** (`bare`, `cli-ref`, `full`, `minimal`, C ile **0 fark**).
+- **`PATH=/home/hakan/github/sqliters/target/sqlite-ref/cbin:$PATH nice -n 19 cargo test --workspace --no-fail-fast -j 8`:** **`exit 0` — `passed=1771, failed=0, ignored=323`**.
+
+## 3. Yarım İş / Çalışma Ağacı Durumu
+- Yarım iş yok.
+- `git status`: yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli (hiçbir commit'e eklenmedi); `git push` yapılmadı; sahipsiz arka plan süreci **0**.
