@@ -1236,6 +1236,7 @@ pub fn sqlite_drop_column(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
             lim,
         ) {
             Ok(out) => FuncOutcome::Text(String::from_utf8_lossy(&out).into_owned()),
+            Err(e) if e == sqliters_vdbe::printf::ACC_NOMEM => FuncOutcome::ErrorCode(7),
             Err(_) => FuncOutcome::Null,
         };
     }

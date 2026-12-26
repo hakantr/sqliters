@@ -65,7 +65,10 @@ pub fn sort_memory_rows<T>(
     mut compare: impl FnMut(&T, &T) -> sqliters_types::Result<std::cmp::Ordering>,
 ) -> sqliters_types::Result<Vec<T>> {
     sort_memory_runs(rows, |left, right| {
-        let mut merged = Vec::with_capacity(left.len() + right.len());
+        let mut merged = Vec::new();
+        merged
+            .try_reserve_exact(left.len().saturating_add(right.len()))
+            .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
         let mut left = left.into_iter().peekable();
         let mut right = right.into_iter().peekable();
         while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
@@ -171,7 +174,7 @@ impl PmaFile {
 
     fn write_run(&mut self, bytes: u64, run: Vec<Vec<u8>>) -> SqlResult<()> {
         let start = self.end;
-        let mut writer = PmaWriter::new(self.handle.as_ref(), self.page_size, start);
+        let mut writer = PmaWriter::try_new(self.handle.as_ref(), self.page_size, start)?;
         writer.varint(bytes);
         for record in run {
             writer.record(&record);
@@ -217,15 +220,28 @@ struct PmaWriter<'a> {
     handle: &'a dyn VfsFile,
     offset: u64,
     buffer: Vec<u8>,
+    _buffer_guard: sqliters_types::membudget::MemGuard,
     page_size: usize,
     error: Option<SqliteError>,
     length: Vec<u8>,
 }
 
 impl<'a> PmaWriter<'a> {
-    fn new(handle: &'a dyn VfsFile, page_size: usize, offset: u64) -> Self {
-        Self { handle, offset, buffer: Vec::with_capacity(page_size), page_size,
-            error: None, length: Vec::with_capacity(9) }
+    fn try_new(handle: &'a dyn VfsFile, page_size: usize, offset: u64) -> SqlResult<Self> {
+        let (buffer, _buffer_guard) = sqliters_types::membudget::try_alloc_bytes(
+            page_size,
+            sqliters_types::membudget::Kind::Heap,
+        )
+        .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
+        Ok(Self {
+            handle,
+            offset,
+            buffer,
+            _buffer_guard,
+            page_size,
+            error: None,
+            length: Vec::with_capacity(9),
+        })
     }
 
     fn end(&self) -> u64 {
@@ -478,7 +494,7 @@ struct PmaChunk {
 
 impl PmaChunk {
     fn populate(&self, child: &mut PmaMerge, key: &SorterComparator, capacity: usize, map: PmaMap<'_>, mut host: CollHostRef<'_, '_>) -> SqlResult<Option<u64>> {
-        let mut writer = PmaWriter::new(self.file.as_ref(), self.page_size, self.start);
+        let mut writer = PmaWriter::try_new(self.file.as_ref(), self.page_size, self.start)?;
         // The writer retains a VFS error while the merge advances. Finish
         // still flushes a partial page after an input error and keeps the
         // input error first, as vdbeIncrPopulate does.
@@ -1041,7 +1057,9 @@ impl VdbeSorter {
     /// `vdbeSorterMerge(pTask, p1, p2)`: merges two sorted lists; on a tie the record of
     /// `p1` comes first.
     fn merge(key: &SorterComparator, p1: Vec<Vec<u8>>, p2: Vec<Vec<u8>>, mut host: CollHostRef<'_, '_>) -> SqlResult<Vec<Vec<u8>>> {
-        let mut out: Vec<Vec<u8>> = Vec::with_capacity(p1.len() + p2.len());
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        out.try_reserve_exact(p1.len().saturating_add(p2.len()))
+            .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
         let mut i1 = p1.into_iter().peekable();
         let mut i2 = p2.into_iter().peekable();
         let mut cached: Option<Vec<Mem>> = None;

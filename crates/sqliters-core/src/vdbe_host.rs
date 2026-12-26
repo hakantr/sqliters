@@ -3096,12 +3096,14 @@ pub(crate) type BoundParams<'a> =
     (&'a [Value], &'a [Option<TextEncoding>], &'a [i32], &'a [Option<sqliters_types::RuntimePointer>]);
 
 /// Load text registers in the encoding from `bind`, including after a reprepare.
+/// Returns `SQLITE_NOMEM` if a budgeted `Mem` copy fails (`sqlite3_bind_text`/`bindText`).
 fn bind_machine_parameters(
     vm: &mut Vdbe,
     (values, text_encodings, zero, pointers): BoundParams<'_>,
     current_encoding: TextEncoding,
-) {
+) -> Result<()> {
     debug_assert_eq!(values.len(), text_encodings.len());
+    let _ = sqliters_types::membudget::take_malloc_failed();
     for (i, (value, encoding)) in values.iter().zip(text_encodings).enumerate() {
         let encoding = encoding.unwrap_or(current_encoding) as u8;
         match zero.get(i) {
@@ -3111,9 +3113,16 @@ fn bind_machine_parameters(
                 _ => vm.bind(i + 1, value),
             },
         }
+        if sqliters_types::membudget::take_malloc_failed() {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         vm.a_var[i].change_encoding(encoding);
         vm.a_var[i].enc = encoding;
+        if sqliters_types::membudget::take_malloc_failed() {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
     }
+    Ok(())
 }
 
 /// Steps executed between the eager VM's successive RETURNING boundaries.
@@ -3211,7 +3220,7 @@ fn begin_write_vm_inner(
     }
     let mut vm = Vdbe::new(Arc::clone(prog));
     vm.rewind();
-    bind_machine_parameters(&mut vm, params, ctx.encoding());
+    bind_machine_parameters(&mut vm, params, ctx.encoding())?;
     vm.trace_sql(sql);
     ctx.stmt_tx.exec_depth += 1;
     Ok(vm)
@@ -3255,7 +3264,7 @@ pub(crate) fn run_nolock_pragma_program(
     let encoding = ctx.encoding();
     let mut vm = Vdbe::new(Arc::clone(prog));
     vm.rewind();
-    bind_machine_parameters(&mut vm, params, encoding);
+    bind_machine_parameters(&mut vm, params, encoding)?;
     vm.trace_sql(sql);
     let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let mut rows = Vec::new();
@@ -3287,7 +3296,9 @@ pub(crate) fn run_vacuum_program(
     let encoding = ctx.encoding();
     let mut vm = Vdbe::new(Arc::clone(prog));
     vm.rewind();
-    bind_machine_parameters(&mut vm, params, encoding);
+    if let Err(err) = bind_machine_parameters(&mut vm, params, encoding) {
+        return Err(VacuumFail::Clean(err));
+    }
     vm.trace_sql(sql);
     let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let r = loop {
@@ -3724,8 +3735,12 @@ pub(crate) fn run_shadow_query(
     let encoding = ctx.encoding();
     let mut vm = Vdbe::new(prog);
     vm.rewind();
+    let _ = sqliters_types::membudget::take_malloc_failed();
     for (index, value) in params.iter().enumerate() {
         vm.bind(index + 1, value);
+    }
+    if sqliters_types::membudget::take_malloc_failed() {
+        return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
     }
     let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
     let result = (|| {
@@ -3968,7 +3983,9 @@ pub(crate) fn step(
 ) -> (Result<Option<Vec<Value>>>, Option<usize>) {
     if start {
         vm.rewind();
-        bind_machine_parameters(vm, params, inner.effective_encoding());
+        if let Err(err) = bind_machine_parameters(vm, params, inner.effective_encoding()) {
+            return (Err(err), None);
+        }
         vm.trace_sql(sql);
         vm.expire_seq = inner.db_set.c_expire_seq();
     } else if vm.expire_seq != inner.db_set.c_expire_seq() {

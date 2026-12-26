@@ -4620,6 +4620,9 @@ impl Vdbe {
                 }
 
                 OP_ResultRow => {
+                    if sqliters_types::membudget::take_malloc_failed() {
+                        return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+                    }
                     self.cache_ctr = (self.cache_ctr.wrapping_add(2)) | 1;
                     self.result_row = (op.p1 as usize, op.p2 as usize);
                     #[cfg(sqliters_dtrace)]

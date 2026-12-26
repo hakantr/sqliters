@@ -2191,6 +2191,9 @@ impl Fts5Table {
                         }
                         index.write(col_arg, sz_col - 1, tok);
                     });
+                    if res.is_ok() && index.has_oom() {
+                        res = Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+                    }
                     if res.is_err() {
                         // fts5_storage.c:604, 967, 1164: if( rc!=SQLITE_OK ) p->bTokenizeError = 1
                         state.b_storage_tokenize_error = true;

@@ -92,6 +92,8 @@ struct IntegrityCk<'a> {
     named_lock_byte_page: Pgno,
     /// One page image per tree level, reused across pages.
     page_bufs: Vec<Vec<u8>>,
+    /// Page-reference bitmap (`IntegrityCk.aPgRef`, `btree.c:11264`).
+    _pg_ref_guard: sqliters_types::membudget::MemGuard,
     /// Image of the freelist trunk page being walked.
     list_buf: Vec<u8>,
     /// Cell and freeblock extents `(start << 16) | end` for the coverage check (`heap`).
@@ -771,10 +773,17 @@ impl BtShared {
         };
         let auto_vacuum = hdr_max_root > 0;
 
+        let (pg_ref, pg_ref_guard) = sqliters_types::membudget::alloc_zeroed(
+            (n_ck_page / 8) as usize + 1,
+            sqliters_types::membudget::Kind::Heap,
+        )
+        .map_err(|_| SqliteError::new(ErrorCode::NoMem, "out of memory"))?;
+
         let mut ck = IntegrityCk {
             bt: self,
             n_ck_page,
-            pg_ref: vec![0u8; (n_ck_page / 8) as usize + 1],
+            pg_ref,
+            _pg_ref_guard: pg_ref_guard,
             mx_err,
             oom: false,
             messages: Vec::new(),

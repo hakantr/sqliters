@@ -3056,7 +3056,11 @@ impl BtShared {
         if i64::from(size) > self.bc_max_record_size() {
             return Err(crate::corrupt_bkpt("table cell payload larger than the database"));
         }
-        let mut full = vec![0u8; size as usize];
+        let (mut full, _guard) = sqliters_types::membudget::alloc_zeroed(
+            size as usize,
+            sqliters_types::membudget::Kind::Heap,
+        )
+        .map_err(|_| SqliteError::new(ErrorCode::NoMem, "out of memory"))?;
         self.bc_payload(cur, 0, &mut full)?;
         f(&full).map(Some)
     }

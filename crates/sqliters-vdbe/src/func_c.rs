@@ -530,7 +530,10 @@ pub(crate) fn eval_text_register(
                 fmt, &[Value::RawText(bytes.to_vec())], limit_length.max(0) as usize,
             ) {
                 Ok(z) => z,
-                Err(_) => return Some(Err(too_big())),
+                Err(crate::printf::PrintfError::NoMem) => {
+                    return Some(Err(SqliteError::new(ErrorCode::NoMem, "out of memory")));
+                }
+                Err(crate::printf::PrintfError::TooBig) => return Some(Err(too_big())),
             };
             out.flags = MEM_STR;
         } else if name.eq_ignore_ascii_case("octet_length") {
@@ -601,7 +604,13 @@ pub(crate) fn quote_value(v: &Value, escape: bool, enc: TextEncoding, limit: usi
             str_vappendf(&mut str, if escape { b"%#Q" } else { b"%Q" }, std::slice::from_ref(v));
         }
     }
-    str.finish().map_err(|_| too_big())
+    str.finish().map_err(|e| {
+        if e == crate::printf::ACC_NOMEM {
+            SqliteError::new(ErrorCode::NoMem, "out of memory")
+        } else {
+            too_big()
+        }
+    })
 }
 
 /// `struct compareInfo` (func.c): how LIKE or GLOB compares.

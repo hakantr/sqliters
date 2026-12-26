@@ -2642,7 +2642,9 @@ impl<'a> Parse<'a> {
         match sqliters_vdbe::printf::sqlite3_vmprintf(fmt.as_bytes(), args, lim) {
             Ok(z) => Some(z),
             Err(e) => {
-                if e == sqliters_vdbe::printf::ACC_TOOBIG {
+                if e == sqliters_vdbe::printf::ACC_NOMEM {
+                    self.oom_fault();
+                } else if e == sqliters_vdbe::printf::ACC_TOOBIG {
                     self.rc = SQLITE_TOOBIG;
                     self.n_err += 1;
                 }

@@ -960,7 +960,11 @@ fn eval_scalar_function_plain(
                     Ok(s) => Value::Text(s),
                     Err(e) => Value::RawText(e.into_bytes()),
                 }),
-                Err(crate::printf::PrintfTooBig) => Err(SqliteError::new(
+                Err(crate::printf::PrintfError::NoMem) => Err(SqliteError::new(
+                    ErrorCode::NoMem,
+                    "out of memory",
+                )),
+                Err(crate::printf::PrintfError::TooBig) => Err(SqliteError::new(
                     ErrorCode::TooBig,
                     "string or blob too big",
                 )),
@@ -2714,7 +2718,11 @@ impl AggregateAccumulator {
                     Ok(Value::Null)
                 } else if self.concat_buf.acc_error != 0 {
                     // sqlite3_result_str(): accError TOOBIG is sqlite3_result_error_toobig(), NOMEM is nomem
-                    Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"))
+                    if self.concat_buf.acc_error == crate::printf::ACC_NOMEM {
+                        Err(SqliteError::new(ErrorCode::NoMem, "out of memory"))
+                    } else {
+                        Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"))
+                    }
                 } else {
                     Ok(Value::from_utf8_or_raw(self.concat_buf.value().to_vec()))
                 }

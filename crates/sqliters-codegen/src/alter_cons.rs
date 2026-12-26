@@ -290,6 +290,7 @@ pub fn sqlite_drop_constraint(argv: &[FuncArg], deferred_fk_pending: bool, limit
             limit,
         ) {
             Ok(out) => FuncOutcome::Text(String::from_utf8_lossy(&out).into_owned()),
+            Err(e) if e == sqliters_vdbe::printf::ACC_NOMEM => FuncOutcome::ErrorCode(7),
             Err(_) => FuncOutcome::Null,
         }
     }

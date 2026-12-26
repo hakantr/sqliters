@@ -433,6 +433,10 @@ pub(crate) struct Fts5Hash {
     detail: Detail,
     map: Fts5KeyMap,
     key_buf: Vec<u8>,
+    /// Coarse-grained (4 KiB step) budget guard for in-memory doclist bytes (`*pHash->pnByte`).
+    budget_guard: sqliters_types::membudget::MemGuard,
+    budget_bytes: usize,
+    oom: bool,
 }
 
 impl Fts5Hash {
@@ -441,6 +445,29 @@ impl Fts5Hash {
             detail,
             map: Fts5KeyMap::default(),
             key_buf: Vec::new(),
+            budget_guard: sqliters_types::membudget::MemGuard::none(),
+            budget_bytes: 0,
+            oom: false,
+        }
+    }
+
+    /// Charges `MemBudget` in coarse 4 KiB steps for the real pending bytes held in `self.map`
+    /// (`fts5_hash.c` `sqlite3Fts5HashWrite`), avoiding per-token atomic traffic on the hot path.
+    fn sync_budget(&mut self, total_pending: i64) {
+        if self.oom {
+            return;
+        }
+        let target = total_pending.max(0) as usize;
+        if target >= self.budget_bytes.saturating_add(4096) {
+            match sqliters_types::membudget::charge(target, sqliters_types::membudget::Kind::Heap) {
+                Ok(g) => {
+                    self.budget_guard = g;
+                    self.budget_bytes = target;
+                }
+                Err(_) => {
+                    self.oom = true;
+                }
+            }
         }
     }
 
@@ -573,6 +600,9 @@ impl Fts5Hash {
     fn clear(&mut self) {
         // (`sqlite3Fts5HashClear` frees every entry; the slot array is kept.)
         self.map = Fts5KeyMap::default();
+        self.budget_guard = sqliters_types::membudget::MemGuard::none();
+        self.budget_bytes = 0;
+        self.oom = false;
     }
 }
 
@@ -4667,6 +4697,11 @@ impl Fts5Index {
             // `p->rc = p->flushRc`: only the code is kept, no message is produced again
             return Err(rc_only(e.clone()));
         }
+        if self.hash.as_ref().is_some_and(|h| h.oom) {
+            let err = Self::nomem();
+            self.flush_rc = Some(err.clone());
+            return Err(err);
+        }
         if self.n_pending_data != 0 || self.n_contentless_delete != 0 {
             let mut hash = match self.hash.take() {
                 Some(h) => h,
@@ -5013,6 +5048,11 @@ impl Fts5Index {
         if self.hash.is_none() {
             self.hash = Some(Fts5Hash::new(self.config.detail));
         }
+        if self.hash.as_ref().is_some_and(|h| h.oom) {
+            let err = Self::nomem();
+            self.flush_rc = Some(err.clone());
+            return Err(err);
+        }
         // Flush the hash table to disk if required
         let c1 = i_rowid < self.i_write_rowid;
         let c2 = i_rowid == self.i_write_rowid && !self.b_delete;
@@ -5061,6 +5101,14 @@ impl Fts5Index {
         }
         // (`*pHash->pnByte` is a C int)
         self.n_pending_data = i64::from((self.n_pending_data + n) as i32);
+        if let Some(hash) = self.hash.as_mut() {
+            hash.sync_budget(self.n_pending_data);
+        }
+    }
+
+    /// Returns `true` when an in-memory `Fts5Hash` allocation hit OOM during `write()`.
+    pub(crate) fn has_oom(&self) -> bool {
+        self.hash.as_ref().is_some_and(|h| h.oom)
     }
 
     /// `sqlite3Fts5IndexSync`.

@@ -71,10 +71,12 @@ pub fn sqlite3_nested_parse(p: &mut Parse, z_format: &str, args: &[sqliters_type
     }
     let Some(z_sql_bytes) = p.vmprintf(z_format, args) else {
         // build.c:317-323: "This can result either from an OOM or because the formatted string exceeds
-        // SQLITE_LIMIT_LENGTH. In the latter case, we need to set an error"; the TOOBIG StrAccum already
-        // called sqlite3ErrorToParser() (printf.c:140) which set `rc` and `nErr`.
-        p.rc = SQLITE_TOOBIG;
-        p.n_err += 1;
+        // SQLITE_LIMIT_LENGTH. In the latter case, we need to set an error"; `p.vmprintf()` already
+        // set `SQLITE_NOMEM` via `oom_fault()` on OOM and `SQLITE_TOOBIG` on TOOBIG.
+        if p.rc != SQLITE_NOMEM {
+            p.rc = SQLITE_TOOBIG;
+            p.n_err += 1;
+        }
         return;
     };
     let (z_sql, z_sql_raw) = match String::from_utf8(z_sql_bytes) {

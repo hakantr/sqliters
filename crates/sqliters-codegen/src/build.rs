@@ -819,7 +819,9 @@ pub fn sqlite3_unique_constraint(p: &mut Parse, on_error: i32, idx: IndexId) {
     let p4 = match err.finish() {
         Ok(z) => P4::Dynamic(z),
         Err(e) => {
-            if e == ACC_TOOBIG {
+            if e == sqliters_vdbe::printf::ACC_NOMEM {
+                p.oom_fault();
+            } else if e == ACC_TOOBIG {
                 sqlite3_error_to_parser_toobig(p);
             }
             P4::NotUsed

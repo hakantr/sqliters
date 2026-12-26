@@ -1638,7 +1638,20 @@ impl BtShared {
                                 cur.info.n_size = 0;
                                 return Err(corrupt());
                             }
-                            let mut cell_key = vec![0u8; n_cell as usize];
+                            let (mut cell_key, _cell_key_guard) =
+                                match sqliters_types::membudget::alloc_zeroed(
+                                    n_cell as usize,
+                                    sqliters_types::membudget::Kind::Heap,
+                                ) {
+                                    Ok(pair) => pair,
+                                    Err(_) => {
+                                        cur.info.n_size = 0;
+                                        return Err(SqliteError::new(
+                                            sqliters_types::ErrorCode::NoMem,
+                                            "out of memory",
+                                        ));
+                                    }
+                                };
                             cur.ix = idx as u16;
                             let rc = self.bc_access_payload(cur, 0, &mut cell_key);
                             cur.cur_flags &= !BTCF_VALID_OVFL;
@@ -1885,7 +1898,11 @@ impl BtShared {
         } else {
             let n = self.bc_payload_size(cur)?;
             cur.n_key = i64::from(n);
-            let mut k = vec![0u8; n as usize];
+            let (mut k, _k_guard) = sqliters_types::membudget::alloc_zeroed(
+                n as usize,
+                sqliters_types::membudget::Kind::Heap,
+            )
+            .map_err(|_| SqliteError::new(sqliters_types::ErrorCode::NoMem, "out of memory"))?;
             self.bc_access_payload(cur, 0, &mut k)?;
             cur.p_key = Some(k);
         }
@@ -2138,7 +2155,11 @@ impl BtShared {
         } else {
             let n = self.bc_payload_size(cur)?;
             cur.n_key = i64::from(n);
-            let mut k = vec![0u8; n as usize];
+            let (mut k, _k_guard) = sqliters_types::membudget::alloc_zeroed(
+                n as usize,
+                sqliters_types::membudget::Kind::Heap,
+            )
+            .map_err(|_| SqliteError::new(sqliters_types::ErrorCode::NoMem, "out of memory"))?;
             self.bc_access_payload(cur, 0, &mut k)?;
             cur.p_key = Some(k);
         }
