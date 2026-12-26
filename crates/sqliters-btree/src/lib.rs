@@ -120,6 +120,7 @@ impl BtShared {
             for pgno in self.pager().backup_tail_pages(src_ps, n_src_pages) {
                 tail_pages.push((pgno, from.pager_mut().read_page_unchecked(pgno)?.to_vec()));
             }
+            self.init_pages.clear();
             self.pager_mut().backup_finalize(n_src_pages, &src_hdr, src_av, &tail_pages)
         })();
         if b_close_trans {
