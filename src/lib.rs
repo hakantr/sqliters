@@ -54,9 +54,9 @@ pub use sqliters_core::TestBlobHandle;
 pub use sqliters_core::{
     ThreadingMode,
     AuthorizerAction, AuthorizerCallback, AuthorizerResult, AutoVacuumPagesCallback, Backup, BackupStepResult, Blob,
-    CloseError, CollationCallback, CollationRegistry, ColumnSchema, CommitHookCallback, Connection,
+    CloseError, CollationCallback, CollationDestroy, CollationRegistry, ColumnSchema, CommitHookCallback, Connection,
     ConnectionOpenOptions, DbStatModule, DeclaredVTabSchema, ExecutionContext,
-    FallibleCollationCallback, ForeignKeySchema, Fts5AuxRegistry, Fts5Module, Fts5VocabModule,
+    ForeignKeySchema, Fts5AuxRegistry, Fts5Module, Fts5VocabModule,
     FunctionRegistry, IndexSchema, InterruptHandle, JsonEachModule,
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, MutationContext, MutationOrigin,
     MutationPipeline, MutationRow, PragmaVTabModule, PrepareMode, ProgressCallback,

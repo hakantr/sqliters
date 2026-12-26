@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use sqliters::types::extended;
 use sqliters::{
     AuthorizerAction, AuthorizerResult, Connection, ErrorCode, FunctionFlags, Result,
-    RowMutationOp, RuntimeValue, SqliteError, StepResult, Value, WindowAggregateInstance,
+    RowMutationOp, RuntimeValue, StepResult, Value, WindowAggregateInstance,
 };
 
 fn query_vals(conn: &Connection, sql: &str) -> Vec<Vec<Value>> {
@@ -449,72 +449,50 @@ fn test_group21_persistent_schema_reload_and_late_collation_rebinding() {
 }
 
 #[test]
-fn test_group21_fallible_and_panicking_collation_error_propagation_and_rollback() {
+fn test_group21_panicking_collation_isolation_and_destroy_lifecycle() {
+    use sqliters::CollationDestroy;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
     let conn = Connection::open_in_memory().unwrap();
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&destroyed);
 
-    conn.create_fallible_collation("FAIL_ON_BAD", |a, b| {
-        if a == "BOOM" || b == "BOOM" {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                "custom collation rejected BOOM",
-            ));
-        }
-        Ok(a.cmp(b))
-    })
-    .unwrap();
-
-    conn.create_collation("PANIC_ON_BAD", |a, b| {
-        if a == "PANIC" || b == "PANIC" {
-            panic!("collation callback exploded");
-        }
-        a.cmp(b)
-    })
+    conn.create_collation_v2(
+        "PANIC_ON_BAD",
+        |a, b| {
+            if a == "PANIC" || b == "PANIC" {
+                panic!("collation callback exploded");
+            }
+            a.cmp(b)
+        },
+        Some(CollationDestroy::new(move || {
+            seen.fetch_add(1, AtomicOrdering::SeqCst);
+        })),
+    )
     .unwrap();
 
     conn.execute(
-        "CREATE TABLE t_coll(id INTEGER PRIMARY KEY, c TEXT COLLATE FAIL_ON_BAD);
+        "CREATE TABLE t_coll(id INTEGER PRIMARY KEY, c TEXT COLLATE PANIC_ON_BAD);
          CREATE INDEX idx_t_coll ON t_coll(c);
          INSERT INTO t_coll VALUES (1, 'alpha'), (2, 'beta');",
     )
     .unwrap();
 
-    // Multi-row insert inside a transaction where the 2nd row triggers a fallible collation error:
-    // statement must abort and rollback the 1st row!
-    conn.execute("BEGIN;").unwrap();
-    let err = conn
-        .execute("INSERT INTO t_coll VALUES (3, 'gamma'), (4, 'BOOM');")
-        .unwrap_err();
-    assert!(
-        err.message.contains("custom collation rejected BOOM"),
-        "unexpected error: {err}"
+    // Panicking collation in `ORDER BY` is isolated by `catch_unwind` (never unwinds across VDBE;
+    // C's xCmp cannot return an error, so isolated comparisons yield Equal/0).
+    let rows = query_vals(
+        &conn,
+        "SELECT x FROM (SELECT 'ok' AS x UNION ALL SELECT 'PANIC' AS x) ORDER BY x COLLATE PANIC_ON_BAD;",
     );
-    // Statement savepoint rolled back row 3 while transaction stays open with rows 1 and 2
-    let rows = query_vals(&conn, "SELECT id, c FROM t_coll ORDER BY id;");
-    assert_eq!(
-        rows,
-        vec![
-            vec![Value::Integer(1), Value::Text("alpha".into())],
-            vec![Value::Integer(2), Value::Text("beta".into())],
-        ]
-    );
-    conn.execute("COMMIT;").unwrap();
+    assert_eq!(rows.len(), 2);
 
-    // Panicking collation in `ORDER BY` is caught by `catch_unwind` and converted to `Err`
-    let panic_err = conn
-        .query(
-            "SELECT x FROM (SELECT 'ok' AS x UNION ALL SELECT 'PANIC' AS x) ORDER BY x COLLATE PANIC_ON_BAD;",
-            &[],
-        )
-        .unwrap_err();
-    assert_eq!(panic_err.code, ErrorCode::Error);
-    assert!(
-        panic_err.message.contains("collation callback exploded"),
-        "unexpected panic error: {panic_err}"
-    );
-
-    // Connection remains completely usable after collation panic
+    // Connection remains completely usable after a collation panic, and replacing fires `xDel`.
     let check = query_vals(&conn, "SELECT COUNT(*) FROM t_coll;");
     assert_eq!(check, vec![vec![Value::Integer(2)]]);
+    assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 0);
+    conn.create_collation("PANIC_ON_BAD", str::cmp).unwrap();
+    assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
 }
 
 // ============================================================================

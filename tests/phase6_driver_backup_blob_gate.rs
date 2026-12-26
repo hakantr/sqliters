@@ -21,7 +21,6 @@
 //!    subtype preservation/stripping across scalar UDFs and window functions.
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -832,8 +831,8 @@ fn phase6_gate_4_c_sqlite_3541_differential_backup_blob_vacuum_and_subtypes() {
     let vac_path = sandbox.path().join("vac_custom.db");
     let vac_conn = Connection::open(&vac_path).expect("open vac_custom.db");
     vac_conn
-        .create_fallible_collation("LEN_ALPHA", |a, b| -> Result<Ordering> {
-            Ok(a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        .create_collation("LEN_ALPHA", |a, b| {
+            a.len().cmp(&b.len()).then_with(|| a.cmp(b))
         })
         .expect("register LEN_ALPHA collation");
     vac_conn

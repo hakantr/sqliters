@@ -24,15 +24,18 @@ pub fn note_like_builtin_flags(arity: usize, flags: u32) {
 pub const SQLITE_ERROR_MISSING_COLLSEQ: i32 = SQLITE_ERROR | (1 << 8);
 
 fn intern_coll(p: &mut Parse, name: &str) -> Arc<CollSeq> {
-    if let Some(c) = p.a_coll.iter().find(|c| c.name == name) {
-        return c.clone();
-    }
     let enc = if name.eq_ignore_ascii_case("NOCASE") || name.eq_ignore_ascii_case("RTRIM") { 1 } else { p.db.enc };
     // (the built-in comparison unless the application replaced it: its sqlite3_create_collation
     // is for UTF-8, so it is the CollSeq of a UTF-8 lookup - BINARY of a UTF-16 database stays
     // binCollFunc, NOCASE and RTRIM exist in UTF-8 only and synthCollSeq() takes that one)
     let builtin = BUILTIN_COLLATIONS.iter().any(|n| n.eq_ignore_ascii_case(name));
     let app_cmp = !builtin || (enc == 1 && p.db.host.find_collation(name).is_some());
+    // SchemaCache preserves `p.a_coll` across statements, while C's `sqlite3FindCollSeq` reads
+    // `db->aCollSeq` live (main.c:createCollation updates `xCmp` in place). Reuse an interned
+    // entry only when both its encoding and live application-comparator flag still match.
+    if let Some(c) = p.a_coll.iter().find(|c| c.name == name && c.enc == enc && c.app_cmp == app_cmp) {
+        return c.clone();
+    }
     let c = Arc::new(CollSeq { name: name.to_owned(), enc, app_cmp });
     p.a_coll.push(c.clone());
     c
