@@ -261,6 +261,9 @@ module-comments = ["sqliters-codegen/module-comments", "sqliters-types/module-co
 multithreaded-checks = ["sqliters-types/multithreaded-checks"]
 # SQLITE_ENABLE_ORDEREDSETFUNC (test_config.c compat alias for ordered-set-aggregates, off by default)
 orderedsetfunc = ["ordered-set-aggregates", "sqliters-codegen/orderedsetfunc", "sqliters-types/orderedsetfunc"]
+# SQLITE_ENABLE_MEMSYS3 / SQLITE_ENABLE_MEMSYS5 (R+ MemBudget heap ceiling, off by default)
+memsys3 = ["sqliters-types/memsys3"]
+memsys5 = ["sqliters-types/memsys5"]
 # ext/misc and ext/recover ports (docs/OZELLIKLER.md section 2.2). In C they are not part of the
 # library: the shell (shell.c.in INCLUDEs) and the testfixture register them.
 ext-decimal = []

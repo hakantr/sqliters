@@ -260,6 +260,9 @@ module-comments = []
 multithreaded-checks = []
 # SQLITE_ENABLE_ORDEREDSETFUNC (test_config.c compat alias for ordered-set-aggregates, off by default)
 orderedsetfunc = ["ordered-set-aggregates"]
+# SQLITE_ENABLE_MEMSYS3 / SQLITE_ENABLE_MEMSYS5 (R+ MemBudget heap ceiling, off by default)
+memsys3 = []
+memsys5 = []
 
 [lints]
 workspace = true
