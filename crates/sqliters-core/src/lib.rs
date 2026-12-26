@@ -150,8 +150,8 @@ pub fn global_covering_index_scan() -> bool {
 pub use busy::SQLITE_DEFAULT_WAL_AUTOCHECKPOINT;
 pub use exec_ctx::QueryOutput;
 pub use execution_context::{
-    CollationCallback, CollationRegistry, CommitCoordinatorHooks, CommitHookCallback,
-    ExecutionContext, FallibleCollationCallback, FunctionRegistry, MutationContext, MutationOrigin,
+    CollationCallback, CollationDestroy, CollationRegistry, CommitCoordinatorHooks, CommitHookCallback,
+    ExecutionContext, FunctionRegistry, MutationContext, MutationOrigin,
     MutationPipeline, MutationRow, ProgressCallback, ProgressTracker, RollbackHookCallback,
     ScalarFunctionCallback, ScalarFunctionDef, TraceHookCallback, TraceStmtText, TraceV2Callback, TraceV2Event,
     UpdateHookCallback, TRACE_CLOSE, TRACE_PROFILE, TRACE_ROW, TRACE_STMT,
@@ -794,7 +794,7 @@ impl ConnectionInner {
             LentHook::Collation { name, cmp, destroy } => {
                 self.prepare_collation_change(&name)?;
                 let plain = Arc::clone(&cmp);
-                self.collations.register_fallible_collation_v2(&name, move |a, b| plain(None, a, b), destroy);
+                self.collations.register_comparator_v2(&name, move |a, b| plain(None, a, b), destroy);
                 self.collations.attach_scoped(&name, cmp);
                 self.db_set.rebind_all_collations(&self.collations);
                 self.schema_generation += 1;
@@ -8339,17 +8339,20 @@ impl Connection {
         self.register_collation(name, cmp)
     }
 
-    /// Registers or replaces a fallible connection-local collation sequence (`Result<Ordering>`).
-    pub fn register_fallible_collation(
+    /// `sqlite3_create_collation_v2(db, name, SQLITE_UTF8, .., xCompare, xDel)`: registers a
+    /// connection-local collating function (`-> Ordering`, panic-isolated) with the `xDel` C
+    /// calls when it is replaced or deleted, or when the connection closes.
+    pub fn register_collation_v2(
         &self,
         name: &str,
-        cmp: impl Fn(&str, &str) -> Result<std::cmp::Ordering> + Send + Sync + 'static,
+        cmp: impl Fn(&str, &str) -> std::cmp::Ordering + Send + Sync + 'static,
+        destroy: Option<Arc<execution_context::CollationDestroy>>,
     ) -> Result<()> {
         let mut session = self.shared.enter()?;
         let inner = session.inner_mut();
         inner.ensure_usable()?;
         inner.prepare_collation_change(name)?;
-        inner.collations.register_fallible_collation(name, cmp);
+        inner.collations.register_collation_v2(name, cmp, destroy);
         inner.db_set.rebind_all_collations(&inner.collations);
         inner.schema_generation += 1;
         inner.v1_expire_generation += 1;
@@ -8357,6 +8360,16 @@ impl Connection {
         drop(session);
         destroys.iter().for_each(|d| d.fire());
         Ok(())
+    }
+
+    /// Idiomatic alias for [`Connection::register_collation_v2`].
+    pub fn create_collation_v2(
+        &self,
+        name: &str,
+        cmp: impl Fn(&str, &str) -> std::cmp::Ordering + Send + Sync + 'static,
+        destroy: Option<Arc<execution_context::CollationDestroy>>,
+    ) -> Result<()> {
+        self.register_collation_v2(name, cmp, destroy)
     }
 
     /// `sqlite3_create_collation(db, zName, eTextRep, ..)` with the numeric `eTextRep` of the C
@@ -8400,30 +8413,7 @@ impl Connection {
         Ok(())
     }
 
-    /// `sqlite3_create_collation_v2(db, name, SQLITE_UTF8, .., xCompare, xDel)`: a fallible
-    /// collating function with the `xDel` C calls when it is replaced or deleted, or when the
-    /// connection closes.
-    pub fn register_fallible_collation_v2(
-        &self,
-        name: &str,
-        cmp: impl Fn(&str, &str) -> Result<std::cmp::Ordering> + Send + Sync + 'static,
-        destroy: Option<Arc<execution_context::CollationDestroy>>,
-    ) -> Result<()> {
-        let mut session = self.shared.enter()?;
-        let inner = session.inner_mut();
-        inner.ensure_usable()?;
-        inner.prepare_collation_change(name)?;
-        inner.collations.register_fallible_collation_v2(name, cmp, destroy);
-        inner.db_set.rebind_all_collations(&inner.collations);
-        inner.schema_generation += 1;
-        inner.v1_expire_generation += 1;
-        let destroys = inner.collations.take_pending_destroy();
-        drop(session);
-        destroys.iter().for_each(|d| d.fire());
-        Ok(())
-    }
-
-    /// [`Self::register_fallible_collation_v2`] for a collating function that may run SQL on the
+    /// [`Self::register_collation_v2`] for a collating function that may run SQL on the
     /// connection that is comparing (C allows it: `xCmp` runs under the recursive `db->mutex`).
     /// Where no connection can be lent the callback gets `None`.
     pub fn register_scoped_collation_v2(
@@ -8437,7 +8427,7 @@ impl Connection {
         inner.ensure_usable()?;
         inner.prepare_collation_change(name)?;
         let plain = Arc::clone(&cmp);
-        inner.collations.register_fallible_collation_v2(name, move |a, b| plain(None, a, b), destroy);
+        inner.collations.register_comparator_v2(name, move |a, b| plain(None, a, b), destroy);
         inner.collations.attach_scoped(name, cmp);
         inner.db_set.rebind_all_collations(&inner.collations);
         inner.schema_generation += 1;
@@ -8446,15 +8436,6 @@ impl Connection {
         drop(session);
         destroys.iter().for_each(|d| d.fire());
         Ok(())
-    }
-
-    /// Idiomatic alias for [`Connection::register_fallible_collation`].
-    pub fn create_fallible_collation(
-        &self,
-        name: &str,
-        cmp: impl Fn(&str, &str) -> Result<std::cmp::Ordering> + Send + Sync + 'static,
-    ) -> Result<()> {
-        self.register_fallible_collation(name, cmp)
     }
 
     /// Removes a connection-local collation sequence (`sqlite3_create_collation_v2` with `xCompare == NULL`).

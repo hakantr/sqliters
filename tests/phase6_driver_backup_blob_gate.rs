@@ -21,7 +21,6 @@
 //!    subtype preservation/stripping across scalar UDFs and window functions.
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -241,7 +240,7 @@ fn phase6_gate_1_capability_and_manifest_audit() {
             "Phase 6 capability `{phase6_cap}` must be enabled in GATE-6"
         );
     }
-    for phase7_cap in ["vtab", "fts5", "rtree", "json1"] {
+    for phase7_cap in ["vtab", "fts5", "rtree", "json1", "load_ext"] {
         assert_eq!(
             cap_map.get(phase7_cap),
             Some(&true),
@@ -250,7 +249,6 @@ fn phase6_gate_1_capability_and_manifest_audit() {
     }
     for pending_cap in [
         "stat4",
-        "load_ext",
         "lock_proxy_pragmas",
         "prefer_proxy_locking",
         "memorymanage",
@@ -832,8 +830,8 @@ fn phase6_gate_4_c_sqlite_3541_differential_backup_blob_vacuum_and_subtypes() {
     let vac_path = sandbox.path().join("vac_custom.db");
     let vac_conn = Connection::open(&vac_path).expect("open vac_custom.db");
     vac_conn
-        .create_fallible_collation("LEN_ALPHA", |a, b| -> Result<Ordering> {
-            Ok(a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        .create_collation("LEN_ALPHA", |a, b| {
+            a.len().cmp(&b.len()).then_with(|| a.cmp(b))
         })
         .expect("register LEN_ALPHA collation");
     vac_conn

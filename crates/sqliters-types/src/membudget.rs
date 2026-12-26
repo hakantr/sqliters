@@ -45,6 +45,19 @@ static MAX: [AtomicI64; N_STATUS] = [const { AtomicI64::new(0) }; N_STATUS];
 /// `mem0.alarmThreshold` and `mem0.hardLimit`.
 static SOFT_LIMIT: AtomicI64 = AtomicI64::new(0);
 static HARD_LIMIT: AtomicI64 = AtomicI64::new(0);
+/// Active heap ceiling from `SQLITE_CONFIG_HEAP` + `memsys5Init()` (`nBlock * szAtom`,
+/// `mem5.c:495`). Zero means no fixed-heap cap is active (system allocator). Counts only real
+/// budgeted buffers (no phantom bytes).
+static HEAP_LIMIT: AtomicI64 = AtomicI64::new(0);
+
+struct HeapConfig {
+    /// `sqlite3GlobalConfig.nHeap`
+    n_heap: i64,
+    /// `sqlite3GlobalConfig.mnReq` (clamped 1..=4096 when `n_heap > 0`, `main.c:607-611`)
+    mn_req: i64,
+}
+
+static HEAP_CFG: Mutex<HeapConfig> = Mutex::new(HeapConfig { n_heap: 0, mn_req: 0 });
 /// `sqlite3GlobalConfig.bMemstat` (`SQLITE_CONFIG_MEMSTATUS`): when off, no counter changes
 /// and no limit applies (`sqlite3Malloc()` calls `xMalloc()` directly).
 static MEMSTATUS: AtomicBool = AtomicBool::new(true);
@@ -200,6 +213,47 @@ pub fn hard_heap_limit64(n: i64) -> i64 {
     prior
 }
 
+/// `sqlite3_config(SQLITE_CONFIG_HEAP, pBuf, nByte, mnReq)` (`main.c:597-625`):
+/// `n_byte <= 0` clears the heap configuration; otherwise `mn_req` is clamped to `1..=4096`.
+pub fn config_heap(n_byte: i64, mn_req: i64) {
+    let mut cfg = HEAP_CFG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if n_byte <= 0 {
+        cfg.n_heap = 0;
+        cfg.mn_req = 0;
+        HEAP_LIMIT.store(0, Ordering::Relaxed);
+    } else {
+        let mn = mn_req.clamp(1, 1 << 12);
+        cfg.n_heap = n_byte;
+        cfg.mn_req = mn;
+    }
+}
+
+/// `memsys5Init()` (`mem5.c:480-505`), called by `sqlite3_initialize()`: validates the
+/// configured heap size against the power-of-two atom size (`szAtom = max(mnReq, sizeof(Mem5Link))`
+/// rounded up, `nBlock = nHeap / (szAtom + 1)`), returning `Err(NoMem)` if `nBlock == 0` and
+/// otherwise binding the R+ memory budget ceiling to `nBlock * szAtom`.
+pub fn init_heap() -> Result<(), NoMem> {
+    let (n_heap, mn_req) = {
+        let cfg = HEAP_CFG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (cfg.n_heap, cfg.mn_req)
+    };
+    if n_heap <= 0 {
+        HEAP_LIMIT.store(0, Ordering::Relaxed);
+        return Ok(());
+    }
+    // mem5.c:488-496: sizeof(Mem5Link) == 2 * sizeof(int*) (16 on 64-bit, 8 on 32-bit).
+    let min_atom = (2 * std::mem::size_of::<usize>()) as u64;
+    let sz_atom = (mn_req as u64).max(min_atom).next_power_of_two();
+    let n_block = (n_heap as u64) / (sz_atom + 1);
+    if n_block == 0 {
+        HEAP_LIMIT.store(0, Ordering::Relaxed);
+        return Err(NoMem);
+    }
+    let usable = n_block.saturating_mul(sz_atom).min(i64::MAX as u64) as i64;
+    HEAP_LIMIT.store(usable, Ordering::Relaxed);
+    Ok(())
+}
+
 /// `sqlite3HeapNearlyFull()`: `mem0.nearlyFull`.
 pub fn heap_nearly_full() -> bool {
     NEARLY_FULL.load(Ordering::Relaxed)
@@ -322,6 +376,7 @@ pub fn reset_config() {
     SOFT_LIMIT.store(0, Ordering::Relaxed);
     NEARLY_FULL.store(false, Ordering::Relaxed);
     MEMSTATUS.store(true, Ordering::Relaxed);
+    config_heap(0, 0);
     config_pagecache(0, 0);
 }
 
@@ -464,6 +519,10 @@ pub fn charge(n: usize, kind: Kind) -> Result<MemGuard, NoMem> {
         } else {
             NEARLY_FULL.store(false, Ordering::Relaxed);
         }
+    }
+    let heap_lim = HEAP_LIMIT.load(Ordering::Relaxed);
+    if heap_lim > 0 && memory_used() >= heap_lim - n as i64 {
+        return Err(NoMem);
     }
     // xMalloc() = faultsimMalloc(): the simulated failure
     if faultsim_step() {

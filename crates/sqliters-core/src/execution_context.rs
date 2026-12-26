@@ -802,9 +802,6 @@ impl FunctionRegistry {
 /// Thread-safe callback type for registered custom collations.
 pub type CollationCallback = Arc<dyn Fn(&str, &str) -> Ordering + Send + Sync>;
 
-/// Thread-safe callback type for fallible registered custom collations.
-pub type FallibleCollationCallback = Arc<dyn Fn(&str, &str) -> Result<Ordering> + Send + Sync>;
-
 #[derive(Clone)]
 struct CollationRegistration {
     collation: CustomCollation,
@@ -988,18 +985,31 @@ impl CollationRegistry {
         });
     }
 
-    /// Registers or replaces a fallible custom collation sequence (ASCII case-insensitive name),
-    /// isolating any panic inside `std::panic::catch_unwind`.
-    pub fn register_fallible_collation<F>(&mut self, name: impl Into<String>, callback: F)
-    where
-        F: Fn(&str, &str) -> Result<Ordering> + Send + Sync + 'static,
+    /// [`Self::register_collation`] with the `xDel` of `sqlite3_create_collation_v2()`.
+    pub fn register_collation_v2<F>(
+        &mut self,
+        name: impl Into<String>,
+        callback: F,
+        destroy: Option<Arc<CollationDestroy>>,
+    ) where
+        F: Fn(&str, &str) -> Ordering + Send + Sync + 'static,
     {
-        self.register_comparator(name.into(), callback);
+        let name_str = name.into();
+        let label = format!("collation {name_str}");
+        self.register_comparator(name_str.clone(), move |a, b| {
+            catch_infallible_callback_panic(&label, || callback(a, b))
+        });
+        self.set_destroy(&name_str, 0, destroy);
     }
 
-    /// [`Self::register_fallible_collation`] with the `xDel` of `sqlite3_create_collation_v2()`.
-    pub fn register_fallible_collation_v2<F>(&mut self, name: impl Into<String>, callback: F, destroy: Option<Arc<CollationDestroy>>)
-    where
+    /// Internal comparator registration with `xDel` for connection-scoped callbacks
+    /// (`register_scoped_collation_v2` / `LentHook::Collation`).
+    pub(crate) fn register_comparator_v2<F>(
+        &mut self,
+        name: impl Into<String>,
+        callback: F,
+        destroy: Option<Arc<CollationDestroy>>,
+    ) where
         F: Fn(&str, &str) -> Result<Ordering> + Send + Sync + 'static,
     {
         let name = name.into();

@@ -1812,3 +1812,47 @@ Baz: `6586afb0` (`main`). Hedef C referans trunk: `755bcffdef07c5d03386db0c5cbf2
   - `bash tools/c-ref/check-profiles.sh`: **4/4 PASS** (`bare`, `cli-ref`, `full`, `minimal`, C ile **0 fark**).
   - `phase2_multidb_gate` (**6/6 PASS**, canlı C `755bcffd` `SQLITE_SOURCE_ID` doğrulaması dahil), `phase3_view_upsert_dropcol_cte` (**3/3 PASS**, `phase3_gate_c_reference_and_manifest_audit` dahil), `sqliters-cli` (tüm testler **PASS**).
 - **Süreç / çalışma ağacı:** 0 sahipsiz süreç; yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli, push yapılmadı.
+
+
+---
+
+# Tur 44 (Koordinatör Tur 34 — `K-1`, `K-2`, `K-3`, `K-8.1` ve `cargo test --workspace` `0 failed`, 2026-12-26)
+
+Baz: `37d257e6` (`main`). Koordinatör Tur 34 yönergesindeki 4 görev (`K-1`, `K-2`, `K-3`, `K-8.1`) ile eşlik eden kapı/manifest hizalaması tamamlandı ve tüm çalışma alanı `cargo test --workspace --no-fail-fast` **1.779/1.779 PASS (`0 failed`)** sonucuna indirildi.
+
+## 1. Commit'ler (`yetenek`, baz `37d257e6`)
+
+1. **`00d3cd2f` — `K-1` (`Y-01` / `F1.8` / `C-23` — Hata dönen collation API'lerinin kaldırılması & 48 eski-motor testinin temizlenmesi):**
+   - `crates/sqliters-core/src/{execution_context.rs,lib.rs}`, `src/lib.rs`: C SQLite karşılığı olmayan `FallibleCollationCallback`, `CollationRegistry::register_fallible_collation(_v2)`, `Connection::register_fallible_collation(_v2)` ve `Connection::create_fallible_collation` kaldırıldı. C-uyumlu `register_collation_v2` / `create_collation_v2` (`-> Ordering`, `catch_unwind` panik yalıtımlı + `CollationDestroy` `xDel`) eklendi ve `CollationDestroy` dışa aktarıldı; `LentHook::Collation` ve `register_scoped_collation_v2` iç `register_comparator_v2` üzerinden çalışır.
+   - `crates/sqliters-codegen/src/callback.rs:26-41`: `intern_coll()` içinde `SchemaCache.a_coll` bayatlaması giderildi (canlı `enc` ve `app_cmp` eşleşmeden eski önbellek girdisi yeniden kullanılmaz; C `sqlite3FindCollSeq` / `main.c:createCollation` eşliği).
+   - `tests/{phase2_ast_runtime_subtype.rs,phase6_driver_callbacks_and_hooks.rs,phase6_driver_backup_blob_gate.rs}`: yerleşik `BINARY`/`NOCASE`/`RTRIM` değiştirme, UTF-16 (`main.c:3613-3620` yalnızca UTF-8 yuvası), panik yalıtımı ve `xDel` kontrolleri C-uyumlu `register_collation`/`create_collation_v2` ile korunarak yalnızca eski-motor sentetik hata-dönen-`xCmp` beklentileri temizlendi (`phase2_ast_runtime_subtype` **344/344**, `phase6_driver_callbacks_and_hooks` **13/13**, `phase6_driver_backup_blob_gate` **4/4**).
+
+2. **`2f47de47` — `K-2` (`F4.12` — `memsys3`/`memsys5` Cargo feature'ları, R+ `MemBudget` `config_heap`, `mem5.test` 4/4, `mutex1/2.test` 0/0):**
+   - `Cargo.toml`, `crates/sqliters-{types,core,tcltest}/Cargo.toml`, `crates/sqliters-types/src/compile_options.rs`: varsayılan kapalı `memsys3` ve `memsys5` feature'ları ve `ENABLE_MEMSYS3` / `ENABLE_MEMSYS5` eklendi (`python3 tools/c-ref/feature_inventory.py`: **ENABLE 59/65 mapped**, `check-profiles.sh` 4/4 0 fark).
+   - `crates/sqliters-types/src/membudget.rs`: `#![forbid(unsafe_code)]` altında ham havuz ve hayalet bayt olmadan `config_heap(n_byte, mn_req)` (`main.c:597-625`, `mnReq` `1..=4096`) ve `init_heap()` (`mem5.c:480-505`, `szAtom = max(mnReq, sizeof(Mem5Link))` sonraki 2'nin kuvveti, `nBlock = nHeap / (szAtom + 1)` → `nBlock == 0` ise `SQLITE_NOMEM`, aksi halde R+ `MemBudget` üst sınırı `nBlock * szAtom`) eklendi.
+   - `crates/sqliters-tcltest/src/harness.rs`: `sqlite3_config_heap`, `sqlite3_initialize` içinde `init_heap()`, `("mem5", true)` ve `c-alt-katman` sapması için `("mutex", false)` bağlandı.
+   - Doğrulama: `mem5` **4/4 PASS (= C)**, `mutex1` **0/0 SKIP**, `mutex2` **0/0 SKIP**, `memsubsys1` **23/23**, `memsubsys2` **25/25**, `thread1` **23/23**, `thread2` **17/17 PASS**.
+
+3. **`797785aa` — `K-3` (`F4.12` — Süreç-içi `auto_extension` / `load_ext` ve `loadext2.test` 22/22):**
+   - `crates/sqliters-tcltest/src/harness.rs:841`: `("load_ext", true)` açıldı (süreç-içi `auto_extension` ve yerleşik eklenti yükleme; dış C `.so`/`dlopen` `#![forbid(unsafe_code)]` gereği kapsam dışı).
+   - Doğrulama: `loadext2` **22/22 PASS (= C)**, `loadext` **0/0 SKIP (= C)**, `shellB` **5/5 PASS**, `dbdata` **23/23 PASS**, `tclsqlite` **131/131 PASS** (0 gerileme).
+
+4. **`a9999a7d` — `K-8.1` (`U-B01` — FTS5 `contentless_unindexed=1` `RENAME`/`DROP` veri kaybı düzeltmesi):**
+   - `crates/sqliters-ext/src/fts5.rs:3481,3507`: `Fts5Table::rename()` ve `destroy()` ham `contentless_unindexed` yerine `self.cfg.has_content_table()` (`content_mode == Normal || unindexed_content`) kontrolüne alındı; kullanılmayan `Fts5Config.contentless_unindexed` alanı kaldırıldı.
+   - `crates/sqliters-core/src/fts5_c_compat_tests.rs`: `u_b01_contentless_unindexed_without_unindexed_col_rename_and_drop` eklendi (UNINDEXED sütunsuz `RENAME`/`DROP` sırasında kullanıcının `<vtab>_content` tablolarının korunduğu ve UNINDEXED sütun varken `%_content` yaşam döngüsünün sürdüğü doğrulandı).
+   - Doğrulama: `u_b01_...` **PASS**, `fts5alter` **18/18 (= C)**, `fts5contentless` **120/120**, `fts5contentless3` **28/28**, `fts5contentless4` **1.132/1.132**, `fts5contentless5` **19/19 PASS**.
+
+5. **`ab54cc5e` — Kapı testleri, manifest ve C `755bcff` FTS5 `IN(...)` beklentilerinin eşitlenmesi:**
+   - `tests/{phase1_tcl_handle_lifecycle.rs,phase6_driver_backup_blob_gate.rs,phase7_vtab_json_fts5_rtree_gate.rs}`: `K-3` sonrası `load_ext == true` beklentisi güncellendi.
+   - `tests/sqlite_test_manifest.json`: `tools/generate_sqlite_test_wrappers.py` ile `755bcffd` güncellemesindeki 5 C `.test` dosya özeti yenilendi (`--check` exit 0).
+   - `crates/sqliters-core/src/c_align_h7b_tests.rs`: `vtab_in_list_scans_run_once_per_value` ve `fts5_in_list_on_the_table_column_is_a_match_per_value` canlı C `755bcffd` (`fts5_main.c:689` `IN(...)` reddi) çıktısına hizalandı.
+
+## 2. Kapı ve Tam Doğrulama Sonuçları
+
+- **`PATH=/home/hakan/github/sqliters/target/sqlite-ref/cbin:$PATH cargo test --workspace --no-fail-fast -j 8`:** **`exit 0` — `passed=1779, failed=0, ignored=323`!**
+- **`cargo clippy -j 4 --workspace --all-targets`:** **`exit 0` (`0` hata; değiştirilen tüm dosyalarda `0` uyarı)**.
+- **`cargo clippy -j 4 --workspace --all-features`:** **`exit 0` (`0` hata; değiştirilen tüm dosyalarda `0` uyarı)**.
+- **`python3 tools/c-ref/safety_audit.py`:** **PASS** (`12` manifest, `0` harici crate, `0` sys-dışı `unsafe`, `76/76` `// SAFETY:`).
+- **`bash tools/c-ref/check-profiles.sh`:** **4/4 PASS** (`bare`, `cli-ref`, `full`, `minimal`, C ile **0 fark**).
+- **`python3 tools/c-ref/feature_inventory.py`:** **ENABLE 59/65 mapped, OMIT 61/68 mapped**.
+- **Süreç / çalışma ağacı:** `ps` ile sahipsiz süreç **0**; yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli; `git push` yapılmadı.

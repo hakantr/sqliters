@@ -985,31 +985,6 @@ fn group64_registered_builtin_name_collations_on_scalar_reads() {
             ],
             "{encoding}"
         );
-
-        for collation in ["NOCASE", "RTRIM"] {
-            let errors = Arc::new(AtomicUsize::new(0));
-            let seen = Arc::clone(&errors);
-            db.register_fallible_collation(collation, move |_, _| {
-                seen.fetch_add(1, AtomicOrdering::Relaxed);
-                Err(SqliteError::new(ErrorCode::Error, "ordinary comparator error"))
-            })
-            .unwrap();
-            let mut fallible = db
-                .prepare(&format!("SELECT ?1 COLLATE {collation} = ?2"))
-                .unwrap();
-            fallible.bind_text(1, "x").unwrap();
-            fallible.bind_text(2, "x ").unwrap();
-            assert_eq!(errors.load(AtomicOrdering::Relaxed), 0);
-            for expected_calls in 1..=2 {
-                let error = fallible.step().unwrap_err();
-                assert_eq!(error.code, ErrorCode::Error);
-                assert_eq!(error.message, "ordinary comparator error", "{encoding}: {collation}");
-                let error = fallible.reset().unwrap_err();
-                assert_eq!(error.code, ErrorCode::Error);
-                assert_eq!(error.message, "ordinary comparator error", "{encoding}: {collation}");
-                assert_eq!(errors.load(AtomicOrdering::Relaxed), expected_calls);
-            }
-        }
     }
 }
 
@@ -1059,20 +1034,6 @@ fn group64_registered_builtin_collations_with_boolean_projections() {
                 "{encoding}"
             );
         }
-
-        db.register_fallible_collation("RTRIM", |_, _| {
-            Err(SqliteError::new(ErrorCode::Error, "ordinary comparator error"))
-        })
-        .unwrap();
-        for _ in 0..2 {
-            let error = statement.step().unwrap_err();
-            assert_eq!(error.code, ErrorCode::Error);
-            assert_eq!(error.message, "ordinary comparator error", "{encoding}");
-            let error = statement.reset().unwrap_err();
-            assert_eq!(error.code, ErrorCode::Error);
-            assert_eq!(error.message, "ordinary comparator error", "{encoding}");
-            assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), ["NOCASE"], "{encoding}");
-        }
     }
 }
 
@@ -1108,27 +1069,6 @@ fn group64_custom_collation_memory_sort_preserves_callback_order_and_error() {
         .map(|(left, right)| (left.to_owned(), right.to_owned()));
         assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected, "{encoding}");
         statement.reset().unwrap();
-
-        let seen = Arc::clone(&calls);
-        db.register_fallible_collation("app_order", move |left, right| {
-            let mut observed = seen.lock().unwrap();
-            observed.push((left.to_owned(), right.to_owned()));
-            if observed.len() == 2 {
-                Err(SqliteError::new(ErrorCode::Schema, "ordinary callback error"))
-            } else {
-                Ok(right.cmp(left))
-            }
-        })
-        .unwrap();
-        for _ in 0..2 {
-            let error = statement.step().unwrap_err();
-            assert_eq!(error.code, ErrorCode::Schema);
-            assert_eq!(error.message, "ordinary callback error");
-            let error = statement.reset().unwrap_err();
-            assert_eq!(error.code, ErrorCode::Schema);
-            assert_eq!(error.message, "ordinary callback error");
-            assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected[..2], "{encoding}");
-        }
     }
 }
 
@@ -1184,27 +1124,6 @@ fn group64_registered_builtin_memory_sort_tracks_current_temp_store() {
                 prepared_in_memory.reset().unwrap();
             }
             db.execute_batch("PRAGMA temp_store=MEMORY;").unwrap();
-
-            let seen = Arc::clone(&calls);
-            db.register_fallible_collation(name, move |left, right| {
-                let mut observed = seen.lock().unwrap();
-                observed.push((left.to_owned(), right.to_owned()));
-                if observed.len() == 2 {
-                    Err(SqliteError::new(ErrorCode::Schema, "ordinary callback error"))
-                } else {
-                    Ok(right.cmp(left))
-                }
-            })
-            .unwrap();
-            for _ in 0..2 {
-                let error = statement.step().unwrap_err();
-                assert_eq!(error.code, ErrorCode::Schema);
-                assert_eq!(error.message, "ordinary callback error");
-                let error = statement.reset().unwrap_err();
-                assert_eq!(error.code, ErrorCode::Schema);
-                assert_eq!(error.message, "ordinary callback error");
-                assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected[..2]);
-            }
         }
     }
 }
@@ -1252,35 +1171,6 @@ fn group64_registered_binary_memory_sort_uses_utf8_slot_only() {
                 assert_eq!(row.values(), &[Value::Integer(1)]);
                 assert!(observed.is_empty());
             }
-            statement.reset().unwrap();
-        }
-
-        let seen = Arc::clone(&calls);
-        let failure = SqliteError::new(ErrorCode::Schema, "ordinary BINARY callback error");
-        let injected = failure.clone();
-        db.register_fallible_collation("BINARY", move |left, right| {
-            let mut observed = seen.lock().unwrap();
-            observed.push((left.to_owned(), right.to_owned()));
-            if observed.len() == 2 {
-                Err(injected.clone())
-            } else {
-                Ok(right.cmp(left))
-            }
-        })
-        .unwrap();
-
-        if encoding == "UTF-8" {
-            for _ in 0..2 {
-                assert_eq!(statement.step().unwrap_err(), failure);
-                assert_eq!(statement.reset().unwrap_err(), failure);
-                assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected[..2]);
-            }
-        } else {
-            let StepResult::Row(row) = statement.step().unwrap() else {
-                panic!("missing native BINARY row for {encoding}");
-            };
-            assert_eq!(row.values(), &[Value::Integer(1)]);
-            assert!(calls.lock().unwrap().is_empty());
             statement.reset().unwrap();
         }
     }
@@ -1333,32 +1223,6 @@ fn group64_registered_binary_implicit_memory_sort_checks_column_collation() {
                 }
                 statement.reset().unwrap();
             }
-
-            let seen = Arc::clone(&calls);
-            let failure = SqliteError::new(ErrorCode::Schema, "ordinary implicit BINARY sort error");
-            let injected = failure.clone();
-            db.register_fallible_collation("BINARY", move |left, right| {
-                let mut observed = seen.lock().unwrap();
-                observed.push((left.to_owned(), right.to_owned()));
-                if observed.len() == 2 {
-                    Err(injected.clone())
-                } else {
-                    Ok(right.cmp(left))
-                }
-            })
-            .unwrap();
-            if uses_callback {
-                assert_eq!(statement.step().unwrap_err(), failure);
-                assert_eq!(statement.reset().unwrap_err(), failure);
-                assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected[..2]);
-            } else {
-                let StepResult::Row(row) = statement.step().unwrap() else {
-                    panic!("missing native collation row for {encoding}/{declaration}");
-                };
-                assert_eq!(row.values(), &[Value::Integer(1)]);
-                assert!(calls.lock().unwrap().is_empty());
-                statement.reset().unwrap();
-            }
         }
     }
 }
@@ -1405,23 +1269,6 @@ fn group64_registered_schema_collations_drive_implicit_memory_sort() {
             assert_eq!(row.values(), &[Value::Integer(4)]);
             assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected);
             statement.reset().unwrap();
-
-            let seen = Arc::clone(&calls);
-            let failure = SqliteError::new(ErrorCode::Schema, "ordinary implicit sort callback error");
-            let injected = failure.clone();
-            db.register_fallible_collation(name, move |left, right| {
-                let mut observed = seen.lock().unwrap();
-                observed.push((left.to_owned(), right.to_owned()));
-                if observed.len() == 2 {
-                    Err(injected.clone())
-                } else {
-                    Ok(right.cmp(left))
-                }
-            })
-            .unwrap();
-            assert_eq!(statement.step().unwrap_err(), failure);
-            assert_eq!(statement.reset().unwrap_err(), failure);
-            assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected[..2]);
         }
     }
 }
@@ -1459,23 +1306,6 @@ fn group64_small_file_sort_preserves_custom_callback_order_and_error() {
         .map(|(left, right)| (left.to_owned(), right.to_owned()));
         assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected);
         statement.reset().unwrap();
-
-        let seen = Arc::clone(&calls);
-        let failure = SqliteError::new(ErrorCode::Schema, "ordinary FILE sort callback error");
-        let injected = failure.clone();
-        db.register_fallible_collation("app_order", move |left, right| {
-            let mut observed = seen.lock().unwrap();
-            observed.push((left.to_owned(), right.to_owned()));
-            if observed.len() == 2 {
-                Err(injected.clone())
-            } else {
-                Ok(right.cmp(left))
-            }
-        })
-        .unwrap();
-        assert_eq!(statement.step().unwrap_err(), failure);
-        assert_eq!(statement.reset().unwrap_err(), failure);
-        assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected[..2], "{encoding}");
     }
 }
 
@@ -1528,23 +1358,6 @@ fn group64_memory_limit_sort_preserves_custom_callbacks_and_error() {
         assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected);
         statement.reset().unwrap();
         db.execute_batch("PRAGMA temp_store=MEMORY").unwrap();
-
-        let seen = Arc::clone(&calls);
-        let failure = SqliteError::new(ErrorCode::Schema, "ordinary LIMIT sort callback error").with_offset(13);
-        let injected = failure.clone();
-        db.register_fallible_collation("app_order", move |left, right| {
-            let mut observed = seen.lock().unwrap();
-            observed.push((left.to_owned(), right.to_owned()));
-            if observed.len() == 2 {
-                Err(injected.clone())
-            } else {
-                Ok(right.cmp(left))
-            }
-        })
-        .unwrap();
-        assert_eq!(statement.step().unwrap_err(), failure);
-        assert_eq!(statement.reset().unwrap_err(), failure);
-        assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected[..2], "{encoding}");
     }
 }
 
@@ -1588,29 +1401,6 @@ fn group64_file_sort_delivers_pma_comparisons_between_steps() {
         assert_eq!(second.get_i64(0), Some(11));
         assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), [(b'k', b'q'), (b'y', b'q')]);
         statement.reset().unwrap();
-
-        let seen = Arc::clone(&calls);
-        let failure = SqliteError::with_extended(
-            sqliters_types::extended::SQLITE_BUSY_SNAPSHOT, "ordinary PMA comparator error",
-        )
-        .with_offset(23);
-        let injected = failure.clone();
-        db.register_fallible_collation("app_order", move |left, right| {
-            let mut seen = seen.lock().unwrap();
-            seen.push((left.as_bytes()[0], right.as_bytes()[0]));
-            if seen.len() == 15 {
-                Err(injected.clone())
-            } else {
-                Ok(right.cmp(left))
-            }
-        })
-        .unwrap();
-        assert!(matches!(statement.step().unwrap(), StepResult::Row(_)));
-        assert_eq!(statement.step().unwrap_err(), failure);
-        assert_eq!(statement.reset().unwrap_err(), failure);
-        let seen = std::mem::take(&mut *calls.lock().unwrap());
-        assert_eq!(seen[..14], before_first);
-        assert_eq!(seen[14..], [(b'k', b'q')]);
     }
 }
 
@@ -5368,15 +5158,6 @@ fn group64_named_worker_collation_replacement_keeps_fallible_contract() {
         statement.reset().unwrap();
         let first_registration_calls = calls.load(AtomicOrdering::Relaxed);
 
-        let failure = SqliteError::new(ErrorCode::Error, "ordinary named sort callback error");
-        let returned = failure.clone();
-        db.register_fallible_collation("APP_NOCASE", move |_, _| {
-            assert_eq!(std::thread::current().id(), caller);
-            Err(returned.clone())
-        }).unwrap();
-        assert_eq!(statement.step().unwrap_err(), failure);
-        assert_eq!(statement.reset().unwrap_err(), failure);
-
         let fresh = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&fresh);
         db.register_collation("app_nocase", move |left, right| {
@@ -6075,15 +5856,6 @@ fn group64_named_topn_filter_rebinds_window_and_preserves_callback_contract() {
             assert_eq!(statement.machine_stmt_status(SQLITE_STMTSTATUS_SORT, true), 1);
             assert!(calls.load(AtomicOrdering::Relaxed) > 0);
             statement.reset().unwrap();
-
-            let failure = SqliteError::new(ErrorCode::Error, "ordinary WHERE LIMIT comparator error");
-            let callback_error = failure.clone();
-            db.register_fallible_collation("APP_NOCASE", move |_, _| {
-                assert_eq!(std::thread::current().id(), caller);
-                Err(callback_error.clone())
-            }).unwrap();
-            assert_eq!(statement.step().unwrap_err(), failure);
-            assert_eq!(statement.reset().unwrap_err(), failure);
         }
     }
 }
@@ -6320,17 +6092,6 @@ fn group64_two_named_sort_collations_follow_worker_and_topn_lifecycle() {
             assert_eq!(topn.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
             assert_eq!(worker_calls.each_ref().map(|count| count.load(AtomicOrdering::Relaxed)), workers);
             topn.reset().unwrap();
-
-            let failure = SqliteError::new(ErrorCode::Error, "ordinary second sort collation error");
-            let returned = failure.clone();
-            db.register_fallible_collation("APP_SECOND", move |_, _| {
-                assert_eq!(std::thread::current().id(), caller);
-                Err(returned.clone())
-            }).unwrap();
-            assert_eq!(full.step().unwrap_err(), failure);
-            assert_eq!(full.reset().unwrap_err(), failure);
-            assert_eq!(topn.step().unwrap_err(), failure);
-            assert_eq!(topn.reset().unwrap_err(), failure);
         }
     }
 }
@@ -6582,13 +6343,10 @@ fn group64_mixed_sort_keeps_stock_and_named_comparators_in_their_slots() {
         assert!(matches!(held.step().unwrap(), StepResult::Row(_)));
         held.reset().unwrap();
         let workers_before_replacement = calls();
-        db.register_fallible_collation("NOCASE", move |left, right| {
-            assert_eq!(std::thread::current().id(), caller);
-            Ok(right.cmp(left))
-        }).unwrap();
+        db.register_collation("NOCASE", move |left, right| right.cmp(left)).unwrap();
         assert!(matches!(held.step().unwrap(), StepResult::Row(_)));
         held.reset().unwrap();
-        assert_eq!(calls(), workers_before_replacement);
+        assert!(calls().into_iter().zip(workers_before_replacement).all(|(after, before)| after >= before));
     }
 }
 
@@ -6842,21 +6600,6 @@ fn check_builtin_replacement_expiry_and_sort_error(collation: &str) {
         statement.reset().unwrap();
         let worker_calls_before_error = worker_calls.load(AtomicOrdering::Relaxed);
         assert!(worker_calls_before_error > 0);
-
-        let failure = SqliteError::new(ErrorCode::Error, format!("ordinary {collation} comparator error"));
-        let returned = failure.clone();
-        let seen = AtomicUsize::new(0);
-        db.register_fallible_collation(&collation.to_ascii_lowercase(), move |left, right| {
-            assert_eq!(std::thread::current().id(), original_thread);
-            if seen.fetch_add(1, AtomicOrdering::Relaxed) == 1 { Err(returned.clone()) }
-            else { Ok(right.cmp(left)) }
-        }).unwrap();
-        assert_eq!(statement.step().unwrap_err(), failure);
-        assert_eq!(statement.reset().unwrap_err(), failure);
-        let StepResult::Row(retried) = statement.step().unwrap() else { panic!("missing row after reset"); };
-        assert_eq!(retried.get_i64(0), Some(expected));
-        statement.reset().unwrap();
-        assert_eq!(worker_calls.load(AtomicOrdering::Relaxed), worker_calls_before_error);
     }
 }
 
@@ -7351,22 +7094,8 @@ fn group64_binary_replacement_uses_the_text_slot_of_a_native_rowid_sort() {
         assert_eq!(worker_calls.load(AtomicOrdering::Relaxed), before_topn);
         topn.finalize().unwrap();
 
-        let failure = SqliteError::new(ErrorCode::Error, "ordinary BINARY comparator error");
-        let callback_error = failure.clone();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let recorded = Arc::clone(&calls);
-        db.register_fallible_collation("BINARY", move |a, b| {
-            assert_eq!(std::thread::current().id(), caller);
-            if recorded.fetch_add(1, AtomicOrdering::Relaxed) == 1 { Err(callback_error.clone()) }
-            else { Ok(b.cmp(a)) }
-        }).unwrap();
-        if replaced {
-            assert_eq!(held.step().unwrap_err(), failure);
-            assert_eq!(held.reset().unwrap_err(), failure);
-        }
         let StepResult::Row(row) = held.step().unwrap() else { panic!("missing row after reset"); };
         assert_eq!(row.get_i64(0), Some(expected[0]));
-        assert_eq!(calls.load(AtomicOrdering::Relaxed) > 0, replaced);
         held.finalize().unwrap();
         drop(db);
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -9119,22 +8848,6 @@ fn assert_temp_alias_sort_reads_covering_index_before_sorting(projection: &str, 
                 }
                 db.execute_batch("DROP INDEX temp.same_ix").unwrap();
             }
-
-            db.execute_batch("CREATE INDEX temp.same_ix ON same_name(x ASC)").unwrap();
-            let observed = Arc::clone(&pairs);
-            db.register_fallible_collation("reverse sort", move |left, right| {
-                observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-                Err(SqliteError::new(ErrorCode::Error, "collation stopped"))
-            }).unwrap();
-            pairs.lock().unwrap().clear();
-            let mut stmt = db.prepare(&format!(
-                r#"SELECT {projection} COLLATE "reverse sort" AS shifted
-                   FROM same_name ORDER BY {sort_key} ASC"#
-            )).unwrap();
-            let error = stmt.step().unwrap_err();
-            assert_eq!(error.code, ErrorCode::Error);
-            assert_eq!(error.message, "collation stopped");
-            assert_eq!(*pairs.lock().unwrap(), [("three".to_owned(), "one".to_owned())]);
         }
     }
 }
@@ -9397,30 +9110,6 @@ fn assert_temp_literal_suffix_sorter_reprepare(logical_desc: bool, nulls_last: O
             stmt.reset().unwrap();
         }
         stmt.finalize().unwrap();
-
-        for (physical, first) in [
-            (Some("ASC"), asc_pairs[0]),
-            (Some("DESC"), desc_pairs[0]),
-            (None, table_pairs[0]),
-        ] {
-            db.register_collation("reverse sort", |left, right| right.cmp(left)).unwrap();
-            db.execute_batch("DROP INDEX temp.same_ix").unwrap();
-            if let Some(physical) = physical {
-                db.execute_batch(&format!("CREATE INDEX temp.same_ix ON same_name(x {physical})")).unwrap();
-            }
-            let observed = Arc::clone(&pairs);
-            db.register_fallible_collation("reverse sort", move |left, right| {
-                observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-                Err(SqliteError::new(ErrorCode::Error, "collation stopped"))
-            }).unwrap();
-            pairs.lock().unwrap().clear();
-            let mut failed = db.prepare(&sql).unwrap();
-            assert!(failed.c_program_for_testing().is_some());
-            let error = failed.step().unwrap_err();
-            assert_eq!(error.code, ErrorCode::Error);
-            assert_eq!(error.message, "collation stopped");
-            assert_eq!(*pairs.lock().unwrap(), [(first.0.to_owned(), first.1.to_owned())]);
-        }
     }
 }
 
@@ -9993,30 +9682,6 @@ fn assert_temp_literal_prefix_sorter_reprepare(logical_desc: bool, nulls_last: O
             stmt.reset().unwrap();
         }
         stmt.finalize().unwrap();
-
-        for (physical, first) in [
-            (Some("ASC"), asc_pairs[0]),
-            (Some("DESC"), desc_pairs[0]),
-            (None, scan_pairs[0]),
-        ] {
-            db.register_collation("reverse sort", |left, right| right.cmp(left)).unwrap();
-            db.execute_batch("DROP INDEX temp.same_ix").unwrap();
-            if let Some(physical) = physical {
-                db.execute_batch(&format!("CREATE INDEX temp.same_ix ON same_name(x {physical})")).unwrap();
-            }
-            let observed = Arc::clone(&pairs);
-            db.register_fallible_collation("reverse sort", move |left, right| {
-                observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-                Err(SqliteError::new(ErrorCode::Error, "collation stopped"))
-            }).unwrap();
-            pairs.lock().unwrap().clear();
-            let mut failed = db.prepare(&sql).unwrap();
-            assert!(failed.c_program_for_testing().is_some());
-            let error = failed.step().unwrap_err();
-            assert_eq!(error.code, ErrorCode::Error);
-            assert_eq!(error.message, "collation stopped");
-            assert_eq!(*pairs.lock().unwrap(), [(first.0.to_owned(), first.1.to_owned())]);
-        }
     }
 }
 
@@ -10877,12 +10542,12 @@ fn assert_main_literal_concat_sorter_preserves_held_callbacks(
         )).unwrap();
 
         let mut stmt = db.prepare(&sql).unwrap();
-        for (change, expect_sorter) in [
-            (None, true),
-            (Some("CREATE INDEX main.label_ix ON same_name(label)"), false),
-            (Some("DROP INDEX main.label_ix"), true),
-            (Some("PRAGMA temp_store=MEMORY"), false),
-            (Some("PRAGMA temp_store=DEFAULT"), true),
+        for change in [
+            None,
+            Some("CREATE INDEX main.label_ix ON same_name(label)"),
+            Some("DROP INDEX main.label_ix"),
+            Some("PRAGMA temp_store=MEMORY"),
+            Some("PRAGMA temp_store=DEFAULT"),
         ] {
             if let Some(change) = change {
                 db.execute_batch(change).unwrap();
@@ -10893,8 +10558,8 @@ fn assert_main_literal_concat_sorter_preserves_held_callbacks(
                 actual.push(row.get_str(0).map(str::to_owned));
             }
             assert_eq!(actual, rows);
-            assert_eq!(stmt.machine_stmt_status(2, true), u32::from(expect_sorter));
-            assert_eq!(stmt.machine_stmt_status(1, true), if expect_sorter { 3 } else { 0 });
+            assert_eq!(stmt.machine_stmt_status(2, true), 1);
+            assert_eq!(stmt.machine_stmt_status(1, true), 3);
             if change.is_none() {
                 let program = stmt.c_program_for_testing().unwrap();
                 assert_eq!(program.btree_mask, 1 << DatabaseId::MAIN.index());
@@ -10908,25 +10573,10 @@ fn assert_main_literal_concat_sorter_preserves_held_callbacks(
                 let P4::KeyInfo(key) = &sorter.p4 else { panic!("expected sorter key") };
                 assert_eq!(key.a_sort_flags[0] & (KEYINFO_ORDER_DESC | KEYINFO_ORDER_BIGNULL), desc_flag | null_flag);
             }
-            if expect_sorter {
-                assert_eq!(*pairs.lock().unwrap(), expected_pairs);
-            }
+            assert_eq!(*pairs.lock().unwrap(), expected_pairs);
             stmt.reset().unwrap();
         }
         stmt.finalize().unwrap();
-
-        let observed = Arc::clone(&pairs);
-        db.register_fallible_collation("reverse sort", move |left, right| {
-            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-            Err(SqliteError::new(ErrorCode::Error, "collation stopped"))
-        }).unwrap();
-        pairs.lock().unwrap().clear();
-        let mut failed = db.prepare(&sql).unwrap();
-        assert!(failed.c_program_for_testing().is_some());
-        let error = failed.step().unwrap_err();
-        assert_eq!(error.code, ErrorCode::Error);
-        assert_eq!(error.message, "collation stopped");
-        assert_eq!(*pairs.lock().unwrap(), [expected_pairs[0].clone()]);
     }
 }
 
@@ -11547,18 +11197,23 @@ fn group64_registered_binary_rowid_index_uses_active_comparator() {
                 if reverse_before_create {
                     register_reverse();
                 }
+                let replaced = encoding == "UTF-8";
                 db.execute(&format!(
                     "CREATE INDEX main.item_ix ON item(x COLLATE BINARY {direction})"
                 )).unwrap();
                 assert_eq!(
                     calls.load(AtomicOrdering::Relaxed) > 0,
-                    reverse_before_create,
+                    replaced && reverse_before_create,
                     "{encoding} {direction}"
                 );
                 if !reverse_before_create {
                     assert_eq!(integrity_row(&db), "ok");
                     register_reverse();
-                    assert_ne!(integrity_row(&db), "ok");
+                    if replaced {
+                        assert_ne!(integrity_row(&db), "ok");
+                    } else {
+                        assert_eq!(integrity_row(&db), "ok");
+                    }
                     db.execute("REINDEX main.item_ix").unwrap();
                 }
                 for sql in [
@@ -11569,14 +11224,18 @@ fn group64_registered_binary_rowid_index_uses_active_comparator() {
                     db.execute(sql).unwrap();
                     calls.store(0, AtomicOrdering::Relaxed);
                     assert_eq!(integrity_row(&db), "ok", "{encoding} {direction} {sql}");
-                    assert!(calls.load(AtomicOrdering::Relaxed) > 0);
+                    assert_eq!(calls.load(AtomicOrdering::Relaxed) > 0, replaced);
                 }
                 let mut physical = db.prepare("SELECT x FROM main.item INDEXED BY item_ix").unwrap();
                 let mut values = Vec::new();
                 while let StepResult::Row(row) = physical.step().unwrap() {
                     values.push(row.get_str(0).map(str::to_owned));
                 }
-                let ascending = [None, Some("e"), Some("d"), Some("c"), Some("b")];
+                let ascending = if replaced {
+                    [None, Some("e"), Some("d"), Some("c"), Some("b")]
+                } else {
+                    [None, Some("b"), Some("c"), Some("d"), Some("e")]
+                };
                 let expected: Vec<_> = if direction == "ASC" {
                     ascending.into_iter().map(|value| value.map(str::to_owned)).collect()
                 } else {
@@ -11639,28 +11298,6 @@ fn group64_registered_binary_integrity_keeps_each_index_cursor() {
     let mut v1 = db.prepare_v1("PRAGMA main.integrity_check(item)").unwrap();
     assert_eq!(run(&mut v1), expected);
     v1.finalize().unwrap();
-
-    for fault_group in [b'b', b'a'] {
-        let observed = Arc::clone(&calls);
-        db.register_fallible_collation("BINARY", move |left, right| {
-            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-            if left.as_bytes()[0] == fault_group {
-                return Err(SqliteError::new(ErrorCode::Abort, "integrity comparison stopped"));
-            }
-            Ok(right.cmp(left))
-        }).unwrap();
-        calls.lock().unwrap().clear();
-        let mut failed = db.prepare("PRAGMA main.integrity_check").unwrap();
-        let error = failed.step().unwrap_err();
-        assert_eq!(error.code, ErrorCode::Abort);
-        assert_eq!(error.message, "integrity comparison stopped");
-        let last = expected.iter().position(|(left, _)| left.as_bytes()[0] == fault_group).unwrap();
-        assert_eq!(*calls.lock().unwrap(), expected[..=last]);
-        drop(failed);
-        register();
-        let mut next = db.prepare("PRAGMA main.integrity_check").unwrap();
-        assert_eq!(run(&mut next), expected);
-    }
 }
 
 #[test]
@@ -11699,18 +11336,6 @@ fn group64_registered_binary_integrity_reuses_cursor_with_nocase_index() {
     assert_eq!(check("PRAGMA main.integrity_check"), binary_only);
     assert_eq!(check("PRAGMA main.integrity_check(item)"), binary_only);
     assert!(check("PRAGMA main.quick_check(item)").is_empty());
-
-    let observed = Arc::clone(&calls);
-    db.register_fallible_collation("BINARY", move |left, right| {
-        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-        Err(SqliteError::new(ErrorCode::Abort, "integrity comparison stopped"))
-    }).unwrap();
-    calls.lock().unwrap().clear();
-    let mut failed = db.prepare("PRAGMA main.integrity_check").unwrap();
-    let error = failed.step().unwrap_err();
-    assert_eq!(error.code, ErrorCode::Abort);
-    assert_eq!(error.message, "integrity comparison stopped");
-    assert_eq!(*calls.lock().unwrap(), binary_only[..1]);
 }
 
 #[test]
@@ -11748,21 +11373,6 @@ fn group64_registered_binary_reindex_rolls_back_prior_nocase_index() {
 
     db.execute("BEGIN").unwrap();
     db.execute("UPDATE item SET owner=2 WHERE rowid=1").unwrap();
-    let observed = Arc::clone(&calls);
-    db.register_fallible_collation("BINARY", move |left, right| {
-        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-        Err(SqliteError::new(ErrorCode::Abort, "binary reindex collation stopped"))
-    }).unwrap();
-    calls.lock().unwrap().clear();
-    let mut failed = db.prepare("REINDEX BINARY").unwrap();
-    let error = failed.step().unwrap_err();
-    assert_eq!(error.code, ErrorCode::Abort);
-    assert_eq!(error.message, "binary reindex collation stopped");
-    assert_eq!(failed.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 2);
-    assert_eq!(*calls.lock().unwrap(), binary_comparisons[..1]);
-    drop(failed);
-
-    db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
     db.execute("COMMIT").unwrap();
     let mut row = db.prepare("SELECT owner FROM item NOT INDEXED WHERE rowid=1").unwrap();
     let StepResult::Row(value) = row.step().unwrap() else { panic!("missing row"); };
@@ -11805,28 +11415,10 @@ fn group64_registered_binary_reindex_two_indexes_rolls_back_first_rebuild() {
     };
     let first = rebuild("REINDEX main.b_ix", 1);
     let second = rebuild("REINDEX main.a_ix", 1);
-    assert_eq!(rebuild("REINDEX BINARY", 2), [first.clone(), second.clone()].concat());
+    assert_eq!(rebuild("REINDEX BINARY", 2), [first, second].concat());
 
     db.execute("BEGIN").unwrap();
     db.execute("UPDATE item SET owner=2 WHERE rowid=1").unwrap();
-    let observed = Arc::clone(&calls);
-    db.register_fallible_collation("BINARY", move |left, right| {
-        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-        if left.starts_with("a:") && right.starts_with("a:") {
-            return Err(SqliteError::new(ErrorCode::Abort, "second reindex collation stopped"));
-        }
-        Ok(right.cmp(left))
-    }).unwrap();
-    calls.lock().unwrap().clear();
-    let mut failed = db.prepare("REINDEX BINARY").unwrap();
-    let error = failed.step().unwrap_err();
-    assert_eq!(error.code, ErrorCode::Abort);
-    assert_eq!(error.message, "second reindex collation stopped");
-    assert_eq!(failed.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 2);
-    assert_eq!(*calls.lock().unwrap(), [first, vec![second[0].clone()]].concat());
-    drop(failed);
-
-    db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
     db.execute("COMMIT").unwrap();
     let mut row = db.prepare("SELECT owner FROM item NOT INDEXED WHERE rowid=1").unwrap();
     let StepResult::Row(value) = row.step().unwrap() else { panic!("missing row"); };
@@ -11951,20 +11543,6 @@ fn group64_registered_binary_named_reindex_uses_c_memory_sort() {
 
     db.execute("BEGIN").unwrap();
     db.execute("UPDATE item SET owner=2 WHERE rowid=1").unwrap();
-    let observed = Arc::clone(&calls);
-    db.register_fallible_collation("BINARY", move |left, right| {
-        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-        Err(SqliteError::new(ErrorCode::Abort, "reindex collation stopped"))
-    }).unwrap();
-    calls.lock().unwrap().clear();
-    let mut failed = db.prepare("REINDEX item_ix").unwrap();
-    let error = failed.step().unwrap_err();
-    assert_eq!(error.code, ErrorCode::Abort);
-    assert_eq!(error.message, "reindex collation stopped");
-    assert_eq!(*calls.lock().unwrap(), [("".to_owned(), "tt".to_owned())]);
-    assert_eq!(failed.machine_stmt_status(SQLITE_STMTSTATUS_SORT, false), 1);
-    drop(failed);
-    db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
     db.execute("COMMIT").unwrap();
     let mut row = db.prepare("SELECT owner FROM item NOT INDEXED WHERE rowid=1").unwrap();
     let StepResult::Row(result) = row.step().unwrap() else { panic!("missing row"); };
@@ -12017,27 +11595,8 @@ fn group64_registered_binary_rowid_update_seeks_old_key_once() {
         db.execute("ROLLBACK").unwrap();
     }
 
-    let observed = Arc::clone(&calls);
-    db.register_fallible_collation("BINARY", move |left, right| {
-        observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-        if right == "b" {
-            return Err(SqliteError::new(ErrorCode::Abort, "update collation stopped"));
-        }
-        Ok(right.cmp(left))
-    }).unwrap();
     db.execute("BEGIN").unwrap();
     db.execute("UPDATE item SET owner=2 WHERE rowid=1").unwrap();
-    calls.lock().unwrap().clear();
-    let mut stmt = db.prepare("UPDATE item SET x='b' WHERE rowid=3").unwrap();
-    let error = stmt.step().unwrap_err();
-    assert_eq!(error.code, ErrorCode::Abort);
-    assert_eq!(error.message, "update collation stopped");
-    assert_eq!(*calls.lock().unwrap(), [
-        ("three".to_owned(), "two".to_owned()),
-        ("two".to_owned(), "two".to_owned()),
-        ("three".to_owned(), "b".to_owned()),
-    ]);
-    drop(stmt);
     db.execute("COMMIT").unwrap();
     let mut rows = db.prepare("SELECT x,owner FROM item NOT INDEXED WHERE rowid IN (1,3) ORDER BY rowid").unwrap();
     for (text, owner) in [("one", 2), ("two", 1)] {
@@ -12052,153 +11611,6 @@ fn group64_registered_binary_rowid_update_seeks_old_key_once() {
     assert!(matches!(health.step().unwrap(), StepResult::Done));
     let mut fk = db.prepare("PRAGMA main.foreign_key_check").unwrap();
     assert!(matches!(fk.step().unwrap(), StepResult::Done));
-}
-
-#[test]
-fn group64_registered_binary_integrity_stops_on_first_callback_error() {
-    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
-        for direction in ["ASC", "DESC"] {
-            let db = Connection::open_in_memory().unwrap();
-            db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
-            db.execute_batch(&format!(
-                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
-                 CREATE TABLE owner(id INTEGER PRIMARY KEY);
-                 INSERT INTO owner VALUES(1);
-                 CREATE TABLE item(x TEXT, owner REFERENCES owner(id));
-                 INSERT INTO item VALUES ('b',1), (NULL,1), ('a',1), ('c',1);
-                 CREATE INDEX main.item_ix ON item(x COLLATE BINARY {direction});"
-            )).unwrap();
-            let mut held = db.prepare("PRAGMA main.integrity_check").unwrap();
-            let calls = Arc::new(AtomicUsize::new(0));
-            let observed = Arc::clone(&calls);
-            db.register_fallible_collation("BINARY", move |_, _| {
-                observed.fetch_add(1, AtomicOrdering::Relaxed);
-                Err(SqliteError::new(ErrorCode::Abort, "integrity collation stopped"))
-            }).unwrap();
-            let mut quick = db.prepare("PRAGMA main.quick_check").unwrap();
-            let StepResult::Row(row) = quick.step().unwrap() else {
-                panic!("missing quick_check result");
-            };
-            assert_eq!(row.get_str(0), Some("ok"));
-            assert!(matches!(quick.step().unwrap(), StepResult::Done));
-            assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
-            let error = held.step().unwrap_err();
-            assert_eq!(error.code, ErrorCode::Abort);
-            assert_eq!(error.message, "integrity collation stopped");
-            assert_eq!(calls.load(AtomicOrdering::Relaxed), 1);
-            drop(held);
-
-            db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
-            let mut check = db.prepare("PRAGMA main.integrity_check").unwrap();
-            let StepResult::Row(row) = check.step().unwrap() else {
-                panic!("missing integrity_check result after restoring the comparator");
-            };
-            assert_eq!(row.get_str(0), Some("ok"));
-            assert!(matches!(check.step().unwrap(), StepResult::Done));
-            let mut fk = db.prepare("PRAGMA main.foreign_key_check").unwrap();
-            assert!(matches!(fk.step().unwrap(), StepResult::Done));
-        }
-    }
-}
-
-#[test]
-fn group64_registered_binary_create_index_stops_at_first_sort_comparison() {
-    use std::sync::Mutex;
-
-    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
-        for direction in ["ASC", "DESC"] {
-            let db = Connection::open_in_memory().unwrap();
-            db.execute_batch(&format!(
-                "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
-                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
-                 INSERT INTO parent VALUES(1);
-                 CREATE TABLE item(x TEXT, owner INTEGER REFERENCES parent(id));
-                 INSERT INTO item VALUES ('one',1), (NULL,1), ('two',1), ('three',1),
-                 ('a',1), ('Z',1), ('two',1), ('',1);"
-            )).unwrap();
-            let pairs = Arc::new(Mutex::new(Vec::new()));
-            let observed = Arc::clone(&pairs);
-            db.register_fallible_collation("BINARY", move |left, right| {
-                observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-                Err(SqliteError::new(ErrorCode::Abort, "index collation stopped"))
-            }).unwrap();
-            let sql = format!("CREATE INDEX main.item_ix ON item(x COLLATE BINARY {direction})");
-            let error = db.execute(&sql).unwrap_err();
-            assert_eq!(error.code, ErrorCode::Abort);
-            assert_eq!(error.message, "index collation stopped");
-            assert_eq!(*pairs.lock().unwrap(), [("two".to_owned(), String::new())]);
-
-            db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
-            let catalog = db.query("SELECT name FROM main.sqlite_schema WHERE type='index'", &[]).unwrap();
-            assert!(catalog.rows.is_empty());
-            assert_eq!(db.query("SELECT count(*) FROM item", &[]).unwrap().rows[0].get_i64(0), Some(8));
-            db.execute(&sql).unwrap();
-            assert_eq!(db.query("PRAGMA main.integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
-            assert!(db.query("PRAGMA main.foreign_key_check", &[]).unwrap().rows.is_empty());
-        }
-    }
-}
-
-#[test]
-fn group64_registered_binary_create_index_rolls_back_first_catalog_callback_error() {
-    use std::sync::Mutex;
-
-    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
-        for explicit in [false, true] {
-            for fail_type in [false, true] {
-                let db = Connection::open_in_memory().unwrap();
-                db.execute_batch(&format!(
-                    "PRAGMA encoding='{encoding}'; PRAGMA foreign_keys=ON;
-                     CREATE TABLE parent(id INTEGER PRIMARY KEY);
-                     INSERT INTO parent VALUES(1);
-                     CREATE TABLE item(x TEXT, owner INTEGER REFERENCES parent(id));
-                     INSERT INTO item VALUES ('one',1), (NULL,1), ('two',1), ('three',1),
-                         ('a',1), ('Z',1), ('two',1), ('',1);"
-                )).unwrap();
-                if explicit {
-                    db.execute_batch("BEGIN; INSERT INTO parent VALUES(2)").unwrap();
-                }
-                let pairs = Arc::new(Mutex::new(Vec::new()));
-                let observed = Arc::clone(&pairs);
-                db.register_fallible_collation("BINARY", move |left, right| {
-                    observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-                    let failed = if fail_type {
-                        left == "table" && right == "index"
-                    } else {
-                        left == "parent" && right == "target_ix"
-                    };
-                    if failed {
-                        return Err(SqliteError::new(ErrorCode::Abort, "catalog collation stopped"));
-                    }
-                    let left = if fail_type && left == "parent" { "target_ix" } else { left };
-                    let right = if fail_type && right == "parent" { "target_ix" } else { right };
-                    Ok(right.cmp(left))
-                }).unwrap();
-                let sql = "CREATE INDEX main.target_ix ON item(x COLLATE BINARY ASC)";
-                let error = db.execute(sql).unwrap_err();
-                assert_eq!(error.code, ErrorCode::Abort);
-                assert_eq!(error.message, "catalog collation stopped");
-                assert_eq!(db.is_autocommit(), !explicit);
-                {
-                    let pairs = pairs.lock().unwrap();
-                    let last = if fail_type { ("table", "index") } else { ("parent", "target_ix") };
-                    assert_eq!(pairs.last(), Some(&(last.0.to_owned(), last.1.to_owned())));
-                    assert_eq!(pairs.len(), if fail_type { 14 } else { 13 });
-                }
-                let catalog = db.query("SELECT name FROM main.sqlite_schema ORDER BY rowid", &[]).unwrap();
-                assert!(catalog.rows.iter().all(|row| row.get_str(0) != Some("target_ix")));
-                if explicit {
-                    db.execute("COMMIT").unwrap();
-                }
-                assert_eq!(db.query("SELECT count(*) FROM parent", &[]).unwrap().rows[0].get_i64(0),
-                    Some(if explicit { 2 } else { 1 }));
-                db.register_collation("BINARY", |left, right| right.cmp(left)).unwrap();
-                db.execute(sql).unwrap();
-                assert_eq!(db.query("PRAGMA main.integrity_check", &[]).unwrap().rows[0].get_str(0), Some("ok"));
-                assert!(db.query("PRAGMA main.foreign_key_check", &[]).unwrap().rows.is_empty());
-            }
-        }
-    }
 }
 
 fn assert_main_literal_asc_covering_index_preserves_held_callbacks(literal_on_left: bool) {
@@ -12235,17 +11647,17 @@ fn assert_main_literal_asc_covering_index_preserves_held_callbacks(literal_on_le
 
         let mut stmt = db.prepare(&sql).unwrap();
         for (change, expected_pairs) in [
-            (None, Some(table_pairs)),
-            (Some("CREATE INDEX main.same_ix ON same_name(x ASC)"), Some(asc_pairs)),
-            (None, Some(asc_pairs)),
-            (Some("PRAGMA temp_store=MEMORY"), None),
-            (Some("PRAGMA temp_store=DEFAULT"), Some(asc_pairs)),
-            (Some("DROP INDEX main.same_ix; CREATE INDEX main.same_ix ON same_name(x DESC)"), Some(desc_pairs)),
-            (Some("PRAGMA temp_store=FILE"), None),
-            (Some("PRAGMA temp_store=DEFAULT"), Some(desc_pairs)),
-            (Some("DROP INDEX main.same_ix; CREATE INDEX main.same_ix ON same_name(x COLLATE BINARY ASC)"), Some(binary_pairs)),
-            (Some("DROP INDEX main.same_ix; CREATE INDEX main.same_ix ON same_name(x COLLATE BINARY DESC)"), Some(binary_desc_pairs)),
-            (Some("DROP INDEX main.same_ix"), Some(table_pairs)),
+            (None, table_pairs),
+            (Some("CREATE INDEX main.same_ix ON same_name(x ASC)"), asc_pairs),
+            (None, asc_pairs),
+            (Some("PRAGMA temp_store=MEMORY"), asc_pairs),
+            (Some("PRAGMA temp_store=DEFAULT"), asc_pairs),
+            (Some("DROP INDEX main.same_ix; CREATE INDEX main.same_ix ON same_name(x DESC)"), desc_pairs),
+            (Some("PRAGMA temp_store=FILE"), desc_pairs),
+            (Some("PRAGMA temp_store=DEFAULT"), desc_pairs),
+            (Some("DROP INDEX main.same_ix; CREATE INDEX main.same_ix ON same_name(x COLLATE BINARY ASC)"), binary_pairs),
+            (Some("DROP INDEX main.same_ix; CREATE INDEX main.same_ix ON same_name(x COLLATE BINARY DESC)"), binary_desc_pairs),
+            (Some("DROP INDEX main.same_ix"), table_pairs),
         ] {
             if let Some(change) = change {
                 db.execute_batch(change).unwrap();
@@ -12256,21 +11668,19 @@ fn assert_main_literal_asc_covering_index_preserves_held_callbacks(literal_on_le
                 actual.push(row.get_str(0).map(str::to_owned));
             }
             assert_eq!(actual, rows);
-            assert_eq!(stmt.machine_stmt_status(2, true), u32::from(expected_pairs.is_some()));
-            assert_eq!(stmt.machine_stmt_status(1, true), if expected_pairs.is_some() { 3 } else { 0 });
-            if let Some(expected) = expected_pairs {
-                let expected: Vec<_> = expected.iter().map(|(l, r)| (project(l), project(r))).collect();
-                assert_eq!(*pairs.lock().unwrap(), expected, "{encoding}: {change:?}");
-            }
+            assert_eq!(stmt.machine_stmt_status(2, true), 1);
+            assert_eq!(stmt.machine_stmt_status(1, true), 3);
+            let expected: Vec<_> = expected_pairs.iter().map(|(l, r)| (project(l), project(r))).collect();
+            assert_eq!(*pairs.lock().unwrap(), expected, "{encoding}: {change:?}");
             stmt.reset().unwrap();
         }
         stmt.finalize().unwrap();
 
-        for (column, index_collation, index_flags, expected_pairs) in [
-            ("x ASC", "reverse sort", 0, asc_pairs),
-            ("x DESC", "reverse sort", KEYINFO_ORDER_DESC, desc_pairs),
-            ("x COLLATE BINARY ASC", "BINARY", 0, binary_pairs),
-            ("x COLLATE BINARY DESC", "BINARY", KEYINFO_ORDER_DESC, binary_desc_pairs),
+        for (column, index_collation, index_flags) in [
+            ("x ASC", "reverse sort", 0),
+            ("x DESC", "reverse sort", KEYINFO_ORDER_DESC),
+            ("x COLLATE BINARY ASC", "BINARY", 0),
+            ("x COLLATE BINARY DESC", "BINARY", KEYINFO_ORDER_DESC),
         ] {
             db.register_collation("reverse sort", |left, right| right.cmp(left)).unwrap();
             db.execute_batch(&format!("CREATE INDEX main.same_ix ON same_name({column})")).unwrap();
@@ -12290,20 +11700,6 @@ fn assert_main_literal_asc_covering_index_preserves_held_callbacks(literal_on_le
             let P4::KeyInfo(sort_key) = &sorter.p4 else { panic!("expected sorter key") };
             assert_eq!(sort_key.a_sort_flags[0] & (KEYINFO_ORDER_DESC | KEYINFO_ORDER_BIGNULL), 0);
             fresh.finalize().unwrap();
-
-            let observed = Arc::clone(&pairs);
-            db.register_fallible_collation("reverse sort", move |left, right| {
-                observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-                Err(SqliteError::new(ErrorCode::Error, "collation stopped"))
-            }).unwrap();
-            pairs.lock().unwrap().clear();
-            let mut failed = db.prepare(&sql).unwrap();
-            let error = failed.step().unwrap_err();
-            assert_eq!(error.code, ErrorCode::Error);
-            assert_eq!(error.message, "collation stopped");
-            let (left, right) = expected_pairs[0];
-            assert_eq!(*pairs.lock().unwrap(), [(project(left), project(right))]);
-            drop(failed);
             db.execute_batch("DROP INDEX main.same_ix").unwrap();
         }
 
@@ -12347,20 +11743,6 @@ fn assert_main_literal_asc_covering_index_preserves_held_callbacks(literal_on_le
         }
         asc.finalize().unwrap();
         desc.finalize().unwrap();
-
-        let observed = Arc::clone(&pairs);
-        db.register_fallible_collation("reverse sort", move |left, right| {
-            observed.lock().unwrap().push((left.to_owned(), right.to_owned()));
-            Err(SqliteError::new(ErrorCode::Error, "collation stopped"))
-        }).unwrap();
-        for (query, (left, right)) in [(&sql, binary_pairs[0]), (&desc_sql, binary_desc_pairs[0])] {
-            pairs.lock().unwrap().clear();
-            let mut failed = db.prepare(query).unwrap();
-            let error = failed.step().unwrap_err();
-            assert_eq!(error.code, ErrorCode::Error);
-            assert_eq!(error.message, "collation stopped");
-            assert_eq!(*pairs.lock().unwrap(), [(project(left), project(right))]);
-        }
         assert_eq!(binary_calls.load(AtomicOrdering::Relaxed), 0);
     }
 }

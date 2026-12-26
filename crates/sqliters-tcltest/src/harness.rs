@@ -582,6 +582,7 @@ const DEFAULT_HOST_BUILTINS: &[(&str, &str)] = &[
     ("sqlite3_config_sorterref", "sqlite3_config_sorterref"),
     ("sqlite3_db_config_lookaside", "noop_zero"),
     ("sqlite3_config_lookaside", "noop_zero"),
+    ("sqlite3_config_heap", "sqlite3_config_heap"),
     ("sqlite3_test_control", "sqlite3_test_control"),
     ("sqlite3_soft_heap_limit", "sqlite3_soft_heap_limit"),
     ("sqlite3_soft_heap_limit64", "sqlite3_soft_heap_limit64"),
@@ -836,8 +837,9 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("lfs", true),
     ("like_match_blobs", true),
     ("like_opt", true),
-    // C: 1. Port: 0, loading C shared objects needs FFI; recorded in docs/OZELLIKLER.md (LOAD_EXTENSION)
-    ("load_ext", false),
+    // In-process auto_extension and built-in extension loading (K-3: external C .so/dlopen
+    // remains out of scope under #![forbid(unsafe_code)]).
+    ("load_ext", true),
     ("localtime", true),
     ("lock_proxy_pragmas", false),
     // C: 1. Port: 0, lookaside slots are not ported; the decision is recorded in docs/OZELLIKLER.md (LOOKASIDE)
@@ -845,15 +847,16 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("malloc_usable_size", false),
     ("mathlib", true),
     ("mem3", false),
-    // C: 1. Port: 0, SQLITE_ENABLE_MEMSYS5 allocator is not ported; recorded in docs/OZELLIKLER.md (MEMSYS5)
-    ("mem5", false),
+    ("mem5", true),
     ("memdebug", false),
     ("memorydb", true),
     ("memorymanage", cfg!(feature = "memory-management")),
     ("mergesort", true),
     ("mmap", true),
     ("multiplex_ext_overwrite", false),
-    ("mutex", true),
+    // C: 1. Port: 0 (c-alt-katman deviation, K-2: raw function-pointer sqlite3_mutex_methods
+    // swap table is out of scope under #![forbid(unsafe_code)]).
+    ("mutex", false),
     ("mutex_noop", false),
     ("normalize", cfg!(feature = "normalize")),
     ("null_trim", cfg!(feature = "null-trim")),
@@ -4405,6 +4408,9 @@ fn dispatch_host_builtin(
                 if mem_fail {
                     return Ok("SQLITE_ERROR".to_owned());
                 }
+                if sqliters_types::membudget::init_heap().is_err() {
+                    return Ok("SQLITE_NOMEM".to_owned());
+                }
                 w.mem_init = true;
             }
             if !w.pcache_init {
@@ -6432,6 +6438,24 @@ fn dispatch_host_builtin(
             let (_, connection, _) = resolve_db_conn_and_cmd_name(host, &args[0])?;
             connection.db_release_memory().map_err(|e| TclControl::Error(sqlite_err_text(&e)))?;
             Ok("0".to_string())
+        }
+        // test_malloc.c:1013 test_config_heap: NBYTE NMINALLOC -> SQLITE_OK / SQLITE_MISUSE
+        "sqlite3_config_heap" => {
+            if args.len() != 2 {
+                return Err(TclControl::Error(format!(
+                    "wrong # args: should be \"{invoked_name} NBYTE NMINALLOC\""
+                )));
+            }
+            let int = |v: &String| {
+                parse_tcl_int(v.trim())
+                    .ok_or_else(|| TclControl::Error(format!("expected integer but got \"{v}\"")))
+            };
+            let (n_byte, mn_req) = (int(&args[0])?, int(&args[1])?);
+            if host.borrow().sqlite_initialized {
+                return Ok("SQLITE_MISUSE".to_owned());
+            }
+            sqliters_types::membudget::config_heap(n_byte, mn_req);
+            Ok("SQLITE_OK".to_owned())
         }
         // test_malloc.c test_config_pagecache: SIZE N -> {prior-size prior-n}
         "sqlite3_config_pagecache" => {

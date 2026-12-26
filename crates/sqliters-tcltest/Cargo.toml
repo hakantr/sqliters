@@ -107,6 +107,9 @@ module-comments = ["sqliters-core/module-comments", "sqliters-types/module-comme
 multithreaded-checks = ["sqliters-core/multithreaded-checks", "sqliters-types/multithreaded-checks"]
 # SQLITE_ENABLE_ORDEREDSETFUNC (compat alias for ordered-set-aggregates, off by default)
 orderedsetfunc = ["ordered-set-aggregates", "sqliters-core/orderedsetfunc", "sqliters-types/orderedsetfunc"]
+# SQLITE_ENABLE_MEMSYS3 / SQLITE_ENABLE_MEMSYS5 (R+ MemBudget heap ceiling, off by default)
+memsys3 = ["sqliters-core/memsys3", "sqliters-types/memsys3"]
+memsys5 = ["sqliters-core/memsys5", "sqliters-types/memsys5"]
 
 [[bin]]
 name = "testfixture"

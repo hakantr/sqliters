@@ -2222,3 +2222,96 @@ fn tombstone_bounds_and_recursion_guards() {
         ],
     });
 }
+
+/// U-B01 / K-8.1: `contentless_unindexed=1` without any `UNINDEXED` column creates no `%_content`
+/// shadow table. `ALTER TABLE ... RENAME TO ...` must succeed without `SQL logic error` or
+/// touching an unrelated user table named `<vtab>_content`, and `DROP TABLE` must never drop a
+/// pre-existing user `<vtab>_content` table. When an `UNINDEXED` column IS present, `%_content`
+/// continues to be renamed and dropped normally.
+#[test]
+fn u_b01_contentless_unindexed_without_unindexed_col_rename_and_drop() {
+    let conn = crate::Connection::open_in_memory().unwrap();
+
+    // Case 1: contentless_unindexed=1 with NO UNINDEXED columns, and no pre-existing ft_content.
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE ft_bare USING fts5(a, content='', contentless_unindexed=1);
+         INSERT INTO ft_bare(rowid, a) VALUES (1, 'alpha beta');
+         ALTER TABLE ft_bare RENAME TO ft_bare2;",
+    )
+    .unwrap();
+    let hits = conn
+        .query("SELECT rowid FROM ft_bare2 WHERE ft_bare2 MATCH 'alpha';", &[])
+        .unwrap();
+    assert_eq!(hits.rows.len(), 1);
+    assert_eq!(hits.rows[0].get_i64(0), Some(1));
+    conn.execute("DROP TABLE ft_bare2;").unwrap();
+
+    // Case 2: pre-existing user tables named `ft_content` and `ft2_content` must survive RENAME
+    // and DROP untouched when `ft` has no UNINDEXED columns.
+    conn.execute_batch(
+        "CREATE TABLE ft_content(x TEXT);
+         INSERT INTO ft_content VALUES ('user-data-1');
+         CREATE TABLE ft2_content(y TEXT);
+         INSERT INTO ft2_content VALUES ('user-data-2');
+         CREATE VIRTUAL TABLE ft USING fts5(a, content='', contentless_unindexed=1);
+         INSERT INTO ft(rowid, a) VALUES (7, 'gamma delta');
+         ALTER TABLE ft RENAME TO ft2;",
+    )
+    .unwrap();
+    assert_eq!(
+        conn.query("SELECT x FROM ft_content;", &[]).unwrap().rows[0].get_str(0),
+        Some("user-data-1")
+    );
+    assert_eq!(
+        conn.query("SELECT rowid FROM ft2 WHERE ft2 MATCH 'gamma';", &[])
+            .unwrap()
+            .rows[0]
+            .get_i64(0),
+        Some(7)
+    );
+    conn.execute("DROP TABLE ft2;").unwrap();
+    assert_eq!(
+        conn.query("SELECT x FROM ft_content;", &[]).unwrap().rows[0].get_str(0),
+        Some("user-data-1")
+    );
+    assert_eq!(
+        conn.query("SELECT y FROM ft2_content;", &[]).unwrap().rows[0].get_str(0),
+        Some("user-data-2")
+    );
+
+    // Case 3: contentless_unindexed=1 WITH an UNINDEXED column still owns `%_content` across
+    // RENAME and DROP.
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE ftu USING fts5(a, b UNINDEXED, content='', contentless_unindexed=1);
+         INSERT INTO ftu(rowid, a, b) VALUES (3, 'hello', 'meta');
+         ALTER TABLE ftu RENAME TO ftu2;",
+    )
+    .unwrap();
+    let row = conn
+        .query("SELECT rowid, b FROM ftu2 WHERE ftu2 MATCH 'hello';", &[])
+        .unwrap();
+    assert_eq!(row.rows.len(), 1);
+    assert_eq!(row.rows[0].get_i64(0), Some(3));
+    assert_eq!(row.rows[0].get_str(1), Some("meta"));
+    assert_eq!(
+        conn.query(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'ftu2_content';",
+            &[],
+        )
+        .unwrap()
+        .rows[0]
+        .get_i64(0),
+        Some(1)
+    );
+    conn.execute("DROP TABLE ftu2;").unwrap();
+    assert_eq!(
+        conn.query(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'ftu2_content';",
+            &[],
+        )
+        .unwrap()
+        .rows[0]
+        .get_i64(0),
+        Some(0)
+    );
+}

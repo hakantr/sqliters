@@ -592,6 +592,8 @@ pub fn compile_options() -> Vec<&'static str> {
         ("ENABLE_IOTRACE", cfg!(feature = "iotrace")),
         ("ENABLE_MEMORY_MANAGEMENT", cfg!(feature = "memory-management")),
         ("ENABLE_MEMSTATVTAB", cfg!(feature = "memstatvtab")),
+        ("ENABLE_MEMSYS3", cfg!(feature = "memsys3")),
+        ("ENABLE_MEMSYS5", cfg!(feature = "memsys5")),
         ("ENABLE_MULTIPLEX", cfg!(feature = "multiplex")),
         ("ENABLE_NORMALIZE", cfg!(feature = "normalize")),
         ("ENABLE_NULL_TRIM", cfg!(feature = "null-trim")),
