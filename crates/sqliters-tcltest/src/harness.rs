@@ -837,8 +837,9 @@ pub const PHASE1_CAPABILITY_TABLE: &[(&str, bool)] = &[
     ("lfs", true),
     ("like_match_blobs", true),
     ("like_opt", true),
-    // C: 1. Port: 0, loading C shared objects needs FFI; recorded in docs/OZELLIKLER.md (LOAD_EXTENSION)
-    ("load_ext", false),
+    // In-process auto_extension and built-in extension loading (K-3: external C .so/dlopen
+    // remains out of scope under #![forbid(unsafe_code)]).
+    ("load_ext", true),
     ("localtime", true),
     ("lock_proxy_pragmas", false),
     // C: 1. Port: 0, lookaside slots are not ported; the decision is recorded in docs/OZELLIKLER.md (LOOKASIDE)
