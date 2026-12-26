@@ -396,7 +396,11 @@ Kullanıcı kararı (2026-12-05): bellek bütçesi (R+) tam eşlik çalışması
 
 ## Faz 7 — Performans ≤ C
 
-- [ ] F7.1 Taban (`K-6` Seçenek A sırası: `K-1`..`K-5` temizliklerinden hemen sonra, Faz G'den önce kurulur): C'ye karşı `speedtest1` (C'nin `test/speedtest1.c`; Rust karşılığı API üzerinden), `speedbench` W01–W14 ve `./sqltest` CLI işleri. Süre, tepe RSS ve ikili boyutu ölçülür. Kayıt `benchmarks/main/`'e.
+- [x] F7.1 Taban (`96e49403`, `9f791c33`, birleştirme Tur 36, `benchmarks/main/taban.md`): Canlı C trunk `3.56.0` (`755bcffd`, `-O3`) referansına karşı 3 paketin tamamı `%100` çıktı/hash doğrulamasıyla ölçüldü:
+  - **`speedbench` (`W01`–`W14`, 14/14 FNV-1a eşit):** geomean **`4.06x`** (`disk_wal` **`3.54x`**, `:memory:` uzantı **`6.70x`**; toplam medyan `1,480.76 ms` vs `306.83 ms`), Suite Peak RSS `10,968 KiB` vs `6,024 KiB` (**`1.82x`**);
+  - **`speedtest1 --testset main --size 100` (32/32 görev, 23.67 MB `Verification Hash` bayt-bayt eşit):** toplam medyan `13,498.22 ms` vs `4,902.00 ms` (**`2.75x`**, görev geomean **`3.28x`**), Peak RSS `15,872 KiB` vs `10,096 KiB` (**`1.57x`**);
+  - **`./sqltest` (7 CLI ailesi, 7/7 `stdout SHA-256` eşit):** geomean **`3.63x`** (`1,052.20 ms` vs `252.20 ms`), en yüksek aile Peak RSS `13,632 KiB` vs `8,584 KiB` (**`1.59x`**);
+  - **CLI İkili Boyutu (`target/release/sqliters` vs `sqlite3_o3`):** `7,956.9 KiB` vs `2,372.8 KiB` (**`3.35x`**; `.text` `6,463.6 KiB` vs `1,831.8 KiB`, `.eh_frame` `745.5 KiB` vs `154.3 KiB`).
 - [ ] F7.2 Profilleme: VDBE dağıtımı, `Mem` temsili, kayıt çözme, btree imleci, pager ve önbellek. Her adım tek değişiklik, tek ölçüm, tek commit.
 - [ ] F7.3 Deney izleri (`docs/ILERI_SURUM.md` §D, kullanıcı kararı `K-7` Seçenek A, 2026-12-26): `swar`, `morsel`, `io-mmap`, `pgo` (`llvm-tools-preview` kuruldu), `hibrit`. Satır içi `asm!` yasaktır; çekirdek `%100 #![forbid(unsafe_code)]` korunur, tüm güvenli SIMD/SWAR/algoritmik yollar tüketilmeden `core::arch` `unsafe` yaprak `sqliters-simd` crate'i açılmaz. Her iz C çıktısını değiştirmeden ölçülür.
 - [ ] F7.5 Modül deyimlerinin maliyeti (2026-12-05 bulgusu): fts5/rtree gölge tablo erişimi C'nin kalıcı deyimleriyle makinede koşuyor (cd07a03, 42745ac). Doğrudan btree erişimine göre ~%55 yavaş (fts5corrupt2 30 → 47 sn, hata ayıklama derlemesi). C'de aynı deyimler hızlıdır: makinenin basit programları (tek satır okuma, REPLACE) koşturma maliyeti incelenecek: VM kurulumu, `Mem` kopyaları, imleç açma.
