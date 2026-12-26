@@ -319,9 +319,8 @@ pub fn sqlite3_start_table(
     }
 
     // Make sure the new table name does not collide with an existing index or table name in
-    // the same database. Note that the name collision checks are skipped while the schema is
-    // loaded (IN_SPECIAL_PARSE / db->init.busy).
-    if p.e_parse_mode == 0 && !p.db.init_busy {
+    // the same database (build.c:1399: skipped only for IN_SPECIAL_PARSE).
+    if p.e_parse_mode == 0 {
         let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
         let t = crate::schema::sqlite3_find_table(p, &z_name, Some(&z_db));
         if t.nn() {
@@ -329,14 +328,14 @@ pub fn sqlite3_start_table(
                 let what = if p.tab(t).is_view() { "view" } else { "table" };
                 let msg = pfmsg("%s %s already exists", pf![what, p.tok_str(&name)]);
                 p.error_msg_tok(msg, &name);
-            } else {
+            } else if !p.db.init_busy {
                 crate::build::sqlite3_code_verify_schema(p, i_db);
                 crate::ddl::sqlite3_force_not_read_only(p);
             }
             p.check_schema = true;
             return;
         }
-        if sqlite3_find_index(p, &z_name, Some(&z_db)).nn() {
+        if !p.db.init_busy && sqlite3_find_index(p, &z_name, Some(&z_db)).nn() {
             p.error_msgf("there is already an index named %s", &pf![z_name]);
             p.check_schema = true;
             return;
@@ -1237,6 +1236,14 @@ pub fn sqlite3_end_table(
     let tab_db = p.db.a_db[p.tab(tab).i_db.max(0) as usize].z_db_s_name.clone();
     if select.is_null() && crate::vtab::sqlite3_shadow_table_name(p, &p.tab(tab).z_name.clone(), Some(&tab_db)) {
         p.tabm(tab).tab_flags |= TF_Shadow;
+    }
+
+    // build.c:2822 (trunk 034c950): VACUUM never generates CREATE TABLE AS SELECT.
+    // This statement must come from a corrupt sqlite_schema entry.
+    if select.nn() && (p.db.m_db_flags & DBFLAG_Vacuum as u32) != 0 {
+        p.n_err += 1;
+        p.rc = SQLITE_CORRUPT;
+        return;
     }
 
     // If the db->init.busy is 1 it means we are reading the SQL off the "sqlite_schema" or

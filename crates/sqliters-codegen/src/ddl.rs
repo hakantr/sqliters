@@ -264,6 +264,7 @@ pub fn create_table_stmt(p: &Parse, tab: TableId) -> String {
     out.push(b'(');
     const AZ_TYPE: [&str; 6] = ["", " TEXT", " NUM", " INT", " REAL", " NUM"];
     for c in &t.a_col {
+        debug_assert!(c.affinity != SQLITE_AFF_FLEXNUM);
         out.extend_from_slice(z_sep.as_bytes());
         z_sep = z_sep2;
         ident_put(&mut out, &c.z_cn_name);
@@ -385,7 +386,12 @@ pub fn end_table_code(
         if sel_tab.is_null() {
             return;
         }
-        let cols = std::mem::take(&mut p.tabm(sel_tab).a_col);
+        let mut cols = std::mem::take(&mut p.tabm(sel_tab).a_col);
+        for col in &mut cols {
+            if col.affinity == SQLITE_AFF_FLEXNUM {
+                col.affinity = SQLITE_AFF_NUMERIC; // build.c:3041 (trunk 7dbbf70)
+            }
+        }
         {
             let t = p.tabm(tab);
             t.n_nv_col = cols.len() as i16;

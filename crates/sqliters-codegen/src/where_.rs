@@ -4080,15 +4080,14 @@ fn where_path_satisfies_order_by(
                     }
                 }
                 if is_match && (sf & KEYINFO_ORDER_BIGNULL) != 0 {
-                    // (trunk 8351ef7, 14913b9) If this is the PK of a WITHOUT ROWID table, do
-                    // not use any field past nKeyCol for a NULLS LAST sort. If ALTER TABLE has
-                    // been used to add columns to the table, this field may not be present in
-                    // all records, which causes problems for the seeks used by NULLS LAST
-                    // sorts.
+                    // (trunk 8351ef7, 14913b9, f60106a) If this is the PK of a WITHOUT ROWID
+                    // table, do not use any field past nKeyCol for a NULLS LAST sort. Also,
+                    // NULLS LAST sort is not used together with WHERE_IN_SEEKSCAN (where.c:5624).
                     if j == n_eq
                         && (j < n_key_col as usize
                             || p.tab(p.idx(index).p_table).has_rowid()
                             || p.idx(index).idx_type != SQLITE_IDXTYPE_PRIMARYKEY as u8)
+                        && (w.loops[cur_loop].ws_flags & WHERE_IN_SEEKSCAN as u32) == 0
                     {
                         w.loops[cur_loop].ws_flags |= WHERE_BIGNULL_SORT as u32;
                     } else {
