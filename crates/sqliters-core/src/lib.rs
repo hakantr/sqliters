@@ -107,8 +107,9 @@ pub use sqliters_types::{
     VirtualTableModule,
 };
 use sqliters_types::{
-    ConflictResolutionEffect, DatabaseKind, ErrorCode, LockGeometry, Pgno, Result, SQLITE_DEFAULT_PAGE_SIZE, SQLITE_MAX_FUNCTION_ARG, SQLITE_MAX_LENGTH,
-    SqliteError, TextEncoding, Value, extended,
+    ConflictResolutionEffect, DatabaseKind, ErrorCode, LockGeometry, Pgno, Result,
+    SQLITE_DEFAULT_PAGE_SIZE, SQLITE_MAX_FUNCTION_ARG, SQLITE_MAX_LENGTH, SqliteError,
+    StorageClass, TextEncoding, Value, extended,
 };
 pub use sqliters_vdbe::BtreeAccess;
 #[cfg(feature = "stmt-scanstatus")]
@@ -605,6 +606,82 @@ impl Row {
             Value::Blob(b) => Some(b.as_slice()),
             _ => None,
         }
+    }
+
+    /// Returns raw UTF-8 bytes of a SQL TEXT column (`Value::Text` or `Value::RawText`) without
+    /// lossy UTF-8 replacement (`C-47`), or `None` if the column is out of bounds or not TEXT.
+    #[inline]
+    pub fn get_text_bytes(&self, idx: usize) -> Option<&[u8]> {
+        self.values.get(idx).and_then(Value::as_text_bytes)
+    }
+
+    /// Number of columns in this row (`sqlite3_data_count`).
+    #[inline]
+    pub fn column_count(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Fundamental storage class of column `idx` (`sqlite3_column_type`).
+    #[inline]
+    pub fn column_type(&self, idx: usize) -> StorageClass {
+        self.values
+            .get(idx)
+            .map_or(StorageClass::Null, Value::storage_class)
+    }
+
+    /// Column `idx` coerced to 32-bit signed integer (`sqlite3_column_int`).
+    #[inline]
+    pub fn column_int(&self, idx: usize) -> i32 {
+        self.column_int64(idx) as i32
+    }
+
+    /// Column `idx` coerced to 64-bit signed integer (`sqlite3_column_int64`).
+    #[inline]
+    pub fn column_int64(&self, idx: usize) -> i64 {
+        self.values.get(idx).map_or(0, Value::to_integer_lossy)
+    }
+
+    /// Column `idx` coerced to 64-bit IEEE float (`sqlite3_column_double`).
+    #[inline]
+    pub fn column_double(&self, idx: usize) -> f64 {
+        self.values.get(idx).map_or(0.0, Value::to_real_lossy)
+    }
+
+    /// Column `idx` coerced to UTF-8 text (`sqlite3_column_text`, lossy for non-UTF-8 bytes;
+    /// use [`Self::column_text_bytes`] for lossless raw bytes). Returns `None` for `NULL`.
+    #[inline]
+    pub fn column_text(&self, idx: usize) -> Option<String> {
+        let v = self.values.get(idx)?;
+        if v.is_null() {
+            None
+        } else {
+            Some(v.to_text_lossy())
+        }
+    }
+
+    /// Column `idx` as lossless SQL TEXT bytes (`sqlite3_column_text` without `U+FFFD`
+    /// corruption on `Value::RawText`, `C-47`). Returns `None` for `NULL` or out-of-bounds.
+    #[inline]
+    pub fn column_text_bytes(&self, idx: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.values.get(idx).and_then(Value::to_text_bytes)
+    }
+
+    /// Byte length of column `idx` as UTF-8 text or BLOB (`sqlite3_column_bytes`).
+    #[inline]
+    pub fn column_bytes(&self, idx: usize) -> usize {
+        self.column_text_bytes(idx).map_or(0, |b| b.len())
+    }
+
+    /// Column `idx` as raw BLOB/TEXT bytes (`sqlite3_column_blob`). Returns `None` for `NULL`.
+    #[inline]
+    pub fn column_blob(&self, idx: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.column_text_bytes(idx)
+    }
+
+    /// Raw [`Value`] reference for column `idx` (`sqlite3_column_value`).
+    #[inline]
+    pub fn column_value(&self, idx: usize) -> Option<&Value> {
+        self.values.get(idx)
     }
 }
 
@@ -5785,6 +5862,12 @@ impl Connection {
         self.prepare_with_mode(sql, PrepareMode::V2)
     }
 
+    /// Alias of [`Self::prepare`] matching C's `sqlite3_prepare_v2`.
+    #[inline]
+    pub fn prepare_v2(&self, sql: &str) -> Result<Statement> {
+        self.prepare(sql)
+    }
+
     /// Test oracle of the port of C's code generator: the program the generator builds for
     /// the statement `sql` in the connection's current state (what `sqlite3_prepare_v2`
     /// would build in C). `Err` carries C's compile error (`"error: ..."`) or the part of the
@@ -6591,6 +6674,13 @@ impl Connection {
         })
     }
 
+    /// `sqlite3_db_status(db, op, &cur, &hiwtr, resetFlag)` (32-bit wrapper over [`Self::db_status64`]).
+    #[inline]
+    pub fn db_status(&self, op: i32, reset: bool) -> Result<(i32, i32)> {
+        let (cur, hi) = self.db_status64(op, reset)?;
+        Ok((cur as i32, hi as i32))
+    }
+
     /// `sqlite3_db_status64(db, op, &cur, &hiwtr, resetFlag)` (status.c): `(current,
     /// highwater)` for a SQLITE_DBSTATUS_* verb, or SQLITE_ERROR for an unknown one.
     pub fn db_status64(&self, op: i32, reset: bool) -> Result<(i64, i64)> {
@@ -6990,18 +7080,30 @@ impl Connection {
         self.shared.mirror_last_insert_rowid.load(Ordering::Acquire)
     }
 
-    /// Number of rows modified by the most recent `INSERT`, `UPDATE`, or `DELETE` (`sqlite3_changes64`).
+    /// Number of rows modified by the most recent `INSERT`, `UPDATE`, or `DELETE` (`sqlite3_changes`).
     /// Lock-free atomic load safe to call from callbacks/hooks and other threads.
     #[inline]
     pub fn changes(&self) -> u64 {
         self.shared.mirror_changes.load(Ordering::Acquire)
     }
 
-    /// Total number of rows modified since this connection was opened (`sqlite3_total_changes64`).
+    /// 64-bit signed row count modified by the most recent DML (`sqlite3_changes64`).
+    #[inline]
+    pub fn changes64(&self) -> i64 {
+        self.changes() as i64
+    }
+
+    /// Total number of rows modified since this connection was opened (`sqlite3_total_changes`).
     /// Lock-free atomic load safe to call from callbacks/hooks and other threads.
     #[inline]
     pub fn total_changes(&self) -> u64 {
         self.shared.mirror_total_changes.load(Ordering::Acquire)
+    }
+
+    /// 64-bit signed total row count modified since this connection was opened (`sqlite3_total_changes64`).
+    #[inline]
+    pub fn total_changes64(&self) -> i64 {
+        self.total_changes() as i64
     }
 
     /// Returns `true` if the connection is in autocommit mode (`sqlite3_get_autocommit`).
@@ -7009,6 +7111,12 @@ impl Connection {
     #[inline]
     pub fn is_autocommit(&self) -> bool {
         self.shared.mirror_autocommit.load(Ordering::Acquire)
+    }
+
+    /// Alias of [`Self::is_autocommit`] matching C's `sqlite3_get_autocommit`.
+    #[inline]
+    pub fn get_autocommit(&self) -> bool {
+        self.is_autocommit()
     }
 
     /// `sqlite3_db_cacheflush(db)`: writes the unreferenced dirty pages of every database in
@@ -9876,6 +9984,8 @@ pub struct Statement {
     ignored_fk_parent_tables: Vec<(DatabaseId, String)>,
     unparsed_tail: String,
     lifecycle: StatementLifecycle,
+    /// Most recent row yielded by [`Statement::step`] (`sqlite3_column_*` accessors).
+    current_row: Option<Row>,
     /// The error of a scan that failed after it had produced rows: reported once the rows
     /// are used up (see `StmtTxTracker::partial_rows`).
     deferred_error: Option<SqliteError>,
@@ -12419,6 +12529,7 @@ impl Statement {
             ignored_fk_parent_tables: artifacts.ignored_fk_parent_tables,
             unparsed_tail,
             lifecycle: StatementLifecycle::Ready,
+            current_row: None,
             deferred_error: None,
             c_prepared_pragma,
             c_vacuum,
@@ -12759,6 +12870,98 @@ impl Statement {
         &self.column_names
     }
 
+    /// Name of result column `col_idx` (`sqlite3_column_name`).
+    #[inline]
+    pub fn column_name(&self, col_idx: usize) -> Option<&str> {
+        self.column_names.get(col_idx).map(String::as_str)
+    }
+
+    /// Most recent row produced by [`Self::step`] (`Some` while paused on `StepResult::Row`).
+    #[inline]
+    pub fn current_row(&self) -> Option<&Row> {
+        self.current_row.as_ref()
+    }
+
+    /// Number of columns in the current result row (`sqlite3_data_count`).
+    #[inline]
+    pub fn data_count(&self) -> usize {
+        self.current_row.as_ref().map_or(0, Row::len)
+    }
+
+    /// Fundamental storage class of column `col_idx` in the current row (`sqlite3_column_type`).
+    #[inline]
+    pub fn column_type(&self, col_idx: usize) -> StorageClass {
+        self.current_row
+            .as_ref()
+            .map_or(StorageClass::Null, |r| r.column_type(col_idx))
+    }
+
+    /// Column `col_idx` of the current row as 32-bit signed integer (`sqlite3_column_int`).
+    #[inline]
+    pub fn column_int(&self, col_idx: usize) -> i32 {
+        self.current_row
+            .as_ref()
+            .map_or(0, |r| r.column_int(col_idx))
+    }
+
+    /// Column `col_idx` of the current row as 64-bit signed integer (`sqlite3_column_int64`).
+    #[inline]
+    pub fn column_int64(&self, col_idx: usize) -> i64 {
+        self.current_row
+            .as_ref()
+            .map_or(0, |r| r.column_int64(col_idx))
+    }
+
+    /// Column `col_idx` of the current row as 64-bit IEEE float (`sqlite3_column_double`).
+    #[inline]
+    pub fn column_double(&self, col_idx: usize) -> f64 {
+        self.current_row
+            .as_ref()
+            .map_or(0.0, |r| r.column_double(col_idx))
+    }
+
+    /// Column `col_idx` of the current row as UTF-8 text (`sqlite3_column_text`, lossy for
+    /// invalid UTF-8; use [`Self::column_text_bytes`] for lossless raw bytes).
+    #[inline]
+    pub fn column_text(&self, col_idx: usize) -> Option<String> {
+        self.current_row
+            .as_ref()
+            .and_then(|r| r.column_text(col_idx))
+    }
+
+    /// Column `col_idx` of the current row as lossless SQL TEXT bytes (`sqlite3_column_text`
+    /// preserving `Value::RawText` without `U+FFFD` corruption, `C-47`).
+    #[inline]
+    pub fn column_text_bytes(&self, col_idx: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.current_row
+            .as_ref()
+            .and_then(|r| r.column_text_bytes(col_idx))
+    }
+
+    /// Byte length of column `col_idx` in the current row (`sqlite3_column_bytes`).
+    #[inline]
+    pub fn column_bytes(&self, col_idx: usize) -> usize {
+        self.current_row
+            .as_ref()
+            .map_or(0, |r| r.column_bytes(col_idx))
+    }
+
+    /// Column `col_idx` of the current row as raw bytes (`sqlite3_column_blob`).
+    #[inline]
+    pub fn column_blob(&self, col_idx: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.current_row
+            .as_ref()
+            .and_then(|r| r.column_blob(col_idx))
+    }
+
+    /// Raw [`Value`] reference for column `col_idx` in the current row (`sqlite3_column_value`).
+    #[inline]
+    pub fn column_value(&self, col_idx: usize) -> Option<&Value> {
+        self.current_row
+            .as_ref()
+            .and_then(|r| r.column_value(col_idx))
+    }
+
     /// Declared column type string (`sqlite3_column_decltype`) for result column `col_idx`, if
     /// the column directly references a table or virtual table column.
     pub fn column_decltype(&self, col_idx: usize) -> Option<String> {
@@ -13001,6 +13204,42 @@ impl Statement {
         Ok(self)
     }
 
+    /// Binds `NULL` to a 1-based parameter (`sqlite3_bind_null`).
+    #[inline]
+    pub fn bind_null(&mut self, index_1_based: usize) -> Result<&mut Self> {
+        self.bind(index_1_based, Value::Null)
+    }
+
+    /// Binds a 32-bit signed integer to a 1-based parameter (`sqlite3_bind_int`).
+    #[inline]
+    pub fn bind_int(&mut self, index_1_based: usize, value: i32) -> Result<&mut Self> {
+        self.bind(index_1_based, Value::Integer(i64::from(value)))
+    }
+
+    /// Binds a 64-bit signed integer to a 1-based parameter (`sqlite3_bind_int64`).
+    #[inline]
+    pub fn bind_int64(&mut self, index_1_based: usize, value: i64) -> Result<&mut Self> {
+        self.bind(index_1_based, Value::Integer(value))
+    }
+
+    /// Binds a 64-bit IEEE float to a 1-based parameter (`sqlite3_bind_double`).
+    #[inline]
+    pub fn bind_double(&mut self, index_1_based: usize, value: f64) -> Result<&mut Self> {
+        self.bind(index_1_based, Value::real(value))
+    }
+
+    /// Binds raw bytes as a BLOB to a 1-based parameter (`sqlite3_bind_blob`).
+    #[inline]
+    pub fn bind_blob(&mut self, index_1_based: usize, bytes: impl Into<Vec<u8>>) -> Result<&mut Self> {
+        self.bind(index_1_based, Value::Blob(bytes.into()))
+    }
+
+    /// Binds raw UTF-8 bytes as SQL TEXT without lossy `U+FFFD` conversion (`sqlite3_bind_text`, `C-47`).
+    #[inline]
+    pub fn bind_raw_text(&mut self, index_1_based: usize, bytes: impl Into<Vec<u8>>) -> Result<&mut Self> {
+        self.bind(index_1_based, Value::from_utf8_or_raw(bytes.into()))
+    }
+
     /// Binds a 1-based text parameter (`sqlite3_bind_text`) from a borrowed `&str`, reusing any
     /// existing `String` buffer in the parameter slot without locking the connection gate.
     #[inline]
@@ -13160,6 +13399,7 @@ impl Statement {
     }
 
     pub fn reset(&mut self) -> Result<()> {
+        self.current_row = None;
         self.c_write_schema_retries = 0;
         self.deferred_error = None;
         if self.profile_start.is_some() {
@@ -13199,6 +13439,7 @@ impl Statement {
         let Some(hid) = self.handle_id else {
             return Err(SqliteError::misuse("statement already finalized"));
         };
+        self.current_row = None;
         // (sqlite3VdbeRewind: pc = -1) whether the statement ran an instruction, `p->pc>=0`
         let unstarted = std::mem::take(&mut self.c_v1_expired_before_run);
         let col_oom = std::mem::take(&mut self.c_column_malloc_failed);
@@ -13639,6 +13880,10 @@ impl Statement {
     /// connection lease, preserves bound parameters, and starts a fresh execution.
     pub fn step(&mut self) -> Result<StepResult> {
         let res = self.step_inner();
+        self.current_row = match &res {
+            Ok(StepResult::Row(row)) => Some(row.clone()),
+            _ => None,
+        };
         self.shared.mirror_error_offset.store(-1, Ordering::Relaxed);
         #[cfg(feature = "unlock-notify")]
         if !matches!(res, Ok(StepResult::Row(_)))
@@ -13946,6 +14191,7 @@ impl Statement {
         let Some(hid) = self.handle_id else {
             return Err(SqliteError::misuse("statement already finalized"));
         };
+        self.current_row = None;
 
         // vdbeapi.c:838-850 (`sqlite3Step`): if `columnMallocFailure` set `p->rc = SQLITE_NOMEM`
         // during a prior `sqlite3_column_*` call on the current row, halt immediately with NOMEM

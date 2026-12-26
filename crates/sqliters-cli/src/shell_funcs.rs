@@ -200,7 +200,7 @@ fn edit_func(args: &[RuntimeValue]) -> Result<RuntimeValue> {
             }
             p.truncate(j);
         }
-        Ok(RuntimeValue::plain(Value::Text(String::from_utf8_lossy(&p).into_owned())))
+        Ok(RuntimeValue::plain(Value::from_utf8_or_raw(p)))
     })();
     let _ = std::fs::remove_file(&z_temp_file);
     result

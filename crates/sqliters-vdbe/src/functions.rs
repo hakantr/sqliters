@@ -825,7 +825,7 @@ fn eval_scalar_function_plain(
             check_arity(name, args, 1, 1)?;
             let lim = usize::try_from(ctx.effective_length_limit()).unwrap_or(0);
             let b = crate::func_c::quote_value(&args[0], false, TextEncoding::Utf8, lim)?;
-            Ok(Value::Text(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())))
+            Ok(Value::from_utf8_or_raw(b))
         }
         "ZEROBLOB" => {
             check_arity(name, args, 1, 1)?;
@@ -949,7 +949,7 @@ fn eval_scalar_function_plain(
             let fmt_owned;
             let fmt: &[u8] = match &args[0] {
                 Value::Text(s) => s.as_bytes(),
-                Value::Blob(b) => b.as_slice(),
+                Value::Blob(b) | Value::RawText(b) => b.as_slice(),
                 other => {
                     fmt_owned = other.to_text_lossy();
                     fmt_owned.as_bytes()
@@ -2393,10 +2393,13 @@ fn distinct_binary_key(v: &Value) -> Vec<u8> {
 }
 
 #[inline]
-fn value_to_text_in_encoding(v: &Value, encoding: TextEncoding) -> String {
+fn value_to_text_bytes_in_encoding<'a>(v: &'a Value, encoding: TextEncoding) -> std::borrow::Cow<'a, [u8]> {
     match v {
-        Value::Blob(b) => encoding.decode_bytes(b),
-        other => other.to_text_lossy(),
+        Value::Text(s) => std::borrow::Cow::Borrowed(s.as_bytes()),
+        Value::RawText(b) => std::borrow::Cow::Borrowed(b.as_slice()),
+        Value::Blob(b) if encoding == TextEncoding::Utf8 => std::borrow::Cow::Borrowed(b.as_slice()),
+        Value::Blob(b) => std::borrow::Cow::Owned(encoding.decode_bytes(b).into_bytes()),
+        other => std::borrow::Cow::Owned(other.to_text_lossy().into_bytes()),
     }
 }
 
@@ -2499,7 +2502,7 @@ impl AggregateAccumulator {
             }
             return jacc.step(args);
         }
-        let plain: Vec<Value> = args.iter().map(|rv| rv.value.clone()).collect();
+        let plain: Vec<Value> = args.iter().map(RuntimeValue::value_with_raw_text).collect();
         self.step_with_cmp(&plain, cmp_fn)
     }
 
@@ -2580,26 +2583,26 @@ impl AggregateAccumulator {
                 // 1-arg uses ","; 2-arg with NULL separator uses "" (`nSep = 0`).
                 // func.c:2299-2356: `firstTerm = str.mxAlloc==0; str.mxAlloc = aLimit[SQLITE_LIMIT_LENGTH]`; the separator
                 // and the value are appended to the accumulator, whose Enlarge decides TOOBIG
-                let text = value_to_text_in_encoding(first, self.encoding);
+                let text = value_to_text_bytes_in_encoding(first, self.encoding);
                 self.concat_buf.set_mx_alloc(usize::try_from(current_length_limit()).unwrap_or(0));
                 if self.concat_count == 0 {
                     self.concat_count = 1;
                 } else {
-                    let sep = match args.get(1) {
-                        None => ",".to_owned(),
-                        Some(Value::Null) => String::new(),
-                        Some(v) => value_to_text_in_encoding(v, self.encoding),
+                    let sep: std::borrow::Cow<'_, [u8]> = match args.get(1) {
+                        None => std::borrow::Cow::Borrowed(b","),
+                        Some(Value::Null) => std::borrow::Cow::Borrowed(b""),
+                        Some(v) => value_to_text_bytes_in_encoding(v, self.encoding),
                     };
                     self.concat_sep_lens.push_back(sep.len());
                     // argc==1: sqlite3_str_appendchar(&str, 1, ','); argc==2: append(zSep, nSep) unless zSep is NULL
                     if args.len() == 1 {
                         self.concat_buf.append_char(1, b',');
                     } else if !matches!(args.get(1), Some(Value::Null)) {
-                        self.concat_buf.append(sep.as_bytes());
+                        self.concat_buf.append(&sep);
                     }
                     self.concat_count += 1;
                 }
-                self.concat_buf.append(text.as_bytes());
+                self.concat_buf.append(&text);
             }
             AggregateKind::JsonGroupArray
             | AggregateKind::JsonbGroupArray
@@ -2620,7 +2623,7 @@ impl AggregateAccumulator {
             jacc.inverse();
             return Ok(());
         }
-        let plain: Vec<Value> = args.iter().map(|rv| rv.value.clone()).collect();
+        let plain: Vec<Value> = args.iter().map(RuntimeValue::value_with_raw_text).collect();
         self.inverse(&plain)
     }
 
@@ -2661,7 +2664,7 @@ impl AggregateAccumulator {
                 if first.is_null() {
                     return Ok(());
                 }
-                let val_len = value_to_text_in_encoding(first, self.encoding).len();
+                let val_len = value_to_text_bytes_in_encoding(first, self.encoding).len();
                 self.concat_count = self.concat_count.saturating_sub(1);
                 let sep_len = self.concat_sep_lens.pop_front().unwrap_or(0);
                 // func.c:2390-2400 groupConcatInverse: nChar -= nVS (memmove); `if( nAccum==0 ) mxAlloc = 0`
@@ -2698,7 +2701,7 @@ impl AggregateAccumulator {
     /// Reads the current window value without consuming or resetting accumulator state (`xValue`).
     pub fn value(&self) -> Result<Value> {
         if let Some(jacc) = &self.json_accum {
-            return jacc.compute().map(|rv| rv.value);
+            return jacc.compute().map(|rv| rv.value_with_raw_text());
         }
         match self.kind {
             AggregateKind::CountStar | AggregateKind::Count => Ok(Value::Integer(self.count)),
@@ -2713,8 +2716,7 @@ impl AggregateAccumulator {
                     // sqlite3_result_str(): accError TOOBIG is sqlite3_result_error_toobig(), NOMEM is nomem
                     Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"))
                 } else {
-                    let b = self.concat_buf.value().to_vec();
-                    Ok(Value::Text(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())))
+                    Ok(Value::from_utf8_or_raw(self.concat_buf.value().to_vec()))
                 }
             }
             AggregateKind::JsonGroupArray

@@ -516,7 +516,10 @@ pub fn decode_serial_value_with_encoding(
         // sqlite3VdbeSerialGet(): 10 (NULL with the no-change flag) and 11 (reserved) are NULL
         10 | 11 => Ok(Value::Null),
         n if (n & 1) == 0 => Ok(Value::Blob(buf.to_vec())),
-        _ => Ok(Value::Text(enc.decode_bytes(buf))),
+        _ => match enc {
+            TextEncoding::Utf8 => Ok(Value::from_utf8_or_raw(buf.to_vec())),
+            _ => Ok(Value::Text(enc.decode_bytes(buf))),
+        },
     }
 }
 
@@ -582,7 +585,7 @@ pub fn decode_serial_value_pooled(
                     out_s.push_str(s);
                     Ok(Value::Text(out_s))
                 }
-                Err(_) => Ok(Value::Text(String::from_utf8_lossy(buf).into_owned())),
+                Err(_) => Ok(Value::RawText(buf.to_vec())),
             },
             _ => Ok(Value::Text(enc.decode_bytes(buf))),
         },

@@ -310,11 +310,11 @@ impl JsonEachCursor {
                     let key = self.a_parent[n_parent - 1].i_key;
                     append_path_name(self.e_type, &self.s_parse, self.i, key, &mut full);
                 }
-                plain(Value::Text(String::from_utf8_lossy(&full.buf).into_owned()))
+                plain(Value::from_utf8_or_raw(full.buf))
             }
             JEACH_PATH => {
                 let n = self.path_length();
-                plain(Value::Text(String::from_utf8_lossy(&self.path.buf[..n]).into_owned()))
+                plain(Value::from_utf8_or_raw(self.path.buf[..n].to_vec()))
             }
             JEACH_JSON => {
                 if self.s_parse.z_json.is_none() {
@@ -323,13 +323,13 @@ impl JsonEachCursor {
                     // sqlite3_result_text(ctx, zJson, -1): up to the first NUL
                     let z = self.s_parse.zjson();
                     let end = z.iter().position(|&c| c == 0).unwrap_or(z.len());
-                    plain(Value::Text(String::from_utf8_lossy(&z[..end]).into_owned()))
+                    plain(Value::from_utf8_or_raw(z[..end].to_vec()))
                 }
             }
             _ => {
                 // JEACH_ROOT
                 let n = (self.n_root as usize).min(self.path.buf.len());
-                plain(Value::Text(String::from_utf8_lossy(&self.path.buf[..n]).into_owned()))
+                plain(Value::from_utf8_or_raw(self.path.buf[..n].to_vec()))
             }
         }
     }
