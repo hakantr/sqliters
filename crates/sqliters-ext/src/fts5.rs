@@ -168,11 +168,8 @@ struct Fts5Config {
     detail: DetailMode,
     contentless_delete: bool,
     /// Contentless table that still stores its UNINDEXED columns in `%_content`
-    /// (`contentless_unindexed=1`, C `FTS5_CONTENT_UNINDEXED`).
+    /// (`contentless_unindexed=1` with at least one UNINDEXED column, C `FTS5_CONTENT_UNINDEXED`).
     unindexed_content: bool,
-    /// `bContentlessUnindexed`: the `contentless_unindexed=1` option as given (a contentless
-    /// table without UNINDEXED columns has it but no `%_content`).
-    contentless_unindexed: bool,
     /// `locale=1`: `%_content` carries one `l<N>` column per indexed column.
     locale: bool,
     /// `tokendata=1` (`bTokendata`).
@@ -621,7 +618,6 @@ impl Fts5Config {
             detail: b.detail.unwrap_or(DetailMode::Full),
             contentless_delete: b.contentless_delete,
             unindexed_content,
-            contentless_unindexed: b.contentless_unindexed,
             locale: b.locale,
             tokendata: b.tokendata,
             locale_hdr: [0; 16],
@@ -3476,9 +3472,11 @@ impl VirtualTable for Fts5Table {
         if self.cfg.columnsize {
             suffixes.push("docsize");
         }
-        // "if( pConfig->eContent==FTS5_CONTENT_NORMAL || pConfig->bContentlessUnindexed )"
-        // (trunk 4259cf5)
-        if matches!(self.cfg.content_mode, ContentMode::Normal) || self.cfg.contentless_unindexed {
+        // U-B01 / K-8.1: a contentless_unindexed=1 table only creates a `%_content` shadow table
+        // when at least one column is UNINDEXED (`unindexed_content`, matching `has_content_table()`
+        // in `create_all`). Checking raw `contentless_unindexed` would fail RENAME with SQL logic
+        // error or silently rename/drop an unrelated user table named `<vtab>_content`.
+        if self.cfg.has_content_table() {
             suffixes.push("content");
         }
         for suf in suffixes {
@@ -3498,13 +3496,13 @@ impl VirtualTable for Fts5Table {
         st.storage_rollback();
         let db_q = quote_ident(ctx.db_name());
         // `sqlite3Fts5DropAll`: data, idx, config; docsize "if( pConfig->bColumnsize )";
-        // content "if( pConfig->eContent==FTS5_CONTENT_NORMAL ||
-        // pConfig->bContentlessUnindexed )" (trunk 4259cf5)
+        // content only when `%_content` was actually created (U-B01 / K-8.1: `has_content_table()`,
+        // never dropping an unrelated user `<vtab>_content` table when no column is UNINDEXED).
         let mut suffixes = vec!["data", "idx", "config"];
         if self.cfg.columnsize {
             suffixes.push("docsize");
         }
-        if matches!(self.cfg.content_mode, ContentMode::Normal) || self.cfg.contentless_unindexed {
+        if self.cfg.has_content_table() {
             suffixes.push("content");
         }
         for suf in suffixes {
