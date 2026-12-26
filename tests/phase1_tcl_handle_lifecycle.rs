@@ -997,9 +997,10 @@ fn explicit_capability_table_and_zero_subtest_guard() {
     assert_eq!(phase1_capability("default_autovacuum"), Some(false));
     // UTF-16 API capability: enabled by the 2026-11-27 scope decision (C fixture has utf16=1)
     assert_eq!(phase1_capability("utf16"), Some(true));
+    // In-process auto_extension / load_ext capability (K-3: loadext2.test 22/22 = C)
+    assert_eq!(phase1_capability("load_ext"), Some(true));
     for disabled in [
         "stat4",
-        "load_ext",
         "lock_proxy_pragmas",
         "prefer_proxy_locking",
         "memorymanage",
@@ -1048,7 +1049,7 @@ do_test 1.1 {
     [capable lock_proxy_pragmas] \
     [capable prefer_proxy_locking] \
     [capable stat4]
-} {1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1 1 0 1 0 1 1 0 0 0}
+} {1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1 0 0 0}
 
 finish_test
 "#;

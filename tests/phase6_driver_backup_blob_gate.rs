@@ -240,7 +240,7 @@ fn phase6_gate_1_capability_and_manifest_audit() {
             "Phase 6 capability `{phase6_cap}` must be enabled in GATE-6"
         );
     }
-    for phase7_cap in ["vtab", "fts5", "rtree", "json1"] {
+    for phase7_cap in ["vtab", "fts5", "rtree", "json1", "load_ext"] {
         assert_eq!(
             cap_map.get(phase7_cap),
             Some(&true),
@@ -249,7 +249,6 @@ fn phase6_gate_1_capability_and_manifest_audit() {
     }
     for pending_cap in [
         "stat4",
-        "load_ext",
         "lock_proxy_pragmas",
         "prefer_proxy_locking",
         "memorymanage",

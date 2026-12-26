@@ -724,8 +724,10 @@ fn vtab_in_list_scans_run_once_per_value() {
             "SELECT value FROM json_each('[1,2,3,4]') WHERE key IN (0, 2, 9);",
             "SELECT value FROM generate_series(1, 20) WHERE value IN (3, 30, 7);",
         ],
-        "3|alpha3 beta gamma0|0\n5|alpha5 beta gamma2|0\n3|alpha3 beta gamma0\n4|alpha4 beta gamma1\n5|alpha5 beta gamma2\n7|alpha0 beta gamma1\n9|alpha2 beta gamma0\n9|alpha2 beta gamma0\n5|alpha5 beta gamma2\n3|alpha3 beta gamma0\n9|alpha2 beta gamma0\n3|alpha3 beta gamma0\n5|alpha5 beta gamma2\n3|alpha3 beta gamma0\n5|alpha5 beta gamma2\n9|alpha2 beta gamma0\n3\n3|alpha5 beta gamma2\n3|[alpha3] beta gamma0\n10|[alpha3] beta gamma1\n17|[alpha3] beta gamma2\n3|[alpha3] beta gamma0\n10|[alpha3] beta gamma1\n17|[alpha3] beta gamma2\n18|[alpha4] beta gamma0\n7|..beta [gamma1]\n4|..beta [gamma1]\n1|..beta [gamma1]\n3,5,9\nalpha3 beta gamma0\nalpha5 beta gamma2\nalpha2 beta gamma0\nalpha2 beta gamma1\n3|alpha3 beta gamma0\n9|alpha2 beta gamma0\n11|alpha4 beta gamma2\n3|2\n9|2\n3|changed 3\n9|changed 9\n3|alpha3 beta gamma0\n24|alpha3 beta gamma0\n45|alpha3 beta gamma0\n3\n10\n17\n24\nalpha3|9\nbeta|58\ndelta|56\n1\n3\n3\n7\n",
+        "3|alpha3 beta gamma0|0\n5|alpha5 beta gamma2|0\n3|alpha3 beta gamma0\n4|alpha4 beta gamma1\n5|alpha5 beta gamma2\n7|alpha0 beta gamma1\n9|alpha2 beta gamma0\n9|alpha2 beta gamma0\n5|alpha5 beta gamma2\n3|alpha3 beta gamma0\n9|alpha2 beta gamma0\n3|alpha3 beta gamma0\n5|alpha5 beta gamma2\n3|alpha3 beta gamma0\n5|alpha5 beta gamma2\n9|alpha2 beta gamma0\n3\n3|alpha5 beta gamma2\n3|[alpha3] beta gamma0\n10|[alpha3] beta gamma1\n17|[alpha3] beta gamma2\n3|[alpha3] beta gamma0\n10|[alpha3] beta gamma1\n17|[alpha3] beta gamma2\n18|[alpha4] beta gamma0\n7|..beta [gamma1]\n4|..beta [gamma1]\n1|..beta [gamma1]\n3,5,9\nalpha3 beta gamma0\nalpha5 beta gamma2\nalpha2 beta gamma0\nalpha2 beta gamma1\n3|alpha3 beta gamma0\n9|alpha2 beta gamma0\n11|alpha4 beta gamma2\n3|2\n9|2\n3|changed 3\n9|changed 9\n3|alpha3 beta gamma0\n24|alpha3 beta gamma0\n45|alpha3 beta gamma0\nalpha3|9\nbeta|58\ndelta|56\n1\n3\n3\n7\n",
         &[
+            // C trunk 755bcff (fts5_main.c:689): multi-value IN(...) on FTS5 table column is rejected.
+            "fts5: IN(...) and OR-connected \"=\" are not supported by full-text queries - use MATCH",
         ],
     );
 }
@@ -749,9 +751,15 @@ fn fts5_in_list_on_the_table_column_is_a_match_per_value() {
             "SELECT 10, rowid FROM ft WHERE ft IN ('alpha3', '\"') LIMIT 2;",
             "SELECT 11, rowid FROM ft WHERE ft NOT IN ('alpha3') LIMIT 2;",
         ],
-        "1|3\n1|10\n2|3\n2|10\n3|3\n3|10\n5|3\n5|10\n6|3|[alpha3] beta gamma0\n6|10|[alpha3] beta gamma1\n6|4|[alpha4] beta gamma1\n6|11|[alpha4] beta gamma2\n6|19|[alpha5] beta [gamma1]\n8|3\n8|10\n8|17\n9|18\n",
+        "1|3\n1|10\n3|3\n3|10\n",
         &[
-            "unterminated string",
+            // C trunk 755bcff (fts5_main.c:689): multi-value IN(...) on FTS5 table/rank columns is rejected.
+            "fts5: IN(...) and OR-connected \"=\" are not supported by full-text queries - use MATCH",
+            "fts5: IN(...) and OR-connected \"=\" are not supported by full-text queries - use MATCH",
+            "fts5: IN(...) and OR-connected \"=\" are not supported by full-text queries - use MATCH",
+            "fts5: IN(...) and OR-connected \"=\" are not supported by full-text queries - use MATCH",
+            "fts5: IN(...) and OR-connected \"=\" are not supported by full-text queries - use MATCH",
+            "fts5: IN(...) and OR-connected \"=\" are not supported by full-text queries - use MATCH",
         ],
     );
 }
