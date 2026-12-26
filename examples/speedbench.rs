@@ -4,7 +4,7 @@
 //! Modeled on SQLite's `speedtest1.c` extended with window functions, `JSONB`, `FTS5` + `bm25()`,
 //! 2D `R-Tree`, autocommit `WAL` transactions, and end-to-end CLI batch execution. Every workload
 //! computes a 64-bit FNV-1a output digest so `tools/run_speedbench.py` can verify 100% functional
-//! parity against C SQLite 3.54.1 (`-O3`).
+//! parity against C SQLite 3.56.0 (`-O3`).
 
 use std::env;
 use std::fs::{self, File};

@@ -1898,3 +1898,57 @@ Baz: `bcafb6ad` (`main`). Koordinatör Tur 35 (`K-5` İç Mimari Tekleştirme) y
 ## 3. Yarım İş / Çalışma Ağacı Durumu
 - Yarım iş yok.
 - `git status`: yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` kirli (hiçbir commit'e eklenmedi); `git push` yapılmadı; sahipsiz arka plan süreci **0**.
+
+---
+
+# Tur 46 — `F7.1` Performans, Bellek ve İkili Boyutu Taban Ölçümü (`benchmarks/main/taban.md`) (2026-12-27)
+
+Koordinatör Tur 36 / Adım 3 talimatı kapsamında `0551f2b9` (`origin/main`) tabanı üzerinde canlı C trunk `3.56.0` (`755bcffd`, `source_id: 2026-12-26 16:04:48 0a9843de08bb9195a13703bbc11e5eb259f0c4923266463811bd69b718bfc951`, `-O3`) karşısında 3 paketli performans, `wait4 ru_maxrss` bellek ve ELF ikili boyutu taban ölçümü tamamlandı.
+
+## 1. Yapılanlar ve Commit Kimlikleri
+
+1. **`96e49403` — `bench: update speedbench/sqltest harnesses to C 3.56.0 and add safe Rust speedtest1 (F7.1)`:**
+   - `tools/run_speedbench.py` & `examples/speedbench.rs`: C amalgamasyon kaynağı `sqlite/bld/{sqlite3.c,sqlite3.h,shell.c}` → `target/sqlite-ref/amalg/` senkronizasyonu eklendi, sürüm doğrulaması canlı C trunk `3.56.0` (`sqlite3_libversion()` + `sqlite3_sourceid()`) ile güncellendi, Rust `--example speedbench` derlemesine `--features fts5,rtree,dbstat-vtab,math-functions` eklendi.
+   - `examples/speedtest1.rs` & `tools/run_speedtest1.py`: C `sqlite/test/speedtest1.c` `testset_main()` 32 görevinin (`100`–`520`, `980`, `990`) `%100 #![forbid(unsafe_code)]` Rust portu ve `--verify` + 1 ısınma / 3 iç içe zamanlı deneme + `wait4 ru_maxrss` koşucusu eklendi.
+   - `tools/measure_sqltest_rss.py`: `/home/hakan/github/sqliters/sqltest` deposuna dokunmadan aynı 7 CLI ailesini canlı C `-O3` (`target/sqlite-ref/sqlite3_o3`) ile `wait4 ru_maxrss` ve `stdout SHA-256` eşliğiyle ölçen `--direct-bench` kipi eklendi.
+
+2. **`9f791c33` — `docs(bench): record F7.1 baseline measurements in benchmarks/main/taban.md`:**
+   - `benchmarks/main/taban.md` oluşturuldu ve git'e işlendi; ham JSON çıktıları (`benchmarks/main/f71_{speedbench,speedtest1,sqltest}.json`) `.gitignore` gereği yerelde tutuldu.
+
+## 2. Taban Ölçüm Sonuçları Özeti (`0551f2b9` vs C `3.56.0 -O3` `755bcffd`)
+
+- **İkili Boyutu ve ELF Bölümleri (`target/release/sqliters` vs `target/sqlite-ref/sqlite3_o3`):**
+  - Dosya boyutu: **7,956.9 KiB** (`8,147,832 B`) vs **2,372.8 KiB** (`2,429,720 B`) (**3.35x**)
+  - `.text`: **6,463.6 KiB** (`6,618,710 B`) vs **1,831.8 KiB** (`1,875,778 B`) (**3.53x**)
+  - `.rodata`: **262.6 KiB** (`268,890 B`) vs **163.3 KiB** (`167,193 B`) (**1.61x**)
+  - `.eh_frame` / unwind: **745.5 KiB** (`763,420 B`) vs **154.3 KiB** (`157,988 B`) (**4.83x**)
+- **Paket 1 — `speedbench` (`W01`–`W14`, 14/14 FNV-1a %100 eşit):**
+  - Geomean (`Rust/C`): **4.06x** (tüm 14), **3.54x** (`disk_wal`), **6.70x** (`:memory:` uzantı)
+  - Toplam medyan: **1,480.76 ms** vs **306.83 ms** (**4.83x**)
+  - Suite Peak RSS (`wait4`): **10,968 KiB** vs **6,024 KiB** (**1.82x**)
+  - İlk 5 darboğaz: `W12_rtree_insert_and_bbox` (**11.38x**), `W11_fts5_index_and_bm25` (**5.32x**), `W09_like_text_scan` (**5.30x**), `W10_jsonb_extract_agg` (**4.97x**), `W14_cli_sql_script` (**4.66x**).
+- **Paket 2 — `speedtest1 --testset main --size 100` (32/32 görev, `Verification Hash` bayt-bayt %100 eşit: `23674002 573a4409d3d2efb9a2072aff97c6cefa6111b1b90cc7a0ef`):**
+  - Toplam medyan: **13,498.22 ms** vs **4,902.00 ms** (**2.75x**); görev geomean **3.28x**
+  - Peak RSS (`wait4`): **15,872 KiB** vs **10,096 KiB** (**1.57x**)
+  - En yüksek görev oranları: `110` (**5.30x**), `140` (**4.94x**), `120` (**4.82x**), `100` (**4.62x**), `142` (**4.62x**), `145` (**4.52x**), `150` (**4.48x**), `500` (**4.39x**).
+- **Paket 3 — `./sqltest` (7 CLI ailesi, `seed=20261120`, 7/7 `stdout SHA-256` %100 eşit):**
+  - Geomean (`Rust/C`): **3.63x**; toplam medyan **1,052.20 ms** vs **252.20 ms** (**4.17x**)
+  - Aileler: `ingest/cli-import` **3.38x** (9,568 vs 5,492 KiB), `ingest/cli-read-auto` **3.33x** (8,700 vs 4,688 KiB), `ingest/cli-read-batch` **6.80x** (9,596 vs 5,496 KiB), `ingest/cli-persistent-auto` **2.96x** (8,688 vs 4,596 KiB), `ingest/cli-persistent-batch` **5.79x** (9,556 vs 5,152 KiB), `uuid-query/join-index` **2.52x** (13,632 vs 8,584 KiB), `uuid-query/join-noindex` **2.51x** (12,712 vs 7,836 KiB).
+
+## 3. Yan Bulgu (Ayrı Takip İçin)
+
+- `target/release/examples/speedtest1 --size 5` ile küçük ölçekli ön denemede, test 200 (`VACUUM`) + test 210 (`ALTER TABLE z2 ADD COLUMN d INT DEFAULT 123`) sonrasında test 230 (`UPDATE z2 SET d=b*2 WHERE b BETWEEN ?1 AND ?2;`) adımında `step failed: database disk image is malformed` hatası gözlendi. `--size 100` koşusunda tüm 32 görev (`PRAGMA integrity_check` ve 23.67 MB `Verification Hash` dahil) %100 geçti; ancak `--size 5` vakası olası küçük-ölçekli `VACUUM` + `ALTER TABLE ADD COLUMN` / B-Tree sınır durumu olarak ayrı incelenmelidir.
+
+## 4. Doğrulama Kapıları ve Disk/Süreç Hijyeni
+
+- **`cargo clippy -j 4 --workspace --all-targets -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+- **`cargo clippy -j 4 --workspace --all-features -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+- **`python3 tools/c-ref/safety_audit.py`:** **PASS** (`12` manifest, `0` harici crate, `934` sys-dışı dosya / `0` `unsafe`, `5` `sys/` dosyası / `76` `unsafe` noktası / `0` eksik `// SAFETY:`).
+- **Geçici dosya temizliği:** `/tmp/st1_*`, `/tmp/sqltest_*`, `/tmp/sqliters-*`, `/tmp/*speed*`, `target/sqlite-ref/bench_runs`, `tools/__pycache__` temizlendi.
+- **`df -h /home/hakan/github /tmp`:**
+  ```text
+  Dosya sistemi  Boyut  Dolu   Boş Kullanım% Bağlanılan yer
+  /dev/sdb1       838G   94G  684G       12% /home/hakan/github
+  tmpfs           124G   30G   95G       24% /tmp
+  ```
+- **Çalışma ağacı & süreçler:** Yarım iş yok; `git status --short` yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` gösterir; `git push` yapılmadı; `sqliters-wt` kaynaklı sahipsiz arka plan süreci **0**.
