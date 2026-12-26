@@ -961,3 +961,67 @@ pub fn parse_float_literal(raw: &str) -> Result<f64> {
     }
     Ok(r)
 }
+
+/// Returns `true` when `sql` contains only whitespace, comments, UTF-8 BOM, and/or semicolons
+/// (equivalent to `sqlite3_prepare` returning a NULL `pStmt` with no error).
+pub fn is_empty_or_comment(sql: &str) -> bool {
+    let Ok(tokens) = tokenize(sql) else {
+        return false;
+    };
+    !tokens
+        .iter()
+        .any(|t| !matches!(t.kind, TokenKind::Semi | TokenKind::Eof))
+}
+
+/// Splits `sql` into `(first_statement, tail)` using SQLite's `complete.c` statement boundary
+/// scanner (`first_statement_end_offset`), handling `CREATE TRIGGER ... BEGIN ... END;` blocks.
+#[inline]
+pub fn split_first_statement(sql: &str) -> (&str, &str) {
+    let end = crate::complete::first_statement_end_offset(sql).min(sql.len());
+    (&sql[..end], &sql[end..])
+}
+
+/// Scans bind parameters (`?`, `?NNN`, `:name`, `@name`, `$name`) in `sql` directly from the
+/// token stream, matching SQLite's `sqlite3ExprAssignVarNumber` numbering rules.
+pub fn scan_sql_parameters(
+    sql: &str,
+) -> Result<(usize, std::collections::HashMap<String, usize>)> {
+    let tokens = tokenize(sql)?;
+    let mut max_param = 0usize;
+    let mut next_param = 1usize;
+    let mut named: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for tok in &tokens {
+        if tok.kind != TokenKind::Variable {
+            continue;
+        }
+        let raw = tok.text;
+        if raw == "?" {
+            let idx = next_param;
+            next_param = next_param.saturating_add(1);
+            max_param = max_param.max(idx);
+        } else if let Some(digits) = raw.strip_prefix('?') {
+            let Ok(idx) = digits.parse::<usize>() else {
+                return Err(SqliteError::new(
+                    sqliters_types::ErrorCode::Error,
+                    "variable number must be between ?1 and ?32766",
+                ));
+            };
+            if idx == 0 {
+                return Err(SqliteError::new(
+                    sqliters_types::ErrorCode::Error,
+                    "variable number must be between ?1 and ?32766",
+                ));
+            }
+            max_param = max_param.max(idx);
+            next_param = idx.saturating_add(1);
+        } else if let Some(&existing) = named.get(raw) {
+            max_param = max_param.max(existing);
+        } else {
+            let idx = next_param;
+            named.insert(raw.to_owned(), idx);
+            max_param = max_param.max(idx);
+            next_param = idx.saturating_add(1);
+        }
+    }
+    Ok((max_param, named))
+}

@@ -1850,9 +1850,12 @@ impl ScopedTclCommand for EchoSyncConnection<'_> {
         let mut rest = sql.as_str();
         let mut result = Vec::new();
         while !rest.trim().is_empty() {
-            let (statement, tail) = sqliters_syntax::parse_one(rest).map_err(sql_error)?;
-            let Some(statement) = statement else { break; };
-            let (count, named) = sqliters_core::test_sql_parameter_metadata(&statement);
+            let (stmt_sql, tail) = sqliters_syntax::split_first_statement(rest);
+            if sqliters_syntax::is_empty_or_comment(stmt_sql) {
+                rest = tail;
+                continue;
+            }
+            let (count, named) = sqliters_syntax::scan_sql_parameters(stmt_sql).map_err(sql_error)?;
             if count > sqliters_types::SQLITE_MAX_VARIABLE_NUMBER {
                 return Err(TclControl::Error("variable number out of range".to_owned()));
             }
@@ -1862,8 +1865,7 @@ impl ScopedTclCommand for EchoSyncConnection<'_> {
                     bindings[index - 1] = value;
                 }
             }
-            let sql = &rest[..rest.len() - tail.len()];
-            let rows = self.host.execute_sync_sql(sql, &bindings).map_err(sql_error)?;
+            let rows = self.host.execute_sync_sql(stmt_sql, &bindings).map_err(sql_error)?;
             result.extend(rows.iter().flatten().map(|value| value_to_tcl_scalar(value, "").text));
             rest = tail;
         }

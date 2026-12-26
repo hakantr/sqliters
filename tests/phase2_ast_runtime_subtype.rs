@@ -19,9 +19,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
-use sqliters::syntax::{
-    ColumnRef, Expr, QualifiedName, ResultColumn, SelectCore, Stmt, TableOrSubquery, parse_one,
-};
+use sqliters::syntax::QualifiedName;
 use sqliters::types::{
     DatabaseId, ErrorCode, FunctionFlags, Result, RuntimeValue,
     SqliteError, Value, decode_record, encode_record,
@@ -560,172 +558,80 @@ fn group64_active_scalar_replacement_and_deletion_are_busy() {
 
 #[test]
 fn group64_ast_structural_qualified_names_and_attach_detach() {
-    // 1. ATTACH / DETACH AST
-    let (s_att, _) = parse_one("ATTACH DATABASE 'aux.db' AS aux KEY 'k1';").unwrap();
-    assert!(matches!(
-        s_att,
-        Some(Stmt::AttachDatabase {
-            expr: Expr::String(ref p),
-            schema_name: Expr::Column(ref c),
-            key: Some(Expr::String(ref k)),
-        }) if p == "aux.db" && c == &ColumnRef::unqualified("aux") && k == "k1"
-    ));
-
-    let (s_det, _) = parse_one("DETACH \"my.aux\";").unwrap();
-    assert!(matches!(
-        s_det,
-        Some(Stmt::DetachDatabase {
-            schema_name: Expr::Column(ref c),
-        }) if c == &ColumnRef::unqualified("my.aux")
-    ));
-
-    // Step 2-C runtime behavior for ATTACH / DETACH
     let conn = Connection::open_in_memory().unwrap();
+    // 1. ATTACH / DETACH runtime behavior (compiled via Lemon `parse.y`)
     assert_eq!(
         conn.execute("DETACH DATABASE main;").unwrap_err().message,
         "cannot detach database main"
     );
     conn.execute("ATTACH ':memory:' AS aux;").unwrap();
     conn.execute("DETACH DATABASE aux;").unwrap();
+    conn.execute("ATTACH ':memory:' AS \"my.aux\";").unwrap();
+    conn.execute("DETACH \"my.aux\";").unwrap();
 
-    // 2. Structural DDL AST + normalized `catalog_sql`
-    let (s_ct, _) = parse_one(
-        "CREATE TEMP TABLE IF NOT EXISTS main.\"a.b\" (id INT PRIMARY KEY, \"c.d\" TEXT);",
+    // 2. Structural DDL + normalized `sqlite_schema.sql` via Lemon `parse.y`
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS main.\"a.b\" (id INT PRIMARY KEY, \"c.d\" TEXT);
+         CREATE TEMPORARY TABLE IF NOT EXISTS \"x.y\" AS SELECT 1 AS col;
+         CREATE UNIQUE INDEX IF NOT EXISTS main.\"idx.a\" ON \"a.b\"(\"c.d\");
+         CREATE TABLE main.\"t.2\"(k TEXT);",
     )
     .unwrap();
-    let Some(Stmt::CreateTable(ct)) = s_ct else {
-        panic!("expected CreateTable");
-    };
-    assert!(ct.temp);
-    assert!(ct.if_not_exists);
-    assert_eq!(ct.name, QualifiedName::qualified("main", "a.b"));
     assert_eq!(
-        ct.catalog_sql,
-        "CREATE TABLE \"a.b\" (id INT PRIMARY KEY, \"c.d\" TEXT)"
+        conn.query(
+            "SELECT sql FROM sqlite_schema WHERE name = 'a.b'",
+            &[],
+        )
+        .unwrap()
+        .rows[0]
+            .get_str(0),
+        Some("CREATE TABLE \"a.b\" (id INT PRIMARY KEY, \"c.d\" TEXT)")
+    );
+    assert_eq!(
+        conn.query(
+            "SELECT sql FROM sqlite_schema WHERE name = 'idx.a'",
+            &[],
+        )
+        .unwrap()
+        .rows[0]
+            .get_str(0),
+        Some("CREATE UNIQUE INDEX \"idx.a\" ON \"a.b\"(\"c.d\")")
+    );
+    assert_eq!(
+        QualifiedName::qualified("main", "a.b").display_name(),
+        "main.a.b"
     );
 
-    let (s_ctas, _) =
-        parse_one("CREATE TEMPORARY TABLE IF NOT EXISTS \"x.y\" AS SELECT 1 AS col;").unwrap();
-    assert!(matches!(
-        s_ctas,
-        Some(Stmt::CreateTableAs {
-            temp: true,
-            if_not_exists: true,
-            ref name,
-            ..
-        }) if name == &QualifiedName::unqualified("x.y")
-    ));
-
-    let (s_ci, _) =
-        parse_one("CREATE UNIQUE INDEX IF NOT EXISTS main.\"idx.a\" ON \"a.b\"(\"c.d\");").unwrap();
-    let Some(Stmt::CreateIndex(ci)) = s_ci else {
-        panic!("expected CreateIndex");
-    };
-    assert!(ci.unique);
-    assert!(ci.if_not_exists);
-    assert_eq!(ci.name, QualifiedName::qualified("main", "idx.a"));
-    assert_eq!(ci.table_name, "a.b");
-    assert_eq!(
-        ci.catalog_sql,
-        "CREATE UNIQUE INDEX \"idx.a\" ON \"a.b\"(\"c.d\")"
-    );
-
-    // 3. DROP / ALTER / ANALYZE / REINDEX / INSERT / UPDATE / DELETE / SELECT 3-part & IN table
-    let (s_dt, _) = parse_one("DROP TABLE IF EXISTS main.\"a.b\";").unwrap();
-    assert!(matches!(
-        s_dt,
-        Some(Stmt::DropTable { if_exists: true, ref name })
-            if name == &QualifiedName::qualified("main", "a.b")
-    ));
-
-    let (s_di, _) = parse_one("DROP INDEX IF EXISTS temp.\"idx.a\";").unwrap();
-    assert!(matches!(
-        s_di,
-        Some(Stmt::DropIndex { if_exists: true, ref name })
-            if name == &QualifiedName::qualified("temp", "idx.a")
-    ));
-
-    let (s_alt, _) = parse_one("ALTER TABLE main.\"a.b\" RENAME TO \"e.f\";").unwrap();
-    assert!(matches!(
-        s_alt,
-        Some(Stmt::AlterTable { ref table, .. })
-            if table == &QualifiedName::qualified("main", "a.b")
-    ));
-
-    let (s_ana, _) = parse_one("ANALYZE main.\"a.b\";").unwrap();
-    assert!(matches!(
-        s_ana,
-        Some(Stmt::Analyze(Some(ref qn))) if qn == &QualifiedName::qualified("main", "a.b")
-    ));
-
-    let (s_rei, _) = parse_one("REINDEX main.\"a.b\";").unwrap();
-    assert!(matches!(
-        s_rei,
-        Some(Stmt::Reindex(Some(ref qn))) if qn == &QualifiedName::qualified("main", "a.b")
-    ));
-
-    let (s_ins, _) = parse_one("INSERT INTO main.\"a.b\" AS al VALUES (1);").unwrap();
-    assert!(matches!(
-        s_ins,
-        Some(Stmt::Insert(ref ins))
-            if ins.table == QualifiedName::qualified("main", "a.b")
-                && ins.alias.as_deref() == Some("al")
-    ));
-
-    let (s_sel, _) = parse_one(
-        "SELECT main.\"a.b\".\"c.d\", \"a.b\".*
-         FROM main.\"a.b\"
-         WHERE \"c.d\" IN main.\"t.2\";",
+    // 3. 3-part column reference, `IN main."t.2"`, and syntax rejection of `main."a.b".*`
+    conn.execute(
+        "INSERT INTO main.\"a.b\" AS al VALUES (1, 'v1');
+         INSERT INTO main.\"t.2\" VALUES ('v1');",
     )
     .unwrap();
-    let Some(Stmt::Select(sel)) = s_sel else {
-        panic!("expected Select");
-    };
-    let SelectCore::Select {
-        projection,
-        from,
-        selection,
-        ..
-    } = &sel.body.head
-    else {
-        panic!("expected SelectCore::Select");
-    };
-    assert_eq!(
-        projection[0],
-        ResultColumn::Expr {
-            expr: Expr::Column(ColumnRef {
-                schema: Some("main".into()),
-                table: Some("a.b".into()),
-                column: "c.d".into(),
-                double_quoted: false,
-            }),
-            alias: None,
-            span_text: Some("main.\"a.b\".\"c.d\"".into()),
-        }
-    );
-    assert_eq!(
-        projection[1],
-        ResultColumn::TableStar {
-            schema: None,
-            table: "a.b".into(),
-        }
-    );
+    let res = conn
+        .query(
+            "SELECT main.\"a.b\".\"c.d\", \"a.b\".*
+             FROM main.\"a.b\"
+             WHERE \"c.d\" IN main.\"t.2\";",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0].get_str(0), Some("v1"));
+    assert_eq!(res.rows[0].get_i64(1), Some(1));
+
     let invalid_projection = "SELECT main.\"a.b\".* FROM main.\"a.b\";";
-    let error = parse_one(invalid_projection).unwrap_err();
+    let error = conn.prepare(invalid_projection).unwrap_err();
     assert_eq!(error.code, ErrorCode::Error);
     assert_eq!(error.extended_code, 1);
     assert_eq!(error.message, "near \"*\": syntax error");
     assert_eq!(error.offset, invalid_projection.find('*'));
-    assert!(matches!(
-        from.as_ref().unwrap().head,
-        TableOrSubquery::Table { ref name, .. }
-            if name == &QualifiedName::qualified("main", "a.b")
-    ));
-    assert!(matches!(
-        selection,
-        Some(Expr::InTable { table, negated: false, .. })
-            if table == &QualifiedName::qualified("main", "t.2")
-    ));
+
+    // 4. ANALYZE / REINDEX / ALTER / DROP with dotted quoted identifiers
+    conn.execute("ANALYZE main.\"a.b\"; REINDEX main.\"a.b\";").unwrap();
+    conn.execute("DROP INDEX IF EXISTS main.\"idx.a\";").unwrap();
+    conn.execute("ALTER TABLE main.\"a.b\" RENAME TO \"e.f\";").unwrap();
+    conn.execute("DROP TABLE IF EXISTS main.\"e.f\";").unwrap();
 }
 
 #[test]

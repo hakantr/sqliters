@@ -11,7 +11,7 @@ use sqliters_btree::Btree;
 use sqliters_codegen::PrepareResult;
 use sqliters_pager::{LockingMode, PagerOpenOptions, TransactionState};
 use sqliters_types::DatabaseKind;
-use sqliters_syntax::Stmt;
+use crate::stmt_class::StmtHead;
 use sqliters_types::{
     AggregateStepId, Collation, DatabaseId, ErrorCode, ExecutionServices, Result, RuntimeValue, SqliteError, TextEncoding, Value,
 };
@@ -44,27 +44,16 @@ fn trace(what: &str, sql: &str) {
     }
 }
 
-/// The program the machine runs for a read statement, `None` when the statement stays on the
-/// engine's execution path (always, when the switch is off); `Err`: C's compile error (the
-/// error of `sqlite3_prepare`, as for a statement that writes).
-pub(crate) fn machine_program(
-    inner: &mut ConnectionInner,
-    stmt: Option<&Stmt>,
-    raw_sql: &str,
-    n_param: usize,
-) -> Result<Option<Arc<Program>>> {
-    machine_program_with_prepare(inner, stmt, raw_sql, n_param, None, None)
-}
-
+/// The program the machine runs for a read statement; `Err`: C's compile error.
 pub(crate) fn machine_program_with_prepare(
     inner: &mut ConnectionInner,
-    stmt: Option<&Stmt>,
+    stmt: Option<&StmtHead>,
     raw_sql: &str,
     n_param: usize,
     bound_values: Option<&[Value]>,
     prepared: Option<PrepareResult>,
 ) -> Result<Option<Arc<Program>>> {
-    if matches!(stmt, Some(Stmt::Pragma { schema: Some(schema), name, value: Some(_) })
+    if matches!(stmt, Some(StmtHead::Pragma { schema: Some(schema), name, value: Some(_) })
         if schema.eq_ignore_ascii_case("main") && name.eq_ignore_ascii_case("quick_check"))
     {
         // (the statement was prepared once, first: that result is the program)
@@ -100,11 +89,11 @@ fn has_declared_unique_sort_key(db_set: &DatabaseSet, root: u32, keys: &[VdbeOp]
         return false;
     }
     schema.indexes.iter().any(|index| {
-        index.unique && index.root_pgno > 1 && index.where_clause.is_none()
+        index.unique && index.root_pgno > 1 && !index.has_where
             && index.table_name.eq_ignore_ascii_case(&table.name)
             && !index.columns.is_empty()
             && index.columns.iter().all(|part| {
-                part.expr.is_none() && part.sort_order.collation == Collation::Binary
+                !part.is_expr && part.sort_order.collation == Collation::Binary
                     && part.sort_order.custom_collation.is_none()
                     && part.col_idx.is_some_and(|column| {
                         table.columns.get(column).is_some_and(|column| column.not_null.is_some())
@@ -155,7 +144,7 @@ fn binary_without_rowid_sort_table<'a>(
     }
     let binary_primary_key = fields.iter().enumerate().all(|(slot, part)| {
         let flags = if part.sort_order.desc { KEYINFO_ORDER_DESC } else { 0 };
-        part.expr.is_none() && part.sort_order.collation == Collation::Binary
+        !part.is_expr && part.sort_order.collation == Collation::Binary
             && part.sort_order.custom_collation.is_none() && primary.a_sort_flags[slot] == flags
             && part.col_idx.is_some_and(|column| {
                 table.columns.get(column).is_some_and(|column| column.not_null.is_some())
@@ -169,123 +158,15 @@ fn has_stock_sorter_collation(collations: &CollationRegistry, name: &str) -> boo
     collations.has_registration_comparator(name) && collations.get_custom(name).is_none()
 }
 
-fn without_rowid_seek_root(inner: &ConnectionInner, stmt: Option<&Stmt>) -> Option<u32> {
-    use sqliters_syntax::{BinaryOp, Expr, SelectCore, TableOrSubquery};
-    let Some(Stmt::Select(select)) = stmt else { return None };
-    let SelectCore::Select {
-        from: Some(from), selection: Some(Expr::Binary { op: BinaryOp::Eq, .. }), ..
-    } = &select.body.head else { return None };
-    if inner.authorizer.is_some() || inner.collations.get_custom("BINARY").is_some()
-        || !select.ctes.is_empty() || !select.body.compounds.is_empty() || !from.joins.is_empty()
-        || !select.order_by.is_empty()
-        || select.limit.as_ref().is_some_and(|limit| {
-            limit.offset.is_some() || !matches!(limit.limit, Expr::Integer(_))
-        })
-    {
-        return None;
-    }
-    let TableOrSubquery::Table { name, table_args: None, .. } = &from.head else { return None };
-    let (db, crate::db_set::RelationRef::Table(table)) =
-        inner.db_set.find_relation_ref_in_set(name).ok()?? else { return None };
-    (db == DatabaseId::MAIN && table.without_rowid).then_some(table.root_pgno)
-}
-
-#[allow(non_upper_case_globals)]
-fn without_rowid_seek_matches(prog: &Program, root: u32) -> bool {
-    use sqliters_vdbe::opcodes::*;
-    if !prog.read_only || prog.btree_mask != 1 || !prog.p_program.is_empty()
-        || prog.a_op.iter().filter(|op| op.opcode == OP_SeekGE).count() != 1
-        || !prog.a_op.iter().any(|op| op.opcode == OP_OpenRead && op.p2 == root as i32)
-    {
-        return false;
-    }
-    prog.a_op.iter().all(|op| match op.opcode {
-        OP_OpenRead => op.p3 == 0 && matches!(&op.p4, P4::KeyInfo(key) if
-            key.a_coll.iter().flatten().all(|coll| coll.name.eq_ignore_ascii_case("BINARY"))),
-        OP_Transaction => op.p1 == 0 && op.p2 == 0,
-        OP_Init | OP_Halt | OP_Goto | OP_String8 | OP_Integer | OP_Int64
-        | OP_Null | OP_Variable | OP_Affinity | OP_IsNull | OP_SeekGE | OP_IdxGT
-        | OP_NotFound | OP_Next | OP_Column | OP_ResultRow | OP_IfNot | OP_DecrJumpZero => true,
-        _ => false,
-    })
-}
-
-pub(crate) fn machine_owns_without_rowid_seek(
-    inner: &ConnectionInner, stmt: Option<&Stmt>, prog: &Program,
-) -> bool {
-    without_rowid_seek_root(inner, stmt).is_some_and(|root| without_rowid_seek_matches(prog, root))
-}
-
-/// This entry also works with the diagnostic switch off; it accepts only a
-/// checked program with no Btree use. An empty path containing only control
-/// flow and integer initialization also works in UTF-16 without text operations.
-pub(crate) fn schema_free_read_program(
-    inner: &mut ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, n_param: usize,
-) -> Result<Option<Arc<Program>>> {
-    read_machine_program(inner, stmt, raw_sql, n_param, None, None)
-}
-
-/// A read the core refuses with "row value misused" or a sub-select size error: whether the
-/// row values are misused is decided by C's code generator, which accepts a row-valued
-/// subquery as a CASE operand, and a WHERE term `(..) = (..)` / `(..) IS (..)` that
-/// exprAnalyze splits into one term per field (tag-20220128a) even when a field is a row
-/// value itself. A statement it compiles runs its program, which keeps the subquery's
-/// registers, collation and ResultRow boundaries together, including on UTF-16 databases.
-pub(crate) fn refused_read_program(
-    inner: &mut ConnectionInner,
-    stmt: &Stmt,
-    sql: &str,
-    n_param: usize,
-    bound_values: Option<&[Value]>,
-) -> Result<Option<Arc<Program>>> {
-    if !matches!(stmt, Stmt::Select(_)) {
-        return Ok(None);
-    }
-    read_machine_program(inner, Some(stmt), sql, n_param, bound_values, None)
-}
-
-/// A SELECT with a parenthesized FROM list of more than one term (C's SF_NestedFrom subquery):
-/// its columns keep the qualifiers of their tables and its USING columns are not expanded
-/// twice, which the legacy executor's derived table does not model, so C's program runs.
-pub(crate) fn nested_from_read_program(
-    inner: &mut ConnectionInner,
-    stmt: &Stmt,
-    sql: &str,
-    n_param: usize,
-    prepared: Option<PrepareResult>,
-) -> Result<Option<Arc<Program>>> {
-    if !matches!(stmt, Stmt::Select(_)) {
-        return Ok(None);
-    }
-    read_machine_program(inner, Some(stmt), sql, n_param, None, prepared)
-}
-
-/// SQLITE_TESTCTRL_INTERNAL_FUNCTIONS: expr_compare(), expr_implies_expr() and
-/// implies_nonnull_row() are computed by the code generator from the resolved expressions
-/// (exprCodeInlineFunction). The legacy executor has no resolved expressions, so a read
-/// that uses them runs C's program.
-pub(crate) fn internal_test_function_read_program(
-    inner: &mut ConnectionInner,
-    stmt: &Stmt,
-    sql: &str,
-    n_param: usize,
-    bound_values: Option<&[Value]>,
-) -> Result<Option<Arc<Program>>> {
-    if !matches!(stmt, Stmt::Select(_)) {
-        return Ok(None);
-    }
-    read_machine_program(inner, Some(stmt), sql, n_param, bound_values, None)
-}
-
 fn read_machine_program(
-    inner: &mut ConnectionInner, stmt: Option<&Stmt>, raw_sql: &str, _n_param: usize, bound_values: Option<&[Value]>,
+    inner: &mut ConnectionInner, stmt: Option<&StmtHead>, raw_sql: &str, _n_param: usize, bound_values: Option<&[Value]>,
     precompiled: Option<PrepareResult>,
 ) -> Result<Option<Arc<Program>>> {
     // (a SELECT, or a pragma whose program only reads: integrity_check, page_count,
     // freelist_count, the header values, table_info, ...)
     match stmt {
-        Some(Stmt::Select(_)) => {}
-        Some(stmt @ Stmt::Pragma { .. })
+        Some(StmtHead::Select) => {}
+        Some(stmt @ StmtHead::Pragma { .. })
             if crate::stmt_class::classify_stmt_category(stmt) == crate::stmt_class::StmtCategory::Read => {}
         _ => return Ok(None),
     }
@@ -327,91 +208,20 @@ pub(crate) enum WriteRoute {
     Error { code: i32, message: String, offset: i32 },
 }
 
-/// An INSERT, UPDATE or DELETE the core's validator refused: whether it is valid is decided
-/// by C's code generator. A statement it compiles runs its program on the machine (UTF-8
-/// databases, programs the machine runs); one it refuses fails with C's error; `None` leaves
-/// the core's error.
-pub(crate) fn refused_write_program(
-    inner: &mut ConnectionInner,
-    stmt: Option<&Stmt>,
-    raw_sql: &str,
-) -> Result<Option<Arc<Program>>> {
-    if !matches!(stmt, Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)))
-        || inner.authorizer.is_some()
-        || inner.effective_encoding() != TextEncoding::Utf8
-        || !inner.db_set.open_blobs().is_empty()
-    {
-        return Ok(None);
-    }
-    match crate::cgen::c_prepare(inner, raw_sql).0 {
-        PrepareResult::Program(p) => {
-            if p.explain != 0 {
-                return Ok(None);
-            }
-            if let Some(why) = sqliters_vdbe::vdbe::unsupported_reason_write(&p) {
-                trace(&format!("fallback: {why}"), raw_sql);
-                return Ok(None);
-            }
-            trace("machine: write the engine refused", raw_sql);
-            Ok(Some(Arc::new(*p)))
-        }
-        PrepareResult::Error { code, message, offset } => {
-            if let Some(name) = message.strip_prefix("no such function: ")
-                && (inner.functions.has_scalar_name(name)
-                    || inner.functions.has_aggregate_name(name)
-                    || sqliters_vdbe::builtin_scalar_flags(name, inner.runtime.enable_test_functions).is_some())
-            {
-                return Ok(None);
-            }
-            Err(SqliteError::with_extended(code, message)
-                .with_offset(usize::try_from(offset).unwrap_or(SqliteError::NO_OFFSET)))
-        }
-        PrepareResult::Unsupported(_) => Ok(None),
-    }
-}
-
-/// Compiles an INSERT / UPDATE / DELETE (also with a WITH prefix) via the C codegen port.
-/// The second value reports whether `sqlite3Init()` loaded schemas during compilation.
 /// `PRAGMA optimize`: pragma.c codes an OP_SqlExec of "ANALYZE ..." for each table that needs
 /// it (after sqlite3BeginWriteOperation), so it runs as a write program
-pub(crate) fn is_optimize_pragma(stmt: Option<&Stmt>) -> bool {
-    matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("optimize"))
+pub(crate) fn is_optimize_pragma(stmt: Option<&StmtHead>) -> bool {
+    matches!(stmt, Some(StmtHead::Pragma { name, .. }) if name.eq_ignore_ascii_case("optimize"))
 }
 
 pub(crate) fn machine_write_program(
     inner: &mut ConnectionInner,
-    stmt: Option<&Stmt>,
+    stmt: Option<&StmtHead>,
     raw_sql: &str,
     bound_values: Option<&[Value]>,
     prepared: Option<(PrepareResult, bool)>,
 ) -> (WriteRoute, bool) {
-    if !matches!(
-        stmt,
-        Some(
-            Stmt::Insert(_)
-                | Stmt::Update(_)
-                | Stmt::Delete(_)
-                | Stmt::CreateIndex(_)
-                | Stmt::CreateTable(_)
-                | Stmt::DropTable { .. }
-                | Stmt::DropIndex { .. }
-                | Stmt::DropView { .. }
-                | Stmt::DropTrigger { .. }
-                | Stmt::CreateView(_)
-                | Stmt::CreateTrigger(_)
-                | Stmt::CreateTableAs { .. }
-                | Stmt::CreateVirtualTable { .. }
-                | Stmt::Analyze(_)
-                | Stmt::Reindex(_)
-                | Stmt::AlterTable { .. }
-                | Stmt::Begin { .. }
-                | Stmt::Commit
-                | Stmt::Rollback { .. }
-                | Stmt::Savepoint(_)
-                | Stmt::Release(_)
-        )
-    ) && !is_optimize_pragma(stmt)
-    {
+    if !stmt.is_some_and(StmtHead::is_write_program_kind) && !is_optimize_pragma(stmt) {
         return (WriteRoute::NoProgram, false);
     }
     // (sqlite3Reprepare() sets pParse->pReprepare: the values bound so far are what
@@ -1062,7 +872,7 @@ macro_rules! host_common {
                                 _ => COLTYPE_CUSTOM,
                             },
                             generated: c.generated.is_some(),
-                            is_virtual: c.generated.as_ref().is_some_and(|(_, stored)| !*stored),
+                            is_virtual: c.generated == Some(false),
                         })
                         .collect();
                     return Some(Arc::new(TableRt { name: t.name.clone(), cols }));
@@ -1089,7 +899,7 @@ macro_rules! host_common {
                     None => true,
                     Some(ci) => tab
                         .and_then(|t| t.columns.get(ci))
-                        .is_some_and(|c| c.generated.as_ref().is_some_and(|(_, stored)| !*stored)),
+                        .is_some_and(|c| c.generated == Some(false)),
                 };
                 if is_virtual {
                     mask |= 1u64 << ii;

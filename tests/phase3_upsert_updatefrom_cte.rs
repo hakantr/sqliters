@@ -33,7 +33,10 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use sqliters::{Connection, ErrorCode, FunctionFlags, RuntimeValue, Value, parse_one};
+use sqliters::{
+    Connection, ErrorCode, FunctionFlags, RuntimeValue, Value, is_empty_or_comment,
+    split_first_statement,
+};
 
 static NEXT_SANDBOX_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -209,10 +212,9 @@ fn assert_differential_in_memory(script: &str) {
     let mut rust_lines = Vec::new();
     let mut rem = script;
     while !rem.trim().is_empty() {
-        let (stmt_opt, rest) = parse_one(rem).expect("split SQL script");
-        let chunk = &rem[..rem.len() - rest.len()];
+        let (chunk, rest) = split_first_statement(rem);
         rem = rest;
-        if stmt_opt.is_none() {
+        if is_empty_or_comment(chunk) {
             continue;
         }
         let res = conn

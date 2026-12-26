@@ -14,7 +14,6 @@ pub mod session;
 pub(crate) mod attach;
 pub(crate) mod busy;
 pub(crate) mod cgen;
-pub(crate) mod ast_util;
 pub mod db_set;
 mod dbpage;
 mod bytecode_vtab;
@@ -39,7 +38,6 @@ pub(crate) mod uri;
 pub mod trigger;
 pub(crate) mod vdbe_host;
 pub mod vtab;
-pub(crate) mod ast_window;
 
 pub use backup::{Backup, BackupStepResult};
 pub use blob::Blob;
@@ -93,11 +91,6 @@ pub use sqliters_pager::WalSnapshot;
 #[cfg(feature = "unlock-notify")]
 pub use sqliters_types::unlock_notify::{UnlockNotifyFn, UnlockNotifyRegistration};
 use sqliters_pager::{PagerOpenOptions, TransactionState};
-use sqliters_syntax::{
-    BindParam, Expr, FromClause, InsertSource, PragmaValue, ResultColumn, SelectCore,
-    SelectStmt, Stmt, TableOrSubquery, UpsertAction, WindowFrameBound, WindowRef, WindowSpec, parse_one,
-    parse_one_for_prepare, parse_one_for_prepare_limited,
-};
 pub use sqliters_syntax::{ColumnRef, QualifiedName};
 pub use sqliters_types::{
     AggregateStepId, CustomCollation, DatabaseId, ExecutionServices, FunctionFlags, MAX_DB_SLOTS,
@@ -130,7 +123,9 @@ use crate::busy::BusyPolicy;
 use crate::txn::{CommitFailureDisposition, commit_all_databases, commit_transaction, release_savepoint_op, rollback_all_databases};
 
 
-use crate::stmt_class::{StmtCategory, classify_stmt_category, stmt_requires_schema};
+use crate::stmt_class::{
+    PragmaArg, StmtCategory, StmtHead, classify_stmt_category, stmt_requires_schema,
+};
 
 use crate::uri::parse_sqlite_uri;
 pub use db_set::{
@@ -942,32 +937,24 @@ impl ScopedScalarSession<'_> {
     ) -> Result<ScopedQuery> {
         let shared = self.shared;
         self.inner.with_all_btrees(|inner| {
-            let parsed = parse_one_for_prepare(sql).map(|(parsed, _)| parsed);
             inner.ensure_usable()?;
             let mut stmt = match Statement::prepare_in_session_flags(
                 shared,
                 inner,
                 sql,
-            PrepareMode::V2,
-            prep_flags as u8,
-        ) {
-            Ok(stmt) => stmt,
-            // (the error of the prepare carries its `pzTail`: where C's parser stopped)
-            Err(e) => return Err(e),
-        };
-        let parsed = match parsed {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                let _ = stmt.finalize_in_session(self.shared, inner);
-                return Err(e);
-            }
-        };
-        let consumed = sql.len() - stmt.tail().len();
-        let mut q = ScopedQuery {
-            consumed,
-            sql: stmt.sql().to_owned(),
-            has_statement: parsed.is_some(),
-            readonly: stmt.c_stmt_readonly(),
+                PrepareMode::V2,
+                prep_flags as u8,
+            ) {
+                Ok(stmt) => stmt,
+                // (the error of the prepare carries its `pzTail`: where C's parser stopped)
+                Err(e) => return Err(e),
+            };
+            let consumed = sql.len() - stmt.tail().len();
+            let mut q = ScopedQuery {
+                consumed,
+                sql: stmt.sql().to_owned(),
+                has_statement: stmt.stmt.is_some(),
+                readonly: stmt.c_stmt_readonly(),
             column_count: stmt.column_count(),
             rows: Vec::new(),
             step_error: None,
@@ -2386,6 +2373,7 @@ impl ConnectionShared {
         }
         sqliters_types::fp::set_fp_digits(self.fp_digits.load(Ordering::Relaxed));
         crate::schema::set_schema_sql_length_limit(session.inner().db_set.c_limits[1]);
+        crate::schema::set_schema_column_limit(session.inner().db_set.column_limit() as i32);
         execution_context::set_current_text_encoding(session.inner().effective_encoding());
         sqliters_vdbe::functions::set_current_length_limit(session.inner().runtime.effective_length_limit());
         execution_context::set_current_like_pattern_limit(
@@ -5882,7 +5870,7 @@ impl Connection {
         session.inner_mut().db_set.c_note_encoding_fixed();
         let _preview = cgen::PreviewScope::enter();
         let mut first_prepare = None;
-        if let Ok((Some(st), _)) = parse_one_for_prepare(sql) {
+        if let Some(st) = StmtHead::from_sql(sql) {
             // (as a real prepare: whether C's schema is loaded when the statement starts is
             // known before the generator runs, prepare.c:322-330, 428 take the file's cookie
             // only in a load it makes)
@@ -7653,6 +7641,9 @@ impl Connection {
                     if id == 1 {
                         crate::schema::set_schema_sql_length_limit(new_limit.min(hard));
                     }
+                    if id == 2 {
+                        crate::schema::set_schema_column_limit(new_limit.min(hard));
+                    }
                     if id == 8 {
                         inner.runtime.like_pattern_limit = Some(new_limit.min(hard));
                         execution_context::set_current_like_pattern_limit(new_limit.min(hard));
@@ -7717,6 +7708,7 @@ impl Connection {
             if limit >= 0 {
                 let inner = session.inner_mut();
                 let actual = inner.db_set.set_column_limit(limit as usize);
+                crate::schema::set_schema_column_limit(actual as i32);
                 if actual != prev {
                     inner.schema_generation += 1;
                 }
@@ -9913,7 +9905,7 @@ pub struct Statement {
     handle_id: Option<HandleId>,
     mode: PrepareMode,
     raw_sql: String,
-    stmt: Option<Stmt>,
+    stmt: Option<StmtHead>,
     requires_schema: bool,
     /// A failed reprepare never entered VdbeExec and must not run its IOERR halt rollback.
     read_io_during_prepare: bool,
@@ -10056,34 +10048,14 @@ fn explain_column_names(explain: u8) -> Vec<String> {
     names.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// The artifacts of an `EXPLAIN <stmt>` statement whose listing comes from C's code generator
-/// while the core's own validation rejected the inner statement.
-fn explain_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
-    let mut max_param = 0usize;
-    let mut named_params = HashMap::new();
-    if let Some(st) = &stmt {
-        collect_stmt_params(st, &mut max_param, &mut named_params);
-    }
-    CompiledArtifacts {
-        stmt,
-        requires_schema: false,
-        category: Some(StmtCategory::Read),
-        ast_read_db_mask: None,
-        column_names: explain_column_names(1),
-        max_param,
-        named_params,
-        ignored_fk_parent_tables: Vec::new(),
-    }
-}
-
-/// The statement object of a statement C's generator compiled, from its syntax tree only
+/// The statement object of a statement C's generator compiled, from its token head only
 /// (the machine runs C's program; [`Statement::apply_c_write`] fills in the rest).
-fn c_program_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
-    let mut max_param = 0usize;
-    let mut named_params = HashMap::new();
-    if let Some(st) = &stmt {
-        collect_stmt_params(st, &mut max_param, &mut named_params);
-    }
+fn c_program_artifacts(stmt: Option<StmtHead>, sql: &str) -> CompiledArtifacts {
+    let (max_param, named_params) = if stmt.is_some() {
+        sqliters_syntax::scan_sql_parameters(sql).unwrap_or_default()
+    } else {
+        (0, HashMap::new())
+    };
     CompiledArtifacts {
         requires_schema: stmt.as_ref().is_some_and(stmt_requires_schema),
         category: stmt.as_ref().map(classify_stmt_category),
@@ -10096,52 +10068,11 @@ fn c_program_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
     }
 }
 
-/// The statement object of an INSERT / UPDATE / DELETE that C compiles and the core's
-/// prepare rejects: the machine runs C's program ([`Statement::apply_c_write`] fills in the
-/// rest).
-fn write_artifacts(stmt: Option<Stmt>) -> CompiledArtifacts {
-    let mut max_param = 0usize;
-    let mut named_params = HashMap::new();
-    if let Some(st) = &stmt {
-        collect_stmt_params(st, &mut max_param, &mut named_params);
-    }
-    CompiledArtifacts {
-        stmt,
-        requires_schema: true,
-        category: Some(StmtCategory::Write),
-        ast_read_db_mask: None,
-        column_names: Vec::new(),
-        max_param,
-        named_params,
-        ignored_fk_parent_tables: Vec::new(),
-    }
-}
-
-/// Statement artifacts for a SELECT compiled by the C codegen port
-/// ([`Statement::c_machine_of`] fills in the VDBE program).
-fn read_artifacts(stmt: Option<Stmt>, column_names: Vec<String>) -> CompiledArtifacts {
-    let mut max_param = 0usize;
-    let mut named_params = HashMap::new();
-    if let Some(st) = &stmt {
-        collect_stmt_params(st, &mut max_param, &mut named_params);
-    }
-    CompiledArtifacts {
-        stmt,
-        requires_schema: true,
-        category: Some(StmtCategory::Read),
-        ast_read_db_mask: None,
-        column_names,
-        max_param,
-        named_params,
-        ignored_fk_parent_tables: Vec::new(),
-    }
-}
-
 struct CompiledArtifacts {
-    stmt: Option<Stmt>,
+    stmt: Option<StmtHead>,
     requires_schema: bool,
     category: Option<StmtCategory>,
-    /// Databases verified by the legacy compiler when its attached-slot plan must run via AST.
+    /// Unused placeholder kept for `compute_op_transaction_db_mask`.
     ast_read_db_mask: Option<u16>,
     column_names: Vec<String>,
     max_param: usize,
@@ -10154,15 +10085,14 @@ struct CompiledArtifacts {
 /// sqlite3ReadSchema() (`reads_schema`), the program is the statement's and is handed on to the
 /// builders that finish the statement (no second prepare is made).
 fn select_schema_use_of(
-    inner: &mut ConnectionInner, stmt: &Stmt, sql: &str, bound: Option<&[Value]>,
+    inner: &mut ConnectionInner, stmt: &StmtHead, sql: &str, bound: Option<&[Value]>,
 ) -> cgen::SelectSchemaUse {
     inner.c_schema_read_err = None;
-    let mut body = stmt;
-    while let Stmt::Explain { stmt: nested, .. } = body { body = nested; }
+    let body = stmt.inner_body();
     // (the Btree use and the parameter flags of a SELECT's program decide how the statement
     // runs; those of another statement are not read from here)
-    let usage = cgen::select_prepare(inner, sql, bound, matches!(body, Stmt::Pragma { .. }));
-    if !matches!(body, Stmt::Select(_)) {
+    let usage = cgen::select_prepare(inner, sql, bound, matches!(body, StmtHead::Pragma { .. }));
+    if !body.is_select() {
         return cgen::SelectSchemaUse { btree_mask: None, is_reader: None, var_rep: Vec::new(), ..usage };
     }
     usage
@@ -10230,17 +10160,12 @@ pub(crate) fn connect_vtab_misses(
 
 fn check_c_prepare_error(
     inner: &mut ConnectionInner,
-    stmt: Option<&Stmt>,
+    stmt: Option<&StmtHead>,
     usage: Option<&cgen::SelectSchemaUse>,
     sql: &str,
     bound_pattern_values: Option<&[Value]>,
 ) -> Result<VtabReadPrepare> {
-    let write_target = match stmt {
-        Some(Stmt::Insert(insert)) => Some(&insert.table),
-        Some(Stmt::Update(update)) => Some(&update.table),
-        Some(Stmt::Delete(delete)) => Some(&delete.table),
-        _ => None,
-    };
+    let write_target = stmt.and_then(StmtHead::dml_target);
     if !inner.authorizer.is_some()
         && write_target.is_some_and(|name| {
             matches!(inner.db_set.find_relation_ref_in_set(name),
@@ -10258,7 +10183,7 @@ fn check_c_prepare_error(
     // it would be asked a second time, which C does not do - the program run that follows
     // decides the statement and asks it once)
     // (an EXPLAIN is coded once, by `c_explain_of`, which reports C's error itself)
-    if matches!(stmt, Some(Stmt::Select(_)))
+    if stmt.is_some_and(StmtHead::is_select)
         && let Some(prepared) = usage.and_then(|u| u.prepared.take())
     {
         // (the statement was prepared once, first: its result is the statement's)
@@ -10309,9 +10234,9 @@ fn apply_select_column_names(
     let changed: Option<Vec<bool>> = None;
     // (generateColumnNames: any SELECT, joins and FROM sub-queries included - the `*` of
     // several sources expands to "alias.column" names under full_column_names)
-    let Some(Stmt::Select(_)) = artifacts.stmt.as_ref() else {
+    if !artifacts.stmt.as_ref().is_some_and(StmtHead::is_select) {
         return false;
-    };
+    }
 
     let names = if let Some(program) = machine {
         vdbe_host::column_names(program)
@@ -10337,70 +10262,10 @@ fn apply_select_column_names(
     false
 }
 
-fn schema_free_read_fallback(
-    inner: &mut ConnectionInner, stmt: Option<Stmt>, sql: &str,
-) -> Result<Option<(CompiledArtifacts, Arc<sqliters_vdbe::vdbeaux::Program>)>> {
-    let mut artifacts = read_artifacts(stmt, Vec::new());
-    let Some(program) = vdbe_host::schema_free_read_program(inner, artifacts.stmt.as_ref(), sql, artifacts.max_param)? else {
-        return Ok(None);
-    };
-    artifacts.column_names = vdbe_host::column_names(&program).unwrap_or_default();
-    artifacts.requires_schema = false;
-    Ok(Some((artifacts, program)))
-}
-
-fn refused_read_fallback(
-    inner: &mut ConnectionInner,
-    stmt: Option<&Stmt>,
-    sql: &str,
-    bound_values: Option<&[Value]>,
-    error: &SqliteError,
-) -> Result<Option<(CompiledArtifacts, Arc<sqliters_vdbe::vdbeaux::Program>)>> {
-    let Some(stmt @ Stmt::Select(_)) = stmt else {
-        return Ok(None);
-    };
-    if error.code == ErrorCode::Error
-        && inner.functions.test_internal_functions
-        && error.message.strip_prefix("no such function: ").is_some_and(|name| {
-            ["expr_compare", "expr_implies_expr", "implies_nonnull_row"]
-                .iter()
-                .any(|f| name.eq_ignore_ascii_case(f))
-        })
-    {
-        let mut artifacts = read_artifacts(Some(stmt.clone()), Vec::new());
-        let Some(program) = vdbe_host::internal_test_function_read_program(
-            inner, stmt, sql, artifacts.max_param, bound_values,
-        )?
-        else {
-            return Ok(None);
-        };
-        artifacts.column_names = vdbe_host::column_names(&program).unwrap_or_default();
-        return Ok(Some((artifacts, program)));
-    }
-    // (the core's validator refused the SELECT: whether it is valid is decided by C's code
-    // generator, for row values, names and every other check of the prepare; a statement it
-    // compiles runs its program, one it refuses keeps C's error)
-    if error.code != ErrorCode::Error {
-        return Ok(None);
-    }
-    let mut artifacts = read_artifacts(Some(stmt.clone()), Vec::new());
-    let Some(program) = vdbe_host::refused_read_program(inner, stmt, sql, artifacts.max_param, bound_values)? else {
-        return Ok(None);
-    };
-    artifacts.column_names = vdbe_host::column_names(&program).unwrap_or_default();
-    Ok(Some((artifacts, program)))
-}
-
 /// A step of a statement that has no program of C's to run (the core's executor ran these;
 /// it is gone, F1.12): the step fails.
-fn statement_not_run(stmt: Option<&Stmt>) -> SqliteError {
-    let kind = stmt.map_or_else(String::new, |st| {
-        let kind = format!("{st:?}");
-        match st {
-            Stmt::Pragma { name, .. } => format!("Pragma {}", name.to_ascii_lowercase()),
-            _ => kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned(),
-        }
-    });
+fn statement_not_run(stmt: Option<&StmtHead>) -> SqliteError {
+    let kind = stmt.map_or_else(String::new, StmtHead::kind_label);
     SqliteError::new(ErrorCode::Error, format!("not ported: {kind}"))
 }
 
@@ -10413,331 +10278,9 @@ fn explain_not_ported(why: &str) -> SqliteError {
 /// A statement C's generator did not make a program for (the generator reported it as not
 /// supported - a part of C the port does not have yet): the prepare fails. (The core's
 /// compiler prepared these statements; it is gone, F1.2.) An empty statement has no program.
-fn statement_not_prepared(stmt: Option<Stmt>) -> Result<CompiledArtifacts> {
-    let Some(st) = &stmt else { return Ok(c_program_artifacts(stmt)) };
-    let kind = format!("{st:?}");
-    let mut kind = kind.split(['(', ' ', '{']).next().unwrap_or("").to_owned();
-    if let Stmt::Pragma { name, .. } = st {
-        kind = format!("Pragma {}", name.to_ascii_lowercase());
-    }
-    Err(SqliteError::new(ErrorCode::Error, format!("not ported: {kind}")))
-}
-
-fn select_references_temp_catalog(sel: &SelectStmt, db_set: &DatabaseSet) -> bool {
-    if sel
-        .ctes
-        .iter()
-        .any(|cte| select_references_temp_catalog(&cte.query, db_set))
-    {
-        return true;
-    }
-    let core_refs = |core: &SelectCore| -> bool {
-        match core {
-            SelectCore::Values(rows) => rows
-                .iter()
-                .any(|r| r.iter().any(|e| expr_references_temp_catalog(e, db_set))),
-            SelectCore::Select {
-                projection,
-                from,
-                selection,
-                group_by,
-                having,
-                windows,
-                ..
-            } => {
-                for rc in projection {
-                    if let ResultColumn::Expr { expr, .. } = rc
-                        && expr_references_temp_catalog(expr, db_set)
-                    {
-                        return true;
-                    }
-                }
-                if let Some(fc) = from {
-                    let tos_refs = |tos: &TableOrSubquery| -> bool {
-                        match tos {
-                            TableOrSubquery::Table { name, .. } => matches!(
-                                db_set.resolve_catalog_table(name),
-                                Ok(Some(DatabaseId::TEMP))
-                            ),
-                            TableOrSubquery::TableFunction { args, .. } => {
-                                args.iter().any(|a| expr_references_temp_catalog(a, db_set))
-                            }
-                            TableOrSubquery::Subquery { query, .. } => {
-                                select_references_temp_catalog(query, db_set)
-                            }
-                        }
-                    };
-                    if tos_refs(&fc.head) {
-                        return true;
-                    }
-                    for j in &fc.joins {
-                        if tos_refs(&j.right) {
-                            return true;
-                        }
-                        if let Some(sqliters_syntax::JoinConstraint::On(ref e)) = j.constraint
-                            && expr_references_temp_catalog(e, db_set)
-                        {
-                            return true;
-                        }
-                    }
-                }
-                if let Some(w) = selection
-                    && expr_references_temp_catalog(w, db_set)
-                {
-                    return true;
-                }
-                if group_by
-                    .iter()
-                    .any(|g| expr_references_temp_catalog(g, db_set))
-                {
-                    return true;
-                }
-                if let Some(h) = having
-                    && expr_references_temp_catalog(h, db_set)
-                {
-                    return true;
-                }
-                if windows
-                    .iter()
-                    .any(|(_, ws)| window_spec_references_temp_catalog(ws, db_set))
-                {
-                    return true;
-                }
-                false
-            }
-        }
-    };
-    if core_refs(&sel.body.head)
-        || sel.body.compounds.iter().any(|(_, c)| core_refs(c))
-        || sel
-            .order_by
-            .iter()
-            .any(|ob| expr_references_temp_catalog(&ob.expr, db_set))
-    {
-        return true;
-    }
-    if let Some(ref lim) = sel.limit {
-        if expr_references_temp_catalog(&lim.limit, db_set) {
-            return true;
-        }
-        if let Some(ref off) = lim.offset
-            && expr_references_temp_catalog(off, db_set)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn expr_references_temp_catalog(expr: &Expr, db_set: &DatabaseSet) -> bool {
-    match expr {
-        Expr::Unary { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. }
-        | Expr::IsNull { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. } => expr_references_temp_catalog(inner, db_set),
-        Expr::Binary { left, right, .. } => {
-            expr_references_temp_catalog(left, db_set)
-                || expr_references_temp_catalog(right, db_set)
-        }
-        Expr::Between {
-            expr: v, low, high, ..
-        } => {
-            expr_references_temp_catalog(v, db_set)
-                || expr_references_temp_catalog(low, db_set)
-                || expr_references_temp_catalog(high, db_set)
-        }
-        Expr::InList { expr: v, list, .. } => {
-            expr_references_temp_catalog(v, db_set)
-                || list
-                    .iter()
-                    .any(|item| expr_references_temp_catalog(item, db_set))
-        }
-        Expr::InSubquery {
-            expr: v, subquery, ..
-        } => {
-            expr_references_temp_catalog(v, db_set)
-                || select_references_temp_catalog(subquery, db_set)
-        }
-        Expr::InTable { table, .. } => matches!(
-            db_set.resolve_catalog_table(table),
-            Ok(Some(DatabaseId::TEMP))
-        ),
-        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
-            select_references_temp_catalog(subquery, db_set)
-        }
-        Expr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|e| expr_references_temp_catalog(e, db_set))
-                || branches.iter().any(|(w, t)| {
-                    expr_references_temp_catalog(w, db_set)
-                        || expr_references_temp_catalog(t, db_set)
-                })
-                || else_expr
-                    .as_ref()
-                    .is_some_and(|e| expr_references_temp_catalog(e, db_set))
-        }
-        Expr::FunctionCall {
-            args, filter, over, ..
-        } => {
-            let args_ref = args.all_exprs().any(|e| expr_references_temp_catalog(e, db_set));
-            args_ref
-                || filter
-                    .as_ref()
-                    .is_some_and(|f| expr_references_temp_catalog(f, db_set))
-                || matches!(over, Some(WindowRef::Spec(ws)) if window_spec_references_temp_catalog(ws, db_set))
-        }
-        Expr::RowValue(items) => items
-            .iter()
-            .any(|e| expr_references_temp_catalog(e, db_set)),
-        _ => false,
-    }
-}
-
-fn window_spec_references_temp_catalog(ws: &WindowSpec, db_set: &DatabaseSet) -> bool {
-    ws.partition_by
-        .iter()
-        .any(|pe| expr_references_temp_catalog(pe, db_set))
-        || ws
-            .order_by
-            .iter()
-            .any(|ob| expr_references_temp_catalog(&ob.expr, db_set))
-}
-
-fn from_clause_references_temp_catalog(fc: &FromClause, db_set: &DatabaseSet) -> bool {
-    let tos_refs = |tos: &TableOrSubquery| -> bool {
-        match tos {
-            TableOrSubquery::Table { name, .. } => matches!(
-                db_set.resolve_catalog_table(name),
-                Ok(Some(DatabaseId::TEMP))
-            ),
-            TableOrSubquery::TableFunction { args, .. } => {
-                args.iter().any(|a| expr_references_temp_catalog(a, db_set))
-            }
-            TableOrSubquery::Subquery { query, .. } => {
-                select_references_temp_catalog(query, db_set)
-            }
-        }
-    };
-    if tos_refs(&fc.head) {
-        return true;
-    }
-    for j in &fc.joins {
-        if tos_refs(&j.right) {
-            return true;
-        }
-        if let Some(sqliters_syntax::JoinConstraint::On(ref e)) = j.constraint
-            && expr_references_temp_catalog(e, db_set)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn stmt_references_temp_catalog(stmt: &Stmt, db_set: &DatabaseSet) -> bool {
-    match stmt {
-        Stmt::Explain { .. } => false,
-        Stmt::Select(sel) => select_references_temp_catalog(sel, db_set),
-        Stmt::CreateTableAs { query, .. } => select_references_temp_catalog(query, db_set),
-        Stmt::Insert(ins) => {
-            matches!(
-                db_set.resolve_catalog_table(&ins.table),
-                Ok(Some(DatabaseId::TEMP))
-            ) || ins
-                .ctes
-                .iter()
-                .any(|c| select_references_temp_catalog(&c.query, db_set))
-                || match &ins.source {
-                    InsertSource::Select(sel) => select_references_temp_catalog(sel, db_set),
-                    InsertSource::Values(rows) => rows
-                        .iter()
-                        .any(|r| r.iter().any(|e| expr_references_temp_catalog(e, db_set))),
-                    InsertSource::DefaultValues => false,
-                }
-                || ins.upsert_clauses.iter().any(|uc| {
-                    uc.target.as_ref().is_some_and(|t| {
-                        t.columns.iter().any(|ic| {
-                            ic.expr
-                                .as_ref()
-                                .is_some_and(|e| expr_references_temp_catalog(e, db_set))
-                        }) || t
-                            .where_clause
-                            .as_ref()
-                            .is_some_and(|w| expr_references_temp_catalog(w, db_set))
-                    }) || match &uc.action {
-                        UpsertAction::DoNothing => false,
-                        UpsertAction::DoUpdate {
-                            assignments,
-                            where_clause,
-                        } => {
-                            assignments
-                                .iter()
-                                .any(|a| expr_references_temp_catalog(&a.expr, db_set))
-                                || where_clause
-                                    .as_ref()
-                                    .is_some_and(|w| expr_references_temp_catalog(w, db_set))
-                        }
-                    }
-                })
-                || ins.returning.iter().any(|rc| {
-                    matches!(rc, ResultColumn::Expr { expr, .. } if expr_references_temp_catalog(expr, db_set))
-                })
-        }
-        Stmt::Update(upd) => {
-            matches!(
-                db_set.resolve_catalog_table(&upd.table),
-                Ok(Some(DatabaseId::TEMP))
-            ) || upd
-                .ctes
-                .iter()
-                .any(|c| select_references_temp_catalog(&c.query, db_set))
-                || upd
-                    .assignments
-                    .iter()
-                    .any(|a| expr_references_temp_catalog(&a.expr, db_set))
-                || upd
-                    .from
-                    .as_ref()
-                    .is_some_and(|fc| from_clause_references_temp_catalog(fc, db_set))
-                || upd
-                    .selection
-                    .as_ref()
-                    .is_some_and(|w| expr_references_temp_catalog(w, db_set))
-                || upd.returning.iter().any(|rc| {
-                    matches!(rc, ResultColumn::Expr { expr, .. } if expr_references_temp_catalog(expr, db_set))
-                })
-        }
-        Stmt::Delete(del) => {
-            matches!(
-                db_set.resolve_catalog_table(&del.table),
-                Ok(Some(DatabaseId::TEMP))
-            ) || del
-                .ctes
-                .iter()
-                .any(|c| select_references_temp_catalog(&c.query, db_set))
-                || del
-                    .selection
-                    .as_ref()
-                    .is_some_and(|w| expr_references_temp_catalog(w, db_set))
-                || del.returning.iter().any(|rc| {
-                    matches!(rc, ResultColumn::Expr { expr, .. } if expr_references_temp_catalog(expr, db_set))
-                })
-        }
-        // pragma.c:457: a pragma on the temp database opens it (sqlite3OpenTempDatabase);
-        // integrity_check / quick_check without a schema verify every database
-        // (sqlite3CodeVerifySchema(pParse, 1) opens temp, build.c:5447)
-        Stmt::Pragma { schema, name, .. } => {
-            schema.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("temp"))
-                || (schema.is_none()
-                    && (name.eq_ignore_ascii_case("integrity_check") || name.eq_ignore_ascii_case("quick_check")))
-        }
-        _ => false,
-    }
+fn statement_not_prepared(stmt: Option<StmtHead>, sql: &str) -> Result<CompiledArtifacts> {
+    let Some(st) = &stmt else { return Ok(c_program_artifacts(stmt, sql)) };
+    Err(SqliteError::new(ErrorCode::Error, format!("not ported: {}", st.kind_label())))
 }
 
 /// pragma.c:setAllPagerFlags. Pending global flags are applied only in autocommit.
@@ -10944,11 +10487,11 @@ fn prepare_machine_pragma_program(
 /// (`sqlite3BtreeSetCacheSize`, `sqlite3BtreeSetAutoVacuum`, ...) and the machine runs it:
 /// a write program when it opens a write transaction, a data-free one otherwise.
 fn prepare_header_write_pragma(
-    inner: &mut ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
+    inner: &mut ConnectionInner, stmt: Option<&StmtHead>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
 )
     -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
 {
-    let Some(Stmt::Pragma { name, value, .. }) = stmt else { return Ok(None); };
+    let Some(StmtHead::Pragma { name, value, .. }) = stmt else { return Ok(None); };
     // (incremental_vacuum: a write transaction and one OP_IncrVacuum step per result row)
     if !(name.eq_ignore_ascii_case("incremental_vacuum")
         || value.is_some()
@@ -10964,11 +10507,11 @@ fn prepare_header_write_pragma(
 /// pragma.c's journal_mode program: OP_JournalMode of each database the pragma names, then
 /// OP_ResultRow. It runs on the no-lock lease.
 fn prepare_nolock_pragma_program(
-    inner: &mut ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
+    inner: &mut ConnectionInner, stmt: Option<&StmtHead>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
 )
     -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
 {
-    if !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("journal_mode"))
+    if !matches!(stmt, Some(StmtHead::Pragma { name, .. }) if name.eq_ignore_ascii_case("journal_mode"))
     {
         return Ok(None);
     }
@@ -10982,11 +10525,11 @@ fn prepare_nolock_pragma_program(
 
 /// `sqlite3Vacuum`: C's VACUUM program (the INTO expression, then OP_Vacuum).
 fn prepare_vacuum_program(
-    inner: &mut ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
+    inner: &mut ConnectionInner, stmt: Option<&StmtHead>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
 )
     -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
 {
-    if !matches!(stmt, Some(Stmt::Vacuum { .. })) {
+    if !matches!(stmt, Some(StmtHead::Vacuum)) {
         return Ok(None);
     }
     let Some(program) = prepare_pragma_program(inner, usage, sql)? else { return Ok(None); };
@@ -11019,43 +10562,43 @@ fn finish_pragma_prepare(
     Ok(Some(program))
 }
 
-fn is_function_list_pragma(stmt: Option<&Stmt>) -> bool {
-    matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("function_list"))
+fn is_function_list_pragma(stmt: Option<&StmtHead>) -> bool {
+    matches!(stmt, Some(StmtHead::Pragma { name, .. }) if name.eq_ignore_ascii_case("function_list"))
 }
 
 /// A data-free PRAGMA with multiple frozen rows runs on the C machine in both
 /// diagnostic switch states; execution owns progress and runOnlyOnce expiry.
 fn prepare_row_pragma(
-    inner: &mut ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
+    inner: &mut ConnectionInner, stmt: Option<&StmtHead>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
 )
     -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>>
 {
-    let defer_query = matches!(stmt, Some(Stmt::Pragma { name, value: None, .. })
+    let defer_query = matches!(stmt, Some(StmtHead::Pragma { name, value: None, .. })
         if name.eq_ignore_ascii_case("defer_foreign_keys"));
     let function_list_query = is_function_list_pragma(stmt);
     // The pragmas whose whole program is a frozen row or nothing (pragma.c computes the value
     // while it prepares the statement): the machine runs that program, OP_Expire included.
-    let constant_query = matches!(stmt, Some(Stmt::Pragma { name, value, .. })
+    let constant_query = matches!(stmt, Some(StmtHead::Pragma { name, value, .. })
             if sqliters_codegen::pragma::prepare_constant(name)
                 && !(value.is_some() && name.eq_ignore_ascii_case("auto_vacuum")));
     // wal_checkpoint: OP_Checkpoint opens no transaction of its own (sqlite3Checkpoint)
-    let checkpoint = matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("wal_checkpoint"));
+    let checkpoint = matches!(stmt, Some(StmtHead::Pragma { name, .. }) if name.eq_ignore_ascii_case("wal_checkpoint"));
     // ATTACH / DETACH (codeAttach): a call of attach.c's sqlite_attach / sqlite_detach and
     // OP_Expire
     // (codeAttach asks the authorizer itself: sqlite3AuthCheck(SQLITE_ATTACH / SQLITE_DETACH))
-    let attach = matches!(stmt, Some(Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. }));
+    let attach = matches!(stmt, Some(StmtHead::Attach | StmtHead::Detach));
     // A pragma the build does not know: "No error messages are generated if an unknown pragma
     // is issued" (pragmaLocate() finds nothing; the program does nothing). lock_status is a
     // known pragma only in a SQLITE_TEST build (the `test-diagnostics` feature); the core
     // still answers its own internal pragma.
     // PRAGMA table_info / table_xinfo without a table: the program only expires itself
-    let table_info_query = matches!(stmt, Some(Stmt::Pragma { name, value: None, .. })
+    let table_info_query = matches!(stmt, Some(StmtHead::Pragma { name, value: None, .. })
             if name.eq_ignore_ascii_case("table_info") || name.eq_ignore_ascii_case("table_xinfo"));
-    let unknown = matches!(stmt, Some(Stmt::Pragma { name, .. })
+    let unknown = matches!(stmt, Some(StmtHead::Pragma { name, .. })
             if !sqliters_codegen::pragma::pragma_names().any(|known| known.eq_ignore_ascii_case(name)));
     if !defer_query && !function_list_query && !constant_query && !checkpoint && !attach && !unknown
         && !table_info_query
-        && !matches!(stmt, Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("database_list") || name.eq_ignore_ascii_case("lock_status") || name.eq_ignore_ascii_case("collation_list") || name.eq_ignore_ascii_case("module_list") || name.eq_ignore_ascii_case("compile_options") || name.eq_ignore_ascii_case("case_sensitive_like") || name.eq_ignore_ascii_case("mmap_size")) {
+        && !matches!(stmt, Some(StmtHead::Pragma { name, .. }) if name.eq_ignore_ascii_case("database_list") || name.eq_ignore_ascii_case("lock_status") || name.eq_ignore_ascii_case("collation_list") || name.eq_ignore_ascii_case("module_list") || name.eq_ignore_ascii_case("compile_options") || name.eq_ignore_ascii_case("case_sensitive_like") || name.eq_ignore_ascii_case("mmap_size")) {
         return Ok(None);
     }
     let Some(program) = prepare_machine_pragma_program(inner, usage, sql)? else { return Ok(None); };
@@ -11074,10 +10617,10 @@ fn apply_data_free_program(artifacts: &mut CompiledArtifacts, program: &sqliters
 
 #[allow(non_upper_case_globals)]
 fn prepare_constant_pragma(
-    inner: &mut ConnectionInner, stmt: Option<&Stmt>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
+    inner: &mut ConnectionInner, stmt: Option<&StmtHead>, usage: Option<&cgen::SelectSchemaUse>, sql: &str,
     row_program: bool,
 ) -> Result<Option<Box<QueryOutput>>> {
-    let Some(Stmt::Pragma { schema, name, value }) = stmt else { return Ok(None); };
+    let Some(StmtHead::Pragma { schema, name, value }) = stmt else { return Ok(None); };
     if row_program {
         // (the machine runs C's program; sqlite3Pragma already ran its file control)
         return Ok(None);
@@ -11127,7 +10670,7 @@ fn prepare_constant_pragma(
 fn apply_prepared_pragma(
     artifacts: &mut CompiledArtifacts,
     prepared: &mut Option<Box<QueryOutput>>,
-    original: Option<&Stmt>,
+    original: Option<&StmtHead>,
 ) {
     let Some(out) = prepared else { return; };
     if artifacts.stmt.is_none() {
@@ -11139,9 +10682,8 @@ fn apply_prepared_pragma(
     artifacts.column_names = out.column_names.clone();
 }
 
-fn creates_temp_table(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::CreateTable(table)
-        if table.temp || table.name.schema.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("temp")))
+fn creates_temp_table(stmt: &StmtHead) -> bool {
+    stmt.creates_temp_table()
 }
 
 impl ConnectionInner {
@@ -11299,14 +10841,18 @@ impl Statement {
         {
             return program.read_only;
         }
-        let mut stmt = self.stmt.as_ref();
-        while let Some(Stmt::Explain { stmt: inner, .. }) = stmt {
-            stmt = Some(inner.as_ref());
-        }
-        match stmt {
-            None | Some(Stmt::Select(_) | Stmt::Commit | Stmt::Rollback { .. } | Stmt::Savepoint(_)
-                | Stmt::Release(_) | Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. }) => true,
-            Some(Stmt::Begin { mode }) => *mode == sqliters_syntax::ast::TransactionMode::Deferred,
+        match self.stmt.as_ref().map(StmtHead::inner_body) {
+            None
+            | Some(
+                StmtHead::Select
+                | StmtHead::Commit
+                | StmtHead::Rollback { .. }
+                | StmtHead::Savepoint
+                | StmtHead::Release(_)
+                | StmtHead::Attach
+                | StmtHead::Detach,
+            ) => true,
+            Some(StmtHead::Begin { deferred }) => *deferred,
             Some(_) => matches!(self.category, Some(StmtCategory::Read)),
         }
     }
@@ -11314,11 +10860,7 @@ impl Statement {
     /// `sqlite3_stmt_isexplain()`: 1 for EXPLAIN, 2 for EXPLAIN QUERY PLAN, else 0.
     #[doc(hidden)]
     pub fn c_stmt_isexplain(&self) -> i32 {
-        match self.stmt.as_ref() {
-            Some(Stmt::Explain { query_plan: true, .. }) => 2,
-            Some(Stmt::Explain { .. }) => 1,
-            _ => 0,
-        }
+        self.stmt.as_ref().map_or(0, StmtHead::is_explain_mode)
     }
 
     /// `sqlite3_stmt_explain(pStmt, eMode)` (vdbeapi.c:2160): 0 = normal, 1 = EXPLAIN,
@@ -11737,37 +11279,12 @@ impl Statement {
     /// the statement uses another prepare path (e.g., PRAGMA / SELECT).
     fn c_write_of(
         inner: &mut ConnectionInner,
-        stmt: Option<&Stmt>,
+        stmt: Option<&StmtHead>,
         raw_sql: &str,
         bound_values: Option<&[Value]>,
         usage: Option<&cgen::SelectSchemaUse>,
     ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
-        if !matches!(
-                stmt,
-                Some(
-                    Stmt::Insert(_)
-                        | Stmt::Update(_)
-                        | Stmt::Delete(_)
-                        | Stmt::CreateIndex(_)
-                        | Stmt::CreateTable(_)
-                        | Stmt::DropTable { .. }
-                        | Stmt::DropIndex { .. }
-                        | Stmt::DropView { .. }
-                        | Stmt::DropTrigger { .. }
-                        | Stmt::CreateView(_)
-                        | Stmt::CreateTrigger(_)
-                        | Stmt::CreateTableAs { .. }
-                        | Stmt::CreateVirtualTable { .. }
-                        | Stmt::Analyze(_)
-                        | Stmt::Reindex(_)
-                        | Stmt::AlterTable { .. }
-                        | Stmt::Begin { .. }
-                        | Stmt::Commit
-                        | Stmt::Rollback { .. }
-                        | Stmt::Savepoint(_)
-                        | Stmt::Release(_)
-                )
-            ) && !vdbe_host::is_optimize_pragma(stmt)
+        if !stmt.is_some_and(StmtHead::is_write_program_kind) && !vdbe_host::is_optimize_pragma(stmt)
         {
             return Ok(None);
         }
@@ -11820,12 +11337,12 @@ impl Statement {
     /// yet (the core's own listing is then used), or C's compile error.
     fn c_explain_of(
         inner: &mut ConnectionInner,
-        stmt: Option<&Stmt>,
+        stmt: Option<&StmtHead>,
         raw_sql: &str,
         bound_values: Option<&[Value]>,
         usage: Option<&cgen::SelectSchemaUse>,
     ) -> Result<Option<Arc<sqliters_vdbe::vdbeaux::Program>>> {
-        let Some(Stmt::Explain { .. }) = stmt else {
+        let Some(StmtHead::Explain { .. }) = stmt else {
             return Ok(None);
         };
         // (the statement was prepared once, first: its result is the listing)
@@ -11980,10 +11497,6 @@ impl Statement {
         sql: &str,
         mode: PrepareMode,
     ) -> Result<Self> {
-        // `EXPLAIN <stmt>` that the core's parser rejects, while C's parser and code
-        // generator (the port) handle it: the listing (or the error) is C's. The statement
-        // object is then built around a stand-in parse tree; only C's program is listed.
-        let mut rejected_explain_use: Option<cgen::SelectSchemaUse> = None;
         // C's schema-load state (DB_SchemaLoaded) when this prepare starts
         let c_unloaded = inner.db_set.c_any_schema_unloaded();
         // (a database with a b-tree whose schema is not loaded: the load of the catalogue is due)
@@ -11993,66 +11506,16 @@ impl Statement {
         let _ = cgen::take_c_temp_opened();
         let _ = cgen::take_c_rowest_clamped();
         let _ = cgen::take_c_pragma_effects();
-        let (stmt_opt, tail) = match parse_one_for_prepare_limited(sql, inner.db_set.function_arg_limit()) {
-            Ok(x) => x,
-            Err(e) => {
-                if !cgen::is_explain(sql) {
-                    // A statement the core's parser rejects: when C's parser (the port)
-                    // rejects it too, the message and the byte offset are C's (e.g. the
-                    // first `SELECT` of a connection loses the offset of an error that
-                    // `sqlite3Init()` clears, see `Db.encoding_fixed`).
-                    let mut result = cgen::c_explain_tail(inner, sql);
-                    apply_codegen_pragma_effects(inner)?;
-                    if c_unloaded && result.2 && !inner.authorizer.is_some() && cgen::starts_create_table(sql) {
-                        inner.ensure_schemas_loaded_for_prepare(false)?;
-                        result = cgen::c_explain_tail(inner, sql);
-                        apply_codegen_pragma_effects(inner)?;
-                    }
-                    if let (cgen::CExplain::Error { code, message, offset }, tail_ofs, loaded) = result {
-                        if loaded {
-                            // C's sqlite3ReadSchema() loaded the schemas before the error
-                            inner.db_set.c_mark_schemas_loaded();
-                        }
-                        // (tokenize.c sqlite3RunParser: `pParse->zTail = zSql` where the parser stopped)
-                        let ce = SqliteError::with_extended(code, message).with_tail(tail_ofs.min(sql.len()));
-                        return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
-                    }
-                    return Err(e);
-                }
-                let (prepared, tail_ofs, loaded, reads_schema) = cgen::c_prepare_read(inner, sql, None);
-                apply_codegen_pragma_effects(inner)?;
-                if matches!(prepared, sqliters_codegen::PrepareResult::Program(_)) {
-                    // (the prepare is the statement's: its program is the listing, see `c_explain_of`)
-                    rejected_explain_use = Some(cgen::prepared_use(prepared, reads_schema, loaded));
-                    let (stand_in, _) = parse_one("EXPLAIN SELECT 1")?;
-                    (stand_in, &sql[tail_ofs.min(sql.len())..])
-                } else {
-                    match cgen::explain_of_result(prepared, sql) {
-                        cgen::CExplain::Error { code, message, offset } => {
-                            if loaded {
-                                // C's sqlite3ReadSchema() loaded the schemas before the error
-                                inner.db_set.c_mark_schemas_loaded();
-                            }
-                            let ce = SqliteError::with_extended(code, message).with_tail(tail_ofs.min(sql.len()));
-                            return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
-                        }
-                        cgen::CExplain::Unsupported(why) => return Err(explain_not_ported(why)),
-                        cgen::CExplain::Program(_) => unreachable!("a program stays prepared"),
-                    }
-                }
-            }
-        };
-        let consumed_len = sql.len().saturating_sub(tail.len());
-        let mut raw_sql = sql[..consumed_len].to_owned();
-        let unparsed_tail = tail.to_owned();
-        // SQLITE_TESTCTRL_IMPOSTER: C prepares a CREATE TABLE with db->init.busy set; the
-        // parser links the table into the schema (sqlite3EndTable) and codes nothing, so
-        // sqlite3_prepare() returns no statement.
-        let stmt_opt = match (stmt_opt, inner.db_set.imposter) {
-            (Some(Stmt::CreateTable(ct)), Some((db_id, on, tnum))) => {
-                match cgen::c_prepare(inner, &raw_sql).0 {
+        let mut stmt_opt = StmtHead::from_sql(sql);
+        let (raw_sql, unparsed_tail, select_schema_use, err_tail_ofs) = match (&stmt_opt, inner.db_set.imposter) {
+            // SQLITE_TESTCTRL_IMPOSTER: C prepares a CREATE TABLE with db->init.busy set; the
+            // parser links the table into the schema (sqlite3EndTable) and codes nothing, so
+            // sqlite3_prepare() returns no statement.
+            (Some(StmtHead::CreateTable { is_virtual: false, .. }), Some((db_id, on, tnum))) => {
+                let (first_sql, tail) = sqliters_syntax::split_first_statement(sql);
+                match cgen::c_prepare(inner, first_sql).0 {
                     sqliters_codegen::PrepareResult::Error { code, message, offset } => {
-                        let ce = SqliteError::with_extended(code, message);
+                        let ce = SqliteError::with_extended(code, message).with_tail(first_sql.len());
                         return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
                     }
                     sqliters_codegen::PrepareResult::Unsupported(why) if why != "empty statement" => {
@@ -12061,31 +11524,41 @@ impl Statement {
                     _ => {
                         let slot = inner.db_set.slot_mut(db_id)
                             .ok_or_else(|| SqliteError::misuse("database slot closed"))?;
-                        schema::link_imposter_table(&mut slot.schema, &ct, tnum, on as u8)?;
+                        schema::link_imposter_table_sql(&mut slot.schema, first_sql, tnum, on as u8)?;
                         inner.schema_generation += 1;
-                        raw_sql.clear();
-                        None
+                        stmt_opt = None;
+                        (String::new(), tail.to_owned(), None, first_sql.len())
                     }
                 }
             }
-            (stmt_opt, _) => stmt_opt,
-        };
-
-        inner.c_schema_read_err = None;
-        let select_schema_use = match (&stmt_opt, rejected_explain_use) {
-            (_, Some(usage)) => Some(usage),
-            (Some(st), None) => Some(select_schema_use_of(inner, st, &raw_sql, None)),
-            (None, None) => {
+            (None, _) => {
+                let (first_sql, tail) = sqliters_syntax::split_first_statement(sql);
                 // (tokenize.c:616: sqlite3RunParser() stops at the first token of an empty
                 // statement, a comment or ";" too when an interrupt is pending)
                 if inner.default_interrupt_pending(shared)
-                    && let (sqliters_codegen::PrepareResult::Error { code, message, offset }, ..) =
-                        cgen::c_prepare_read(inner, &raw_sql, None)
+                    && let (sqliters_codegen::PrepareResult::Error { code, message, offset }, tail_ofs, ..) =
+                        cgen::c_prepare_read(inner, first_sql, None)
                 {
-                    let ce = SqliteError::with_extended(code, message);
+                    let ce = SqliteError::with_extended(code, message).with_tail(tail_ofs.min(sql.len()));
                     return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
                 }
-                None
+                (first_sql.to_owned(), tail.to_owned(), None, first_sql.len())
+            }
+            (Some(st), _) => {
+                inner.c_schema_read_err = None;
+                let mut usage = select_schema_use_of(inner, st, sql, None);
+                if c_unloaded
+                    && usage.schema_loaded
+                    && !inner.authorizer.is_some()
+                    && cgen::starts_create_table(sql)
+                    && matches!(&*usage.prepared.borrow(), Some(sqliters_codegen::PrepareResult::Error { .. }))
+                {
+                    apply_codegen_pragma_effects(inner)?;
+                    inner.ensure_schemas_loaded_for_prepare(false)?;
+                    usage = select_schema_use_of(inner, st, sql, None);
+                }
+                let tail_ofs = usage.tail_ofs.min(sql.len());
+                (sql[..tail_ofs].to_owned(), sql[tail_ofs..].to_owned(), Some(usage), tail_ofs)
             }
         };
         if let Some(e) = inner.c_schema_read_err.take() {
@@ -12107,7 +11580,7 @@ impl Statement {
                 || *code & 0xff == sqliters_codegen::sqliteint::SQLITE_TOOBIG
                 || message.contains("string or blob too big"))
         {
-            let ce = SqliteError::with_extended(*code, message.clone());
+            let ce = SqliteError::with_extended(*code, message.clone()).with_tail(err_tail_ofs);
             return Err(ce.with_offset(if *offset >= 0 { *offset as usize } else { SqliteError::NO_OFFSET }));
         }
         // (whether the statement reads the schema is where the generator calls sqlite3ReadSchema():
@@ -12115,21 +11588,12 @@ impl Statement {
         let needs_schema = select_schema_use.as_ref().is_some_and(|usage| usage.reads_schema);
         // A statement that writes sqlite_stat1: C's in-memory statistics and the core's may
         // differ until the next ANALYZE.
+        if let Some(t) = stmt_opt.as_ref().and_then(StmtHead::stat1_target)
+            && t.name.eq_ignore_ascii_case("sqlite_stat1")
         {
-            let target = match &stmt_opt {
-                Some(Stmt::Insert(i)) => Some(&i.table),
-                Some(Stmt::Update(u)) => Some(&u.table),
-                Some(Stmt::Delete(d)) => Some(&d.table),
-                Some(Stmt::DropTable { name, .. }) => Some(name),
-                _ => None,
-            };
-            if let Some(t) = target
-                && t.name.eq_ignore_ascii_case("sqlite_stat1")
-            {
-                // (the database whose sqlite_stat1 it is; every database if that is not known)
-                let i_db = inner.db_set.find_relation_in_set(t).ok().flatten().map(|(id, _)| id.index());
-                inner.db_set.c_mark_stat_dirty(i_db);
-            }
+            // (the database whose sqlite_stat1 it is; every database if that is not known)
+            let i_db = inner.db_set.find_relation_in_set(t).ok().flatten().map(|(id, _)| id.index());
+            inner.db_set.c_mark_stat_dirty(i_db);
         }
         // (the statement's one prepare failed while it initialised the schema: its error is the
         // result, check_c_prepare_error reports it; a second load here would run after
@@ -12144,7 +11608,7 @@ impl Statement {
             // sqlite3Pragma opens an explicitly named TEMP Btree before
             // sqlite3ReadSchema initializes the TEMP schema's cache setting.
             if !inner.db_set.is_temp_open()
-                && matches!(stmt_opt.as_ref(), Some(Stmt::Pragma { schema: Some(schema), .. })
+                && matches!(stmt_opt.as_ref(), Some(StmtHead::Pragma { schema: Some(schema), .. })
                     if schema.eq_ignore_ascii_case("temp"))
             {
                 let encoding = inner.effective_encoding();
@@ -12156,9 +11620,10 @@ impl Statement {
                 inner.db_set.c_mark_schemas_loaded();
             }
         }
-        if !inner.db_set.is_temp_open()
+        if !c_prepare_failed
+            && !inner.db_set.is_temp_open()
             && let Some(ref st) = stmt_opt
-            && stmt_references_temp_catalog(st, &inner.db_set)
+            && crate::stmt_class::sql_references_temp_catalog(st, &raw_sql, &inner.db_set)
         {
             let enc = inner.effective_encoding();
             inner.db_set.ensure_temp_open(enc, inner.writable_schema)?;
@@ -12172,8 +11637,9 @@ impl Statement {
             inner.db_set.publish_loaded_shared_schemas();
         }
 
-        let VtabReadPrepare { machine: mut prepared_vtab } =
-            check_c_prepare_error(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql, None)?;
+        let VtabReadPrepare { machine: prepared_vtab } =
+            check_c_prepare_error(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql, None)
+                .map_err(|e| if e.tail.is_none() { e.with_tail(err_tail_ofs) } else { e })?;
 
         if c_first_load {
             // sqlite3Init() -> sqlite3AnalysisLoad() on fresh schema objects
@@ -12191,15 +11657,19 @@ impl Statement {
         let c_explain = {
             let result = Self::c_explain_of(inner, stmt_opt.as_ref(), &raw_sql, None, select_schema_use.as_ref());
             apply_codegen_pragma_effects(inner)?;
-            result?
+            result.map_err(|e| if e.tail.is_none() { e.with_tail(err_tail_ofs) } else { e })?
         };
-        let c_row_pragma = prepare_row_pragma(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
+        let c_row_pragma = prepare_row_pragma(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)
+            .map_err(|e| if e.tail.is_none() { e.with_tail(err_tail_ofs) } else { e })?;
         let mut c_prepared_pragma = prepare_constant_pragma(
             inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql, c_row_pragma.is_some(),
-        )?;
-        let c_vacuum = prepare_vacuum_program(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
-        let c_nolock_program = prepare_nolock_pragma_program(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
-        let c_header_write = prepare_header_write_pragma(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)?;
+        ).map_err(|e| if e.tail.is_none() { e.with_tail(err_tail_ofs) } else { e })?;
+        let c_vacuum = prepare_vacuum_program(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)
+            .map_err(|e| if e.tail.is_none() { e.with_tail(err_tail_ofs) } else { e })?;
+        let c_nolock_program = prepare_nolock_pragma_program(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)
+            .map_err(|e| if e.tail.is_none() { e.with_tail(err_tail_ofs) } else { e })?;
+        let c_header_write = prepare_header_write_pragma(inner, stmt_opt.as_ref(), select_schema_use.as_ref(), &raw_sql)
+            .map_err(|e| if e.tail.is_none() { e.with_tail(err_tail_ofs) } else { e })?;
         let (c_header_write, c_header_data_free) = match c_header_write {
             Some(program) if program.read_only => (None, Some(program)),
             program => (program, None),
@@ -12225,108 +11695,12 @@ impl Statement {
                 slot.c_rowest_tables.insert(t);
             }
         }
-        let c_write = c_write?;
-
-        // (C's generator compiled the statement and the machine runs its program: the
-        // engine's compile of it is not needed - F1.2)
-        let c_compiled_write = c_write.is_some();
-        // (sqlite3Pragma / sqlite3Attach / sqlite3Detach / sqlite3Vacuum and an EXPLAIN that
-        // C lists: the machine runs C's program, the core's compile is not needed either)
-        let c_compiled_other = match &stmt_opt {
-            Some(Stmt::Explain { .. }) => c_explain.is_some(),
-            Some(Stmt::Pragma { .. } | Stmt::AttachDatabase { .. } | Stmt::DetachDatabase { .. } | Stmt::Vacuum { .. }) => true,
-            _ => false,
-        };
-        let try_compile =
-            |_inner: &mut ConnectionInner, stmt_opt: Option<Stmt>| -> Result<CompiledArtifacts> {
-                if c_compiled_write || c_compiled_other || matches!(stmt_opt, Some(Stmt::Select(_))) {
-                    return Ok(c_program_artifacts(stmt_opt));
-                }
-                statement_not_prepared(stmt_opt)
-            };
-
-        // (decision trace only: the statement, to report what a failed compilation had
-        // decided before it failed)
-        #[allow(unexpected_cfgs)]
-        let tr_stmt: Option<Stmt> = {
-            #[cfg(sqliters_dtrace)]
-            {
-                stmt_opt.clone()
-            }
-            #[cfg(not(sqliters_dtrace))]
-            {
-                None
-            }
-        };
-        let tr_failed = |inner: &ConnectionInner| {
-            if !DTRACE_IN_BATCH.with(std::cell::Cell::get)
-                && let Some(Stmt::Insert(ins)) = &tr_stmt
-            {
-                crate::stmt_class::dtrace_xfer_decision_of_failed_compile(
-                    ins,
-                    &inner.db_set,
-                    inner.foreign_keys,
-                    inner.count_changes,
-                );
-            }
-        };
-        // Compile SELECT via the C codegen port; its compile error is the prepare error.
-        let schema_free_fallback = std::cell::RefCell::new(None);
-        let row_case_fallback = std::cell::RefCell::new(None);
-        let refused_write = std::cell::RefCell::new(None);
-        let c_read_decides = |inner: &mut ConnectionInner, stmt: Option<Stmt>, err: SqliteError| -> Result<CompiledArtifacts> {
-            if err.code == ErrorCode::Error && err.message.starts_with("no such table:")
-                && select_schema_use.as_ref().is_some_and(|usage| usage.btree_mask == Some(0))
-                && let Some((artifacts, program)) = schema_free_read_fallback(inner, stmt.clone(), &raw_sql)?
-            {
-                schema_free_fallback.replace(Some(program));
-                return Ok(artifacts);
-            }
-            if let Some((artifacts, program)) =
-                refused_read_fallback(inner, stmt.as_ref(), &raw_sql, None, &err)?
-            {
-                row_case_fallback.replace(Some(program));
-                return Ok(artifacts);
-            }
-            if err.code == ErrorCode::Error
-                && let Some(program) = vdbe_host::refused_write_program(inner, stmt.as_ref(), &raw_sql)?
-            {
-                refused_write.replace(Some(program));
-                return Ok(write_artifacts(stmt));
-            }
-            if !matches!(stmt, Some(Stmt::Select(_))) {
-                return Err(err);
-            }
-            let probe = read_artifacts(stmt.clone(), Vec::new());
-            match vdbe_host::machine_program(inner, stmt.as_ref(), &raw_sql, probe.max_param) {
-                Err(c_err) => Err(c_err),
-                Ok(Some(prog)) => Ok(read_artifacts(stmt, vdbe_host::column_names(&prog).unwrap_or_default())),
-                Ok(None) => Err(err),
-            }
-        };
-        let is_create_vtab = matches!(stmt_opt, Some(Stmt::CreateVirtualTable { .. }));
-        // (a parenthesized FROM list of several terms is C's SF_NestedFrom subquery: C's
-        // program runs it)
-        let nested_from_artifacts = match &stmt_opt {
-            Some(st @ Stmt::Select(sel))
-                if select_has_right_join_using(sel)
-                    || (raw_sql.contains('(') && sqliters_syntax::sql_has_nested_from(&raw_sql)) =>
-            {
-                let probe = read_artifacts(stmt_opt.clone(), Vec::new());
-                match vdbe_host::nested_from_read_program(inner, st, &raw_sql, probe.max_param, prepared_vtab.take()) {
-                    Ok(Some(prog)) => {
-                        let names = vdbe_host::column_names(&prog).unwrap_or_default();
-                        row_case_fallback.replace(Some(prog));
-                        Some(Ok(read_artifacts(stmt_opt.clone(), names)))
-                    }
-                    Ok(None) => None,
-                    Err(e) => Some(Err(e)),
-                }
-            }
-            _ => None,
-        };
-        let mut artifacts = match nested_from_artifacts.unwrap_or_else(|| try_compile(inner, stmt_opt.clone())) {
-            Ok(a) => a,
+        let is_create_vtab = matches!(
+            stmt_opt,
+            Some(StmtHead::CreateTable { is_virtual: true, .. })
+        );
+        let c_write = match c_write {
+            Ok(w) => w,
             // CREATE VIRTUAL TABLE with an unknown module: C compiles the statement and fails
             // at OP_VCreate, after OP_ParseSchema changed the schema; in autocommit mode
             // sqlite3RollbackAll() then resets all schemas (the core fails at prepare).
@@ -12338,10 +11712,8 @@ impl Statement {
                 if inner.is_autocommit() {
                     inner.db_set.c_reset_all_schemas();
                 } else {
-                    // Inside a transaction only the statement is rolled back: C's in-memory
-                    // schema cookie stays ahead of the file until the next cookie check.
                     let i_db = match &stmt_opt {
-                        Some(Stmt::CreateVirtualTable { name, .. }) => name
+                        Some(StmtHead::CreateTable { target: Some(name), .. }) => name
                             .schema
                             .as_deref()
                             .and_then(|s| inner.db_set.find_db_id(s))
@@ -12350,56 +11722,47 @@ impl Statement {
                     };
                     inner.db_set.c_note_cookie_ahead(i_db);
                 }
-                tr_failed(inner);
-                return Err(err);
+                return Err(if err.tail.is_none() { err.with_tail(err_tail_ofs) } else { err });
             }
-            // (C compiles the statement: an error of the core's own validation is the
-            // engine's defect, not a reason for EXPLAIN to fail)
-            Err(err) if c_explain.is_some() && err.code == ErrorCode::Error => {
-                explain_artifacts(stmt_opt.clone())
+            Err(err) => {
+                return Err(if err.tail.is_none() { err.with_tail(err_tail_ofs) } else { err });
             }
-            // (C compiled the statement and the machine runs C's program: the core's own
-            // rejection does not count)
-            Err(_) if c_write.is_some() => write_artifacts(stmt_opt.clone()),
-            Err(err)
-                if needs_schema
-                    && err.code == ErrorCode::Error
-                    && sqliters_codegen::peek_check_schema()
-                    && !inner.c_schema_valid_checked =>
-            {
-                // Cached schema might be stale due to an external writer: check on-disk cookies once!
-                if inner.c_schema_valid_check()? {
-                    match try_compile(inner, stmt_opt.clone()) {
-                        Ok(a) => a,
-                        Err(e) => match c_read_decides(inner, stmt_opt, e) {
-                            Ok(a) => a,
-                            Err(e) => {
-                                tr_failed(inner);
-                                return Err(e);
-                            }
-                        },
-                    }
-                } else {
-                    match c_read_decides(inner, stmt_opt, err) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            tr_failed(inner);
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            Err(err) => match c_read_decides(inner, stmt_opt.clone(), err) {
-                Ok(a) => a,
-                Err(e) => {
-                    tr_failed(inner);
-                    return Err(e);
-                }
-            },
         };
 
-        // (an INSERT / UPDATE / DELETE the core refused and C's generator compiled)
-        let c_write = c_write.or_else(|| refused_write.into_inner()).or(c_header_write);
+        // Any syntax / parse error returned by Lemon `parse.y` that was not consumed above
+        // (e.g. unrecognized leading token `StmtHead::Other`): surface C's exact error and `pzTail`.
+        if matches!(stmt_opt, Some(StmtHead::Other(_)))
+            && let Some(sqliters_codegen::PrepareResult::Error { code, message, offset }) =
+                select_schema_use.as_ref().and_then(|u| u.prepared.take())
+        {
+            if c_schema_loaded {
+                inner.db_set.c_mark_schemas_loaded();
+            }
+            apply_codegen_pragma_effects(inner)?;
+            let ce = SqliteError::with_extended(code, message).with_tail(err_tail_ofs);
+            return Err(ce.with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
+        }
+
+        // (C's generator compiled the statement and the machine runs its program: the
+        // engine's compile of it is not needed - F1.2)
+        let c_compiled_write = c_write.is_some();
+        // (sqlite3Pragma / sqlite3Attach / sqlite3Detach / sqlite3Vacuum and an EXPLAIN that
+        // C lists: the machine runs C's program, the core's compile is not needed either)
+        let c_compiled_other = match &stmt_opt {
+            Some(StmtHead::Explain { .. }) => c_explain.is_some(),
+            Some(StmtHead::Pragma { .. } | StmtHead::Attach | StmtHead::Detach | StmtHead::Vacuum) => true,
+            _ => false,
+        };
+        let mut artifacts = if c_compiled_write
+            || c_compiled_other
+            || stmt_opt.as_ref().is_some_and(StmtHead::is_select)
+        {
+            c_program_artifacts(stmt_opt.clone(), &raw_sql)
+        } else {
+            statement_not_prepared(stmt_opt.clone(), &raw_sql)?
+        };
+
+        let c_write = c_write.or(c_header_write);
         if !inner.db_set.is_temp_open()
             && artifacts.stmt.as_ref().is_some_and(creates_temp_table)
         {
@@ -12423,18 +11786,23 @@ impl Statement {
             }
         }
 
-        let c_machine = if let Some(program) = c_row_pragma.or(c_header_data_free)
-        {
+        let c_machine = if let Some(program) = c_row_pragma.or(c_header_data_free) {
             apply_data_free_program(&mut artifacts, &program);
-            Some(program)
-        } else if let Some(program) = row_case_fallback.into_inner() {
             Some(program)
         } else {
             // (a read PRAGMA's program is the statement's first prepare)
             let prepared_vtab = prepared_vtab.or_else(|| select_schema_use.as_ref().and_then(|u| u.prepared.take()));
-            Self::c_machine_of(inner, &mut artifacts, &raw_sql, c_explain.is_some(), None, prepared_vtab)?
-                .or_else(|| schema_free_fallback.into_inner())
+            Self::c_machine_of(inner, &mut artifacts, &raw_sql, c_explain.is_some(), None, prepared_vtab)
+                .map_err(|e| if e.tail.is_none() { e.with_tail(err_tail_ofs) } else { e })?
         };
+        if let Some(prog) = &c_machine {
+            artifacts.max_param = artifacts.max_param.max(prog.n_var as usize);
+            for (name, num) in &prog.p_vlist.a {
+                if !name.starts_with('?') {
+                    artifacts.named_params.insert(name.clone(), *num as usize);
+                }
+            }
+        }
         apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, None);
         if let Some(prog) = &c_write
             && artifacts.category != Some(StmtCategory::Control)
@@ -13615,11 +12983,7 @@ impl Statement {
 
     fn recompile_in_open_tx(&mut self, inner: &mut ConnectionInner) -> Result<()> {
         for _ in 0..SQLITE_MAX_SCHEMA_RETRY {
-            let parsed_stmt = match parse_one_for_prepare_limited(&self.raw_sql, inner.db_set.function_arg_limit()) {
-                Ok((stmt, _)) => stmt,
-                Err(_) if cgen::is_explain(&self.raw_sql) => None,
-                Err(error) => return Err(error),
-            };
+            let parsed_stmt = StmtHead::from_sql(&self.raw_sql);
             inner.c_schema_read_err = None;
             let bound_pattern_values = (self.mode == PrepareMode::V2
                 && !cgen::prepare_dump_requested(&self.raw_sql))
@@ -13627,23 +12991,19 @@ impl Statement {
             // (OP_Transaction already reset the schema whose cookie changed, sqlite3ResetOneSchema:
             // the catalog is brought up to the file before the generator reads the schema again, so
             // the generation the program is made for is the one it runs against)
-            // (an EXPLAIN the core's parser rejects is C's to prepare, once, first, like any statement)
-            let rejected_explain = parsed_stmt.is_none() && cgen::is_explain(&self.raw_sql);
-            if parsed_stmt.is_some() || rejected_explain {
+            if parsed_stmt.is_some() {
                 inner.refresh_open_tx_schemas()?;
             }
-            let select_schema_use = match parsed_stmt.as_ref() {
-                Some(st) => Some(select_schema_use_of(inner, st, &self.raw_sql, bound_pattern_values)),
-                None if rejected_explain => Some(cgen::select_prepare(inner, &self.raw_sql, Some(&self.params), false)),
-                None => None,
-            };
+            let select_schema_use = parsed_stmt
+                .as_ref()
+                .map(|st| select_schema_use_of(inner, st, &self.raw_sql, bound_pattern_values));
             if let Some(e) = inner.c_schema_read_err.take() {
                 return Err(e);
             }
             let needs_schema = select_schema_use.as_ref().is_some_and(|usage| usage.reads_schema);
             if !inner.db_set.is_temp_open()
                 && let Some(ref st) = parsed_stmt
-                && stmt_references_temp_catalog(st, &inner.db_set)
+                && crate::stmt_class::sql_references_temp_catalog(st, &self.raw_sql, &inner.db_set)
             {
                 let enc = inner.effective_encoding();
                 inner.db_set.ensure_temp_open(enc, inner.writable_schema)?;
@@ -13664,26 +13024,13 @@ impl Statement {
                 inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql,
                 bound_pattern_values,
             )?;
-            let (parsed_stmt, c_explain) = match parsed_stmt {
-                None if rejected_explain => match select_schema_use.as_ref().and_then(|u| u.prepared.take())
-                    .map(|prepared| cgen::explain_of_result(prepared, &self.raw_sql))
-                    .unwrap_or_else(|| cgen::c_explain_bound(inner, &self.raw_sql, &self.params))
-                {
-                    cgen::CExplain::Program(prog) => {
-                        (parse_one("EXPLAIN SELECT 1").ok().and_then(|(st, _)| st), Some(prog))
-                    }
-                    // (sqlite3Reprepare: the error of the new prepare is the step's error)
-                    cgen::CExplain::Unsupported(why) => return Err(explain_not_ported(why)),
-                    cgen::CExplain::Error { code, message, offset } => {
-                        return Err(SqliteError::with_extended(code, message)
-                            .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
-                    }
-                },
-                st => {
-                    let c = Self::c_explain_of(inner, st.as_ref(), &self.raw_sql, Some(&self.params), select_schema_use.as_ref())?;
-                    (st, c)
-                }
-            };
+            let c_explain = Self::c_explain_of(
+                inner,
+                parsed_stmt.as_ref(),
+                &self.raw_sql,
+                Some(&self.params),
+                select_schema_use.as_ref(),
+            )?;
             apply_codegen_pragma_effects(inner)?;
             let c_row_pragma = prepare_row_pragma(inner, parsed_stmt.as_ref(), select_schema_use.as_ref(), &self.raw_sql)?;
             let mut c_prepared_pragma = prepare_constant_pragma(
@@ -13695,11 +13042,6 @@ impl Statement {
             let (c_header_write, c_header_data_free) = match c_header_write {
                 Some(program) if program.read_only => (None, Some(program)),
                 program => (program, None),
-            };
-            let try_compile = |_inner: &mut ConnectionInner,
-                               parsed_stmt: &Option<Stmt>|
-             -> Result<CompiledArtifacts> {
-                statement_not_prepared(parsed_stmt.clone())
             };
             let c_write = {
                 let bound_values = (self.mode == PrepareMode::V2).then_some(self.params.as_slice());
@@ -13720,64 +13062,31 @@ impl Statement {
                 }
                 res
             };
-            let mut schema_free_fallback = None;
-            let mut row_case_fallback = None;
-            let mut recover_row_case = |inner: &mut ConnectionInner, err: SqliteError| {
-                let Some((artifacts, program)) =
-                    refused_read_fallback(inner, parsed_stmt.as_ref(), &self.raw_sql, Some(&self.params), &err)?
-                else {
-                    return Err(err);
-                };
-                row_case_fallback = Some(program);
-                Ok(artifacts)
-            };
+            if matches!(parsed_stmt, Some(StmtHead::Other(_)))
+                && let Some(sqliters_codegen::PrepareResult::Error { code, message, offset }) =
+                    select_schema_use.as_ref().and_then(|u| u.prepared.take())
+            {
+                return Err(SqliteError::with_extended(code, message)
+                    .with_offset(if offset >= 0 { offset as usize } else { SqliteError::NO_OFFSET }));
+            }
             // (as at prepare, F1.2: C's generator made the program the machine runs, the
             // engine's compile is not needed)
             let c_compiled = c_write.is_some()
                 || match &parsed_stmt {
-                    Some(Stmt::Explain { .. }) => c_explain.is_some(),
-                    Some(Stmt::Select(_) | Stmt::Pragma { .. } | Stmt::AttachDatabase { .. }
-                        | Stmt::DetachDatabase { .. } | Stmt::Vacuum { .. }) => true,
+                    Some(StmtHead::Explain { .. }) => c_explain.is_some(),
+                    Some(
+                        StmtHead::Select
+                        | StmtHead::Pragma { .. }
+                        | StmtHead::Attach
+                        | StmtHead::Detach
+                        | StmtHead::Vacuum,
+                    ) => true,
                     _ => false,
                 };
-            let compiled = if c_compiled {
-                Ok(c_program_artifacts(parsed_stmt.clone()))
+            let mut artifacts = if c_compiled {
+                c_program_artifacts(parsed_stmt.clone(), &self.raw_sql)
             } else {
-                try_compile(inner, &parsed_stmt)
-            };
-            let mut artifacts = match compiled {
-                Ok(a) => a,
-                Err(err) if c_explain.is_some() && err.code == ErrorCode::Error => {
-                    explain_artifacts(parsed_stmt.clone())
-                }
-                Err(_) if c_write.is_some() => write_artifacts(parsed_stmt.clone()),
-                Err(err) if err.code == ErrorCode::Error && err.message.starts_with("no such table:")
-                    && select_schema_use.as_ref().is_some_and(|usage| usage.btree_mask == Some(0)) =>
-                {
-                    let Some((artifacts, program)) = schema_free_read_fallback(inner, parsed_stmt.clone(), &self.raw_sql)? else {
-                        return Err(err);
-                    };
-                    schema_free_fallback = Some(program);
-                    artifacts
-                }
-                Err(err)
-                    if err.code == ErrorCode::Error
-                        && inner.db_set.slots().iter().any(|s| {
-                            s.btree
-                                .as_ref()
-                                .is_some_and(|bt| bt.transaction_state() == TransactionState::Open)
-                        }) =>
-                {
-                    if inner.c_schema_valid_check()? {
-                        match try_compile(inner, &parsed_stmt) {
-                            Ok(artifacts) => artifacts,
-                            Err(err) => recover_row_case(inner, err)?,
-                        }
-                    } else {
-                        recover_row_case(inner, err)?
-                    }
-                }
-                Err(err) => recover_row_case(inner, err)?,
+                statement_not_prepared(parsed_stmt.clone(), &self.raw_sql)?
             };
             apply_prepared_pragma(&mut artifacts, &mut c_prepared_pragma, parsed_stmt.as_ref());
             self.c_prepared_pragma = c_prepared_pragma;
@@ -13786,17 +13095,21 @@ impl Statement {
                 artifacts.requires_schema = false;
                 artifacts.column_names = explain_column_names(prog.explain);
             }
-            let c_machine = if let Some(program) = c_row_pragma.or(c_header_data_free)
-                {
+            let c_machine = if let Some(program) = c_row_pragma.or(c_header_data_free) {
                 apply_data_free_program(&mut artifacts, &program);
-                Some(program)
-            } else if let Some(program) = row_case_fallback {
                 Some(program)
             } else {
                 let prepared_vtab = prepared_vtab.or_else(|| select_schema_use.as_ref().and_then(|u| u.prepared.take()));
                 Self::c_machine_of(inner, &mut artifacts, &self.raw_sql, c_explain.is_some(), Some(&self.params), prepared_vtab)?
-                    .or(schema_free_fallback)
             };
+            if let Some(prog) = &c_machine {
+                artifacts.max_param = artifacts.max_param.max(prog.n_var as usize);
+                for (name, num) in &prog.p_vlist.a {
+                    if !name.starts_with('?') {
+                        artifacts.named_params.entry(name.clone()).or_insert(*num as usize);
+                    }
+                }
+            }
             if let Some(prog) = &c_write
                 && artifacts.category != Some(StmtCategory::Control)
             {
@@ -13908,10 +13221,7 @@ impl Statement {
                 if !self.expired
                     && (self.category == Some(StmtCategory::Read)
                         || (self.category == Some(StmtCategory::Write)
-                            && matches!(
-                                self.stmt.as_ref(),
-                                Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))
-                            ))) =>
+                            && self.stmt.as_ref().is_some_and(StmtHead::is_dml))) =>
             {
                 let prog = self.c_machine.as_deref().or(self.c_machine_write.as_deref())?;
                 (!prog.needs_connection()).then_some(prog.btree_mask)
@@ -14107,7 +13417,7 @@ impl Statement {
     }
 
     fn is_application_header_write(&self) -> bool {
-        matches!(self.stmt.as_ref(), Some(Stmt::Pragma { name, value: Some(_), .. })
+        matches!(self.stmt.as_ref(), Some(StmtHead::Pragma { name, value: Some(_), .. })
             if name.eq_ignore_ascii_case("user_version") || name.eq_ignore_ascii_case("application_id"))
     }
 
@@ -14115,7 +13425,7 @@ impl Statement {
         error.extended_code == ErrorCode::ReadOnly as i32
             && self.shared.is_readonly
             && self.is_application_header_write()
-            && matches!(self.stmt.as_ref(), Some(Stmt::Pragma { schema, .. })
+            && matches!(self.stmt.as_ref(), Some(StmtHead::Pragma { schema, .. })
                 if schema.as_deref().is_none_or(|name| name.eq_ignore_ascii_case("main")))
     }
 
@@ -14126,16 +13436,16 @@ impl Statement {
     fn is_table_info_pragma(&self) -> bool {
         matches!(
             self.stmt.as_ref(),
-            Some(Stmt::Pragma {
+            Some(StmtHead::Pragma {
                 name,
-                value: None | Some(PragmaValue::Ident(_) | PragmaValue::String(_)),
+                value: None | Some(PragmaArg::Ident(_) | PragmaArg::String(_)),
                 ..
             }) if name.eq_ignore_ascii_case("table_info") || name.eq_ignore_ascii_case("table_xinfo")
         )
     }
 
     fn check_pragma_runs_once(&self, inner: &ConnectionInner) -> bool {
-        let Some(stmt @ Stmt::Pragma { schema, value, .. }) = self.stmt.as_ref() else {
+        let Some(stmt @ StmtHead::Pragma { schema, value, .. }) = self.stmt.as_ref() else {
             return false;
         };
         if !crate::stmt_class::is_check_pragma(stmt) {
@@ -14143,17 +13453,17 @@ impl Statement {
         }
         match value {
             None => true,
-            Some(PragmaValue::Ident(table) | PragmaValue::String(table)) => {
+            Some(PragmaArg::Ident(table) | PragmaArg::String(table)) => {
                 let target = QualifiedName { schema: schema.clone(), name: table.clone() };
                 matches!(inner.db_set.find_relation_ref_in_set(&target),
                     Ok(Some((_, db_set::RelationRef::Table(_) | db_set::RelationRef::CatalogTable))))
             }
-            Some(PragmaValue::Integer(limit)) => (0..=i64::from(i32::MAX)).contains(limit),
+            Some(PragmaArg::Integer(limit)) => (0..=i64::from(i32::MAX)).contains(limit),
         }
     }
 
     fn is_journal_mode_pragma(&self) -> bool {
-        matches!(self.stmt.as_ref(), Some(Stmt::Pragma { name, .. }) if name.eq_ignore_ascii_case("journal_mode"))
+        matches!(self.stmt.as_ref(), Some(StmtHead::Pragma { name, .. }) if name.eq_ignore_ascii_case("journal_mode"))
     }
 
     fn write_step_error(inner: &mut ConnectionInner, mode: PrepareMode, error: SqliteError) -> SqliteError {
@@ -14222,7 +13532,7 @@ impl Statement {
         self.c_nested_write_diagnostic = false;
 
         // Empty / comment-only SQL (`stmt.is_none()` with no parsed statement)
-        if self.stmt.is_none() && matches!(parse_one(&self.raw_sql), Ok((None, _))) {
+        if self.stmt.is_none() && sqliters_syntax::is_empty_or_comment(&self.raw_sql) {
             self.lifecycle = StatementLifecycle::Halted { last_error: None };
             return Ok(StepResult::Done);
         }
@@ -14436,10 +13746,10 @@ impl Statement {
                     Err(e)
                         if e.code == ErrorCode::Busy
                             && summary.other_writers == 0
-                            && matches!(stmt_clone, Stmt::Commit | Stmt::Release(_)) =>
+                            && matches!(stmt_clone, StmtHead::Commit | StmtHead::Release(_)) =>
                     {
                         let rel_sp = match stmt_clone {
-                            Stmt::Release(name) => Some(name),
+                            StmtHead::Release(name) => Some(name),
                             _ => None,
                         };
                         self.lifecycle = StatementLifecycle::Running(RunningExec::PendingCommit {
@@ -14482,7 +13792,7 @@ impl Statement {
                 }
                 let stmt_clone = self.stmt.clone().expect("non-empty statement");
                 let expires_all = self.c_prepared_pragma.is_some()
-                    && matches!(&stmt_clone, Stmt::Pragma { name, value: Some(_), .. }
+                    && matches!(&stmt_clone, StmtHead::Pragma { name, value: Some(_), .. }
                         if sqliters_codegen::pragma::flag_mask(name).is_some());
                 inner.activity.start(
                     hid,
@@ -14519,13 +13829,13 @@ impl Statement {
                             })
                         } else if let Some(out) = &self.c_prepared_pragma {
                             *ctx.expire_self_only = true;
-                            if matches!(&stmt_clone, Stmt::Pragma { name, value: Some(_), .. }
+                            if matches!(&stmt_clone, StmtHead::Pragma { name, value: Some(_), .. }
                                 if sqliters_codegen::pragma::flag_mask(name).is_some())
                             {
                                 ctx.inner.db_set.c_expire_all();
                             }
                             Ok((**out).clone())
-                        } else if let Stmt::Pragma {
+                        } else if let StmtHead::Pragma {
                             ref name,
                             value: Some(_),
                             ..
@@ -14553,7 +13863,7 @@ impl Statement {
                 }
                 if expires_all && res.is_ok() {
                     inner.advisory_expire_generation += 1;
-                    if matches!(&stmt_clone, Stmt::Pragma { name, .. }
+                    if matches!(&stmt_clone, StmtHead::Pragma { name, .. }
                         if name.eq_ignore_ascii_case("foreign_keys")
                             || name.eq_ignore_ascii_case("recursive_triggers")
                             || name.eq_ignore_ascii_case("count_changes"))
@@ -14659,11 +13969,8 @@ impl Statement {
             }
 
             StmtCategory::Vacuum => {
-                let Some(Stmt::Vacuum {
-                    ..
-                }) = self.stmt.clone()
-                else {
-                    unreachable!("StmtCategory::Vacuum requires Stmt::Vacuum");
+                let Some(StmtHead::Vacuum) = self.stmt.clone() else {
+                    unreachable!("StmtCategory::Vacuum requires StmtHead::Vacuum");
                 };
                 inner.activity.start(hid, true, true);
                 if self.c_vacuum.is_some() {
@@ -14782,7 +14089,7 @@ impl Statement {
                     return Err(e);
                 }
 
-                if let Some(Stmt::Pragma {
+                if let Some(StmtHead::Pragma {
                     schema: Some(ref s),
                     ..
                 }) = self.stmt
@@ -14813,20 +14120,8 @@ impl Statement {
                     Vec::new(),
                 );
 
-                let point_read = self.c_machine.as_deref().is_some_and(|prog| {
-                    vdbe_host::machine_owns_without_rowid_seek(inner, self.stmt.as_ref(), prog)
-                });
-                if point_read {
-                    // The machine's SeekGE positions its own cursor. A legacy
-                    // lease would read the unrelated leftmost path before the seek.
-                    match self.machine_start(hid, shared, inner, read_instances, None) {
-                        MachineStart::Stepped(result) => return result,
-                        MachineStart::Fallback(instances) => read_instances = instances,
-                    }
-                }
-
                 // Run the compiled VDBE program one row per step.
-                if !point_read && (self.c_machine.is_some() || mapped_program.is_some()) {
+                if self.c_machine.is_some() || mapped_program.is_some() {
                     match self.machine_start(hid, shared, inner, read_instances, mapped_program) {
                         MachineStart::Stepped(r) => return r,
                         // (the program is of another schema version, or names a database the
@@ -15002,9 +14297,7 @@ impl Statement {
                 let lease_read_insts = mask_to_instances(&inner.db_set, lease_read);
                 let lease_write_insts = mask_to_instances(&inner.db_set, lease_write);
 
-                let is_dml = self.stmt.as_ref().is_some_and(|st| {
-                        matches!(st, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))
-                    });
+                let is_dml = self.stmt.as_ref().is_some_and(StmtHead::is_dml);
                 let schemas_before = if is_dml && !inner.writable_schema {
                     Vec::new()
                 } else {
@@ -15063,13 +14356,8 @@ impl Statement {
                 }
                 let mut expire_self_only = false;
                 let legacy_view_schema_changed = false;
-                let returning_cols = match stmt_ref {
-                    Stmt::Insert(insert) => insert.returning.len(),
-                    Stmt::Update(update) => update.returning.len(),
-                    Stmt::Delete(delete) => delete.returning.len(),
-                    _ => 0,
-                };
-                let returning = returning_cols > 0;
+                let returning = stmt_ref.has_returning()
+                    || machine_write_ref.is_some_and(|program| program.n_res_column > 0);
                 let step_live_vm = machine_write_ref.is_some_and(|program| {
                         if returning {
                             vdbe_host::has_parkable_returning_tail(program)
@@ -15711,344 +14999,6 @@ impl Drop for Statement {
             handle_id: hid,
             running,
         });
-    }
-}
-
-// ============================================================================
-// AST Bind Parameter Discovery
-// ============================================================================
-
-#[doc(hidden)]
-#[cfg(feature = "test-diagnostics")]
-pub fn test_sql_parameter_metadata(stmt: &Stmt) -> (usize, HashMap<String, usize>) {
-    let mut max_idx = 0;
-    let mut named = HashMap::new();
-    collect_stmt_params(stmt, &mut max_idx, &mut named);
-    (max_idx, named)
-}
-
-fn collect_stmt_params(stmt: &Stmt, max_idx: &mut usize, named: &mut HashMap<String, usize>) {
-    match stmt {
-        Stmt::Explain { stmt: inner, .. } => collect_stmt_params(inner, max_idx, named),
-        Stmt::Vacuum {
-            into: Some(expr), ..
-        } => collect_expr_params(expr, max_idx, named),
-        Stmt::AttachDatabase {
-            expr,
-            schema_name,
-            key,
-        } => {
-            collect_expr_params(expr, max_idx, named);
-            collect_expr_params(schema_name, max_idx, named);
-            if let Some(k) = key {
-                collect_expr_params(k, max_idx, named);
-            }
-        }
-        Stmt::DetachDatabase { schema_name } => {
-            collect_expr_params(schema_name, max_idx, named);
-        }
-        Stmt::Select(sel) => collect_select_params(sel, max_idx, named),
-        Stmt::CreateTableAs { query, .. } => collect_select_params(query, max_idx, named),
-        Stmt::Insert(ins) => {
-            for cte in &ins.ctes {
-                collect_select_params(&cte.query, max_idx, named);
-            }
-            match &ins.source {
-                InsertSource::Values(rows) => {
-                    for r in rows {
-                        for e in r {
-                            collect_expr_params(e, max_idx, named);
-                        }
-                    }
-                }
-                InsertSource::Select(sel) => collect_select_params(sel, max_idx, named),
-                InsertSource::DefaultValues => {}
-            }
-            for uc in &ins.upsert_clauses {
-                if let Some(target) = &uc.target {
-                    for ic in &target.columns {
-                        if let Some(e) = &ic.expr {
-                            collect_expr_params(e, max_idx, named);
-                        }
-                    }
-                    if let Some(w) = &target.where_clause {
-                        collect_expr_params(w, max_idx, named);
-                    }
-                }
-                if let UpsertAction::DoUpdate {
-                    assignments,
-                    where_clause,
-                } = &uc.action
-                {
-                    for assign in assignments {
-                        collect_expr_params(&assign.expr, max_idx, named);
-                    }
-                    if let Some(w) = where_clause {
-                        collect_expr_params(w, max_idx, named);
-                    }
-                }
-            }
-            for rc in &ins.returning {
-                if let ResultColumn::Expr { expr, .. } = rc {
-                    collect_expr_params(expr, max_idx, named);
-                }
-            }
-        }
-        Stmt::Update(upd) => {
-            for cte in &upd.ctes {
-                collect_select_params(&cte.query, max_idx, named);
-            }
-            for assign in &upd.assignments {
-                collect_expr_params(&assign.expr, max_idx, named);
-            }
-            if let Some(fc) = &upd.from {
-                collect_from_params(fc, max_idx, named);
-            }
-            if let Some(w) = &upd.selection {
-                collect_expr_params(w, max_idx, named);
-            }
-            for rc in &upd.returning {
-                if let ResultColumn::Expr { expr, .. } = rc {
-                    collect_expr_params(expr, max_idx, named);
-                }
-            }
-        }
-        Stmt::Delete(del) => {
-            for cte in &del.ctes {
-                collect_select_params(&cte.query, max_idx, named);
-            }
-            if let Some(w) = &del.selection {
-                collect_expr_params(w, max_idx, named);
-            }
-            for rc in &del.returning {
-                if let ResultColumn::Expr { expr, .. } = rc {
-                    collect_expr_params(expr, max_idx, named);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_from_params(fc: &FromClause, max_idx: &mut usize, named: &mut HashMap<String, usize>) {
-    match &fc.head {
-        TableOrSubquery::Subquery { query, .. } => collect_select_params(query, max_idx, named),
-        TableOrSubquery::TableFunction { args, .. } => {
-            for a in args {
-                collect_expr_params(a, max_idx, named);
-            }
-        }
-        TableOrSubquery::Table { .. } => {}
-    }
-    for j in &fc.joins {
-        match &j.right {
-            TableOrSubquery::Subquery { query, .. } => {
-                collect_select_params(query, max_idx, named);
-            }
-            TableOrSubquery::TableFunction { args, .. } => {
-                for a in args {
-                    collect_expr_params(a, max_idx, named);
-                }
-            }
-            TableOrSubquery::Table { .. } => {}
-        }
-        if let Some(sqliters_syntax::JoinConstraint::On(e)) = &j.constraint {
-            collect_expr_params(e, max_idx, named);
-        }
-    }
-}
-
-fn collect_select_params(
-    sel: &SelectStmt,
-    max_idx: &mut usize,
-    named: &mut HashMap<String, usize>,
-) {
-    for cte in &sel.ctes {
-        collect_select_params(&cte.query, max_idx, named);
-    }
-    collect_core_params(&sel.body.head, max_idx, named);
-    for (_, core) in &sel.body.compounds {
-        collect_core_params(core, max_idx, named);
-    }
-    for ob in &sel.order_by {
-        collect_expr_params(&ob.expr, max_idx, named);
-    }
-    if let Some(lim) = &sel.limit {
-        collect_expr_params(&lim.limit, max_idx, named);
-        if let Some(off) = &lim.offset {
-            collect_expr_params(off, max_idx, named);
-        }
-    }
-}
-
-fn collect_core_params(core: &SelectCore, max_idx: &mut usize, named: &mut HashMap<String, usize>) {
-    match core {
-        SelectCore::Values(rows) => {
-            for r in rows {
-                for e in r {
-                    collect_expr_params(e, max_idx, named);
-                }
-            }
-        }
-        SelectCore::Select {
-            projection,
-            from,
-            selection,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            for rc in projection {
-                if let ResultColumn::Expr { expr, .. } = rc {
-                    collect_expr_params(expr, max_idx, named);
-                }
-            }
-            if let Some(fc) = from {
-                collect_from_params(fc, max_idx, named);
-            }
-            if let Some(w) = selection {
-                collect_expr_params(w, max_idx, named);
-            }
-            for g in group_by {
-                collect_expr_params(g, max_idx, named);
-            }
-            if let Some(h) = having {
-                collect_expr_params(h, max_idx, named);
-            }
-            for (_, ws) in windows {
-                collect_window_spec_params(ws, max_idx, named);
-            }
-        }
-    }
-}
-
-fn collect_expr_params(expr: &Expr, max_idx: &mut usize, named: &mut HashMap<String, usize>) {
-    match expr {
-        Expr::Bind(bp) => match bp {
-            BindParam::Anonymous(i) | BindParam::Numbered(i) => {
-                *max_idx = (*max_idx).max(*i);
-            }
-            BindParam::Named(name, i) => {
-                *max_idx = (*max_idx).max(*i);
-                named.insert(name.clone(), *i);
-            }
-        },
-        Expr::Unary { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. }
-        | Expr::IsNull { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. } => collect_expr_params(inner, max_idx, named),
-        Expr::Binary { left, right, .. } => {
-            collect_expr_params(left, max_idx, named);
-            collect_expr_params(right, max_idx, named);
-        }
-        Expr::Between {
-            expr: v, low, high, ..
-        } => {
-            collect_expr_params(v, max_idx, named);
-            collect_expr_params(low, max_idx, named);
-            collect_expr_params(high, max_idx, named);
-        }
-        Expr::InList { expr: v, list, .. } => {
-            collect_expr_params(v, max_idx, named);
-            for item in list {
-                collect_expr_params(item, max_idx, named);
-            }
-        }
-        Expr::InSubquery {
-            expr: v, subquery, ..
-        } => {
-            collect_expr_params(v, max_idx, named);
-            collect_select_params(subquery, max_idx, named);
-        }
-        Expr::InTable { expr: v, args, .. } => {
-            collect_expr_params(v, max_idx, named);
-            // parse.y:1563 `expr in_op nm dbnm paren_exprlist`: a parameter in an argument of
-            // the table-valued function counts (sqlite3ExprAssignVarNumber)
-            for a in args {
-                collect_expr_params(a, max_idx, named);
-            }
-        }
-        Expr::Like {
-            expr: v,
-            pattern,
-            escape,
-            ..
-        } => {
-            collect_expr_params(v, max_idx, named);
-            collect_expr_params(pattern, max_idx, named);
-            if let Some(esc) = escape {
-                collect_expr_params(esc, max_idx, named);
-            }
-        }
-        Expr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                collect_expr_params(op, max_idx, named);
-            }
-            for (w, t) in branches {
-                collect_expr_params(w, max_idx, named);
-                collect_expr_params(t, max_idx, named);
-            }
-            if let Some(el) = else_expr {
-                collect_expr_params(el, max_idx, named);
-            }
-        }
-        Expr::FunctionCall {
-            args, filter, over, ..
-        } => {
-            for a in args.all_exprs() {
-                collect_expr_params(a, max_idx, named);
-            }
-            // The parser counts variables even in an ORDER BY ignored by a zero-argument call.
-            if let sqliters_syntax::FunctionArgs::Ordered { exprs, order_by } = args
-                && exprs.is_empty()
-            {
-                for term in order_by {
-                    collect_expr_params(&term.expr, max_idx, named);
-                }
-            }
-            if let Some(f) = filter {
-                collect_expr_params(f, max_idx, named);
-            }
-            if let Some(WindowRef::Spec(ws)) = over {
-                collect_window_spec_params(ws, max_idx, named);
-            }
-        }
-        Expr::Subquery(sub) | Expr::Exists { subquery: sub, .. } => {
-            collect_select_params(sub, max_idx, named);
-        }
-        Expr::RowValue(elems) => {
-            for e in elems {
-                collect_expr_params(e, max_idx, named);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_window_spec_params(
-    ws: &WindowSpec,
-    max_idx: &mut usize,
-    named: &mut HashMap<String, usize>,
-) {
-    for pe in &ws.partition_by {
-        collect_expr_params(pe, max_idx, named);
-    }
-    for ob in &ws.order_by {
-        collect_expr_params(&ob.expr, max_idx, named);
-    }
-    if let Some(ref wf) = ws.frame {
-        for b in [&wf.start, &wf.end] {
-            if let WindowFrameBound::Preceding(e) | WindowFrameBound::Following(e) = b
-                && ast_window::is_window_bound_constant(e)
-            {
-                collect_expr_params(e, max_idx, named);
-            }
-        }
     }
 }
 
@@ -17246,16 +16196,16 @@ mod tests {
             ] {
                 for schema in ["main.", ""] {
                     let sql = format!("PRAGMA {schema}{pragma}({arg})");
-                    let (stmt, _) = parse_one(&sql).unwrap();
-                    assert!(matches!(stmt, Some(Stmt::Pragma { value: Some(PragmaValue::Integer(n)), .. })
+                    let stmt = StmtHead::from_sql(&sql);
+                    assert!(matches!(stmt, Some(StmtHead::Pragma { value: Some(PragmaArg::Integer(n)), .. })
                         if n == limit), "{sql}");
                     cases.push(sql);
                 }
             }
             for arg in ["2147483648", "-2147483648", "0x80000000"] {
                 let sql = format!("PRAGMA main.{pragma}({arg})");
-                let (stmt, _) = parse_one(&sql).unwrap();
-                assert!(matches!(stmt, Some(Stmt::Pragma { value: Some(PragmaValue::String(name)), .. })
+                let stmt = StmtHead::from_sql(&sql);
+                assert!(matches!(stmt, Some(StmtHead::Pragma { value: Some(PragmaArg::String(name)), .. })
                     if name == arg), "{sql}");
             }
             assert_main_check_pragma_lifecycle(&cases, uses_comparator);
@@ -17275,8 +16225,8 @@ mod tests {
             ] {
                 for schema in ["main.", ""] {
                     let sql = format!("PRAGMA {schema}{pragma}({arg})");
-                    let (stmt, _) = parse_one(&sql).unwrap();
-                    assert!(matches!(stmt, Some(Stmt::Pragma { value: Some(PragmaValue::Integer(n)), .. })
+                    let stmt = StmtHead::from_sql(&sql);
+                    assert!(matches!(stmt, Some(StmtHead::Pragma { value: Some(PragmaArg::Integer(n)), .. })
                         if n == limit), "{sql}");
                     cases.push(sql);
                 }
@@ -17287,12 +16237,13 @@ mod tests {
                 ("2147483648e-10", "2147483648e-10"),
             ] {
                 let sql = format!("PRAGMA main.{pragma}({arg})");
-                let (stmt, _) = parse_one(&sql).unwrap();
-                assert!(matches!(stmt, Some(Stmt::Pragma { value: Some(PragmaValue::String(token)), .. })
+                let stmt = StmtHead::from_sql(&sql);
+                assert!(matches!(stmt, Some(StmtHead::Pragma { value: Some(PragmaArg::String(token)), .. })
                     if token == name), "{sql}");
             }
+            let check_conn = Connection::open_in_memory().unwrap();
             for arg in ["0.5_0", "1e1_0"] {
-                assert!(parse_one(&format!("PRAGMA main.{pragma}({arg})")).is_err());
+                assert!(check_conn.prepare(&format!("PRAGMA main.{pragma}({arg})")).is_err());
             }
             assert_main_check_pragma_lifecycle(&cases, uses_comparator);
         }
@@ -17390,8 +16341,8 @@ mod tests {
         for (index, name) in names.iter().enumerate() {
             for (pragma, uses_comparator) in [("integrity_check", true), ("quick_check", false)] {
                 let double = format!(r#"PRAGMA main.{pragma}("{name}")"#);
-                let (stmt, _) = parse_one(&double).unwrap();
-                assert!(matches!(stmt, Some(Stmt::Pragma { value: Some(PragmaValue::String(n)), .. })
+                let stmt = StmtHead::from_sql(&double);
+                assert!(matches!(stmt, Some(StmtHead::Pragma { value: Some(PragmaArg::String(n)), .. })
                     if n == *name));
                 let observed = query(&double);
                 let single = format!("PRAGMA main.{pragma}('{name}')");
@@ -17431,8 +16382,8 @@ mod tests {
                 let escaped = name.replace(tick, &format!("{tick}{tick}"));
                 for arg in [format!("[{name}]"), format!("{tick}{escaped}{tick}")] {
                     let sql = format!("PRAGMA MAIN.{pragma}({arg})");
-                    let (stmt, _) = parse_one(&sql).unwrap();
-                    assert!(matches!(stmt, Some(Stmt::Pragma { value: Some(PragmaValue::String(n)), .. })
+                    let stmt = StmtHead::from_sql(&sql);
+                    assert!(matches!(stmt, Some(StmtHead::Pragma { value: Some(PragmaArg::String(n)), .. })
                         if n == name));
                     for mode in [PrepareMode::V1, PrepareMode::V2] {
                         let mut stmt = conn.prepare_with_mode(&sql, mode).unwrap();
@@ -19110,16 +18061,10 @@ mod c_parity_tests {
                     res.unwrap_or_else(|e| panic!("{what}: {}", e.message));
                     assert_eq!(stored(&conn), [sql], "{what}");
                     if rows > 0 {
-                        let name = sqliters_syntax::parse_one(&format!("ALTER TABLE x ADD {col}"))
+                        let name = sqliters_syntax::tokenize(col)
                             .ok()
-                            .and_then(|(stmt, _)| match stmt {
-                                Some(Stmt::AlterTable {
-                                    action:
-                                        sqliters_syntax::AlterTableAction::AddColumn { column, .. },
-                                    ..
-                                }) => Some(column.name),
-                                _ => None,
-                            })
+                            .and_then(|toks| toks.into_iter().next())
+                            .map(|tok| sqliters_syntax::dequote(tok.text))
                             .unwrap();
                         let q = format!("\"{}\"", name.replace('"', "\"\""));
                         assert_eq!(
@@ -19380,32 +18325,6 @@ pub(crate) fn expand_sql_z(
         }
     }
     finish(out)
-}
-
-/// A RIGHT or FULL JOIN with USING / NATURAL in any FROM clause of the SELECT (its CTEs,
-/// compound terms and FROM subqueries included). C resolves an unqualified USING column of
-/// such a join as the COALESCE of its tables while a qualified one keeps its own table's
-/// value; the legacy executor stores one value for both, so C's program runs the statement.
-fn select_has_right_join_using(sel: &sqliters_syntax::SelectStmt) -> bool {
-    use sqliters_syntax::{JoinConstraint, JoinType, SelectCore, TableOrSubquery};
-    fn tos(t: &TableOrSubquery) -> bool {
-        match t {
-            TableOrSubquery::Subquery { query, .. } => select_has_right_join_using(query),
-            _ => false,
-        }
-    }
-    fn core(c: &SelectCore) -> bool {
-        let SelectCore::Select { from: Some(fc), .. } = c else { return false };
-        tos(&fc.head)
-            || fc.joins.iter().any(|j| {
-                (matches!(j.join_type, JoinType::Right | JoinType::Full)
-                    && (j.natural || matches!(j.constraint, Some(JoinConstraint::Using(_)))))
-                    || tos(&j.right)
-            })
-    }
-    sel.ctes.iter().any(|c| select_has_right_join_using(&c.query))
-        || core(&sel.body.head)
-        || sel.body.compounds.iter().any(|(_, c)| core(c))
 }
 
 #[cfg(all(test, any(feature = "filestat", feature = "walstat")))]

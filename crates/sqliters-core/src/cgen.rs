@@ -1457,6 +1457,8 @@ pub(crate) struct SelectSchemaUse {
     /// The result of C's prepare of the statement, when the decisions above come from it (the
     /// statement is prepared once: the program is the statement's).
     pub prepared: std::cell::RefCell<Option<PrepareResult>>,
+    /// Byte offset where C's parser stopped (`pzTail`).
+    pub tail_ofs: usize,
     /// C's `sqlite3Init()` ran in that prepare.
     pub schema_loaded: bool,
     /// What the VFS answered to the PRAGMA's file control in that prepare.
@@ -1473,22 +1475,22 @@ pub(crate) fn select_prepare(
 ) -> SelectSchemaUse {
     C_FILE_CONTROL_ANSWER.with(|c| c.borrow_mut().take());
     C_FILE_CONTROL.with(|c| c.set(file_control));
-    let (result, _, schema_loaded, reads_schema) = c_prepare_read(inner, sql, bound);
+    let (result, tail_ofs, schema_loaded, reads_schema) = c_prepare_read(inner, sql, bound);
     C_FILE_CONTROL.with(|c| c.set(false));
     let file_control = C_FILE_CONTROL_ANSWER.with(|c| c.borrow_mut().take());
-    let mut usage = prepared_use(result, reads_schema, schema_loaded);
+    let mut usage = prepared_use(result, tail_ofs, reads_schema, schema_loaded);
     usage.file_control = file_control;
     usage
 }
 
 /// The decisions of C's prepare `result`, which stays in the value as the statement's program.
-pub(crate) fn prepared_use(result: PrepareResult, reads_schema: bool, schema_loaded: bool) -> SelectSchemaUse {
+pub(crate) fn prepared_use(result: PrepareResult, tail_ofs: usize, reads_schema: bool, schema_loaded: bool) -> SelectSchemaUse {
     let (btree_mask, is_reader, var_rep) = match &result {
         PrepareResult::Program(p) => (Some(p.btree_mask), Some(p.b_is_reader), p.var_rep.clone()),
         _ => (None, None, Vec::new()),
     };
     SelectSchemaUse {
-        reads_schema, btree_mask, is_reader, var_rep, prepared: std::cell::RefCell::new(Some(result)), schema_loaded,
+        reads_schema, btree_mask, is_reader, var_rep, prepared: std::cell::RefCell::new(Some(result)), tail_ofs, schema_loaded,
         file_control: None, prepared_first: true,
     }
 }

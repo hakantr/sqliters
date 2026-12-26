@@ -11,8 +11,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqliters::syntax::{Stmt, TriggerTiming};
-use sqliters::{AuthorizerAction, AuthorizerResult, Connection, DatabaseId, ErrorCode, Value, is_complete, parse_one};
+use sqliters::syntax::TriggerTiming;
+use sqliters::{AuthorizerAction, AuthorizerResult, Connection, DatabaseId, ErrorCode, Value, is_complete};
 use sqliters_tcltest::{evaluate_test_script_in_root, strip_test_comments};
 
 static NEXT_PHASE4A_SANDBOX_ID: AtomicU64 = AtomicU64::new(1);
@@ -229,12 +229,19 @@ fn step4a_syntax_is_complete_catalog_sql_namespace_and_drop_trigger() {
     assert!(is_complete(&full_in_body));
 
     // 2. Verify default timing when omitted is `BEFORE` (`parse.y`: `trigger_time ::= . { TK_BEFORE }`)
-    let (Some(Stmt::CreateTrigger(parsed_default)), _) =
-        parse_one("CREATE TRIGGER tr_def INSERT ON t1 BEGIN SELECT 1; END").expect("parse default")
-    else {
-        panic!("expected CreateTrigger AST");
-    };
-    assert_eq!(parsed_default.timing, TriggerTiming::Before);
+    let timing_conn = Connection::open_in_memory().unwrap();
+    timing_conn
+        .execute("CREATE TABLE t1(a); CREATE TRIGGER tr_def INSERT ON t1 BEGIN SELECT 1; END;")
+        .expect("create default trigger");
+    assert_eq!(
+        timing_conn
+            .schema_snapshot()
+            .unwrap()
+            .find_trigger("tr_def")
+            .expect("trigger in schema")
+            .timing,
+        TriggerTiming::Before
+    );
     // Confirm C SQLite also treats omitted timing as `BEFORE` (`cannot create BEFORE trigger on view: v1`)
     assert_differential_error(
         sandbox.path(),

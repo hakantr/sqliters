@@ -5,7 +5,6 @@
 use std::collections::{HashMap};
 use std::rc::Rc;
 use sqliters_pager::TransactionState;
-use sqliters_syntax::SelectStmt;
 use sqliters_types::{DatabaseId, ErrorCode, Pgno, Result, RuntimeValue, SqliteError, TextEncoding, Value};
 use sqliters_vdbe::{VmRuntimeContext};
 use crate::txn::*;
@@ -163,13 +162,6 @@ pub struct StmtTxTracker {
     /// updated after that see the same value even when the sub-select reads the table being
     /// updated.
     pub once_subqueries: Vec<(usize, Option<Value>)>,
-    /// `OP_Once` for an uncorrelated scalar or EXISTS sub-select anywhere in the statement:
-    /// its value in this run of the program frame (by sub-select address and frame), and
-    /// whether each sub-select was found self-contained.
-    /// (Keyed by address: the core evaluates transient copies of sub-selects too, so an
-    /// entry also keeps the sub-select it was made for and is used only for an equal one.)
-    pub once_select_values: HashMap<(usize, u64), (Box<SelectStmt>, Value)>,
-    pub once_select_contained: HashMap<usize, (Box<SelectStmt>, bool)>,
     /// Ids of the `subprogram_stack` frames (each OP_Program run has fresh OP_Once flags).
     pub frame_ids: Vec<u64>,
     pub next_frame_id: u64,

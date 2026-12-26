@@ -323,8 +323,45 @@ pub fn raw_field_is_roundtrip_stable(serial_type: u64, body: &[u8], enc: TextEnc
         }
         10 | 11 => false,
         n if (n & 1) == 0 => true,
-        _ => enc == TextEncoding::Utf8 && std::str::from_utf8(body).is_ok(),
+        _ => enc == TextEncoding::Utf8,
     }
+}
+
+#[inline]
+fn compare_utf8_text_bytes(lhs: &[u8], rhs: &[u8], spec: &KeySortOrder) -> Result<Ordering> {
+    if let Some(ref cc) = spec.custom_collation {
+        let l = String::from_utf8_lossy(lhs);
+        let r = String::from_utf8_lossy(rhs);
+        (cc.comparator)(&l, &r)
+    } else {
+        Ok(match spec.collation {
+            crate::Collation::Binary => lhs.cmp(rhs),
+            crate::Collation::NoCase => {
+                let n = lhs.len().min(rhs.len());
+                for i in 0..n {
+                    let a = lhs[i].to_ascii_lowercase();
+                    let b = rhs[i].to_ascii_lowercase();
+                    if a != b {
+                        return Ok(a.cmp(&b));
+                    }
+                }
+                lhs.len().cmp(&rhs.len())
+            }
+            crate::Collation::RTrim => {
+                let l = trim_ascii_spaces_end(lhs);
+                let r = trim_ascii_spaces_end(rhs);
+                l.cmp(r)
+            }
+        })
+    }
+}
+
+#[inline]
+fn trim_ascii_spaces_end(mut bytes: &[u8]) -> &[u8] {
+    while bytes.last() == Some(&b' ') {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
 }
 
 /// Locates the first `spans.len()` fields of the stored `record` with the same header checks
@@ -760,14 +797,7 @@ pub fn compare_records_with_encoding(
         let end = body_pos
             .checked_add(len)
             .ok_or_else(|| SqliteError::corrupt_bkpt("record body offset overflow"))?;
-        let lossy_rhs;
-        let b = match &rhs_values[col_idx] {
-            Value::RawText(raw) => {
-                lossy_rhs = Value::Text(String::from_utf8_lossy(raw).into_owned());
-                &lossy_rhs
-            }
-            other => other,
-        };
+        let b = &rhs_values[col_idx];
         // A number past the end of the record is read without a bound (the zeroed tail of
         // the buffer); a string or blob past the end is corruption when its content is
         // compared, and otherwise stands for its class.
@@ -776,7 +806,10 @@ pub fn compare_records_with_encoding(
             &lhs_record[body_pos..end]
         } else if st >= 12 {
             let is_text = st & 1 == 1;
-            if matches!((b, is_text), (Value::Text(_), true) | (Value::Blob(_), false)) {
+            if matches!(
+                (b, is_text),
+                (Value::Text(_) | Value::RawText(_), true) | (Value::Blob(_), false)
+            ) {
                 return Err(SqliteError::corrupt_bkpt("record field past the end"));
             }
             &[]
@@ -792,7 +825,7 @@ pub fn compare_records_with_encoding(
                 // sqlite3VdbeRecordCompare: the reserved type 11 is greater than a number or a
                 // NULL and less than a string or a blob
                 let raw = match b {
-                    Value::Text(_) | Value::Blob(_) => Ordering::Less,
+                    Value::Text(_) | Value::RawText(_) | Value::Blob(_) => Ordering::Less,
                     _ => Ordering::Greater,
                 };
                 if spec.desc { raw.reverse() } else { raw }
@@ -835,17 +868,9 @@ pub fn compare_records_with_encoding(
                 let raw = match b {
                     Value::Integer(_) | Value::Real(_) => Ordering::Greater,
                     Value::Blob(_) => Ordering::Less,
-                    Value::RawText(_) => unreachable!("RawText is replaced by its lossy text above"),
                     Value::Text(rs) => {
-                        if enc == TextEncoding::Utf8
-                            && let Ok(lhs_s) = std::str::from_utf8(buf)
-                        {
-                            if let Some(ref cc) = spec.custom_collation {
-                                (cc.comparator)(lhs_s, rs.as_str())?
-                            } else {
-                                spec.collation
-                                    .compare_str_with_encoding(lhs_s, rs.as_str(), enc)
-                            }
+                        if enc == TextEncoding::Utf8 {
+                            compare_utf8_text_bytes(buf, rs.as_bytes(), spec)?
                         } else {
                             let lhs_s = enc.decode_bytes(buf);
                             if let Some(ref cc) = spec.custom_collation {
@@ -853,6 +878,20 @@ pub fn compare_records_with_encoding(
                             } else {
                                 spec.collation
                                     .compare_str_with_encoding(&lhs_s, rs.as_str(), enc)
+                            }
+                        }
+                    }
+                    Value::RawText(rb) => {
+                        if enc == TextEncoding::Utf8 {
+                            compare_utf8_text_bytes(buf, rb.as_slice(), spec)?
+                        } else {
+                            let lhs_s = enc.decode_bytes(buf);
+                            let rhs_s = crate::value::read_utf8_c(rb);
+                            if let Some(ref cc) = spec.custom_collation {
+                                (cc.comparator)(&lhs_s, &rhs_s)?
+                            } else {
+                                spec.collation
+                                    .compare_str_with_encoding(&lhs_s, &rhs_s, enc)
                             }
                         }
                     }
@@ -966,10 +1005,6 @@ impl<'a> RawField<'a> {
         spec: &KeySortOrder,
         enc: TextEncoding,
     ) -> Result<Ordering> {
-        if let Value::RawText(raw) = rhs {
-            let lossy = Value::Text(String::from_utf8_lossy(raw).into_owned());
-            return self.compare_sql_to_nonnull_value(&lossy, spec, enc);
-        }
         match (self, rhs) {
             (Self::Null, Value::Null) => Ok(Ordering::Equal),
             (Self::Null, _) => Ok(Ordering::Less),
@@ -993,21 +1028,14 @@ impl<'a> RawField<'a> {
                 }
             }
             (Self::Float(r), Value::Integer(i)) => Ok(cmp_int_float(*i, r).reverse()),
-            (_, Value::RawText(_)) => unreachable!("RawText rhs is replaced by its lossy text above"),
-            (Self::Int(_) | Self::Float(_), Value::Text(_) | Value::Blob(_)) => Ok(Ordering::Less),
+            (Self::Int(_) | Self::Float(_), Value::Text(_) | Value::RawText(_) | Value::Blob(_)) => {
+                Ok(Ordering::Less)
+            }
             (Self::Text(_), Value::Integer(_) | Value::Real(_)) => Ok(Ordering::Greater),
             (Self::Text(_), Value::Blob(_)) => Ok(Ordering::Less),
             (Self::Text(buf), Value::Text(rs)) => {
-                if enc == TextEncoding::Utf8
-                    && let Ok(lhs_s) = std::str::from_utf8(buf)
-                {
-                    if let Some(ref cc) = spec.custom_collation {
-                        (cc.comparator)(lhs_s, rs.as_str())
-                    } else {
-                        Ok(spec
-                            .collation
-                            .compare_str_with_encoding(lhs_s, rs.as_str(), enc))
-                    }
+                if enc == TextEncoding::Utf8 {
+                    compare_utf8_text_bytes(buf, rs.as_bytes(), spec)
                 } else {
                     let lhs_s = enc.decode_bytes(buf);
                     if let Some(ref cc) = spec.custom_collation {
@@ -1016,6 +1044,21 @@ impl<'a> RawField<'a> {
                         Ok(spec
                             .collation
                             .compare_str_with_encoding(&lhs_s, rs.as_str(), enc))
+                    }
+                }
+            }
+            (Self::Text(buf), Value::RawText(rb)) => {
+                if enc == TextEncoding::Utf8 {
+                    compare_utf8_text_bytes(buf, rb.as_slice(), spec)
+                } else {
+                    let lhs_s = enc.decode_bytes(buf);
+                    let rhs_s = crate::value::read_utf8_c(rb);
+                    if let Some(ref cc) = spec.custom_collation {
+                        (cc.comparator)(&lhs_s, &rhs_s)
+                    } else {
+                        Ok(spec
+                            .collation
+                            .compare_str_with_encoding(&lhs_s, &rhs_s, enc))
                     }
                 }
             }
@@ -1589,16 +1632,10 @@ fn compare_raw_fields(
             (RawField::Float(r), RawField::Int(i)) => cmp_int_float(i, r).reverse(),
             (RawField::Blob(a), RawField::Blob(b)) => a.cmp(b),
             (RawField::Text(a), RawField::Text(b)) => {
-                if raw_text_is_plain_binary(spec, enc) && (b.is_ascii() || a.is_ascii()) {
+                if raw_text_is_plain_binary(spec, enc) {
                     cmp_bytes(a, b)
-                } else if enc == TextEncoding::Utf8
-                    && let (Ok(sa), Ok(sb)) = (std::str::from_utf8(a), std::str::from_utf8(b))
-                {
-                    if let Some(ref cc) = spec.custom_collation {
-                        (cc.comparator)(sa, sb)?
-                    } else {
-                        spec.collation.compare_str_with_encoding(sa, sb, enc)
-                    }
+                } else if enc == TextEncoding::Utf8 {
+                    compare_utf8_text_bytes(a, b, spec)?
                 } else {
                     let sa = enc.decode_bytes(a);
                     let sb = enc.decode_bytes(b);

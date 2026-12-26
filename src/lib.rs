@@ -36,7 +36,8 @@
 //! - [`vfs`] (`sqliters-vfs`): OS & in-memory Virtual File System with POSIX `fcntl` advisory byte-range locking (`os.h`, `os_unix.c`, `memvfs.c`).
 //! - [`pager`] (`sqliters-pager`): 100-byte database header, page cache, rollback journal (`-journal`), lock-coordinated hot-journal recovery, and savepoints (`pager.c`, `pcache1.c`).
 //! - [`btree`] (`sqliters-btree`): Table B+Trees (`0x05`/`0x0d`), Index B-Trees (`0x02`/`0x0a`), overflow chains, freelist, and `PRAGMA integrity_check` (`btree.c`).
-//! - [`syntax`] (`sqliters-syntax`): SQLite 3.54.1 tokenizer, `is_complete` DFA, AST, and recursive-descent/Pratt SQL parser (`tokenize.c`, `complete.c`, `parse.y`).
+//! - [`syntax`] (`sqliters-syntax`): SQLite 3.56.0 tokenizer and `is_complete` DFA (`tokenize.c`, `complete.c`).
+//! - `sqliters-codegen`: Single Lemon `parse.y` SQL parser and VDBE bytecode generator (`parse.y`, `build.c`, `expr.c`, `select.c`, `where.c`, …).
 //! - [`vdbe`] (`sqliters-vdbe`): Bytecode VM, cursors, sorter, scalar & aggregate SQL functions (`vdbe.c`, `func.c`, `date.c`).
 //! - [`core`] (`sqliters-core`): `sqlite_schema` catalog, SQL-to-VDBE compiler, relational query engine, foreign keys, DDL/DML/PRAGMAs, and [`Connection`] / [`Statement`] API.
 
@@ -78,7 +79,8 @@ pub use sqliters_pager::{
     WalCheckpointResult,
 };
 pub use sqliters_syntax::{
-    ColumnRef, ConflictAction, FkAction, QualifiedName, is_complete, parse_one, parse_statements,
+    ColumnRef, ConflictAction, FkAction, QualifiedName, is_complete, is_empty_or_comment,
+    split_first_statement, tokenize,
 };
 pub use sqliters_types::{
     AggregateStepId, Collation, ConflictResolutionEffect, CustomCollation, DatabaseId,
