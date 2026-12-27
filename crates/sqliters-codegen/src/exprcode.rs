@@ -1211,7 +1211,7 @@ pub fn sqlite3_column_default(p: &mut Parse, tab: TableId, i: i32, i_reg: i32) {
         // pCol->affinity, &pValue)
         let x = crate::auth::sqlite3_column_expr_auth(p, tab, i as usize);
         if let Some(v) = crate::build_tab::sqlite3_value_from_expr(p, x, aff) {
-            p.v.append_p4(P4::Mem(v));
+            p.v.append_p4(P4::Mem(Box::new(v)));
         }
     }
     if aff == SQLITE_AFF_REAL {

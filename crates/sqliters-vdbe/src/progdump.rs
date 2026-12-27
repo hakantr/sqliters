@@ -142,7 +142,7 @@ fn p4(f: &[&str], subs: &[Arc<SubProgram>], tokens: &[u64], cur: usize) -> Resul
             }
             P4::KeyInfo(Arc::new(k))
         }
-        "M" => P4::Mem(value(a.first().ok_or("missing value")?)?),
+        "M" => P4::Mem(Box::new(value(a.first().ok_or("missing value")?)?)),
         "A" => {
             let n: usize = num(a.first())?;
             let mut v = Vec::with_capacity(n);
@@ -316,7 +316,7 @@ fn op_text(o: &VdbeOp, sub_index: &mut dyn FnMut(&Arc<SubProgram>) -> usize) -> 
         }
         P4::Mem(v) => {
             s.push_str("M ");
-            match v {
+            match v.as_ref() {
                 Value::Null => s.push('N'),
                 Value::Integer(i) => s.push_str(&format!("I{i}")),
                 Value::Real(r) => s.push_str(&format!("R{:016x}", r.to_bits())),

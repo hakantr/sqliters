@@ -219,8 +219,8 @@ pub enum P4 {
     FuncDef(Arc<FuncDef>),
     /// `P4_KEYINFO`
     KeyInfo(Arc<KeyInfo>),
-    /// `P4_MEM`
-    Mem(Value),
+    /// `P4_MEM` (boxed to keep `sizeof(P4)` compact for instruction cache density)
+    Mem(Box<Value>),
     /// `P4_VTAB`
     Vtab(Arc<P4Vtab>),
     /// `P4_INTARRAY`: the elements (C stores the count in front; here it is the length)
@@ -1853,7 +1853,7 @@ pub fn sqlite3_vdbe_display_p4_bytes(op: &VdbeOp) -> Option<Vec<u8>> {
         P4::FuncDef(d) => text(format!("{}({})", d.name, d.n_arg)),
         P4::FuncCtx(c) => text(format!("{}({})", c.p_func.name, c.p_func.n_arg)),
         P4::Int32(i) => text(format!("{i}")),
-        P4::Mem(m) => match m {
+        P4::Mem(m) => match m.as_ref() {
             Value::Text(s) => text(s.clone()),
             Value::Integer(i) => text(format!("{i}")),
             Value::Real(r) => {

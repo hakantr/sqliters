@@ -10014,7 +10014,9 @@ pub(crate) fn c_list_rows(
         return rows;
     }
     for ((_, op), row) in prog.list_ops_with_trigger_eqp(explain, trigger_eqp).iter().zip(rows.iter_mut()) {
-        if let sqliters_vdbe::vdbeaux::P4::Mem(Value::Text(s)) = &op.p4 {
+        if let sqliters_vdbe::vdbeaux::P4::Mem(v) = &op.p4
+            && let Value::Text(s) = v.as_ref()
+        {
             let mut z: Vec<u8> = Vec::with_capacity(s.len() * 2);
             for u in s.encode_utf16() {
                 let b = if enc == TextEncoding::Utf16Le { u.to_le_bytes() } else { u.to_be_bytes() };

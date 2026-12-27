@@ -2028,7 +2028,7 @@ impl AggregateKind {
 /// (cannot overflow), `n_non_int` counts the non-integer inputs. The element count `nAll` is
 /// kept by the owner (`AggregateAccumulator::count`, `FastSumAccum::count`).
 #[derive(Debug, Clone, Default)]
-struct SumCtx {
+pub(crate) struct SumCtx {
     r_sum: f64,
     r_err: f64,
     i_lo: i64,
@@ -2218,8 +2218,67 @@ impl SumCtx {
         }
     }
 
+    /// `sumStep()` directly on a VDBE `Mem` register (zero allocation for `INT`/`REAL`).
+    #[inline]
+    pub(crate) fn step_mem(&mut self, m: &crate::vdbemem::Mem, encoding: TextEncoding) -> bool {
+        let f = m.flags;
+        if (f & crate::vdbemem::MEM_NULL) != 0 {
+            return false;
+        }
+        if (f & crate::vdbemem::MEM_INT) != 0 {
+            self.add_int128(m.i);
+            if self.n_non_int != 0 {
+                self.kbn_step_i64(m.i);
+            }
+            return true;
+        }
+        if (f & (crate::vdbemem::MEM_REAL | crate::vdbemem::MEM_INT_REAL)) != 0 {
+            let r = if (f & crate::vdbemem::MEM_INT_REAL) != 0 { m.i as f64 } else { m.r };
+            if self.n_non_int == 0 {
+                self.init_approx();
+            }
+            self.n_non_int += 1;
+            self.kbn_step(r);
+            return true;
+        }
+        let v = m.to_value();
+        self.step_val(&v, encoding);
+        true
+    }
+
+    /// `sumInverse()` directly on a VDBE `Mem` register (zero allocation for `INT`/`REAL`).
+    #[inline]
+    pub(crate) fn inverse_mem(&mut self, m: &crate::vdbemem::Mem, encoding: TextEncoding) -> bool {
+        let f = m.flags;
+        if (f & crate::vdbemem::MEM_NULL) != 0 {
+            return false;
+        }
+        if (f & crate::vdbemem::MEM_INT) != 0 {
+            self.sub_int128(m.i);
+            if self.n_non_int != 0 {
+                if m.i != i64::MIN {
+                    self.kbn_step_i64(-m.i);
+                } else {
+                    self.kbn_step_i64(i64::MAX);
+                    self.kbn_step_i64(1);
+                }
+            }
+            return true;
+        }
+        if (f & (crate::vdbemem::MEM_REAL | crate::vdbemem::MEM_INT_REAL)) != 0 {
+            let r = if (f & crate::vdbemem::MEM_INT_REAL) != 0 { m.i as f64 } else { m.r };
+            debug_assert!(self.n_non_int > 0);
+            self.n_non_int -= 1;
+            self.kbn_step(-r);
+            return true;
+        }
+        let v = m.to_value();
+        self.inverse_val(&v, encoding);
+        true
+    }
+
     /// `sumFinalize()` (func.c:2152) for `n_all > 0`.
-    fn finalize_sum(&self, n_all: i64) -> Value {
+    pub(crate) fn finalize_sum(&self, n_all: i64) -> Value {
         if n_all == 0 {
             Value::Null
         } else if self.n_non_int == 0 && self.i_hi == 0 {
@@ -2230,7 +2289,7 @@ impl SumCtx {
     }
 
     /// `avgFinalize()` (func.c:2165).
-    fn finalize_avg(&self, n_all: i64) -> Value {
+    pub(crate) fn finalize_avg(&self, n_all: i64) -> Value {
         if n_all == 0 {
             Value::Null
         } else {
@@ -2239,7 +2298,7 @@ impl SumCtx {
     }
 
     /// `totalFinalize()` (func.c:2173).
-    fn finalize_total(&self) -> Value {
+    pub(crate) fn finalize_total(&self) -> Value {
         Value::real(self.as_double())
     }
 }
