@@ -1952,3 +1952,57 @@ Koordinatör Tur 36 / Adım 3 talimatı kapsamında `0551f2b9` (`origin/main`) t
   tmpfs           124G   30G   95G       24% /tmp
   ```
 - **Çalışma ağacı & süreçler:** Yarım iş yok; `git status --short` yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}` gösterir; `git push` yapılmadı; `sqliters-wt` kaynaklı sahipsiz arka plan süreci **0**.
+
+---
+
+# Tur 47 — `speedtest1 --size 5` `VACUUM` Bozulma Düzeltmesi + Faz G (`FG.1`–`FG.4`) Bellek ve Disk Güvenceleri (2026-12-27)
+
+Koordinatör Tur 37 / Adım 4 talimatı kapsamında `3eee4582` (`origin/main`) tabanı üzerinde `speedtest1 --size 5` veri bütünlüğü hatası kök nedeninden kapatıldı ve Faz G (`FG.1`–`FG.4`) bellek/disk güvenceleri tamamlandı.
+
+## 1. Yapılanlar ve Commit Kimlikleri (`yetenek` dalı, `3eee4582` üzerinde)
+
+1. **`7d3b74d7` — `fix(pager,btree): invalidate cached mem_n_free and init_pages on backup/VACUUM page overwrite`:**
+   - **Kök neden:** `Pager::backup_write_sequential_page` (`crates/sqliters-pager/src/lib.rs:6068`) hedef sayfaları yerinde kopyalarken C `backup.c:285` (`((u8*)sqlite3PagerGetExtra(pDestPg))[0] = 0`) karşılığı olan `mem_n_free = -1` ve `pcache_epoch` (`BtShared::init_pages`) sıfırlamasını yapmıyordu. Küçük veritabanlarında (`--size 5`, ~110 sayfa < 2000 sayfa önbelleği) `VACUUM` sonrası önbellekte kalan sayfalarda eski `nFree` değeri taşınarak `UPDATE` sırasında `balance_nonroot`/`rebuildPage` içinde `SQLITE_CORRUPT` üretiyordu.
+   - **Düzeltme:** `backup_write_sequential_page`, `backup_finalize`, `initialize_empty_btree_after_savepoint`, WAL geri alma callback'i ve `BtShared::copy_file` üzerinde `mem_n_free = -1`, `clear_all_mem_n_free()`, `pcache_epoch` artışı ve `init_pages.clear()` eklendi.
+   - **Doğrulama:** `tests/vacuum_backup_nfree_regression.rs` (**2/2 PASS**); `speedtest1 --testset main --verify` tüm 3 ölçekte canlı C `c_speedtest1` ile **bayt-bayt %100 eşit**:
+     - `--size 5`: `826556 2ef302098d252181c4cb98b84a8a332a8e98506910393697` == C
+     - `--size 10`: `1770470 19f033c0ab47f9479fc13174d106795176c427658861a74b` == C
+     - `--size 100`: `23674002 573a4409d3d2efb9a2072aff97c6cefa6111b1b90cc7a0ef` == C
+     - 12 Tcl süiti (`alter*`, `vacuum*`, `backup*`): **4,693/4,693 PASS (0 hata)**.
+
+2. **`a050c165` — `feat(membudget): wire remaining growing buffers to MemBudget/try_reserve and fix OOM propagation (FG.1/FG.2)`:**
+   - Merkezi bütçe yardımcıları (`try_alloc_bytes`, `try_alloc_vec`, `try_reserve_guarded`, `status_parser_stack_highwater`; `len == 0` için hayalet baytsız hızlı dönüş) `sqliters-types/src/membudget.rs` içine eklendi.
+   - Veriye bağlı büyüyen kalan tamponlar `MemBudget` + `try_reserve` yoluna bağlandı: `JsonString::grow`, `StrAccum::enlarge`, `Mem::set_str`/`set_blob`/`expand_blob_unbudgeted`, `vdbesort` (`PmaWriter::try_new`, `merge`), `MemJournal::Mem::append`, `IntegrityCk::pg_ref`, `read_payload_full`, `BtCursor` taşmalı `cell_key`/`saveCursorKey`, `Fts5Hash` (4 KiB kaba adımlı `MemGuard` + `oom`), `YyParser::yy_grow_stack`.
+   - Yeni bütçe noktalarının ortaya çıkardığı OOM yayılım kusurları (`ddl.rs:76` `sqlite3_nested_parse`, `core/src/lib.rs:11554` `c_unloaded` yeniden derleme, `vdbe_host.rs` `bind_machine_parameters`, `OP_ResultRow` `take_malloc_failed`, `printf`/`func_c`/`functions`/`date`/`sqliteint`/`build`/`alter_cons`/`rename` `ACC_NOMEM` ayrımı) kapatıldı.
+   - `docs/tasarim/faz-g-bellek-disk-guvenceleri.md` oluşturuldu.
+
+3. **`d6e0a506` — `test(phase-g): add real OS cgroup MemoryMax and tmpfs ENOSPC verification suite (FG.3)`:**
+   - `tests/phase_g_os_oom_and_enospc.rs` (**2/2 PASS**) ve `tools/c-ref/check-os-limits.sh` eklendi.
+   - Gerçek OS sınırları karşılaştırması (`check-os-limits.sh`, Rust `sqliters` vs canlı C `sqlite3_ext` `3.56.0`):
+     - `systemd-run --user --scope -p MemoryMax=64M -p MemorySwapMax=0` + `PRAGMA hard_heap_limit`: **6/6 Rust + 6/6 C PASS** (`insert_multi_idx`, `order_by_sort`, `window_agg`, `json_group_array`, `fts5_index`, `vacuum` — sıfır OOM-kill, düzenli `SQLITE_NOMEM`, `integrity_check = ok`, commit'li satırlar sağlam).
+     - Gerçek `2 MiB tmpfs` `ENOSPC` (`trap` ile garantili `umount` + temizlik): **5/5 Rust + 5/5 C PASS** (`enospc-del-insert`, `enospc-del-update`, `enospc-vacuum`, `enospc-sorter`, `enospc-wal-insert` — düzenli `ENOSPC`, `integrity_check = ok`, commit'li satırlar sağlam).
+   - 10 Tcl hata-enjeksiyon süiti (`malloc`, `malloc3`, `malloc4`, `ioerr`, `ioerr2`, `incrvacuum_ioerr`, `pagerfault`, `walfault`, `btreefault`, `sortfault`): **52,722/52,722 PASS (0 hata)**.
+
+4. **`b76a1580` — `feat(phase-g): wire real BtShared.pTmpSpace (pcache2 100% C-equal), fix OOM parity, and finalize sapmalar.tsv (FG.4)`:**
+   - `BtShared.pTmpSpace` (`bal_tmp` + `Kind::Page` `MemGuard`, `btree.c:2913-2956`) ilk yazma imlecinde gerçekten ayrılıp kullanılarak `sqlite/test/pcache2.test` **6/6 PASS = C** (`pcache2-1.4` `0 13 13`) kapatıldı ve `pcache2.test` `tools/c-ref/sapmalar.tsv`'den çıkarıldı.
+   - `sapmalar.tsv`'deki 128 `geçici` dosyanın **tamamı (128/128)** `--release` `tclsuite` + `testfixture` ile doğrulandı; ek 5 OOM karar eşliği açığı (`vdbe.c:9745` `SQLITE_IOERR_NOMEM → SQLITE_NOMEM`, `ROUND` `PrintfError::NoMem`, `yy_grow_stack` `oom_fault()`, `rename.rs` `SQLITE_NOMEM`, `nested_trace_start` gereksiz `vmprintf`, `bc_trip_parked` `errCode = rc` `btree.c:4525`) kapatılarak **128/128 PASS (0 başarısız alt test)** sağlandı ve 128 kayıt `geçici` → **`kalıcı`** yükseltildi (`0 geçici`, `134 kalıcı`).
+   - **`F7.1` Performans Gerileme Bekçisi (`run_speedbench.py --warmup 1 --trials 3`):** **14/14 FNV-1a %100 eşit**, geomean **4.03x** (`F7.1`: `4.06x` — gerileme yok, hafif iyileşme; `disk_wal` `3.54x`, `:memory:` `6.47x`, toplam medyan `1,435.37 ms` vs C `309.03 ms`, CLI ikili `7,954.1 KiB`, Suite Peak RSS `11,400 KiB` vs C `6,084 KiB`).
+
+## 2. Final Doğrulama Kapıları (Tümü `b76a1580` üzerinde)
+
+- **`cargo clippy -j 4 --workspace --all-targets -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+- **`cargo clippy -j 4 --workspace --all-features -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+- **`python3 tools/c-ref/safety_audit.py`:** **PASS** (`12` manifest, `0` harici crate, `936` sys-dışı dosya / `0` `unsafe`, `5` `sys/` dosyası / `76` `unsafe` / `0` eksik `// SAFETY:`).
+- **`bash tools/c-ref/check-profiles.sh`:** **4/4 PASS** (`bare`, `cli-ref`, `full`, `minimal`, C ile **0 fark**).
+- **`PATH=/home/hakan/github/sqliters/target/sqlite-ref/cbin:$PATH nice -n 19 cargo test --workspace --no-fail-fast -j 8`:** **`exit 0` — `passed=1775, failed=0, ignored=323`**.
+
+## 3. Disk, Bağlama Noktası ve Süreç Hijyeni
+
+- Geçici dizinler, `tmpfs` bağlama noktaları (`NO_STRAY_MOUNTS`) ve `tools/__pycache__` temizlendi.
+- **`df -h /home/hakan/github /tmp`:**
+  ```text
+  Dosya sistemi  Boyut  Dolu   Boş Kullanım% Bağlanılan yer
+  /dev/sdb1       838G  177G  601G       23% /home/hakan/github
+  tmpfs           124G   30G   95G       24% /tmp
+  ```
+- Çalışma ağacı temiz (`git status --short` yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}`); `git push` yapılmadı; `sqliters-wt` kaynaklı sahipsiz süreç **0**.
