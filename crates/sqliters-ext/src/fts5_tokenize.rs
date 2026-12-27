@@ -1004,6 +1004,7 @@ impl Tokenizer {
     }
 
     /// Emits each token, its byte offsets, and whether it shares the previous position.
+    #[allow(clippy::only_used_in_recursion)]
     pub(crate) fn tokenize(
         &self,
         mode: Fts5TokenizeMode,

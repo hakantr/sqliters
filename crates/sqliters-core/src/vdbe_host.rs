@@ -1050,6 +1050,13 @@ impl VdbeHost for MachineHost<'_> {
         Some(rt)
     }
 
+    fn like_pattern_limit(&self) -> usize {
+        self.inner
+            .runtime
+            .like_pattern_limit
+            .map_or(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH, |l| l.max(0) as usize)
+    }
+
     fn limit_length(&self) -> i32 {
         self.inner.runtime.effective_length_limit()
     }
@@ -1799,6 +1806,14 @@ impl VdbeHost for WriteHost<'_, '_> {
                 connected.push((i_db, table));
             }
         }
+    }
+
+    fn like_pattern_limit(&self) -> usize {
+        self.ctx
+            .inner
+            .runtime
+            .like_pattern_limit
+            .map_or(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH, |l| l.max(0) as usize)
     }
 
     fn limit_length(&self) -> i32 {

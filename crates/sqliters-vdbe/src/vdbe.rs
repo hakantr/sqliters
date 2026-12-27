@@ -100,6 +100,10 @@ impl<H: VdbeHost> crate::vdbemem::CollHost for H {
 
 /// What the machine needs of the connection (`sqlite3 *db`).
 pub trait VdbeHost {
+    /// `SQLITE_LIMIT_LIKE_PATTERN_LENGTH` on this connection.
+    fn like_pattern_limit(&self) -> usize {
+        sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH
+    }
     /// `ENC(db)` used by OP_String8's conversion before its length check.
     fn text_encoding(&self) -> sqliters_types::TextEncoding { sqliters_types::TextEncoding::Utf8 }
     /// `db->aDb[iDb].pBt`
@@ -8063,6 +8067,150 @@ impl Vdbe {
                         let mut m = Mem::null();
                         m.set_zero_blob(n as i32);
                         out = m;
+                    } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
+                        && func.name.eq_ignore_ascii_case("like")
+                        && let Some(res) = crate::func_c::eval_like_registers(
+                            &self.a_mem[p2..p2 + argc],
+                            host.like_pattern_limit(),
+                            stmt_enc,
+                        )
+                    {
+                        let p3 = op.p3 as usize;
+                        match res.map_err(|e| vdbe_error_s(e, limit_length))? {
+                            Some(v) => self.a_mem[p3].set_int64(v),
+                            None => self.a_mem[p3].set_null(),
+                        }
+                        pc += 1;
+                        continue;
+                    } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
+                        && argc == 1
+                        && func.name.eq_ignore_ascii_case("jsonb")
+                        && (self.a_mem[p2].flags & MEM_STR) != 0
+                        && (self.a_mem[p2].flags & MEM_ZERO) == 0
+                        && self.a_mem[p2].enc == 1
+                    {
+                        let p3 = op.p3 as usize;
+                        let blob = sqliters_types::json::eval_jsonb_text_direct(
+                            &self.a_mem[p2].z,
+                            limit_length.max(0) as usize,
+                        )
+                        .map_err(|e| vdbe_error_s(e, limit_length))?;
+                        let dest = &mut self.a_mem[p3];
+                        dest.z = blob;
+                        dest.set_flags(MEM_BLOB);
+                        dest.enc = stmt_enc as u8;
+                        if dest.too_big(limit_length) {
+                            return Err(too_big());
+                        }
+                        dest.account();
+                        crate::functions::note_max_blobsize(dest);
+                        pc += 1;
+                        continue;
+                    } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
+                        && argc == 2
+                        && (func.name == "->>"
+                            || func.name == "->"
+                            || func.name.eq_ignore_ascii_case("json_extract")
+                            || func.name.eq_ignore_ascii_case("jsonb_extract"))
+                        && (self.a_mem[p2].flags & MEM_BLOB) != 0
+                        && (self.a_mem[p2].flags & MEM_ZERO) == 0
+                        && (self.a_mem[p2 + 1].flags & MEM_STR) != 0
+                        && (self.a_mem[p2 + 1].flags & MEM_ZERO) == 0
+                        && self.a_mem[p2 + 1].enc == 1
+                        && let Some(res) = sqliters_types::json::eval_jsonb_extract_direct(
+                            &self.a_mem[p2].z,
+                            &self.a_mem[p2 + 1].z,
+                            &func.name,
+                            limit_length.max(0) as usize,
+                        )
+                    {
+                        let p3 = op.p3 as usize;
+                        let val = res.map_err(|e| vdbe_error_s(e, limit_length))?;
+                        let encoding = stmt_enc as u8;
+                        match val {
+                            sqliters_types::json::DirectJsonResult::Null => {
+                                self.a_mem[p3].set_null();
+                            }
+                            sqliters_types::json::DirectJsonResult::Int(v) => {
+                                self.a_mem[p3].set_int64(v);
+                            }
+                            sqliters_types::json::DirectJsonResult::Real(r) => {
+                                self.a_mem[p3].set_double(r);
+                            }
+                            sqliters_types::json::DirectJsonResult::TextRange(start, end, sub) => {
+                                if p3 != p2 {
+                                    let mut tmp = std::mem::take(&mut self.a_mem[p3].z);
+                                    tmp.clear();
+                                    tmp.extend_from_slice(&self.a_mem[p2].z[start..end]);
+                                    let dest = &mut self.a_mem[p3];
+                                    dest.z = tmp;
+                                    dest.set_flags(MEM_STR | MEM_TERM);
+                                    dest.enc = 1;
+                                } else {
+                                    let dest = &mut self.a_mem[p3];
+                                    dest.z.copy_within(start..end, 0);
+                                    dest.z.truncate(end - start);
+                                    dest.set_flags(MEM_STR | MEM_TERM);
+                                    dest.enc = 1;
+                                }
+                                let dest = &mut self.a_mem[p3];
+                                if sub != 0 {
+                                    dest.e_subtype = sub;
+                                    dest.flags |= MEM_SUBTYPE;
+                                }
+                                if dest.enc != encoding {
+                                    dest.change_encoding(encoding);
+                                }
+                                if dest.too_big(limit_length) {
+                                    return Err(too_big());
+                                }
+                                dest.account();
+                                crate::functions::note_max_blobsize(dest);
+                            }
+                            sqliters_types::json::DirectJsonResult::TextOwned(bytes, sub) => {
+                                let dest = &mut self.a_mem[p3];
+                                dest.z = bytes;
+                                dest.set_flags(MEM_STR | MEM_TERM);
+                                dest.enc = 1;
+                                if sub != 0 {
+                                    dest.e_subtype = sub;
+                                    dest.flags |= MEM_SUBTYPE;
+                                }
+                                if dest.enc != encoding {
+                                    dest.change_encoding(encoding);
+                                }
+                                if dest.too_big(limit_length) {
+                                    return Err(too_big());
+                                }
+                                dest.account();
+                                crate::functions::note_max_blobsize(dest);
+                            }
+                            sqliters_types::json::DirectJsonResult::BlobRange(start, end) => {
+                                if p3 != p2 {
+                                    let mut tmp = std::mem::take(&mut self.a_mem[p3].z);
+                                    tmp.clear();
+                                    tmp.extend_from_slice(&self.a_mem[p2].z[start..end]);
+                                    let dest = &mut self.a_mem[p3];
+                                    dest.z = tmp;
+                                    dest.set_flags(MEM_BLOB);
+                                    dest.enc = encoding;
+                                } else {
+                                    let dest = &mut self.a_mem[p3];
+                                    dest.z.copy_within(start..end, 0);
+                                    dest.z.truncate(end - start);
+                                    dest.set_flags(MEM_BLOB);
+                                    dest.enc = encoding;
+                                }
+                                let dest = &mut self.a_mem[p3];
+                                if dest.too_big(limit_length) {
+                                    return Err(too_big());
+                                }
+                                dest.account();
+                                crate::functions::note_max_blobsize(dest);
+                            }
+                        }
+                        pc += 1;
+                        continue;
                     } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
                         && let Some(value) = crate::func_c::eval_text_register(
                             &func.name, &self.a_mem[p2..p2 + argc], stmt_enc, limit_length,

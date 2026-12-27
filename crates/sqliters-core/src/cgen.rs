@@ -2211,7 +2211,7 @@ fn make_db<'a>(inner: &ConnectionInner, host: &'a CgenHost<'_>) -> Db<'a> {
 }
 
 fn make_db_from<'a>(st: &DbState<'_>, host: &'a CgenHost<'_>) -> Db<'a> {
-    let mut db = Db::new(host);
+    let mut db = Db::new_with_dbs(host, database_infos(st.db_set));
     db.prep_flags = prep_flags();
     if host.functions().test_internal_functions {
         db.m_db_flags |= sqliters_codegen::consts::DBFLAG_InternalFunc as u32;
@@ -2318,7 +2318,6 @@ fn make_db_from<'a>(st: &DbState<'_>, host: &'a CgenHost<'_>) -> Db<'a> {
     db.schema_not_loaded = st.db_set.c_prepare_unloaded();
     db.encoding_fixed = st.db_set.c_encoding_fixed();
     db.n_vdbe_active = st.n_vdbe_active;
-    db.a_db = database_infos(st.db_set);
     db
 }
 

@@ -154,15 +154,37 @@ pub fn rtrim_coll_func(a: &[u8], b: &[u8]) -> i32 {
 }
 
 /// `nocaseCollatingFunc` (`sqlite3StrNICmp` over the common length, then the lengths).
+/// Uses an 8-byte SWAR fast path to skip equal NUL-free chunks before byte-wise ASCII folding.
 pub fn nocase_coll_func(a: &[u8], b: &[u8]) -> i32 {
     let n = a.len().min(b.len());
-    for i in 0..n {
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let wa = u64::from_ne_bytes([
+            a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5], a[i + 6], a[i + 7],
+        ]);
+        let wb = u64::from_ne_bytes([
+            b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7],
+        ]);
+        if wa == wb {
+            // Stop before skipping past an embedded NUL byte (`sqlite3StrNICmp` stops on 0).
+            if (wa.wrapping_sub(0x0101_0101_0101_0101) & !wa & 0x8080_8080_8080_8080) != 0 {
+                break;
+            }
+            i += 8;
+        } else {
+            break;
+        }
+    }
+    while i < n {
         let x = a[i].to_ascii_lowercase();
         let y = b[i].to_ascii_lowercase();
         if x != y {
             return i32::from(x) - i32::from(y);
         }
-        if x == 0 { break; }
+        if x == 0 {
+            break;
+        }
+        i += 1;
     }
     a.len() as i32 - b.len() as i32
 }
