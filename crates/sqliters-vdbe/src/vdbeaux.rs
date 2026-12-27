@@ -199,7 +199,12 @@ pub enum P4 {
     #[default]
     NotUsed,
     /// Child-table identity for the deferred counter. SQLite exposes a NULL P4.
-    FkCounterTable { db: i32, root: u32 },
+    FkCounterTable {
+        db: i32,
+        root: u32,
+        #[cfg(feature = "x-detailed-fk-errors")]
+        detail: Option<Box<str>>,
+    },
     /// `P4_STATIC`: a string with static lifetime
     Static(&'static str),
     /// `P4_DYNAMIC` (and `P4_TRANSIENT`, which C copies into a dynamic string): a C string, or

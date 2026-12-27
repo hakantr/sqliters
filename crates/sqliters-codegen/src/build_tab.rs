@@ -757,6 +757,10 @@ pub fn sqlite3_add_check_constraint(p: &mut Parse, check: ExprId, z_start: usize
             }
             let t = Token { z: s as u32, n: (e - s) as u32 };
             sqlite3_expr_list_set_name(p, l, &t, 1);
+            #[cfg(feature = "x-detailed-fk-errors")]
+            if let Some(it) = p.lm(l).a.last_mut() {
+                it.is_unnamed_check = true;
+            }
         }
     }
 }
@@ -895,11 +899,16 @@ pub fn sqlite3_create_foreign_key(p: &mut Parse, from_col: ExprListId, to: &Toke
         // "sqlite3RenameTokenMap(pParse, (void*)z, pTo)" for pFKey->zTo
         crate::rename::sqlite3_rename_token_map(p, crate::rename::RenameKey::FkTo(tab, fk_ord), to);
     }
+    #[cfg(feature = "x-detailed-fk-errors")]
+    let constraint_name = (p.cr_constraint_name.n != 0)
+        .then(|| sqlite3_dequote(p.tok_str(&p.cr_constraint_name)));
     let mut fk = FKey {
         z_to: sqlite3_dequote(p.tok_str(to)),
         a_col: Vec::with_capacity(n_col),
         is_deferred: false,
         a_action: [(flags & 0xff) as u8, ((flags >> 8) & 0xff) as u8],
+        #[cfg(feature = "x-detailed-fk-errors")]
+        constraint_name,
     };
     if from_col.is_null() {
         fk.a_col.push((p.tab(tab).a_col.len() as i32 - 1, None));
@@ -1356,6 +1365,27 @@ pub fn sqlite3_end_table(
     if p.in_declare_vtab() && select.nn() {
         p.error_msg("SQL logic error");
         return;
+    }
+    #[cfg(feature = "x-strict-fk-ddl")]
+    if !p.db.init_busy
+        && !p.in_declare_vtab()
+        && (p.db.x_flags & sqliters_types::xflags::XFLAG_STRICT_FK_DDL) != 0
+    {
+        let n_fk = p.tab(tab).p_fkey.len();
+        let tab_name = p.tab(tab).z_name.clone();
+        for fk_idx in 0..n_fk {
+            let z_to = p.tab(tab).p_fkey[fk_idx].z_to.clone();
+            let parent = if z_to.eq_ignore_ascii_case(&tab_name) {
+                tab
+            } else {
+                sqlite3_find_table(p, &z_to, Some(&tab_db))
+            };
+            if parent.nn() && p.tab(parent).is_ordinary() {
+                if crate::fkey::sqlite3_fk_locate_index(p, parent, (tab, fk_idx), false).is_err() {
+                    return;
+                }
+            }
+        }
     }
     if !p.db.init_busy && !p.in_declare_vtab() {
         let n_err = p.n_err;

@@ -230,6 +230,9 @@ pub struct ExprListItem {
     pub b_no_expand: bool,
     /// `fg.bStarName`: RENAME only: zEName from expanding a "*"
     pub b_star_name: bool,
+    /// True when this CHECK constraint item had no explicit `CONSTRAINT <name>` (`x-detailed-fk-errors`).
+    #[cfg(feature = "x-detailed-fk-errors")]
+    pub is_unnamed_check: bool,
     /// `u.x.iOrderByCol`: for ORDER BY, column number in result set
     pub i_order_by_col: u16,
     /// `u.x.iAlias`: index into Parse.aAlias[] for zName
@@ -682,6 +685,9 @@ pub struct FKey {
     pub is_deferred: bool,
     /// ON DELETE and ON UPDATE actions, respectively
     pub a_action: [u8; 2],
+    /// Optional explicit `CONSTRAINT <name>` (`x-detailed-fk-errors`).
+    #[cfg(feature = "x-detailed-fk-errors")]
+    pub constraint_name: Option<String>,
 }
 
 /// `struct Upsert`: the ON CONFLICT clause of an UPSERT (upsert.c).

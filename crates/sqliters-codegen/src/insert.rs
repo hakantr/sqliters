@@ -1037,17 +1037,32 @@ pub fn sqlite3_generate_constraint_checks(
     };
 
     // Record that this module has started
-    if p.tab(tab).tab_flags & TF_HasNotNull != 0 {
+    #[cfg(feature = "x-pk-not-null")]
+    let strict_pk = p.tab(tab).has_rowid()
+        && (p.db.x_flags & sqliters_types::xflags::XFLAG_STRICT_PK) != 0
+        && (p.tab(tab).tab_flags & TF_HasPrimaryKey) != 0;
+    #[cfg(not(feature = "x-pk-not-null"))]
+    let strict_pk = false;
+    if p.tab(tab).tab_flags & TF_HasNotNull != 0 || strict_pk {
         let mut b2nd_pass = false; // True if currently running 2nd pass
         let mut n_seen_replace = 0; // Number of ON CONFLICT REPLACE operations
         let mut n_generated = 0; // Number of generated columns seen
         loop {
             for i in 0..n_col {
-                let (not_null, is_generated, i_dflt) = {
+                let (not_null, is_generated, i_dflt, is_pk_col) = {
                     let c = &p.tab(tab).a_col[i as usize];
-                    (c.not_null as i32, c.col_flags & COLFLAG_GENERATED as u16 != 0, c.i_dflt)
+                    (
+                        c.not_null as i32,
+                        c.col_flags & COLFLAG_GENERATED as u16 != 0,
+                        c.i_dflt,
+                        c.col_flags & COLFLAG_PRIMKEY as u16 != 0,
+                    )
                 };
-                on_error = not_null;
+                on_error = if not_null == OE_None && strict_pk && is_pk_col {
+                    OE_Abort
+                } else {
+                    not_null
+                };
                 if on_error == OE_None {
                     continue; // No NOT NULL on this column
                 }
@@ -1150,6 +1165,19 @@ pub fn sqlite3_generate_constraint_checks(
                 if on_error == OE_Replace {
                     on_error = OE_Abort; // IMP: R-26383-51744
                 }
+                #[cfg(feature = "x-detailed-fk-errors")]
+                let p4 = match z_name {
+                    Some(z)
+                        if p.l(check).a[i].is_unnamed_check
+                            && (p.db.x_flags & sqliters_types::xflags::XFLAG_DETAILED_ERRORS) != 0 =>
+                    {
+                        let detailed = format!("{} ({})", p.tab(tab).z_name, z);
+                        P4::dynamic(&detailed)
+                    }
+                    Some(z) => P4::dynamic(&z),
+                    None => P4::NotUsed,
+                };
+                #[cfg(not(feature = "x-detailed-fk-errors"))]
                 let p4 = match z_name {
                     Some(z) => P4::dynamic(&z),
                     None => P4::NotUsed,

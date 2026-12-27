@@ -539,6 +539,8 @@ pub struct FkSuspects {
     machine_debts: HashMap<(SchemaInstanceId, u32), (i64, i64)>,
     machine_schema_generation: Option<u64>,
     unattributed_machine_count: bool,
+    #[cfg(feature = "x-detailed-fk-errors")]
+    pub(crate) last_detail: Option<String>,
 }
 
 impl FkSuspects {
@@ -549,6 +551,10 @@ impl FkSuspects {
         self.machine_debts.clear();
         self.machine_schema_generation = None;
         self.unattributed_machine_count = false;
+        #[cfg(feature = "x-detailed-fk-errors")]
+        {
+            self.last_detail = None;
+        }
     }
 
     pub(crate) fn add_machine_count(

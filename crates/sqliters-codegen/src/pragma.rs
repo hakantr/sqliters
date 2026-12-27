@@ -239,6 +239,15 @@ fn handle_x_pragma(p: &mut Parse, i_db: i32, name: &str, right: Option<&str>) ->
         return true;
     }
 
+    #[cfg(feature = "x-integrity-check-fk")]
+    if name.eq_ignore_ascii_case("x_full_integrity_check") {
+        sqlite3_read_schema(p);
+        p.v.set_num_cols(1);
+        p.v.set_col_name(0, COLNAME_NAME, Some("x_full_integrity_check"));
+        integrity_check_impl(p, "integrity_check", i_db, false, right, None, true);
+        return true;
+    }
+
     false
 }
 
@@ -1165,6 +1174,19 @@ fn table_skip_integrity_check(p: &Parse, tab: TableId, obj_tab: TableId) -> bool
 /// (`pId2->z`); `value`: the argument token (`pValue`).
 #[cold]
 fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, right: Option<&str>, value: Option<&Token>) {
+    integrity_check_impl(p, name, i_db, explicit_db, right, value, false);
+}
+
+#[cold]
+fn integrity_check_impl(
+    p: &mut Parse,
+    name: &str,
+    i_db: i32,
+    explicit_db: bool,
+    right: Option<&str>,
+    value: Option<&Token>,
+    #[allow(unused_variables)] include_fk: bool,
+) {
     use crate::delete::{sqlite3_generate_index_key_full, sqlite3_open_table_and_indices, sqlite3_resolve_part_idx_label};
     use crate::expr::{sqlite3_clear_temp_reg_cache, sqlite3_get_temp_range, sqlite3_release_temp_range, sqlite3_touch_register};
     use crate::exprcode::{sqlite3_column_default, sqlite3_expr_code_get_column_of_table, sqlite3_expr_code_load_index_column, sqlite3_expr_if_false, sqlite3_expr_if_true};
@@ -1615,6 +1637,11 @@ fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, righ
             integrity_check_result_row(&mut p.v, 0, -1);
             p.v.jump_here(a1);
         }
+
+        #[cfg(feature = "x-integrity-check-fk")]
+        if include_fk {
+            foreign_key_check_into_integrity(p, i as i32, obj_tab);
+        }
     }
     let end = p.v.add_op2(OP_AddImm, 1, 1 - mx_err);
     p.v.add_op2(OP_IfNotZero, 1, end + 4);
@@ -1723,6 +1750,123 @@ fn foreign_key_check(p: &mut Parse, i_db: i32, right: Option<&str>, z_db: Option
             p.v.resolve_label(ok);
         }
         p.v.add_op2(OP_Next, 0, top + 1);
+        p.v.jump_here(top);
+    }
+}
+
+/// Emits foreign-key violation rows into `PRAGMA x_full_integrity_check` using the same
+/// error budget register (`reg[1]`) and single-column output register (`reg[3]`) as
+/// `integrity_check_impl` (`x-integrity-check-fk`, `U-C09`).
+#[cfg(feature = "x-integrity-check-fk")]
+fn foreign_key_check_into_integrity(p: &mut Parse, i_db: i32, obj_tab: TableId) {
+    use crate::expr::sqlite3_touch_register;
+    use crate::exprcode::sqlite3_expr_code_get_column_of_table;
+    use crate::fkey::sqlite3_fk_locate_index;
+    let tables = if obj_tab.nn() {
+        vec![obj_tab]
+    } else if (i_db as usize) < p.a_schema.len() {
+        schema_tables(p, i_db as usize)
+    } else {
+        Vec::new()
+    };
+    let reg_tmp_id = p.n_mem + 1;
+    let reg_tmp_msg = p.n_mem + 2;
+    let reg_tmp_tail = p.n_mem + 3;
+    let reg_row = p.n_mem + 4;
+    p.n_mem += 5;
+    for tab in tables {
+        if tab.is_null() || !p.tab(tab).is_ordinary() || p.tab(tab).p_fkey.is_empty() {
+            continue;
+        }
+        let table = p.tab(tab).clone();
+        let db = p.db.a_db[table.i_db as usize].z_db_s_name.clone();
+        sqlite3_touch_register(p, table.n_col() as i32 + reg_row);
+        let base_cur = p.n_tab;
+        sqlite3_open_table(p, base_cur, table.i_db, tab, OP_OpenRead);
+        let count = table.p_fkey.len();
+        for (k, fk) in table.p_fkey.iter().enumerate() {
+            let parent = sqlite3_find_table(p, &fk.z_to, Some(&db));
+            if parent.is_null() {
+                continue;
+            }
+            let (pt, pn) = (p.tab(parent).tnum, p.tab(parent).z_name.clone());
+            crate::schema::sqlite3_table_lock(p, table.i_db, pt, 0, &pn);
+            let Ok((idx, _)) = sqlite3_fk_locate_index(p, parent, (tab, k), false) else {
+                return;
+            };
+            if idx.is_null() {
+                sqlite3_open_table(p, base_cur + k as i32 + 1, table.i_db, parent, OP_OpenRead);
+            } else {
+                p.v.add_op3(
+                    OP_OpenRead,
+                    base_cur + k as i32 + 1,
+                    p.idx(idx).tnum as i32,
+                    table.i_db,
+                );
+                sqlite3_vdbe_set_p4_key_info(p, idx);
+            }
+        }
+        p.n_tab = p.n_tab.max(base_cur + count as i32 + 1);
+        let top = p.v.add_op1(OP_Rewind, base_cur);
+        for (k, fk) in table.p_fkey.iter().enumerate() {
+            let parent = sqlite3_find_table(p, &fk.z_to, Some(&db));
+            let (idx, cols) = if parent.nn() {
+                let Ok(pair) = sqlite3_fk_locate_index(p, parent, (tab, k), true) else {
+                    return;
+                };
+                pair
+            } else {
+                (IndexId::NULL, None)
+            };
+            let ok = p.v.make_label();
+            sqlite3_touch_register(p, reg_row + fk.a_col.len() as i32);
+            for j in 0..fk.a_col.len() {
+                let col = cols.as_ref().map_or(fk.a_col[j].0, |a| a[j]);
+                sqlite3_expr_code_get_column_of_table(p, tab, base_cur, col, reg_row + j as i32);
+                p.v.add_op2(OP_IsNull, reg_row + j as i32, ok);
+            }
+            if idx.nn() {
+                let mut affinity = sqlite3_index_affinity_str(p, idx);
+                affinity.truncate(fk.a_col.len());
+                p.v.add_op4(
+                    OP_Affinity,
+                    reg_row,
+                    fk.a_col.len() as i32,
+                    0,
+                    P4::Dynamic(affinity),
+                );
+                p.v.add_op4_int(
+                    OP_Found,
+                    base_cur + k as i32 + 1,
+                    ok,
+                    reg_row,
+                    fk.a_col.len() as i32,
+                );
+            } else if parent.nn() {
+                p.v.add_op3(
+                    OP_SeekRowid,
+                    base_cur + k as i32 + 1,
+                    p.v.current_addr() + 2,
+                    reg_row,
+                );
+                p.v.goto(ok);
+            }
+            if table.has_rowid() {
+                p.v.load_string(reg_tmp_msg, &format!("foreign key violation in table {} rowid ", table.z_name));
+                p.v.add_op2(OP_Rowid, base_cur, reg_tmp_id);
+                p.v.add_op3(OP_Concat, reg_tmp_id, reg_tmp_msg, 3);
+                p.v.load_string(reg_tmp_tail, &format!(" referencing {} (fk {k})", fk.z_to));
+                p.v.add_op3(OP_Concat, reg_tmp_tail, 3, 3);
+            } else {
+                p.v.load_string(
+                    3,
+                    &format!("foreign key violation in table {} referencing {} (fk {k})", table.z_name, fk.z_to),
+                );
+            }
+            integrity_check_result_row(&mut p.v, 0, -1);
+            p.v.resolve_label(ok);
+        }
+        p.v.add_op2(OP_Next, base_cur, top + 1);
         p.v.jump_here(top);
     }
 }

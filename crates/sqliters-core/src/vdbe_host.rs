@@ -1956,6 +1956,22 @@ impl VdbeHost for WriteHost<'_, '_> {
         self.ctx.inner.deferred_fk_suspects.add_machine_count(imm, n, origin, self.ctx.inner.schema_generation);
     }
 
+    #[cfg(feature = "x-detailed-fk-errors")]
+    fn note_deferred_fk_detail(&mut self, detail: Option<&str>) {
+        if let Some(d) = detail {
+            self.ctx.inner.deferred_fk_suspects.last_detail = Some(d.to_owned());
+        }
+    }
+
+    #[cfg(feature = "x-detailed-fk-errors")]
+    fn last_deferred_fk_detail(&self) -> Option<String> {
+        if (self.ctx.inner.x_flags & sqliters_types::xflags::XFLAG_DETAILED_ERRORS) != 0 {
+            self.ctx.inner.deferred_fk_suspects.last_detail.clone()
+        } else {
+            None
+        }
+    }
+
     fn randomness(&mut self) -> i64 {
         // sqlite3_randomness(sizeof(v), &v)
         sqliters_vfs::prng::random_i64()
