@@ -263,6 +263,15 @@ orderedsetfunc = ["ordered-set-aggregates"]
 # SQLITE_ENABLE_MEMSYS3 / SQLITE_ENABLE_MEMSYS5 (R+ MemBudget heap ceiling, off by default)
 memsys3 = []
 memsys5 = []
+# Phase 8 opt-in `x-*` extensions (all off by default; never emitted in PRAGMA compile_options)
+x-detailed-fk-errors = []
+x-default-immediate = []
+x-pk-not-null = []
+x-strict-fk-ddl = []
+x-integrity-check-fk = []
+x-json-strict-keys = []
+x-unicode = []
+x-strict-generated-no-subtype = []
 
 [lints]
 workspace = true

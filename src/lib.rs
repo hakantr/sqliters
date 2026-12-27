@@ -57,6 +57,7 @@ pub use sqliters_core::{
     AuthorizerAction, AuthorizerCallback, AuthorizerResult, AutoVacuumPagesCallback, Backup, BackupStepResult, Blob,
     CloseError, CollationCallback, CollationDestroy, CollationRegistry, ColumnSchema, CommitHookCallback, Connection,
     ConnectionOpenOptions, DbStatModule, DeclaredVTabSchema, ExecutionContext,
+    ExtensionCapabilities, ExtensionDescriptor, ExtensionRegistry,
     ForeignKeySchema, Fts5AuxRegistry, Fts5Module, Fts5VocabModule,
     FunctionRegistry, IndexSchema, InterruptHandle, JsonEachModule,
     JsonTreeModule, JsonbEachModule, JsonbTreeModule, MutationContext, MutationOrigin,

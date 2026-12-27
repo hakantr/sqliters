@@ -1678,6 +1678,8 @@ pub struct Db<'a> {
     pub n_analysis_limit: i32,
     /// `xPreUpdateCallback!=0` (SQLITE_ENABLE_PREUPDATE_HOOK): a pre-update hook is registered
     pub x_preupdate_callback: bool,
+    /// Phase 8 opt-in `x-*` runtime control bitmask (`sqliters_types::xflags`).
+    pub x_flags: u32,
     /// The core side
     pub host: &'a dyn Host,
 }
@@ -1738,6 +1740,7 @@ impl<'a> Db<'a> {
             x_auth: false,
             n_analysis_limit: 0,
             x_preupdate_callback: false,
+            x_flags: 0,
             host,
         }
     }

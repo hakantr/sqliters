@@ -402,6 +402,19 @@ orderedsetfunc = ["ordered-set-aggregates", "sqliters-core/orderedsetfunc"]
 memsys3 = ["sqliters-core/memsys3"]
 memsys5 = ["sqliters-core/memsys5"]
 
+# Phase 8 opt-in `x-*` extensions (ALL off by default; never enabled in default/std-features/
+# cli-ref/full/minimal/testfixture; zero impact on PRAGMA compile_options and .db/.wal formats).
+x-detailed-fk-errors = ["sqliters-core/x-detailed-fk-errors"]
+x-safe-defaults = ["sqliters-core/x-safe-defaults"]
+x-default-immediate = ["sqliters-core/x-default-immediate"]
+x-page-checksum = ["sqliters-core/x-page-checksum"]
+x-pk-not-null = ["sqliters-core/x-pk-not-null"]
+x-strict-fk-ddl = ["sqliters-core/x-strict-fk-ddl"]
+x-integrity-check-fk = ["sqliters-core/x-integrity-check-fk"]
+x-json-strict-keys = ["sqliters-core/x-json-strict-keys"]
+x-unicode = ["sqliters-core/x-unicode"]
+x-strict-generated-no-subtype = ["sqliters-core/x-strict-generated-no-subtype"]
+
 [dependencies]
 sqliters-types = { path = "crates/sqliters-types", default-features = false }
 sqliters-vfs = { path = "crates/sqliters-vfs", default-features = false }

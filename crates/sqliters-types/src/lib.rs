@@ -59,6 +59,7 @@ pub mod unlock_notify;
 pub mod value;
 pub mod varint;
 pub mod vtab_api;
+pub mod xflags;
 
 pub use bitvec::Bitvec;
 pub use compile_options::{

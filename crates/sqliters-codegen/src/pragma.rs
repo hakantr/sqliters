@@ -58,6 +58,8 @@ pub enum PrepareEffect {
     WorkerThreads(i32),
     ShrinkMemory,
     LikeFunctions(bool),
+    /// Phase 8 opt-in `PRAGMA x_*` runtime bitmask update (`sqliters_types::xflags`).
+    XFlag { mask: u32, set: bool },
 }
 
 /// Names of the pragmas enabled in the C reference build, in pragma.h order.
@@ -118,6 +120,126 @@ fn pragma_visible(p: &PragmaName) -> bool {
         _ => {}
     }
     true
+}
+
+/// Phase 8 opt-in `PRAGMA x_*` dispatcher. All arms are gated behind their respective
+/// default-off `x-*` Cargo feature so default/C-parity builds behave identically to C SQLite.
+#[allow(unused_variables)]
+fn handle_x_pragma(p: &mut Parse, i_db: i32, name: &str, right: Option<&str>) -> bool {
+    #[allow(dead_code)]
+    fn parse_x_bool(s: &str) -> Option<bool> {
+        if s.eq_ignore_ascii_case("1")
+            || s.eq_ignore_ascii_case("on")
+            || s.eq_ignore_ascii_case("true")
+            || s.eq_ignore_ascii_case("yes")
+        {
+            Some(true)
+        } else if s.eq_ignore_ascii_case("0")
+            || s.eq_ignore_ascii_case("off")
+            || s.eq_ignore_ascii_case("false")
+            || s.eq_ignore_ascii_case("no")
+        {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    fn handle_x_bool_flag(p: &mut Parse, col_name: &str, mask: u32, right: Option<&str>) {
+        if let Some(val) = right {
+            if let Some(set) = parse_x_bool(val) {
+                p.db.host.note_pragma_effect(PrepareEffect::XFlag { mask, set });
+            }
+        } else {
+            let cur = i32::from((p.db.x_flags & mask) != 0);
+            p.v.set_num_cols(1);
+            p.v.set_col_name(0, COLNAME_NAME, Some(col_name));
+            row(p, vec![PragmaCell::Int(cur)]);
+        }
+    }
+
+    #[cfg(feature = "x-default-immediate")]
+    if name.eq_ignore_ascii_case("x_default_tx") {
+        let mask = sqliters_types::xflags::XFLAG_DEFAULT_IMMEDIATE;
+        if let Some(val) = right {
+            let set = if val.eq_ignore_ascii_case("immediate") {
+                Some(true)
+            } else if val.eq_ignore_ascii_case("deferred") {
+                Some(false)
+            } else {
+                parse_x_bool(val)
+            };
+            if let Some(set) = set {
+                p.db.host.note_pragma_effect(PrepareEffect::XFlag { mask, set });
+            } else {
+                p.error_msg("invalid x_default_tx mode: expected DEFERRED or IMMEDIATE");
+            }
+        } else {
+            let cur = if (p.db.x_flags & mask) != 0 { "immediate" } else { "deferred" };
+            p.v.set_num_cols(1);
+            p.v.set_col_name(0, COLNAME_NAME, Some("x_default_tx"));
+            row(p, vec![PragmaCell::Text(cur.to_owned())]);
+        }
+        return true;
+    }
+
+    #[cfg(feature = "x-detailed-fk-errors")]
+    if name.eq_ignore_ascii_case("x_detailed_errors") {
+        handle_x_bool_flag(
+            p,
+            "x_detailed_errors",
+            sqliters_types::xflags::XFLAG_DETAILED_ERRORS,
+            right,
+        );
+        return true;
+    }
+
+    #[cfg(feature = "x-pk-not-null")]
+    if name.eq_ignore_ascii_case("x_strict_pk") {
+        handle_x_bool_flag(
+            p,
+            "x_strict_pk",
+            sqliters_types::xflags::XFLAG_STRICT_PK,
+            right,
+        );
+        return true;
+    }
+
+    #[cfg(feature = "x-strict-fk-ddl")]
+    if name.eq_ignore_ascii_case("x_strict_fk_ddl") {
+        handle_x_bool_flag(
+            p,
+            "x_strict_fk_ddl",
+            sqliters_types::xflags::XFLAG_STRICT_FK_DDL,
+            right,
+        );
+        return true;
+    }
+
+    #[cfg(feature = "x-json-strict-keys")]
+    if name.eq_ignore_ascii_case("x_json_strict_keys") {
+        handle_x_bool_flag(
+            p,
+            "x_json_strict_keys",
+            sqliters_types::xflags::XFLAG_JSON_STRICT_KEYS,
+            right,
+        );
+        return true;
+    }
+
+    #[cfg(feature = "x-unicode")]
+    if name.eq_ignore_ascii_case("x_unicode_like") {
+        handle_x_bool_flag(
+            p,
+            "x_unicode_like",
+            sqliters_types::xflags::XFLAG_UNICODE_LIKE,
+            right,
+        );
+        return true;
+    }
+
+    false
 }
 
 pub fn flag_mask(name: &str) -> Option<u64> {
@@ -384,6 +506,7 @@ pub fn sqlite3_pragma(
         }
     }
     let Some(pragma) = locate(&name) else {
+        let _ = handle_x_pragma(p, i_db, &name, right);
         return;
     };
     if pragma.flags & 1 != 0 {

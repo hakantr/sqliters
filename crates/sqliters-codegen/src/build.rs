@@ -165,6 +165,15 @@ pub fn sqlite3_begin_transaction(p: &mut Parse, ty: i32) {
     {
         return;
     }
+    let ty = if ty == 0 {
+        if (p.db.x_flags & sqliters_types::xflags::XFLAG_DEFAULT_IMMEDIATE) != 0 {
+            TK_IMMEDIATE as i32
+        } else {
+            TK_DEFERRED as i32
+        }
+    } else {
+        ty
+    };
     sqlite3_get_vdbe(p);
     if ty != TK_DEFERRED as i32 {
         for i in 0..p.db.a_db.len() {

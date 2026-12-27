@@ -2160,6 +2160,8 @@ pub(crate) struct DbState<'s> {
     pub n_vdbe_active: u32,
     /// `db->xProgress`, `db->nProgressOps`
     pub progress: Option<&'s crate::execution_context::ProgressTracker>,
+    /// Phase 8 opt-in `x-*` runtime flags (`sqliters_types::xflags`).
+    pub x_flags: u32,
 }
 
 impl<'s> DbState<'s> {
@@ -2181,6 +2183,7 @@ impl<'s> DbState<'s> {
             n_sql_exec: 0,
             n_vdbe_active: inner.activity.leases.len() as u32,
             progress: Some(&inner.progress),
+            x_flags: inner.x_flags,
         }
     }
 
@@ -2202,6 +2205,7 @@ impl<'s> DbState<'s> {
             n_sql_exec: ctx.stmt_tx.n_sql_exec,
             n_vdbe_active: ctx.inner.activity.leases.len() as u32,
             progress: Some(&ctx.inner.progress),
+            x_flags: ctx.inner.x_flags,
         }
     }
 }
@@ -2212,6 +2216,7 @@ fn make_db<'a>(inner: &ConnectionInner, host: &'a CgenHost<'_>) -> Db<'a> {
 
 fn make_db_from<'a>(st: &DbState<'_>, host: &'a CgenHost<'_>) -> Db<'a> {
     let mut db = Db::new_with_dbs(host, database_infos(st.db_set));
+    db.x_flags = st.x_flags;
     db.prep_flags = prep_flags();
     if host.functions().test_internal_functions {
         db.m_db_flags |= sqliters_codegen::consts::DBFLAG_InternalFunc as u32;

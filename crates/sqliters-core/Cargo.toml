@@ -296,6 +296,17 @@ ext-explain = ["sqliters-ext/ext-explain"]
 ext-fuzzer = ["sqliters-ext/ext-fuzzer"]
 ext-prefixes = ["sqliters-ext/ext-prefixes"]
 ext-fossildelta = []
+# Phase 8 opt-in `x-*` extensions (all off by default; never emitted in PRAGMA compile_options)
+x-detailed-fk-errors = ["sqliters-codegen/x-detailed-fk-errors", "sqliters-vdbe/x-detailed-fk-errors", "sqliters-types/x-detailed-fk-errors"]
+x-safe-defaults = []
+x-default-immediate = ["sqliters-codegen/x-default-immediate", "sqliters-types/x-default-immediate"]
+x-page-checksum = ["ext-cksumvfs"]
+x-pk-not-null = ["sqliters-codegen/x-pk-not-null", "sqliters-types/x-pk-not-null"]
+x-strict-fk-ddl = ["sqliters-codegen/x-strict-fk-ddl", "sqliters-types/x-strict-fk-ddl"]
+x-integrity-check-fk = ["sqliters-codegen/x-integrity-check-fk", "sqliters-types/x-integrity-check-fk"]
+x-json-strict-keys = ["sqliters-codegen/x-json-strict-keys", "sqliters-vdbe/x-json-strict-keys", "sqliters-types/x-json-strict-keys"]
+x-unicode = ["sqliters-codegen/x-unicode", "sqliters-vdbe/x-unicode", "sqliters-types/x-unicode"]
+x-strict-generated-no-subtype = ["sqliters-codegen/x-strict-generated-no-subtype", "sqliters-types/x-strict-generated-no-subtype"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types", default-features = false }
