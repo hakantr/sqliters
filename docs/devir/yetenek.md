@@ -2135,3 +2135,64 @@ Koordinatör Tur 38 / Adım 5 talimatı kapsamında `929654bd` (`origin/main`) t
   tmpfs           124G   30G   94G       25% /tmp
   ```
 - Çalışma ağacı temiz (`git status --short` yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}`); `git push` yapılmadı; sahipsiz arka plan süreci **0**.
+
+
+---
+
+# Tur 49 — Faz 7 Dalga 5B: Çekirdek/Prepare/VDBE/Modül/WAL Hızlandırmaları, `panic = "abort"`, LLVM PGO + `-Ctarget-cpu=native` ve `F7.4` Kapanış Raporu (2026-12-27)
+
+Koordinatör Tur 39 / Adım 5 talimatı kapsamında `ad9376f2` (`origin/main`) tabanı üzerinde tek C yürütme yolu, `#![forbid(unsafe_code)]` (`crates/sqliters-vfs/src/sys/` dışı `0` `unsafe`), `0` harici crate ve Faz G (`MemBudget`/`try_reserve`) güvenceleri korunarak Faz 7 Dalga 5B optimizasyonları, LLVM PGO + `-Ctarget-cpu=native` derleme hattı ve `F7.4` kapanış raporu (`benchmarks/main/faz7-rapor.md`) tamamlandı. Tüm 3 ölçüm paketinde %100 parite ve 5 zorunlu doğrulama kapısının tamamında `0` hata / `0` uyarı / `0 failed` sağlandı.
+
+## 1. Commit'ler (`yetenek`, baz `ad9376f2`, `15af240d..f8422164` + devir notu)
+
+1. **`15af240d` — `perf(codegen,core,vdbe,cli): recycle Parse/YyParser arenas and Vdbe shells, skip param scan, incremental CLI completion (F7.2)`:**
+   - `crates/sqliters-codegen/src/{parse.rs,sqliteint.rs,tokenize.rs,lib.rs}`: `YyParser::reset()`, `SchemaCache` içinde `a_agg`/`a_nc`/`yy_parser`/`sql_buf`/`sql_scan_buf` geri dönüşümü, 14 geçici `Vec` ayırmasını kaldıran `Parse::new_cached` ve `OnceLock` tabanlı `SQLITERS_CG_INITERR`.
+   - `crates/sqliters-vdbe/src/vdbe.rs` + `crates/sqliters-core/src/{lib.rs,vdbe_host.rs}`: tek-atımlık deyimler için `ConnectionInner::recycled_vdbe` havuzu (`Vdbe::{recycle_clear, try_rebind, rebind}`, `MemBudget` dizisi birebir korunarak), parametresiz SQL'de `scan_sql_parameters` atlanması ve yerinde `Statement::sync_live_stmt`.
+   - `crates/sqliters-cli/src/{main.rs,dotcmd.rs}`: artımlı 8-durumlu `IncompleteScanner` (`complete.c`), tek satırlık `;`-sonlu deyimlerde `z_line` üzerinden sıfır-kopya yürütme ve kilitsiz `has_progress_handler`/`!b_safe_mode` korumaları.
+2. **`d6a82ac9` — `perf(vdbe,btree): zero-copy OP_Column, VDBE-local count/sum/avg/total, compact P4::Mem, and OP_IdxInsert scratch reuse (F7.2)`:**
+   - `crates/sqliters-btree/src/btcursor.rs`: `Btree::bc_payload_local` (`bc_get_cell_info` + `pinned_page` tek çağrıda).
+   - `crates/sqliters-vdbe/src/{functions.rs,vdbe.rs,vdbeaux.rs,progdump.rs}`, `crates/sqliters-codegen/src/exprcode.rs`, `crates/sqliters-core/src/lib.rs`: sabitlenmiş B-Tree sayfasından doğrudan sıfır-kopya `OP_Column` (`VdbeCursor::row_on_page`), yerleşik `count`/`sum`/`avg`/`total` için VDBE-yerel `AggCtx::{Count,Sum}` (128-bit tam sayı + Kahan-Babuška-Neumaier eşliği korunarak), `P4::Mem(Box<Value>)` (`sizeof(P4)` `32 → 24 B`, `sizeof(VdbeOp)` `48 → 40 B`) ve `OP_IdxInsert` `unpack_scratch` geri dönüşümü.
+3. **`6b0e2760` — `perf(ext,vfs,pager): cache R-Tree nodes and FTS5 docsize totals, batch WAL appends via pwritev (F7.2)`:**
+   - `crates/sqliters-types/src/vtab_api.rs` + `crates/sqliters-core/src/vtab.rs`: canlı `total_changes`/`schema_generation`/`rollback_count`/`raw_data_version`/`read_trip_seq` destekli `VTabHostContext::mutation_stamp()`.
+   - `crates/sqliters-ext/src/rtree.rs`: %100 C-sadık write-through temiz R-Tree düğüm önbelleği (512 girdi, 20/20 R-Tree Tcl paketi **118,864/118,864 alt test PASS**; ertelenmiş dirty-write tamponu `rtreeJ-2.1` / işlem-içi `%_node` gölge okuma C sapması nedeniyle reddedildi).
+   - `crates/sqliters-ext/src/{fts5.rs,fts5/main.rs}`: `Fts5SharedState::docsize_total_cache` (`W11`: `215.3 → 130.7 ms` std / `91.8 ms` PGO, 2/2 FTS5 Tcl paketi PASS).
+   - `crates/sqliters-vfs/src/{sys/unix.rs,lib.rs}` + `crates/sqliters-pager/src/wal.rs`: `// SAFETY:` belgeli POSIX `pwritev_all` ve `Wal::write_frames` ardışık çerçeve toplu yazımı (5/5 WAL+mmap Tcl paketi PASS; `W13`: `0.98x` std / **`0.79x`** PGO).
+4. **`b5d32a2b` — `build(release,tools): enable panic=abort in release profile and add LLVM PGO build pipeline (F7.3, F7.5)`:**
+   - `Cargo.toml`: `[profile.release]` `panic = "abort"` (CLI ELF `8,074.0 → 7,155.4 KiB`, `-918.6 KiB / -11.4%`; tüm 3 pakette hız + RSS kazanımı; test profillerinde `panic = "unwind"` korunduğu için `catch_unwind` testleri %100 geçer).
+   - `tools/build_pgo.sh` + `tools/{run_speedbench.py,run_speedtest1.py}`: iki aşamalı LLVM PGO + `-Ctarget-cpu=native` derleme hattı (`.profraw`/`.profdata`/`target/pgo-gen` otomatik temizlenir) ve opsiyonel PGO ikili yolu ortam değişkeni desteği.
+5. **`e2b9795b` — `docs(benchmarks): add Faz 7 closing report and F7.4 root-cause analysis`:**
+   - `benchmarks/main/faz7-rapor.md`: `F7.1` → Wave 5A → Wave 5B Standart `--release` → Wave 5B PGO+`native` tam tabloları (`W01`–`W14`, 32 `speedtest1` görevi, 7 `./sqltest` ailesi, Peak RSS, ELF bölümleri), reddedilen adaylar ve `F7.4` kanıta dayalı kök neden analizi.
+6. **`f8422164` — `chore(vdbe): remove redundant drop(r) flagged by clippy::drop_non_drop`:**
+   - `crates/sqliters-vdbe/src/vdbe.rs`: `OP_IdxInsert` içindeki gereksiz `drop(r)` kaldırılarak `clippy --all-targets -- -D warnings` 0 uyarıya indirildi.
+
+## 2. Dalga 5B Ölçüm Özeti (`F7.1` Tabanı → Wave 5A → Wave 5B Standart `--release` → Wave 5B PGO+`native`, Canlı C `3.56.0 -O3`)
+
+| Paket / Metrik | `F7.1` Taban | Dalga 5A | Dalga 5B Std (`panic="abort"`) | Dalga 5B PGO+`native` | Doğrulama |
+|---|---:|---:|---:|---:|---|
+| **`speedbench` (14 iş yükü) geomean** | 4.06x | 2.94x | **2.47x** (`843.50 ms`) | **1.87x** (`624.81 ms`, `W13` **0.79x**) | 14/14 FNV-1a ✓ |
+| `speedbench` Suite Peak RSS (`wait4`) | 10,968 KiB (1.82x) | 11,356 KiB (1.89x) | **10,552 KiB (1.77x)** | **10,052 KiB (1.67x)** | C `6,020 KiB` |
+| **`speedtest1 --size 100` toplam (32 görev)** | 2.75x (3.28x geom) | 2.23x (2.60x geom) | **2.14x** (2.43x geom, `10,451.74 ms`) | **1.72x** (1.94x geom, `8,439.53 ms`) | `23674002 573a4409...` ✓ + `--size 5` ✓ |
+| `speedtest1` Peak RSS (`wait4`) | 15,872 KiB (1.57x) | 15,764 KiB (1.58x) | **15,460 KiB (1.53x)** | **15,464 KiB (1.55x)** | C `9,960 KiB` |
+| **`./sqltest` (7 CLI ailesi) geomean** | 3.63x | 3.26x | **3.02x** (`864.89 ms`) | **2.57x** (`707.25 ms`) | 7/7 `stdout SHA-256` ✓ |
+| `./sqltest` en yüksek aile Peak RSS | 13,632 KiB (1.59x) | 13,584 KiB (1.57x) | **13,060 KiB (1.58x)** | **12,292 KiB (1.42x)** | C `8,672 KiB` |
+| **CLI ikili dosya boyutu (`sqliters`)** | 7,956.9 KiB (3.35x) | 8,005.3 KiB (3.37x) | **7,155.4 KiB (3.02x)** | **6,680.4 KiB (2.82x)** | C `2,372.8 KiB` |
+
+## 3. Final Doğrulama Kapıları (Tümü `f8422164` Üzerinde)
+
+- **`cargo clippy -j 4 --workspace --all-targets -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+- **`cargo clippy -j 4 --workspace --all-features -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+- **`python3 tools/c-ref/safety_audit.py`:** **PASS** (`12` manifest, `0` harici crate, `936` sys-dışı dosya / `0` `unsafe`, `5` `sys/` dosyası / `77` `unsafe` / `0` eksik `// SAFETY:`).
+- **`bash tools/c-ref/check-profiles.sh`:** **4/4 PASS** (`bare`, `cli-ref`, `full`, `minimal`, C ile **0 fark**).
+- **`PATH=/home/hakan/github/sqliters/target/sqlite-ref/cbin:$PATH nice -n 19 cargo test --workspace --no-fail-fast -j 8`:** **`exit 0` — `passed=1775, failed=0, ignored=323`** (`phase6_driver_callbacks_and_hooks`, `phase1_core_ownership_and_lifecycle`, `phase_g_os_oom_and_enospc`, `vacuum_backup_nfree_regression` dahil).
+- **Hedefli Tcl doğrulaması (20 R-Tree + 2 FTS5 + 3 WAL + 2 mmap):** **27/27 PASS (121,699/121,699 alt test, 0 hata)**.
+
+## 4. Disk ve Süreç Hijyeni
+
+- Geçici dosya/dizinler (`/tmp/sqliters-*`, `/tmp/st1_*`, `/tmp/sqltest_*`, `target/pgo-*`, `target/sqlite-ref/bench_runs`, `target/c-ref-runs/tmp/*`, `tools/__pycache__`) ve `target/debug` temizlendi (`target/release`: `688 MiB`).
+- **`df -h /home/hakan/github /tmp`:**
+  ```text
+  Dosya sistemi  Boyut  Dolu   Boş Kullanım% Bağlanılan yer
+  /dev/sdb1       838G  174G  604G       23% /home/hakan/github
+  tmpfs           124G   31G   94G       25% /tmp
+  ```
+- Çalışma ağacı temiz (`git status --short` yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}`); `git push` yapılmadı; sahipsiz arka plan süreci **0**.
