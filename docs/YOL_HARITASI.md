@@ -410,9 +410,11 @@ Kullanıcı kararı (2026-12-05): bellek bütçesi (R+) tam eşlik çalışması
 
 ## Faz 8 — Kapanış ve ileri sürüm
 
-- [ ] F8.1 Davranışı değiştirmeden ikili boyutu küçültme; kullanılmayan kod ve tanımların temizliği (KF-03).
+- [x] F8.1 Davranışı değiştirmeden ikili boyutu küçültme; kullanılmayan kod ve tanımların temizliği (`KF-03`, `68a47cf2`, birleştirme `35444015`): erişilemeyen `#[allow(dead_code)]` yapıları/sarmalayıcıları temizlendi, soğuk sıralama/tanı/kurtarma yolları (`#[cold]`, `sort_unstable_by`, `sqliters-cli` `opt-level = "s"`) daraltıldı; stripped release CLI ikilisi **`7,155.4 KiB → 6,766.9 KiB` (`-388.5 KiB` / `-%5.43`, `F7.1` `7,956.9 KiB` tabanına göre toplam `-1,190.0 KiB`, `2.85x` vs C)** küçüldü ve `speedbench` **`2.47x → 2.45x`** (`14/14` FNV-1a PASS, `0` hız gerilemesi) korundu.
 - [ ] F8.2 Platform matrisi: Windows ve macOS VFS (`implementation_plan.md` Faz 1.1 kuralları), 32 bit.
-- [ ] F8.3 `docs/ILERI_SURUM.md` işleri: İS-01, K10 modülleri, G/YS/SD entegrasyonları, P3 biçim türevleri, KF-01/KF-02, ileri stres sistemi.
+- [ ] F8.3 `docs/ILERI_SURUM.md` §G kapsamında onaylanan C dosya biçimi `%100` uyumlu `x-*` ve `K10` modülleri:
+  - **Dalga 6A tamamlandı (`311e0728`, `2dfe08d6`, `92b00556`, `88ba337f`, birleştirme `35444015`):** `K10-1` `ExtensionRegistry` + `ConnectionOpenOptions::safe_defaults()` ve 10 varsayılan kapalı İlk Dalga `x-*` özelliği (`x-safe-defaults`, `x-default-immediate`, `x-page-checksum`, `x-detailed-fk-errors`, `x-pk-not-null`, `x-strict-fk-ddl`, `x-integrity-check-fk`, `x-json-strict-keys`, `x-unicode`, `x-strict-generated-no-subtype`; `phase8_first_wave_x_features` **14/14 PASS**, canlı C `sqlite3` çift yönlü `.db` açılış/okuma/yazma uyumu, `check-profiles.sh` **4/4 `0` fark**).
+  - **Dalga 6B (sırada):** İkinci Dalga 5 paket (`x-rich-alter-table`, `x-resource-governor` + `x-reader-timeout` + `x-cdc` [`K10-2`/`K10-3`], `x-deferred-unique`, `x-default-strict` + `x-uuid`, `x-sql-qualify`).
 
 ---
 
