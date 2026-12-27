@@ -678,7 +678,11 @@ pub fn sqlite3_generate_row_index_delete(p: &mut Parse, tab: TableId, i_data_cur
             continue;
         }
         let mut i_part_idx_label = 0;
-        r1 = sqlite3_generate_index_key_full(p, ix, i_data_cur, 0, true, Some(&mut i_part_idx_label), prior, r1);
+        #[cfg(feature = "x-deferred-unique")]
+        let prefix_only = !p.x_defer_unique_active;
+        #[cfg(not(feature = "x-deferred-unique"))]
+        let prefix_only = true;
+        r1 = sqlite3_generate_index_key_full(p, ix, i_data_cur, 0, prefix_only, Some(&mut i_part_idx_label), prior, r1);
         if p.idx(ix).b_has_expr {
             if let Some(a) = a_reg_idx {
                 p3 = a[i];

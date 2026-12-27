@@ -39,6 +39,12 @@ pub(crate) struct RichAlterCmd {
     pub(crate) action: RichAlterAction,
 }
 
+fn tokenize_no_eof(sql: &str) -> Result<Vec<Token<'_>>> {
+    let mut toks = tokenize(sql)?;
+    toks.retain(|t| t.kind != TokenKind::Eof);
+    Ok(toks)
+}
+
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -87,7 +93,7 @@ pub(crate) fn try_parse_first_rich_alter(sql: &str) -> Result<Option<(RichAlterC
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let Ok(tokens) = tokenize(first_stmt) else {
+    let Ok(tokens) = tokenize_no_eof(first_stmt) else {
         return Ok(None);
     };
     // Strip trailing semicolons from token slice
@@ -292,7 +298,7 @@ pub(crate) fn try_parse_first_rich_alter(sql: &str) -> Result<Option<(RichAlterC
 
 /// Split a `CREATE TABLE ... (<items>) <tail>` DDL string into `(items, tail_options)`.
 fn parse_create_table_parts(ddl: &str) -> Result<(Vec<String>, String)> {
-    let toks = tokenize(ddl)?;
+    let toks = tokenize_no_eof(ddl)?;
     let lp_idx = toks
         .iter()
         .position(|t| t.kind == TokenKind::Lp)
@@ -332,7 +338,7 @@ fn parse_create_table_parts(ddl: &str) -> Result<(Vec<String>, String)> {
 }
 
 fn is_table_constraint_item(item: &str) -> bool {
-    let Ok(toks) = tokenize(item) else {
+    let Ok(toks) = tokenize_no_eof(item) else {
         return false;
     };
     let Some(first) = toks.first() else {
@@ -352,7 +358,7 @@ fn column_item_name(item: &str) -> Option<String> {
     if is_table_constraint_item(item) {
         return None;
     }
-    let toks = tokenize(item).ok()?;
+    let toks = tokenize_no_eof(item).ok()?;
     toks.first().map(|t| dequote(t.text))
 }
 
@@ -609,7 +615,7 @@ fn rewrite_create_table_ddl(
     action: &RichAlterAction,
 ) -> Result<(String, bool)> {
     let (mut items, tail) = parse_create_table_parts(orig_ddl)?;
-    let is_strict = tokenize(&tail)
+    let is_strict = tokenize_no_eof(&tail)
         .ok()
         .is_some_and(|ts| ts.iter().any(|t| t.text.eq_ignore_ascii_case("strict")));
 
@@ -623,14 +629,14 @@ fn rewrite_create_table_ddl(
     match action {
         RichAlterAction::SetNotNull { col } => {
             let idx = find_col_idx(&items, col)?;
-            let toks = tokenize(&items[idx])?;
+            let toks = tokenize_no_eof(&items[idx])?;
             if find_col_constraint_kind(&toks, TokenKind::Not).is_none() {
                 items[idx].push_str(" NOT NULL");
             }
         }
         RichAlterAction::DropNotNull { col } => {
             let idx = find_col_idx(&items, col)?;
-            let toks = tokenize(&items[idx])?;
+            let toks = tokenize_no_eof(&items[idx])?;
             if let Some((s, e)) = find_col_constraint_kind(&toks, TokenKind::Not) {
                 let start = toks[s].offset;
                 let end = toks[e - 1].offset + toks[e - 1].text.len();
@@ -639,7 +645,7 @@ fn rewrite_create_table_ddl(
         }
         RichAlterAction::SetDefault { col, expr_sql } => {
             let idx = find_col_idx(&items, col)?;
-            let toks = tokenize(&items[idx])?;
+            let toks = tokenize_no_eof(&items[idx])?;
             let formatted_default = format!("DEFAULT {expr_sql}");
             if let Some((s, e)) = find_col_constraint_kind(&toks, TokenKind::Default) {
                 let start = toks[s].offset;
@@ -652,7 +658,7 @@ fn rewrite_create_table_ddl(
         }
         RichAlterAction::DropDefault { col } => {
             let idx = find_col_idx(&items, col)?;
-            let toks = tokenize(&items[idx])?;
+            let toks = tokenize_no_eof(&items[idx])?;
             if let Some((s, e)) = find_col_constraint_kind(&toks, TokenKind::Default) {
                 let start = toks[s].offset;
                 let end = toks[e - 1].offset + toks[e - 1].text.len();
@@ -661,7 +667,7 @@ fn rewrite_create_table_ddl(
         }
         RichAlterAction::SetType { col, new_type } => {
             let idx = find_col_idx(&items, col)?;
-            let toks = tokenize(&items[idx])?;
+            let toks = tokenize_no_eof(&items[idx])?;
             let (ts, te) = col_type_token_span(&toks);
             if ts < te {
                 let start = toks[ts].offset;
@@ -680,7 +686,7 @@ fn rewrite_create_table_ddl(
             let mut removed = false;
             // First look for a table-level `CONSTRAINT <name> ...`
             if let Some(pos) = items.iter().position(|it| {
-                tokenize(it).ok().is_some_and(|toks| {
+                tokenize_no_eof(it).ok().is_some_and(|toks| {
                     toks.len() >= 2
                         && toks[0].kind == TokenKind::Constraint
                         && dequote(toks[1].text).eq_ignore_ascii_case(name)
@@ -694,7 +700,7 @@ fn rewrite_create_table_ddl(
                     if is_table_constraint_item(item) {
                         continue;
                     }
-                    let toks = tokenize(item)?;
+                    let toks = tokenize_no_eof(item)?;
                     if let Some((s, e)) = find_named_col_constraint(&toks, name) {
                         let start = toks[s].offset;
                         let end = toks[e - 1].offset + toks[e - 1].text.len();

@@ -17,6 +17,12 @@ use sqliters_types::{ErrorCode, Result, SqliteError};
 
 use crate::db_set::DatabaseSet;
 
+fn tokenize_no_eof(sql: &str) -> Result<Vec<Token<'_>>> {
+    let mut toks = tokenize(sql)?;
+    toks.retain(|t| t.kind != TokenKind::Eof);
+    Ok(toks)
+}
+
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -518,7 +524,7 @@ fn split_top_level_commas(s: &str) -> Result<Vec<String>> {
 
 /// Splits a SELECT item into `(expr_sql, output_column_name, Option<explicit_alias>)`.
 fn split_select_item_alias(item: &str) -> Result<(String, String, Option<String>)> {
-    let toks = tokenize(item)?;
+    let toks = tokenize_no_eof(item)?;
     if toks.is_empty() {
         return Ok((item.to_owned(), item.to_owned(), None));
     }

@@ -319,13 +319,7 @@ fn handle_x_pragma(p: &mut Parse, i_db: i32, name: &str, right: Option<&str>) ->
         } else {
             p.v.set_num_cols(1);
             p.v.set_col_name(0, COLNAME_NAME, Some(col_name));
-            p.v.add_op4(
-                OP_Int64,
-                0,
-                1,
-                0,
-                P4::Mem(Box::new(sqliters_types::Value::Integer(cur as i64))),
-            );
+            p.v.add_op3(OP_Int64, cur as i32, 1, (cur >> 32) as i32);
             p.v.add_op2(OP_ResultRow, 1, 1);
         }
         return true;
@@ -340,15 +334,8 @@ fn handle_x_pragma(p: &mut Parse, i_db: i32, name: &str, right: Option<&str>) ->
         } else {
             p.v.set_num_cols(1);
             p.v.set_col_name(0, COLNAME_NAME, Some("x_reader_timeout_ms"));
-            p.v.add_op4(
-                OP_Int64,
-                0,
-                1,
-                0,
-                P4::Mem(Box::new(sqliters_types::Value::Integer(
-                    p.db.x_reader_timeout_ms as i64,
-                ))),
-            );
+            let ms = p.db.x_reader_timeout_ms;
+            p.v.add_op3(OP_Int64, ms as i32, 1, (ms >> 32) as i32);
             p.v.add_op2(OP_ResultRow, 1, 1);
         }
         return true;
