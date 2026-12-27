@@ -199,6 +199,38 @@ pub(crate) fn execute_internal_vtab_sql_impl(
         }
     };
     let res = (|| {
+        // Fast path: a kept single-statement module program matching the active connection key
+        // (including `SQLITE_PREPARE_NO_VTAB` when `ordinary_only` is set) runs directly without
+        // re-tokenizing or re-preparing.
+        {
+            let prev_last_changes = ctx.inner.runtime.last_changes;
+            let prev_total_changes = ctx.inner.runtime.total_changes;
+            let prev_last_rowid = ctx.inner.runtime.last_insert_rowid;
+            let mut mode = crate::vdbe_host::ModuleExecMode::Discard;
+            if let Some(kept) = crate::vdbe_host::run_kept_module_statement_mode(
+                ctx,
+                sql,
+                params,
+                &mut mode,
+            ) {
+                ctx.inner.runtime.total_changes = prev_total_changes;
+                if counted {
+                    return match kept {
+                        Ok(n) => {
+                            note_nested_statement_changes(ctx, n);
+                            Ok(n as usize)
+                        }
+                        Err(e) => {
+                            ctx.inner.runtime.last_changes = 0;
+                            Err(e)
+                        }
+                    };
+                }
+                ctx.inner.runtime.last_changes = prev_last_changes;
+                ctx.inner.runtime.last_insert_rowid = prev_last_rowid;
+                return kept.map(|n| n as usize);
+            }
+        }
         let (first_sql, first_tail) = split_first_statement(sql);
         if is_empty_or_comment(first_sql) && is_empty_or_comment(first_tail) {
             return Ok(0);
@@ -213,13 +245,14 @@ pub(crate) fn execute_internal_vtab_sql_impl(
             let prev_last_rowid = ctx.inner.runtime.last_insert_rowid;
             ctx.inner.runtime.last_changes = 0;
             // (a query or a row change of the module: C's program on the machine)
+            let mut mode = crate::vdbe_host::ModuleExecMode::Discard;
             let machine = if is_module_kind_runnable(&kind) {
-                crate::vdbe_host::run_module_statement(ctx, sql, params)
+                crate::vdbe_host::run_module_statement_mode(ctx, sql, params, &mut mode)
             } else {
                 None
             };
             let run_res = match machine {
-                Some(r) => r.map(|(_, n)| {
+                Some(r) => r.map(|n| {
                     ctx.inner.runtime.last_changes = n;
                     QueryOutput::default()
                 }),
@@ -280,6 +313,117 @@ pub(crate) fn execute_internal_vtab_sql_impl(
                 total_changes += sub_changes;
             }
             Ok(total_changes)
+        }
+    })();
+    ctx.prepared_functions = prepared_functions;
+    ctx.inner.db_set.vtab_registry_mut().internal_sql_depth = ctx
+        .inner
+        .db_set
+        .vtab_registry()
+        .internal_sql_depth
+        .saturating_sub(1);
+    res
+}
+
+/// Zero-allocation fast path for `VTabHostContext::query_sql_first_int_flags`.
+pub fn query_internal_vtab_sql_first_int(
+    ctx: &mut ExecContext<'_>,
+    sql: &str,
+    params: &[Value],
+) -> Result<Option<i64>> {
+    ctx.inner.db_set.vtab_registry_mut().internal_sql_depth += 1;
+    let prepared_functions = ctx.prepared_functions.take();
+    let res = (|| {
+        let prev = (
+            ctx.inner.runtime.last_changes,
+            ctx.inner.runtime.total_changes,
+            ctx.inner.runtime.last_insert_rowid,
+        );
+        let mut mode = crate::vdbe_host::ModuleExecMode::FirstInt(None);
+        if let Some(kept) = crate::vdbe_host::run_kept_module_statement_mode(ctx, sql, params, &mut mode) {
+            ctx.inner.runtime.last_changes = prev.0;
+            ctx.inner.runtime.total_changes = prev.1;
+            ctx.inner.runtime.last_insert_rowid = prev.2;
+            kept?;
+            let crate::vdbe_host::ModuleExecMode::FirstInt(v) = mode else { unreachable!() };
+            return Ok(v);
+        }
+        let (first_sql, _) = split_first_statement(sql);
+        let Some(kind) = classify_module_sql(first_sql)? else {
+            return Ok(None);
+        };
+        if !is_module_kind_runnable(&kind) {
+            return Err(module_kind_not_run(&kind));
+        }
+        let mut mode = crate::vdbe_host::ModuleExecMode::FirstInt(None);
+        let machine = crate::vdbe_host::run_module_statement_mode(ctx, sql, params, &mut mode);
+        ctx.inner.runtime.last_changes = prev.0;
+        ctx.inner.runtime.total_changes = prev.1;
+        ctx.inner.runtime.last_insert_rowid = prev.2;
+        match machine {
+            Some(r) => {
+                r?;
+                let crate::vdbe_host::ModuleExecMode::FirstInt(v) = mode else { unreachable!() };
+                Ok(v)
+            }
+            None => Err(module_kind_not_run(&kind)),
+        }
+    })();
+    ctx.prepared_functions = prepared_functions;
+    ctx.inner.db_set.vtab_registry_mut().internal_sql_depth = ctx
+        .inner
+        .db_set
+        .vtab_registry()
+        .internal_sql_depth
+        .saturating_sub(1);
+    res
+}
+
+/// Zero-allocation fast path for `VTabHostContext::query_sql_first_blob_flags`.
+pub fn query_internal_vtab_sql_first_blob(
+    ctx: &mut ExecContext<'_>,
+    sql: &str,
+    params: &[Value],
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    ctx.inner.db_set.vtab_registry_mut().internal_sql_depth += 1;
+    let prepared_functions = ctx.prepared_functions.take();
+    let res = (|| {
+        let prev = (
+            ctx.inner.runtime.last_changes,
+            ctx.inner.runtime.total_changes,
+            ctx.inner.runtime.last_insert_rowid,
+        );
+        let mut mode = crate::vdbe_host::ModuleExecMode::FirstBlob(out, false);
+        if let Some(kept) = crate::vdbe_host::run_kept_module_statement_mode(ctx, sql, params, &mut mode) {
+            ctx.inner.runtime.last_changes = prev.0;
+            ctx.inner.runtime.total_changes = prev.1;
+            ctx.inner.runtime.last_insert_rowid = prev.2;
+            kept?;
+            let crate::vdbe_host::ModuleExecMode::FirstBlob(_, found) = mode else { unreachable!() };
+            return Ok(found);
+        }
+        let crate::vdbe_host::ModuleExecMode::FirstBlob(out, _) = mode else { unreachable!() };
+        let (first_sql, _) = split_first_statement(sql);
+        let Some(kind) = classify_module_sql(first_sql)? else {
+            out.clear();
+            return Ok(false);
+        };
+        if !is_module_kind_runnable(&kind) {
+            return Err(module_kind_not_run(&kind));
+        }
+        let mut mode = crate::vdbe_host::ModuleExecMode::FirstBlob(out, false);
+        let machine = crate::vdbe_host::run_module_statement_mode(ctx, sql, params, &mut mode);
+        ctx.inner.runtime.last_changes = prev.0;
+        ctx.inner.runtime.total_changes = prev.1;
+        ctx.inner.runtime.last_insert_rowid = prev.2;
+        match machine {
+            Some(r) => {
+                r?;
+                let crate::vdbe_host::ModuleExecMode::FirstBlob(_, found) = mode else { unreachable!() };
+                Ok(found)
+            }
+            None => Err(module_kind_not_run(&kind)),
         }
     })();
     ctx.prepared_functions = prepared_functions;

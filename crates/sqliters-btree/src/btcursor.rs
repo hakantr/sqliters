@@ -286,10 +286,11 @@ fn fault(code: i32) -> SqliteError {
 }
 
 /// A slot of the cursor list of a b-tree (`BtShared.pCursor`) for a cursor of a suspended
-/// statement.
+/// statement. `cur` is `Option<Box<BtCursor>>` so `bc_with_parked` / `bc_save_parked` /
+/// `bc_trip_parked` can temporarily take it out without allocating a dummy `Box<BtCursor>`.
 #[derive(Debug)]
 pub(crate) struct BcSlot {
-    cur: Box<BtCursor>,
+    cur: Option<Box<BtCursor>>,
     in_use: bool,
     generation: u32,
 }
@@ -458,12 +459,18 @@ impl BtShared {
         let slot = match self.bcs.iter().position(|s| !s.in_use) {
             Some(i) => i,
             None => {
-                self.bcs.push(BcSlot { cur: Box::new(BtCursor::detached()), in_use: false, generation: 0 });
+                self.bcs.push(BcSlot { cur: None, in_use: false, generation: 0 });
                 self.bcs.len() - 1
             }
         };
         let s = &mut self.bcs[slot];
-        std::mem::swap(&mut s.cur, cur);
+        if let Some(existing) = s.cur.as_mut() {
+            std::mem::swap(existing, cur);
+        } else {
+            let detached = Box::new(BtCursor::detached());
+            let parked = std::mem::replace(cur, detached);
+            s.cur = Some(parked);
+        }
         s.in_use = true;
         s.generation = s.generation.wrapping_add(1);
         BcParked { slot: slot as u32, generation: s.generation }
@@ -474,7 +481,9 @@ impl BtShared {
     pub fn bc_unpark(&mut self, id: BcParked, cur: &mut Box<BtCursor>) -> bool {
         match self.bcs.get_mut(id.slot as usize) {
             Some(s) if s.in_use && s.generation == id.generation => {
-                std::mem::swap(&mut s.cur, cur);
+                if let Some(existing) = s.cur.as_mut() {
+                    std::mem::swap(existing, cur);
+                }
                 s.in_use = false;
                 true
             }
@@ -491,12 +500,14 @@ impl BtShared {
     /// write paths of this layer before a b-tree is modified.
     pub(crate) fn bc_save_parked(&mut self, root: Option<Pgno>) -> Result<()> {
         for i in 0..self.bcs.len() {
-            if !self.bcs[i].in_use || root.is_some_and(|r| r != self.bcs[i].cur.pgno_root) {
+            if !self.bcs[i].in_use
+                || root.is_some_and(|r| self.bcs[i].cur.as_ref().is_none_or(|c| r != c.pgno_root))
+            {
                 continue;
             }
-            let mut c = std::mem::replace(&mut self.bcs[i].cur, Box::new(BtCursor::detached()));
+            let Some(mut c) = self.bcs[i].cur.take() else { continue };
             let r = self.bc_save_for_write(&mut c);
-            self.bcs[i].cur = c;
+            self.bcs[i].cur = Some(c);
             r?;
         }
         Ok(())
@@ -512,7 +523,7 @@ impl BtShared {
             if !self.bcs[i].in_use {
                 continue;
             }
-            let mut c = std::mem::replace(&mut self.bcs[i].cur, Box::new(BtCursor::detached()));
+            let Some(mut c) = self.bcs[i].cur.take() else { continue };
             let mut fault_code = err_code;
             let mut faulted = !write_only || (c.cur_flags & BTCF_WRITE_FLAG) != 0;
             if !faulted
@@ -528,7 +539,7 @@ impl BtShared {
                 c.skip_next = fault_code;
             }
             self.bc_release_all_cursor_pages(&mut c);
-            self.bcs[i].cur = c;
+            self.bcs[i].cur = Some(c);
         }
     }
 
@@ -541,8 +552,11 @@ impl BtShared {
     /// root-page relocation).
     pub(crate) fn bc_remap_parked_roots(&mut self, old_root: Pgno, new_root: Pgno) {
         for slot in &mut self.bcs {
-            if slot.in_use && slot.cur.pgno_root == old_root {
-                slot.cur.pgno_root = new_root;
+            if slot.in_use
+                && let Some(c) = slot.cur.as_mut()
+                && c.pgno_root == old_root
+            {
+                c.pgno_root = new_root;
             }
         }
     }
@@ -1137,27 +1151,56 @@ impl BtShared {
     }
 
     /// Runs `f` with the cursor parked as `id` (see [`Self::bc_park`]) taken out of the cursor
-    /// list, and parks it again: the blob handle's cursor (vdbeblob.c keeps it open in the
-    /// handle's statement). `None`: the cursor is gone (the b-tree was replaced).
+    /// list in place without heap allocation, and returns it to the same slot: the blob handle's
+    /// cursor (vdbeblob.c keeps it open in the handle's statement). `None`: the cursor is gone.
     pub fn bc_with_parked<R>(
         &mut self,
         id: &mut BcParked,
         f: impl FnOnce(&mut BtShared, &mut BtCursor) -> R,
     ) -> Option<R> {
-        let mut cur = Box::new(BtCursor::detached());
-        if !self.bc_unpark(*id, &mut cur) {
-            return None;
-        }
+        let slot = id.slot as usize;
+        let mut cur = {
+            let s = self.bcs.get_mut(slot)?;
+            if !s.in_use || s.generation != id.generation {
+                return None;
+            }
+            s.in_use = false;
+            s.cur.take()?
+        };
         let r = f(self, &mut cur);
-        *id = self.bc_park(&mut cur);
+        if let Some(s) = self.bcs.get_mut(slot)
+            && !s.in_use
+            && s.cur.is_none()
+        {
+            s.cur = Some(cur);
+            s.in_use = true;
+            s.generation = s.generation.wrapping_add(1);
+            id.generation = s.generation;
+        } else {
+            *id = self.bc_park(&mut cur);
+        }
         Some(r)
     }
 
-    /// Closes a cursor parked as `id`.
+    /// Closes a cursor parked as `id` without allocating a temporary `Box<BtCursor>`.
     pub fn bc_close_parked(&mut self, id: BcParked) {
-        let mut cur = Box::new(BtCursor::detached());
-        if self.bc_unpark(id, &mut cur) {
+        let slot = id.slot as usize;
+        let cur = self.bcs.get_mut(slot).and_then(|s| {
+            if s.in_use && s.generation == id.generation {
+                s.in_use = false;
+                s.cur.take()
+            } else {
+                None
+            }
+        });
+        if let Some(mut cur) = cur {
             self.bc_close_cursor(&mut cur);
+            if let Some(s) = self.bcs.get_mut(slot)
+                && !s.in_use
+                && s.cur.is_none()
+            {
+                s.cur = Some(cur);
+            }
         }
     }
 

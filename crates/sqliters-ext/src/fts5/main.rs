@@ -152,6 +152,12 @@ pub(super) struct CsrCore {
     expr_rowid: i64,
     /// The readers of `fts5CacheInstArray` (kept for their allocation).
     inst_readers: Vec<PoslistReader>,
+    /// Cached `%_docsize` lookup SQL and the schema generation at which `STG_STMT_LOOKUP_DOCSIZE`
+    /// was verified, avoiding per-row mutex locks and `String::clone` in `bm25()`.
+    sql_lookup_docsize: String,
+    docsize_stmt_gen: Option<u64>,
+    /// Recycled byte buffer for `storage_docsize`.
+    docsize_buf: Vec<u8>,
 }
 
 fn csr_err(rc: i32) -> SqliteError {
@@ -265,6 +271,9 @@ impl CsrCore {
             arg_subtypes: Vec::new(),
             expr_rowid: 0,
             inst_readers: Vec::new(),
+            sql_lookup_docsize: String::new(),
+            docsize_stmt_gen: None,
+            docsize_buf: Vec::new(),
         }
     }
 
@@ -1436,6 +1445,17 @@ impl CsrCore {
         Ok(self.n_inst_count)
     }
 
+    /// Direct read-only view of the cached `(phrase, col, offset)` triples for built-in
+    /// auxiliary functions (`bm25()`).
+    #[inline]
+    pub(super) fn api_inst_slice(&mut self, ctx: &mut dyn VTabHostContext) -> Result<&[i32]> {
+        if self.flag_test(FTS5CSR_REQUIRE_INST) {
+            self.cache_inst_array(ctx)?;
+        }
+        let n = (self.n_inst_count.max(0) as usize) * 3;
+        Ok(&self.a_inst[..n.min(self.a_inst.len())])
+    }
+
     /// `fts5ApiInst`: (phrase, column, offset).
     pub(super) fn api_inst(
         &mut self,
@@ -1456,23 +1476,36 @@ impl CsrCore {
     fn storage_docsize(&mut self, ctx: &mut dyn VTabHostContext, i_rowid: i64) -> Result<()> {
         let n_col = self.cfg.columns.len();
         sqliters_types::dtrace!("TR|f5q|docsize|rowid={}", i_rowid);
-        let sql = {
-            let mut guard = self.lock_state();
-            let st = &mut *guard;
-            st.stmts.prepare(STG_STMT_LOOKUP_DOCSIZE, ctx, &st.sql_lookup_docsize)?;
-            st.sql_lookup_docsize.clone()
-        };
+        let schema_gen = ctx.schema_generation();
+        if self.docsize_stmt_gen != Some(schema_gen) || self.sql_lookup_docsize.is_empty() {
+            let updated_sql = {
+                let mut guard = self.lock_state();
+                let st = &mut *guard;
+                st.stmts.prepare(STG_STMT_LOOKUP_DOCSIZE, ctx, &st.sql_lookup_docsize)?;
+                if self.sql_lookup_docsize != st.sql_lookup_docsize {
+                    Some(st.sql_lookup_docsize.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = updated_sql {
+                self.sql_lookup_docsize = s;
+            }
+            self.docsize_stmt_gen = Some(schema_gen);
+        }
         // sqlite3_bind_int64(pLookup, 1, iRowid); sqlite3_step(pLookup) (the step of
         // FTS5_STMT_LOOKUP_DOCSIZE: its result code only)
-        let row = ctx
-            .query_sql_first_row_flags(&sql, &[Value::Integer(i_rowid)], 0)
-            .map_err(rc_only)?;
-        let buf: Vec<u8> = match row.as_ref().and_then(|r| r.first()) {
-            Some(Value::Blob(b) | Value::RawText(b)) => b.clone(),
-            Some(Value::Text(t)) => t.as_bytes().to_vec(),
-            _ => Vec::new(),
+        let mut buf = std::mem::take(&mut self.docsize_buf);
+        let found_res = ctx
+            .query_sql_first_blob_flags(&self.sql_lookup_docsize, &[Value::Integer(i_rowid)], 0, &mut buf)
+            .map_err(rc_only);
+        let found = match found_res {
+            Ok(f) => f,
+            Err(e) => {
+                self.docsize_buf = buf;
+                return Err(e);
+            }
         };
-        let found = row.is_some();
         let mut b_corrupt = true;
         if found {
             let blob: &[u8] = &buf;
@@ -1492,6 +1525,7 @@ impl CsrCore {
                 b_corrupt = false;
             }
         }
+        self.docsize_buf = buf;
         if b_corrupt {
             return Err(corrupt_err());
         }

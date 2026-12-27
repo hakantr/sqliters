@@ -277,18 +277,26 @@ struct RegisteredModule {
     automatic_pragma: bool,
 }
 
+/// A module's kept statement (`sqlite3_stmt` held by rtree, fts5, …) together with its
+/// reusable VDBE machine and precomputed metadata so repeated executions avoid re-hashing,
+/// `String` allocation, `Arc::clone`, and opcode scanning.
+pub(crate) struct KeptModuleStmt {
+    pub(crate) key: u64,
+    pub(crate) program: Arc<sqliters_vdbe::vdbeaux::Program>,
+    pub(crate) vm: Option<sqliters_vdbe::vdbe::Vdbe>,
+    pub(crate) touches_temp: bool,
+    pub(crate) write_dbs: Vec<DatabaseId>,
+}
+
 /// Per-connection registry of virtual table modules and connected virtual table instances.
 pub struct VTabRegistry {
     modules: BTreeMap<String, RegisteredModule>,
     module_order: sqliters_codegen::trigger::CHash<()>,
     connected: HashMap<String, Vec<ConnectedVTabEntry>>,
-    /// The programs of the modules' own statements (C: the statements a module prepares once
-    /// and keeps, e.g. fts5's and rtree's), with the key of the connection state they were
-    /// coded in ([`crate::cgen::nested_prepare_key`]).
-    module_programs: HashMap<String, (u64, Arc<sqliters_vdbe::vdbeaux::Program>)>,
-    /// The machine of each kept program, reset and reused by the next call (C: the kept
-    /// statement's `Vdbe`, `sqlite3_reset()` then `sqlite3_step()`).
-    module_vms: HashMap<String, sqliters_vdbe::vdbe::Vdbe>,
+    /// The kept statements of the modules' own SQL (C: statements a module prepares once and
+    /// keeps, e.g. fts5's and rtree's), keyed by SQL string with their connection-state key
+    /// ([`crate::cgen::nested_prepare_key`]) and reusable `Vdbe`.
+    module_stmts: HashMap<String, KeptModuleStmt>,
     /// The machines of the blob handles modules closed, halted by the next call that has the
     /// connection ([`crate::module_blob`]).
     blob_garbage: crate::module_blob::BlobGarbage,
@@ -338,39 +346,98 @@ impl std::fmt::Debug for VTabRegistry {
 }
 
 impl VTabRegistry {
-    /// The kept program of module statement `sql` coded in the connection state `key`.
-    pub(crate) fn module_program(&self, sql: &str, key: u64) -> Option<Arc<sqliters_vdbe::vdbeaux::Program>> {
-        self.module_programs.get(sql).filter(|(k, _)| *k == key).map(|(_, p)| Arc::clone(p))
-    }
-
-    /// Forgets the kept program of module statement `sql`.
-    pub(crate) fn forget_module_program(&mut self, sql: &str) {
-        self.module_programs.remove(sql);
-        self.module_vms.remove(sql);
-    }
-
-    /// Keeps the program of module statement `sql`.
-    pub(crate) fn keep_module_program(&mut self, sql: &str, key: u64, program: Arc<sqliters_vdbe::vdbeaux::Program>) {
-        if self.module_programs.len() >= 256 && !self.module_programs.contains_key(sql) {
-            self.module_programs.clear();
-            self.module_vms.clear();
+    /// Looks up a kept module statement matching `key`, taking its reusable `Vdbe` (or
+    /// constructing a fresh one if currently checked out) together with precomputed metadata.
+    pub(crate) fn take_kept_module_stmt(
+        &mut self,
+        sql: &str,
+        key: u64,
+    ) -> Option<(sqliters_vdbe::vdbe::Vdbe, bool, bool, Vec<DatabaseId>)> {
+        let entry = self.module_stmts.get_mut(sql)?;
+        if entry.key != key {
+            return None;
         }
-        self.module_vms.remove(sql);
-        self.module_programs.insert(sql.to_owned(), (key, program));
+        let vm = match entry.vm.take() {
+            Some(vm) => vm,
+            None => sqliters_vdbe::vdbe::Vdbe::new(Arc::clone(&entry.program)),
+        };
+        let uses_stmt_journal = entry.program.uses_stmt_journal;
+        let touches_temp = entry.touches_temp;
+        let write_dbs = if uses_stmt_journal {
+            entry.write_dbs.clone()
+        } else {
+            Vec::new()
+        };
+        Some((vm, touches_temp, uses_stmt_journal, write_dbs))
     }
 
-    /// The kept machine of module statement `sql` (taken; [`Self::put_module_vm`] returns it).
+    /// Forgets the kept statement of module SQL `sql`.
+    pub(crate) fn forget_module_program(&mut self, sql: &str) {
+        self.module_stmts.remove(sql);
+    }
+
+    /// Keeps the compiled program of module SQL `sql`, precomputing temp/write-db metadata.
+    pub(crate) fn keep_module_program(
+        &mut self,
+        sql: &str,
+        key: u64,
+        program: Arc<sqliters_vdbe::vdbeaux::Program>,
+    ) -> (bool, bool, Vec<DatabaseId>) {
+        if self.module_stmts.len() >= 256 && !self.module_stmts.contains_key(sql) {
+            self.module_stmts.clear();
+        }
+        let touches_temp = program.a_op.iter().any(|op| {
+            op.opcode == sqliters_vdbe::opcodes::OP_Transaction && op.p1 == 1
+        });
+        let write_dbs = if program.uses_stmt_journal {
+            let mut dbs: Vec<DatabaseId> = program
+                .a_op
+                .iter()
+                .filter(|op| op.opcode == sqliters_vdbe::opcodes::OP_Transaction && op.p2 != 0)
+                .map(|op| DatabaseId(op.p1 as usize))
+                .collect();
+            dbs.dedup();
+            dbs
+        } else {
+            Vec::new()
+        };
+        let uses_stmt_journal = program.uses_stmt_journal;
+        let ret_write_dbs = write_dbs.clone();
+        if let Some(entry) = self.module_stmts.get_mut(sql) {
+            entry.key = key;
+            entry.program = program;
+            entry.vm = None;
+            entry.touches_temp = touches_temp;
+            entry.write_dbs = write_dbs;
+        } else {
+            self.module_stmts.insert(
+                sql.to_owned(),
+                KeptModuleStmt {
+                    key,
+                    program,
+                    vm: None,
+                    touches_temp,
+                    write_dbs,
+                },
+            );
+        }
+        (touches_temp, uses_stmt_journal, ret_write_dbs)
+    }
+
+    /// Fast lock-free check for whether any closed blob handles await halting.
+    #[inline(always)]
+    pub(crate) fn has_blob_garbage(&self) -> bool {
+        self.blob_garbage.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The kept machine of module statement `sql` (returned without allocating a `String`).
     pub(crate) fn blob_garbage(&self) -> crate::module_blob::BlobGarbage {
         Arc::clone(&self.blob_garbage)
     }
 
-    pub(crate) fn take_module_vm(&mut self, sql: &str) -> Option<sqliters_vdbe::vdbe::Vdbe> {
-        self.module_vms.remove(sql)
-    }
-
     pub(crate) fn put_module_vm(&mut self, sql: &str, vm: sqliters_vdbe::vdbe::Vdbe) {
-        if self.module_programs.contains_key(sql) {
-            self.module_vms.insert(sql.to_owned(), vm);
+        if let Some(entry) = self.module_stmts.get_mut(sql) {
+            entry.vm = Some(vm);
         }
     }
 }
@@ -390,9 +457,8 @@ impl VTabRegistry {
             modules: BTreeMap::new(),
             module_order: Default::default(),
             connected: HashMap::new(),
-            module_programs: HashMap::new(),
-            module_vms: HashMap::new(),
-            blob_garbage: Arc::new(std::sync::Mutex::new(Vec::new())),
+            module_stmts: HashMap::new(),
+            blob_garbage: crate::module_blob::new_blob_garbage(),
             fts5_aux: Arc::clone(&fts5_aux),
             fts3_tokenizers: Arc::clone(&fts3_tokenizers),
             tx_names_scratch: Vec::new(),
@@ -1829,6 +1895,34 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
     fn query_sql_first_row_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<Option<Vec<Value>>> {
         let _first = crate::vdbe_host::ModuleFirstRowScope::enter();
         Ok(self.query_sql_flags(sql, params, prepare_flags)?.into_iter().next())
+    }
+
+    fn query_sql_first_int_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<Option<i64>> {
+        let _flags = crate::cgen::ModulePrepFlagsScope::enter(prepare_flags);
+        let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
+        let result = crate::vtab_sql::query_internal_vtab_sql_first_int(self.ctx, sql, params);
+        if matches!(&result, Ok(Some(_))) {
+            crate::vdbe_host::nested_trace_row(self.ctx, &trace, sql)?;
+        }
+        crate::vdbe_host::nested_trace_end(self.ctx, trace, sql)?;
+        self.nested(result)
+    }
+
+    fn query_sql_first_blob_flags(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        prepare_flags: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let _flags = crate::cgen::ModulePrepFlagsScope::enter(prepare_flags);
+        let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
+        let result = crate::vtab_sql::query_internal_vtab_sql_first_blob(self.ctx, sql, params, out);
+        if matches!(&result, Ok(true)) {
+            crate::vdbe_host::nested_trace_row(self.ctx, &trace, sql)?;
+        }
+        crate::vdbe_host::nested_trace_end(self.ctx, trace, sql)?;
+        self.nested(result)
     }
 
     fn query_sql(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
