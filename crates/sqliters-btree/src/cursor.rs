@@ -481,11 +481,15 @@ impl BtShared {
     }
 
     /// Saves all registered cursors and parked `BtCursor`s before a B-tree mutation.
+    #[inline]
     pub fn save_cursors_for_mutation(
         &mut self,
         root_filter: Option<Pgno>,
         exclude_cursor: Option<CursorId>,
     ) -> Result<usize> {
+        if self.cursor_slots.is_empty() && self.bcs.is_empty() {
+            return Ok(0);
+        }
         let n = self.save_all_cursors(root_filter, exclude_cursor)?;
         self.bc_save_parked(root_filter)?;
         Ok(n)

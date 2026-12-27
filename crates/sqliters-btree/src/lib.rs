@@ -169,6 +169,63 @@ pub type AutoVacuumPagesCallback = Arc<dyn Fn(&str, u32, u32, u32) -> u32 + Send
 /// `BtShared` (btreeInt.h:452): the pager, the page cache and everything that belongs to the
 /// database file rather than to one connection. Every [`Btree`] handle reaches it; a private
 /// (not sharable) handle owns it. SQLite B-Tree storage manager over a [`Pager`].
+/// Dense O(1) bitset for initialized b-tree page numbers (`MemPage.isInit`), with a sparse
+/// `HashSet` fallback for page numbers >= 1,048,576 so hot page lookups never hash.
+#[derive(Debug, Default)]
+pub(crate) struct InitPageSet {
+    bits: Vec<u64>,
+    sparse: std::collections::HashSet<Pgno>,
+}
+
+impl InitPageSet {
+    const MAX_DENSE: Pgno = 1_048_576;
+
+    #[inline(always)]
+    pub(crate) fn contains(&self, pgno: Pgno) -> bool {
+        if pgno < Self::MAX_DENSE {
+            let word = (pgno >> 6) as usize;
+            self.bits
+                .get(word)
+                .is_some_and(|&w| (w & (1u64 << (pgno & 63))) != 0)
+        } else {
+            self.sparse.contains(&pgno)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn insert(&mut self, pgno: Pgno) {
+        if pgno < Self::MAX_DENSE {
+            let word = (pgno >> 6) as usize;
+            if word >= self.bits.len() {
+                self.bits.resize(word + 1, 0);
+            }
+            self.bits[word] |= 1u64 << (pgno & 63);
+        } else {
+            self.sparse.insert(pgno);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn remove(&mut self, pgno: Pgno) {
+        if pgno < Self::MAX_DENSE {
+            let word = (pgno >> 6) as usize;
+            if let Some(w) = self.bits.get_mut(word) {
+                *w &= !(1u64 << (pgno & 63));
+            }
+        } else {
+            self.sparse.remove(&pgno);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.bits.clear();
+        if !self.sparse.is_empty() {
+            self.sparse.clear();
+        }
+    }
+}
+
 pub struct BtShared {
     pager: Pager,
     auto_vacuum_pages: Option<(String, AutoVacuumPagesCallback)>,
@@ -202,7 +259,7 @@ pub struct BtShared {
     /// cache): an insert may take `nCell` past `MX_CELL` and C does not look again until the
     /// page is initialised afresh. Valid for the pager cache epoch `init_epoch`; emptied by a
     /// rollback (`pageReinit`).
-    init_pages: std::collections::HashSet<Pgno>,
+    init_pages: InitPageSet,
     init_epoch: u32,
     bal_space1: Vec<u8>,
     bal_ap: Vec<u32>,
@@ -1312,7 +1369,7 @@ impl BtShared {
             bal_pool: Vec::new(),
             bal_tmp: Vec::new(),
             bal_tmp_guard: sqliters_types::membudget::MemGuard::none(),
-            init_pages: std::collections::HashSet::new(),
+            init_pages: InitPageSet::default(),
             init_epoch: 0,
             bal_space1: Vec::new(),
             bal_ap: Vec::new(),
@@ -2434,7 +2491,7 @@ impl BtShared {
         let mut pin_trunk: Pgno = 0;
         let res = self.free_page2_body(pgno, &mut have_page, &mut pin_trunk);
         // freePage2 (btree.c:7029): pPage->isInit = 0
-        self.init_pages.remove(&pgno);
+        self.init_pages.remove(pgno);
         self.pager.set_page_n_free(pgno, -1);
         // freepage_out: releasePage(pPage); releasePage(pTrunk);
         if have_page {
