@@ -360,10 +360,14 @@ impl Mem {
         self.enc = 1;
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn set_flags(&mut self, flags: u16) {
-        self.pointer = None;
-        self.owned_text = None;
+        if self.pointer.is_some() {
+            self.pointer = None;
+        }
+        if self.owned_text.is_some() {
+            self.owned_text = None;
+        }
         self.flags = flags;
     }
 

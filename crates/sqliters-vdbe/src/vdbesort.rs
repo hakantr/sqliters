@@ -436,13 +436,25 @@ struct SorterComparator {
 }
 
 impl SorterComparator {
+    #[inline]
     fn unpack(&self, record: &[u8]) -> Vec<Mem> {
         sqlite3_vdbe_record_unpack(&self.key, record, usize::from(self.key.n_key_field))
     }
 
+    #[inline]
+    fn unpack_into(&self, record: &[u8], out: &mut Vec<Mem>) {
+        crate::vdbeaux_rt::sqlite3_vdbe_record_unpack_into(
+            &self.key,
+            record,
+            usize::from(self.key.n_key_field),
+            out,
+        );
+    }
+
+    #[inline]
     fn compare(&self, lhs: &[u8], rhs: &[Mem], host: CollHostRef<'_, '_>) -> SqlResult<i32> {
         let mut record = UnpackedRecord::new(&self.key, rhs, rhs.len() as u16, 0).with_host(host);
-        let result = sqlite3_vdbe_record_compare_with_skip(lhs, &mut record, false);
+        let result = record.x_record_compare(lhs);
         if let Some(error) = &self.error
             && let Some(error) = error.lock().unwrap().as_ref()
         {
@@ -1055,27 +1067,30 @@ impl VdbeSorter {
     }
 
     /// `vdbeSorterMerge(pTask, p1, p2)`: merges two sorted lists; on a tie the record of
-    /// `p1` comes first.
+    /// `p1` comes first. Reuses a single `Vec<Mem>` scratch buffer across keys to avoid
+    /// O(N log N) `Vec<Mem>` and `Mem::z` allocations during in-memory sort.
     fn merge(key: &SorterComparator, p1: Vec<Vec<u8>>, p2: Vec<Vec<u8>>, mut host: CollHostRef<'_, '_>) -> SqlResult<Vec<Vec<u8>>> {
         let mut out: Vec<Vec<u8>> = Vec::new();
         out.try_reserve_exact(p1.len().saturating_add(p2.len()))
             .map_err(|_| SqliteError::new(ErrorCode::NoMem, ErrorCode::NoMem.as_str()))?;
         let mut i1 = p1.into_iter().peekable();
         let mut i2 = p2.into_iter().peekable();
-        let mut cached: Option<Vec<Mem>> = None;
+        let mut cached_mems: Vec<Mem> = Vec::new();
+        let mut cached_valid = false;
         loop {
             let (Some(a), Some(b)) = (i1.peek(), i2.peek()) else {
                 break;
             };
-            if cached.is_none() {
-                cached = Some(key.unpack(b));
+            if !cached_valid {
+                key.unpack_into(b, &mut cached_mems);
+                cached_valid = true;
             }
-            let res = key.compare(a, cached.as_deref().unwrap_or(&[]), reh!(host))?;
+            let res = key.compare(a, &cached_mems, reh!(host))?;
             if res <= 0 {
                 out.push(i1.next().unwrap_or_default());
             } else {
                 out.push(i2.next().unwrap_or_default());
-                cached = None;
+                cached_valid = false;
             }
         }
         out.extend(i1);

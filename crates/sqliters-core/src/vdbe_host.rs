@@ -407,6 +407,13 @@ impl<'a> MachineHost<'a> {
         Err(SqliteError::new(ErrorCode::Error, format!("unable to use function {name} in the requested context")))
     }
 
+    #[inline]
+    fn ensure_stmt_timestamp(&mut self) {
+        if self.inner.runtime.stmt_timestamp_ms.is_none() {
+            self.inner.runtime.stmt_timestamp_ms = Some(self.inner.db_set.current_unix_millis());
+        }
+    }
+
     fn svc(&mut self) -> ExecutionContext<'_> {
         ExecutionContext {
             interrupt_flag: &self.inner.active_interrupt_flag,
@@ -662,6 +669,9 @@ macro_rules! host_common {
                     args, svc.runtime, svc.strict_subtype,
                 );
             }
+            if is_datetime_builtin(&func.name) {
+                self.ensure_stmt_timestamp();
+            }
             match self.svc().call_scalar(&func.name, args) {
                 // rtreecheck(): rtreeCheckTable runs SQL of its own on the connection
                 Err(e) if e.code == ErrorCode::Internal && e.message == "__sqliters_builtin_rtreecheck__" => {
@@ -677,6 +687,9 @@ macro_rules! host_common {
             args: &[RuntimeValue],
             context: u16,
         ) -> Result<RuntimeValue> {
+            if is_datetime_builtin(&func.name) {
+                self.ensure_stmt_timestamp();
+            }
             let svc = self.svc();
             if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
                 && svc.functions.find_scalar(&func.name, args.len()).is_none()
@@ -1537,6 +1550,13 @@ impl WriteHost<'_, '_> {
         self.ctx.publish();
         let shared = self.ctx.shared.arc();
         crate::call_scoped_collation_in_session(&shared, &mut *self.ctx.inner, &callback, a, b)
+    }
+
+    #[inline]
+    fn ensure_stmt_timestamp(&mut self) {
+        if self.ctx.inner.runtime.stmt_timestamp_ms.is_none() {
+            self.ctx.inner.runtime.stmt_timestamp_ms = Some(self.ctx.inner.db_set.current_unix_millis());
+        }
     }
 
     fn svc(&mut self) -> ExecutionContext<'_> {
@@ -3154,7 +3174,7 @@ pub(crate) fn run_write(
     sql: &str,
     mut returning_steps: Option<&mut ReturningVmSteps>,
 ) -> Result<crate::exec_ctx::QueryOutput> {
-    let mut vm = begin_write_vm(ctx, prog, params, sql)?;
+    let mut vm = begin_write_vm_reuse(ctx, prog, None, params, sql)?;
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let res = with_write_host(ctx, |host| {
         let mut previous_steps = 0;
@@ -3185,16 +3205,17 @@ pub(crate) fn run_write(
     res.map(|()| crate::exec_ctx::QueryOutput { column_names: Vec::new(), rows })
 }
 
-pub(crate) fn begin_write_vm(
+pub(crate) fn begin_write_vm_reuse(
     ctx: &mut ExecContext<'_>,
     prog: &Arc<Program>,
+    reusable: Option<Box<Vdbe>>,
     params: BoundParams<'_>,
     sql: &str,
-) -> Result<Vdbe> {
+) -> Result<Box<Vdbe>> {
     // vdbe.c OP_Transaction (xSavepoint of a module) fails inside sqlite3VdbeExec, so its
     // SQLITE_CORRUPT reaches "abort_due_to_error: if( rc==SQLITE_CORRUPT && db->autoCommit==0 )
     // db->flags |= SQLITE_CorruptRdOnly" like any other error of the statement.
-    let res = begin_write_vm_inner(ctx, prog, params, sql);
+    let res = begin_write_vm_inner(ctx, prog, reusable, params, sql);
     crate::txn::note_corrupt_in_transaction(ctx, &res);
     res
 }
@@ -3202,9 +3223,10 @@ pub(crate) fn begin_write_vm(
 fn begin_write_vm_inner(
     ctx: &mut ExecContext<'_>,
     prog: &Arc<Program>,
+    reusable: Option<Box<Vdbe>>,
     params: BoundParams<'_>,
     sql: &str,
-) -> Result<Vdbe> {
+) -> Result<Box<Vdbe>> {
     // `Vdbe.usesStmtJournal` (C: `isMultiWrite && mayAbort`): without it C opens no
     // statement transaction.
     sqliters_types::dtrace!("TR|stmt|usj|v={}", u8::from(prog.uses_stmt_journal));
@@ -3218,7 +3240,10 @@ fn begin_write_vm_inner(
             ctx.stmt_tx.no_stmt_journal = true;
         }
     }
-    let mut vm = Vdbe::new(Arc::clone(prog));
+    let mut vm = match reusable {
+        Some(vm) if Arc::ptr_eq(&vm.prog, prog) => vm,
+        _ => Box::new(Vdbe::new(Arc::clone(prog))),
+    };
     vm.rewind();
     bind_machine_parameters(&mut vm, params, ctx.encoding())?;
     vm.trace_sql(sql);
@@ -4112,11 +4137,9 @@ pub(crate) fn step(
     // sqlite3_value_text() of a BLOB argument (date.c isDate/strftimeFunc) reads it in the
     // database encoding, as `with_exec_ctx` sets for the statements that run on WriteHost
     inner.runtime.text_encoding = inner.effective_encoding();
-    // 'now' is the same within one step (`p->iCurrentTime = 0` at every sqlite3VdbeExec)
+    // 'now' is the same within one step (`p->iCurrentTime = 0` at every sqlite3VdbeExec);
+    // populated lazily on the first datetime function call to avoid a clock syscall per step.
     let prev_ts = inner.runtime.stmt_timestamp_ms;
-    if prev_ts.is_none() {
-        inner.runtime.stmt_timestamp_ms = Some(inner.db_set.current_unix_millis());
-    }
     let prev_running_hid = inner.running_stmt_hid.replace(hid);
     let mut pragma_schema_error_offset = None;
     let res = if vm.prog.needs_connection() {
@@ -4317,6 +4340,18 @@ pub(crate) fn nested_trace_end(ctx: &mut ExecContext<'_>, t: NestedTrace, sql: &
         ctx.inner.call_trace_v2(event)?;
     }
     Ok(())
+}
+
+/// True for built-in SQL functions that consult the statement's `'now'` timestamp.
+#[inline]
+fn is_datetime_builtin(name: &str) -> bool {
+    name.eq_ignore_ascii_case("date")
+        || name.eq_ignore_ascii_case("time")
+        || name.eq_ignore_ascii_case("datetime")
+        || name.eq_ignore_ascii_case("julianday")
+        || name.eq_ignore_ascii_case("unixepoch")
+        || name.eq_ignore_ascii_case("strftime")
+        || name.eq_ignore_ascii_case("timediff")
 }
 
 /// A column of a module's own statement as the module reads it (`sqlite3_column_value`).
