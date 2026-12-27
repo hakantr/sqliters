@@ -426,9 +426,10 @@ impl BtShared {
             return Err(crate::corrupt_bkpt("database disk image is malformed"));
         }
         let i_table = if i_table <= 1 && self.pager.page_count() == 0 { 0 } else { i_table };
-        // (C: "if( wrFlag && pBt->pTmpSpace==0 ) rc = allocateTempSpace(pBt)": the port builds
-        // cells in place without a page-size scratch buffer, so there is nothing to allocate or
-        // to put on the budget.)
+        // `btreeCursor` (`btree.c:5255`): "if( wrFlag && pBt->pTmpSpace==0 ) rc = allocateTempSpace(pBt);"
+        if wr_flag {
+            self.allocate_temp_space()?;
+        }
         Ok(BtCursor {
             e_state: CURSOR_INVALID,
             cur_flags: if wr_flag { BTCF_WRITE_FLAG } else { 0 },
@@ -512,17 +513,19 @@ impl BtShared {
                 continue;
             }
             let mut c = std::mem::replace(&mut self.bcs[i].cur, Box::new(BtCursor::detached()));
+            let mut fault_code = err_code;
             let mut faulted = !write_only || (c.cur_flags & BTCF_WRITE_FLAG) != 0;
             if !faulted
                 && (c.e_state == CURSOR_VALID || c.e_state == CURSOR_SKIPNEXT)
-                && self.bc_save_cursor_position(&mut c).is_err()
+                && let Err(save_err) = self.bc_save_cursor_position(&mut c)
             {
+                fault_code = save_err.extended_code;
                 faulted = true;
             }
             if faulted {
                 c.clear_cursor();
                 c.e_state = CURSOR_FAULT;
-                c.skip_next = err_code;
+                c.skip_next = fault_code;
             }
             self.bc_release_all_cursor_pages(&mut c);
             self.bcs[i].cur = c;

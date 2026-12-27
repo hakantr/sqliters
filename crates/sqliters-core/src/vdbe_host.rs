@@ -4125,8 +4125,8 @@ pub(crate) fn nested_trace_start(ctx: &mut ExecContext<'_>, sql: &str) -> Result
             let z = crate::expand_sql_z(sql, &[], &[], &std::collections::HashMap::new(), true, lim).unwrap_or_default();
             ctx.inner.call_trace_hook(&z)?;
         }
-    } else {
-        // vdbe.c:9408 `z = sqlite3MPrintf(db, "-- %s", zTrace)`: a TOOBIG result is NULL (an empty text here)
+    } else if ctx.inner.trace_hook.is_some() || (ctx.inner.trace_v2_mask() & crate::TRACE_STMT) != 0 {
+        // vdbe.c:9405-9408: only format `"-- %s"` when a trace callback is registered.
         let z = sqliters_vdbe::printf::sqlite3_vmprintf(
             b"-- %s",
             &[Value::RawText(sql.as_bytes().to_vec())],

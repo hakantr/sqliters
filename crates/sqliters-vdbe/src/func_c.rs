@@ -1164,9 +1164,16 @@ pub(crate) fn eval(upper: &str, args: &[Value], ctx: &VmRuntimeContext) -> Optio
                 }
                 r = i as f64;
             } else {
-                let text =
-                    crate::printf::sqlite_printf(b"%!.*f", &[Value::Integer(n), Value::Real(r)])
-                        .unwrap_or_default();
+                let text = match crate::printf::sqlite_printf(
+                    b"%!.*f",
+                    &[Value::Integer(n), Value::Real(r)],
+                ) {
+                    Ok(t) => t,
+                    Err(crate::printf::PrintfError::NoMem) => {
+                        return Some(Err(SqliteError::new(ErrorCode::NoMem, "out of memory")));
+                    }
+                    Err(crate::printf::PrintfError::TooBig) => return Some(Err(too_big())),
+                };
                 r = sqliters_types::sqlite_atof(&text).0;
             }
             Ok(Value::real(r))

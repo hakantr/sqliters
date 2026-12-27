@@ -217,7 +217,7 @@ impl YyParser {
     }
 
     /// `yyGrowStack(p)`: try to increase the size of the parser stack. Returns true on failure.
-    fn yy_grow_stack(&mut self, p: &Parse) -> bool {
+    fn yy_grow_stack(&mut self, p: &mut Parse) -> bool {
         let old_size = self.stack_size as i32;
         let n_limit = p.db.a_limit[SQLITE_LIMIT_PARSER_DEPTH as usize];
         let mut new_size = old_size * 2 + 100;
@@ -232,10 +232,12 @@ impl YyParser {
         let Ok(guard) =
             sqliters_types::membudget::charge(bytes, sqliters_types::membudget::Kind::Heap)
         else {
+            p.oom_fault();
             return true;
         };
         let extra = new_len.saturating_sub(self.yystack.len());
         if self.yystack.try_reserve_exact(extra).is_err() {
+            p.oom_fault();
             return true;
         }
         sqliters_types::membudget::status_parser_stack_highwater(bytes);

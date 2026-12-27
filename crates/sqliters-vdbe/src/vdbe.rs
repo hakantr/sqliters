@@ -4086,6 +4086,10 @@ impl Vdbe {
             host.leave_no_vtab_exec();
         }
         host.leave_vdbe_exec();
+        // vdbe.c:9734, 9745: `if( rc==SQLITE_IOERR_NOMEM ) sqlite3OomFault(db);`
+        if matches!(&r, Err(e) if e.extended_code == sqliters_types::extended::SQLITE_IOERR_NOMEM) {
+            r = Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+        }
         // no_mem: "sqlite3OomFault(db); sqlite3VdbeError(p, "out of memory"); rc = SQLITE_NOMEM_BKPT;"
         // (vdbe.c:9716; also `sqlite3_result_error_nomem`, vdbeapi.c:736: every NOMEM of the
         // statement's own allocations)

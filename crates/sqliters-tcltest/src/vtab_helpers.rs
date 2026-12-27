@@ -2208,7 +2208,9 @@ impl VirtualTable for EchoTestTable {
         };
 
         let returned_rowid = dml_res.map_err(|mut error| {
-            error.message = format!("echo-vtab-error: {}", sqlite_err_text(&error));
+            if error.code != ErrorCode::NoMem {
+                error.message = format!("echo-vtab-error: {}", sqlite_err_text(&error));
+            }
             error
         })?;
 

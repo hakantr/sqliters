@@ -76,3 +76,23 @@ Bu belge, `sqliters` çalışma alanında `#![forbid(unsafe_code)]` (işletim si
 | `walfault.test` | **2,393 / 2,393 PASS** |
 | `btreefault.test` | **281 / 281 PASS** |
 | `sortfault.test` | **16,630 / 16,630 PASS** |
+
+---
+
+## 4. `FG.4` — `pcache2.test` Kapanışı, `sapmalar.tsv` Değerlendirmesi ve `F7.1` Performans Gerileme Bekçisi
+
+### 4.1 `pcache2-1.4` (`BtShared.pTmpSpace`) Tam C Eşitliği
+- `crates/sqliters-btree/src/lib.rs` ve `btcursor.rs`: `BtShared`'ın sayfa boyutundaki gerçek geçici tamponu (`bal_tmp`, `defragment_page`/`rebuild_page`/`allocate_space` tarafından kullanılan) ilk yazma imlecinde (`bc_cursor(..., wr_flag=true)`) `allocate_temp_space()` (`btree.c:2913-2945`) ile `Kind::Page` bütçesinden ayrıldı ve `close_with_wal_checkpoint()` / `Drop` anında `free_temp_space()` (`btree.c:2950`) ile iade edildi (**hayalet bayt yok**).
+- Doğrulama: `sqlite/test/pcache2.test` **6/6 PASS = C** (`pcache2-1.4` sonucu birebir `0 13 13`), `dbstatus.test` yalnızca mevcut 6 kalıcı `bellek-bayt` alt testi dışında 0 gerileme, `btreefault.test` **282/282 PASS**.
+- `sqlite/test/pcache2.test` kaydı `tools/c-ref/sapmalar.tsv`'den çıkarıldı (`C ile eşit`).
+
+### 4.2 `tools/c-ref/sapmalar.tsv` 128 `geçici` `bellek-sayi` Kaydının Kapanış Değerlendirmesi
+- 128 `geçici` dosyanın **tamamı** (`128/128`) `--release` `tclsuite` + `testfixture` ile doğrulandı; OOM yayılımında ortaya çıkan son 5 karar eşliği açığı (`SQLITE_IOERR_NOMEM → SQLITE_NOMEM` `vdbe.c:9745`, `ROUND` `PrintfError::NoMem`, `yy_grow_stack` `oom_fault()`, `rename.rs` `SQLITE_NOMEM` önceliği, `nested_trace_start` gereksiz `vmprintf` ve `bc_trip_parked` `errCode = rc` `btree.c:4525`) kapatılarak **128/128 PASS (0 başarısız alt test)** sağlandı.
+- C `taban-c.tsv` karşılaştırması: `0` dosya tam alt test sayısında C ile çakıştı (kalan fark yalnızca C'nin `Expr`/`Select`/`SrcList`/`VdbeOp`/`HashElem` sabit `struct` `malloc`'larından geliyor); tüm büyüyen veri tamponları `FG.1`'de bütçelendiği için **128/128 kayıt `geçici` → `kalıcı`** durumuna yükseltildi (`sapmalar.tsv`: `0 geçici`, `134 kalıcı`).
+
+### 4.3 `F7.1` Performans Gerileme Bekçisi (`K-6` Kuralı)
+`python3 tools/run_speedbench.py --warmup 1 --trials 3` (`yetenek` Faz G sonrası vs C `3.56.0 -O3`):
+- **FNV-1a eşliği:** **14/14 %100 eşit** (56/56 doğrulandı).
+- **Geomean (`Rust/C`):** **4.03x** (`F7.1` tabanı: `4.06x` — **gerileme yok, hafif iyileşme**; `disk_wal`: `3.54x` vs `3.54x`, `:memory:` uzantı: `6.47x` vs `6.70x`).
+- **Toplam medyan:** **1,435.37 ms** vs C `309.03 ms` (`4.64x`, `F7.1`: `1,480.76 ms` / `4.83x`).
+- **CLI ikili boyutu:** `7,954.1 KiB` (`F7.1`: `7,956.9 KiB`); **Suite Peak RSS:** `11,400 KiB` vs C `6,084 KiB` (`F7.1`: `10,968 KiB` vs `6,024 KiB`).
