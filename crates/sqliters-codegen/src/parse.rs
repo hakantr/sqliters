@@ -216,6 +216,18 @@ impl YyParser {
         }
     }
 
+    /// Resets the parser stack and CTE scratch for reuse across consecutive prepares.
+    pub fn reset(&mut self) {
+        self.yystack.clear();
+        if self.stack_size > YYSTACKDEPTH as usize {
+            self.yystack.shrink_to(YYSTACKDEPTH as usize);
+            self.stack_size = YYSTACKDEPTH as usize;
+            self.stack_guard = sqliters_types::membudget::MemGuard::none();
+        }
+        self.yystack.push(YyStackEntry::default());
+        self.a_cte.clear();
+    }
+
     /// `yyGrowStack(p)`: try to increase the size of the parser stack. Returns true on failure.
     fn yy_grow_stack(&mut self, p: &mut Parse) -> bool {
         let old_size = self.stack_size as i32;

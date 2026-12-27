@@ -879,6 +879,8 @@ pub struct SchemaCache {
     pub(crate) a_idlist: Vec<IdList>,
     pub(crate) a_with: Vec<With>,
     pub(crate) a_win: Vec<Window>,
+    pub(crate) a_agg: Vec<AggInfo>,
+    pub(crate) a_nc: Vec<NameContext>,
     pub(crate) a_tab: Vec<Table>,
     pub(crate) a_idx: Vec<Index>,
     pub(crate) a_coll: Vec<Arc<CollSeq>>,
@@ -887,6 +889,12 @@ pub struct SchemaCache {
     pub(crate) a_upsert: Vec<Upsert>,
     pub(crate) a_trigger: Vec<Trigger>,
     pub(crate) a_schema: Vec<SchemaState>,
+    /// Reusable Lemon parser stack across consecutive `prepare` calls.
+    pub(crate) yy_parser: Option<crate::parse::YyParser>,
+    /// Reusable `z_sql` buffer across consecutive `prepare` calls.
+    pub(crate) sql_buf: String,
+    /// Reusable byte copy buffer for `sqlite3_run_parser`.
+    pub(crate) sql_scan_buf: Vec<u8>,
     /// Lent by a prepare in progress ([`Parse::with_schema_lent`]): the arenas also hold that
     /// prepare's own objects, and its tables are as it left them.
     pub(crate) lent: bool,
@@ -1933,6 +1941,12 @@ pub struct Parse<'a> {
     pub init_imposter_readonly: bool,
     /// The key of the schema objects this run adopted or loaded ([`SchemaCache`])
     pub schema_cache_key: Option<u64>,
+    /// Recycled `Box<SchemaCache>` container to avoid per-prepare heap box alloc/free.
+    pub(crate) kept_cache_box: Option<Box<SchemaCache>>,
+    /// Recycled Lemon parser instance adopted from `SchemaCache`.
+    pub(crate) yy_parser: Option<crate::parse::YyParser>,
+    /// Recycled SQL byte buffer for `sqlite3_run_parser`.
+    pub(crate) sql_scan_buf: Vec<u8>,
     /// The schema objects this run adopted were lent by a prepare in progress (see
     /// [`Parse::with_schema_lent`])
     pub schema_lent_in: Option<LentIn>,
@@ -2064,6 +2078,39 @@ impl Drop for Parse<'_> {
 
 impl<'a> Parse<'a> {
     pub fn new(db: Db<'a>, z_sql: &str) -> Parse<'a> {
+        let mut p = Self::new_unseeded(db);
+        p.z_sql.push_str(z_sql);
+        p.ensure_arena_sentinels();
+        p
+    }
+
+    /// Creates a `Parse` with empty arenas and immediately adopts the connection's cached schema
+    /// arenas, `YyParser`, and SQL scratch buffers without allocating throwaway sentinel vectors.
+    pub fn new_cached(db: Db<'a>, z_sql: &str) -> Parse<'a> {
+        let mut p = Self::new_unseeded(db);
+        p.adopt_schema_cache();
+        p.z_sql.clear();
+        p.z_sql.push_str(z_sql);
+        p
+    }
+
+    fn ensure_arena_sentinels(&mut self) {
+        if self.a_expr.is_empty() { self.a_expr.push(Expr::default()); }
+        if self.a_list.is_empty() { self.a_list.push(ExprList::default()); }
+        if self.a_select.is_empty() { self.a_select.push(Select::default()); }
+        if self.a_src.is_empty() { self.a_src.push(SrcList::default()); }
+        if self.a_idlist.is_empty() { self.a_idlist.push(IdList::default()); }
+        if self.a_with.is_empty() { self.a_with.push(With::default()); }
+        if self.a_win.is_empty() { self.a_win.push(Window::default()); }
+        if self.a_agg.is_empty() { self.a_agg.push(AggInfo::default()); }
+        if self.a_tab.is_empty() { self.a_tab.push(Table::default()); }
+        if self.a_nc.is_empty() { self.a_nc.push(NameContext::default()); }
+        if self.a_idx.is_empty() { self.a_idx.push(Index::default()); }
+        if self.a_upsert.is_empty() { self.a_upsert.push(Upsert::default()); }
+        if self.a_trigger.is_empty() { self.a_trigger.push(Trigger::default()); }
+    }
+
+    fn new_unseeded(db: Db<'a>) -> Parse<'a> {
         let err_byte_offset = db.err_byte_offset;
         let init_i_db = db.init_i_db;
         let prep_flags = db.prep_flags;
@@ -2124,23 +2171,23 @@ impl<'a> Parse<'a> {
             addr_explain: 0,
             p_v_list: VList::default(),
             p_with: WithId::NULL,
-            z_sql: z_sql.to_owned(),
+            z_sql: String::new(),
             z_sql_raw: None,
             z_tail: 0,
-            a_expr: vec![Expr::default()],
-            a_list: vec![ExprList::default()],
-            a_select: vec![Select::default()],
-            a_src: vec![SrcList::default()],
-            a_idlist: vec![IdList::default()],
-            a_with: vec![With::default()],
-            a_win: vec![Window::default()],
-            a_agg: vec![AggInfo::default()],
-            a_tab: vec![Table::default()],
-            a_nc: vec![NameContext::default()],
+            a_expr: Vec::new(),
+            a_list: Vec::new(),
+            a_select: Vec::new(),
+            a_src: Vec::new(),
+            a_idlist: Vec::new(),
+            a_with: Vec::new(),
+            a_win: Vec::new(),
+            a_agg: Vec::new(),
+            a_tab: Vec::new(),
+            a_nc: Vec::new(),
             a_coll: Vec::new(),
             a_func: Vec::new(),
             a_subrtn_sig_addr: Vec::new(),
-            a_idx: vec![Index::default()],
+            a_idx: Vec::new(),
             a_cte_use: Vec::new(),
             p_idx_epr: Vec::new(),
             p_idx_part_expr: Vec::new(),
@@ -2160,6 +2207,9 @@ impl<'a> Parse<'a> {
             init_imposter: false,
             init_imposter_readonly: false,
             schema_cache_key: None,
+            kept_cache_box: None,
+            yy_parser: None,
+            sql_scan_buf: Vec::new(),
             schema_lent_in: None,
             schema_out: false,
             init_read_err: false,
@@ -2178,8 +2228,8 @@ impl<'a> Parse<'a> {
             a_table_lock: Vec::new(),
             epo_tab: std::collections::HashMap::new(),
             vtab_ctx: Vec::new(),
-            a_upsert: vec![Upsert::default()],
-            a_trigger: vec![Trigger::default()],
+            a_upsert: Vec::new(),
+            a_trigger: Vec::new(),
             b_returning: false,
             p_returning: None,
             p_ainc: Vec::new(),
@@ -2293,27 +2343,42 @@ impl<'a> Parse<'a> {
         self.schema_cache_key = Some(key);
         // (a prepare that began inside another one sees the schema objects of that one:
         // `with_schema_lent`)
-        let (c, lent) = match self.db.host.take_lent_schema_cache() {
+        let (mut c_box, lent) = match self.db.host.take_lent_schema_cache() {
             Some(c) => (c, true),
             None => match self.db.host.take_schema_cache() {
                 Some(c) => (c, false),
-                None => return,
+                None => {
+                    self.ensure_arena_sentinels();
+                    return;
+                }
             },
         };
-        if c.key != key {
+        if c_box.key != key {
             if lent {
-                self.db.host.lend_schema_cache(c);
+                self.db.host.lend_schema_cache(c_box);
+            } else {
+                // Keep scratch buffers (`yy_parser`, `sql_buf`, `sql_scan_buf`) even on key change.
+                self.yy_parser = c_box.yy_parser.take();
+                if self.z_sql.is_empty() {
+                    self.z_sql = std::mem::take(&mut c_box.sql_buf);
+                }
+                self.sql_scan_buf = std::mem::take(&mut c_box.sql_scan_buf);
             }
+            self.ensure_arena_sentinels();
             return;
         }
-        let c = *c;
-        let lender_lens = c.lens;
-        self.put_schema_arenas(c);
+        let lender_lens = c_box.lens;
+        let c = std::mem::take(&mut *c_box);
+        self.kept_cache_box = Some(c_box);
+        self.put_schema_arenas(c, !lent);
+        self.ensure_arena_sentinels();
         if !lent {
             // (a virtual table is reached through the instance the connection hands this run;
             // the view a statement was expanding is not busy in the next one)
             for t in &mut self.a_tab {
-                t.vtab = None;
+                if t.vtab.is_some() {
+                    t.vtab = None;
+                }
                 t.view_busy = false;
                 // (sqlite3DeleteTable() at the end of each statement takes back the references
                 // it held)
@@ -2350,7 +2415,7 @@ impl<'a> Parse<'a> {
         }
     }
 
-    fn put_schema_arenas(&mut self, c: SchemaCache) {
+    fn put_schema_arenas(&mut self, c: SchemaCache, adopt_scratch: bool) {
         self.a_expr = c.a_expr;
         self.a_list = c.a_list;
         self.a_select = c.a_select;
@@ -2366,10 +2431,62 @@ impl<'a> Parse<'a> {
         self.a_upsert = c.a_upsert;
         self.a_trigger = c.a_trigger;
         self.a_schema = c.a_schema;
+        if adopt_scratch {
+            if !c.a_agg.is_empty() {
+                self.a_agg = c.a_agg;
+            }
+            if !c.a_nc.is_empty() {
+                self.a_nc = c.a_nc;
+            }
+            if self.yy_parser.is_none() {
+                self.yy_parser = c.yy_parser;
+            }
+            if self.z_sql.is_empty() {
+                self.z_sql = c.sql_buf;
+            }
+            if self.sql_scan_buf.is_empty() {
+                self.sql_scan_buf = c.sql_scan_buf;
+            }
+        }
     }
 
-    fn take_schema_arenas(&mut self, key: u64) -> SchemaCache {
-        SchemaCache {
+    fn take_schema_arenas(&mut self, key: u64, recycle_scratch: bool) -> Box<SchemaCache> {
+        let mut c_box = self.kept_cache_box.take().unwrap_or_else(|| Box::new(SchemaCache::default()));
+        let mut a_agg = Vec::new();
+        let mut a_nc = Vec::new();
+        let mut yy_parser = None;
+        let mut sql_buf = String::new();
+        let mut sql_scan_buf = Vec::new();
+        if recycle_scratch {
+            a_agg = std::mem::take(&mut self.a_agg);
+            a_agg.truncate(1);
+            if a_agg.capacity() > 64 {
+                a_agg.shrink_to(16);
+            }
+            if let Some(first) = a_agg.first_mut() {
+                *first = AggInfo::default();
+            }
+            a_nc = std::mem::take(&mut self.a_nc);
+            a_nc.truncate(1);
+            if a_nc.capacity() > 64 {
+                a_nc.shrink_to(16);
+            }
+            if let Some(first) = a_nc.first_mut() {
+                *first = NameContext::default();
+            }
+            yy_parser = self.yy_parser.take();
+            sql_buf = std::mem::take(&mut self.z_sql);
+            sql_buf.clear();
+            if sql_buf.capacity() > 65_536 {
+                sql_buf.shrink_to(4096);
+            }
+            sql_scan_buf = std::mem::take(&mut self.sql_scan_buf);
+            sql_scan_buf.clear();
+            if sql_scan_buf.capacity() > 65_536 {
+                sql_scan_buf.shrink_to(4096);
+            }
+        }
+        *c_box = SchemaCache {
             key,
             a_expr: std::mem::take(&mut self.a_expr),
             a_list: std::mem::take(&mut self.a_list),
@@ -2378,6 +2495,8 @@ impl<'a> Parse<'a> {
             a_idlist: std::mem::take(&mut self.a_idlist),
             a_with: std::mem::take(&mut self.a_with),
             a_win: std::mem::take(&mut self.a_win),
+            a_agg,
+            a_nc,
             a_tab: std::mem::take(&mut self.a_tab),
             a_idx: std::mem::take(&mut self.a_idx),
             a_coll: std::mem::take(&mut self.a_coll),
@@ -2386,10 +2505,14 @@ impl<'a> Parse<'a> {
             a_upsert: std::mem::take(&mut self.a_upsert),
             a_trigger: std::mem::take(&mut self.a_trigger),
             a_schema: std::mem::take(&mut self.a_schema),
+            yy_parser,
+            sql_buf,
+            sql_scan_buf,
             lent: false,
             lens: None,
             grew: false,
-        }
+        };
+        c_box
     }
 
     fn truncate_to_schema_arena_end(&mut self) {
@@ -2445,10 +2568,10 @@ impl<'a> Parse<'a> {
             return false;
         }
         let key = self.schema_cache_key();
-        let mut c = self.take_schema_arenas(key);
+        let mut c = self.take_schema_arenas(key, false);
         c.lent = true;
         c.lens = self.schema_arena_lens;
-        self.db.host.lend_schema_cache(Box::new(c));
+        self.db.host.lend_schema_cache(c);
         self.schema_out = true;
         true
     }
@@ -2459,9 +2582,11 @@ impl<'a> Parse<'a> {
             return;
         }
         self.schema_out = false;
-        let c = self.db.host.take_lent_schema_cache().expect("the nested prepare gave the schema objects back");
-        let (grew, lens) = (c.grew, c.lens);
-        self.put_schema_arenas(*c);
+        let mut c_box = self.db.host.take_lent_schema_cache().expect("the nested prepare gave the schema objects back");
+        let (grew, lens) = (c_box.grew, c_box.lens);
+        let c = std::mem::take(&mut *c_box);
+        self.kept_cache_box = Some(c_box);
+        self.put_schema_arenas(c, false);
         self.schema_arena_lens = lens;
         if grew {
             self.schema_cache_key = None;
@@ -2491,11 +2616,11 @@ impl<'a> Parse<'a> {
             self.remove_returning_from_trig_hash();
             self.truncate_to_schema_arena_end();
             let key = self.schema_cache_key();
-            let mut c = self.take_schema_arenas(key);
+            let mut c = self.take_schema_arenas(key, false);
             c.lent = true;
             c.lens = l.lender_lens;
             c.grew = grew;
-            self.db.host.lend_schema_cache(Box::new(c));
+            self.db.host.lend_schema_cache(c);
             return;
         }
         if self.schema_cache_key.take().is_none() {
@@ -2517,8 +2642,8 @@ impl<'a> Parse<'a> {
         self.remove_returning_from_trig_hash();
         // (the statement's objects are not kept)
         self.truncate_to_schema_arena_end();
-        let c = self.take_schema_arenas(key);
-        self.db.host.keep_schema_cache(Box::new(c));
+        let c = self.take_schema_arenas(key, true);
+        self.db.host.keep_schema_cache(c);
     }
 
     #[inline]

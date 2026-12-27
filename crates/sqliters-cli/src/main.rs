@@ -547,6 +547,8 @@ pub struct ShellState {
     pub out_sink: std::sync::Arc<std::sync::Mutex<OutSink>>,
     /// State for `.progress` (`shell.c.in:434, 445-447`).
     pub progress_state: std::sync::Arc<std::sync::Mutex<ProgressState>>,
+    /// True while a `.progress` handler is installed on the connection.
+    pub has_progress_handler: bool,
     /// Active `.expert` analysis session (`p->expert`, `shell.c.in:422`).
     pub expert: Option<ExpertInfo>,
     /// What safeModeAuth() objected to while the current statement was prepared.
@@ -1067,6 +1069,9 @@ impl ShellState {
     /// The safe-mode violation the authorizer saw while the last statement was prepared,
     /// cleared.
     pub fn take_safe_mode_violation(&self) -> Option<String> {
+        if !self.b_safe_mode {
+            return None;
+        }
         self.safe_mode_violation.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
@@ -1739,7 +1744,252 @@ pub fn sqlite3_incomplete(z: &[u8]) -> i64 {
         | i64::from(state > 1 || pending != 0)
 }
 
+/// Incremental statement-completion scanner matching `sqlite3_incomplete()` / `line_is_complete()`
+/// (`complete.c`) across lines so multi-line SQL avoids quadratic rescanning and single-line
+/// statements execute directly without copying into a scratch buffer.
+#[derive(Default)]
+struct IncompleteScanner {
+    state: u8,
+    pending: u8,
+    saw_nul: bool,
+    has_semi: bool,
+}
+
+impl IncompleteScanner {
+    const TRANS: [[u8; 8]; 8] = [
+        [1, 0, 2, 3, 4, 2, 2, 2],
+        [1, 1, 2, 3, 4, 2, 2, 2],
+        [1, 2, 2, 2, 2, 2, 2, 2],
+        [1, 3, 3, 2, 4, 2, 2, 2],
+        [1, 4, 2, 2, 2, 4, 5, 2],
+        [6, 5, 5, 5, 5, 5, 5, 5],
+        [6, 6, 5, 5, 5, 5, 5, 7],
+        [1, 7, 5, 5, 5, 5, 5, 5],
+    ];
+
+    fn reset(&mut self) {
+        self.state = 0;
+        self.pending = 0;
+        self.saw_nul = false;
+        self.has_semi = false;
+    }
+
+    fn feed_line(&mut self, line: &[u8], prepend_newline: bool) {
+        if self.saw_nul {
+            return;
+        }
+        if prepend_newline {
+            if self.pending == b'-' {
+                self.pending = 0;
+                self.state = Self::TRANS[usize::from(self.state)][1];
+            } else if self.pending == 0 {
+                self.state = Self::TRANS[usize::from(self.state)][1];
+            }
+        }
+        let z = match line.iter().position(|&b| b == 0) {
+            Some(pos) => {
+                self.saw_nul = true;
+                &line[..pos]
+            }
+            None => line,
+        };
+        let n = z.len();
+        let mut i = 0usize;
+        if self.pending != 0 {
+            match self.pending {
+                b'/' => {
+                    while i < n && (z[i] != b'*' || i + 1 >= n || z[i + 1] != b'/') {
+                        i += 1;
+                    }
+                    if i >= n {
+                        return;
+                    }
+                    i += 2;
+                    self.pending = 0;
+                    self.state = Self::TRANS[usize::from(self.state)][1];
+                }
+                b'-' => {
+                    while i < n && z[i] != b'\n' {
+                        i += 1;
+                    }
+                    if i >= n {
+                        return;
+                    }
+                    i += 1;
+                    self.pending = 0;
+                    self.state = Self::TRANS[usize::from(self.state)][1];
+                }
+                b']' => {
+                    while i < n && z[i] != b']' {
+                        i += 1;
+                    }
+                    if i >= n {
+                        return;
+                    }
+                    i += 1;
+                    self.pending = 0;
+                    self.state = Self::TRANS[usize::from(self.state)][2];
+                }
+                delim => {
+                    while i < n && z[i] != delim {
+                        i += 1;
+                    }
+                    if i >= n {
+                        return;
+                    }
+                    i += 1;
+                    self.pending = 0;
+                    self.state = Self::TRANS[usize::from(self.state)][2];
+                }
+            }
+        }
+        let id_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+        'outer: while i < n {
+            if self.state == 2 || self.state == 5 {
+                while i < n
+                    && !matches!(
+                        z[i],
+                        b';' | b'/' | b'-' | b'[' | b'`' | b'"' | b'\'' | b'(' | b')' | b'$' | b'@' | b':' | b'#'
+                    )
+                {
+                    i += 1;
+                }
+                if i >= n {
+                    break;
+                }
+            }
+            let token: usize;
+            match z[i] {
+                b';' => {
+                    self.has_semi = true;
+                    token = 0;
+                }
+                b' ' | b'\r' | b'\t' | b'\n' | 0x0b | 0x0c => token = 1,
+                b'/' => {
+                    if i + 1 >= n || z[i + 1] != b'*' {
+                        token = 2;
+                    } else {
+                        i += 2;
+                        while i < n && (z[i] != b'*' || i + 1 >= n || z[i + 1] != b'/') {
+                            i += 1;
+                        }
+                        if i >= n {
+                            self.pending = b'/';
+                            break 'outer;
+                        }
+                        i += 1;
+                        token = 1;
+                    }
+                }
+                b'-' => {
+                    if i + 1 >= n || z[i + 1] != b'-' {
+                        token = 2;
+                    } else {
+                        while i < n && z[i] != b'\n' {
+                            i += 1;
+                        }
+                        if i >= n {
+                            self.pending = b'-';
+                            break 'outer;
+                        }
+                        token = 1;
+                    }
+                }
+                b'[' => {
+                    i += 1;
+                    while i < n && z[i] != b']' {
+                        i += 1;
+                    }
+                    if i >= n {
+                        self.pending = b']';
+                        break 'outer;
+                    }
+                    token = 2;
+                }
+                c @ (b'`' | b'"' | b'\'') => {
+                    i += 1;
+                    while i < n && z[i] != c {
+                        i += 1;
+                    }
+                    if i >= n {
+                        self.pending = c;
+                        break 'outer;
+                    }
+                    token = 2;
+                }
+                b'$' | b'@' | b':' | b'#' => {
+                    let mut k = 1usize;
+                    let mut n_id = 0usize;
+                    while i + k < n {
+                        let b = z[i + k];
+                        if id_char(b) {
+                            n_id += 1;
+                            k += 1;
+                        } else if b == b'(' && n_id > 0 {
+                            k += 1;
+                            while i + k < n && !is_space(z[i + k]) && z[i + k] != b')' {
+                                k += 1;
+                            }
+                            if i + k < n && z[i + k] == b')' {
+                                k += 1;
+                            }
+                            break;
+                        } else if b == b':' && i + k + 1 < n && z[i + k + 1] == b':' {
+                            k += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    i += k - 1;
+                    token = 2;
+                }
+                b'(' | b')' => token = 2,
+                c => {
+                    if c == 0xef && i + 2 < n && z[i + 1] == 0xbb && z[i + 2] == 0xbf {
+                        i += 2;
+                        token = 1;
+                    } else if id_char(c) {
+                        let mut n_id = 1usize;
+                        while i + n_id < n && id_char(z[i + n_id]) {
+                            n_id += 1;
+                        }
+                        token = if matches!(c, b'c' | b'C' | b't' | b'T' | b'e' | b'E') {
+                            let w = &z[i..i + n_id];
+                            match c {
+                                b'c' | b'C' if w.eq_ignore_ascii_case(b"create") => 4,
+                                b't' | b'T' if w.eq_ignore_ascii_case(b"trigger") => 6,
+                                b't' | b'T'
+                                    if w.eq_ignore_ascii_case(b"temp")
+                                        || w.eq_ignore_ascii_case(b"temporary") =>
+                                {
+                                    5
+                                }
+                                b'e' | b'E' if w.eq_ignore_ascii_case(b"end") => 7,
+                                b'e' | b'E' if w.eq_ignore_ascii_case(b"explain") => 3,
+                                _ => 2,
+                            }
+                        } else {
+                            2
+                        };
+                        i += n_id - 1;
+                    } else {
+                        token = 2;
+                    }
+                }
+            }
+            self.state = Self::TRANS[usize::from(self.state)][token];
+            i += 1;
+        }
+    }
+
+    #[inline]
+    fn is_complete_for_shell(&self) -> bool {
+        (self.pending == 0 || self.pending == b'-') && (self.state == 0 || self.state == 1)
+    }
+}
+
 /// `line_is_complete()`.
+#[allow(dead_code)]
 fn line_is_complete(z_sql: &[u8]) -> bool {
     let x = sqlite3_incomplete(z_sql);
     if x == 0x00 || x == 0x10 {
@@ -2707,7 +2957,7 @@ pub fn run_one_sql_line(
             &sql_cow
         }
     };
-    {
+    if p.has_progress_handler {
         // shell.c.in:14456 & 2316: reset per-statement progress count and record timeout start.
         let mut ps = p.progress_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if ps.flg_progress & SHELL_PROGRESS_RESET != 0 {
@@ -2841,7 +3091,7 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
     let mut z_line: Vec<u8> = Vec::new();
     let mut have_sql = false;
     let mut err_cnt = 0i32;
-    let mut has_semi = false;
+    let mut scanner = IncompleteScanner::default();
     let mut startline = 0i64;
     let interactive_in = p.input.is_none() && p.stdin_is_interactive;
     while err_cnt == 0 || !p.bail_on_error || interactive_in {
@@ -2889,24 +3139,54 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
             }
             continue;
         }
-        if z_line.contains(&b';') {
-            has_semi = true;
-        }
         if !have_sql {
             let i = z_line.iter().take_while(|&&c| is_space(c)).count();
-            z_sql.clear();
-            z_sql.extend_from_slice(&z_line[i..]);
-            startline = p.lineno;
-            have_sql = !z_sql.is_empty();
-            if !have_sql {
-                // (nSql==0: the next line starts a fresh statement.)
+            let trimmed = &z_line[i..];
+            if trimmed.is_empty() {
                 continue;
             }
-        } else {
-            z_sql.push(b'\n');
-            z_sql.extend_from_slice(&z_line);
+            startline = p.lineno;
+            scanner.reset();
+            scanner.feed_line(trimmed, false);
+            if scanner.has_semi && scanner.is_complete_for_shell() {
+                // Fast path: single-line complete statement executes directly from `z_line`
+                // without copying into `z_sql`.
+                echo_group_input(p, trimmed);
+                if p.m_if == 0 {
+                    let src = p.z_in_file.take();
+                    err_cnt += run_one_sql_line(p, trimmed, src.as_deref(), startline);
+                    p.z_in_file = src;
+                }
+                scanner.reset();
+                if p.n_pop_output != 0 {
+                    p.output_reset();
+                    p.n_pop_output = 0;
+                }
+                if p.n_pop_mode != 0 {
+                    p.mode_pop();
+                    p.n_pop_mode = 0;
+                }
+                p.resume_safe_mode();
+                if p.exit_code.is_some() {
+                    break;
+                }
+                continue;
+            }
+            z_sql.clear();
+            z_sql.extend_from_slice(trimmed);
+            have_sql = true;
+            if line_is_all_whitespace(&z_sql) {
+                echo_group_input(p, &z_sql);
+                have_sql = false;
+                z_sql.clear();
+                scanner.reset();
+            }
+            continue;
         }
-        if have_sql && has_semi && line_is_complete(&z_sql) {
+        z_sql.push(b'\n');
+        z_sql.extend_from_slice(&z_line);
+        scanner.feed_line(&z_line, true);
+        if scanner.has_semi && scanner.is_complete_for_shell() {
             echo_group_input(p, &z_sql);
             if p.m_if == 0 {
                 let src = p.z_in_file.take();
@@ -2915,6 +3195,7 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
             }
             have_sql = false;
             z_sql.clear();
+            scanner.reset();
             if p.n_pop_output != 0 {
                 p.output_reset();
                 p.n_pop_output = 0;
@@ -2927,10 +3208,11 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
             if p.exit_code.is_some() {
                 break;
             }
-        } else if have_sql && line_is_all_whitespace(&z_sql) {
+        } else if line_is_all_whitespace(&z_sql) {
             echo_group_input(p, &z_sql);
             have_sql = false;
             z_sql.clear();
+            scanner.reset();
         }
     }
     if have_sql {
@@ -3298,6 +3580,7 @@ fn shell_main(argv: &[String]) -> i32 {
         log_out: std::sync::Arc::default(),
         out_sink: std::sync::Arc::new(std::sync::Mutex::new(OutSink::Null)),
         progress_state: std::sync::Arc::new(std::sync::Mutex::new(ProgressState::default())),
+        has_progress_handler: false,
         expert: None,
         n_test_run: 0,
         n_test_err: 0,

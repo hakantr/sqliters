@@ -5747,6 +5747,7 @@ fn meta_command_body(
             return 1;
         }
         if nn > 0 {
+            p.has_progress_handler = true;
             let ps_arc = std::sync::Arc::clone(&p.progress_state);
             let out_arc = std::sync::Arc::clone(&p.out_sink);
             let _ = p.db().progress_handler(
@@ -5793,6 +5794,7 @@ fn meta_command_body(
                 })),
             );
         } else {
+            p.has_progress_handler = false;
             let _ = p.db().progress_handler(0, None);
         }
     } else if c == b'p' && pfx(a0, "prompt") {

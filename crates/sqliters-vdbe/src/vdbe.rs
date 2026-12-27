@@ -3248,10 +3248,7 @@ impl Vdbe {
         Self::new_with_guards(prog, Vec::new())
     }
 
-    /// Fallible `sqlite3VdbeMakeReady` (`vdbeaux.c:2257`): charges the real runtime buffers
-    /// (`Vdbe`, `aMem[]`, `apCsr[]`, `aVar[]`, `rt[]`) separately to the process memory budget
-    /// just like C's separate `sqlite3DbMalloc*` calls, returning `SQLITE_NOMEM` on exhaustion.
-    pub fn try_new(prog: Arc<Program>) -> Result<Vdbe> {
+    fn charge_runtime_guards(prog: &Program) -> Result<Vec<sqliters_types::membudget::MemGuard>> {
         let n_mem = prog.n_mem.max(1) as usize;
         let n_cursor = prog.n_cursor.max(0) as usize;
         let n_var = prog.n_var.max(0) as usize;
@@ -3274,7 +3271,146 @@ impl Vdbe {
                 guards.push(g);
             }
         }
+        Ok(guards)
+    }
+
+    /// Fallible `sqlite3VdbeMakeReady` (`vdbeaux.c:2257`): charges the real runtime buffers
+    /// (`Vdbe`, `aMem[]`, `apCsr[]`, `aVar[]`, `rt[]`) separately to the process memory budget
+    /// just like C's separate `sqlite3DbMalloc*` calls, returning `SQLITE_NOMEM` on exhaustion.
+    pub fn try_new(prog: Arc<Program>) -> Result<Vdbe> {
+        let guards = Self::charge_runtime_guards(&prog)?;
         Ok(Self::new_with_guards(prog, guards))
+    }
+
+    /// Releases all budgeted memory, cursors, and scratch state so this `Box<Vdbe>` can be
+    /// parked on the connection and rebound to a subsequent statement without re-allocating
+    /// its outer `Vec` capacities.
+    pub fn recycle_clear(&mut self) {
+        self.mem_guards.clear();
+        for m in &mut self.a_mem {
+            m.set_null();
+            if m.z.capacity() > 1024 {
+                m.z = Vec::new();
+            }
+        }
+        if self.a_mem.capacity() > 256 {
+            self.a_mem.truncate(64);
+            self.a_mem.shrink_to(64);
+        }
+        self.ap_csr.clear();
+        for v in &mut self.a_var {
+            v.set_null();
+            if v.z.capacity() > 1024 {
+                v.z = Vec::new();
+            }
+        }
+        self.a_var.clear();
+        self.once.clear();
+        self.ephem.clear();
+        self.a_agg.clear();
+        self.a_rowset.clear();
+        self.function_aux_data.clear();
+        self.rt.clear();
+        self.rt_ready = false;
+        self.sort_callback_error = None;
+        self.scratch.clear();
+        self.u_temp.clear();
+        self.preformat_cell.clear();
+        self.frames.clear();
+        self.cur_sub = None;
+        self.a_frame.clear();
+        self.sub_rt.clear();
+        self.tr_sql.clear();
+        self.value_lists.clear();
+        self.halt_rc = None;
+    }
+
+    /// Fallibly rebinds a recycled `Vdbe` to a new `Program`, preserving the exact `MemBudget`
+    /// charge sequence of [`Self::try_new`] while reusing existing `Vec` allocations.
+    pub fn try_rebind(&mut self, prog: Arc<Program>) -> Result<()> {
+        let guards = Self::charge_runtime_guards(&prog)?;
+        self.rebind_with_guards(prog, guards);
+        Ok(())
+    }
+
+    /// Rebinds a recycled `Vdbe` to a new `Program` without extra budget guards (matches [`Self::new`]).
+    pub fn rebind(&mut self, prog: Arc<Program>) {
+        self.rebind_with_guards(prog, Vec::new());
+    }
+
+    fn rebind_with_guards(
+        &mut self,
+        prog: Arc<Program>,
+        mem_guards: Vec<sqliters_types::membudget::MemGuard>,
+    ) {
+        let n_mem = prog.n_mem.max(1) as usize;
+        let n_cursor = prog.n_cursor.max(0) as usize;
+        let n_var = prog.n_var.max(0) as usize;
+        let n_op = prog.a_op.len();
+        self.init_p1 = prog.a_op.first().map_or(0, |op| op.p1);
+        self.min_write_file_format = prog.min_write_file_format;
+        self.once.clear();
+        self.once.extend(prog.a_op.iter().map(|op| if op.opcode == OP_Once { op.p1 } else { 0 }));
+        let target_mem = n_mem + 1;
+        if self.a_mem.len() < target_mem {
+            self.a_mem.resize_with(target_mem, || Mem { flags: MEM_UNDEFINED, enc: 1, ..Mem::default() });
+        } else {
+            self.a_mem.truncate(target_mem);
+        }
+        for m in &mut self.a_mem {
+            m.set_flags(MEM_UNDEFINED);
+            m.enc = 1;
+            m.z.clear();
+        }
+        self.ap_csr.clear();
+        self.ap_csr.resize_with(n_cursor, || None);
+        self.a_var.clear();
+        self.a_var.resize_with(n_var, Mem::null);
+        self.rt.clear();
+        self.rt.resize_with(n_op, || OpRt::None);
+        self.rt_ready = false;
+        self.prog = prog;
+        self.mem_guards = mem_guards;
+        self.pc = 0;
+        self.cache_ctr = 1;
+        self.result_row = (0, 0);
+        self.a_counter = [0; 9];
+        self.ephem.clear();
+        self.a_agg.clear();
+        self.a_rowset.clear();
+        self.function_aux_data.clear();
+        self.sort_callback_error = None;
+        self.schema_mismatch = false;
+        self.vtab_stmt_sp_opened = false;
+        self.scratch.clear();
+        self.u_temp.clear();
+        self.preformat_cell.clear();
+        self.halted = false;
+        self.expired = false;
+        self.expired_on_reset = false;
+        self.expire_seq = 0;
+        self.expire_stamp_unset = true;
+        self.expire_stamp = 0;
+        self.writer_expire_stamp = 0;
+        self.enc = TextEncoding::Utf8;
+        self.n_vm_step = 0;
+        self.call_steps = 0;
+        self.n_change = 0;
+        self.progress_limit = u64::MAX;
+        self.progress_ops = 0;
+        self.tr_pc = usize::MAX;
+        self.err_pc = usize::MAX;
+        self.frames.clear();
+        self.cur_sub = None;
+        self.a_frame.clear();
+        self.sub_rt.clear();
+        self.n_fk_constraint = 0;
+        self.tr_sql.clear();
+        self.tr_undef = false;
+        self.not_halted = false;
+        self.reset_schema_on_fault = 0;
+        self.halt_rc = None;
+        self.value_lists.clear();
     }
 
     fn new_with_guards(

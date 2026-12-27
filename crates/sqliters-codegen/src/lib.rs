@@ -174,11 +174,10 @@ pub fn prepare_parse_schema_select_bytes(mut db: Db<'_>, z_sql_bytes: &[u8]) -> 
 
 /// [`prepare_tail`] that also returns the tree dumps of [`treedump`] (verification aid).
 pub fn prepare_with_tree_dump(db: Db<'_>, z_sql: &str, want_dump: bool) -> (PrepareResult, usize, Vec<String>) {
-    let mut p = Parse::new(db, z_sql);
+    let mut p = Parse::new_cached(db, z_sql);
     if want_dump {
         p.tree_dump = Some(Vec::new());
     }
-    p.adopt_schema_cache();
     begin_imposter(&mut p);
     tokenize::sqlite3_run_parser(&mut p);
     let tail = p.z_tail;
@@ -189,9 +188,8 @@ pub fn prepare_with_tree_dump(db: Db<'_>, z_sql: &str, want_dump: bool) -> (Prep
 /// [`prepare_tail`] that also returns the WHERE-clause term dump and the WhereLoop / path dump
 /// of the query planner (verification aid; see `where_.rs`).
 pub fn prepare_with_where_dump(db: Db<'_>, z_sql: &str) -> (PrepareResult, usize, Vec<String>) {
-    let mut p = Parse::new(db, z_sql);
+    let mut p = Parse::new_cached(db, z_sql);
     p.where_dump = Some(Vec::new());
-    p.adopt_schema_cache();
     begin_imposter(&mut p);
     tokenize::sqlite3_run_parser(&mut p);
     let tail = p.z_tail;
@@ -270,10 +268,13 @@ fn prepare_result_of(p: &mut Parse<'_>) -> PrepareResult {
         eprintln!("schema load: {e}");
     }
     #[cfg(not(test))]
-    if std::env::var_os("SQLITERS_CG_INITERR").is_some() {
-        // Verification aid: the schema rows the generator could not load, and why.
-        for e in &p.init_errors {
-            eprintln!("schema load: {e}");
+    if !p.init_errors.is_empty() {
+        static INITERR_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *INITERR_ON.get_or_init(|| std::env::var_os("SQLITERS_CG_INITERR").is_some()) {
+            // Verification aid: the schema rows the generator could not load, and why.
+            for e in &p.init_errors {
+                eprintln!("schema load: {e}");
+            }
         }
     }
     if sqliters_vdbe::vdbeaux::take_op_limit_hit() {
