@@ -47,3 +47,32 @@ Bu belge, `sqliters` çalışma alanında `#![forbid(unsafe_code)]` (işletim si
 - **`SQLITE_NOMEM` / `SQLITE_FULL` / `SQLITE_IOERR_*` geri alma (`vdbeaux.c:2950-3030`):** Yazma işlemi sırasında bu kodlardan biri oluştuğunda deyim geri alma günlüğü / etkin işlem geri alınır, açık imleçler kapatılır/trip edilir ve bir sonraki sorgu temiz committed anlık görüntüyü görür.
 - **Disk dolması (`ENOSPC`):** `DELETE` rollback journal kipinde günlük yazımı veya commit faz-1 sayfa yazımı `ENOSPC` döndüğünde `Pager` hata durumuna geçer, `rollback` eski veritabanı imajını korur ve hata durumunu temizler (`pager_end_transaction`). `WAL` kipinde yarım kalan çerçeveler commit işaretçisine (`db_size > 0`) ulaşmadığından okuyucular tarafından yok sayılır; rollback + `PRAGMA integrity_check` `ok` döner.
 - **Sıralayıcı geçici dosya `ENOSPC`:** `vdbesort.rs` (`PmaWriter::flush`) VFS `SQLITE_FULL` / `SQLITE_IOERR_WRITE` hatasını yakalayıp deyimi sonlandırır ve geçici dosyayı serbest bırakır.
+
+---
+
+## 3. `FG.3` — Gerçek İşletim Sistemi Sınır Testleri (`cgroup MemoryMax` & `tmpfs ENOSPC`) ve Hata Enjeksiyon Kanıtları
+
+### 3.1 Otomatik Entegrasyon Testi (`tests/phase_g_os_oom_and_enospc.rs`)
+- `hard_heap_limit_recovers_cleanly_across_insert_sort_window_json_fts5_and_vacuum`: 6 iş yükünün tamamında (`INSERT` + çoklu indeks, `ORDER BY` sıralama, pencere toplama, `json_group_array`, FTS5 dizinleme, `VACUUM`) düzenli `SQLITE_NOMEM`, geri alma, `PRAGMA integrity_check = ok` ve commit'li satırların %100 korunması (**PASS**).
+- `max_page_count_full_recovers_in_delete_and_wal_modes`: `DELETE` ve `WAL` kiplerinde `SQLITE_FULL` kurtarması + `PRAGMA integrity_check = ok` + alan açıldıktan sonra normal yazımın sürmesi (**PASS**).
+
+### 3.2 Gerçek OS Sınır Karşılaştırması (`tools/c-ref/check-os-limits.sh`: Rust `sqliters` vs C `sqlite3_ext` `3.56.0`)
+- **Süit A — Gerçek `cgroup` (`systemd-run --user --scope -q -p MemoryMax=64M -p MemorySwapMax=0`) + `PRAGMA hard_heap_limit`:**
+  - 6/6 senaryo (`insert_multi_idx`, `order_by_sort`, `window_agg`, `json_group_array`, `fts5_index`, `vacuum`) hem Rust hem canlı C `sqlite3_ext` üzerinde **PASS**: sıfır OOM-kill / sinyal, düzenli `out of memory` (`rc=1`), `PRAGMA integrity_check = ok`, commit'li satırlar %100 sağlam.
+- **Süit B — Gerçek `2 MiB tmpfs` `ENOSPC` (`sudo mount -t tmpfs -o size=2M`, `trap` ile garantili `umount` + temizlik):**
+  - 5/5 senaryo (`enospc-del-insert`, `enospc-del-update`, `enospc-vacuum`, `enospc-sorter`, `enospc-wal-insert`) hem Rust hem canlı C `sqlite3_ext` üzerinde **PASS**: sıfır çökme, düzenli `database or disk is full` / I/O hatası (`rc=1`), `PRAGMA integrity_check = ok`, commit'li satırlar %100 sağlam.
+
+### 3.3 Tcl Hata Enjeksiyon Süitleri (10/10 PASS — 52,722 / 52,722 alt test, 0 hata)
+
+| Süit | Sonuç |
+|---|---|
+| `malloc.test` | **1,550 / 1,550 PASS** |
+| `malloc3.test` | **1,034 / 1,034 PASS** |
+| `malloc4.test` | **28 / 28 PASS** |
+| `ioerr.test` | **10,884 / 10,884 PASS** |
+| `ioerr2.test` | **2,619 / 2,619 PASS** |
+| `incrvacuum_ioerr.test` | **4,393 / 4,393 PASS** |
+| `pagerfault.test` | **12,910 / 12,910 PASS** |
+| `walfault.test` | **2,393 / 2,393 PASS** |
+| `btreefault.test` | **281 / 281 PASS** |
+| `sortfault.test` | **16,630 / 16,630 PASS** |
