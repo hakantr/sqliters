@@ -2252,3 +2252,52 @@ Koordinatör Adım 6 / Faz 8 Dalga 6A talimatı kapsamında `d45ce4fd` (`origin/
 8. **Disk & Süreç Hijyeni:** `target/debug` ve tüm geçici dosyalar (`/tmp/sqliters-*`, `/tmp/st1_*`, `/tmp/sqltest_*`, `target/sqlite-ref/bench_runs`, `target/c-ref-runs/tmp/*`, `tools/__pycache__`) temizlendi; sahipsiz arka plan süreci **0**; `git push` yapılmadı.
    - **`df -h /home/hakan/github`:** `/dev/sdb1 838G  174G  604G  23% /home/hakan/github`.
    - Çalışma ağacı temiz (`git status --short` yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}`).
+
+
+---
+
+# Tur 51 — Faz 8 Dalga 6B: İkinci Dalga 5 Paket (8 Opt-In `x-*` Özelliği) ve Final Kapanış Doğrulaması (2026-12-27)
+
+Koordinatör Adım 6 / Faz 8 Dalga 6B talimatı kapsamında `3a95b10d` (`origin/main`) tabanı üzerinde tek C yürütme yolu, `#![forbid(unsafe_code)]` (`crates/sqliters-vfs/src/sys/` dışı `0` `unsafe`), `0` harici crate, sıfır `.db`/`.wal`/`sqlite_schema` C açılış kırılması ve sıfır `PRAGMA compile_options` sızıntısı kuralları eksiksiz korunarak 5 İkinci Dalga paketi (8 varsayılan-kapalı `x-*` Cargo feature'ı) ve kapsamlı entegrasyon test paketi tamamlanıp tüm 8 zorunlu kapanış kapısı geçirildi.
+
+## 1. Commit'ler (`yetenek`, baz `3a95b10d`, `0e4df8e4..bba5721e` + devir notu)
+
+1. **`0e4df8e4` — `feat(codegen,vdbe,core): wire Wave 6B x-* features and implement x-default-strict and x-uuid`:**
+   - 8 yeni varsayılan-kapalı Cargo feature'ı (`x-rich-alter-table`, `x-resource-governor`, `x-reader-timeout`, `x-cdc`, `x-deferred-unique`, `x-default-strict`, `x-uuid`, `x-sql-qualify`) tüm `Cargo.toml` ve `crates/sqliters-types/src/xflags.rs` katmanlarına bağlandı (`default`, `std-features`, `cli-ref`, `full`, `minimal`, `testfixture` profillerinin hiçbirinde açılmaz).
+   - **Paket 4a (`x-default-strict`, `U-C06a`):** `crates/sqliters-codegen/src/{build_tab.rs,ddl.rs,pragma.rs}` — `PRAGMA x_strict_tables = ON|OFF`; kullanıcı tabloları (normal ve `WITHOUT ROWID`) otomatik `STRICT` olarak oluşturulur ve `sqlite_schema.sql`'e standart `STRICT` / `, STRICT` soneki yazılır (`sqlite_*` iç tabloları, görünümler ve gölge tablolar etkilenmez; canlı C `sqlite3` aynı `STRICT` kurallarını birebir uygular).
+   - **Paket 4b (`x-uuid`, `U-D04a`):** saf-`std` `crates/sqliters-vdbe/src/uuid.rs` + `crates/sqliters-core/src/lib.rs` — RFC 9562 uyumlu `uuid4()`, `uuid4_blob()`, `uuid7()`, `uuid7_blob()` (48-bit Unix ms + milisaniye-içi kesin monoton artan sıralama), `uuid_str(x)`, `uuid_blob(x)`, `uuid_version(x)`.
+2. **`6878874a` — `feat(core,vdbe,codegen): implement x-resource-governor, x-reader-timeout, and x-cdc`:**
+   - **Paket 2a (`x-resource-governor`, `K10-2` / `U-D09`):** `crates/sqliters-core/src/governor.rs` (`QueryLimits`: `max_vm_steps`, `max_elapsed`, `max_result_rows`, `max_memory_bytes`), `Connection::{set_query_limits, query_limits}`, `PRAGMA x_max_vm_steps`, `PRAGMA x_query_timeout_ms`, `PRAGMA x_max_result_rows`, VDBE çalışma anı denetimi (`ErrorCode::Interrupt` / `ErrorCode::NoMem`, bağlantı/deyim temiz kalır).
+   - **Paket 2b (`x-reader-timeout`, `U-C04a`):** `Connection::{set_reader_timeout, reader_timeout, check_reader_timeout}`, `PRAGMA x_reader_timeout_ms = N`; süresi dolan salt-okunur anlık görüntüler `ErrorCode::Interrupt` (`"reader transaction timed out"`) ile sonlandırılır, imleçler kapatılıp okuma kilidi anında serbest bırakılır (WAL `PRAGMA wal_checkpoint(TRUNCATE)` önü açılır).
+   - **Paket 2c (`x-cdc`, `K10-3`):** `crates/sqliters-core/src/cdc.rs` (`CdcOperation`, `CdcEvent`, `CdcFilter`, `CdcSubscription`, `Connection::subscribe_cdc`) — `SAVEPOINT`/`ROLLBACK TO` duyarlı işlemsel tamponlama; değişiklikler yalnızca dış işlem `COMMIT` edildiğinde yayınlanır, geri alınan satırlar asla sızmaz, `PRAGMA compile_options` etkilenmez.
+3. **`11b9b3b5` — `feat(codegen): implement x-deferred-unique statement-end UNIQUE constraint validation`:**
+   - **Paket 3 (`x-deferred-unique`, `U-B08`):** `crates/sqliters-codegen/src/{sqliteint.rs,schema.rs,delete.rs,insert.rs,update.rs}` + `PRAGMA x_deferred_unique = ON|OFF` — çok satırlı `UPDATE` deyimlerinde (`pos = pos + 1`, iki satır takası vb.) ikincil `UNIQUE` indeks anahtarları `(key, rowid)` tam genişliğinde güncellenip deyim sonunda doğrulanır; gerçek yinelenen anahtar kalırsa deyim atomik olarak geri alınıp `UNIQUE constraint failed: <table>.<col>` döner.
+4. **`7bec2120` — `feat(core): implement x-rich-alter-table atomic 12-step DDL migrations`:**
+   - **Paket 1 (`x-rich-alter-table`, `U-C07` / `U-D02`):** `crates/sqliters-core/src/rich_alter.rs` + `PRAGMA x_rich_alter_table = ON|OFF` — `ALTER [COLUMN] <col> SET/DROP NOT NULL`, `SET/DROP DEFAULT`, `[SET DATA] TYPE <new_type>`, `ADD [CONSTRAINT <name>] CHECK/UNIQUE/FOREIGN KEY`, `DROP CONSTRAINT <name>`; iç `SAVEPOINT` ile atomik 12-adımlı yeniden kurma, indeks/tetikleyici koruma, mevcut veri veya FK ihlalinde tam geri alma ve C uyumlu `sqlite_schema`.
+5. **`1369ff76` — `feat(core): implement x-sql-qualify post-window filtering with persistent schema guard`:**
+   - **Paket 5 (`x-sql-qualify`, `U-D08`):** `crates/sqliters-core/src/qualify.rs` + `PRAGMA x_sql_qualify = ON|OFF` — pencere takma adları ve doğrudan `QUALIFY` pencere ifadeleri (`WHERE`/`GROUP BY`/`HAVING`/`WINDOW` sonrası, `ORDER BY`/`LIMIT` öncesi; CTE ve `CREATE TEMP VIEW` destekli; `qualify` adlı tablo/sütun bozulmaz); **zorunlu C şema koruması (`K-8.3`/`K-8.4`):** kalıcı (TEMP olmayan) `CREATE VIEW` ve `CREATE TRIGGER` içinde `QUALIFY` açık hata ile reddedilir.
+6. **`bba5721e` — `test(phase8): add Wave 6B integration suite and fix OP_Int64/Eof/IdxDelete edge cases`:**
+   - `tests/phase8_second_wave_x_features.rs` (5 İkinci Dalga paketinin tamamı, `PRAGMA` aç/kapa, `ROLLBACK`/`SAVEPOINT`, WAL `TRUNCATE` checkpoint, kalıcı `VIEW`/`TRIGGER` reddi ve tüm 18 `x-*` özelliği ile canlı C `sqlite3` çift yönlü `.db` testi).
+   - Uç düzeltmeler: `pragma.rs` `OP_Int64` 64-bit `(p1, p3)` kodlaması, `delete.rs` `x_defer_unique_active` altında `prefix_only = false`, `rich_alter.rs` & `qualify.rs` `TokenKind::Eof` ayıklaması ve `phase8_first_wave_x_features.rs` `x_pk_not_null` testinde `x-default-strict` izolasyonu.
+
+## 2. Final İkili Boyut & Performans Özeti (Varsayılan Profil — `0` Şişkinlik, `0` Gerileme)
+
+| Metrik | Dalga 6A (`88ba337f`) | Dalga 6B Final (`bba5721e`) | Fark |
+|---|---:|---:|---:|
+| **Release CLI ELF (`sqliters`)** | `6,929,264 B` (`6,766.9 KiB`, `.text 5,618.2 KiB`) | **`6,929,280 B` (`6,766.9 KiB`, `.text 5,618.2 KiB`)** | **`+16 B` (`0.0 KiB`)** |
+| **`speedbench` (14 iş yükü) geomean** | `2.45x` (`835.91 ms`) | **`2.45x` (`843.00 ms`)** | **`0.00x` (0 gerileme)** |
+| `speedbench` On-Disk WAL geomean | `2.37x` | **`2.37x`** (`W13` `0.97x`, `W08` `1.95x`, `W09` `1.96x`) | **14/14 FNV-1a ✓** |
+| `speedbench` Suite Peak RSS (`wait4`) | `10,892 KiB` | **`10,580 KiB`** (`10.33 MiB`) | **`-312 KiB`** |
+
+## 3. Tüm 8 Zorunlu Kapanış Doğrulama Kapısı (`bba5721e` Üzerinde)
+
+1. **`cargo clippy -j 8 --workspace --all-targets -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+2. **`cargo clippy -j 8 --workspace --all-features -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+3. **`python3 tools/c-ref/safety_audit.py`:** **PASS** (`12` Cargo manifest, `0` harici crate, `946` sys-dışı `.rs` / `0` `unsafe`, `5` `sys/` dosyası / `77` `unsafe` / `0` eksik `// SAFETY:`).
+4. **`bash tools/c-ref/check-profiles.sh`:** **4/4 PASS** (`bare`, `cli-ref`, `full`, `minimal`: `PRAGMA compile_options` **0 fark** + duman SQL eşit).
+5. **Tüm 18 `x-*` özelliği bir arada (`phase8_first_wave_x_features` + `phase8_second_wave_x_features`):** **24/24 PASS** (`14/14` Dalga 6A + `10/10` Dalga 6B, canlı C `sqlite3` çift yönlü `.db` testleri dahil; varsayılan profilde **4/4 PASS**).
+6. **`PATH=/home/hakan/github/sqliters/target/sqlite-ref/cbin:$PATH cargo test -j 8 --workspace --no-fail-fast`:** **`exit 0` — `1779 passed, 0 failed, 323 ignored`**.
+7. **`python3 tools/run_speedbench.py --warmup 1 --trials 3`:** **14/14 FNV-1a PASS**, geomean **`2.45x`**, CLI ELF **`6,766.9 KiB`** (varsayılan profilde `0` şişkinlik ve `0` hız gerilemesi).
+8. **Disk & Süreç Hijyeni:** `/home/hakan/github/sqliters-wt/target/debug` ve tüm geçici dosyalar temizlendi; `sqliters-wt` kaynaklı sahipsiz arka plan süreci **0**; `git push` yapılmadı.
+   - **`df -h /home/hakan/github`:** `/dev/sdb1 838G  178G  600G  23% /home/hakan/github`.
+   - Çalışma ağacı temiz (`git status --short` yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}`).
