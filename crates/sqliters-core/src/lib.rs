@@ -28,6 +28,8 @@ pub(crate) mod driver;
 pub(crate) mod journal;
 #[cfg(feature = "x-rich-alter-table")]
 pub(crate) mod rich_alter;
+#[cfg(feature = "x-sql-qualify")]
+pub(crate) mod qualify;
 pub(crate) mod stmt_class;
 pub(crate) mod vtab_calls;
 pub(crate) mod vtab_sql;
@@ -11968,6 +11970,14 @@ impl Statement {
         }
         let _rec_guard = PrepareRecursionGuard(&shared.recursion);
         let _prep_flags = cgen::PrepFlagsScope::enter(prep);
+        #[cfg(feature = "x-sql-qualify")]
+        let rewritten_qualify = if (inner.x_flags & sqliters_types::xflags::XFLAG_SQL_QUALIFY) != 0 {
+            crate::qualify::rewrite_if_qualify(sql, &inner.db_set)?
+        } else {
+            None
+        };
+        #[cfg(feature = "x-sql-qualify")]
+        let sql = rewritten_qualify.as_deref().unwrap_or(sql);
         let mut result = Self::prepare_in_session_scoped(shared, inner, sql, mode);
         match &mut result {
             Ok(stmt) => {
