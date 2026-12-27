@@ -2006,3 +2006,132 @@ Koordinatör Tur 37 / Adım 4 talimatı kapsamında `3eee4582` (`origin/main`) t
   tmpfs           124G   30G   95G       24% /tmp
   ```
 - Çalışma ağacı temiz (`git status --short` yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}`); `git push` yapılmadı; `sqliters-wt` kaynaklı sahipsiz süreç **0**.
+
+
+---
+
+# Tur 48 — Faz 7 Dalga 5A: Çekirdek VDBE/`Mem`/`BtCursor`/`Pager` ve Modül/SWAR Sıcak Yol Hızlandırmaları (`F7.2` + `F7.5`) (2026-12-27)
+
+Koordinatör Tur 38 / Adım 5 talimatı kapsamında `929654bd` (`origin/main`) tabanı üzerinde tek C yürütme yolu (`#![forbid(unsafe_code)]`, `0` harici crate, Faz G `MemBudget`/`try_reserve` güvenceleri korunarak) 4 mantıksal optimizasyon commit'i tamamlandı. Üç ölçüm paketinde (`speedbench` 14/14 FNV-1a, `speedtest1 --size 100` & `--size 5` `--verify`, `./sqltest` 7/7 `stdout SHA-256`) %100 parite ve tüm 5 zorunlu doğrulama kapısında `0` hata / `0` uyarı / `0 failed` sağlandı.
+
+## 1. Commit'ler (`yetenek`, baz `929654bd`)
+
+1. **`6d42f48b` — `perf(vtab,rtree,fts5): reuse kept module VMs, zero-copy shadow queries, and SWAR FTS5 tokenizer (F7.5)`:**
+   - `crates/sqliters-core/src/{vtab.rs,vtab_sql.rs,vdbe_host.rs,module_blob.rs}`, `crates/sqliters-types/src/vtab_api.rs`: `VTabRegistry` modül programları ve VM'leri tek `module_stmts: HashMap<String, KeptModuleStmt>` (`touches_temp`, `write_dbs` ön-hesaplı) içinde birleştirildi; `execute_internal_vtab_sql_impl` sıcak yolu önbellekli gölge yazmalarda yeniden belirteçleştirme ve tam ayrıştırma/kod-üretimi (`module_statement_prepare_check`) atlarken `ModuleExecMode::{Discard, Rows, FirstInt, FirstBlob}` + `query_sql_first_int_flags` / `query_sql_first_blob_flags` ile sıfır kopyalı tek değer okuma eklendi; `ModuleBlob` çöp kontrolü kilitsiz `AtomicBool`'a alındı.
+   - `crates/sqliters-ext/src/rtree.rs` & `crates/sqliters-btree/src/btcursor.rs`: `node_write` blob klonlaması kaldırıldı; 2B `f32` `choose_leaf` ve koordinat-odaklı `step_to_leaf` hızlı yolları eklendi; `BtShared::bc_with_parked`/`bc_save_parked`/`bc_trip_parked` içinde çağrı başına `Box<BtCursor>` ayırması kaldırıldı (`ext/rtree/rtree.c`, `btree.c`).
+   - `crates/sqliters-ext/src/{fts5_tokenize.rs,fts5_index.rs,fts5.rs,fts5/main.rs,fts5/auxfn.rs}`: `Unicode61`/`AsciiTokenizer` için 8-bayt SWAR düz-ASCII tarama + tembel `fold` tamponu, `Fts5Hash::write` tek arama, geri dönüştürülen `docsize_buf`/`sizes_buf`, önbellekli `sql_lookup_docsize` ve ağırlıksız `bm25_function` hızlı yolu eklendi (`ext/fts5/fts5_tokenize.c`, `fts5_hash.c`, `fts5_aux.c`).
+   - Hedefli doğrulama: 25 R-Tree ve FTS5 Tcl süiti **25/25 PASS (0 hata)**.
+
+2. **`8c6e9047` — `perf(vdbe,core): SWAR OP_Column header decode, vdbesort unpack reuse, write VM reuse, lazy current_row and timestamp (F7.2)`:**
+   - `crates/sqliters-vdbe/src/{vdbe.rs,vdbemem.rs,vdbeaux_rt.rs,vdbesort.rs}`: C trunk `2da5f51` karşılığı 4-bayt SWAR tek-bayt seri-tür başlık açma (`OP_Column`), yığın `[u32; 32]` + satır içi `change_encoding` koruması + tek-bayt varint (`OP_MakeRecord`), `#[inline(always)]` `Mem::set_flags`, `sqlite3_vdbe_record_unpack_into` + `SorterComparator::compare`'da `UnpackedRecord::x_record_compare` ve tek geri dönüştürülen `Vec<Mem>` (`vdbe.c`, `vdbemem.c`, `vdbesort.c`).
+   - `crates/sqliters-core/src/{lib.rs,vdbe_host.rs}`: `StmtCategory::Write` için `Statement::c_machine_vm` yeniden kullanımı (`begin_write_vm_reuse`), her `step()`'te hevesli `current_row` klonlamasının `Vdbe::result_row()` destekli tembel `OnceLock<Row>` ile değiştirilmesi, ve `stmt_timestamp_ms`'in yalnızca tarih/saat işlevlerinde tembel hesaplanması (`ensure_stmt_timestamp()`).
+
+3. **`64c95483` — `perf(pager,btree): O(1) InitPageSet bitset, single-lookup pin/write_page fast paths, and specialized BtCursor search/insert (F7.2)`:**
+   - `crates/sqliters-pager/src/{lib.rs,pcache.rs}`: `Pager::pin_btree_page_data` (tek `slot_of` aramasıyla pin + dilim), `Pager::pinned_page` doğrudan önbellek isabet yolu ve `Pager::write_page` için C `pager.c:6057` `PGHDR_WRITEABLE && subsavepoints.is_empty()` hızlı yolu.
+   - `crates/sqliters-btree/src/{lib.rs,btcursor.rs,cursor.rs}`: `BtShared::init_pages` `HashSet<Pgno>` → yoğun O(1) `Vec<u64>` bit kümesi (`InitPageSet`), 1/2/3-bayt satır içi `varint64`, özelleştirilmiş yaprak/iç `bc_table_moveto` ikili arama döngüleri, `balance()` çalışmadığında `bc_take_back`'te yalnızca yaprak `n_cell` güncellemesi, `bc_insert_inner`'da doğrudan `PageMeta → PgKind` ve boş imleç listesinde `save_cursors_for_mutation` kısa devresi (`btree.c`).
+
+4. **`50be21bf` — `perf(vdbe,json,cli,core): SWAR NOCASE/LIKE, zero-copy JSONB dispatch, and CLI/prepare fast paths (F7.2)`:**
+   - `crates/sqliters-vdbe/src/{vdbemem.rs,func_c.rs,vdbe.rs}` & `crates/sqliters-core/src/vdbe_host.rs`: `nocase_coll_func` 8-bayt SWAR eşit NUL-siz blok atlama, `like_ascii_fast` (ilk+son bayt ASCII `%literal%`/`literal%`/`%literal`/`literal`), `eval_like_registers` ve `OP_Function` içinde yerleşik `like`, `jsonb` ve 2-argümanlı JSONB `->`/`->>`/`json_extract`/`jsonb_extract` için sıfır-ayırmalı doğrudan yazmaç yönlendirmesi (`func.c`, `vdbe.c`, `vdbemem.c`).
+   - `crates/sqliters-types/src/json/{funcs.rs,mod.rs}`: `DirectJsonResult`, `eval_jsonb_extract_direct` ve `eval_jsonb_text_direct` sıfır-kopya JSONB değerlendiricileri (`json.c`).
+   - `crates/sqliters-core/src/{stmt_class.rs,cgen.rs}` & `crates/sqliters-codegen/src/sqliteint.rs`: ortak `SELECT`/`VALUES`/`INSERT`/`UPDATE`/`DELETE`/`BEGIN`/`COMMIT` deyimleri için çift belirteçleştirmeyi kaldıran `fast_head_from_sql` ve `Db::new_with_dbs`.
+   - `crates/sqliters-cli/src/main.rs`: geri dönüştürülen satır tamponlu `local_getline_into`, tembel `sync_prompt_env()`, `parameter_count() > 0` bağlama koruması, sıfır-sütun DML hızlı yolu (`PRAGMA`, `.eqp`, `MODE_WWW`, `QRF_STYLE_COUNT`/`STATS*`/`EQP`/`EXPLAIN` hariç) ve C `shell.c.in` uyumlu döngü başı `out().flush()`. (`crates/sqliters-ext/src/fts5_tokenize.rs` içinde `clippy::only_used_in_recursion` düzeltmesi dahil.)
+   - Hedefli doğrulama: `like*.test`, `json101..106.test`, `pcache2.test` **10/10 PASS**; `sqliters-cli` **100/100 PASS**.
+
+## 2. Dalga 5A Ölçüm Sonuçları (`F7.1` Tabanı `0551f2b9` ile Karşılaştırma, Canlı C `3.56.0 -O3`)
+
+### Özet Karşılaştırma
+
+| Paket / Metrik | `F7.1` Taban (`Rust/C`) | Dalga 5A (`Rust/C`) | `F7.1` Rust | Dalga 5A Rust | C `3.56.0 -O3` | Değişim | Doğrulama |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`speedbench` (14 iş yükü) geomean** | **4.06x** | **2.94x** | — | — | — | **-27.6%** | 14/14 FNV-1a ✓ |
+| `speedbench` `disk_wal` geomean (11) | 3.54x | **2.81x** | — | — | — | -20.6% | 11/11 FNV-1a ✓ |
+| `speedbench` `:memory:` ext geomean (3) | 6.70x | **3.46x** | — | — | — | -48.4% | 3/3 FNV-1a ✓ |
+| `speedbench` toplam medyan | 4.83x | **3.26x** | 1,480.76 ms | **984.40 ms** | 302.37 ms | **-33.5%** | 56/56 koşu ✓ |
+| `speedbench` Suite Peak RSS | 1.82x | 1.89x | 10,968 KiB | 11,356 KiB | 6,020 KiB | +3.5% | — |
+| **`speedtest1 --size 100` toplam (32 görev)** | **2.75x** | **2.23x** | 13,498.22 ms | **10,892.74 ms** | 4,883.00 ms | **-19.3%** | `23674002 573a4409...` ✓ |
+| `speedtest1` görev geomean | **3.28x** | **2.60x** | — | — | — | **-20.7%** | 32/32 + `--size 5` ✓ |
+| `speedtest1` Peak RSS | 1.57x | 1.58x | 15,872 KiB | **15,764 KiB** | 9,956 KiB | -0.7% | — |
+| **`./sqltest` (7 CLI ailesi) geomean** | **3.63x** | **3.26x** | — | — | — | **-10.2%** | 7/7 SHA-256 ✓ |
+| `./sqltest` toplam medyan (7 aile) | 4.17x | **3.69x** | 1,052.20 ms | **922.55 ms** | 250.30 ms | **-12.3%** | 7/7 SHA-256 ✓ |
+| CLI ikili boyutu (`--release` varsayılan) | 3.35x | 3.37x | 7,956.9 KiB | 8,005.3 KiB | 2,372.8 KiB | +0.6% | (Dalga 5B `F7.5` hedefi) |
+
+### `speedbench` İş Yükü Bazında (`W01`–`W14`)
+
+| İş Yükü | `F7.1` Rust (ms) | `F7.1` Oran | Dalga 5A Rust (ms) | Dalga 5A C (ms) | Dalga 5A Oran | Hızlanma (`F7.1→5A`) | FNV-1a |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `W01_bulk_insert_prepared` | 48.41 | 3.62x | **30.02** | 10.96 | **2.74x** | 1.61x | `cf7ef6490b505004` ✓ |
+| `W02_create_indexes` | 39.42 | 4.17x | **31.84** | 8.96 | **3.56x** | 1.24x | `d812b7af65788b97` ✓ |
+| `W03_pk_point_select` | 59.27 | 2.56x | **52.21** | 23.88 | **2.19x** | 1.14x | `5f466d818d90c0bd` ✓ |
+| `W04_secondary_idx_range` | 24.43 | 3.49x | **23.27** | 7.06 | **3.30x** | 1.05x | `902cd404f2b91383` ✓ |
+| `W05_full_scan_filter_agg` | 57.42 | 4.35x | **55.97** | 13.26 | **4.22x** | 1.03x | `44608b554d6b1493` ✓ |
+| `W06_join_group_order` | 89.69 | 3.20x | **75.76** | 26.72 | **2.84x** | 1.18x | `fda96b550d88074f` ✓ |
+| `W07_window_functions` | 206.27 | 4.44x | **170.38** | 46.28 | **3.68x** | 1.21x | `cda431c8e20d1408` ✓ |
+| `W08_indexed_update_delete` | 39.77 | 3.35x | **29.39** | 11.81 | **2.49x** | 1.35x | `1ec6462bfbcb1629` ✓ |
+| `W09_like_text_scan` | 90.10 | 5.30x | **35.37** | 16.98 | **2.08x** | **2.55x** | `b7a41e6d0b21a8a5` ✓ |
+| `W10_jsonb_extract_agg` | 54.18 | 4.97x | **31.50** | 10.79 | **2.92x** | **1.72x** | `92ab122fcccddb22` ✓ |
+| `W11_fts5_index_and_bm25` | 304.73 | 5.32x | **215.29** | 56.86 | **3.79x** | **1.42x** | `fe20e26c772a3629` ✓ |
+| `W12_rtree_insert_and_bbox` | 300.69 | 11.38x | **97.45** | 26.09 | **3.74x** | **3.09x** | `b123c883941db5cf` ✓ |
+| `W13_autocommit_wal_txns` | 16.92 | 1.57x | **15.90** | 11.05 | **1.44x** | 1.06x | `afefef885327e87a` ✓ |
+| `W14_cli_sql_script` (`50be21bf`) | 149.46 | 4.66x | **130.44** (`120.08` ön) | 34.44 (`31.68`) | **3.79x** | 1.15x | `fc7490e2b80c68e2` ✓ |
+
+### `speedtest1 --size 100` Öne Çıkan Görev İyileşmeleri (32/32 Görev)
+
+- `100` (50k unindexed INSERT): `184.88 → 127.32 ms` (`4.62x → 3.86x`)
+- `110` (50k ordered INSERT + PK): `302.08 → 198.81 ms` (`5.30x → 4.06x`)
+- `120` (50k unordered INSERT + PK): `337.44 → 228.28 ms` (`4.82x → 3.31x`)
+- `140` (10 LIKE scans): `425.16 → 246.39 ms` (`4.94x → 2.87x`)
+- `142` (10 ORDER BY unindexed): `618.69 → 400.27 ms` (`4.62x → 2.99x`)
+- `145` (10 ORDER BY + LIMIT): `329.63 → 149.44 ms` (`4.52x → 2.05x`)
+- `180` (50k INSERT w/3 indexes): `396.70 → 321.70 ms` (`2.77x → 2.28x`)
+- `200` (VACUUM): `491.65 → 387.30 ms` (`3.49x → 2.75x`)
+- `230` / `240` / `250` (UPDATEs): `3.58x → 2.74x`, `3.32x → 2.49x`, `3.48x → 2.41x`
+- `270` / `280` / `290` (DELETEs & REPLACE): `2.08x → 1.77x`, `2.83x → 2.31x`, `3.03x → 2.33x`
+- `400` / `500` (70k IPK / TEXT PK REPLACE): `3.90x → 2.71x`, `4.39x → 2.93x`
+- `410` / `510` (70k IPK / TEXT PK SELECT): `1.56x → 1.52x`, `1.65x → 1.55x`
+- `980` (`PRAGMA integrity_check`): `785.79 → 597.42 ms` (`2.51x → 1.90x`)
+- `--size 5 --verify`: `826556 2ef302098d252181c4cb98b84a8a332a8e98506910393697` (C ile %100 eşit).
+
+### `./sqltest` (7 CLI Ailesi, `50be21bf` üzerinde, `seed=20261120`)
+
+| Aile | `F7.1` Oran | Dalga 5A Rust (ms) | Dalga 5A C (ms) | Dalga 5A Oran | Rust RSS (KiB) | C RSS (KiB) | SHA-256 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `ingest/cli-import` | 3.38x | 63.46 | 20.06 | **3.16x** | 9,964 | 5,536 | ✓ |
+| `ingest/cli-read-auto` | 3.33x | 65.40 | 22.60 | **2.89x** | 8,692 | 4,264 | ✓ |
+| `ingest/cli-read-batch` | 6.80x | 263.06 | 46.40 | **5.67x** | 9,968 | 5,488 | ✓ |
+| `ingest/cli-persistent-auto` | 2.96x | 59.86 | 22.88 | **2.62x** | 8,696 | 4,636 | ✓ |
+| `ingest/cli-persistent-batch` | 5.79x | 263.75 | 45.63 | **5.78x** | 9,568 | 5,128 | ✓ |
+| `uuid-query/join-index` | 2.52x | 109.59 | 49.07 | **2.23x** | 13,584 | 8,644 | ✓ |
+| `uuid-query/join-noindex` | 2.51x | 97.43 | 43.66 | **2.23x** | 13,100 | 7,836 | ✓ |
+| **Toplam / Geomean** | **3.63x** | **922.55** | **250.30** | **3.26x** (geom) | **13,584** (maks) | **8,644** (maks) | **7/7 ✓** |
+
+## 3. Dalga 5B İçin Kalan Hedef Listesi (Tümü `> 1.00x` → `≤ 1.00x` Hedefine Doğru)
+
+1. **CLI toplu betik ve `prepare_v2` / ayrıştırıcı-kod üreteci maliyeti (`cli-read-batch`: 5.67x, `cli-persistent-batch`: 5.78x, `W14`: 3.79x):**
+   - `parse.y` / `codegen` arena yeniden kullanımı, `Db`/`Schema` klonlamalarının kaldırılması, `sqliters-syntax` belirteçleştirici + Lemon `yy_parser` yığın/vektör geri dönüşümü ve `shell.c.in` satır birleştirme/tamamlama (`complete.c`) hızlı yolu.
+2. **VDBE çekirdek tarama, pencere fonksiyonları ve sıralama (`W05`: 4.22x, `W07`: 3.68x, `W02`: 3.56x, `W04`: 3.30x, `speedtest1 110/150/160/161`: 3.65x–4.06x):**
+   - `VdbeOp` ve `Mem` bellek yerleşimini/boyutunu küçültme (C `sizeof(VdbeOp)=24`, `sizeof(Mem)=56`), `OP_Column` / `OP_AggStep` / `OP_Rowid` / `OP_Next` / `OP_SeekGE` sıcak döngüsünde `Mem` ayırmalarının ve `P4` enum şişkinliğinin azaltılması, geçici B-Tree/ephemeral cursor ve `vdbesort` sıralama yolu.
+3. **FTS5 ve R-Tree (`W11`: 3.79x, `W12`: 3.74x):**
+   - FTS5 segment birleştirme, `fts5_index` doclist kodlama/çözme, `bm25` ve R-Tree düğüm okuma/yazma + gölge tablo doğrudan `BtCursor` / sıfır-kopya `Mem` geçişleri.
+4. **JSONB ve `INSERT`/`REPLACE` B-Tree yazma (`W10`: 2.92x, `W01`: 2.74x, `speedtest1 100/120/500`: 2.93x–3.86x):**
+   - `OP_Insert` / `OP_IdxInsert` / `OP_MakeRecord` payload yazımında ara `Vec<u8>` kopyalamalarının kaldırılması, JSONB yol adımının doğrudan bayt dilimi taraması.
+5. **İkili boyutu, bellek ayak izi (Peak RSS) ve derleyici profili (`F7.5`):**
+   - Release profili (`lto = "thin"/"fat"`, `codegen-units = 1`, `strip = true`, `panic = "abort"` değerlendirmesi) ile CLI boyutunun (`8,005.3 KiB` vs `2,372.8 KiB`, 3.37x) ve Peak RSS'in (`1.58x–1.89x`) C düzeyine indirilmesi.
+
+## 4. Final Doğrulama Kapıları (Tümü `50be21bf` Üzerinde)
+
+- **`cargo clippy -j 4 --workspace --all-targets -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)** (`-p sqliters-cli --all-targets -- -D warnings` dahil).
+- **`cargo clippy -j 4 --workspace --all-features -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+- **`python3 tools/c-ref/safety_audit.py`:** **PASS** (`12` manifest, `0` harici crate, `936` sys-dışı dosya / `0` `unsafe`, `5` `sys/` dosyası / `76` `unsafe` / `0` eksik `// SAFETY:`).
+- **`bash tools/c-ref/check-profiles.sh`:** **4/4 PASS** (`bare`, `cli-ref`, `full`, `minimal`, C ile **0 fark**).
+- **`PATH=/home/hakan/github/sqliters/target/sqlite-ref/cbin:$PATH nice -n 19 cargo test --workspace --no-fail-fast -j 8`:** **`exit 0` — `passed=1775, failed=0, ignored=323`** (`phase_g_os_oom_and_enospc` ve `vacuum_backup_nfree_regression` dahil).
+
+## 5. Disk ve Süreç Hijyeni
+
+- Geçici dosya/dizinler (`/tmp/sqliters-*`, `/tmp/st1_*`, `/tmp/sqltest_*`, `target/sqlite-ref/bench_runs`, `target/c-ref-runs/tmp/*`, `tools/__pycache__`) ve `target/debug` temizlendi (`target/release`: `536 MiB`).
+- **`df -h /home/hakan/github /tmp`:**
+  ```text
+  Dosya sistemi  Boyut  Dolu   Boş Kullanım% Bağlanılan yer
+  /dev/sdb1       838G  159G  620G       21% /home/hakan/github
+  tmpfs           124G   30G   94G       25% /tmp
+  ```
+- Çalışma ağacı temiz (`git status --short` yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}`); `git push` yapılmadı; sahipsiz arka plan süreci **0**.

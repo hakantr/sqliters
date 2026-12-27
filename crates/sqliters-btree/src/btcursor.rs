@@ -286,10 +286,11 @@ fn fault(code: i32) -> SqliteError {
 }
 
 /// A slot of the cursor list of a b-tree (`BtShared.pCursor`) for a cursor of a suspended
-/// statement.
+/// statement. `cur` is `Option<Box<BtCursor>>` so `bc_with_parked` / `bc_save_parked` /
+/// `bc_trip_parked` can temporarily take it out without allocating a dummy `Box<BtCursor>`.
 #[derive(Debug)]
 pub(crate) struct BcSlot {
-    cur: Box<BtCursor>,
+    cur: Option<Box<BtCursor>>,
     in_use: bool,
     generation: u32,
 }
@@ -316,8 +317,28 @@ fn varint32(d: &[u8], off: usize) -> Option<(u32, usize)> {
 }
 
 /// `sqlite3GetVarint` at `off` (see [`varint32`] for the bytes past the page).
-#[inline]
+#[inline(always)]
 fn varint64(d: &[u8], off: usize) -> Option<(u64, usize)> {
+    let b0 = d.get(off).copied().unwrap_or(0);
+    if b0 < 0x80 {
+        return Some((u64::from(b0), 1));
+    }
+    let b1 = d.get(off + 1).copied().unwrap_or(0);
+    if b1 < 0x80 {
+        return Some((((u64::from(b0 & 0x7f)) << 7) | u64::from(b1), 2));
+    }
+    let b2 = d.get(off + 2).copied().unwrap_or(0);
+    if b2 < 0x80 {
+        return Some((
+            ((u64::from(b0 & 0x7f)) << 14) | ((u64::from(b1 & 0x7f)) << 7) | u64::from(b2),
+            3,
+        ));
+    }
+    varint64_slow(d, off)
+}
+
+#[cold]
+fn varint64_slow(d: &[u8], off: usize) -> Option<(u64, usize)> {
     let mut v: u64 = 0;
     for i in 0..9 {
         let b = d.get(off + i).copied().unwrap_or(0);
@@ -458,12 +479,18 @@ impl BtShared {
         let slot = match self.bcs.iter().position(|s| !s.in_use) {
             Some(i) => i,
             None => {
-                self.bcs.push(BcSlot { cur: Box::new(BtCursor::detached()), in_use: false, generation: 0 });
+                self.bcs.push(BcSlot { cur: None, in_use: false, generation: 0 });
                 self.bcs.len() - 1
             }
         };
         let s = &mut self.bcs[slot];
-        std::mem::swap(&mut s.cur, cur);
+        if let Some(existing) = s.cur.as_mut() {
+            std::mem::swap(existing, cur);
+        } else {
+            let detached = Box::new(BtCursor::detached());
+            let parked = std::mem::replace(cur, detached);
+            s.cur = Some(parked);
+        }
         s.in_use = true;
         s.generation = s.generation.wrapping_add(1);
         BcParked { slot: slot as u32, generation: s.generation }
@@ -474,7 +501,9 @@ impl BtShared {
     pub fn bc_unpark(&mut self, id: BcParked, cur: &mut Box<BtCursor>) -> bool {
         match self.bcs.get_mut(id.slot as usize) {
             Some(s) if s.in_use && s.generation == id.generation => {
-                std::mem::swap(&mut s.cur, cur);
+                if let Some(existing) = s.cur.as_mut() {
+                    std::mem::swap(existing, cur);
+                }
                 s.in_use = false;
                 true
             }
@@ -491,12 +520,14 @@ impl BtShared {
     /// write paths of this layer before a b-tree is modified.
     pub(crate) fn bc_save_parked(&mut self, root: Option<Pgno>) -> Result<()> {
         for i in 0..self.bcs.len() {
-            if !self.bcs[i].in_use || root.is_some_and(|r| r != self.bcs[i].cur.pgno_root) {
+            if !self.bcs[i].in_use
+                || root.is_some_and(|r| self.bcs[i].cur.as_ref().is_none_or(|c| r != c.pgno_root))
+            {
                 continue;
             }
-            let mut c = std::mem::replace(&mut self.bcs[i].cur, Box::new(BtCursor::detached()));
+            let Some(mut c) = self.bcs[i].cur.take() else { continue };
             let r = self.bc_save_for_write(&mut c);
-            self.bcs[i].cur = c;
+            self.bcs[i].cur = Some(c);
             r?;
         }
         Ok(())
@@ -512,7 +543,7 @@ impl BtShared {
             if !self.bcs[i].in_use {
                 continue;
             }
-            let mut c = std::mem::replace(&mut self.bcs[i].cur, Box::new(BtCursor::detached()));
+            let Some(mut c) = self.bcs[i].cur.take() else { continue };
             let mut fault_code = err_code;
             let mut faulted = !write_only || (c.cur_flags & BTCF_WRITE_FLAG) != 0;
             if !faulted
@@ -528,7 +559,7 @@ impl BtShared {
                 c.skip_next = fault_code;
             }
             self.bc_release_all_cursor_pages(&mut c);
-            self.bcs[i].cur = c;
+            self.bcs[i].cur = Some(c);
         }
     }
 
@@ -541,8 +572,11 @@ impl BtShared {
     /// root-page relocation).
     pub(crate) fn bc_remap_parked_roots(&mut self, old_root: Pgno, new_root: Pgno) {
         for slot in &mut self.bcs {
-            if slot.in_use && slot.cur.pgno_root == old_root {
-                slot.cur.pgno_root = new_root;
+            if slot.in_use
+                && let Some(c) = slot.cur.as_mut()
+                && c.pgno_root == old_root
+            {
+                c.pgno_root = new_root;
             }
         }
     }
@@ -591,18 +625,11 @@ impl BtShared {
         if pgno == 0 || pgno > self.pager.page_count() {
             return Err(corrupt());
         }
-        let source = self.pager.pin_btree_page(pgno, readonly)?;
         let usable = self.pager.usable_size();
         let page_size = self.pager.page_size();
         let hdr: usize = if pgno == 1 { 100 } else { 0 };
         let was_init = self.bc_page_is_init(pgno);
-        let d = match self.pager.pinned_page(pgno, source) {
-            Ok(d) => d,
-            Err(e) => {
-                self.pager.unpin_page(pgno, source);
-                return Err(e);
-            }
-        };
+        let (source, d) = self.pager.pin_btree_page_data(pgno, readonly)?;
         let mut ok = d.len() >= hdr + 12;
         let mut m = PageMeta { pgno, source, hdr: hdr as u16, ..PageMeta::default() };
         if ok {
@@ -645,10 +672,12 @@ impl BtShared {
     }
 
     /// `pPage->isInit` of a page of the cache.
+    #[inline(always)]
     fn bc_page_is_init(&self, pgno: Pgno) -> bool {
-        self.init_epoch == self.pager.pcache_epoch() && self.init_pages.contains(&pgno)
+        self.init_epoch == self.pager.pcache_epoch() && self.init_pages.contains(pgno)
     }
 
+    #[inline(always)]
     fn bc_mark_page_init(&mut self, pgno: Pgno) {
         let e = self.pager.pcache_epoch();
         if self.init_epoch != e {
@@ -1137,27 +1166,56 @@ impl BtShared {
     }
 
     /// Runs `f` with the cursor parked as `id` (see [`Self::bc_park`]) taken out of the cursor
-    /// list, and parks it again: the blob handle's cursor (vdbeblob.c keeps it open in the
-    /// handle's statement). `None`: the cursor is gone (the b-tree was replaced).
+    /// list in place without heap allocation, and returns it to the same slot: the blob handle's
+    /// cursor (vdbeblob.c keeps it open in the handle's statement). `None`: the cursor is gone.
     pub fn bc_with_parked<R>(
         &mut self,
         id: &mut BcParked,
         f: impl FnOnce(&mut BtShared, &mut BtCursor) -> R,
     ) -> Option<R> {
-        let mut cur = Box::new(BtCursor::detached());
-        if !self.bc_unpark(*id, &mut cur) {
-            return None;
-        }
+        let slot = id.slot as usize;
+        let mut cur = {
+            let s = self.bcs.get_mut(slot)?;
+            if !s.in_use || s.generation != id.generation {
+                return None;
+            }
+            s.in_use = false;
+            s.cur.take()?
+        };
         let r = f(self, &mut cur);
-        *id = self.bc_park(&mut cur);
+        if let Some(s) = self.bcs.get_mut(slot)
+            && !s.in_use
+            && s.cur.is_none()
+        {
+            s.cur = Some(cur);
+            s.in_use = true;
+            s.generation = s.generation.wrapping_add(1);
+            id.generation = s.generation;
+        } else {
+            *id = self.bc_park(&mut cur);
+        }
         Some(r)
     }
 
-    /// Closes a cursor parked as `id`.
+    /// Closes a cursor parked as `id` without allocating a temporary `Box<BtCursor>`.
     pub fn bc_close_parked(&mut self, id: BcParked) {
-        let mut cur = Box::new(BtCursor::detached());
-        if self.bc_unpark(id, &mut cur) {
+        let slot = id.slot as usize;
+        let cur = self.bcs.get_mut(slot).and_then(|s| {
+            if s.in_use && s.generation == id.generation {
+                s.in_use = false;
+                s.cur.take()
+            } else {
+                None
+            }
+        });
+        if let Some(mut cur) = cur {
             self.bc_close_cursor(&mut cur);
+            if let Some(s) = self.bcs.get_mut(slot)
+                && !s.in_use
+                && s.cur.is_none()
+            {
+                s.cur = Some(cur);
+            }
         }
     }
 
@@ -1348,28 +1406,6 @@ impl BtShared {
         }
     }
 
-    /// The integer key of cell `idx` of table page `m` (the `nCellKey` of the binary search of
-    /// `sqlite3BtreeTableMoveto`).
-    #[inline]
-    fn bc_cell_int_key(d: &[u8], m: &PageMeta, idx: usize) -> Result<i64> {
-        let mut p = Self::bc_find_cell(d, m, idx) + usize::from(m.child_ptr_size);
-        if m.leaf {
-            // skip the payload size
-            loop {
-                let b = *d.get(p).ok_or_else(corrupt)?;
-                p += 1;
-                if b < 0x80 {
-                    break;
-                }
-                if p >= d.len() {
-                    return Err(corrupt());
-                }
-            }
-        }
-        let (v, _) = varint64(d, p).ok_or_else(corrupt)?;
-        Ok(v as i64)
-    }
-
     /// `sqlite3BtreeTableMoveto(pCur, intKey, biasRight, &res)`.
     pub fn bc_table_moveto(&mut self, cur: &mut BtCursor, int_key: i64, bias_right: bool) -> Result<i32> {
         // If the cursor is already positioned at the point we are trying to move to, then
@@ -1406,34 +1442,77 @@ impl BtShared {
             let mut found_interior = false;
             {
                 let d = self.pager.pinned_page(m.pgno, m.source)?;
-                loop {
-                    let n_cell_key = Self::bc_cell_int_key(d, &m, idx as usize)?;
-                    if n_cell_key < int_key {
-                        lwr = idx + 1;
-                        if lwr > upr {
-                            c = -1;
-                            break;
+                let cell_base = usize::from(m.cell_offset);
+                let mask = d.len() - 1;
+                if m.leaf {
+                    loop {
+                        let ptr_off = cell_base + ((idx as usize) << 1);
+                        let mut p = get2(d, ptr_off) & mask;
+                        // Fast skip of payload length varint (single-byte for payloads < 128 B).
+                        let b0 = *d.get(p).ok_or_else(corrupt)?;
+                        p += 1;
+                        if b0 >= 0x80 {
+                            loop {
+                                let b = *d.get(p).ok_or_else(corrupt)?;
+                                p += 1;
+                                if b < 0x80 {
+                                    break;
+                                }
+                                if p >= d.len() {
+                                    return Err(corrupt());
+                                }
+                            }
                         }
-                    } else if n_cell_key > int_key {
-                        upr = idx - 1;
-                        if lwr > upr {
-                            c = 1;
-                            break;
+                        let (v, _) = varint64(d, p).ok_or_else(corrupt)?;
+                        let n_cell_key = v as i64;
+                        if n_cell_key < int_key {
+                            lwr = idx + 1;
+                            if lwr > upr {
+                                c = -1;
+                                break;
+                            }
+                        } else if n_cell_key > int_key {
+                            upr = idx - 1;
+                            if lwr > upr {
+                                c = 1;
+                                break;
+                            }
+                        } else {
+                            cur.ix = idx as u16;
+                            cur.cur_flags |= BTCF_VALID_NKEY;
+                            cur.info.n_key = n_cell_key;
+                            cur.info.n_size = 0;
+                            return Ok(0);
                         }
-                    } else {
-                        cur.ix = idx as u16;
-                        if !m.leaf {
+                        idx = (lwr + upr) >> 1;
+                    }
+                } else {
+                    loop {
+                        let ptr_off = cell_base + ((idx as usize) << 1);
+                        let p = (get2(d, ptr_off) & mask) + 4;
+                        let (v, _) = varint64(d, p).ok_or_else(corrupt)?;
+                        let n_cell_key = v as i64;
+                        if n_cell_key < int_key {
+                            lwr = idx + 1;
+                            if lwr > upr {
+                                c = -1;
+                                break;
+                            }
+                        } else if n_cell_key > int_key {
+                            upr = idx - 1;
+                            if lwr > upr {
+                                c = 1;
+                                break;
+                            }
+                        } else {
+                            cur.ix = idx as u16;
                             lwr = idx;
                             found_interior = true;
                             c = 0;
                             break;
                         }
-                        cur.cur_flags |= BTCF_VALID_NKEY;
-                        cur.info.n_key = n_cell_key;
-                        cur.info.n_size = 0;
-                        return Ok(0);
+                        idx = (lwr + upr) >> 1;
                     }
-                    idx = (lwr + upr) >> 1;
                 }
             }
             if !found_interior && m.leaf {
@@ -2129,7 +2208,28 @@ impl BtShared {
     /// and reads the fields of those pages again. Returns whether `balance()` ran.
     fn bc_take_back(&mut self, cur: &mut BtCursor, vc: usize) -> Result<bool> {
         let (pages, n, valid) = self.vc_take_back(vc);
-        cur.epoch = self.pager.pcache_epoch();
+        let epoch = self.pager.pcache_epoch();
+        // Fast path when `balance()` did not run: the page stack is unchanged and only the top
+        // page's `n_cell` may have changed, so skip re-reading/decoding every ancestor page.
+        if valid
+            && n > 0
+            && cur.epoch == epoch
+            && cur.i_page as usize + 1 == n
+            && (0..n).all(|i| cur.ap[i].pgno == pages[i])
+        {
+            let last = n - 1;
+            let pgno = pages[last];
+            let hdr = usize::from(cur.ap[last].hdr);
+            let d = self.pager.read_page(pgno)?;
+            if d.len() >= hdr + 12 {
+                let n_cell = get2(d, hdr + 3);
+                if usize::from(cur.ap[last].cell_offset) + 2 * n_cell <= d.len() {
+                    cur.ap[last].n_cell = n_cell as u16;
+                    return Ok(false);
+                }
+            }
+        }
+        cur.epoch = epoch;
         cur.i_page = n as i8 - 1;
         // (every page of the stack stays the cursor's, with its reference, even when reading
         // its fields fails after a pager error: C's apPage[i] are the pages themselves, and
@@ -2271,15 +2371,27 @@ impl BtShared {
         if cur.i_page < 0 {
             return Err(corrupt());
         }
-        let usable = self.pager.usable_size();
-        let pg = cur.ap[cur.i_page as usize].pgno;
+        let top_meta = cur.ap[cur.i_page as usize];
+        let pg = top_meta.pgno;
         let (k, n_cell) = {
-            let hdr = if pg == 1 { 100 } else { 0 };
-            let d = self.pager.read_page(pg)?;
-            if d.len() < hdr + 12 {
-                return Err(corrupt());
-            }
-            (crate::balance::PgKind::decode(d[hdr], usable)?, get2(d, hdr + 3))
+            let flags = match (top_meta.leaf, top_meta.int_key) {
+                (true, true) => 0x0d,
+                (false, true) => 0x05,
+                (true, false) => 0x0a,
+                (false, false) => 0x02,
+            };
+            (
+                crate::balance::PgKind {
+                    flags,
+                    leaf: top_meta.leaf,
+                    int_key: top_meta.int_key,
+                    int_key_leaf: top_meta.leaf && top_meta.int_key,
+                    child_ptr: usize::from(top_meta.child_ptr_size),
+                    max_local: u32::from(top_meta.max_local),
+                    min_local: u32::from(top_meta.min_local),
+                },
+                usize::from(top_meta.n_cell),
+            )
         };
         let mut idx = usize::from(cur.ix);
         cur.info.n_size = 0;

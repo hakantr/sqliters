@@ -447,6 +447,208 @@ fn json_all_alphanum(z: &[u8]) -> bool {
     z.iter().all(|&c| is_alnum(c) || c == b'_')
 }
 
+/// Result of [`eval_jsonb_extract_direct`] avoiding `Value` / `RuntimeValue` / `Vec` clones.
+/// Byte ranges refer into the input `blob` slice passed to [`eval_jsonb_extract_direct`].
+pub enum DirectJsonResult {
+    Null,
+    Int(i64),
+    Real(f64),
+    TextRange(usize, usize, u8),
+    TextOwned(Vec<u8>, u8),
+    BlobRange(usize, usize),
+}
+
+/// Zero-copy fast path for 1-argument `jsonb(TEXT)` when argument 0 is a UTF-8 text string:
+/// parses `text` directly into JSONB bytes without `RuntimeValue`/`String` cloning or parse-cache
+/// locking.
+pub fn eval_jsonb_text_direct(text: &[u8], max_len: usize) -> Result<Vec<u8>> {
+    if text.is_empty() {
+        return Err(err("malformed JSON"));
+    }
+    let mut p = JsonParse::new();
+    p.n_json = text.len() as u32;
+    p.z_json = Some(Bytes::Borrowed(text));
+    if let Err(m) = p.convert_text_to_blob() {
+        if m == "out of memory" {
+            return Err(SqliteError::new(ErrorCode::NoMem, m));
+        }
+        return Err(err(m));
+    }
+    let n = p.n_blob as usize;
+    if n > max_len {
+        return Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big"));
+    }
+    match p.a_blob {
+        Bytes::Owned(mut v) => {
+            v.truncate(n);
+            Ok(v)
+        }
+        other => Ok(other.as_slice()[..n].to_vec()),
+    }
+}
+
+/// Zero-copy fast path for 2-argument `json_extract` / `jsonb_extract` / `->` / `->>` when
+/// argument 0 is already a JSONB blob (`&[u8]`) and argument 1 is a UTF-8 path (`&[u8]`).
+/// Returns `None` if `blob` is not valid JSONB so the caller falls back to text-JSON parsing.
+pub fn eval_jsonb_extract_direct(
+    blob: &[u8],
+    path: &[u8],
+    func_name: &str,
+    max_len: usize,
+) -> Option<Result<DirectJsonResult>> {
+    let flags: i32 = if func_name == "->>" {
+        JSON_SQL
+    } else if func_name == "->" {
+        JSON_JSON
+    } else if func_name.eq_ignore_ascii_case("json_extract") {
+        0
+    } else if func_name.eq_ignore_ascii_case("jsonb_extract") {
+        JSON_BLOB
+    } else {
+        return None;
+    };
+    let mut p = JsonParse::new();
+    if !json_arg_is_jsonb(blob, &mut p) {
+        return None;
+    }
+    let j: u32 = if zget(path, 0) == b'$' {
+        lookup_step(&mut p, 0, PathPtr::new_at(path, 1), 0)
+    } else if (flags & JSON_ABPATH) != 0 {
+        let mut jy = JsonString::new();
+        if json_all_alphanum(path) {
+            jy.append_raw_nz(b".");
+            jy.append_raw(path);
+        } else if zget(path, 0) == b'[' && path.len() >= 3 && path[path.len() - 1] == b']' {
+            jy.append_raw(path);
+        } else {
+            jy.append_raw_nz(b".\"");
+            jy.append_raw(path);
+            jy.append_raw_nz(b"\"");
+        }
+        jy.terminate();
+        lookup_step(&mut p, 0, PathPtr::new(&jy.buf), 0)
+    } else {
+        return Some(Err(bad_path_error(path, 0)));
+    };
+    if j == JSON_LOOKUP_NOTFOUND {
+        return Some(Ok(DirectJsonResult::Null));
+    }
+    if j >= p.n_blob {
+        return Some(Err(bad_path_error(path, j)));
+    }
+    if flags & JSON_JSON != 0 {
+        let mut jz = JsonString::new();
+        translate_blob_to_text(&mut p, j, &mut jz);
+        if jz.e_err & JSTRING_OOM != 0 {
+            return Some(Err(SqliteError::new(ErrorCode::NoMem, "out of memory")));
+        }
+        if jz.e_err & JSTRING_MALFORMED != 0 {
+            return Some(Err(err("malformed JSON")));
+        }
+        if jz.buf.len() > max_len {
+            return Some(Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big")));
+        }
+        return Some(Ok(DirectJsonResult::TextOwned(jz.buf, JSON_SUBTYPE as u8)));
+    }
+    let (n, sz) = p.payload_size(j);
+    if n == 0 {
+        return Some(Err(err("malformed JSON")));
+    }
+    let tag = p.at(j) & 0x0f;
+    let start = (j + n) as usize;
+    let end = start + sz as usize;
+    match tag {
+        JSONB_NULL => {
+            if sz != 0 {
+                return Some(Err(err("malformed JSON")));
+            }
+            Some(Ok(DirectJsonResult::Null))
+        }
+        JSONB_TRUE => {
+            if sz != 0 {
+                return Some(Err(err("malformed JSON")));
+            }
+            Some(Ok(DirectJsonResult::Int(1)))
+        }
+        JSONB_FALSE => {
+            if sz != 0 {
+                return Some(Err(err("malformed JSON")));
+            }
+            Some(Ok(DirectJsonResult::Int(0)))
+        }
+        JSONB_INT5 | JSONB_INT => {
+            let z_int = &blob[start..end];
+            match json_convert_integer(z_int) {
+                JsonInt::Int(v) => Some(Ok(DirectJsonResult::Int(v))),
+                JsonInt::Real(mut r) => {
+                    let ix = usize::from(zget(z_int, 0) == b'-' || zget(z_int, 0) == b'+');
+                    if zget(z_int, ix) != b'0' || (zget(z_int, ix + 1) != b'x' && zget(z_int, ix + 1) != b'X') {
+                        r = sqlite_atof(z_int).0;
+                    }
+                    Some(Ok(DirectJsonResult::Real(r)))
+                }
+                JsonInt::Syntax => Some(Err(err("malformed JSON"))),
+            }
+        }
+        JSONB_FLOAT5 | JSONB_FLOAT => {
+            if sz == 0 {
+                return Some(Err(err("malformed JSON")));
+            }
+            let (r, rc) = sqlite_atof(&blob[start..end]);
+            if rc <= 0 {
+                return Some(Err(err("malformed JSON")));
+            }
+            Some(Ok(DirectJsonResult::Real(r)))
+        }
+        JSONB_TEXTRAW | JSONB_TEXT => {
+            if end - start > max_len {
+                return Some(Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big")));
+            }
+            Some(Ok(DirectJsonResult::TextRange(start, end, 0)))
+        }
+        JSONB_TEXT5 | JSONB_TEXTJ => {
+            let mut cx = JsonCtx::new(flags, None);
+            match return_from_blob(&mut cx, &p, j, 0) {
+                Ok(rv) => match rv.value {
+                    Value::Text(s) => Some(Ok(DirectJsonResult::TextOwned(s.into_bytes(), 0))),
+                    Value::RawText(b) => Some(Ok(DirectJsonResult::TextOwned(b, 0))),
+                    _ => Some(Ok(DirectJsonResult::Null)),
+                },
+                Err(e) => Some(Err(e)),
+            }
+        }
+        JSONB_ARRAY | JSONB_OBJECT => {
+            if flags & JSON_BLOB != 0 {
+                let b_start = j as usize;
+                let b_end = (j + n + sz) as usize;
+                if b_end - b_start > max_len {
+                    return Some(Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big")));
+                }
+                Some(Ok(DirectJsonResult::BlobRange(b_start, b_end)))
+            } else {
+                let mut jz = JsonString::new();
+                translate_blob_to_text(&mut p, j, &mut jz);
+                if jz.e_err & JSTRING_OOM != 0 {
+                    return Some(Err(SqliteError::new(ErrorCode::NoMem, "out of memory")));
+                }
+                if jz.e_err & JSTRING_MALFORMED != 0 {
+                    return Some(Err(err("malformed JSON")));
+                }
+                if jz.buf.len() > max_len {
+                    return Some(Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big")));
+                }
+                let subtype = if (flags & (JSON_SQL | JSON_BLOB)) == 0 {
+                    JSON_SUBTYPE as u8
+                } else {
+                    0
+                };
+                Some(Ok(DirectJsonResult::TextOwned(jz.buf, subtype)))
+            }
+        }
+        _ => Some(Err(err("malformed JSON"))),
+    }
+}
+
 /// `jsonExtractFunc()` (`json.c:4272`): json_extract(JSON, PATH, ...), `->` and `->>`.
 fn json_extract_func(cx: &mut JsonCtx<'_>, args: &[RuntimeValue]) -> Result<RuntimeValue> {
     let argc = args.len();

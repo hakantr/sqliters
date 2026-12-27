@@ -72,10 +72,132 @@ pub(crate) enum StmtHead {
     Other(String),
 }
 
+/// Fast zero-allocation classification of common single-statement SQL heads (`INSERT INTO tbl`,
+/// `UPDATE tbl`, `DELETE FROM tbl`, `SELECT`, `VALUES`, `BEGIN;`, `COMMIT;`) without running the
+/// full lexer (`sqliters_syntax::tokenize`). Returns `None` to fall back to the full tokenizer
+/// for any edge case (comments, quoted/qualified names, `RETURNING`, `OR`, `WITH`, `EXPLAIN`,
+/// `PRAGMA`, DDL, etc.).
+fn fast_head_from_sql(sql: &str) -> Option<StmtHead> {
+    #[inline]
+    fn skip_ws(b: &[u8], mut i: usize) -> usize {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+            i += 1;
+        }
+        i
+    }
+    #[inline]
+    fn is_ident_start(c: u8) -> bool {
+        c.is_ascii_alphabetic() || c == b'_'
+    }
+    #[inline]
+    fn is_ident_cont(c: u8) -> bool {
+        c.is_ascii_alphanumeric() || c == b'_'
+    }
+    #[inline]
+    fn read_word(b: &[u8], i: usize) -> Option<(&str, usize)> {
+        if i >= b.len() || !is_ident_start(b[i]) {
+            return None;
+        }
+        let mut j = i + 1;
+        while j < b.len() && is_ident_cont(b[j]) {
+            j += 1;
+        }
+        std::str::from_utf8(&b[i..j]).ok().map(|w| (w, j))
+    }
+    #[inline]
+    fn contains_returning_ascii(b: &[u8]) -> bool {
+        b.windows(9).any(|w| w.eq_ignore_ascii_case(b"returning"))
+    }
+
+    let b = sql.as_bytes();
+    let i = skip_ws(b, 0);
+    let (w0, i1) = read_word(b, i)?;
+    if w0.eq_ignore_ascii_case("select") || w0.eq_ignore_ascii_case("values") {
+        return Some(StmtHead::Select);
+    }
+    if w0.eq_ignore_ascii_case("insert") {
+        let i2 = skip_ws(b, i1);
+        let (w1, i3) = read_word(b, i2)?;
+        if !w1.eq_ignore_ascii_case("into") {
+            return None;
+        }
+        let i4 = skip_ws(b, i3);
+        let (tbl, i5) = read_word(b, i4)?;
+        let i6 = skip_ws(b, i5);
+        // Reject qualified names (`db.tbl`), aliases (`AS`), or RETURNING.
+        if i6 < b.len() && b[i6] == b'.' {
+            return None;
+        }
+        if contains_returning_ascii(&b[i6..]) {
+            return None;
+        }
+        return Some(StmtHead::Insert {
+            target: Some(QualifiedName::unqualified(tbl.to_owned())),
+            has_returning: false,
+        });
+    }
+    if w0.eq_ignore_ascii_case("update") {
+        let i2 = skip_ws(b, i1);
+        let (tbl, i3) = read_word(b, i2)?;
+        if tbl.eq_ignore_ascii_case("or") {
+            return None;
+        }
+        let i4 = skip_ws(b, i3);
+        if i4 < b.len() && b[i4] == b'.' {
+            return None;
+        }
+        if contains_returning_ascii(&b[i4..]) {
+            return None;
+        }
+        return Some(StmtHead::Update {
+            target: Some(QualifiedName::unqualified(tbl.to_owned())),
+            has_returning: false,
+        });
+    }
+    if w0.eq_ignore_ascii_case("delete") {
+        let i2 = skip_ws(b, i1);
+        let (w1, i3) = read_word(b, i2)?;
+        if !w1.eq_ignore_ascii_case("from") {
+            return None;
+        }
+        let i4 = skip_ws(b, i3);
+        let (tbl, i5) = read_word(b, i4)?;
+        let i6 = skip_ws(b, i5);
+        if i6 < b.len() && b[i6] == b'.' {
+            return None;
+        }
+        if contains_returning_ascii(&b[i6..]) {
+            return None;
+        }
+        return Some(StmtHead::Delete {
+            target: Some(QualifiedName::unqualified(tbl.to_owned())),
+            has_returning: false,
+        });
+    }
+    if w0.eq_ignore_ascii_case("begin") {
+        let i2 = skip_ws(b, i1);
+        if i2 == b.len() || b[i2] == b';' {
+            return Some(StmtHead::Begin { deferred: true });
+        }
+        return None;
+    }
+    if w0.eq_ignore_ascii_case("commit") || w0.eq_ignore_ascii_case("end") {
+        let i2 = skip_ws(b, i1);
+        if i2 == b.len() || b[i2] == b';' {
+            return Some(StmtHead::Commit);
+        }
+        return None;
+    }
+    None
+}
+
 impl StmtHead {
     /// Extracts a lightweight [`StmtHead`] from the first SQL statement in `sql` without building
     /// an AST. Returns `None` only when `sql` contains nothing but whitespace, comments, or `;`.
     pub(crate) fn from_sql(sql: &str) -> Option<Self> {
+        if let Some(head) = fast_head_from_sql(sql) {
+            return Some(head);
+        }
         let first = sqliters_syntax::split_first_statement(sql).0;
         let Ok(tokens) = tokenize(first) else {
             // Lexical error (unterminated literal/comment etc.): let `sqliters-codegen` report

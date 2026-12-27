@@ -1780,6 +1780,37 @@ fn fgets(r: &mut dyn BufRead, max: usize) -> Option<Vec<u8>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
+/// `local_getline()` reusing the caller's `Vec<u8>` buffer to avoid per-line heap allocation.
+pub fn local_getline_into(r: &mut dyn BufRead, z: &mut Vec<u8>) -> bool {
+    z.clear();
+    if let Ok(buf) = r.fill_buf()
+        && let Some(pos) = buf
+            .split(|&c| c == b'\n')
+            .next()
+            .map(<[u8]>::len)
+            .filter(|&n| n < buf.len())
+    {
+        let line = &buf[..pos];
+        if !line.contains(&0) {
+            let end = if pos > 0 && line[pos - 1] == b'\r' {
+                pos - 1
+            } else {
+                pos
+            };
+            z.extend_from_slice(&line[..end]);
+            r.consume(pos + 1);
+            return true;
+        }
+    }
+    match local_getline(r) {
+        Some(line) => {
+            *z = line;
+            true
+        }
+        None => false,
+    }
+}
+
 /// `local_getline()`: one line of input without its line terminator (LF or CR LF). Like the C
 /// function it works on C strings: a NUL in the input hides the rest of that read chunk.
 pub fn local_getline(r: &mut dyn BufRead) -> Option<Vec<u8>> {
@@ -2079,7 +2110,9 @@ fn bind_prepared_stmt(p: &ShellState, stmt: &mut sqliters::Statement) {
 
 /// `shell_exec()`: runs every statement of `z_sql` and renders the results.
 pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> {
-    p.sync_prompt_env();
+    if p.stdin_is_interactive || z_sql.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"prompt")) {
+        p.sync_prompt_env();
+    }
     // shell.c.in:4354-4357: while `.expert` is armed, feed the next SQL input to sqlite3expert
     // and emit the recommendation report (or cancel on error).
     if let Some(mut exp) = p.expert.take() {
@@ -2128,28 +2161,8 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
         }
         return Ok(());
     }
-    let mut spec = p.mode.spec.clone();
-    if p.mode.e_mode == MODE_INSERT && p.has_flag(SHFLG_PRESERVE_ROWID) {
-        spec.b_titles = QRF_YES;
-    }
+    let mut spec: Option<QrfSpec> = None;
     let e_style = mode_info(p.mode.e_mode).e_style;
-    if p.mode.b_auto_screen_width {
-        spec.n_screen_width = p.screen_width().min(i32::from(i16::MAX)) as i16;
-    }
-    if spec.e_blob == QRF_BLOB_AUTO
-        && e_style != qrf::QRF_STYLE_JSON
-        && e_style != qrf::QRF_STYLE_JOBJECT
-        && e_style != qrf::QRF_STYLE_INSERT
-        && e_style != qrf::QRF_STYLE_HTML
-    {
-        // The JSON and INSERT styles override eText, so for them the blob format is chosen
-        // later, within QRF.
-        spec.e_blob = match spec.e_text {
-            QRF_TEXT_RELAXED | QRF_TEXT_SQL => QRF_BLOB_SQL,
-            QRF_TEXT_JSON => QRF_BLOB_JSON,
-            _ => QRF_BLOB_TEXT,
-        };
-    }
     let mut z = z_sql;
     while !z.is_empty() {
         // SQLITE_LIMIT_SQL_LENGTH (`.limit sql_length`): the tokenizer of the C library gives
@@ -2203,46 +2216,108 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
         }
         // (shell.c.in:4252-4290: "Show the EXPLAIN QUERY PLAN if .eqp is on": the statement itself
         // is switched with sqlite3_stmt_explain(), the parameters stay bound)
-        bind_prepared_stmt(p, &mut stmt);
-        if p.mode.auto_eqp != 0 && is_explain == 0 && p.dot.n_arg == 0 {
-            let saved_timer = p.enable_timer;
-            p.enable_timer = 0;
-            let mut s2 = spec.clone();
-            s2.e_style = QRF_STYLE_AUTO;
-            let _ = stmt.reset();
-            let _ = stmt.c_stmt_explain(2);
-            let mut buf = Vec::new();
-            let _ = qrf::format_query_result(&mut stmt, 2, &s2, &mut buf);
-            eqp_write(p, &buf);
-            if p.mode.auto_eqp >= 3 {
-                let _ = stmt.reset();
-                let _ = stmt.c_stmt_explain(1);
-                let mut buf = Vec::new();
-                let _ = qrf::format_query_result(&mut stmt, 1, &s2, &mut buf);
-                eqp_write(p, &buf);
-            }
-            let _ = stmt.reset();
-            let _ = stmt.c_stmt_explain(0);
-            p.enable_timer = saved_timer;
+        if stmt.parameter_count() > 0 {
+            bind_prepared_stmt(p, &mut stmt);
         }
-        let mut s2 = spec.clone();
-
-        let rc = if is_explain != 0 && p.mode.auto_explain != 0 {
-            s2.e_style = if is_explain == 1 {
-                QRF_STYLE_EXPLAIN
-            } else {
-                QRF_STYLE_EQP
-            };
-            run_qrf(p, &mut stmt, is_explain, &s2)
-        } else if p.mode.e_mode == MODE_WWW {
-            p.outs("</PRE>\n<TABLE border='1' cellspacing='0' cellpadding='2'>\n");
-            s2.e_style = QRF_STYLE_HTML;
-            let _ = run_qrf(p, &mut stmt, is_explain, &s2);
-            p.outs("</TABLE>\n<PRE>");
-            Ok(())
+        // Fast path for non-returning statements (INSERT/UPDATE/DELETE/DDL/BEGIN/COMMIT) when
+        // neither `.eqp` nor a zero-column-emitting style (COUNT/STATS*/EQP/EXPLAIN/WWW) is
+        // active: step directly without cloning `QrfSpec`.
+        // Exclude `PRAGMA` statements because some (e.g. `PRAGMA journal_mode = WAL`) report 0
+        // columns at prepare time yet yield a result row at step time.
+        let is_pragma = stmt_sql
+            .trim_start()
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"pragma"));
+        let rc = if stmt.column_count() == 0
+            && !is_pragma
+            && p.mode.auto_eqp == 0
+            && is_explain == 0
+            && p.mode.e_mode != MODE_WWW
+            && !matches!(
+                e_style,
+                qrf::QRF_STYLE_COUNT
+                    | qrf::QRF_STYLE_STATS
+                    | qrf::QRF_STYLE_STATSEST
+                    | qrf::QRF_STYLE_STATSVM
+                    | qrf::QRF_STYLE_EQP
+                    | qrf::QRF_STYLE_EXPLAIN
+            )
+        {
+            let mut step_rc = Ok(());
+            loop {
+                match stmt.step() {
+                    Ok(sqliters::StepResult::Row(_)) => {}
+                    Ok(sqliters::StepResult::Done) => break,
+                    Err(e) => {
+                        step_rc = Err(e);
+                        break;
+                    }
+                }
+            }
+            step_rc
         } else {
-            s2.e_style = e_style;
-            run_qrf(p, &mut stmt, is_explain, &s2)
+            let base_spec = spec.get_or_insert_with(|| {
+                let mut s = p.mode.spec.clone();
+                if p.mode.e_mode == MODE_INSERT && p.has_flag(SHFLG_PRESERVE_ROWID) {
+                    s.b_titles = QRF_YES;
+                }
+                if p.mode.b_auto_screen_width {
+                    s.n_screen_width = p.screen_width().min(i32::from(i16::MAX)) as i16;
+                }
+                if s.e_blob == QRF_BLOB_AUTO
+                    && e_style != qrf::QRF_STYLE_JSON
+                    && e_style != qrf::QRF_STYLE_JOBJECT
+                    && e_style != qrf::QRF_STYLE_INSERT
+                    && e_style != qrf::QRF_STYLE_HTML
+                {
+                    s.e_blob = match s.e_text {
+                        QRF_TEXT_RELAXED | QRF_TEXT_SQL => QRF_BLOB_SQL,
+                        QRF_TEXT_JSON => QRF_BLOB_JSON,
+                        _ => QRF_BLOB_TEXT,
+                    };
+                }
+                s
+            });
+            if p.mode.auto_eqp != 0 && is_explain == 0 && p.dot.n_arg == 0 {
+                let saved_timer = p.enable_timer;
+                p.enable_timer = 0;
+                let mut s2 = base_spec.clone();
+                s2.e_style = QRF_STYLE_AUTO;
+                let _ = stmt.reset();
+                let _ = stmt.c_stmt_explain(2);
+                let mut buf = Vec::new();
+                let _ = qrf::format_query_result(&mut stmt, 2, &s2, &mut buf);
+                eqp_write(p, &buf);
+                if p.mode.auto_eqp >= 3 {
+                    let _ = stmt.reset();
+                    let _ = stmt.c_stmt_explain(1);
+                    let mut buf = Vec::new();
+                    let _ = qrf::format_query_result(&mut stmt, 1, &s2, &mut buf);
+                    eqp_write(p, &buf);
+                }
+                let _ = stmt.reset();
+                let _ = stmt.c_stmt_explain(0);
+                p.enable_timer = saved_timer;
+            }
+            let mut s2 = base_spec.clone();
+            if is_explain != 0 && p.mode.auto_explain != 0 {
+                s2.e_style = if is_explain == 1 {
+                    QRF_STYLE_EXPLAIN
+                } else {
+                    QRF_STYLE_EQP
+                };
+                run_qrf(p, &mut stmt, is_explain, &s2)
+            } else if p.mode.e_mode == MODE_WWW {
+                p.outs("</PRE>\n<TABLE border='1' cellspacing='0' cellpadding='2'>\n");
+                s2.e_style = QRF_STYLE_HTML;
+                let _ = run_qrf(p, &mut stmt, is_explain, &s2);
+                p.outs("</TABLE>\n<PRE>");
+                Ok(())
+            } else {
+                s2.e_style = e_style;
+                run_qrf(p, &mut stmt, is_explain, &s2)
+            }
         };
         if p.m_stats != 0 {
             dotcmd::display_stats(p, Some(&mut stmt));
@@ -2763,6 +2838,7 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
     let saved_n_if_at_start = p.n_if_at_start;
     p.n_if_at_start = p.n_if_level;
     let mut z_sql: Vec<u8> = Vec::new();
+    let mut z_line: Vec<u8> = Vec::new();
     let mut have_sql = false;
     let mut err_cnt = 0i32;
     let mut has_semi = false;
@@ -2781,20 +2857,20 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
             p.stdouts(&prompt);
             let _ = p.stdout.flush();
         }
-        let line = match &mut p.input {
-            Some(r) => local_getline(r.as_mut()),
+        let got_line = match &mut p.input {
+            Some(r) => local_getline_into(r.as_mut(), &mut z_line),
             None => {
                 let stdin = io::stdin();
                 let mut lock = stdin.lock();
-                local_getline(&mut lock)
+                local_getline_into(&mut lock, &mut z_line)
             }
         };
-        let Some(z_line) = line else {
+        if !got_line {
             if interactive_in {
                 p.outs("\n");
             }
             break;
-        };
+        }
         p.lineno += 1;
         if !have_sql && line_is_all_whitespace(&z_line) {
             echo_group_input(p, &z_line);
@@ -2882,6 +2958,7 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
     p.z_in_file = saved_in_file;
     p.lineno = saved_lineno;
     p.n_if_at_start = saved_n_if_at_start;
+    let _ = p.out().flush();
     err_cnt > 0
 }
 

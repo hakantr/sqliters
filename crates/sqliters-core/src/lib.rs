@@ -9977,7 +9977,9 @@ pub struct Statement {
     unparsed_tail: String,
     lifecycle: StatementLifecycle,
     /// Most recent row yielded by [`Statement::step`] (`sqlite3_column_*` accessors).
-    current_row: Option<Row>,
+    /// Populated lazily from `RunningExec::Machine`'s live `Vdbe::result_row()` only when a
+    /// caller requests `&Row` or `&Value`, avoiding a full `Row::clone()` on every `step()`.
+    current_row: std::sync::OnceLock<Row>,
     /// The error of a scan that failed after it had produced rows: reported once the rows
     /// are used up (see `StmtTxTracker::partial_rows`).
     deferred_error: Option<SqliteError>,
@@ -11901,7 +11903,7 @@ impl Statement {
             ignored_fk_parent_tables: artifacts.ignored_fk_parent_tables,
             unparsed_tail,
             lifecycle: StatementLifecycle::Ready,
-            current_row: None,
+            current_row: std::sync::OnceLock::new(),
             deferred_error: None,
             c_prepared_pragma,
             c_vacuum,
@@ -12248,47 +12250,105 @@ impl Statement {
         self.column_names.get(col_idx).map(String::as_str)
     }
 
+    /// Live VDBE result registers when the statement is paused at a row of the machine.
+    #[inline]
+    fn machine_result_row(&self) -> Option<&[sqliters_vdbe::vdbemem::Mem]> {
+        if let StatementLifecycle::Running(RunningExec::Machine { vm, .. }) = &self.lifecycle {
+            let r = vm.result_row();
+            if !r.is_empty() {
+                return Some(r);
+            }
+        }
+        None
+    }
+
     /// Most recent row produced by [`Self::step`] (`Some` while paused on `StepResult::Row`).
     #[inline]
     pub fn current_row(&self) -> Option<&Row> {
-        self.current_row.as_ref()
+        if let Some(r) = self.current_row.get() {
+            return Some(r);
+        }
+        let mems = self.machine_result_row()?;
+        Some(self.current_row.get_or_init(|| {
+            Row::new(mems.iter().map(sqliters_vdbe::vdbemem::Mem::to_module_value).collect())
+        }))
     }
 
     /// Number of columns in the current result row (`sqlite3_data_count`).
     #[inline]
     pub fn data_count(&self) -> usize {
-        self.current_row.as_ref().map_or(0, Row::len)
+        if let Some(mems) = self.machine_result_row() {
+            return mems.len();
+        }
+        self.current_row.get().map_or(0, Row::len)
     }
 
     /// Fundamental storage class of column `col_idx` in the current row (`sqlite3_column_type`).
     #[inline]
     pub fn column_type(&self, col_idx: usize) -> StorageClass {
+        if let Some(m) = self.machine_result_row().and_then(|r| r.get(col_idx)) {
+            use sqliters_vdbe::vdbemem::{MEM_BLOB, MEM_INT, MEM_INT_REAL, MEM_NULL, MEM_REAL, MEM_STR};
+            if (m.flags & MEM_NULL) != 0 {
+                return StorageClass::Null;
+            }
+            if (m.flags & (MEM_INT | MEM_INT_REAL)) != 0 {
+                return StorageClass::Integer;
+            }
+            if (m.flags & MEM_REAL) != 0 {
+                return StorageClass::Float;
+            }
+            if (m.flags & MEM_STR) != 0 {
+                return StorageClass::Text;
+            }
+            if (m.flags & MEM_BLOB) != 0 {
+                return StorageClass::Blob;
+            }
+            return StorageClass::Null;
+        }
         self.current_row
-            .as_ref()
+            .get()
             .map_or(StorageClass::Null, |r| r.column_type(col_idx))
     }
 
     /// Column `col_idx` of the current row as 32-bit signed integer (`sqlite3_column_int`).
     #[inline]
     pub fn column_int(&self, col_idx: usize) -> i32 {
-        self.current_row
-            .as_ref()
+        if let Some(m) = self.machine_result_row().and_then(|r| r.get(col_idx)) {
+            use sqliters_vdbe::vdbemem::{MEM_INT, MEM_INT_REAL};
+            if (m.flags & (MEM_INT | MEM_INT_REAL)) != 0 {
+                return m.i as i32;
+            }
+        }
+        self.current_row()
             .map_or(0, |r| r.column_int(col_idx))
     }
 
     /// Column `col_idx` of the current row as 64-bit signed integer (`sqlite3_column_int64`).
     #[inline]
     pub fn column_int64(&self, col_idx: usize) -> i64 {
-        self.current_row
-            .as_ref()
+        if let Some(m) = self.machine_result_row().and_then(|r| r.get(col_idx)) {
+            use sqliters_vdbe::vdbemem::{MEM_INT, MEM_INT_REAL};
+            if (m.flags & (MEM_INT | MEM_INT_REAL)) != 0 {
+                return m.i;
+            }
+        }
+        self.current_row()
             .map_or(0, |r| r.column_int64(col_idx))
     }
 
     /// Column `col_idx` of the current row as 64-bit IEEE float (`sqlite3_column_double`).
     #[inline]
     pub fn column_double(&self, col_idx: usize) -> f64 {
-        self.current_row
-            .as_ref()
+        if let Some(m) = self.machine_result_row().and_then(|r| r.get(col_idx)) {
+            use sqliters_vdbe::vdbemem::{MEM_INT, MEM_INT_REAL, MEM_REAL};
+            if (m.flags & MEM_REAL) != 0 {
+                return m.r;
+            }
+            if (m.flags & (MEM_INT | MEM_INT_REAL)) != 0 {
+                return m.i as f64;
+            }
+        }
+        self.current_row()
             .map_or(0.0, |r| r.column_double(col_idx))
     }
 
@@ -12296,8 +12356,7 @@ impl Statement {
     /// invalid UTF-8; use [`Self::column_text_bytes`] for lossless raw bytes).
     #[inline]
     pub fn column_text(&self, col_idx: usize) -> Option<String> {
-        self.current_row
-            .as_ref()
+        self.current_row()
             .and_then(|r| r.column_text(col_idx))
     }
 
@@ -12305,32 +12364,46 @@ impl Statement {
     /// preserving `Value::RawText` without `U+FFFD` corruption, `C-47`).
     #[inline]
     pub fn column_text_bytes(&self, col_idx: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
-        self.current_row
-            .as_ref()
+        if let Some(m) = self.machine_result_row().and_then(|r| r.get(col_idx)) {
+            use sqliters_vdbe::vdbemem::{MEM_STR, MEM_ZERO};
+            if (m.flags & MEM_STR) != 0 && (m.flags & MEM_ZERO) == 0 && m.enc == 1 {
+                return Some(std::borrow::Cow::Borrowed(&m.z));
+            }
+        }
+        self.current_row()
             .and_then(|r| r.column_text_bytes(col_idx))
     }
 
     /// Byte length of column `col_idx` in the current row (`sqlite3_column_bytes`).
     #[inline]
     pub fn column_bytes(&self, col_idx: usize) -> usize {
-        self.current_row
-            .as_ref()
+        if let Some(m) = self.machine_result_row().and_then(|r| r.get(col_idx)) {
+            use sqliters_vdbe::vdbemem::{MEM_BLOB, MEM_STR, MEM_ZERO};
+            if (m.flags & (MEM_STR | MEM_BLOB)) != 0 && m.enc == 1 {
+                return m.z.len() + if (m.flags & MEM_ZERO) != 0 { m.n_zero.max(0) as usize } else { 0 };
+            }
+        }
+        self.current_row()
             .map_or(0, |r| r.column_bytes(col_idx))
     }
 
     /// Column `col_idx` of the current row as raw bytes (`sqlite3_column_blob`).
     #[inline]
     pub fn column_blob(&self, col_idx: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
-        self.current_row
-            .as_ref()
+        if let Some(m) = self.machine_result_row().and_then(|r| r.get(col_idx)) {
+            use sqliters_vdbe::vdbemem::{MEM_BLOB, MEM_ZERO};
+            if (m.flags & MEM_BLOB) != 0 && (m.flags & MEM_ZERO) == 0 {
+                return Some(std::borrow::Cow::Borrowed(&m.z));
+            }
+        }
+        self.current_row()
             .and_then(|r| r.column_blob(col_idx))
     }
 
     /// Raw [`Value`] reference for column `col_idx` in the current row (`sqlite3_column_value`).
     #[inline]
     pub fn column_value(&self, col_idx: usize) -> Option<&Value> {
-        self.current_row
-            .as_ref()
+        self.current_row()
             .and_then(|r| r.column_value(col_idx))
     }
 
@@ -12771,7 +12844,7 @@ impl Statement {
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        self.current_row = None;
+        self.current_row.take();
         self.c_write_schema_retries = 0;
         self.deferred_error = None;
         if self.profile_start.is_some() {
@@ -12811,7 +12884,7 @@ impl Statement {
         let Some(hid) = self.handle_id else {
             return Err(SqliteError::misuse("statement already finalized"));
         };
-        self.current_row = None;
+        self.current_row.take();
         // (sqlite3VdbeRewind: pc = -1) whether the statement ran an instruction, `p->pc>=0`
         let unstarted = std::mem::take(&mut self.c_v1_expired_before_run);
         let col_oom = std::mem::take(&mut self.c_column_malloc_failed);
@@ -13196,11 +13269,13 @@ impl Statement {
     /// on a statement in `Halted` (`Done` or post-error) automatically rewinds under the held
     /// connection lease, preserves bound parameters, and starts a fresh execution.
     pub fn step(&mut self) -> Result<StepResult> {
+        self.current_row.take();
         let res = self.step_inner();
-        self.current_row = match &res {
-            Ok(StepResult::Row(row)) => Some(row.clone()),
-            _ => None,
-        };
+        if let Ok(StepResult::Row(ref row)) = res
+            && !matches!(self.lifecycle, StatementLifecycle::Running(RunningExec::Machine { .. }))
+        {
+            let _ = self.current_row.set(row.clone());
+        }
         self.shared.mirror_error_offset.store(-1, Ordering::Relaxed);
         #[cfg(feature = "unlock-notify")]
         if !matches!(res, Ok(StepResult::Row(_)))
@@ -13505,7 +13580,7 @@ impl Statement {
         let Some(hid) = self.handle_id else {
             return Err(SqliteError::misuse("statement already finalized"));
         };
-        self.current_row = None;
+        self.current_row.take();
 
         // vdbeapi.c:838-850 (`sqlite3Step`): if `columnMallocFailure` set `p->rc = SQLITE_NOMEM`
         // during a prior `sqlite3_column_*` call on the current row, halt immediately with NOMEM
@@ -14355,9 +14430,6 @@ impl Statement {
                 let param_zero = &self.param_zero;
                 let param_ptr = &self.param_ptr;
                 let prev_ts = inner.runtime.stmt_timestamp_ms;
-                if prev_ts.is_none() {
-                    inner.runtime.stmt_timestamp_ms = Some(inner.db_set.current_unix_millis());
-                }
                 let mut expire_self_only = false;
                 let legacy_view_schema_changed = false;
                 let returning = stmt_ref.has_returning()
@@ -14372,6 +14444,11 @@ impl Statement {
                 let mut vm_steps = (returning && machine_write_ref.is_some() && !step_live_vm)
                     .then(vdbe_host::ReturningVmSteps::default);
                 let prior_write_counters = self.write_vm_counters;
+                let mut reusable_vm = if step_live_vm {
+                    self.c_machine_vm.take()
+                } else {
+                    None
+                };
                 let mut parked_vm = None;
                 let exec_res = {
                     inner.with_exec_ctx(
@@ -14382,14 +14459,10 @@ impl Statement {
                     |ctx| {
                         if let Some(prog) = machine_write_ref {
                             // (test oracle: C's program for the statement, on the machine)
-                            if ctx.inner.runtime.stmt_timestamp_ms.is_none() {
-                                ctx.inner.runtime.stmt_timestamp_ms =
-                                    Some(ctx.inner.db_set.current_unix_millis());
-                            }
                             if step_live_vm {
-                                let mut vm = Box::new(vdbe_host::begin_write_vm(
-                                    ctx, prog, (params_ref, param_text_encodings, param_zero, param_ptr), raw_sql_ref,
-                                )?);
+                                let mut vm = vdbe_host::begin_write_vm_reuse(
+                                    ctx, prog, reusable_vm.take(), (params_ref, param_text_encodings, param_zero, param_ptr), raw_sql_ref,
+                                )?;
                                 vm.a_counter = prior_write_counters;
                                 let step = vdbe_host::step_parked_write(ctx, &mut vm, false, raw_sql_ref);
                                 parked_vm = Some(vm);
@@ -14407,6 +14480,9 @@ impl Statement {
                     },
                 )
                 };
+                if let Some(vm) = reusable_vm {
+                    self.c_machine_vm = Some(vm);
+                }
                 inner.runtime.stmt_timestamp_ms = prev_ts;
                 if expire_self_only {
                     // OP_Expire with P1 set ran in C's program (sqlite3VdbeRunOnlyOnce, ATTACH)
@@ -14513,7 +14589,11 @@ impl Statement {
                                 },
                                 shared,
                             );
-                            return self.complete_parked_returning(inner, &mut vm, completion);
+                            let res = self.complete_parked_returning(inner, &mut vm, completion);
+                            if !vm.not_halted {
+                                self.c_machine_vm = Some(vm);
+                            }
+                            return res;
                         }
                         if let Some(steps) = &vm_steps {
                             debug_assert_eq!(steps.rows.len(), out.rows.len());
@@ -14701,7 +14781,11 @@ impl Statement {
                     },
                     shared,
                 );
-                self.complete_parked_returning(inner, &mut state.vm, completion)
+                let res = self.complete_parked_returning(inner, &mut state.vm, completion);
+                if !state.vm.not_halted {
+                    self.c_machine_vm = Some(state.vm);
+                }
+                res
             }
             Err(error) => {
                 let mut final_err = inner.abort_write_statement(hid, &error, state.abort_snapshot, shared);

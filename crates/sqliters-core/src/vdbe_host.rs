@@ -407,6 +407,13 @@ impl<'a> MachineHost<'a> {
         Err(SqliteError::new(ErrorCode::Error, format!("unable to use function {name} in the requested context")))
     }
 
+    #[inline]
+    fn ensure_stmt_timestamp(&mut self) {
+        if self.inner.runtime.stmt_timestamp_ms.is_none() {
+            self.inner.runtime.stmt_timestamp_ms = Some(self.inner.db_set.current_unix_millis());
+        }
+    }
+
     fn svc(&mut self) -> ExecutionContext<'_> {
         ExecutionContext {
             interrupt_flag: &self.inner.active_interrupt_flag,
@@ -662,6 +669,9 @@ macro_rules! host_common {
                     args, svc.runtime, svc.strict_subtype,
                 );
             }
+            if is_datetime_builtin(&func.name) {
+                self.ensure_stmt_timestamp();
+            }
             match self.svc().call_scalar(&func.name, args) {
                 // rtreecheck(): rtreeCheckTable runs SQL of its own on the connection
                 Err(e) if e.code == ErrorCode::Internal && e.message == "__sqliters_builtin_rtreecheck__" => {
@@ -677,6 +687,9 @@ macro_rules! host_common {
             args: &[RuntimeValue],
             context: u16,
         ) -> Result<RuntimeValue> {
+            if is_datetime_builtin(&func.name) {
+                self.ensure_stmt_timestamp();
+            }
             let svc = self.svc();
             if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
                 && svc.functions.find_scalar(&func.name, args.len()).is_none()
@@ -1035,6 +1048,13 @@ impl VdbeHost for MachineHost<'_> {
         let mut rt = CollRt::from_custom(collation);
         rt.scoped = scoped;
         Some(rt)
+    }
+
+    fn like_pattern_limit(&self) -> usize {
+        self.inner
+            .runtime
+            .like_pattern_limit
+            .map_or(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH, |l| l.max(0) as usize)
     }
 
     fn limit_length(&self) -> i32 {
@@ -1539,6 +1559,13 @@ impl WriteHost<'_, '_> {
         crate::call_scoped_collation_in_session(&shared, &mut *self.ctx.inner, &callback, a, b)
     }
 
+    #[inline]
+    fn ensure_stmt_timestamp(&mut self) {
+        if self.ctx.inner.runtime.stmt_timestamp_ms.is_none() {
+            self.ctx.inner.runtime.stmt_timestamp_ms = Some(self.ctx.inner.db_set.current_unix_millis());
+        }
+    }
+
     fn svc(&mut self) -> ExecutionContext<'_> {
         ExecutionContext {
             interrupt_flag: &self.ctx.inner.active_interrupt_flag,
@@ -1779,6 +1806,14 @@ impl VdbeHost for WriteHost<'_, '_> {
                 connected.push((i_db, table));
             }
         }
+    }
+
+    fn like_pattern_limit(&self) -> usize {
+        self.ctx
+            .inner
+            .runtime
+            .like_pattern_limit
+            .map_or(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH, |l| l.max(0) as usize)
     }
 
     fn limit_length(&self) -> i32 {
@@ -3154,7 +3189,7 @@ pub(crate) fn run_write(
     sql: &str,
     mut returning_steps: Option<&mut ReturningVmSteps>,
 ) -> Result<crate::exec_ctx::QueryOutput> {
-    let mut vm = begin_write_vm(ctx, prog, params, sql)?;
+    let mut vm = begin_write_vm_reuse(ctx, prog, None, params, sql)?;
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let res = with_write_host(ctx, |host| {
         let mut previous_steps = 0;
@@ -3185,16 +3220,17 @@ pub(crate) fn run_write(
     res.map(|()| crate::exec_ctx::QueryOutput { column_names: Vec::new(), rows })
 }
 
-pub(crate) fn begin_write_vm(
+pub(crate) fn begin_write_vm_reuse(
     ctx: &mut ExecContext<'_>,
     prog: &Arc<Program>,
+    reusable: Option<Box<Vdbe>>,
     params: BoundParams<'_>,
     sql: &str,
-) -> Result<Vdbe> {
+) -> Result<Box<Vdbe>> {
     // vdbe.c OP_Transaction (xSavepoint of a module) fails inside sqlite3VdbeExec, so its
     // SQLITE_CORRUPT reaches "abort_due_to_error: if( rc==SQLITE_CORRUPT && db->autoCommit==0 )
     // db->flags |= SQLITE_CorruptRdOnly" like any other error of the statement.
-    let res = begin_write_vm_inner(ctx, prog, params, sql);
+    let res = begin_write_vm_inner(ctx, prog, reusable, params, sql);
     crate::txn::note_corrupt_in_transaction(ctx, &res);
     res
 }
@@ -3202,9 +3238,10 @@ pub(crate) fn begin_write_vm(
 fn begin_write_vm_inner(
     ctx: &mut ExecContext<'_>,
     prog: &Arc<Program>,
+    reusable: Option<Box<Vdbe>>,
     params: BoundParams<'_>,
     sql: &str,
-) -> Result<Vdbe> {
+) -> Result<Box<Vdbe>> {
     // `Vdbe.usesStmtJournal` (C: `isMultiWrite && mayAbort`): without it C opens no
     // statement transaction.
     sqliters_types::dtrace!("TR|stmt|usj|v={}", u8::from(prog.uses_stmt_journal));
@@ -3218,7 +3255,10 @@ fn begin_write_vm_inner(
             ctx.stmt_tx.no_stmt_journal = true;
         }
     }
-    let mut vm = Vdbe::new(Arc::clone(prog));
+    let mut vm = match reusable {
+        Some(vm) if Arc::ptr_eq(&vm.prog, prog) => vm,
+        _ => Box::new(Vdbe::new(Arc::clone(prog))),
+    };
     vm.rewind();
     bind_machine_parameters(&mut vm, params, ctx.encoding())?;
     vm.trace_sql(sql);
@@ -3439,6 +3479,34 @@ fn run_module_statement_once(
     sql: &str,
     params: &[Value],
 ) -> Option<Result<(Vec<Vec<Value>>, u64)>> {
+    let mut mode = ModuleExecMode::Rows(Vec::new());
+    let n_change = match run_module_statement_once_mode(ctx, sql, params, &mut mode)? {
+        Ok(n) => n,
+        Err(e) => return Some(Err(e)),
+    };
+    let ModuleExecMode::Rows(rows) = mode else {
+        unreachable!();
+    };
+    Some(Ok((rows, n_change)))
+}
+
+pub(crate) enum ModuleExecMode<'a> {
+    /// Discard result rows (for `execute_sql*`).
+    Discard,
+    /// Collect all result rows (or only the first when `MODULE_FIRST_ROW_ONLY` is set).
+    Rows(Vec<Vec<Value>>),
+    /// Stop after the first result row and decode column 0 as an integer.
+    FirstInt(Option<i64>),
+    /// Stop after the first result row and copy column 0 bytes into the provided buffer.
+    FirstBlob(&'a mut Vec<u8>, bool),
+}
+
+fn run_module_statement_once_mode(
+    ctx: &mut ExecContext<'_>,
+    sql: &str,
+    params: &[Value],
+    mode: &mut ModuleExecMode<'_>,
+) -> Option<Result<u64>> {
     // sqlite3LockAndPrepare -> sqlite3Prepare -> sqlite3RunParser -> sqlite3ReadSchema
     // (build.c:430-434, prepare.c:459-478): the module's statement reads a schema the statement running it left
     // unloaded (sqlite3RollbackAll -> sqlite3ResetAllSchemasOfConnection)
@@ -3453,89 +3521,97 @@ fn run_module_statement_once(
             &crate::cgen::DbState::of_ctx(ctx), &ctx.inner.functions, &ctx.inner.collations, ctx.inner.schema_generation,
         )
     };
-    let prog = match ctx.inner.db_set.vtab_registry().module_program(sql, key) {
-        Some(prog) => prog,
-        None => {
-            if let Err(e) = ctx.inner.c_read_pending_schema_rows() {
-                return Some(Err(e));
-            }
-            // (C connects a virtual table the generator meets as it codes the statement,
-            // vtabCallConstructor(): one not connected yet is connected and the statement
-            // prepared again - PRAGMA table_list of a renamed fts5 table)
-            let mut tried: Vec<(usize, String)> = Vec::new();
-            let (res, tail) = loop {
-                let outer = crate::cgen::begin_vtab_miss_log();
-                let (res, tail) = {
-                    let ctx = &*ctx;
-                    // (sqlite3_prepare_v3() of the module's statement: its flags)
-                    let module_flags = crate::cgen::module_prep_flags();
-                    let _prep_flags = (module_flags != 0).then(|| crate::cgen::PrepFlagsScope::enter(module_flags));
-                    crate::cgen::prepare_nested(
-                        &crate::cgen::DbState::of_ctx(ctx),
-                        &ctx.inner.functions,
-                        &ctx.inner.collations,
-                        sql,
-                        // (the module's statements are not shown to the authorizer: C shows
-                        // them once, when the module prepares the statement it keeps - F1.10)
-                        true,
-                        None,
-                    )
+    let (vm, touches_temp, uses_stmt_journal, write_dbs) =
+        match ctx.inner.db_set.vtab_registry_mut().take_kept_module_stmt(sql, key) {
+            Some(kept) => kept,
+            None => {
+                if let Err(e) = ctx.inner.c_read_pending_schema_rows() {
+                    return Some(Err(e));
+                }
+                // (C connects a virtual table the generator meets as it codes the statement,
+                // vtabCallConstructor(): one not connected yet is connected and the statement
+                // prepared again - PRAGMA table_list of a renamed fts5 table)
+                let mut tried: Vec<(usize, String)> = Vec::new();
+                let (res, tail) = loop {
+                    let outer = crate::cgen::begin_vtab_miss_log();
+                    let (res, tail) = {
+                        let ctx = &*ctx;
+                        // (sqlite3_prepare_v3() of the module's statement: its flags)
+                        let module_flags = crate::cgen::module_prep_flags();
+                        let _prep_flags = (module_flags != 0).then(|| crate::cgen::PrepFlagsScope::enter(module_flags));
+                        crate::cgen::prepare_nested(
+                            &crate::cgen::DbState::of_ctx(ctx),
+                            &ctx.inner.functions,
+                            &ctx.inner.collations,
+                            sql,
+                            // (the module's statements are not shown to the authorizer: C shows
+                            // them once, when the module prepares the statement it keeps - F1.10)
+                            true,
+                            None,
+                        )
+                    };
+                    let misses = crate::cgen::end_vtab_miss_log(outer);
+                    let mut connected = false;
+                    for (i_db, table) in misses {
+                        if tried.iter().any(|(d, t)| *d == i_db && t.eq_ignore_ascii_case(&table)) {
+                            continue;
+                        }
+                        if let Err(e) = crate::vtab::ensure_vtab_connected(ctx, DatabaseId(i_db), &table, true) {
+                            return Some(Err(e));
+                        }
+                        tried.push((i_db, table));
+                        connected = true;
+                    }
+                    if !connected {
+                        break (res, tail);
+                    }
                 };
-                let misses = crate::cgen::end_vtab_miss_log(outer);
-                let mut connected = false;
-                for (i_db, table) in misses {
-                    if tried.iter().any(|(d, t)| *d == i_db && t.eq_ignore_ascii_case(&table)) {
-                        continue;
+                let prog = match res {
+                    PrepareResult::Program(p) => p,
+                    // (sqlite3_prepare of the statement failed: the module gets C's error)
+                    PrepareResult::Error { code, message, .. } => {
+                        return Some(Err(SqliteError::with_extended(code, message)));
                     }
-                    if let Err(e) = crate::vtab::ensure_vtab_connected(ctx, DatabaseId(i_db), &table, true) {
-                        return Some(Err(e));
+                    PrepareResult::Unsupported(_) => return None,
+                };
+                if tail < sql.len()
+                    && !sql[tail..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';').is_empty()
+                {
+                    return None;
+                }
+                // (a module that steps an `EXPLAIN <sql>` statement it prepared - ext/misc/explain.c:
+                // sqlite3_step() on it is sqlite3VdbeList(), one row per instruction)
+                if prog.explain != 0 {
+                    let trig_eqp = ctx.inner.db_set.c_flags_toggled()
+                        & sqliters_codegen::consts::SQLITE_TriggerEQP
+                        != 0;
+                    if let ModuleExecMode::Rows(rows) = mode {
+                        *rows = crate::c_list_rows(&prog, ctx.encoding(), trig_eqp);
                     }
-                    tried.push((i_db, table));
-                    connected = true;
+                    return Some(Ok(0));
                 }
-                if !connected {
-                    break (res, tail);
+                // (SAVEPOINT / RELEASE / ROLLBACK TO code no sqlite3BeginWriteOperation, but their
+                // opcodes change the connection's transaction state: the write machine runs them)
+                let transaction_control = prog.a_op.iter()
+                    .any(|op| matches!(op.opcode, sqliters_vdbe::opcodes::OP_Savepoint));
+                let unsupported = if prog.read_only && !transaction_control {
+                    sqliters_vdbe::vdbe::unsupported_reason(&prog)
+                } else {
+                    sqliters_vdbe::vdbe::unsupported_reason_write(&prog)
+                };
+                if unsupported.is_some() {
+                    return None;
                 }
-            };
-            let prog = match res {
-                PrepareResult::Program(p) => p,
-                // (sqlite3_prepare of the statement failed: the module gets C's error)
-                PrepareResult::Error { code, message, .. } => {
-                    return Some(Err(SqliteError::with_extended(code, message)));
-                }
-                PrepareResult::Unsupported(_) => return None,
-            };
-            if tail < sql.len()
-                && !sql[tail..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';').is_empty()
-            {
-                return None;
+                let prog = Arc::new(*prog);
+                let (touches_temp, uses_stmt_journal, write_dbs) = ctx
+                    .inner
+                    .db_set
+                    .vtab_registry_mut()
+                    .keep_module_program(sql, key, Arc::clone(&prog));
+                (Vdbe::new(prog), touches_temp, uses_stmt_journal, write_dbs)
             }
-            // (a module that steps an `EXPLAIN <sql>` statement it prepared - ext/misc/explain.c:
-            // sqlite3_step() on it is sqlite3VdbeList(), one row per instruction)
-            if prog.explain != 0 {
-                let trig_eqp = ctx.inner.db_set.c_flags_toggled()
-                    & sqliters_codegen::consts::SQLITE_TriggerEQP
-                    != 0;
-                return Some(Ok((crate::c_list_rows(&prog, ctx.encoding(), trig_eqp), 0)));
-            }
-            // (SAVEPOINT / RELEASE / ROLLBACK TO code no sqlite3BeginWriteOperation, but their
-            // opcodes change the connection's transaction state: the write machine runs them)
-            let transaction_control = prog.a_op.iter()
-                .any(|op| matches!(op.opcode, sqliters_vdbe::opcodes::OP_Savepoint));
-            let unsupported = if prog.read_only && !transaction_control {
-                sqliters_vdbe::vdbe::unsupported_reason(&prog)
-            } else {
-                sqliters_vdbe::vdbe::unsupported_reason_write(&prog)
-            };
-            if unsupported.is_some() {
-                return None;
-            }
-            let prog = Arc::new(*prog);
-            ctx.inner.db_set.vtab_registry_mut().keep_module_program(sql, key, Arc::clone(&prog));
-            prog
-        }
-    };
-    run_module_program(ctx, prog, sql, params)
+        };
+    run_module_program_mode(ctx, vm, touches_temp, uses_stmt_journal, &write_dbs, sql, params, mode)
 }
 
 thread_local! {
@@ -3567,6 +3643,25 @@ pub(crate) fn run_kept_module_statement(
     sql: &str,
     params: &[Value],
 ) -> Option<Result<(Vec<Vec<Value>>, u64)>> {
+    let mut mode = ModuleExecMode::Rows(Vec::new());
+    let n_change = match run_kept_module_statement_mode(ctx, sql, params, &mut mode)? {
+        Ok(n) => n,
+        Err(e) => return Some(Err(e)),
+    };
+    let ModuleExecMode::Rows(rows) = mode else {
+        unreachable!();
+    };
+    Some(Ok((rows, n_change)))
+}
+
+/// Runs a kept module statement with a custom [`ModuleExecMode`] (discard rows, first int,
+/// or first blob), returning `None` if not currently kept for the active connection key.
+pub(crate) fn run_kept_module_statement_mode(
+    ctx: &mut ExecContext<'_>,
+    sql: &str,
+    params: &[Value],
+    mode: &mut ModuleExecMode<'_>,
+) -> Option<Result<u64>> {
     let entered = !ctx.inner.db_set.all_btrees_held();
     if entered {
         ctx.inner.db_set.enter_btrees();
@@ -3578,8 +3673,9 @@ pub(crate) fn run_kept_module_statement(
                 &crate::cgen::DbState::of_ctx(ctx), &ctx.inner.functions, &ctx.inner.collations, ctx.inner.schema_generation,
             )
         };
-        let prog = ctx.inner.db_set.vtab_registry().module_program(sql, key)?;
-        match run_module_program(ctx, Arc::clone(&prog), sql, params) {
+        let (vm, touches_temp, uses_stmt_journal, write_dbs) =
+            ctx.inner.db_set.vtab_registry_mut().take_kept_module_stmt(sql, key)?;
+        match run_module_program_mode(ctx, vm, touches_temp, uses_stmt_journal, &write_dbs, sql, params, mode) {
             Some(Err(e)) if e.code == ErrorCode::Schema => None,
             r => r,
         }
@@ -3590,19 +3686,53 @@ pub(crate) fn run_kept_module_statement(
     out
 }
 
-fn run_module_program(
+/// Executes a module statement with a custom [`ModuleExecMode`] (preparing and caching it if
+/// not already kept, and retrying on `SQLITE_SCHEMA` like [`run_module_statement`]).
+pub(crate) fn run_module_statement_mode(
     ctx: &mut ExecContext<'_>,
-    prog: Arc<Program>,
     sql: &str,
     params: &[Value],
-) -> Option<Result<(Vec<Vec<Value>>, u64)>> {
+    mode: &mut ModuleExecMode<'_>,
+) -> Option<Result<u64>> {
+    let entered = !ctx.inner.db_set.all_btrees_held();
+    if entered {
+        ctx.inner.db_set.enter_btrees();
+    }
+    let out = (|| {
+        for _ in 0..crate::SQLITE_MAX_SCHEMA_RETRY {
+            match run_module_statement_once_mode(ctx, sql, params, mode)? {
+                Err(e) if e.code == ErrorCode::Schema => {
+                    if let Err(e) = reload_changed_schemas(ctx) {
+                        return Some(Err(e));
+                    }
+                }
+                r => return Some(r),
+            }
+        }
+        Some(Err(SqliteError::new(ErrorCode::Schema, "database schema has changed")))
+    })();
+    if entered {
+        ctx.inner.db_set.leave_btrees();
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_module_program_mode(
+    ctx: &mut ExecContext<'_>,
+    mut vm: Vdbe,
+    touches_temp: bool,
+    uses_stmt_journal: bool,
+    write_dbs: &[DatabaseId],
+    sql: &str,
+    params: &[Value],
+    mode: &mut ModuleExecMode<'_>,
+) -> Option<Result<u64>> {
     let encoding = ctx.encoding();
     // sqlite3CodeVerifySchema(pParse, 1): a statement that verifies the TEMP schema (its
     // OP_Transaction on database 1) opens the TEMP database while it is prepared
     // (sqlite3OpenTempDatabase)
-    if !ctx.inner.db_set.is_temp_open()
-        && prog.a_op.iter().any(|op| op.opcode == sqliters_vdbe::opcodes::OP_Transaction && op.p1 == 1)
-    {
+    if touches_temp && !ctx.inner.db_set.is_temp_open() {
         let writable_schema = ctx.inner.writable_schema;
         if let Err(e) = ctx.inner.db_set.ensure_temp_open(encoding, writable_schema) {
             return Some(Err(e));
@@ -3613,14 +3743,8 @@ fn run_module_program(
     // statement is reading (nVdbeRead>1), so a statement that may abort opens a statement
     // transaction on each database it writes, unless the calling statement holds one.
     let mut stmt_journals: Vec<(DatabaseId, usize)> = Vec::new();
-    if prog.uses_stmt_journal && ctx.stmt_tx.stmt_sp_slot.is_none() {
-        let mut dbs: Vec<usize> = prog.a_op.iter()
-            .filter(|op| op.opcode == sqliters_vdbe::opcodes::OP_Transaction && op.p2 != 0)
-            .map(|op| op.p1 as usize)
-            .collect();
-        dbs.dedup();
-        for i_db in dbs {
-            let db_id = DatabaseId(i_db);
+    if uses_stmt_journal && ctx.stmt_tx.stmt_sp_slot.is_none() && !write_dbs.is_empty() {
+        for &db_id in write_dbs {
             if let Err(e) = ctx.ensure_write_db(db_id, false) {
                 close_module_stmt_journals(ctx, &stmt_journals, false);
                 return Some(Err(e));
@@ -3636,10 +3760,6 @@ fn run_module_program(
             }
         }
     }
-    let mut vm = match ctx.inner.db_set.vtab_registry_mut().take_module_vm(sql) {
-        Some(vm) => vm,
-        None => Vdbe::new(prog),
-    };
     vm.rewind();
     // sqlite3_bind_text/blob (vdbeapi.c bindText): a copy that cannot be allocated is
     // SQLITE_NOMEM from the bind call (`sqlite3ApiExit`), not a statement that runs on
@@ -3652,18 +3772,55 @@ fn run_module_program(
     }
     let started_before = ctx.stmt_tx.started_read_mask;
     let mut host = WriteHost { ctx, encoding, control: false, sp_pos: 0 };
-    let result = (|| -> Result<Vec<Vec<Value>>> {
-        let mut rows = Vec::new();
-        let first_only = MODULE_FIRST_ROW_ONLY.with(std::cell::Cell::get);
-        while vm.exec(&mut host)? {
-            rows.push(vm.result_row().iter().map(module_row_value).collect());
-            // "if( SQLITE_ROW==sqlite3_step(p) ){ ... } rc = sqlite3_reset(p)": one step
-            if first_only {
-                break;
+    let result: Result<()> = match mode {
+        ModuleExecMode::Discard => (|| {
+            while vm.exec(&mut host)? {}
+            Ok(())
+        })(),
+        ModuleExecMode::Rows(rows) => (|| {
+            let first_only = MODULE_FIRST_ROW_ONLY.with(std::cell::Cell::get);
+            while vm.exec(&mut host)? {
+                rows.push(vm.result_row().iter().map(module_row_value).collect());
+                // "if( SQLITE_ROW==sqlite3_step(p) ){ ... } rc = sqlite3_reset(p)": one step
+                if first_only {
+                    break;
+                }
             }
-        }
-        Ok(rows)
-    })();
+            Ok(())
+        })(),
+        ModuleExecMode::FirstInt(slot) => (|| {
+            *slot = None;
+            if vm.exec(&mut host)? {
+                let v = match vm.result_row().first() {
+                    Some(m) if (m.flags & sqliters_vdbe::vdbemem::MEM_INT) != 0 => m.i,
+                    Some(m) if (m.flags & sqliters_vdbe::vdbemem::MEM_REAL) != 0 => m.r as i64,
+                    Some(m) => match m.to_module_value() {
+                        Value::Integer(v) => v,
+                        Value::Real(f) => f as i64,
+                        _ => 0,
+                    },
+                    None => 0,
+                };
+                *slot = Some(v);
+            }
+            Ok(())
+        })(),
+        ModuleExecMode::FirstBlob(buf, found) => (|| {
+            buf.clear();
+            *found = false;
+            if vm.exec(&mut host)? {
+                *found = true;
+                if let Some(m) = vm.result_row().first() {
+                    if (m.flags & (sqliters_vdbe::vdbemem::MEM_BLOB | sqliters_vdbe::vdbemem::MEM_STR)) != 0 {
+                        buf.extend_from_slice(&m.z);
+                    } else if (m.flags & sqliters_vdbe::vdbemem::MEM_ZERO) != 0 {
+                        buf.resize(m.n_zero.max(0) as usize, 0);
+                    }
+                }
+            }
+            Ok(())
+        })(),
+    };
     if vm.not_halted {
         vm.halt(&mut host);
     }
@@ -3711,7 +3868,7 @@ fn run_module_program(
     if result.is_ok() {
         host.ctx.inner.db_set.vtab_registry_mut().put_module_vm(sql, vm);
     }
-    Some(result.map(|rows| (rows, n_change)))
+    Some(result.map(|()| n_change))
 }
 
 /// Ends the statement transactions [`run_module_statement`] opened.
@@ -3995,11 +4152,9 @@ pub(crate) fn step(
     // sqlite3_value_text() of a BLOB argument (date.c isDate/strftimeFunc) reads it in the
     // database encoding, as `with_exec_ctx` sets for the statements that run on WriteHost
     inner.runtime.text_encoding = inner.effective_encoding();
-    // 'now' is the same within one step (`p->iCurrentTime = 0` at every sqlite3VdbeExec)
+    // 'now' is the same within one step (`p->iCurrentTime = 0` at every sqlite3VdbeExec);
+    // populated lazily on the first datetime function call to avoid a clock syscall per step.
     let prev_ts = inner.runtime.stmt_timestamp_ms;
-    if prev_ts.is_none() {
-        inner.runtime.stmt_timestamp_ms = Some(inner.db_set.current_unix_millis());
-    }
     let prev_running_hid = inner.running_stmt_hid.replace(hid);
     let mut pragma_schema_error_offset = None;
     let res = if vm.prog.needs_connection() {
@@ -4200,6 +4355,18 @@ pub(crate) fn nested_trace_end(ctx: &mut ExecContext<'_>, t: NestedTrace, sql: &
         ctx.inner.call_trace_v2(event)?;
     }
     Ok(())
+}
+
+/// True for built-in SQL functions that consult the statement's `'now'` timestamp.
+#[inline]
+fn is_datetime_builtin(name: &str) -> bool {
+    name.eq_ignore_ascii_case("date")
+        || name.eq_ignore_ascii_case("time")
+        || name.eq_ignore_ascii_case("datetime")
+        || name.eq_ignore_ascii_case("julianday")
+        || name.eq_ignore_ascii_case("unixepoch")
+        || name.eq_ignore_ascii_case("strftime")
+        || name.eq_ignore_ascii_case("timediff")
 }
 
 /// A column of a module's own statement as the module reads it (`sqlite3_column_value`).

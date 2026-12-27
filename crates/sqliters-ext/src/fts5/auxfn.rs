@@ -609,27 +609,38 @@ fn bm25_function(
     // phrase in the query for the current row.
     let r = (|| -> Result<f64> {
         data.a_freq.fill(0.0);
-        let n_inst = core.api_inst_count(ctx)?;
-        for i in 0..n_inst {
-            let (ip, ic, _io) = core.api_inst(ctx, i)?;
-            let w = if (ap_val.len() as i64) > i64::from(ic) {
-                ap_val[ic as usize].to_real_lossy()
-            } else {
-                1.0
-            };
-            if let Some(f) = data.a_freq.get_mut(ip as usize) {
-                *f += w;
+        let inst = core.api_inst_slice(ctx)?;
+        if ap_val.is_empty() {
+            for triple in inst.chunks_exact(3) {
+                if let Some(f) = data.a_freq.get_mut(triple[0] as usize) {
+                    *f += 1.0;
+                }
+            }
+        } else {
+            let n_w = ap_val.len() as i64;
+            for triple in inst.chunks_exact(3) {
+                let ip = triple[0];
+                let ic = triple[1];
+                let w = if n_w > i64::from(ic) {
+                    ap_val[ic as usize].to_real_lossy()
+                } else {
+                    1.0
+                };
+                if let Some(f) = data.a_freq.get_mut(ip as usize) {
+                    *f += w;
+                }
             }
         }
         // Figure out the total size of the current row in tokens.
         let n_tok = core.api_column_size(ctx, -1)?;
         let d = f64::from(n_tok);
         // Determine and return the BM25 score for the current row.
+        let k1_plus_1 = K1 + 1.0;
+        let denom_base = K1 * (1.0 - B + B * d / data.avgdl);
         let mut score = 0.0f64;
         for i in 0..data.n_phrase {
-            score += data.a_idf[i]
-                * ((data.a_freq[i] * (K1 + 1.0))
-                    / (data.a_freq[i] + K1 * (1.0 - B + B * d / data.avgdl)));
+            let freq = data.a_freq[i];
+            score += data.a_idf[i] * ((freq * k1_plus_1) / (freq + denom_base));
         }
         Ok(-1.0 * score)
     })();

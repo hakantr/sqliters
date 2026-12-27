@@ -386,32 +386,56 @@ impl IdxKeyCompare for UnpackedRecord<'_> {
     }
 }
 
-/// `sqlite3VdbeRecordUnpack(nKey, pKey, p)` for a record allocated by
-/// `sqlite3VdbeAllocUnpackedRecord` (`nField = nKeyField + 1`): the values and `p->nField`.
-pub fn sqlite3_vdbe_record_unpack(key_info: &KeyInfoRt, key: &[u8], max_field: usize) -> Vec<Mem> {
+/// `sqlite3VdbeRecordUnpack(nKey, pKey, p)` reusing an existing `Vec<Mem>` buffer so repeated
+/// sorter merges avoid allocating a new `Vec<Mem>` and new `Mem::z` buffers on every key change.
+pub fn sqlite3_vdbe_record_unpack_into(
+    key_info: &KeyInfoRt,
+    key: &[u8],
+    max_field: usize,
+    out: &mut Vec<Mem>,
+) {
     let n_key = key.len() as u32;
-    let (sz_hdr, n) = get_varint32(key, 0);
+    let b0 = key.first().copied().unwrap_or(0);
+    let (sz_hdr, n) = if b0 < 0x80 {
+        (u32::from(b0), 1usize)
+    } else {
+        get_varint32(key, 0)
+    };
     let mut idx = n as u32;
     let mut d = sz_hdr;
-    let mut out: Vec<Mem> = Vec::with_capacity(max_field.min(16));
-    while idx < sz_hdr && d <= n_key {
-        let (serial_type, n) = get_varint32(key, idx as usize);
-        idx += n as u32;
-        let mut m = Mem { enc: key_info.enc, ..Mem::default() };
-        let start = (d as usize).min(key.len());
-        sqlite3_vdbe_serial_get(&key[start..], serial_type, &mut m);
-        d += sqlite3_vdbe_serial_type_len(serial_type);
-        out.push(m);
-        if out.len() >= max_field {
-            break;
+    let mut count = 0usize;
+    while idx < sz_hdr && d <= n_key && count < max_field {
+        let sb = key.get(idx as usize).copied().unwrap_or(0);
+        let (serial_type, sn) = if sb < 0x80 {
+            (u32::from(sb), 1usize)
+        } else {
+            get_varint32(key, idx as usize)
+        };
+        idx += sn as u32;
+        if count == out.len() {
+            out.push(Mem { enc: key_info.enc, ..Mem::default() });
         }
+        let m = &mut out[count];
+        m.enc = key_info.enc;
+        let start = (d as usize).min(key.len());
+        sqlite3_vdbe_serial_get(&key[start..], serial_type, m);
+        d += sqlite3_vdbe_serial_type_len(serial_type);
+        count += 1;
     }
+    out.truncate(count);
     if d > n_key && !out.is_empty() {
         // In a corrupt record entry, the last pMem might have been set up using
         // uninitialized memory. Overwrite its value with NULL, to prevent warnings.
         let last = out.len() - 1;
         out[last].set_null();
     }
+}
+
+/// `sqlite3VdbeRecordUnpack(nKey, pKey, p)` for a record allocated by
+/// `sqlite3VdbeAllocUnpackedRecord` (`nField = nKeyField + 1`): the values and `p->nField`.
+pub fn sqlite3_vdbe_record_unpack(key_info: &KeyInfoRt, key: &[u8], max_field: usize) -> Vec<Mem> {
+    let mut out = Vec::with_capacity(max_field.min(16));
+    sqlite3_vdbe_record_unpack_into(key_info, key, max_field, &mut out);
     out
 }
 

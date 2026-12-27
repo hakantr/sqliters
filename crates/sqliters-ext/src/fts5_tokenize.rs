@@ -124,9 +124,28 @@ pub(crate) enum TokenizerPattern {
 pub(crate) struct Unicode61 {
     token_char: [u8; 128],
     remove_diacritic: u8,
+    /// True when every ASCII lowercase letter (`a`..=`z`) and digit (`0`..=`9`) is a token char,
+    /// enabling the 8-byte SWAR plain-ASCII fast path in `tokenize`.
+    plain_alnum_ascii: bool,
     /// Sorted code points whose token/separator status is inverted (`aiException`).
     exceptions: Vec<u32>,
     category: [u8; 32],
+}
+
+/// Returns true iff every byte in the 8-byte word `w` is an ASCII lowercase letter (`a`..=`z`)
+/// or ASCII digit (`0`..=`9`). Zero branch, zero borrow across lanes.
+#[inline(always)]
+fn swar_all_lower_or_digit(w: u64) -> bool {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    if (w & HIGH) != 0 {
+        return false;
+    }
+    let wh = w | HIGH;
+    let in_az = wh.wrapping_sub(0x6161_6161_6161_6161)
+        & (0x7A7A_7A7A_7A7A_7A7A | HIGH).wrapping_sub(w);
+    let in_09 = wh.wrapping_sub(0x3030_3030_3030_3030)
+        & (0x3939_3939_3939_3939 | HIGH).wrapping_sub(w);
+    ((in_az | in_09) & HIGH) == HIGH
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +219,7 @@ impl Unicode61 {
         let mut p = Self {
             token_char: [0u8; 128],
             remove_diacritic: 1,
+            plain_alnum_ascii: false,
             exceptions: Vec::new(),
             category: [0u8; 32],
         };
@@ -229,6 +249,8 @@ impl Unicode61 {
                 return None;
             }
         }
+        p.plain_alnum_ascii = (b'a'..=b'z').all(|c| p.token_char[c as usize] != 0)
+            && (b'0'..=b'9').all(|c| p.token_char[c as usize] != 0);
         Some(p)
     }
 
@@ -287,7 +309,7 @@ impl Unicode61 {
         let a = &self.token_char;
         let n = text.len();
         let mut csr = 0usize;
-        let mut fold: Vec<u8> = Vec::with_capacity(64);
+        let mut fold: Vec<u8> = Vec::new();
         loop {
             fold.clear();
             let start;
@@ -327,6 +349,25 @@ impl Unicode61 {
                 // without upper-case letters is its own folded form.
                 let mut j = csr;
                 let mut plain = true;
+                if self.plain_alnum_ascii {
+                    while j + 8 <= n {
+                        let w = u64::from_ne_bytes([
+                            text[j],
+                            text[j + 1],
+                            text[j + 2],
+                            text[j + 3],
+                            text[j + 4],
+                            text[j + 5],
+                            text[j + 6],
+                            text[j + 7],
+                        ]);
+                        if swar_all_lower_or_digit(w) {
+                            j += 8;
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 while j < n {
                     let b = text[j];
                     if b & 0x80 != 0 || b.is_ascii_uppercase() {
@@ -401,7 +442,7 @@ impl AsciiTokenizer {
         let a = &self.token_char;
         let n = text.len();
         let mut is = 0usize;
-        let mut fold: Vec<u8> = Vec::with_capacity(64);
+        let mut fold: Vec<u8> = Vec::new();
         while is < n {
             while is < n && (text[is] & 0x80) == 0 && a[text[is] as usize] == 0 {
                 is += 1;
@@ -409,17 +450,21 @@ impl AsciiTokenizer {
             if is == n {
                 break;
             }
+            let mut has_upper = text[is].is_ascii_uppercase();
             let mut ie = is + 1;
             while ie < n && ((text[ie] & 0x80) != 0 || a[text[ie] as usize] != 0) {
+                has_upper |= text[ie].is_ascii_uppercase();
                 ie += 1;
             }
-            fold.clear();
-            fold.extend(text[is..ie].iter().map(
-                |&c| {
+            if !has_upper {
+                cb(&text[is..ie], is, ie);
+            } else {
+                fold.clear();
+                fold.extend(text[is..ie].iter().map(|&c| {
                     if c.is_ascii_uppercase() { c + 32 } else { c }
-                },
-            ));
-            cb(&fold, is, ie);
+                }));
+                cb(&fold, is, ie);
+            }
             is = ie + 1;
         }
     }
@@ -959,6 +1004,7 @@ impl Tokenizer {
     }
 
     /// Emits each token, its byte offsets, and whether it shares the previous position.
+    #[allow(clippy::only_used_in_recursion)]
     pub(crate) fn tokenize(
         &self,
         mode: Fts5TokenizeMode,

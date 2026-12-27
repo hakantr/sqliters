@@ -100,6 +100,10 @@ impl<H: VdbeHost> crate::vdbemem::CollHost for H {
 
 /// What the machine needs of the connection (`sqlite3 *db`).
 pub trait VdbeHost {
+    /// `SQLITE_LIMIT_LIKE_PATTERN_LENGTH` on this connection.
+    fn like_pattern_limit(&self) -> usize {
+        sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH
+    }
     /// `ENC(db)` used by OP_String8's conversion before its length check.
     fn text_encoding(&self) -> sqliters_types::TextEncoding { sqliters_types::TextEncoding::Utf8 }
     /// `db->aDb[iDb].pBt`
@@ -5338,11 +5342,53 @@ impl Vdbe {
                                 let z_end_hdr = pc_.a_offset[0] as usize;
                                 let mut tt: u32;
                                 let max_i = pc_.a_type.len() - 1;
-                                loop {
+                                // C trunk `2da5f51` SWAR fast path: decode 4 single-byte serial
+                                // types per iteration when none of the 4 bytes has its high bit set.
+                                const SMALL_LEN: [u8; 12] = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0];
+                                #[inline(always)]
+                                fn small_or_blob_len(t: u32) -> u64 {
+                                    if t < 12 {
+                                        u64::from(SMALL_LEN[t as usize])
+                                    } else {
+                                        u64::from((t - 12) >> 1)
+                                    }
+                                }
+                                let target_i = (p2 as usize + 1).min(max_i);
+                                let z_safe_end = z_end_hdr.min(z_data.len());
+                                while i + 4 <= target_i && z_hdr + 4 <= z_safe_end {
+                                    let w = u32::from_le_bytes([
+                                        z_data[z_hdr],
+                                        z_data[z_hdr + 1],
+                                        z_data[z_hdr + 2],
+                                        z_data[z_hdr + 3],
+                                    ]);
+                                    if (w & 0x8080_8080) != 0 {
+                                        break;
+                                    }
+                                    let t0 = w & 0xff;
+                                    let t1 = (w >> 8) & 0xff;
+                                    let t2 = (w >> 16) & 0xff;
+                                    let t3 = w >> 24;
+                                    pc_.a_type[i] = t0;
+                                    offset64 += small_or_blob_len(t0);
+                                    pc_.a_offset[i + 1] = (offset64 & 0xffff_ffff) as u32;
+                                    pc_.a_type[i + 1] = t1;
+                                    offset64 += small_or_blob_len(t1);
+                                    pc_.a_offset[i + 2] = (offset64 & 0xffff_ffff) as u32;
+                                    pc_.a_type[i + 2] = t2;
+                                    offset64 += small_or_blob_len(t2);
+                                    pc_.a_offset[i + 3] = (offset64 & 0xffff_ffff) as u32;
+                                    pc_.a_type[i + 3] = t3;
+                                    offset64 += small_or_blob_len(t3);
+                                    pc_.a_offset[i + 4] = (offset64 & 0xffff_ffff) as u32;
+                                    i += 4;
+                                    z_hdr += 4;
+                                }
+                                while i as u32 <= p2 && z_hdr < z_end_hdr && i < max_i {
                                     tt = u32::from(z_data.get(z_hdr).copied().unwrap_or(0));
                                     if tt < 0x80 {
                                         z_hdr += 1;
-                                        offset64 += u64::from(sqlite3_vdbe_serial_type_len(tt));
+                                        offset64 += small_or_blob_len(tt);
                                     } else {
                                         let (v, n) = get_varint32(z_data, z_hdr);
                                         z_hdr += n;
@@ -5352,9 +5398,6 @@ impl Vdbe {
                                     pc_.a_type[i] = tt;
                                     i += 1;
                                     pc_.a_offset[i] = (offset64 & 0xffff_ffff) as u32;
-                                    if !(i as u32 <= p2 && z_hdr < z_end_hdr && i < max_i) {
-                                        break;
-                                    }
                                 }
                                 // The record is corrupt if any of the following are true:
                                 // (1) the bytes of the header extend past the declared header
@@ -5655,20 +5698,29 @@ impl Vdbe {
                         }
                     }
                     // C cells reaching record serialization carry database encoding.
+                    let enc_u8 = stmt_enc as u8;
                     for cell in &mut self.a_mem[d0..d0 + n_field] {
-                        cell.change_encoding(stmt_enc as u8);
+                        if (cell.flags & MEM_STR) != 0 && cell.enc != enc_u8 {
+                            cell.change_encoding(enc_u8);
+                        }
                     }
                     // Loop through the elements that will make up the record to figure out
                     // how much space is required for the new record.
                     let mut n_data: u64 = 0;
                     let mut n_hdr: usize = 0;
                     let mut n_zero: i64 = 0;
-                    self.u_temp.clear();
-                    self.u_temp.resize(n_field, 0);
+                    let mut stack_types = [0u32; 32];
+                    let types_slice: &mut [u32] = if n_field <= stack_types.len() {
+                        &mut stack_types[..n_field]
+                    } else {
+                        self.u_temp.clear();
+                        self.u_temp.resize(n_field, 0);
+                        &mut self.u_temp[..n_field]
+                    };
                     for k in (0..n_field).rev() {
                         let rec = &mut self.a_mem[d0 + k];
                         if rec.flags & MEM_NULL != 0 {
-                            self.u_temp[k] = if rec.flags & MEM_ZERO != 0 { 10 } else { 0 };
+                            types_slice[k] = if rec.flags & MEM_ZERO != 0 { 10 } else { 0 };
                             n_hdr += 1;
                         } else if rec.flags & (MEM_INT | MEM_INT_REAL) != 0 {
                             // Figure out whether to use 1, 2, 4, 6 or 8 bytes.
@@ -5677,23 +5729,23 @@ impl Vdbe {
                             n_hdr += 1;
                             if uu <= 127 {
                                 if (i & 1) == i && self.min_write_file_format >= 4 {
-                                    self.u_temp[k] = 8 + uu as u32;
+                                    types_slice[k] = 8 + uu as u32;
                                 } else {
                                     n_data += 1;
-                                    self.u_temp[k] = 1;
+                                    types_slice[k] = 1;
                                 }
                             } else if uu <= 32767 {
                                 n_data += 2;
-                                self.u_temp[k] = 2;
+                                types_slice[k] = 2;
                             } else if uu <= 8388607 {
                                 n_data += 3;
-                                self.u_temp[k] = 3;
+                                types_slice[k] = 3;
                             } else if uu <= 2147483647 {
                                 n_data += 4;
-                                self.u_temp[k] = 4;
+                                types_slice[k] = 4;
                             } else if uu <= 140737488355327 {
                                 n_data += 6;
-                                self.u_temp[k] = 5;
+                                types_slice[k] = 5;
                             } else {
                                 n_data += 8;
                                 if rec.flags & MEM_INT_REAL != 0 {
@@ -5703,15 +5755,15 @@ impl Vdbe {
                                     rec.r = rec.i as f64;
                                     rec.flags &= !MEM_INT_REAL;
                                     rec.flags |= MEM_REAL;
-                                    self.u_temp[k] = 7;
+                                    types_slice[k] = 7;
                                 } else {
-                                    self.u_temp[k] = 6;
+                                    types_slice[k] = 6;
                                 }
                             }
                         } else if rec.flags & MEM_REAL != 0 {
                             n_hdr += 1;
                             n_data += 8;
-                            self.u_temp[k] = 7;
+                            types_slice[k] = 7;
                         } else {
                             let mut len = rec.z.len() as u32;
                             let mut serial_type = len * 2 + 12 + u32::from(rec.flags & MEM_STR != 0);
@@ -5725,8 +5777,12 @@ impl Vdbe {
                                 }
                             }
                             n_data += u64::from(len);
-                            n_hdr += sqlite3_varint_len(u64::from(serial_type));
-                            self.u_temp[k] = serial_type;
+                            n_hdr += if serial_type < 0x80 {
+                                1
+                            } else {
+                                sqlite3_varint_len(u64::from(serial_type))
+                            };
+                            types_slice[k] = serial_type;
                         }
                     }
                     // EVIDENCE-OF: R-22564-11647 The header begins with a single varint
@@ -5751,12 +5807,19 @@ impl Vdbe {
                     let mut z = std::mem::take(&mut self.scratch);
                     z.clear();
                     z.reserve(n_byte as usize);
-                    put_varint(&mut z, n_hdr as u64);
-                    for k in 0..n_field {
-                        put_varint(&mut z, u64::from(self.u_temp[k]));
+                    if n_hdr < 0x80 {
+                        z.push(n_hdr as u8);
+                    } else {
+                        put_varint(&mut z, n_hdr as u64);
                     }
-                    for k in 0..n_field {
-                        let serial_type = self.u_temp[k];
+                    for &st in types_slice.iter() {
+                        if st < 0x80 {
+                            z.push(st as u8);
+                        } else {
+                            put_varint(&mut z, u64::from(st));
+                        }
+                    }
+                    for (k, &serial_type) in types_slice.iter().enumerate() {
                         let rec = &self.a_mem[d0 + k];
                         if serial_type <= 7 {
                             if serial_type != 0 {
@@ -8004,6 +8067,150 @@ impl Vdbe {
                         let mut m = Mem::null();
                         m.set_zero_blob(n as i32);
                         out = m;
+                    } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
+                        && func.name.eq_ignore_ascii_case("like")
+                        && let Some(res) = crate::func_c::eval_like_registers(
+                            &self.a_mem[p2..p2 + argc],
+                            host.like_pattern_limit(),
+                            stmt_enc,
+                        )
+                    {
+                        let p3 = op.p3 as usize;
+                        match res.map_err(|e| vdbe_error_s(e, limit_length))? {
+                            Some(v) => self.a_mem[p3].set_int64(v),
+                            None => self.a_mem[p3].set_null(),
+                        }
+                        pc += 1;
+                        continue;
+                    } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
+                        && argc == 1
+                        && func.name.eq_ignore_ascii_case("jsonb")
+                        && (self.a_mem[p2].flags & MEM_STR) != 0
+                        && (self.a_mem[p2].flags & MEM_ZERO) == 0
+                        && self.a_mem[p2].enc == 1
+                    {
+                        let p3 = op.p3 as usize;
+                        let blob = sqliters_types::json::eval_jsonb_text_direct(
+                            &self.a_mem[p2].z,
+                            limit_length.max(0) as usize,
+                        )
+                        .map_err(|e| vdbe_error_s(e, limit_length))?;
+                        let dest = &mut self.a_mem[p3];
+                        dest.z = blob;
+                        dest.set_flags(MEM_BLOB);
+                        dest.enc = stmt_enc as u8;
+                        if dest.too_big(limit_length) {
+                            return Err(too_big());
+                        }
+                        dest.account();
+                        crate::functions::note_max_blobsize(dest);
+                        pc += 1;
+                        continue;
+                    } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
+                        && argc == 2
+                        && (func.name == "->>"
+                            || func.name == "->"
+                            || func.name.eq_ignore_ascii_case("json_extract")
+                            || func.name.eq_ignore_ascii_case("jsonb_extract"))
+                        && (self.a_mem[p2].flags & MEM_BLOB) != 0
+                        && (self.a_mem[p2].flags & MEM_ZERO) == 0
+                        && (self.a_mem[p2 + 1].flags & MEM_STR) != 0
+                        && (self.a_mem[p2 + 1].flags & MEM_ZERO) == 0
+                        && self.a_mem[p2 + 1].enc == 1
+                        && let Some(res) = sqliters_types::json::eval_jsonb_extract_direct(
+                            &self.a_mem[p2].z,
+                            &self.a_mem[p2 + 1].z,
+                            &func.name,
+                            limit_length.max(0) as usize,
+                        )
+                    {
+                        let p3 = op.p3 as usize;
+                        let val = res.map_err(|e| vdbe_error_s(e, limit_length))?;
+                        let encoding = stmt_enc as u8;
+                        match val {
+                            sqliters_types::json::DirectJsonResult::Null => {
+                                self.a_mem[p3].set_null();
+                            }
+                            sqliters_types::json::DirectJsonResult::Int(v) => {
+                                self.a_mem[p3].set_int64(v);
+                            }
+                            sqliters_types::json::DirectJsonResult::Real(r) => {
+                                self.a_mem[p3].set_double(r);
+                            }
+                            sqliters_types::json::DirectJsonResult::TextRange(start, end, sub) => {
+                                if p3 != p2 {
+                                    let mut tmp = std::mem::take(&mut self.a_mem[p3].z);
+                                    tmp.clear();
+                                    tmp.extend_from_slice(&self.a_mem[p2].z[start..end]);
+                                    let dest = &mut self.a_mem[p3];
+                                    dest.z = tmp;
+                                    dest.set_flags(MEM_STR | MEM_TERM);
+                                    dest.enc = 1;
+                                } else {
+                                    let dest = &mut self.a_mem[p3];
+                                    dest.z.copy_within(start..end, 0);
+                                    dest.z.truncate(end - start);
+                                    dest.set_flags(MEM_STR | MEM_TERM);
+                                    dest.enc = 1;
+                                }
+                                let dest = &mut self.a_mem[p3];
+                                if sub != 0 {
+                                    dest.e_subtype = sub;
+                                    dest.flags |= MEM_SUBTYPE;
+                                }
+                                if dest.enc != encoding {
+                                    dest.change_encoding(encoding);
+                                }
+                                if dest.too_big(limit_length) {
+                                    return Err(too_big());
+                                }
+                                dest.account();
+                                crate::functions::note_max_blobsize(dest);
+                            }
+                            sqliters_types::json::DirectJsonResult::TextOwned(bytes, sub) => {
+                                let dest = &mut self.a_mem[p3];
+                                dest.z = bytes;
+                                dest.set_flags(MEM_STR | MEM_TERM);
+                                dest.enc = 1;
+                                if sub != 0 {
+                                    dest.e_subtype = sub;
+                                    dest.flags |= MEM_SUBTYPE;
+                                }
+                                if dest.enc != encoding {
+                                    dest.change_encoding(encoding);
+                                }
+                                if dest.too_big(limit_length) {
+                                    return Err(too_big());
+                                }
+                                dest.account();
+                                crate::functions::note_max_blobsize(dest);
+                            }
+                            sqliters_types::json::DirectJsonResult::BlobRange(start, end) => {
+                                if p3 != p2 {
+                                    let mut tmp = std::mem::take(&mut self.a_mem[p3].z);
+                                    tmp.clear();
+                                    tmp.extend_from_slice(&self.a_mem[p2].z[start..end]);
+                                    let dest = &mut self.a_mem[p3];
+                                    dest.z = tmp;
+                                    dest.set_flags(MEM_BLOB);
+                                    dest.enc = encoding;
+                                } else {
+                                    let dest = &mut self.a_mem[p3];
+                                    dest.z.copy_within(start..end, 0);
+                                    dest.z.truncate(end - start);
+                                    dest.set_flags(MEM_BLOB);
+                                    dest.enc = encoding;
+                                }
+                                let dest = &mut self.a_mem[p3];
+                                if dest.too_big(limit_length) {
+                                    return Err(too_big());
+                                }
+                                dest.account();
+                                crate::functions::note_max_blobsize(dest);
+                            }
+                        }
+                        pc += 1;
+                        continue;
                     } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
                         && let Some(value) = crate::func_c::eval_text_register(
                             &func.name, &self.a_mem[p2..p2 + argc], stmt_enc, limit_length,

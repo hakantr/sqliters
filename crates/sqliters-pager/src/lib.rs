@@ -2164,6 +2164,37 @@ impl Pager {
         Ok(PageSource::CACHE)
     }
 
+    /// Combines [`Self::pin_btree_page`] and [`Self::pinned_page`] into a single `slot_of`
+    /// cache lookup on the common cached-page hit path.
+    #[inline]
+    pub fn pin_btree_page_data(&mut self, pgno: Pgno, readonly: bool) -> Result<(PageSource, &[u8])> {
+        if !self.use_fetch
+            && !self.closed
+            && self.pager_error.is_none()
+            && self.transient_pin == 0
+            && pgno > 0
+            && pgno <= self.page_count
+            && let Some(slot) = self.cache.slot_of(pgno)
+        {
+            self.cache.pcache1_fetch_hit(slot);
+            self.cache.fetch_finish(slot);
+            self.a_stat[PAGER_STAT_HIT] += 1;
+            return Ok((PageSource::CACHE, self.cache.entry_data(slot)));
+        }
+        let source = self.pin_btree_page(pgno, readonly)?;
+        match self.pinned_page(pgno, source) {
+            Ok(_) => {
+                // Re-borrow from `self` to satisfy the borrow checker after the cold path.
+                let data = self.pinned_page(pgno, source)?;
+                Ok((source, data))
+            }
+            Err(e) => {
+                self.unpin_page(pgno, source);
+                Err(e)
+            }
+        }
+    }
+
     /// sqlite3PagerGet with PAGER_GET_READONLY for raw pages such as overflow pages.
     #[inline]
     pub fn pin_readonly_page(&mut self, pgno: Pgno) -> Result<PageSource> {
@@ -2222,9 +2253,18 @@ impl Pager {
     }
 
     /// Read exactly the image selected by a live cursor reference.
-    #[inline]
+    #[inline(always)]
     pub fn pinned_page(&mut self, pgno: Pgno, source: PageSource) -> Result<&[u8]> {
         if source == PageSource::CACHE {
+            if !self.closed
+                && self.pager_error.is_none()
+                && self.check_vacuum_lock().is_ok()
+                && pgno > 0
+                && pgno <= self.page_count
+                && let Some(slot) = self.cache.slot_of(pgno)
+            {
+                return Ok(self.cache.entry_data(slot));
+            }
             return self.read_page_unchecked(pgno);
         }
         self.check_pager_error()?;
@@ -5654,6 +5694,22 @@ impl Pager {
             "PGOUT {} {pgno}\n",
             self.db_path.as_deref().map_or(":memory:", |p| p.to_str().unwrap_or("?"))
         ));
+        // C `sqlite3PagerWrite` (pager.c:6057) fast path: when the page is already writable in
+        // this transaction and no savepoints are active, skip journal/sector checks completely.
+        if self.state == TransactionState::Write
+            && !self.closed
+            && self.pager_error.is_none()
+            && self.check_vacuum_lock().is_ok()
+            && self.subsavepoints.is_empty()
+            && pgno > 0
+            && pgno <= self.page_count
+            && let Some(slot) = self.cache.slot_of(pgno)
+            && (self.cache.flags(slot) & PGHDR_WRITEABLE) != 0
+        {
+            self.commit_phase_one_done = false;
+            self.cache_modified = true;
+            return Ok(self.cache.entry_data_mut(slot));
+        }
         let slot = self.mark_page_writable(pgno)?;
         Ok(self.cache.entry_data_mut(slot))
     }

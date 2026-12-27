@@ -481,22 +481,26 @@ impl Fts5Hash {
         self.key_buf.push(b_byte);
         self.key_buf.extend_from_slice(token);
         let n_key = self.key_buf.len();
-        // (one lookup for a key that is there; a new key is entered and looked up again)
-        if let Some(p) = self.map.get(self.key_buf.as_slice()) {
-            n_incr -= p.n_data(n_key);
-        } else {
-            let mut e = HashEntry::default();
-            put_varint(&mut e.data, rowid as u64);
-            e.i_rowid = rowid;
-            e.i_sz_poslist = Some(e.data.len());
-            if detail != Detail::None {
-                e.data.push(0);
-                e.i_col = if detail == Detail::Full { 0 } else { -1 };
+        let p = match self.map.get_mut(self.key_buf.as_slice()) {
+            Some(p) => {
+                n_incr -= p.n_data(n_key);
+                p
             }
-            self.map.insert(self.key_buf.clone(), e);
-        }
-        let Some(p) = self.map.get_mut(self.key_buf.as_slice()) else {
-            return 0;
+            None => {
+                let mut e = HashEntry::default();
+                put_varint(&mut e.data, rowid as u64);
+                e.i_rowid = rowid;
+                e.i_sz_poslist = Some(e.data.len());
+                if detail != Detail::None {
+                    e.data.push(0);
+                    e.i_col = if detail == Detail::Full { 0 } else { -1 };
+                }
+                self.map.insert(self.key_buf.clone(), e);
+                let Some(p) = self.map.get_mut(self.key_buf.as_slice()) else {
+                    return 0;
+                };
+                p
+            }
         };
 
         // If this is a new rowid, append the size field for the previous entry, and the

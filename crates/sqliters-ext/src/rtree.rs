@@ -679,14 +679,24 @@ impl Rtree {
         if !self.nodes[node].dirty {
             return Ok(());
         }
-        let n = &mut self.nodes[node];
-        let key = if n.i_node != 0 { Some(n.i_node) } else { None };
-        n.dirty = false;
+        let key = {
+            let n = &mut self.nodes[node];
+            n.dirty = false;
+            if n.i_node != 0 { Some(n.i_node) } else { None }
+        };
         // pWriteNode: bind iNode (or NULL), bind the blob, step, reset; then
-        // sqlite3_last_insert_rowid() for a new node (rtree.c:605-650)
+        // sqlite3_last_insert_rowid() for a new node (rtree.c:605-650).
+        // Move the node buffer temporarily into the bind slice so we never clone `node_size` bytes.
         let key_v = key.map_or(Value::Null, Value::Integer);
-        ctx.execute_sql_counted_flags(&self.stmts[0], &[key_v, Value::Blob(n.data.clone())], RTREE_STMT_FLAGS)?;
+        let data = std::mem::take(&mut self.nodes[node].data);
+        let mut params = [key_v, Value::Blob(data)];
+        let res = ctx.execute_sql_counted_flags(&self.stmts[0], &params, RTREE_STMT_FLAGS);
+        if let Value::Blob(data) = std::mem::replace(&mut params[1], Value::Null) {
+            self.nodes[node].data = data;
+        }
+        res?;
         let written = key.unwrap_or_else(|| ctx.last_insert_rowid());
+        let n = &mut self.nodes[node];
         sqliters_types::dtrace!(
             "TR|rt|w|tbl=node k={} v={:08x}",
             written,
@@ -967,33 +977,86 @@ impl Rtree {
 
             // First check to see if there are any cells in pNode that completely contain
             // pCell. If two or more do, pick the smallest.
-            for i_cell in 0..n_cell {
-                if !self.node_cell_contains(node, i_cell, cell) {
-                    continue;
-                }
-                let c = self.node_get_cell(node, i_cell);
-                let area = self.cell_area(&c);
-                if !found || area < f_min_area {
-                    i_best = c.rowid;
-                    f_min_area = area;
-                    found = true;
-                }
-            }
-            if !found {
-                // No cell of pNode completely contains pCell: pick the cell that grows by the
-                // least amount when pCell is added. Break ties by selecting the smaller cell.
+            if self.n_dim == 2 && !self.coord_int {
+                let data = &self.nodes[node].data;
+                let cx0 = cell.f(0);
+                let cx1 = cell.f(1);
+                let cy0 = cell.f(2);
+                let cy1 = cell.f(3);
                 for i_cell in 0..n_cell {
-                    let mut c = self.node_get_cell(node, i_cell);
-                    let area = self.cell_area(&c);
-                    self.cell_union(&mut c, cell);
-                    let growth = self.cell_area(&c) - area;
-                    if i_cell == 0
-                        || growth < f_min_growth
-                        || (growth == f_min_growth && area < f_min_area)
-                    {
-                        f_min_growth = growth;
+                    let off = 4 + 24 * i_cell;
+                    let d = &data[off..off + 24];
+                    let x0 = f32::from_bits(u32::from_be_bytes([d[8], d[9], d[10], d[11]]));
+                    let x1 = f32::from_bits(u32::from_be_bytes([d[12], d[13], d[14], d[15]]));
+                    if cx0 < x0 || cx1 > x1 {
+                        continue;
+                    }
+                    let y0 = f32::from_bits(u32::from_be_bytes([d[16], d[17], d[18], d[19]]));
+                    let y1 = f32::from_bits(u32::from_be_bytes([d[20], d[21], d[22], d[23]]));
+                    if cy0 < y0 || cy1 > y1 {
+                        continue;
+                    }
+                    let area = f64::from(y1 - y0) * f64::from(x1 - x0);
+                    if !found || area < f_min_area {
+                        i_best = i64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
                         f_min_area = area;
+                        found = true;
+                    }
+                }
+                if !found {
+                    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                    for i_cell in 0..n_cell {
+                        let off = 4 + 24 * i_cell;
+                        let d = &data[off..off + 24];
+                        let x0 = f32::from_bits(u32::from_be_bytes([d[8], d[9], d[10], d[11]]));
+                        let x1 = f32::from_bits(u32::from_be_bytes([d[12], d[13], d[14], d[15]]));
+                        let y0 = f32::from_bits(u32::from_be_bytes([d[16], d[17], d[18], d[19]]));
+                        let y1 = f32::from_bits(u32::from_be_bytes([d[20], d[21], d[22], d[23]]));
+                        let area = f64::from(y1 - y0) * f64::from(x1 - x0);
+                        let ux0 = if x0 < cx0 { x0 } else { cx0 };
+                        let ux1 = if x1 > cx1 { x1 } else { cx1 };
+                        let uy0 = if y0 < cy0 { y0 } else { cy0 };
+                        let uy1 = if y1 > cy1 { y1 } else { cy1 };
+                        let growth = f64::from(uy1 - uy0) * f64::from(ux1 - ux0) - area;
+                        if i_cell == 0
+                            || growth < f_min_growth
+                            || (growth == f_min_growth && area < f_min_area)
+                        {
+                            f_min_growth = growth;
+                            f_min_area = area;
+                            i_best = i64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+                        }
+                    }
+                }
+            } else {
+                for i_cell in 0..n_cell {
+                    if !self.node_cell_contains(node, i_cell, cell) {
+                        continue;
+                    }
+                    let c = self.node_get_cell(node, i_cell);
+                    let area = self.cell_area(&c);
+                    if !found || area < f_min_area {
                         i_best = c.rowid;
+                        f_min_area = area;
+                        found = true;
+                    }
+                }
+                if !found {
+                    // No cell of pNode completely contains pCell: pick the cell that grows by the
+                    // least amount when pCell is added. Break ties by selecting the smaller cell.
+                    for i_cell in 0..n_cell {
+                        let mut c = self.node_get_cell(node, i_cell);
+                        let area = self.cell_area(&c);
+                        self.cell_union(&mut c, cell);
+                        let growth = self.cell_area(&c) - area;
+                        if i_cell == 0
+                            || growth < f_min_growth
+                            || (growth == f_min_growth && area < f_min_area)
+                        {
+                            f_min_growth = growth;
+                            f_min_area = area;
+                            i_best = c.rowid;
+                        }
                     }
                 }
             }
@@ -1066,12 +1129,7 @@ impl Rtree {
     /// `if( sqlite3_step(p)==SQLITE_ROW ) iNode = sqlite3_column_int64(p, 0); sqlite3_reset(p)`
     /// for the statements that read one integer by key (pReadRowid, pReadParent): one step.
     fn stmt_read_int(&self, ctx: &mut dyn VTabHostContext, i: usize, key: i64) -> Result<Option<i64>> {
-        let row = ctx.query_sql_first_row_flags(&self.stmts[i], &[Value::Integer(key)], RTREE_STMT_FLAGS)?;
-        Ok(row.map(|r| match r.first() {
-            Some(Value::Integer(v)) => *v,
-            Some(Value::Real(f)) => *f as i64,
-            _ => 0,
-        }))
+        ctx.query_sql_first_int_flags(&self.stmts[i], &[Value::Integer(key)], RTREE_STMT_FLAGS)
     }
 
     /// The `%_rowid` row of `rowid` read with `zReadAuxSql` (prepared with flags 0 and stepped
@@ -2130,58 +2188,80 @@ impl Rtree {
             }
             let mut i_cell = p.i_cell as usize;
             let mut pushed = false;
+            let coord_only = cur
+                .a_constraint
+                .iter()
+                .all(|c| matches!(c, RtreeSearchConstraint::Coordinate(_)));
             while i_cell < n_cell {
                 let off = 4 + bpc * i_cell;
                 let cell_data = &self.nodes[node].data[off..off + bpc];
                 let mut score = -1.0;
                 let mut within = RTreeWithin::Fully;
-                for constraint in &mut cur.a_constraint {
-                    let rejected = match constraint {
-                        RtreeSearchConstraint::Coordinate(c) if p.i_level == 1 => {
+                if coord_only {
+                    let is_leaf = p.i_level == 1;
+                    for constraint in &cur.a_constraint {
+                        let RtreeSearchConstraint::Coordinate(c) = constraint else {
+                            unreachable!();
+                        };
+                        let rejected = if is_leaf {
                             Self::leaf_rejects(c, e_int, cell_data)
-                        }
-                        RtreeSearchConstraint::Coordinate(c) => {
+                        } else {
                             Self::nonleaf_rejects(c, e_int, cell_data)
+                        };
+                        if rejected {
+                            within = RTreeWithin::Not;
+                            break;
                         }
-                        RtreeSearchConstraint::Geometry(c) => {
-                            let mut coords = [0.0; RTREE_MAX_COORDS];
-                            let coords = &mut coords[..self.n_dim2];
-                            for (dest, coord) in coords.iter_mut().zip(cell_data[8..].chunks_exact(4)) {
-                                *dest = Self::decode_coord(e_int, coord);
+                    }
+                } else {
+                    for constraint in &mut cur.a_constraint {
+                        let rejected = match constraint {
+                            RtreeSearchConstraint::Coordinate(c) if p.i_level == 1 => {
+                                Self::leaf_rejects(c, e_int, cell_data)
                             }
-                            match &c.callback {
-                                RtreeMatchCallback::Legacy(callback) => {
-                                    score = 0.0;
-                                    !callback(&mut c.state, coords)?
+                            RtreeSearchConstraint::Coordinate(c) => {
+                                Self::nonleaf_rejects(c, e_int, cell_data)
+                            }
+                            RtreeSearchConstraint::Geometry(c) => {
+                                let mut coords = [0.0; RTREE_MAX_COORDS];
+                                let coords = &mut coords[..self.n_dim2];
+                                for (dest, coord) in coords.iter_mut().zip(cell_data[8..].chunks_exact(4)) {
+                                    *dest = Self::decode_coord(e_int, coord);
                                 }
-                                RtreeMatchCallback::Query(callback) => {
-                                    if p.i_level == 1 {
-                                        c.rowid = self.node_get_rowid(node, i_cell);
+                                match &c.callback {
+                                    RtreeMatchCallback::Legacy(callback) => {
+                                        score = 0.0;
+                                        !callback(&mut c.state, coords)?
                                     }
-                                    let mut info = RTreeQueryInfo {
-                                        coordinates: coords,
-                                        queue_counts: &cur.queue_counts[..=cur.max_level as usize],
-                                        level: p.i_level - 1,
-                                        max_level: cur.max_level,
-                                        rowid: c.rowid,
-                                        parent_score: p.r_score,
-                                        parent_within: p.e_within,
-                                        score: p.r_score,
-                                        within: p.e_within,
-                                    };
-                                    callback(ctx, &mut c.state, &mut info)?;
-                                    within = within.min(info.within);
-                                    if info.score < score || score < 0.0 {
-                                        score = info.score;
+                                    RtreeMatchCallback::Query(callback) => {
+                                        if p.i_level == 1 {
+                                            c.rowid = self.node_get_rowid(node, i_cell);
+                                        }
+                                        let mut info = RTreeQueryInfo {
+                                            coordinates: coords,
+                                            queue_counts: &cur.queue_counts[..=cur.max_level as usize],
+                                            level: p.i_level - 1,
+                                            max_level: cur.max_level,
+                                            rowid: c.rowid,
+                                            parent_score: p.r_score,
+                                            parent_within: p.e_within,
+                                            score: p.r_score,
+                                            within: p.e_within,
+                                        };
+                                        callback(ctx, &mut c.state, &mut info)?;
+                                        within = within.min(info.within);
+                                        if info.score < score || score < 0.0 {
+                                            score = info.score;
+                                        }
+                                        info.within == RTreeWithin::Not
                                     }
-                                    info.within == RTreeWithin::Not
                                 }
                             }
+                        };
+                        if rejected {
+                            within = RTreeWithin::Not;
+                            break;
                         }
-                    };
-                    if rejected {
-                        within = RTreeWithin::Not;
-                        break;
                     }
                 }
                 i_cell += 1;

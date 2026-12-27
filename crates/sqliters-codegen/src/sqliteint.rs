@@ -1678,6 +1678,16 @@ impl<'a> Db<'a> {
     /// A connection with C's defaults: UTF-8, default limits, one opened "main" database and a
     /// not yet opened "temp" database, all optimizations enabled.
     pub fn new(host: &'a dyn Host) -> Db<'a> {
+        Self::new_with_dbs(
+            host,
+            vec![
+                DbInfo { z_db_s_name: "main".into(), has_bt: true, file_format: 4, ..DbInfo::default() },
+                DbInfo { z_db_s_name: "temp".into(), has_bt: false, file_format: 4, ..DbInfo::default() },
+            ],
+        )
+    }
+
+    pub fn new_with_dbs(host: &'a dyn Host, a_db: Vec<DbInfo>) -> Db<'a> {
         let mut a_limit = [0i32; SQLITE_N_LIMIT as usize];
         a_limit[SQLITE_LIMIT_LENGTH as usize] = 1_000_000_000;
         a_limit[SQLITE_LIMIT_SQL_LENGTH as usize] = 1_000_000_000;
@@ -1712,10 +1722,7 @@ impl<'a> Db<'a> {
             init_busy_alter: false,
             imposter: None,
             auto_commit: true,
-            a_db: vec![
-                DbInfo { z_db_s_name: "main".into(), has_bt: true, file_format: 4, ..DbInfo::default() },
-                DbInfo { z_db_s_name: "temp".into(), has_bt: false, file_format: 4, ..DbInfo::default() },
-            ],
+            a_db,
             schema_not_loaded: false,
             encoding_fixed: false,
             n_vdbe_active: 0,

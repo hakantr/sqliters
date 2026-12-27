@@ -903,7 +903,7 @@ impl PageCache {
     }
 
     /// `pcache1Fetch` for a page that is in the cache: "if the page is unpinned, pin it".
-    #[inline]
+    #[inline(always)]
     pub(crate) fn pcache1_fetch_hit(&mut self, slot: u32) {
         let id = self.entries[slot as usize].ident;
         if self.idents[id as usize].in_lru {
@@ -1019,8 +1019,8 @@ impl PageCache {
     // ------------------------------------------------------------------ references
 
     /// `sqlite3PcacheFetchFinish`: one more reference.
-    #[inline]
     #[allow(unexpected_cfgs)]
+    #[inline(always)]
     pub(crate) fn fetch_finish(&mut self, slot: u32) {
         let id = self.entries[slot as usize].ident;
         self.idents[id as usize].n_ref += 1;
@@ -1042,6 +1042,7 @@ impl PageCache {
     /// (`pcacheUnpin`) and a dirty page moves to the front of the dirty list. Returns `true`
     /// when the page left the cache.
     #[allow(unexpected_cfgs)]
+    #[inline(always)]
     pub(crate) fn release(&mut self, slot: u32) -> bool {
         let id = self.entries[slot as usize].ident;
         if self.idents[id as usize].n_ref <= 0 {

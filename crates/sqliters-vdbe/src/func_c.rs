@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use sqliters_types::{Collation, ErrorCode, Result, SqliteError, TextEncoding, Value};
 
 use crate::functions::VmRuntimeContext;
+use crate::vdbemem::{MEM_NULL, MEM_STR, MEM_ZERO, Mem};
 
 /// `sqlite3_value_text()`: UTF-8 bytes of the value, `None` for NULL.
 fn value_text<'a>(v: &'a Value, enc: TextEncoding) -> Option<Cow<'a, [u8]>> {
@@ -637,10 +638,157 @@ pub(crate) const SQLITE_MATCH: u8 = 0;
 const SQLITE_NOMATCH: u8 = 1;
 const SQLITE_NOWILDCARDMATCH: u8 = 2;
 
+/// Fast ASCII case-insensitive equality (`lit` is already ASCII lowercased when `no_case`).
+#[inline(always)]
+fn eq_ascii_slice(txt: &[u8], lit: &[u8], no_case: bool) -> bool {
+    if !no_case {
+        return txt == lit;
+    }
+    let mut i = 0usize;
+    let n = lit.len();
+    while i < n {
+        if txt[i].to_ascii_lowercase() != lit[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Fast ASCII literal substring search with first+last byte filtering (`%literal%`, `literal%`,
+/// `%literal`, `literal`). Returns `Some(result)` when `pat` matches one of these simple ASCII
+/// LIKE forms with no escape/wildcard/non-ASCII bytes inside the literal, or `None` to fall back
+/// to the full UTF-8 recursive matcher.
+#[inline]
+fn like_ascii_fast(pat: &[u8], txt: &[u8], info: &CompareInfo, match_other: u32) -> Option<u8> {
+    if info.match_set != 0 || info.match_all != u32::from(b'%') {
+        return None;
+    }
+    let n = pat.len();
+    if n == 0 {
+        return Some(if txt.is_empty() { SQLITE_MATCH } else { SQLITE_NOMATCH });
+    }
+    let lead_pct = pat[0] == b'%';
+    let trail_pct = n > 1 && pat[n - 1] == b'%';
+    let mut start = if lead_pct { 1 } else { 0 };
+    let mut end = if trail_pct { n - 1 } else { n };
+    // Collapse repeated leading/trailing `%`.
+    if lead_pct {
+        while start < end && pat[start] == b'%' {
+            start += 1;
+        }
+    }
+    if trail_pct {
+        while end > start && pat[end - 1] == b'%' {
+            end -= 1;
+        }
+    }
+    let lit = &pat[start..end];
+    if lit.is_empty() {
+        return Some(if lead_pct || trail_pct || txt.is_empty() {
+            SQLITE_MATCH
+        } else {
+            SQLITE_NOMATCH
+        });
+    }
+    let m = lit.len();
+    if m > 64 {
+        return None;
+    }
+    let match_one = info.match_one;
+    let mut lit_buf = [0u8; 64];
+    let no_case = info.no_case;
+    for (dst, &b) in lit_buf[..m].iter_mut().zip(lit.iter()) {
+        if b >= 0x80 || b == b'%' || u32::from(b) == match_one || u32::from(b) == match_other {
+            return None;
+        }
+        *dst = if no_case { b.to_ascii_lowercase() } else { b };
+    }
+    let needle = &lit_buf[..m];
+    let tlen = txt.len();
+    if tlen < m {
+        return Some(if lead_pct { SQLITE_NOWILDCARDMATCH } else { SQLITE_NOMATCH });
+    }
+    match (lead_pct, trail_pct) {
+        (false, false) => {
+            if tlen == m && eq_ascii_slice(txt, needle, no_case) {
+                Some(SQLITE_MATCH)
+            } else {
+                Some(SQLITE_NOMATCH)
+            }
+        }
+        (false, true) => {
+            if eq_ascii_slice(&txt[..m], needle, no_case) {
+                Some(SQLITE_MATCH)
+            } else {
+                Some(SQLITE_NOMATCH)
+            }
+        }
+        (true, false) => {
+            if eq_ascii_slice(&txt[tlen - m..], needle, no_case) {
+                Some(SQLITE_MATCH)
+            } else {
+                Some(SQLITE_NOWILDCARDMATCH)
+            }
+        }
+        (true, true) => {
+            let f_lo = needle[0];
+            let f_hi = if no_case { f_lo.to_ascii_uppercase() } else { f_lo };
+            let last_idx = m - 1;
+            let l_lo = needle[last_idx];
+            let l_hi = if no_case { l_lo.to_ascii_uppercase() } else { l_lo };
+            let limit = tlen - m;
+            let mut i = 0usize;
+            if m == 1 {
+                if f_lo == f_hi {
+                    while i <= limit {
+                        if txt[i] == f_lo {
+                            return Some(SQLITE_MATCH);
+                        }
+                        i += 1;
+                    }
+                } else {
+                    while i <= limit {
+                        let b = txt[i];
+                        if b == f_lo || b == f_hi {
+                            return Some(SQLITE_MATCH);
+                        }
+                        i += 1;
+                    }
+                }
+            } else if !no_case {
+                while i <= limit {
+                    if txt[i] == f_lo && txt[i + last_idx] == l_lo && txt[i + 1..i + last_idx] == needle[1..last_idx] {
+                        return Some(SQLITE_MATCH);
+                    }
+                    i += 1;
+                }
+            } else {
+                while i <= limit {
+                    let b0 = txt[i];
+                    if b0 == f_lo || b0 == f_hi {
+                        let blast = txt[i + last_idx];
+                        if (blast == l_lo || blast == l_hi)
+                            && eq_ascii_slice(&txt[i + 1..i + last_idx], &needle[1..last_idx], true)
+                        {
+                            return Some(SQLITE_MATCH);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            Some(SQLITE_NOWILDCARDMATCH)
+        }
+    }
+}
+
 /// `patternCompare(zPattern, zString, pInfo, matchOther)` (func.c): compare the NUL-free
 /// strings `pat` and `txt`; SQLITE_MATCH, SQLITE_NOMATCH, or SQLITE_NOWILDCARDMATCH (the match
 /// of a "*" failed: no other "*" further back can make it succeed).
 pub(crate) fn pattern_compare(pat: &[u8], txt: &[u8], info: &CompareInfo, match_other: u32) -> u8 {
+    if let Some(fast) = like_ascii_fast(pat, txt, info, match_other) {
+        return fast;
+    }
     fn rd(z: &[u8], i: &mut usize) -> u32 {
         let (c, n) = utf8_read(&z[*i..]);
         *i += n;
@@ -819,6 +967,64 @@ pub(crate) fn glob_compare(pat: &[u8], txt: &[u8]) -> bool {
 /// ASCII): `escape` 0 for none.
 pub(crate) fn like_compare(pat: &[u8], txt: &[u8], escape: u32) -> bool {
     like_pattern_compare(cstr(pat), cstr(txt), escape, true)
+}
+
+/// Zero-allocation direct register evaluator for built-in default `like(pat, txt[, esc])`
+/// called from `OP_Function` when arguments are UTF-8 strings or NULL. Returns `None` to fall
+/// back to the general `Value` path for non-string / non-UTF-8 arguments.
+pub(crate) fn eval_like_registers(
+    argv: &[Mem],
+    limit: usize,
+    enc: TextEncoding,
+) -> Option<Result<Option<i64>>> {
+    if enc != TextEncoding::Utf8 || (argv.len() != 2 && argv.len() != 3) {
+        return None;
+    }
+    let p_arg = &argv[0];
+    let t_arg = &argv[1];
+    let pat_is_str = (p_arg.flags & MEM_STR) != 0 && (p_arg.flags & MEM_ZERO) == 0 && p_arg.enc == 1;
+    let pat_is_null = (p_arg.flags & MEM_NULL) != 0;
+    if !pat_is_str && !pat_is_null {
+        return None;
+    }
+    let txt_is_str = (t_arg.flags & MEM_STR) != 0 && (t_arg.flags & MEM_ZERO) == 0 && t_arg.enc == 1;
+    let txt_is_null = (t_arg.flags & MEM_NULL) != 0;
+    if !txt_is_str && !txt_is_null {
+        return None;
+    }
+    let mut escape = 0u32;
+    if argv.len() == 3 {
+        let e_arg = &argv[2];
+        if (e_arg.flags & MEM_NULL) != 0 {
+            if pat_is_str && p_arg.z.len() > limit {
+                return Some(Err(SqliteError::new(ErrorCode::Error, "LIKE or GLOB pattern too complex")));
+            }
+            return Some(Ok(None));
+        }
+        if (e_arg.flags & MEM_STR) == 0 || (e_arg.flags & MEM_ZERO) != 0 || e_arg.enc != 1 {
+            return None;
+        }
+        if pat_is_str && p_arg.z.len() > limit {
+            return Some(Err(SqliteError::new(ErrorCode::Error, "LIKE or GLOB pattern too complex")));
+        }
+        let e = cstr(&e_arg.z);
+        if e.is_empty() || skip_utf8(e, 0) != e.len() {
+            return Some(Err(SqliteError::new(ErrorCode::Error, "ESCAPE expression must be a single character")));
+        }
+        escape = utf8_read(e).0;
+    } else if pat_is_str && p_arg.z.len() > limit {
+        return Some(Err(SqliteError::new(ErrorCode::Error, "LIKE or GLOB pattern too complex")));
+    }
+    if pat_is_null || txt_is_null {
+        return Some(Ok(None));
+    }
+    crate::functions::note_like_compare();
+    Some(Ok(Some(i64::from(like_pattern_compare(
+        cstr(&p_arg.z),
+        cstr(&t_arg.z),
+        escape,
+        true,
+    )))))
 }
 
 /// `likeFunc` for the connection-local functions installed by the PRAGMA.

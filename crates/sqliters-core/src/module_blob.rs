@@ -13,6 +13,7 @@
 //! (`sqlite3BtreePayloadChecked`).
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sqliters_types::{DatabaseId, ErrorCode, Pgno, Result, SqliteError};
@@ -33,8 +34,13 @@ const NOT_EXISTS_ADDR: i32 = 4;
 
 /// Machines of closed handles, to be halted by the next call that has the connection
 /// (`sqlite3_blob_close()` finalizes the statement; a module drops its handle where C closes
-/// it, without the connection at hand).
-pub(crate) type BlobGarbage = Arc<Mutex<Vec<Vdbe>>>;
+/// it, without the connection at hand). The `AtomicBool` lets the hot `blob_reopen` path skip
+/// acquiring the mutex when no handles have been dropped.
+pub(crate) type BlobGarbage = Arc<(AtomicBool, Mutex<Vec<Vdbe>>)>;
+
+pub(crate) fn new_blob_garbage() -> BlobGarbage {
+    Arc::new((AtomicBool::new(false), Mutex::new(Vec::new())))
+}
 
 /// An open `sqlite3_blob` of a module (`Incrblob`): the paused machine of vdbeblob.c's program.
 pub(crate) struct ModuleBlob {
@@ -57,7 +63,8 @@ pub(crate) struct ModuleBlob {
 impl Drop for ModuleBlob {
     fn drop(&mut self) {
         if let Some(vm) = self.vm.take() {
-            self.garbage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(vm);
+            self.garbage.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(vm);
+            self.garbage.0.store(true, Ordering::Release);
         }
     }
 }
@@ -160,9 +167,14 @@ fn trip_count(ctx: &ExecContext<'_>, db_id: DatabaseId) -> u64 {
 
 /// Halts the machines of handles a module closed (`sqlite3_blob_close()` ->
 /// `sqlite3_finalize()`).
+#[inline]
 pub(crate) fn drain_blob_garbage(ctx: &mut ExecContext<'_>) {
+    if !ctx.inner.db_set.vtab_registry().has_blob_garbage() {
+        return;
+    }
     let garbage = ctx.inner.db_set.vtab_registry().blob_garbage();
-    let list = std::mem::take(&mut *garbage.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    garbage.0.store(false, Ordering::Release);
+    let list = std::mem::take(&mut *garbage.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     for mut vm in list {
         crate::vdbe_host::halt_module_blob_vm(ctx, &mut vm);
     }

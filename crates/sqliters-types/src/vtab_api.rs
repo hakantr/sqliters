@@ -355,6 +355,37 @@ pub trait VTabHostContext {
     fn query_sql_first_row_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<Option<Vec<Value>>> {
         Ok(self.query_sql_flags(sql, params, prepare_flags)?.into_iter().next())
     }
+    /// [`Self::query_sql_first_row_flags`] reading only column 0 as an integer (C:
+    /// `sqlite3_column_int64(p, 0)`), avoiding intermediate `Vec<Vec<Value>>` allocations.
+    fn query_sql_first_int_flags(&mut self, sql: &str, params: &[Value], prepare_flags: u32) -> Result<Option<i64>> {
+        let row = self.query_sql_first_row_flags(sql, params, prepare_flags)?;
+        Ok(row.map(|r| match r.first() {
+            Some(Value::Integer(v)) => *v,
+            Some(Value::Real(f)) => *f as i64,
+            _ => 0,
+        }))
+    }
+    /// [`Self::query_sql_first_row_flags`] copying column 0 bytes into `out` (C:
+    /// `sqlite3_column_blob(p, 0)` / `sqlite3_column_bytes(p, 0)`). Returns `Ok(true)` if a row
+    /// was returned, `Ok(false)` on `SQLITE_DONE`.
+    fn query_sql_first_blob_flags(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        prepare_flags: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        out.clear();
+        let Some(row) = self.query_sql_first_row_flags(sql, params, prepare_flags)? else {
+            return Ok(false);
+        };
+        match row.first() {
+            Some(Value::Blob(b) | Value::RawText(b)) => out.extend_from_slice(b),
+            Some(Value::Text(t)) => out.extend_from_slice(t.as_bytes()),
+            _ => {}
+        }
+        Ok(true)
+    }
     /// The statement of an eponymous pragma table (pragma.c `pragmaVtabFilter`:
     /// `sqlite3_prepare_v2()` and `sqlite3_step()` on the connection): its rows. A prepare error
     /// carries the nested message; a step error only its code.

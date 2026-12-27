@@ -19,8 +19,10 @@ use crate::{ErrorCode, Result, RuntimeValue, SqliteError, Value};
 
 pub use each::*;
 pub use funcs::{
-    JsonGroupAccum, call_json_function, call_json_function_cached, eval_json_arrow, eval_json_arrow_path_str,
-    eval_jsonb_value_into, is_json_function_name, json_function_flags, json_subtype_flags, CompiledJsonArrowPath,
+    DirectJsonResult, JsonGroupAccum, call_json_function, call_json_function_cached,
+    eval_json_arrow, eval_json_arrow_path_str, eval_jsonb_extract_direct, eval_jsonb_text_direct,
+    eval_jsonb_value_into, is_json_function_name, json_function_flags, json_subtype_flags,
+    CompiledJsonArrowPath,
 };
 
 /// `JSON_SUBTYPE`: Ascii for "J". The "subtype" set for text JSON values passed through using

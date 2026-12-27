@@ -1626,6 +1626,10 @@ struct Fts5SharedState {
     sql_lookup_docsize: String,
     /// The `STG_STMT_*` statements prepared so far.
     stmts: StmtCache,
+    /// Recycled docsize varint encoding buffer for `index_insert` (avoids per-row alloc/clone).
+    docsize_buf: Vec<u8>,
+    /// Recycled column-size buffer for `index_insert`.
+    sizes_buf: Vec<u64>,
 }
 
 /// FTS5_STMT_SCAN (`SELECT <exprlist> FROM <content> AS T`), shared by rebuild and the
@@ -1693,6 +1697,8 @@ impl Fts5SharedState {
             sql_delete_docsize: String::new(),
             sql_lookup_docsize: String::new(),
             stmts: StmtCache::default(),
+            docsize_buf: Vec::new(),
+            sizes_buf: Vec::new(),
         };
         st.set_names(db_name, tbl_name, cfg);
         st
@@ -2129,6 +2135,44 @@ impl Fts5Table {
         Ok(ctx.last_insert_rowid())
     }
 
+    /// `fts5StorageInsertDocsize` using an owned buffer (returned to the caller so capacity
+    /// is preserved without cloning the blob on every row).
+    fn insert_docsize_owned(
+        &self,
+        state: &mut Fts5SharedState,
+        ctx: &mut dyn VTabHostContext,
+        rowid: i64,
+        buf: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        if !self.cfg.columnsize {
+            return Ok(buf);
+        }
+        sqliters_types::dtrace!("TR|f5|w|tbl=docsize k={} n={}", rowid, buf.len());
+        state.stmts.prepare(STG_STMT_REPLACE_DOCSIZE, ctx, &state.sql_replace_docsize)?;
+        // sqlite3_bind_int64(pReplace, 1, iRowid); sqlite3_bind_blob(pReplace, 2, ...)
+        let (res, returned) = if self.cfg.contentless_delete {
+            let origin = state.index.get_origin(ctx)?;
+            state.docsize_origin_binding = Some(origin);
+            let mut params = [Value::Integer(rowid), Value::Blob(buf), Value::Integer(origin)];
+            let r = ctx.execute_sql_counted(&state.sql_replace_docsize, &params).map_err(rc_only);
+            let b = match std::mem::replace(&mut params[1], Value::Null) {
+                Value::Blob(b) => b,
+                _ => Vec::new(),
+            };
+            (r, b)
+        } else {
+            let mut params = [Value::Integer(rowid), Value::Blob(buf)];
+            let r = ctx.execute_sql_counted(&state.sql_replace_docsize, &params).map_err(rc_only);
+            let b = match std::mem::replace(&mut params[1], Value::Null) {
+                Value::Blob(b) => b,
+                _ => Vec::new(),
+            };
+            (r, b)
+        };
+        res?;
+        Ok(returned)
+    }
+
     /// `fts5StorageInsertDocsize`.
     fn insert_docsize(
         &self,
@@ -2138,16 +2182,15 @@ impl Fts5Table {
         buf: &[u8],
     ) -> Result<()> {
         if self.cfg.columnsize {
-            sqliters_types::dtrace!("TR|f5|w|tbl=docsize k={} n={}", rowid, buf.len());
-            state.stmts.prepare(STG_STMT_REPLACE_DOCSIZE, ctx, &state.sql_replace_docsize)?;
-            // sqlite3_bind_int64(pReplace, 1, iRowid); sqlite3_bind_blob(pReplace, 2, ...)
-            let mut params = vec![Value::Integer(rowid), Value::Blob(buf.to_vec())];
-            if self.cfg.contentless_delete {
-                let origin = state.index.get_origin(ctx)?;
-                state.docsize_origin_binding = Some(origin);
-                params.push(Value::Integer(origin));
+            let mut owned = std::mem::take(&mut state.docsize_buf);
+            owned.clear();
+            owned.extend_from_slice(buf);
+            let res = self.insert_docsize_owned(state, ctx, rowid, owned);
+            if let Ok(b) = res {
+                state.docsize_buf = b;
+            } else {
+                res?;
             }
-            ctx.execute_sql_counted(&state.sql_replace_docsize, &params).map_err(rc_only)?;
         }
         Ok(())
     }
@@ -2232,17 +2275,24 @@ impl Fts5Table {
         if res.is_ok() {
             res = state.index.begin_write(ctx, false, rowid);
         }
-        let mut buf: Vec<u8> = Vec::with_capacity(self.cfg.columns.len() + 4);
-        let mut sizes: Vec<u64> = Vec::with_capacity(self.cfg.columns.len());
+        let mut buf = std::mem::take(&mut state.docsize_buf);
+        buf.clear();
+        let mut sizes = std::mem::take(&mut state.sizes_buf);
+        sizes.clear();
         if res.is_ok() {
             res = self.index_tokens(state, col_vals, locs, false, &mut buf, &mut sizes);
         }
+        state.sizes_buf = sizes;
         // `p->nTotalRow++` is not guarded by `rc`: the row is counted even when the write
         // could not begin (the statement fails, the in-memory totals keep the count).
         state.n_total_row += 1;
-        res?;
-        // Write the %_docsize record
-        self.insert_docsize(state, ctx, rowid, &buf)?;
+        if let Err(e) = res {
+            state.docsize_buf = buf;
+            return Err(e);
+        }
+        // Write the %_docsize record without cloning `buf`.
+        let returned = self.insert_docsize_owned(state, ctx, rowid, buf)?;
+        state.docsize_buf = returned;
         Ok(())
     }
 
