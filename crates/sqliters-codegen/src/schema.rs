@@ -433,7 +433,17 @@ pub fn sqlite3_locate_table_item(p: &mut Parse, flags: u32, src: SrcListId, i: u
 pub fn sqlite3_key_info_of_index(p: &mut Parse, idx: IndexId) -> Option<KeyInfo> {
     let (n_col, n_key, uniq) = {
         let i = p.idx(idx);
-        (i.n_column as usize, i.n_key_col as usize, i.uniq_not_null)
+        #[cfg(feature = "x-deferred-unique")]
+        let is_pk_wo_rowid = i.is_primary_key() && !p.tab(i.p_table).has_rowid();
+        #[cfg(feature = "x-deferred-unique")]
+        let u = if p.x_defer_unique_active && !is_pk_wo_rowid {
+            false
+        } else {
+            i.uniq_not_null
+        };
+        #[cfg(not(feature = "x-deferred-unique"))]
+        let u = i.uniq_not_null;
+        (i.n_column as usize, i.n_key_col as usize, u)
     };
     if p.n_err != 0 {
         return None;

@@ -1850,6 +1850,12 @@ pub struct Parse<'a> {
     pub i_self_tab: i32,
     /// Number of nested SELECT statements and/or VIEWs
     pub n_nest_sel: i32,
+    /// Active during multi-row `UPDATE` when `x-deferred-unique` defers secondary `UNIQUE` checks.
+    #[cfg(feature = "x-deferred-unique")]
+    pub x_defer_unique_active: bool,
+    /// Secondary `UNIQUE` indexes whose checks were deferred to statement end (`(idx, on_error)`).
+    #[cfg(feature = "x-deferred-unique")]
+    pub x_deferred_unique_idxs: Vec<(IndexId, i32)>,
     /// Constant expressions
     pub p_const_expr: ExprListId,
     /// Start a write transaction on these databases
@@ -2174,6 +2180,10 @@ impl<'a> Parse<'a> {
             n_mem: 0,
             i_self_tab: 0,
             n_nest_sel: 0,
+            #[cfg(feature = "x-deferred-unique")]
+            x_defer_unique_active: false,
+            #[cfg(feature = "x-deferred-unique")]
+            x_deferred_unique_idxs: Vec::new(),
             p_const_expr: ExprListId::NULL,
             write_mask: 0,
             cookie_mask: 0,

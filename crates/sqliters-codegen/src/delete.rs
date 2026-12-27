@@ -687,6 +687,15 @@ pub fn sqlite3_generate_row_index_delete(p: &mut Parse, tab: TableId, i_data_cur
         p.v.add_op3(OP_IdxDelete, i_idx_cur + i as i32, r1, p3);
         let p4 = p4_index_of(p, ix);
         p.v.change_p4(-1, p4);
+        #[cfg(feature = "x-deferred-unique")]
+        let p5 = if p.x_defer_unique_active {
+            p.idx(ix).n_column
+        } else if p.idx(ix).uniq_not_null {
+            p.idx(ix).n_key_col
+        } else {
+            p.idx(ix).n_column
+        };
+        #[cfg(not(feature = "x-deferred-unique"))]
         let p5 = if p.idx(ix).uniq_not_null { p.idx(ix).n_key_col } else { p.idx(ix).n_column };
         p.v.change_p5(p5);
         sqlite3_resolve_part_idx_label(p, i_part_idx_label);
