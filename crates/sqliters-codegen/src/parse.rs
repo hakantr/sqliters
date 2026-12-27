@@ -413,7 +413,7 @@ impl YyParser {
                 let ty = m!(-1).i;
                 sqlite3_begin_transaction(p, ty);
             }
-            4 => m!(1).i = TK_DEFERRED as i32, // transtype ::=
+            4 => m!(1).i = 0, // transtype ::= (bare BEGIN; resolved in sqlite3_begin_transaction)
             5..=7 => m!(0).i = major!(0) as i32, // transtype ::= DEFERRED | IMMEDIATE | EXCLUSIVE
             8 | 9 => {
                 // cmd ::= COMMIT|END trans_opt ; cmd ::= ROLLBACK trans_opt

@@ -149,7 +149,7 @@ pub fn parse_declare_vtab_sql(
             .filter(|(_, c)| c.pk_order > 0)
             .map(|(ci, c)| (c.pk_order, ci))
             .collect();
-        pk_pairs.sort_by_key(|&(ord, _)| ord);
+        pk_pairs.sort_unstable_by_key(|&(ord, _)| ord);
         pk_pairs
             .into_iter()
             .map(|(_, ci)| crate::schema::IndexedColSchema {

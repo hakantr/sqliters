@@ -11,7 +11,7 @@ use sqliters_pager::{JournalMode, TransactionState};
 use sqliters_types::{DatabaseId, DatabaseKind, ErrorCode, Pgno, Result, SqliteError, extended};
 
 use crate::{
-    Connection, ConnectionShared, DbSlot, HandleId, HandleKind, PendingDrop, Schema,
+    Connection, ConnectionShared, HandleId, HandleKind, PendingDrop, Schema,
     SchemaInstanceId,
 };
 
@@ -726,6 +726,3 @@ impl Drop for Backup {
         }
     }
 }
-
-#[allow(dead_code)]
-fn _assert_slot_used(_: &DbSlot) {}

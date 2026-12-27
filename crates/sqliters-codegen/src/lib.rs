@@ -204,16 +204,6 @@ pub fn schema_dump(db: Db<'_>) -> Vec<String> {
     build_tab::schema_dump(&mut p)
 }
 
-#[allow(dead_code)]
-fn prepare_tail_plain(db: Db<'_>, z_sql: &str) -> (PrepareResult, usize) {
-    let mut p = Parse::new(db, z_sql);
-    p.adopt_schema_cache();
-    begin_imposter(&mut p);
-    tokenize::sqlite3_run_parser(&mut p);
-    let tail = p.z_tail;
-    (prepare_result(p), tail)
-}
-
 /// `sqlite3_test_control(SQLITE_TESTCTRL_IMPOSTER)` is on: C prepares the statement with
 /// `db->init.busy`, `iDb`, `newTnum` and `imposterTable` as the test control set them, so a
 /// CREATE TABLE only links the table into the schema it holds (sqlite3StartTable(),

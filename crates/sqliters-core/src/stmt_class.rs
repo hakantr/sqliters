@@ -586,7 +586,17 @@ fn parse_head_tokens(toks: &[&Token<'_>]) -> StmtHead {
                 (None, n)
             };
             let check_pragma = name.eq_ignore_ascii_case("integrity_check")
-                || name.eq_ignore_ascii_case("quick_check");
+                || name.eq_ignore_ascii_case("quick_check")
+                || {
+                    #[cfg(feature = "x-integrity-check-fk")]
+                    {
+                        name.eq_ignore_ascii_case("x_full_integrity_check")
+                    }
+                    #[cfg(not(feature = "x-integrity-check-fk"))]
+                    {
+                        false
+                    }
+                };
             let value = match toks.get(i).map(|t| t.kind) {
                 Some(TokenKind::Eq) => parse_pragma_value_tokens(&toks[i + 1..], check_pragma),
                 Some(TokenKind::Lp) => {
@@ -637,6 +647,8 @@ pub(crate) fn stmt_requires_schema(stmt: &StmtHead) -> bool {
             "TABLE_INFO" | "TABLE_XINFO" => value.is_some(),
             "INDEX_LIST" | "INDEX_INFO" | "FOREIGN_KEY_LIST" | "FOREIGN_KEY_CHECK"
             | "INTEGRITY_CHECK" | "QUICK_CHECK" | "WAL_CHECKPOINT" => true,
+            #[cfg(feature = "x-integrity-check-fk")]
+            "X_FULL_INTEGRITY_CHECK" => true,
             _ => false,
         },
         _ => true,
@@ -660,6 +672,8 @@ pub(crate) fn classify_stmt_category(stmt: &StmtHead) -> StmtCategory {
             | "FREELIST_COUNT" | "FOREIGN_KEY_LIST" | "FOREIGN_KEY_CHECK" | "TABLE_INFO"
             | "TABLE_XINFO" | "INDEX_LIST" | "INDEX_INFO" | "INDEX_XINFO" | "DATA_VERSION"
             | "TABLE_LIST" => StmtCategory::Read,
+            #[cfg(feature = "x-integrity-check-fk")]
+            "X_FULL_INTEGRITY_CHECK" => StmtCategory::Read,
             "INCREMENTAL_VACUUM" => StmtCategory::Write,
             "USER_VERSION" | "APPLICATION_ID" | "DEFAULT_CACHE_SIZE" | "SCHEMA_VERSION" => {
                 if value.is_some() {
@@ -716,6 +730,16 @@ pub(crate) fn sql_references_temp_catalog(
             || name.eq_ignore_ascii_case("integrity_check")
             || name.eq_ignore_ascii_case("quick_check")
             || name.eq_ignore_ascii_case("foreign_key_check")
+            || {
+                #[cfg(feature = "x-integrity-check-fk")]
+                {
+                    name.eq_ignore_ascii_case("x_full_integrity_check")
+                }
+                #[cfg(not(feature = "x-integrity-check-fk"))]
+                {
+                    false
+                }
+            }
         {
             return false;
         }

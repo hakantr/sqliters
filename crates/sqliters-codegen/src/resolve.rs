@@ -18,7 +18,6 @@ use crate::expr::*;
 use crate::select::*;
 use crate::sqliteint::*;
 use crate::tk::*;
-use crate::util::*;
 use crate::walker::*;
 
 /// `incrAggFunctionDepth(pExpr, N)`: walk the expression tree and increment the
@@ -1906,13 +1905,6 @@ pub fn sqlite3_resolve_select_names(p: &mut Parse, sel: SelectId, outer_nc: NcId
         ..Walker::default()
     };
     sqlite3_walk_select(p, &mut w, sel);
-}
-
-#[allow(dead_code)]
-fn _unused(p: &mut Parse) {
-    // keep `is_quote` reachable for later steps (schema-name comparisons use it)
-    let _ = is_quote(b'"');
-    let _ = sqlite3_get_coll_seq(p, "BINARY");
 }
 
 /// `sqlite3ResolveSelfReference(pParse, pTab, type, pExpr, pList)`: resolve names in

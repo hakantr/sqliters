@@ -9,7 +9,6 @@ use super::*;
 
 /// `SQLITE_INDEX_CONSTRAINT_FUNCTION`
 const SQLITE_INDEX_CONSTRAINT_FUNCTION: u8 = 150;
-const SQLITE_OK: i32 = 0;
 const SQLITE_ERROR: i32 = 1;
 const SQLITE_NOMEM: i32 = 7;
 
@@ -1249,6 +1248,3 @@ pub(super) fn find_function(name: &str) -> Option<VTabScalarFunction> {
     }
     None
 }
-
-#[allow(dead_code)]
-const _: i32 = SQLITE_OK;

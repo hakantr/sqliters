@@ -2001,7 +2001,7 @@ impl DatabaseSet {
                         .iter()
                         .map(|t| (t.schema_rowid, t.name.clone())),
                 );
-                v.sort_by_key(|x| x.0);
+                v.sort_unstable_by_key(|x| x.0);
                 v.into_iter().map(|x| x.1).collect()
             })
             .collect()
@@ -2026,7 +2026,16 @@ impl DatabaseSet {
             }
             // (C codes OP_ParseSchema of a nested CREATE TABLE - sqlite_sequence of an
             // AUTOINCREMENT table - before the one of the table itself)
-            new.sort_by_key(|n| !n.eq_ignore_ascii_case("sqlite_sequence"));
+            let mut seq_pos = 0usize;
+            for idx in 0..new.len() {
+                if new[idx].eq_ignore_ascii_case("sqlite_sequence") {
+                    if idx != seq_pos {
+                        let item = new.remove(idx);
+                        new.insert(seq_pos, item);
+                    }
+                    seq_pos += 1;
+                }
+            }
             let log = slot
                 .c_tbl_hash
                 .get_or_insert_with(|| (b.clone(), Vec::new()));

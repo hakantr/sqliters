@@ -165,6 +165,15 @@ pub fn sqlite3_begin_transaction(p: &mut Parse, ty: i32) {
     {
         return;
     }
+    let ty = if ty == 0 {
+        if (p.db.x_flags & sqliters_types::xflags::XFLAG_DEFAULT_IMMEDIATE) != 0 {
+            TK_IMMEDIATE as i32
+        } else {
+            TK_DEFERRED as i32
+        }
+    } else {
+        ty
+    };
     sqlite3_get_vdbe(p);
     if ty != TK_DEFERRED as i32 {
         for i in 0..p.db.a_db.len() {
@@ -289,9 +298,6 @@ pub fn sqlite3_multi_write(p: &mut Parse) {
 pub fn sqlite3_may_abort(p: &mut Parse) {
     p.may_abort = true;
 }
-
-#[allow(dead_code)]
-const _: i32 = SAVEPOINT_BEGIN;
 
 /// `sqlite3NameFromToken(db, pName)`: given a token, return a string that consists of the
 /// text of that token, dequoted. `None` for a NULL token.

@@ -2,7 +2,7 @@
 //! `fts3DoIntegrityCheck`, `sqlite3Fts3IntegrityCheck`, `fts3ChecksumIndex`).
 #![forbid(unsafe_code)]
 
-use sqliters_types::{ErrorCode, Result, SqliteError, VTabHostContext, Value, extended};
+use sqliters_types::{Result, VTabHostContext, Value, extended};
 
 use super::Fts3Vtab;
 use super::segment::*;
@@ -186,6 +186,3 @@ pub(crate) fn integrity_check(p: &mut Fts3Table, ctx: &mut dyn VTabHostContext) 
 pub(crate) fn do_integrity_check(p: &mut Fts3Table, ctx: &mut dyn VTabHostContext) -> Result<()> {
     if integrity_check(p, ctx)? { Ok(()) } else { Err(corrupt()) }
 }
-
-#[allow(dead_code)]
-fn _unused(_: ErrorCode, _: SqliteError) {}

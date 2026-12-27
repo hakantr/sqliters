@@ -30,6 +30,7 @@ pub(crate) mod stmt_class;
 pub(crate) mod vtab_calls;
 pub(crate) mod vtab_sql;
 pub mod execution_context;
+pub mod extension_registry;
 pub mod misc_ext;
 pub mod schema;
 pub(crate) mod module_blob;
@@ -41,6 +42,7 @@ pub mod vtab;
 
 pub use backup::{Backup, BackupStepResult};
 pub use blob::Blob;
+pub use extension_registry::{ExtensionCapabilities, ExtensionDescriptor, ExtensionRegistry};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -1295,14 +1297,54 @@ pub enum PrepareMode {
     V1,
 }
 
-/// Connection open options configuring initial page-size candidate, lock-byte geometry, and
-/// private-temporary backing policy (`PagerOpenOptions`).
+/// Wraps a VFS with C-compatible `cksumvfs` (8-byte page-tail checksums) when `enable` is true.
+fn wrap_page_checksum_vfs(base: Arc<dyn Vfs>, enable: bool) -> Result<Arc<dyn Vfs>> {
+    if !enable {
+        return Ok(base);
+    }
+    #[cfg(feature = "ext-cksumvfs")]
+    {
+        if base.name() == "cksmvfs" {
+            Ok(base)
+        } else {
+            Ok(Arc::new(sqliters_vfs::cksumvfs::CksumVfs::new(base)))
+        }
+    }
+    #[cfg(not(feature = "ext-cksumvfs"))]
+    {
+        let _ = base;
+        Err(SqliteError::new(
+            ErrorCode::Error,
+            "page checksum support requires the `x-page-checksum` (or `ext-cksumvfs`) feature",
+        ))
+    }
+}
+
+/// Connection open options configuring initial page-size candidate, lock-byte geometry,
+/// private-temporary backing policy (`PagerOpenOptions`), and optional Phase 8 runtime defaults
+/// (`safe_defaults()`, `default_begin_immediate()`, `enable_page_checksum()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectionOpenOptions {
     pub default_page_size: u32,
     pub lock_geometry: LockGeometry,
     pub temp_store_memory: bool,
     pub uri: bool,
+    /// Initial `PRAGMA foreign_keys` override (`None` keeps C default `false`).
+    pub foreign_keys: Option<bool>,
+    /// Initial `SQLITE_DBCONFIG_DQS_DDL` override (`None` keeps C default `true`).
+    pub dqs_ddl: Option<bool>,
+    /// Initial `SQLITE_DBCONFIG_DQS_DML` override (`None` keeps C default `true`).
+    pub dqs_dml: Option<bool>,
+    /// Initial `PRAGMA trusted_schema` override (`None` keeps C default `true`).
+    pub trusted_schema: Option<bool>,
+    /// Initial `PRAGMA recursive_triggers` override (`None` keeps C default `false`).
+    pub recursive_triggers: Option<bool>,
+    /// Initial bare `BEGIN` mode override (`Some(true)` -> `BEGIN IMMEDIATE`, `Some(false)` ->
+    /// `BEGIN DEFERRED`, `None` -> feature default of `x-default-immediate`).
+    pub begin_immediate: Option<bool>,
+    /// Optional C-compatible `cksumvfs` 8-byte page checksum override (`Some(true)` enables,
+    /// `Some(false)` disables, `None` -> feature default of `x-page-checksum`).
+    pub page_checksum: Option<bool>,
 }
 
 impl Default for ConnectionOpenOptions {
@@ -1312,11 +1354,67 @@ impl Default for ConnectionOpenOptions {
             lock_geometry: LockGeometry::default(),
             temp_store_memory: false,
             uri: false,
+            foreign_keys: None,
+            dqs_ddl: None,
+            dqs_dml: None,
+            trusted_schema: None,
+            recursive_triggers: None,
+            begin_immediate: None,
+            page_checksum: None,
         }
     }
 }
 
 impl ConnectionOpenOptions {
+    /// Modern safe connection preset (`U-C01`/`U-C05`/`U-B10`/`U-D05`):
+    /// `foreign_keys = true`, `dqs_ddl = false`, `dqs_dml = false`,
+    /// `trusted_schema = false`, `recursive_triggers = true`.
+    /// Never writes custom bytes to the 100-byte SQLite database header.
+    #[must_use]
+    pub fn safe_defaults() -> Self {
+        Self {
+            foreign_keys: Some(true),
+            dqs_ddl: Some(false),
+            dqs_dml: Some(false),
+            trusted_schema: Some(false),
+            recursive_triggers: Some(true),
+            ..Self::default()
+        }
+    }
+
+    /// Configures whether bare `BEGIN` / `BEGIN TRANSACTION` starts an `IMMEDIATE` transaction
+    /// (`U-C02`). Explicit `BEGIN DEFERRED` and `BEGIN EXCLUSIVE` remain unchanged.
+    #[must_use]
+    pub fn default_begin_immediate(mut self, enabled: bool) -> Self {
+        self.begin_immediate = Some(enabled);
+        self
+    }
+
+    /// Enables or disables C-compatible `cksumvfs` 8-byte page-tail checksums (`U-D06`).
+    #[must_use]
+    pub fn enable_page_checksum(mut self, enabled: bool) -> Self {
+        self.page_checksum = Some(enabled);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn for_default_open() -> Self {
+        #[cfg(feature = "x-safe-defaults")]
+        {
+            Self::safe_defaults()
+        }
+        #[cfg(not(feature = "x-safe-defaults"))]
+        {
+            Self::default()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn effective_page_checksum(&self) -> bool {
+        self.page_checksum
+            .unwrap_or(cfg!(feature = "x-page-checksum"))
+    }
+
     fn to_pager_options(self, db_kind: DatabaseKind) -> PagerOpenOptions {
         PagerOpenOptions {
             default_page_size: self.default_page_size,
@@ -1979,6 +2077,8 @@ pub(crate) struct ConnectionInner {
     pub(crate) recursive_triggers: bool,
     pub(crate) legacy_alter_table: bool,
     pub(crate) count_changes: bool,
+    /// Phase 8 opt-in `x-*` runtime control bitmask (`sqliters_types::xflags`).
+    pub(crate) x_flags: u32,
     pub(crate) wal_autocheckpoint_threshold: i32,
     /// `db->xWalCallback` of `sqlite3_wal_hook` (main.c:2556); `None` leaves the default
     /// hook of `sqlite3_wal_autocheckpoint` (`wal_autocheckpoint_threshold`, main.c:2509).
@@ -5142,17 +5242,20 @@ impl Connection {
         Self::open_with_options(
             path,
             OpenFlags::READWRITE | OpenFlags::CREATE,
-            ConnectionOpenOptions::default(),
+            ConnectionOpenOptions::for_default_open(),
         )
     }
 
     /// Opens an isolated in-memory database (`":memory:"`, [`DatabaseKind::Memory`]).
     pub fn open_in_memory() -> Result<Self> {
-        Self::open_in_memory_with_options(ConnectionOpenOptions::default())
+        Self::open_in_memory_with_options(ConnectionOpenOptions::for_default_open())
     }
 
     /// Opens an isolated in-memory database with explicit [`ConnectionOpenOptions`].
-    pub fn open_in_memory_with_options(options: ConnectionOpenOptions) -> Result<Self> {
+    pub fn open_in_memory_with_options(
+        options: impl std::borrow::Borrow<ConnectionOpenOptions>,
+    ) -> Result<Self> {
+        let options = *options.borrow();
         let pager_opts = options.to_pager_options(DatabaseKind::Memory);
         let mem_vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::with_lock_geometry(options.lock_geometry));
         let disk_vfs: Arc<dyn Vfs> = Arc::new(OsVfs::with_lock_geometry(options.lock_geometry));
@@ -5172,11 +5275,14 @@ impl Connection {
 
     /// Opens an isolated private temporary database (`""`, [`DatabaseKind::PrivateTemporary`]).
     pub fn open_private_temporary() -> Result<Self> {
-        Self::open_private_temporary_with_options(ConnectionOpenOptions::default())
+        Self::open_private_temporary_with_options(ConnectionOpenOptions::for_default_open())
     }
 
     /// Opens an isolated private temporary database (`""`) with explicit [`ConnectionOpenOptions`].
-    pub fn open_private_temporary_with_options(options: ConnectionOpenOptions) -> Result<Self> {
+    pub fn open_private_temporary_with_options(
+        options: impl std::borrow::Borrow<ConnectionOpenOptions>,
+    ) -> Result<Self> {
+        let options = *options.borrow();
         let pager_opts = options.to_pager_options(DatabaseKind::PrivateTemporary);
         let disk_vfs: Arc<dyn Vfs> = Arc::new(OsVfs::with_lock_geometry(options.lock_geometry));
         let btree = Btree::open_private_temporary(Arc::clone(&disk_vfs), pager_opts)?;
@@ -5199,23 +5305,25 @@ impl Connection {
                 ));
             }
         }
-        Self::open_with_options(path, flags, ConnectionOpenOptions::default())
+        Self::open_with_options(path, flags, ConnectionOpenOptions::for_default_open())
     }
 
     /// Opens an existing disk database without OS file locking or `-shm`
     /// creation. Existing `-wal` frames are read into a private heap-backed index.
     pub fn open_immutable(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_immutable_with_options(path, ConnectionOpenOptions::default())
+        Self::open_immutable_with_options(path, ConnectionOpenOptions::for_default_open())
     }
 
     /// Opens an existing disk database in read-only `immutable` mode with explicit
     /// [`ConnectionOpenOptions`].
     pub fn open_immutable_with_options(
         path: impl AsRef<Path>,
-        options: ConnectionOpenOptions,
+        options: impl std::borrow::Borrow<ConnectionOpenOptions>,
     ) -> Result<Self> {
+        let options = *options.borrow();
         let p = path.as_ref();
-        let disk_vfs: Arc<dyn Vfs> = Arc::new(OsVfs::with_lock_geometry(options.lock_geometry));
+        let base_vfs: Arc<dyn Vfs> = Arc::new(OsVfs::with_lock_geometry(options.lock_geometry));
+        let disk_vfs = wrap_page_checksum_vfs(base_vfs, options.effective_page_checksum())?;
         let mut pager_opts = options.to_pager_options(DatabaseKind::NamedDisk);
         pager_opts.immutable = true;
         let btree = Btree::open_with_options(
@@ -5231,13 +5339,34 @@ impl Connection {
     pub fn open_with_options(
         path: impl AsRef<Path>,
         flags: OpenFlags,
-        options: ConnectionOpenOptions,
+        options: impl std::borrow::Borrow<ConnectionOpenOptions>,
     ) -> Result<Self> {
+        let options = *options.borrow();
         let conn = Self::open_with_options_impl(path.as_ref(), flags, options)?;
         conn.shared
             .is_threadsafe
             .store(ThreadingMode::is_threadsafe(flags), Ordering::Relaxed);
         Ok(conn)
+    }
+
+    /// Loads a named pure-Rust static extension from `registry` into this connection (`K10-1`).
+    pub fn load_registered_extension(
+        &self,
+        registry: &ExtensionRegistry,
+        name: &str,
+    ) -> Result<()> {
+        registry.load(self, name)
+    }
+
+    /// Loads a named pure-Rust static extension from `registry` into this connection only if its
+    /// declared capabilities are permitted by `allowed_caps` (`K10-1`).
+    pub fn load_registered_extension_with_caps(
+        &self,
+        registry: &ExtensionRegistry,
+        name: &str,
+        allowed_caps: ExtensionCapabilities,
+    ) -> Result<()> {
+        registry.load_with_caps(self, name, allowed_caps)
     }
 
     fn open_with_options_impl(
@@ -5257,7 +5386,8 @@ impl Connection {
         if flags.contains(OpenFlags::URI) {
             effective_options.uri = true;
         }
-        let disk_vfs: Arc<dyn Vfs> = Arc::new(OsVfs::with_lock_geometry(options.lock_geometry));
+        let base_disk_vfs: Arc<dyn Vfs> = Arc::new(OsVfs::with_lock_geometry(options.lock_geometry));
+        let disk_vfs = wrap_page_checksum_vfs(base_disk_vfs, effective_options.effective_page_checksum())?;
 
         if uri_enabled
             && let Some(s) = p.to_str()
@@ -5412,6 +5542,7 @@ impl Connection {
         if flags.contains(OpenFlags::URI) {
             effective_options.uri = true;
         }
+        let vfs = wrap_page_checksum_vfs(vfs, effective_options.effective_page_checksum())?;
         if effective_options.uri
             && let Some(p) = path
             && let Some(s) = p.to_str()
@@ -5559,6 +5690,10 @@ impl Connection {
         let db_path = btree.pager().db_path().map(Path::to_path_buf);
         let database_kind = btree.pager().db_kind();
         let is_readonly = btree.pager().is_readonly();
+        if open_options.effective_page_checksum() && database_kind == DatabaseKind::NamedDisk {
+            // C `cksumvfs`: reserve 8 bytes at the end of every new database page for the checksum.
+            let _ = btree.set_reserve_wanted(8);
+        }
         let connection_encoding = btree.encoding();
         // main.c:3666-3670 (`SQLITE_OS_KV || SQLITE_OS_KV_OPTIONAL`): kvvfs forces temp_store=MEMORY.
         #[cfg(feature = "kvvfs")]
@@ -5581,6 +5716,23 @@ impl Connection {
             Arc::clone(&interrupt_flag),
         );
         db_set.slots_mut()[0].opened_with_uri = open_options.uri;
+        if let Some(v) = open_options.dqs_ddl {
+            db_set.set_dqs_ddl(v);
+        }
+        if let Some(v) = open_options.dqs_dml {
+            db_set.set_dqs_dml(v);
+        }
+        if let Some(v) = open_options.trusted_schema {
+            db_set.set_trusted_schema(v);
+        }
+        let mut x_flags = sqliters_types::xflags::default_x_flags();
+        if let Some(imm) = open_options.begin_immediate {
+            if imm {
+                x_flags |= sqliters_types::xflags::XFLAG_DEFAULT_IMMEDIATE;
+            } else {
+                x_flags &= !sqliters_types::xflags::XFLAG_DEFAULT_IMMEDIATE;
+            }
+        }
 
         let fts5_aux = db_set.vtab_registry().fts5_aux_registry();
         let mut functions = FunctionRegistry::new();
@@ -5588,6 +5740,13 @@ impl Connection {
         register_builtin_extension_functions(&mut functions, fts5_aux, fts3_tokenizers);
         functions.mark_builtin_init_complete();
 
+        #[allow(unused_mut)]
+        let mut runtime = VmRuntimeContext::default();
+        #[cfg(feature = "x-unicode")]
+        {
+            runtime.unicode_like =
+                (x_flags & sqliters_types::xflags::XFLAG_UNICODE_LIKE) != 0;
+        }
         let inner = ConnectionInner {
             db_set,
             connection_encoding,
@@ -5600,7 +5759,7 @@ impl Connection {
             running_stmt_hid: None,
             activity: ActivityTracker::new(),
             savepoints: Vec::new(),
-            runtime: VmRuntimeContext::default(),
+            runtime,
             active_interrupt_flag: Arc::clone(&interrupt_flag),
             functions,
             collations: CollationRegistry::default(),
@@ -5619,10 +5778,11 @@ impl Connection {
             implicit_savepoint_tx: false,
             in_user_btree_tx: false,
             schema_changed_in_tx: false,
-            foreign_keys: false,
-            recursive_triggers: false,
+            foreign_keys: open_options.foreign_keys.unwrap_or(false),
+            recursive_triggers: open_options.recursive_triggers.unwrap_or(false),
             legacy_alter_table: false,
             count_changes: false,
+            x_flags,
             wal_autocheckpoint_threshold: SQLITE_DEFAULT_WAL_AUTOCHECKPOINT,
             wal_hook: None,
             c_error_byte_offset: -1,
@@ -5712,6 +5872,82 @@ impl Connection {
         });
 
         let conn = Self { shared };
+        #[cfg(feature = "x-json-strict-keys")]
+        {
+            let _ = conn.create_scalar_function(
+                "json_dedup",
+                1,
+                FunctionFlags::INNOCUOUS
+                    | FunctionFlags::DETERMINISTIC
+                    | FunctionFlags::RESULT_SUBTYPE,
+                |args| sqliters_types::json::json_dedup_value(&args[0]),
+            );
+        }
+        #[cfg(feature = "x-unicode")]
+        {
+            let _ = conn.create_collation(
+                "UNICODE_NOCASE",
+                |a: &str, b: &str| {
+                    sqliters_vdbe::unicode::unicode_nocase_cmp(a.as_bytes(), b.as_bytes())
+                },
+            );
+            let _ = conn.create_scalar_function(
+                "unicode_upper",
+                1,
+                FunctionFlags::INNOCUOUS | FunctionFlags::DETERMINISTIC,
+                |args| {
+                    Ok(match &args[0].value {
+                        Value::Null => RuntimeValue::null(),
+                        v => RuntimeValue::plain(Value::Text(
+                            sqliters_vdbe::unicode::unicode_upper(&v.to_text_lossy()),
+                        )),
+                    })
+                },
+            );
+            let _ = conn.create_scalar_function(
+                "unicode_lower",
+                1,
+                FunctionFlags::INNOCUOUS | FunctionFlags::DETERMINISTIC,
+                |args| {
+                    Ok(match &args[0].value {
+                        Value::Null => RuntimeValue::null(),
+                        v => RuntimeValue::plain(Value::Text(
+                            sqliters_vdbe::unicode::unicode_lower(&v.to_text_lossy()),
+                        )),
+                    })
+                },
+            );
+            let _ = conn.create_scalar_function(
+                "unicode_fold",
+                1,
+                FunctionFlags::INNOCUOUS | FunctionFlags::DETERMINISTIC,
+                |args| {
+                    Ok(match &args[0].value {
+                        Value::Null => RuntimeValue::null(),
+                        v => RuntimeValue::plain(Value::Text(
+                            sqliters_vdbe::unicode::unicode_fold(&v.to_text_lossy()),
+                        )),
+                    })
+                },
+            );
+        }
+        #[cfg(feature = "ext-cksumvfs")]
+        if open_options.effective_page_checksum() {
+            let _ = conn.create_scalar_function(
+                "verify_checksum",
+                1,
+                FunctionFlags::INNOCUOUS | FunctionFlags::DETERMINISTIC,
+                |args| {
+                    Ok(match &args[0].value {
+                        Value::Blob(b) => sqliters_vfs::cksumvfs::verify_checksum(b).map_or_else(
+                            RuntimeValue::null,
+                            |ok| RuntimeValue::plain(Value::Integer(i64::from(ok))),
+                        ),
+                        _ => RuntimeValue::null(),
+                    })
+                },
+            );
+        }
         #[cfg(feature = "memory-management")]
         register_live_connection_for_memory_mgmt(&conn.shared);
         #[cfg(feature = "vec1")]
@@ -10328,6 +10564,22 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
                     }
                 }
                 inner.db_set.set_c_case_sensitive_like(true);
+            }
+            PrepareEffect::XFlag { mask, set } => {
+                let before = inner.x_flags;
+                if set {
+                    inner.x_flags |= mask;
+                } else {
+                    inner.x_flags &= !mask;
+                }
+                #[cfg(feature = "x-unicode")]
+                {
+                    inner.runtime.unicode_like =
+                        (inner.x_flags & sqliters_types::xflags::XFLAG_UNICODE_LIKE) != 0;
+                }
+                if inner.x_flags != before {
+                    inner.db_set.c_expire_all();
+                }
             }
             PrepareEffect::WorkerThreads(n) => inner.db_set.worker_threads_limit = n,
             PrepareEffect::ShrinkMemory => {

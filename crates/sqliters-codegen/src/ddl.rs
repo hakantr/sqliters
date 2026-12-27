@@ -9,7 +9,6 @@ use crate::build::*;
 use crate::consts::*;
 use crate::sqliteint::*;
 use crate::tk::*;
-use crate::util::*;
 use sqliters_types::Value;
 use sqliters_vdbe::opcodes::*;
 use sqliters_vdbe::pf;
@@ -1357,10 +1356,4 @@ pub fn sqlite3_attach(p: &mut Parse, filename: ExprId, dbname: ExprId, key: Expr
         return;
     }
     code_attach(p, true, "sqlite_attach", 3, filename, dbname, key);
-}
-
-#[allow(dead_code)]
-fn _unused(p: &mut Parse) {
-    let _ = sqlite3_dequote("");
-    let _ = p;
 }

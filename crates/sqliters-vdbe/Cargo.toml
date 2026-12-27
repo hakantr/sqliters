@@ -26,6 +26,10 @@ stat4 = ["sqliters-types/stat4"]
 stmt-scanstatus = ["sqliters-types/stmt-scanstatus"]
 # SQLITE_ENABLE_EXPLAIN_COMMENTS (vdbeaux.c EXPLAIN comment column, off by default)
 explain-comments = ["sqliters-types/explain-comments"]
+# Phase 8 opt-in `x-*` extensions (all off by default)
+x-detailed-fk-errors = ["sqliters-types/x-detailed-fk-errors"]
+x-json-strict-keys = ["sqliters-types/x-json-strict-keys"]
+x-unicode = ["sqliters-types/x-unicode"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types", default-features = false }

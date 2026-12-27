@@ -2196,3 +2196,59 @@ Koordinatör Tur 39 / Adım 5 talimatı kapsamında `ad9376f2` (`origin/main`) t
   tmpfs           124G   31G   94G       25% /tmp
   ```
 - Çalışma ağacı temiz (`git status --short` yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}`); `git push` yapılmadı; sahipsiz arka plan süreci **0**.
+
+
+---
+
+# Tur 50 — Faz 8 Dalga 6A: `F8.1` (`KF-03`) İkili Boyut & Ölü Kod Temizliği, `K10-1` `ExtensionRegistry` ve İlk Dalga 10 Opt-In `x-*` Özelliği (2026-12-27)
+
+Koordinatör Adım 6 / Faz 8 Dalga 6A talimatı kapsamında `d45ce4fd` (`origin/main`) tabanı üzerinde tek C yürütme yolu, `#![forbid(unsafe_code)]` (`crates/sqliters-vfs/src/sys/` dışı `0` `unsafe`), `0` harici crate, sıfır `.db`/`.wal` biçim bozulması ve sıfır `PRAGMA compile_options` sızıntısı güvenceleri korunarak `F8.1` (`KF-03`), `K10-1` (`ExtensionRegistry`), `ConnectionOpenOptions::safe_defaults()` ve 10 varsayılan-kapalı (default-off) `x-*` Cargo özelliği tamamlanıp 8 zorunlu doğrulama kapısının tamamı geçirildi.
+
+## 1. Commit'ler (`yetenek`, baz `d45ce4fd`, `68a47cf2..88ba337f` + devir notu)
+
+1. **`68a47cf2` — `refactor(size): remove dead code, shrink sort monomorphizations, and optimize cold CLI/tools for size (F8.1, KF-03)`:**
+   - `exec_ctx.rs`, `cli/main.rs`, `codegen/lib.rs`, `resolve.rs`, `ddl.rs`, `fts3/special.rs`, `backup.rs`, `build.rs`, `geopoly.rs`, `window.rs` içindeki ölü `#[allow(dead_code)]` kalıntıları ve kullanılmayan içe aktarmalar temizlendi.
+   - `crates/sqliters-core/src/db_set.rs` içindeki 14.7 KiB `sort_by_key` quicksort monomorfizasyonu kompakt yerinde kaydırma ile değiştirildi; soğuk benzersiz-anahtar sıralamaları `sort_unstable_by[_key]`'e geçirildi (`db_set.rs`, `vtab.rs`, `fkey.rs`, `trigger.rs`).
+   - Soğuk bakım yolları (`integrity_check`, `Recover::recover_step`, `SqliteExpert::analyze`) `#[cold]` ile işaretlendi ve root `Cargo.toml`'da yalnızca `[profile.release.package.sqliters-cli] opt-level = "s"` eklendi (tüm sıcak motor crate'leri `opt-level = 3` korundu).
+   - **Sonuç:** Release CLI ELF `7,327,128 B` (`7,155.4 KiB`, `.text 6,003.4 KiB`, `3.02x` vs C) → `6,923,672 B` (`6,761.4 KiB`, `.text 5,613.9 KiB`, `2.85x` vs C): **`-394.0 KiB` (`-5.5%`)**; `speedbench` geomean `2.47x` (0 gerileme, 14/14 FNV-1a).
+   - Not: 24 soğuk VDBE opcode'unun `&mut dyn VdbeHost` arkasına alınması `.data.rel.ro` + `.eh_frame` vtable maliyeti (+17 KiB) nedeniyle toplam ELF'i +2 KiB büyüttüğü için geri alındı.
+2. **`311e0728` — `feat(core,codegen): add K10-1 ExtensionRegistry, ConnectionOpenOptions::safe_defaults, x-safe-defaults, x-default-immediate, and x-page-checksum`:**
+   - 10 varsayılan-kapalı `x-*` Cargo feature'ı (`Cargo.toml`, `crates/{sqliters-types,sqliters-vdbe,sqliters-codegen,sqliters-core}/Cargo.toml`) ve `crates/sqliters-types/src/xflags.rs` (`default_x_flags()` varsayılan derlemede `0`).
+   - `K10-1`: `crates/sqliters-core/src/extension_registry.rs` (`ExtensionCapabilities`, `ExtensionDescriptor`, `ExtensionRegistry`, `Connection::load_registered_extension[_with_caps]`).
+   - `ConnectionOpenOptions::safe_defaults()` (`foreign_keys=ON`, `dqs_ddl=OFF`, `dqs_dml=OFF`, `trusted_schema=OFF`, `recursive_triggers=ON` — `U-B10`), `default_begin_immediate(bool)`, `enable_page_checksum(bool)`; `open*_with_options` `impl Borrow<ConnectionOpenOptions>`.
+   - `x-safe-defaults` (`for_default_open()`), `x-default-immediate` (çıplak `BEGIN` → `IMMEDIATE`, açık `BEGIN DEFERRED` korunur, `PRAGMA x_default_tx = DEFERRED|IMMEDIATE`), `x-page-checksum` (`CksumVfs` + 8 bayt standart rezerv + `verify_checksum(BLOB)`).
+   - `crates/sqliters-codegen/src/pragma.rs`: `handle_x_pragma` (`PrepareEffect::XFlag` + deyim süre sonu).
+3. **`2dfe08d6` — `feat(codegen,vdbe,core): add x-detailed-fk-errors, x-pk-not-null, x-strict-fk-ddl, and x-integrity-check-fk`:**
+   - `x-detailed-fk-errors`: tek satır/çok satır/`ON DELETE RESTRICT`/ertelenmiş FK hatalarında `<child>.<cols> -> <parent>(<pcols>)` (+ opsiyonel `[constraint_name]`), isimsiz `CHECK` için `CHECK constraint failed: <table> (<expr>)`, `PRAGMA x_detailed_errors = ON|OFF`.
+   - `x-pk-not-null`: IPK dışı rowid `PRIMARY KEY` sütunlarında `sqlite_schema` dokunulmadan `NOT NULL` denetimi, `INTEGER PRIMARY KEY` otomatik rowid üretimi korunur, `PRAGMA x_strict_pk = ON|OFF`.
+   - `x-strict-fk-ddl`: mevcut üst tablolarda (öz-referans dahil) `CREATE TABLE` anında `sqlite3_fk_locate_index` doğrulaması, ileri referanslara izin, `PRAGMA x_strict_fk_ddl = ON|OFF`.
+   - `x-integrity-check-fk`: fiziksel bütünlük + FK denetimini tek geçişte birleştiren `PRAGMA x_full_integrity_check` (standart `PRAGMA integrity_check` değişmez).
+4. **`92b00556` — `feat(types,vdbe,codegen,core): add x-json-strict-keys, x-unicode, and x-strict-generated-no-subtype`:**
+   - `x-json-strict-keys` (`U-B07`): `JsonStrictKeysScope` + `jsonb_has_duplicate_object_keys` (kaçışlı anahtarlar dahil), `json_valid`/`json`/`jsonb`/`json_set`/`json_insert`/`json_replace`/`json_object` üzerinde tekrarlı anahtar reddi, `json_dedup(json)` (son-değer-kazanır), `PRAGMA x_json_strict_keys = ON|OFF`.
+   - `x-unicode` (`K-4` / `G-07`): saf-`std` `crates/sqliters-vdbe/src/unicode.rs`, `UNICODE_NOCASE` harmanlaması, `unicode_upper`/`unicode_lower`/`unicode_fold`, `PRAGMA x_unicode_like = ON|OFF` (doğrudan register yolu ve genel `LIKE` yolu dahil).
+   - `x-strict-generated-no-subtype` (`U-B05`): `STRICT` `VIRTUAL` üretilmiş sütunlarda `OP_TypeCheck` ardından `OP_ClrSubtype` ve `expr_node_can_return_subtype` kesmesi, `PRAGMA x_strict_generated_no_subtype = ON|OFF`.
+5. **`88ba337f` — `test(phase8): add Wave 6A integration suite and x_full_integrity_check pragma routing`:**
+   - `crates/sqliters-core/src/stmt_class.rs`: `X_FULL_INTEGRITY_CHECK` okuma PRAGMA sınıflandırması ve şema/temp yönlendirmesi (`#[cfg(feature = "x-integrity-check-fk")]`).
+   - `tests/phase8_first_wave_x_features.rs`: `K10-1`, `safe_defaults`, `compile_options` sızıntısızlık denetimi, tüm 10 `x-*` özelliği (açık/kapalı `PRAGMA` geçişleri), bozuk disk baytı sağlama tespiti ve canlı C `sqlite3` ile çift yönlü `.db` uyumluluğu.
+
+## 2. Final İkili Boyut & Performans Özeti (`d45ce4fd` → `88ba337f`)
+
+| Metrik | `d45ce4fd` Taban | `68a47cf2` (`F8.1`) | `88ba337f` Final (Dalga 6A) | Fark (Tabana Göre) |
+|---|---:|---:|---:|---:|
+| **Release CLI ELF (`sqliters`)** | `7,327,128 B` (`7,155.4 KiB`, `3.02x` C) | `6,923,672 B` (`6,761.4 KiB`, `2.85x` C) | **`6,929,264 B` (`6,766.9 KiB`, `2.85x` C)** | **`-388.5 KiB` (`-5.43%`)** |
+| **CLI `.text` bölümü** | `6,003.4 KiB` | `5,613.9 KiB` | **`5,618.2 KiB`** | **`-385.2 KiB` (`-6.42%`)** |
+| **`speedbench` (14 iş yükü) geomean** | `2.47x` (`843.50 ms`) | `2.47x` | **`2.45x` (`835.91 ms`)** | **0 gerileme (`-0.02x`)** |
+| `speedbench` On-Disk WAL geomean | `2.40x` | — | **`2.37x`** (`W13` `0.98x`, `W09` `1.98x`) | **14/14 FNV-1a ✓** |
+
+## 3. Tüm 8 Zorunlu Doğrulama Kapısı (`88ba337f` Üzerinde)
+
+1. **`cargo clippy -j 8 --workspace --all-targets -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+2. **`cargo clippy -j 8 --workspace --all-features -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+3. **`python3 tools/c-ref/safety_audit.py`:** **PASS** (`12` Cargo manifest, `0` harici crate, `940` sys-dışı `.rs` / `0` `unsafe`, `5` `sys/` dosyası / `77` `unsafe` / `0` eksik `// SAFETY:`).
+4. **`bash tools/c-ref/check-profiles.sh`:** **4/4 PASS** (`bare`, `cli-ref`, `full`, `minimal`: `PRAGMA compile_options` **0 fark** + duman SQL eşit).
+5. **`cargo test -j 8 --test phase8_first_wave_x_features --features x-detailed-fk-errors,x-safe-defaults,x-default-immediate,x-page-checksum,x-pk-not-null,x-strict-fk-ddl,x-integrity-check-fk,x-json-strict-keys,x-unicode,x-strict-generated-no-subtype`:** **14/14 PASS** (canlı C `sqlite3` çift yönlü `.db` testi dahil; varsayılan profilde **3/3 PASS**).
+6. **`PATH=/home/hakan/github/sqliters/target/sqlite-ref/cbin:$PATH cargo test -j 8 --workspace --no-fail-fast`:** **`exit 0` — `1778 passed, 0 failed, 323 ignored`**.
+7. **`python3 tools/run_speedbench.py --warmup 1 --trials 3`:** **14/14 FNV-1a PASS**, geomean **`2.45x`**, toplam medyan `835.91 ms` (C `307.34 ms`), Peak RSS `10,892 KiB`, CLI ELF `6,766.9 KiB`.
+8. **Disk & Süreç Hijyeni:** `target/debug` ve tüm geçici dosyalar (`/tmp/sqliters-*`, `/tmp/st1_*`, `/tmp/sqltest_*`, `target/sqlite-ref/bench_runs`, `target/c-ref-runs/tmp/*`, `tools/__pycache__`) temizlendi; sahipsiz arka plan süreci **0**; `git push` yapılmadı.
+   - **`df -h /home/hakan/github`:** `/dev/sdb1 838G  174G  604G  23% /home/hakan/github`.
+   - Çalışma ağacı temiz (`git status --short` yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}`).

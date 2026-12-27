@@ -18,9 +18,82 @@ use crate::tk::*;
 /// A foreign key: (child table `pFrom`, index into its `p_fkey`).
 pub type FkRef = (TableId, usize);
 
-fn add_fk_counter(p: &mut Parse, child: TableId, deferred: bool, delta: i32) {
-    let table = p.tab(child);
-    let origin = P4::FkCounterTable { db: table.i_db, root: table.tnum };
+#[cfg(feature = "x-detailed-fk-errors")]
+fn detailed_fk_suffix(p: &mut Parse, f: FkRef) -> Option<String> {
+    if (p.db.x_flags & sqliters_types::xflags::XFLAG_DETAILED_ERRORS) == 0 {
+        return None;
+    }
+    let (child_name, i_db, fkey, child_cols) = {
+        let child_tab = p.tab(f.0);
+        let fkey = child_tab.p_fkey[f.1].clone();
+        let child_cols = fkey
+            .a_col
+            .iter()
+            .map(|&(ci, _)| {
+                child_tab
+                    .a_col
+                    .get(ci as usize)
+                    .map_or("?", |c| c.z_cn_name.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        (child_tab.z_name.clone(), child_tab.i_db.max(0) as usize, fkey, child_cols)
+    };
+    let parent_cols = if fkey.a_col.iter().all(|(_, to)| to.is_some()) {
+        fkey.a_col
+            .iter()
+            .filter_map(|(_, to)| to.as_deref())
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        let db_name = p.db.a_db.get(i_db).map(|d| d.z_db_s_name.clone());
+        let parent = sqlite3_find_table(p, &fkey.z_to, db_name.as_deref());
+        if parent.nn() {
+            let pt = p.tab(parent);
+            if pt.i_p_key >= 0 && fkey.a_col.len() == 1 {
+                pt.a_col[pt.i_p_key as usize].z_cn_name.clone()
+            } else {
+                let pk_idx = sqlite3_primary_key_index(p, parent);
+                if pk_idx.nn() {
+                    let pt = p.tab(parent);
+                    p.idx(pk_idx)
+                        .ai_column
+                        .iter()
+                        .take(p.idx(pk_idx).n_key_col as usize)
+                        .filter_map(|&ci| pt.a_col.get(ci as usize).map(|c| c.z_cn_name.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    "rowid".to_owned()
+                }
+            }
+        } else {
+            "PRIMARY KEY".to_owned()
+        }
+    };
+    let mut s = format!("{child_name}.{child_cols} -> {}({parent_cols})", fkey.z_to);
+    if let Some(cname) = fkey.constraint_name.as_deref() {
+        s.push_str(" [");
+        s.push_str(cname);
+        s.push(']');
+    }
+    Some(s)
+}
+
+fn add_fk_counter(p: &mut Parse, f: FkRef, deferred: bool, delta: i32) {
+    #[cfg(feature = "x-detailed-fk-errors")]
+    let detail = if delta > 0 {
+        detailed_fk_suffix(p, f).map(String::into_boxed_str)
+    } else {
+        None
+    };
+    let table = p.tab(f.0);
+    let origin = P4::FkCounterTable {
+        db: table.i_db,
+        root: table.tnum,
+        #[cfg(feature = "x-detailed-fk-errors")]
+        detail,
+    };
     p.v.add_op4(OP_FkCounter, i32::from(deferred), delta, 0, origin);
 }
 
@@ -39,7 +112,7 @@ pub fn sqlite3_fk_references(p: &Parse, tab: TableId) -> Vec<FkRef> {
     let name = &p.tab(tab).z_name;
     let mut tabs: Vec<TableId> = p.a_schema[i_db as usize].tbl_hash.values().copied().collect();
     // Tables were created in schema order: the newest foreign key is in the newest table.
-    tabs.sort_by(|a, b| b.cmp(a));
+    tabs.sort_unstable_by(|a, b| b.cmp(a));
     let mut out = Vec::new();
     for t in tabs {
         if !p.tab(t).is_ordinary() {
@@ -278,12 +351,16 @@ fn fk_lookup_parent(p: &mut Parse, i_db: i32, tab: TableId, idx: IndexId, f: FkR
         // into the table, raise a constraint immediately instead of incrementing a
         // counter. This is necessary as the VM code is being generated for will not
         // execute any further (the statement aborts).
-        sqlite3_halt_constraint(p, SQLITE_CONSTRAINT_FOREIGNKEY, OE_Abort, P4::NotUsed, P5_ConstraintFK);
+        #[cfg(feature = "x-detailed-fk-errors")]
+        let p4 = detailed_fk_suffix(p, f).map_or(P4::NotUsed, |d| P4::dynamic(&d));
+        #[cfg(not(feature = "x-detailed-fk-errors"))]
+        let p4 = P4::NotUsed;
+        sqlite3_halt_constraint(p, SQLITE_CONSTRAINT_FOREIGNKEY, OE_Abort, p4, P5_ConstraintFK);
     } else {
         if n_incr > 0 && !fkey.is_deferred {
             sqlite3_may_abort(p);
         }
-        add_fk_counter(p, f.0, fkey.is_deferred, n_incr);
+        add_fk_counter(p, f, fkey.is_deferred, n_incr);
     }
 
     p.v.resolve_label(i_ok);
@@ -494,7 +571,7 @@ fn fk_scan_children(p: &mut Parse, src: SrcListId, tab: TableId, idx: IndexId, f
     // row found, increment either the deferred or immediate foreign key constraint counter.
     if p.n_err == 0 {
         let w = crate::where_::sqlite3_where_begin(p, src, where_, ExprListId::NULL, ExprListId::NULL, SelectId::NULL, 0, 0);
-        add_fk_counter(p, f.0, fkey.is_deferred, n_incr);
+        add_fk_counter(p, f, fkey.is_deferred, n_incr);
         if let Some(w) = w {
             crate::where_::sqlite3_where_end(p, w);
         }
@@ -634,7 +711,7 @@ pub fn sqlite3_fk_check(p: &mut Parse, tab: TableId, reg_old: i32, reg_new: i32,
                     let i_reg = sqlite3_table_column_to_storage(p.tab(tab), i_from_col) + reg_old + 1;
                     p.v.add_op2(OP_IsNull, i_reg, i_jump);
                 }
-                add_fk_counter(p, f.0, fkey.is_deferred, -1);
+                add_fk_counter(p, f, fkey.is_deferred, -1);
             }
             continue;
         };
@@ -947,7 +1024,16 @@ fn fk_action_trigger(p: &mut Parse, tab: TableId, f: FkRef, changes: ExprListId)
     let z_from = p.tab(from).z_name.clone();
     let tab_db = p.tab(tab).i_db;
     if action == OE_Restrict {
-        let raise_msg = sqlite3_expr(p, TK_STRING, Some("FOREIGN KEY constraint failed"));
+        #[cfg(feature = "x-detailed-fk-errors")]
+        let msg_text = detailed_fk_suffix(p, f)
+            .map(|d| format!("FOREIGN KEY constraint failed: {d}"))
+            .unwrap_or_else(|| "FOREIGN KEY constraint failed".to_owned());
+        #[cfg(not(feature = "x-detailed-fk-errors"))]
+        let msg_text = "FOREIGN KEY constraint failed";
+        #[cfg(feature = "x-detailed-fk-errors")]
+        let raise_msg = sqlite3_expr(p, TK_STRING, Some(msg_text.as_str()));
+        #[cfg(not(feature = "x-detailed-fk-errors"))]
+        let raise_msg = sqlite3_expr(p, TK_STRING, Some(msg_text));
         let raise = sqlite3_p_expr(p, TK_RAISE, raise_msg, ExprId::NULL);
         if raise.nn() {
             p.em(raise).aff_expr = OE_Abort as u8;

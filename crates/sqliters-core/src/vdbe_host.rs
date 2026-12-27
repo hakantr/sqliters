@@ -711,6 +711,17 @@ macro_rules! host_common {
         ) -> Result<RuntimeValue> {
             // json.c: jsonCacheInsert()/jsonCacheSearch() keep the parse cache in the
             // statement's auxdata under JSON_CACHE_ID.
+            #[cfg(feature = "x-json-strict-keys")]
+            let _json_strict_scope = if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
+                && sqliters_types::json::is_json_function_name(&func.name)
+            {
+                let strict = (self.host_inner().x_flags
+                    & sqliters_types::xflags::XFLAG_JSON_STRICT_KEYS)
+                    != 0;
+                Some(sqliters_types::json::JsonStrictKeysScope::enter(strict))
+            } else {
+                None
+            };
             let json_cache = if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
                 && sqliters_types::json::is_json_function_name(&func.name)
             {
@@ -1055,6 +1066,10 @@ impl VdbeHost for MachineHost<'_> {
             .runtime
             .like_pattern_limit
             .map_or(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH, |l| l.max(0) as usize)
+    }
+
+    fn x_flags(&self) -> u32 {
+        self.inner.x_flags
     }
 
     fn limit_length(&self) -> i32 {
@@ -1816,6 +1831,10 @@ impl VdbeHost for WriteHost<'_, '_> {
             .map_or(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH, |l| l.max(0) as usize)
     }
 
+    fn x_flags(&self) -> u32 {
+        self.ctx.inner.x_flags
+    }
+
     fn limit_length(&self) -> i32 {
         self.ctx.inner.runtime.effective_length_limit()
     }
@@ -1954,6 +1973,22 @@ impl VdbeHost for WriteHost<'_, '_> {
             (root > 1).then_some((slot.schema_instance_id, root))
         });
         self.ctx.inner.deferred_fk_suspects.add_machine_count(imm, n, origin, self.ctx.inner.schema_generation);
+    }
+
+    #[cfg(feature = "x-detailed-fk-errors")]
+    fn note_deferred_fk_detail(&mut self, detail: Option<&str>) {
+        if let Some(d) = detail {
+            self.ctx.inner.deferred_fk_suspects.last_detail = Some(d.to_owned());
+        }
+    }
+
+    #[cfg(feature = "x-detailed-fk-errors")]
+    fn last_deferred_fk_detail(&self) -> Option<String> {
+        if (self.ctx.inner.x_flags & sqliters_types::xflags::XFLAG_DETAILED_ERRORS) != 0 {
+            self.ctx.inner.deferred_fk_suspects.last_detail.clone()
+        } else {
+            None
+        }
     }
 
     fn randomness(&mut self) -> i64 {

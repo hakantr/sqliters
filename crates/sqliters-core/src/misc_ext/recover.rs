@@ -2338,6 +2338,7 @@ impl Recover {
 
     /// `recoverStep()`: this function does the work of a single sqlite3_recover_step() call.
     /// It is guaranteed that the handle is not in an error state when this function is called.
+    #[cold]
     fn recover_step(&mut self, cb: &mut dyn FnMut(&str) -> i32) {
         debug_assert!(self.err_code() == SQLITE_OK);
         match self.e_state {

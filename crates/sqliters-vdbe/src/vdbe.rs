@@ -104,6 +104,10 @@ pub trait VdbeHost {
     fn like_pattern_limit(&self) -> usize {
         sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH
     }
+    /// Phase 8 opt-in runtime feature flags (`sqliters_types::xflags`). Always 0 in default builds.
+    fn x_flags(&self) -> u32 {
+        0
+    }
     /// `ENC(db)` used by OP_String8's conversion before its length check.
     fn text_encoding(&self) -> sqliters_types::TextEncoding { sqliters_types::TextEncoding::Utf8 }
     /// `db->aDb[iDb].pBt`
@@ -383,6 +387,14 @@ pub trait VdbeHost {
     fn add_deferred_cons(&mut self, _imm: bool, _n: i64) {}
     fn add_deferred_cons_for_table(&mut self, imm: bool, n: i64, _table: Option<(i32, u32)>) {
         self.add_deferred_cons(imm, n);
+    }
+    /// Records the most recent detailed foreign-key violation context (`x-detailed-fk-errors`).
+    #[cfg(feature = "x-detailed-fk-errors")]
+    fn note_deferred_fk_detail(&mut self, _detail: Option<&str>) {}
+    /// Returns the recorded detailed foreign-key violation context (`x-detailed-fk-errors`).
+    #[cfg(feature = "x-detailed-fk-errors")]
+    fn last_deferred_fk_detail(&self) -> Option<String> {
+        None
     }
     /// The mask `sqlite3VdbeFindIndexKey` computes for the index a `P4_INDEX` operand names in
     /// database `i_db`: bit `ii` (of the first 64 of `pIdx->nColumn`) is set when column `ii`
@@ -1273,6 +1285,9 @@ pub struct Vdbe {
     sub_rt: Vec<(usize, Vec<OpRt>)>,
     /// `nFkConstraint`: immediate foreign key violations of the statement
     pub n_fk_constraint: i64,
+    /// Last immediate foreign-key violation description (`x-detailed-fk-errors`).
+    #[cfg(feature = "x-detailed-fk-errors")]
+    pub last_fk_detail: Option<String>,
     /// Opcode trace: the statement text (printed again at the `OP_Init` of a sub-program)
     tr_sql: String,
     /// Opcode trace: print every register as `U` (unused: C prints the last instruction of a
@@ -1326,7 +1341,16 @@ fn locked_abort() -> SqliteError {
 /// `errorAction = OE_Abort`.
 #[cold]
 pub fn fk_error() -> SqliteError {
-    let mut e = SqliteError::with_extended(787, "FOREIGN KEY constraint failed".to_owned());
+    fk_error_with_detail(None)
+}
+
+#[cold]
+fn fk_error_with_detail(detail: Option<&str>) -> SqliteError {
+    let msg = match detail {
+        Some(d) if !d.is_empty() => format!("FOREIGN KEY constraint failed: {d}"),
+        _ => "FOREIGN KEY constraint failed".to_owned(),
+    };
+    let mut e = SqliteError::with_extended(787, msg);
     e.code = ErrorCode::Constraint;
     e.conflict_effect = ConflictResolutionEffect::Abort;
     e
@@ -3422,6 +3446,10 @@ impl Vdbe {
         self.a_frame.clear();
         self.sub_rt.clear();
         self.n_fk_constraint = 0;
+        #[cfg(feature = "x-detailed-fk-errors")]
+        {
+            self.last_fk_detail = None;
+        }
         self.tr_sql.clear();
         self.tr_undef = false;
         self.not_halted = false;
@@ -3488,6 +3516,8 @@ impl Vdbe {
             a_frame: Vec::new(),
             sub_rt: Vec::new(),
             n_fk_constraint: 0,
+            #[cfg(feature = "x-detailed-fk-errors")]
+            last_fk_detail: None,
             tr_sql: String::new(),
             tr_undef: false,
             not_halted: false,
@@ -4067,6 +4097,10 @@ impl Vdbe {
         self.n_change = 0;
         // sqlite3VdbeRewind: "p->nFkConstraint = 0"
         self.n_fk_constraint = 0;
+        #[cfg(feature = "x-detailed-fk-errors")]
+        {
+            self.last_fk_detail = None;
+        }
         self.tr_pc = usize::MAX;
         self.err_pc = usize::MAX;
         self.not_halted = false;
@@ -4590,7 +4624,19 @@ impl Vdbe {
                                 let zf = first.map_or(Value::Null, |f| Value::RawText(f));
                                 vm(b"%z: %s", &[zf, Value::RawText(z.to_vec())])
                             } else {
-                                first
+                                #[cfg(feature = "x-detailed-fk-errors")]
+                                if op.p5 == 4
+                                    && let Some(detail) = self.last_fk_detail.as_deref()
+                                {
+                                    let zf = first.map_or(Value::Null, |f| Value::RawText(f));
+                                    vm(b"%z: %s", &[zf, Value::RawText(detail.as_bytes().to_vec())])
+                                } else {
+                                    first
+                                }
+                                #[cfg(not(feature = "x-detailed-fk-errors"))]
+                                {
+                                    first
+                                }
                             }
                         } else {
                             vm(b"%s", &[Value::RawText(p4_text(&op.p4).unwrap_or(&[]).to_vec())])
@@ -6214,6 +6260,12 @@ impl Vdbe {
                             if host.fk_deferred_pending()? {
                                 // "if( (rc = sqlite3VdbeCheckFkDeferred(p))!=SQLITE_OK ) goto vdbe_return;"
                                 self.not_halted = true;
+                                #[cfg(feature = "x-detailed-fk-errors")]
+                                {
+                                    let detail = host.last_deferred_fk_detail();
+                                    return Err(fk_error_with_detail(detail.as_deref()));
+                                }
+                                #[cfg(not(feature = "x-detailed-fk-errors"))]
                                 return Err(fk_error());
                             }
                             host.set_auto_commit(true);
@@ -6292,6 +6344,12 @@ impl Vdbe {
                         } else if host.fk_deferred_pending()? {
                             // "else if( (rc = sqlite3VdbeCheckFkDeferred(p))!=SQLITE_OK ){ goto vdbe_return; }"
                             self.not_halted = true;
+                            #[cfg(feature = "x-detailed-fk-errors")]
+                            {
+                                let detail = host.last_deferred_fk_detail();
+                                return Err(fk_error_with_detail(detail.as_deref()));
+                            }
+                            #[cfg(not(feature = "x-detailed-fk-errors"))]
                             return Err(fk_error());
                         } else {
                             host.set_auto_commit(desired_auto_commit);
@@ -8386,6 +8444,8 @@ impl Vdbe {
                             &self.a_mem[p2..p2 + argc],
                             host.like_pattern_limit(),
                             stmt_enc,
+                            #[cfg(feature = "x-unicode")]
+                            ((host.x_flags() & sqliters_types::xflags::XFLAG_UNICODE_LIKE) != 0),
                         )
                     {
                         let p3 = op.p3 as usize;
@@ -8398,6 +8458,16 @@ impl Vdbe {
                     } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
                         && argc == 1
                         && func.name.eq_ignore_ascii_case("jsonb")
+                        && {
+                            #[cfg(feature = "x-json-strict-keys")]
+                            {
+                                (host.x_flags() & sqliters_types::xflags::XFLAG_JSON_STRICT_KEYS) == 0
+                            }
+                            #[cfg(not(feature = "x-json-strict-keys"))]
+                            {
+                                true
+                            }
+                        }
                         && (self.a_mem[p2].flags & MEM_STR) != 0
                         && (self.a_mem[p2].flags & MEM_ZERO) == 0
                         && self.a_mem[p2].enc == 1
@@ -8421,6 +8491,16 @@ impl Vdbe {
                         continue;
                     } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
                         && argc == 2
+                        && {
+                            #[cfg(feature = "x-json-strict-keys")]
+                            {
+                                (host.x_flags() & sqliters_types::xflags::XFLAG_JSON_STRICT_KEYS) == 0
+                            }
+                            #[cfg(not(feature = "x-json-strict-keys"))]
+                            {
+                                true
+                            }
+                        }
                         && (func.name == "->>"
                             || func.name == "->"
                             || func.name.eq_ignore_ascii_case("json_extract")
@@ -8714,16 +8794,34 @@ impl Vdbe {
                 }
 
                 OP_FkCounter => {
+                    #[cfg(feature = "x-detailed-fk-errors")]
+                    let (origin, detail) = match &op.p4 {
+                        P4::FkCounterTable { db, root, detail } => (Some((*db, *root)), detail.as_deref()),
+                        _ => (None, None),
+                    };
+                    #[cfg(not(feature = "x-detailed-fk-errors"))]
                     let origin = match &op.p4 {
                         P4::FkCounterTable { db, root } => Some((*db, *root)),
                         _ => None,
                     };
                     if op.p1 != 0 {
                         host.add_deferred_cons_for_table(false, i64::from(op.p2), origin);
+                        #[cfg(feature = "x-detailed-fk-errors")]
+                        if op.p2 > 0 && detail.is_some() {
+                            host.note_deferred_fk_detail(detail);
+                        }
                     } else if host.defer_fks() {
                         host.add_deferred_cons_for_table(true, i64::from(op.p2), origin);
+                        #[cfg(feature = "x-detailed-fk-errors")]
+                        if op.p2 > 0 && detail.is_some() {
+                            host.note_deferred_fk_detail(detail);
+                        }
                     } else {
                         self.n_fk_constraint += i64::from(op.p2);
+                        #[cfg(feature = "x-detailed-fk-errors")]
+                        if op.p2 > 0 && detail.is_some() {
+                            self.last_fk_detail = detail.map(str::to_owned);
+                        }
                     }
                 }
 

@@ -1244,6 +1244,12 @@ pub fn sqlite3_expr_code_generated_column(p: &mut Parse, tab: TableId, i_col: us
         let p3 = 2 + i_col as i32;
         let p4 = crate::schema::p4_table_of(p, tab);
         p.v.add_op4(OP_TypeCheck, reg_out, 1, p3, p4);
+        #[cfg(feature = "x-strict-generated-no-subtype")]
+        if (p.db.x_flags & sqliters_types::xflags::XFLAG_STRICT_GEN_NO_SUBTYPE) != 0 {
+            // Opt-in U-B05: strip any subtype on STRICT VIRTUAL generated columns so VIRTUAL and
+            // STORED generated columns behave identically.
+            p.v.add_op1(OP_ClrSubtype, reg_out);
+        }
     } else if aff >= SQLITE_AFF_TEXT {
         const Z_AFF: [&str; 5] = ["B", "C", "D", "E", "F"];
         p.v.add_op4(OP_Affinity, reg_out, 1, 0, P4::Static(Z_AFF[(aff - b'B') as usize]));
@@ -1483,6 +1489,12 @@ fn expr_node_can_return_subtype(p: &mut Parse, w: &mut Walker, e: ExprId) -> i32
         if !p.tab(tab).is_virtual() && ic < p.tab(tab).a_col.len() {
             let cf = p.tab(tab).a_col[ic].col_flags;
             if (cf & COLFLAG_VIRTUAL as u16) != 0 && (cf & COLFLAG_BUSY as u16) == 0 {
+                #[cfg(feature = "x-strict-generated-no-subtype")]
+                if (p.tab(tab).tab_flags & TF_Strict) != 0
+                    && (p.db.x_flags & sqliters_types::xflags::XFLAG_STRICT_GEN_NO_SUBTYPE) != 0
+                {
+                    return WRC_Prune;
+                }
                 p.tabm(tab).a_col[ic].col_flags |= COLFLAG_BUSY as u16;
                 let col_expr = crate::build_tab::sqlite3_column_expr(p, tab, ic);
                 if sqlite3_expr_can_return_subtype(p, col_expr) {

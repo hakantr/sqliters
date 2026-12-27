@@ -121,6 +121,15 @@ wheretrace = ["sqliters-types/wheretrace"]
 module-comments = ["sqliters-types/module-comments"]
 # SQLITE_ENABLE_ORDEREDSETFUNC (compat alias for ordered-set-aggregates, off by default)
 orderedsetfunc = ["ordered-set-aggregates", "sqliters-types/orderedsetfunc"]
+# Phase 8 opt-in `x-*` extensions (all off by default)
+x-detailed-fk-errors = ["sqliters-types/x-detailed-fk-errors", "sqliters-vdbe/x-detailed-fk-errors"]
+x-default-immediate = ["sqliters-types/x-default-immediate"]
+x-pk-not-null = ["sqliters-types/x-pk-not-null"]
+x-strict-fk-ddl = ["sqliters-types/x-strict-fk-ddl"]
+x-integrity-check-fk = ["sqliters-types/x-integrity-check-fk"]
+x-json-strict-keys = ["sqliters-types/x-json-strict-keys", "sqliters-vdbe/x-json-strict-keys"]
+x-unicode = ["sqliters-types/x-unicode", "sqliters-vdbe/x-unicode"]
+x-strict-generated-no-subtype = ["sqliters-types/x-strict-generated-no-subtype"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types", default-features = false }

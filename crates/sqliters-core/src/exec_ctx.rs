@@ -6,11 +6,10 @@ use std::collections::{HashMap};
 use std::rc::Rc;
 use sqliters_pager::TransactionState;
 use sqliters_types::{DatabaseId, ErrorCode, Pgno, Result, RuntimeValue, SqliteError, TextEncoding, Value};
-use sqliters_vdbe::{VmRuntimeContext};
 use crate::txn::*;
 use crate::SmallInstVec;
-use crate::db_set::{DatabaseSet, SchemaInstanceId};
-use crate::execution_context::{CollationRegistry, CommitCoordinatorHooks, FunctionRegistry, MutationPipeline, ProgressTracker};
+use crate::db_set::SchemaInstanceId;
+use crate::execution_context::FunctionRegistry;
 use crate::schema::Schema;
 
 
@@ -298,51 +297,6 @@ macro_rules! ctx_functions {
     };
 }
 pub(crate) use ctx_functions;
-
-/// The part of an [`ExecContext`] that can be handed to ANY callback at any time (Y-13 design B,
-/// docs/tasarim/y13-yeniden-giris.md section 7): the registries callbacks are looked up in, the
-/// hooks, the interrupt flag and the runtime state (`lastInsertRowid`, change counters). None of
-/// it is in use by the code that makes the call, because the callee looks it up first and
-/// clones the callback out.
-#[allow(dead_code)] // the call sites that read the fields are step S3
-pub(crate) struct LendableCtx<'c> {
-    pub(crate) functions: &'c FunctionRegistry,
-    pub(crate) collations: &'c CollationRegistry,
-    pub(crate) interrupt_flag: &'c std::sync::atomic::AtomicBool,
-    pub(crate) runtime: &'c mut VmRuntimeContext,
-    pub(crate) authorizer: &'c mut crate::driver::AuthorizerSlot,
-    pub(crate) progress: &'c mut ProgressTracker,
-    pub(crate) commit_hooks: &'c mut CommitCoordinatorHooks,
-    pub(crate) mutation_pipeline: &'c mut MutationPipeline,
-    pub(crate) trace_hook: &'c mut Option<crate::execution_context::ScopedTraceHookCallback>,
-    pub(crate) trace_v2: &'c mut Option<(u32, crate::execution_context::ScopedTraceV2Callback)>,
-    pub(crate) profile_hook: &'c mut Option<crate::execution_context::ScopedProfileCallback>,
-}
-
-/// The part that can be lent while a statement runs: the counterparts of `db->nVdbeActive/Read/
-/// Write` (`activity`), `db->pSavepoint`, the transaction flags and the running VM's `iStatement`
-/// (`stmt_tx`). A nested statement works on the same values, as in C.
-#[allow(dead_code)] // the call sites that read the fields are step S3
-pub(crate) struct StmtLendableCtx<'c> {
-    pub(crate) activity: ActivitySummary,
-    pub(crate) savepoints: &'c mut Vec<SqlSavepoint>,
-    pub(crate) stmt_tx: &'c mut StmtTxTracker,
-    pub(crate) explicit_tx: &'c mut bool,
-    pub(crate) implicit_savepoint_tx: &'c mut bool,
-    pub(crate) in_user_btree_tx: &'c mut bool,
-    pub(crate) schema_changed_in_tx: &'c mut bool,
-    pub(crate) rollback_count: &'c mut u64,
-}
-
-/// What stays with the caller while a callback runs. For VDBE-level callbacks (functions, hooks,
-/// collation compares called between opcodes, authorizer, progress, vtab methods) the whole
-/// database set is lent as well, so a nested statement uses the same database and even the table
-/// the outer statement scans; it is held back only while the pager is inside its own I/O (the VFS
-/// case, note U3), where S4 splits the running slot out of it.
-#[allow(dead_code)] // the call sites that read the fields are step S3
-pub(crate) struct CallerHeldCtx<'c> {
-    pub(crate) db_set: &'c mut DatabaseSet,
-}
 
 impl<'a> ExecContext<'a> {
 }
