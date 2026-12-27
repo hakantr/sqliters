@@ -569,10 +569,29 @@ fn p4_table(name: &str) -> P4 {
 }
 
 
+/// Returns `true` when codegen must emit pre-update hook opcodes and `P4Table::pre` metadata
+/// (either `SQLITE_ENABLE_PREUPDATE_HOOK` is enabled, or `x-cdc` has active subscribers).
+#[inline]
+pub(crate) fn preupdate_emit_enabled(p: &Parse) -> bool {
+    if sqliters_types::preupdate_hook_enabled() {
+        true
+    } else {
+        #[cfg(feature = "x-cdc")]
+        {
+            p.db.x_preupdate_callback
+        }
+        #[cfg(not(feature = "x-cdc"))]
+        {
+            let _ = p;
+            false
+        }
+    }
+}
+
 /// The P4_TABLE operand for a table (`OP_TypeCheck`).
 pub fn p4_table_of(p: &Parse, tab: TableId) -> P4 {
     let P4::Table(t) = p4_table(&p.tab(tab).z_name) else { unreachable!() };
-    if !sqliters_types::preupdate_hook_enabled() {
+    if !preupdate_emit_enabled(p) {
         return P4::Table(t);
     }
     // SQLITE_ENABLE_PREUPDATE_HOOK: the pre-update functions read the columns of the Table.

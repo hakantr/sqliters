@@ -360,7 +360,7 @@ fn delete_from_body(
         && where_.is_null()
         && !b_complex
         && !p.tab(tab).is_virtual()
-        && !(sqliters_types::preupdate_hook_enabled() && p.db.x_preupdate_callback)
+        && !(crate::schema::preupdate_emit_enabled(p) && p.db.x_preupdate_callback)
     {
         debug_assert!(!is_view);
         let (tnum, z_name, has_rowid) = {

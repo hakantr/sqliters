@@ -71,6 +71,10 @@ pub use sqliters_core::{
 };
 #[cfg(feature = "ext-series")]
 pub use sqliters_core::GenerateSeriesModule;
+#[cfg(feature = "x-cdc")]
+pub use sqliters_core::{CdcEvent, CdcFilter, CdcOperation, CdcSubscription};
+#[cfg(feature = "x-resource-governor")]
+pub use sqliters_core::QueryLimits;
 #[cfg(feature = "rbu-code")]
 pub use sqliters_core::rbu;
 #[cfg(feature = "vec1")]

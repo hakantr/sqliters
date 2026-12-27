@@ -863,7 +863,7 @@ pub fn sqlite3_update(
         // pre-update hook. That (regNew==regnewRowid+1) is true is also important for the
         // pre-update hook: the value preupdate_new() returns is copied from memory cell
         // (regNewRowid+1+iCol).
-        if sqliters_types::preupdate_hook_enabled() {
+        if crate::schema::preupdate_emit_enabled(p) {
             p.v.add_op3(
                 OP_Delete,
                 i_data_cur,

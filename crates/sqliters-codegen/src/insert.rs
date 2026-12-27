@@ -1357,7 +1357,7 @@ pub fn sqlite3_generate_constraint_checks(
                     p.v.add_op2(OP_AddImm, reg_trig_cnt, 1); // incr trigger cnt
                     n_replace_trig += 1;
                 } else {
-                    if sqliters_types::preupdate_hook_enabled() {
+                    if crate::schema::preupdate_emit_enabled(p) {
                         // This OP_Delete opcode fires the pre-update-hook only. It does not
                         // modify the b-tree. It is more efficient to let the coming OP_Insert
                         // replace the existing entry than it is to delete the existing entry
@@ -1499,7 +1499,7 @@ pub fn sqlite3_generate_constraint_checks(
         let is_first_and_only = ix == 0 && all_idx.len() == 1;
         // (not possible for ENABLE_PREUPDATE_HOOK builds, as the row must be explicitly
         // deleted in order to ensure any pre-update hook is invoked)
-        if !sqliters_types::preupdate_hook_enabled()
+        if !crate::schema::preupdate_emit_enabled(p)
             && is_first_and_only
             && pk == idx
             && on_error == OE_Replace
@@ -1775,7 +1775,7 @@ pub fn sqlite3_complete_insertion(
 /// being written to. The cursor number is iCur, and register regData contains the new record
 /// for the PK index. Adds code to invoke the pre-update hook, if one is registered.
 fn code_without_rowid_preupdate(p: &mut Parse, tab: TableId, i_cur: i32, reg_data: i32) {
-    if !sqliters_types::preupdate_hook_enabled() {
+    if !crate::schema::preupdate_emit_enabled(p) {
         return;
     }
     let r = sqlite3_get_temp_reg(p);
@@ -2119,7 +2119,7 @@ fn xfer_optimization(p: &mut Parse, dest: TableId, select: SelectId, mut on_erro
             OPFLAG_NCHANGE | OPFLAG_LASTROWID | OPFLAG_APPEND | OPFLAG_PREFORMAT
         };
         let mut ins_flags = ins_flags;
-        if sqliters_types::preupdate_hook_enabled() && !vacuum {
+        if crate::schema::preupdate_emit_enabled(p) && !vacuum {
             p.v.add_op3(OP_RowData, i_src, reg_data, 1);
             ins_flags &= !OPFLAG_PREFORMAT;
         } else {

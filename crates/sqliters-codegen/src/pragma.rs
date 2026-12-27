@@ -60,6 +60,12 @@ pub enum PrepareEffect {
     LikeFunctions(bool),
     /// Phase 8 opt-in `PRAGMA x_*` runtime bitmask update (`sqliters_types::xflags`).
     XFlag { mask: u32, set: bool },
+    /// Phase 8 opt-in `x-resource-governor` PRAGMA update (`0=max_vm_steps`, `1=timeout_ms`, `2=max_result_rows`).
+    #[cfg(feature = "x-resource-governor")]
+    QueryLimit { kind: u8, value: u64 },
+    /// Phase 8 opt-in `x-reader-timeout` PRAGMA update (`0` = disabled).
+    #[cfg(feature = "x-reader-timeout")]
+    ReaderTimeoutMs(u64),
 }
 
 /// Names of the pragmas enabled in the C reference build, in pragma.h order.
@@ -291,6 +297,60 @@ fn handle_x_pragma(p: &mut Parse, i_db: i32, name: &str, right: Option<&str>) ->
             sqliters_types::xflags::XFLAG_SQL_QUALIFY,
             right,
         );
+        return true;
+    }
+
+    #[cfg(feature = "x-resource-governor")]
+    if name.eq_ignore_ascii_case("x_max_vm_steps")
+        || name.eq_ignore_ascii_case("x_query_timeout_ms")
+        || name.eq_ignore_ascii_case("x_max_result_rows")
+    {
+        let (kind, col_name, cur) = if name.eq_ignore_ascii_case("x_max_vm_steps") {
+            (0u8, "x_max_vm_steps", p.db.x_max_vm_steps)
+        } else if name.eq_ignore_ascii_case("x_query_timeout_ms") {
+            (1u8, "x_query_timeout_ms", p.db.x_query_timeout_ms)
+        } else {
+            (2u8, "x_max_result_rows", p.db.x_max_result_rows)
+        };
+        if let Some(val) = right {
+            let parsed = val.trim().parse::<i64>().unwrap_or(0).max(0) as u64;
+            p.db.host
+                .note_pragma_effect(PrepareEffect::QueryLimit { kind, value: parsed });
+        } else {
+            p.v.set_num_cols(1);
+            p.v.set_col_name(0, COLNAME_NAME, Some(col_name));
+            p.v.add_op4(
+                OP_Int64,
+                0,
+                1,
+                0,
+                P4::Mem(Box::new(sqliters_types::Value::Integer(cur as i64))),
+            );
+            p.v.add_op2(OP_ResultRow, 1, 1);
+        }
+        return true;
+    }
+
+    #[cfg(feature = "x-reader-timeout")]
+    if name.eq_ignore_ascii_case("x_reader_timeout_ms") {
+        if let Some(val) = right {
+            let parsed = val.trim().parse::<i64>().unwrap_or(0).max(0) as u64;
+            p.db.host
+                .note_pragma_effect(PrepareEffect::ReaderTimeoutMs(parsed));
+        } else {
+            p.v.set_num_cols(1);
+            p.v.set_col_name(0, COLNAME_NAME, Some("x_reader_timeout_ms"));
+            p.v.add_op4(
+                OP_Int64,
+                0,
+                1,
+                0,
+                P4::Mem(Box::new(sqliters_types::Value::Integer(
+                    p.db.x_reader_timeout_ms as i64,
+                ))),
+            );
+            p.v.add_op2(OP_ResultRow, 1, 1);
+        }
         return true;
     }
 

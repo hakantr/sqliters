@@ -31,6 +31,10 @@ pub(crate) mod vtab_calls;
 pub(crate) mod vtab_sql;
 pub mod execution_context;
 pub mod extension_registry;
+#[cfg(feature = "x-cdc")]
+pub mod cdc;
+#[cfg(feature = "x-resource-governor")]
+pub mod governor;
 pub mod misc_ext;
 pub mod schema;
 pub(crate) mod module_blob;
@@ -42,7 +46,11 @@ pub mod vtab;
 
 pub use backup::{Backup, BackupStepResult};
 pub use blob::Blob;
+#[cfg(feature = "x-cdc")]
+pub use cdc::{CdcEvent, CdcFilter, CdcOperation, CdcSubscription};
 pub use extension_registry::{ExtensionCapabilities, ExtensionDescriptor, ExtensionRegistry};
+#[cfg(feature = "x-resource-governor")]
+pub use governor::QueryLimits;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -1907,6 +1915,8 @@ pub(crate) struct WriteAbortSnapshot {
     pub(crate) rt_before: VmRuntimeContext,
     pub(crate) is_dml: bool,
     pub(crate) mutation_len_before: usize,
+    #[cfg(feature = "x-cdc")]
+    pub(crate) cdc_len_before: usize,
     pub(crate) schemas_before: Vec<(SchemaInstanceId, Schema)>,
     pub(crate) schema_gen_before: u64,
     pub(crate) v1_expire_gen_before: u64,
@@ -2079,6 +2089,17 @@ pub(crate) struct ConnectionInner {
     pub(crate) count_changes: bool,
     /// Phase 8 opt-in `x-*` runtime control bitmask (`sqliters_types::xflags`).
     pub(crate) x_flags: u32,
+    /// Phase 8 opt-in `x-resource-governor` limits (`K10-2`).
+    #[cfg(feature = "x-resource-governor")]
+    pub(crate) query_limits: Option<QueryLimits>,
+    /// Phase 8 opt-in `x-reader-timeout` duration and open read-snapshot start timestamp (`U-C04a`).
+    #[cfg(feature = "x-reader-timeout")]
+    pub(crate) reader_timeout: Option<std::time::Duration>,
+    #[cfg(feature = "x-reader-timeout")]
+    pub(crate) read_tx_started: Option<std::time::Instant>,
+    /// Phase 8 opt-in `x-cdc` transactional change-capture hub (`K10-3`).
+    #[cfg(feature = "x-cdc")]
+    pub(crate) cdc: cdc::CdcHub,
     pub(crate) wal_autocheckpoint_threshold: i32,
     /// `db->xWalCallback` of `sqlite3_wal_hook` (main.c:2556); `None` leaves the default
     /// hook of `sqlite3_wal_autocheckpoint` (`wal_autocheckpoint_threshold`, main.c:2509).
@@ -3412,6 +3433,8 @@ impl ConnectionInner {
                 rt_before: self.runtime,
                 is_dml: false,
                 mutation_len_before: self.mutation_pipeline.len(),
+                #[cfg(feature = "x-cdc")]
+                cdc_len_before: self.cdc.staged_len(),
                 schemas_before: self.snapshot_open_schemas(),
                 schema_gen_before: self.schema_generation,
                 v1_expire_gen_before: self.v1_expire_generation,
@@ -4174,6 +4197,10 @@ impl ConnectionInner {
                             }
                         }
                     }
+                    #[cfg(feature = "x-reader-timeout")]
+                    if summary.other_readers == 0 && summary.other_writers == 0 {
+                        self.clear_read_tx_started();
+                    }
                 }
                 self.finish_deferred_fk_reader(_removed.is_some_and(|l| l.is_reader), summary);
                 Ok(())
@@ -4327,6 +4354,8 @@ impl ConnectionInner {
                     };
                     self.mutation_pipeline
                         .truncate(abort_snapshot.mutation_len_before);
+                    #[cfg(feature = "x-cdc")]
+                    self.cdc.truncate_staged(abort_snapshot.cdc_len_before);
                     self.deferred_fk_suspects.clear();
                     if self.schema_changed_in_tx
                         || self.schema_generation != abort_snapshot.schema_gen_before
@@ -4453,6 +4482,10 @@ impl ConnectionInner {
         self.savepoints.clear();
         self.schema_changed_in_tx = false;
         self.mutation_pipeline.clear();
+        #[cfg(feature = "x-cdc")]
+        self.cdc.clear_staged();
+        #[cfg(feature = "x-reader-timeout")]
+        self.clear_read_tx_started();
         if had_tx { self.rollback_count += 1; }
         self.publish(shared);
         hook_error.unwrap_or_else(|| err.clone())
@@ -4571,9 +4604,15 @@ impl ConnectionInner {
                 self.runtime.total_changes = snap.rt_before.total_changes;
             }
             self.mutation_pipeline.truncate(snap.mutation_len_before);
+            #[cfg(feature = "x-cdc")]
+            self.cdc.truncate_staged(snap.cdc_len_before);
         } else {
             self.mutation_pipeline.clear();
+            #[cfg(feature = "x-cdc")]
+            self.cdc.clear_staged();
         }
+        #[cfg(feature = "x-reader-timeout")]
+        self.clear_read_tx_started();
         if schema_changed {
             self.schema_changed_in_tx = false;
             // main.c:1548-1550 sqlite3RollbackAll: "if( schemaChange ){
@@ -4791,6 +4830,8 @@ impl ConnectionInner {
                             snap.rt_before.last_changes
                         };
                         self.mutation_pipeline.truncate(snap.mutation_len_before);
+                        #[cfg(feature = "x-cdc")]
+                        self.cdc.truncate_staged(snap.cdc_len_before);
                         self.deferred_fk_suspects.clear();
                         if self.schema_changed_in_tx
                             || self.schema_generation != snap.schema_gen_before
@@ -4831,6 +4872,8 @@ impl ConnectionInner {
                     self.runtime.last_insert_rowid = snap.rt_before.last_insert_rowid;
                 }
                 self.mutation_pipeline.truncate(snap.mutation_len_before);
+                #[cfg(feature = "x-cdc")]
+                self.cdc.truncate_staged(snap.cdc_len_before);
                 if snap.stmt_sp_slot != Some(ELIDED_STMT_SP) {
                     // (`vdbeCloseStatement` restores `nDeferredCons` only when it rolls the
                     // statement back.)
@@ -5108,6 +5151,8 @@ impl ConnectionInner {
                             rt_before: self.runtime,
                             is_dml: false,
                             mutation_len_before: self.mutation_pipeline.len(),
+                            #[cfg(feature = "x-cdc")]
+                            cdc_len_before: self.cdc.staged_len(),
                             schemas_before: self.snapshot_open_schemas(),
                             schema_gen_before: self.schema_generation,
                             v1_expire_gen_before: self.v1_expire_generation,
@@ -5218,6 +5263,92 @@ impl fmt::Debug for Connection {
             .field("db_path", &self.shared.db_path)
             .field("is_readonly", &self.shared.is_readonly)
             .finish()
+    }
+}
+
+impl ConnectionInner {
+    /// Returns `true` when either a SQLite `preupdate_hook` or an `x-cdc` subscriber is active.
+    pub(crate) fn has_preupdate_or_cdc(&self) -> bool {
+        if self.mutation_pipeline.has_preupdate_hook() {
+            return true;
+        }
+        #[cfg(feature = "x-cdc")]
+        if self.cdc.has_subscribers() {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(feature = "x-resource-governor")]
+    pub(crate) fn query_limits_tuple(
+        &self,
+    ) -> (
+        Option<u64>,
+        Option<std::time::Duration>,
+        Option<u64>,
+        Option<usize>,
+    ) {
+        match self.query_limits {
+            Some(l) => (
+                l.max_vm_steps,
+                l.max_elapsed,
+                l.max_result_rows,
+                l.max_memory_bytes,
+            ),
+            None => (None, None, None, None),
+        }
+    }
+
+    #[cfg(feature = "x-reader-timeout")]
+    pub(crate) fn note_read_tx_started(&mut self) {
+        if self.read_tx_started.is_none() {
+            self.read_tx_started = Some(std::time::Instant::now());
+        }
+    }
+
+    #[cfg(feature = "x-reader-timeout")]
+    pub(crate) fn clear_read_tx_started(&mut self) {
+        self.read_tx_started = None;
+    }
+
+    #[cfg(feature = "x-reader-timeout")]
+    pub(crate) fn is_reader_timed_out(&self) -> bool {
+        let Some(timeout) = self.reader_timeout else {
+            return false;
+        };
+        let Some(started) = self.read_tx_started else {
+            return false;
+        };
+        if started.elapsed() < timeout {
+            return false;
+        }
+        if self.db_set.any_in_write_transaction() {
+            return false;
+        }
+        self.db_set.slots().iter().any(|s| {
+            s.btree
+                .as_ref()
+                .is_some_and(|bt| bt.transaction_state() == TransactionState::Read)
+        })
+    }
+
+    #[cfg(feature = "x-reader-timeout")]
+    pub(crate) fn release_timed_out_readers(&mut self) {
+        if self.db_set.any_in_write_transaction() {
+            return;
+        }
+        for slot in self.db_set.slots_mut() {
+            if let Some(ref mut bt) = slot.btree
+                && bt.transaction_state() == TransactionState::Read
+            {
+                let _ = bt.trip_cursors(ErrorCode::Interrupt as i32, false);
+                let _ = bt.end_read_if_unused();
+            }
+        }
+        self.explicit_tx = false;
+        self.implicit_savepoint_tx = false;
+        self.in_user_btree_tx = false;
+        self.read_tx_started = None;
     }
 }
 
@@ -5367,6 +5498,65 @@ impl Connection {
         allowed_caps: ExtensionCapabilities,
     ) -> Result<()> {
         registry.load_with_caps(self, name, allowed_caps)
+    }
+
+    /// Configures per-query execution resource limits on this connection (`x-resource-governor`).
+    #[cfg(feature = "x-resource-governor")]
+    pub fn set_query_limits(&self, limits: Option<QueryLimits>) {
+        let mut inner = self.shared.lock_inner();
+        inner.query_limits = limits;
+    }
+
+    /// Returns the currently configured per-query resource limits (`x-resource-governor`).
+    #[cfg(feature = "x-resource-governor")]
+    #[must_use]
+    pub fn query_limits(&self) -> Option<QueryLimits> {
+        let inner = self.shared.lock_inner();
+        inner.query_limits
+    }
+
+    /// Configures the maximum duration a read transaction / snapshot may stay open before timing
+    /// out and releasing its read lock (`x-reader-timeout`).
+    #[cfg(feature = "x-reader-timeout")]
+    pub fn set_reader_timeout(&self, timeout: Option<std::time::Duration>) {
+        let mut inner = self.shared.lock_inner();
+        inner.reader_timeout = timeout;
+    }
+
+    /// Returns the currently configured reader transaction timeout (`x-reader-timeout`).
+    #[cfg(feature = "x-reader-timeout")]
+    #[must_use]
+    pub fn reader_timeout(&self) -> Option<std::time::Duration> {
+        let inner = self.shared.lock_inner();
+        inner.reader_timeout
+    }
+
+    /// Checks whether an open read snapshot on this connection has exceeded `reader_timeout`,
+    /// releasing its read lock and returning `ErrorCode::Interrupt` if expired (`x-reader-timeout`).
+    #[cfg(feature = "x-reader-timeout")]
+    pub fn check_reader_timeout(&self) -> Result<()> {
+        let mut inner = self.shared.lock_inner();
+        if inner.is_reader_timed_out() {
+            inner.release_timed_out_readers();
+            return Err(SqliteError::new(
+                ErrorCode::Interrupt,
+                "reader transaction timed out",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Subscribes to transactional Change Data Capture (CDC) events on this connection (`x-cdc`).
+    #[cfg(feature = "x-cdc")]
+    #[must_use]
+    pub fn subscribe_cdc(&self, filter: CdcFilter) -> CdcSubscription {
+        let mut inner = self.shared.lock_inner();
+        let had = inner.cdc.has_subscribers();
+        let sub = inner.cdc.subscribe(filter);
+        if !had {
+            inner.db_set.c_expire_all();
+        }
+        sub
     }
 
     fn open_with_options_impl(
@@ -5783,6 +5973,14 @@ impl Connection {
             legacy_alter_table: false,
             count_changes: false,
             x_flags,
+            #[cfg(feature = "x-resource-governor")]
+            query_limits: None,
+            #[cfg(feature = "x-reader-timeout")]
+            reader_timeout: None,
+            #[cfg(feature = "x-reader-timeout")]
+            read_tx_started: None,
+            #[cfg(feature = "x-cdc")]
+            cdc: cdc::CdcHub::default(),
             wal_autocheckpoint_threshold: SQLITE_DEFAULT_WAL_AUTOCHECKPOINT,
             wal_hook: None,
             c_error_byte_offset: -1,
@@ -10139,6 +10337,8 @@ impl TestBlobHandle {
                 rt_before: inner.runtime,
                 is_dml: false,
                 mutation_len_before: inner.mutation_pipeline.len(),
+                #[cfg(feature = "x-cdc")]
+                cdc_len_before: inner.cdc.staged_len(),
                 schemas_before: inner.snapshot_open_schemas(),
                 schema_gen_before: inner.schema_generation,
                 v1_expire_gen_before: inner.v1_expire_generation,
@@ -10645,6 +10845,26 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
                 if inner.x_flags != before {
                     inner.db_set.c_expire_all();
                 }
+            }
+            #[cfg(feature = "x-resource-governor")]
+            PrepareEffect::QueryLimit { kind, value } => {
+                let mut cur = inner.query_limits.unwrap_or_default();
+                let opt = (value > 0).then_some(value);
+                match kind {
+                    0 => cur.max_vm_steps = opt,
+                    1 => cur.max_elapsed = opt.map(std::time::Duration::from_millis),
+                    2 => cur.max_result_rows = opt,
+                    _ => {}
+                }
+                inner.query_limits = if cur == QueryLimits::default() {
+                    None
+                } else {
+                    Some(cur)
+                };
+            }
+            #[cfg(feature = "x-reader-timeout")]
+            PrepareEffect::ReaderTimeoutMs(ms) => {
+                inner.reader_timeout = (ms > 0).then(|| std::time::Duration::from_millis(ms));
             }
             PrepareEffect::WorkerThreads(n) => inner.db_set.worker_threads_limit = n,
             PrepareEffect::ShrinkMemory => {
@@ -14309,6 +14529,8 @@ impl Statement {
                         rt_before: inner.runtime,
                         is_dml: false,
                         mutation_len_before: inner.mutation_pipeline.len(),
+                        #[cfg(feature = "x-cdc")]
+                        cdc_len_before: inner.cdc.staged_len(),
                         schemas_before: inner.snapshot_open_schemas(),
                         schema_gen_before: inner.schema_generation,
                         v1_expire_gen_before: inner.v1_expire_generation,
@@ -14729,6 +14951,8 @@ impl Statement {
                 let fk_before = inner.deferred_fk_suspects.clone();
                 let rt_before = inner.runtime;
                 let mutation_len_before = inner.mutation_pipeline.len();
+                #[cfg(feature = "x-cdc")]
+                let cdc_len_before = inner.cdc.staged_len();
                 let schema_gen_before = inner.schema_generation;
                 let v1_expire_gen_before = inner.v1_expire_generation;
                 let schema_changed_before = inner.schema_changed_in_tx;
@@ -14755,6 +14979,8 @@ impl Statement {
                         rt_before,
                         is_dml,
                         mutation_len_before,
+                        #[cfg(feature = "x-cdc")]
+                        cdc_len_before,
                         schemas_before,
                         schema_gen_before,
                         v1_expire_gen_before,
@@ -14885,6 +15111,8 @@ impl Statement {
                     rt_before,
                     is_dml,
                     mutation_len_before,
+                    #[cfg(feature = "x-cdc")]
+                    cdc_len_before,
                     schemas_before,
                     schema_gen_before,
                     v1_expire_gen_before,
