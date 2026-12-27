@@ -15,6 +15,8 @@ pub mod progdump;
 pub mod storage_api;
 #[cfg(feature = "x-unicode")]
 pub mod unicode;
+#[cfg(feature = "x-uuid")]
+pub mod uuid;
 pub mod vdbe;
 pub mod vdbeaux;
 pub mod vdbeaux_rt;

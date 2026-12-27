@@ -18,6 +18,14 @@ pub const XFLAG_JSON_STRICT_KEYS: u32 = 1 << 4;
 pub const XFLAG_UNICODE_LIKE: u32 = 1 << 5;
 /// `x-strict-generated-no-subtype` (`STRICT` virtual generated columns clear subtypes).
 pub const XFLAG_STRICT_GEN_NO_SUBTYPE: u32 = 1 << 6;
+/// `x-rich-alter-table` (`PRAGMA x_rich_alter_table = ON|OFF`).
+pub const XFLAG_RICH_ALTER_TABLE: u32 = 1 << 7;
+/// `x-deferred-unique` (`PRAGMA x_deferred_unique = ON|OFF`).
+pub const XFLAG_DEFERRED_UNIQUE: u32 = 1 << 8;
+/// `x-default-strict` (`PRAGMA x_strict_tables = ON|OFF`).
+pub const XFLAG_DEFAULT_STRICT: u32 = 1 << 9;
+/// `x-sql-qualify` (`PRAGMA x_sql_qualify = ON|OFF`).
+pub const XFLAG_SQL_QUALIFY: u32 = 1 << 10;
 
 /// Returns the initial per-connection `x_flags` bitmask derived from the enabled `x-*` Cargo
 /// features. Always returns `0` in default/C-parity builds.
@@ -45,6 +53,18 @@ pub const fn default_x_flags() -> u32 {
     }
     if cfg!(feature = "x-strict-generated-no-subtype") {
         flags |= XFLAG_STRICT_GEN_NO_SUBTYPE;
+    }
+    if cfg!(feature = "x-rich-alter-table") {
+        flags |= XFLAG_RICH_ALTER_TABLE;
+    }
+    if cfg!(feature = "x-deferred-unique") {
+        flags |= XFLAG_DEFERRED_UNIQUE;
+    }
+    if cfg!(feature = "x-default-strict") {
+        flags |= XFLAG_DEFAULT_STRICT;
+    }
+    if cfg!(feature = "x-sql-qualify") {
+        flags |= XFLAG_SQL_QUALIFY;
     }
     flags
 }

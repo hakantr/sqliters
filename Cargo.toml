@@ -414,6 +414,15 @@ x-integrity-check-fk = ["sqliters-core/x-integrity-check-fk"]
 x-json-strict-keys = ["sqliters-core/x-json-strict-keys"]
 x-unicode = ["sqliters-core/x-unicode"]
 x-strict-generated-no-subtype = ["sqliters-core/x-strict-generated-no-subtype"]
+# Phase 8 Wave 6B opt-in `x-*` extensions (all off by default)
+x-rich-alter-table = ["sqliters-core/x-rich-alter-table"]
+x-resource-governor = ["sqliters-core/x-resource-governor"]
+x-reader-timeout = ["sqliters-core/x-reader-timeout"]
+x-cdc = ["sqliters-core/x-cdc"]
+x-deferred-unique = ["sqliters-core/x-deferred-unique"]
+x-default-strict = ["sqliters-core/x-default-strict"]
+x-uuid = ["sqliters-core/x-uuid"]
+x-sql-qualify = ["sqliters-core/x-sql-qualify"]
 
 [dependencies]
 sqliters-types = { path = "crates/sqliters-types", default-features = false }

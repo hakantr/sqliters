@@ -250,6 +250,50 @@ fn handle_x_pragma(p: &mut Parse, i_db: i32, name: &str, right: Option<&str>) ->
         return true;
     }
 
+    #[cfg(feature = "x-rich-alter-table")]
+    if name.eq_ignore_ascii_case("x_rich_alter_table") {
+        handle_x_bool_flag(
+            p,
+            "x_rich_alter_table",
+            sqliters_types::xflags::XFLAG_RICH_ALTER_TABLE,
+            right,
+        );
+        return true;
+    }
+
+    #[cfg(feature = "x-deferred-unique")]
+    if name.eq_ignore_ascii_case("x_deferred_unique") {
+        handle_x_bool_flag(
+            p,
+            "x_deferred_unique",
+            sqliters_types::xflags::XFLAG_DEFERRED_UNIQUE,
+            right,
+        );
+        return true;
+    }
+
+    #[cfg(feature = "x-default-strict")]
+    if name.eq_ignore_ascii_case("x_strict_tables") {
+        handle_x_bool_flag(
+            p,
+            "x_strict_tables",
+            sqliters_types::xflags::XFLAG_DEFAULT_STRICT,
+            right,
+        );
+        return true;
+    }
+
+    #[cfg(feature = "x-sql-qualify")]
+    if name.eq_ignore_ascii_case("x_sql_qualify") {
+        handle_x_bool_flag(
+            p,
+            "x_sql_qualify",
+            sqliters_types::xflags::XFLAG_SQL_QUALIFY,
+            right,
+        );
+        return true;
+    }
+
     #[cfg(feature = "x-integrity-check-fk")]
     if name.eq_ignore_ascii_case("x_full_integrity_check") {
         sqlite3_read_schema(p);

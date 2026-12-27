@@ -5931,6 +5931,71 @@ impl Connection {
                 },
             );
         }
+        #[cfg(feature = "x-uuid")]
+        {
+            let _ = conn.create_scalar_function(
+                "uuid4",
+                0,
+                FunctionFlags::INNOCUOUS,
+                |_args| {
+                    let b = sqliters_vdbe::uuid::uuid4_bytes();
+                    Ok(RuntimeValue::plain(Value::Text(
+                        sqliters_vdbe::uuid::format_uuid(&b),
+                    )))
+                },
+            );
+            let _ = conn.create_scalar_function(
+                "uuid4_blob",
+                0,
+                FunctionFlags::INNOCUOUS,
+                |_args| {
+                    let b = sqliters_vdbe::uuid::uuid4_bytes();
+                    Ok(RuntimeValue::plain(Value::Blob(b.to_vec())))
+                },
+            );
+            let _ = conn.create_scalar_function(
+                "uuid7",
+                0,
+                FunctionFlags::INNOCUOUS,
+                |_args| {
+                    let b = sqliters_vdbe::uuid::uuid7_bytes();
+                    Ok(RuntimeValue::plain(Value::Text(
+                        sqliters_vdbe::uuid::format_uuid(&b),
+                    )))
+                },
+            );
+            let _ = conn.create_scalar_function(
+                "uuid7_blob",
+                0,
+                FunctionFlags::INNOCUOUS,
+                |_args| {
+                    let b = sqliters_vdbe::uuid::uuid7_bytes();
+                    Ok(RuntimeValue::plain(Value::Blob(b.to_vec())))
+                },
+            );
+            let _ = conn.create_scalar_function(
+                "uuid_str",
+                1,
+                FunctionFlags::INNOCUOUS | FunctionFlags::DETERMINISTIC,
+                |args| Ok(RuntimeValue::plain(sqliters_vdbe::uuid::uuid_str_value(&args[0].value))),
+            );
+            let _ = conn.create_scalar_function(
+                "uuid_blob",
+                1,
+                FunctionFlags::INNOCUOUS | FunctionFlags::DETERMINISTIC,
+                |args| Ok(RuntimeValue::plain(sqliters_vdbe::uuid::uuid_blob_value(&args[0].value))),
+            );
+            let _ = conn.create_scalar_function(
+                "uuid_version",
+                1,
+                FunctionFlags::INNOCUOUS | FunctionFlags::DETERMINISTIC,
+                |args| {
+                    Ok(RuntimeValue::plain(
+                        sqliters_vdbe::uuid::uuid_version_value(&args[0].value),
+                    ))
+                },
+            );
+        }
         #[cfg(feature = "ext-cksumvfs")]
         if open_options.effective_page_checksum() {
             let _ = conn.create_scalar_function(

@@ -1278,7 +1278,23 @@ pub fn sqlite3_end_table(
     //
     //   *  If a PRIMARY KEY is defined, other than the INTEGER PRIMARY KEY, then all columns
     //      of the PRIMARY KEY must have a NOT NULL constraint.
-    if tab_opts & TF_Strict != 0 {
+    #[cfg(feature = "x-default-strict")]
+    let effective_tab_opts = if !p.db.init_busy
+        && !p.in_declare_vtab()
+        && select.is_null()
+        && p.tab(tab).is_ordinary()
+        && (tab_opts & TF_Strict) == 0
+        && (p.tab(tab).tab_flags & TF_Shadow) == 0
+        && !p.tab(tab).z_name.to_ascii_lowercase().starts_with("sqlite_")
+        && (p.db.x_flags & sqliters_types::xflags::XFLAG_DEFAULT_STRICT) != 0
+    {
+        tab_opts | TF_Strict
+    } else {
+        tab_opts
+    };
+    #[cfg(not(feature = "x-default-strict"))]
+    let effective_tab_opts = tab_opts;
+    if effective_tab_opts & TF_Strict != 0 {
         p.tabm(tab).tab_flags |= TF_Strict;
         for ii in 0..p.tab(tab).a_col.len() {
             let (e_c_type, col_flags) = (p.tab(tab).a_col[ii].e_c_type, p.tab(tab).a_col[ii].col_flags);
