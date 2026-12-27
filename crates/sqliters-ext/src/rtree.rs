@@ -102,6 +102,8 @@ impl RtreeCell {
     }
 }
 
+const RTREE_NODE_CACHE_LIMIT: usize = 512;
+
 /// `struct RtreeNode`. `parent` is a slot of [`Rtree::nodes`] or [`NIL`]. A node on the
 /// `pDeleted` list keeps the height of its sub-tree in `i_node`, as in C.
 #[derive(Debug)]
@@ -110,6 +112,7 @@ struct RtreeNode {
     i_node: i64,
     n_ref: i32,
     dirty: bool,
+    node_gen: u64,
     data: Vec<u8>,
 }
 
@@ -385,6 +388,16 @@ struct Rtree {
     hash: Vec<(i64, usize)>,
     /// `pDeleted`: stack of removed nodes (C links them at the head of a list).
     deleted: Vec<usize>,
+    /// In-memory clean read-through/write-through cache of unreferenced R-Tree nodes
+    /// (`iNode -> node bytes`). Dirty nodes are still written immediately to `%_node` in
+    /// `node_release` (matching `rtree.c:914` so shadow-table reads, savepoints, and
+    /// `PRAGMA writable_schema=RESET` stay 100% identical to C), while clean copies serve
+    /// subsequent `node_acquire` lookups without re-opening/reading `pNodeBlob` as long as
+    /// `cache_stamp` matches `ctx.mutation_stamp()`.
+    node_cache: HashMap<i64, Vec<u8>>,
+    cache_stamp: Option<(u64, u64, u32)>,
+    cache_gen: u64,
+    in_self_update: bool,
     col_names: Vec<String>,
     /// Index (rtree.c azSql order) of the first statement `rtreeSqlInit` could not prepare
     /// (8: none). That one and the later ones stay NULL in C, and the code driving a NULL
@@ -412,6 +425,7 @@ impl Rtree {
             i_node: 0,
             n_ref: 0,
             dirty: false,
+            node_gen: 0,
             data: Vec::with_capacity(self.node_size),
         });
         self.nodes.len() - 1
@@ -424,7 +438,49 @@ impl Rtree {
         n.i_node = 0;
         n.n_ref = 0;
         n.dirty = false;
+        n.node_gen = 0;
         self.free.push(idx);
+    }
+
+    fn clear_node_cache(&mut self) {
+        self.node_cache.clear();
+        self.cache_stamp = None;
+        self.cache_gen = self.cache_gen.wrapping_add(1);
+    }
+
+    fn validate_node_cache(&mut self, ctx: &dyn VTabHostContext) {
+        if self.in_self_update {
+            return;
+        }
+        let stamp = ctx.mutation_stamp();
+        if stamp == (0, 0, 0) {
+            self.node_cache.clear();
+            self.cache_stamp = None;
+            return;
+        }
+        if self.cache_stamp != Some(stamp) {
+            self.node_cache.clear();
+            self.cache_stamp = Some(stamp);
+        }
+    }
+
+    fn note_cache_stamp(&mut self, ctx: &dyn VTabHostContext) {
+        let stamp = ctx.mutation_stamp();
+        if stamp != (0, 0, 0) {
+            self.cache_stamp = Some(stamp);
+        }
+    }
+
+    fn cache_put_clean(&mut self, i_node: i64, data: Vec<u8>) {
+        if i_node <= 0 || data.len() != self.node_size {
+            return;
+        }
+        if self.node_cache.len() >= RTREE_NODE_CACHE_LIMIT && !self.node_cache.contains_key(&i_node) {
+            if let Some(k) = self.node_cache.keys().copied().find(|&k| k != 1) {
+                self.node_cache.remove(&k);
+            }
+        }
+        self.node_cache.insert(i_node, data);
     }
 
     /// Drops every in-memory node (after an error left references behind; C would keep them
@@ -433,6 +489,7 @@ impl Rtree {
         self.hash.clear();
         self.deleted.clear();
         self.free.clear();
+        self.clear_node_cache();
         for i in 0..self.nodes.len() {
             let n = &mut self.nodes[i];
             n.parent = NIL;
@@ -484,6 +541,7 @@ impl Rtree {
     fn node_new(&mut self, parent: usize) -> usize {
         let idx = self.alloc_slot();
         let node_size = self.node_size;
+        let cache_gen = self.cache_gen;
         let n = &mut self.nodes[idx];
         n.data.clear();
         n.data.resize(node_size, 0);
@@ -491,6 +549,7 @@ impl Rtree {
         n.n_ref = 1;
         n.parent = parent;
         n.dirty = true;
+        n.node_gen = cache_gen;
         self.n_node_ref += 1;
         self.node_reference(parent);
         idx
@@ -511,6 +570,45 @@ impl Rtree {
             }
             self.nodes[found].n_ref += 1;
             return Ok(found);
+        }
+
+        // Fast path: hit in the in-memory clean node cache (zero blob/VDBE I/O).
+        // Re-validate against `mutation_stamp()` so mid-scan rollbacks or direct shadow-table
+        // mutations (`rtreeJ`) never serve stale cached nodes.
+        self.validate_node_cache(ctx);
+        if let Some(mut cached_data) = self.node_cache.remove(&i_node) {
+            if cached_data.len() == self.node_size {
+                let idx = self.alloc_slot();
+                let mut ok = true;
+                if i_node == 1 {
+                    self.depth = read_int16(&cached_data);
+                    if self.depth >= RTREE_MAX_DEPTH as i32 {
+                        ok = false;
+                    }
+                }
+                if ok && ncell(&cached_data) > (self.node_size - 4) / self.bytes_per_cell {
+                    ok = false;
+                }
+                if ok {
+                    {
+                        let cache_gen = self.cache_gen;
+                        let n = &mut self.nodes[idx];
+                        std::mem::swap(&mut n.data, &mut cached_data);
+                        n.parent = parent;
+                        n.n_ref = 1;
+                        n.i_node = i_node;
+                        n.dirty = false;
+                        n.node_gen = cache_gen;
+                    }
+                    self.n_node_ref += 1;
+                    self.node_reference(parent);
+                    self.node_hash_insert(idx);
+                    return Ok(idx);
+                }
+                self.free_slot(idx);
+                self.node_blob_reset(ctx);
+                return Err(corrupt_vtab());
+            }
         }
 
         // rtree.c:756-770: reopen the handle on the requested node, or open it
@@ -563,11 +661,13 @@ impl Rtree {
             return Err(e);
         }
         {
+            let cache_gen = self.cache_gen;
             let n = &mut self.nodes[idx];
             n.parent = parent;
             n.n_ref = 1;
             n.i_node = i_node;
             n.dirty = false;
+            n.node_gen = cache_gen;
         }
         self.n_node_ref += 1;
 
@@ -749,6 +849,11 @@ impl Rtree {
         }
         if rc.is_ok() {
             rc = self.node_write(ctx, node);
+            let final_id = self.nodes[node].i_node;
+            if rc.is_ok() && final_id > 0 && self.nodes[node].node_gen == self.cache_gen {
+                let data = std::mem::take(&mut self.nodes[node].data);
+                self.cache_put_clean(final_id, data);
+            }
         }
         self.recycle_node(node);
         rc
@@ -1585,6 +1690,7 @@ impl Rtree {
         rc?;
 
         let i_node = self.nodes[node].i_node;
+        self.node_cache.remove(&i_node);
         // Remove the xxx_node entry.
         sqliters_types::dtrace!("TR|rt|d|tbl=node k={}", i_node);
         if self.stmt_ok(1) {
@@ -1953,7 +2059,12 @@ impl Rtree {
     fn search_node_release(&mut self, node: usize) {
         if self.node_unref(node) {
             debug_assert_eq!(self.nodes[node].parent, NIL);
-            debug_assert!(!self.nodes[node].dirty);
+            let i_node = self.nodes[node].i_node;
+            let fresh = self.nodes[node].node_gen == self.cache_gen;
+            if fresh && i_node > 0 && !self.nodes[node].dirty {
+                let data = std::mem::take(&mut self.nodes[node].data);
+                self.cache_put_clean(i_node, data);
+            }
             self.recycle_node(node);
         }
     }
@@ -2630,8 +2741,11 @@ struct RTreeTable {
 
 impl RTreeTable {
     /// `rtreeEndTransaction`
-    fn end_transaction(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+    fn end_transaction(&mut self, ctx: &mut dyn VTabHostContext, clear_cache: bool) -> Result<()> {
         let mut rt = self.rt.lock().unwrap_or_else(|e| e.into_inner());
+        if clear_cache {
+            rt.clear_node_cache();
+        }
         rt.in_wr_trans = false;
         rt.node_blob_reset(ctx);
         Ok(())
@@ -2884,6 +2998,10 @@ impl RTreeTable {
             free: Vec::new(),
             hash: Vec::new(),
             deleted: Vec::new(),
+            node_cache: HashMap::new(),
+            cache_stamp: None,
+            cache_gen: 0,
+            in_self_update: false,
             col_names,
             first_bad_stmt,
             write_aux_sql,
@@ -3097,31 +3215,41 @@ impl VirtualTable for RTreeTable {
     }
 
     /// `rtreeBeginTransaction`
-    fn begin(&mut self, _ctx: &mut dyn VTabHostContext) -> Result<()> {
-        self.rt.lock().unwrap().in_wr_trans = true;
+    fn begin(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        let mut rt = self.rt.lock().unwrap();
+        rt.validate_node_cache(ctx);
+        rt.in_wr_trans = true;
         Ok(())
     }
 
     /// `rtreeEndTransaction` as xSync (rtree.c:3398-3404): "pRtree->inWrTrans = 0;
     /// nodeBlobReset(pRtree)".
     fn sync(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
-        self.end_transaction(ctx)
+        self.end_transaction(ctx, false)
     }
 
     /// `rtreeEndTransaction` as xCommit
     fn commit(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
-        self.end_transaction(ctx)
+        self.end_transaction(ctx, false)
     }
 
     /// `rtreeRollback`
     fn rollback(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
-        // Open cursors retain their cached nodes across RTree transaction end.
-        self.end_transaction(ctx)
+        // Open cursors retain their cached nodes across RTree transaction end; clear the
+        // unreferenced node cache so rolled-back versions are never re-served.
+        self.end_transaction(ctx, true)
     }
 
     /// `rtreeSavepoint` (rtree.c:3410-3418): the handle is closed, `inWrTrans` is kept.
     fn savepoint(&mut self, ctx: &mut dyn VTabHostContext, _idx: usize) -> Result<()> {
         self.rt.lock().unwrap_or_else(|e| e.into_inner()).node_blob_reset(ctx);
+        Ok(())
+    }
+
+    fn rollback_to(&mut self, ctx: &mut dyn VTabHostContext, _idx: usize) -> Result<()> {
+        let mut rt = self.rt.lock().unwrap_or_else(|e| e.into_inner());
+        rt.clear_node_cache();
+        rt.node_blob_reset(ctx);
         Ok(())
     }
 
@@ -3138,6 +3266,8 @@ impl VirtualTable for RTreeTable {
         if rt.n_node_ref != 0 || ctx.vtab_cursor_positioned() {
             return Err(locked_vtab());
         }
+        rt.validate_node_cache(ctx);
+        rt.in_self_update = true;
         #[cfg(feature = "geopoly")]
         if self.geopoly {
             let res = match &op {
@@ -3150,8 +3280,15 @@ impl VirtualTable for RTreeTable {
                     rt.geopoly_update(ctx, old_rowid, new_rowid, Some(values))
                 }
             };
-            if res.is_err() && rt.n_node_ref != 0 {
-                rt.reset_nodes();
+            rt.in_self_update = false;
+            if res.is_err() {
+                if rt.n_node_ref != 0 {
+                    rt.reset_nodes();
+                } else {
+                    rt.note_cache_stamp(ctx);
+                }
+            } else {
+                rt.note_cache_stamp(ctx);
             }
             return res;
         }
@@ -3167,8 +3304,15 @@ impl VirtualTable for RTreeTable {
                 values,
             } => rt.rtree_update(ctx, old_rowid, new_rowid, Some(values)),
         };
-        if res.is_err() && rt.n_node_ref != 0 {
-            rt.reset_nodes();
+        rt.in_self_update = false;
+        if res.is_err() {
+            if rt.n_node_ref != 0 {
+                rt.reset_nodes();
+            } else {
+                rt.note_cache_stamp(ctx);
+            }
+        } else {
+            rt.note_cache_stamp(ctx);
         }
         res
     }
@@ -3180,6 +3324,7 @@ impl VirtualTable for RTreeTable {
 
     fn rename(&mut self, ctx: &mut dyn VTabHostContext, new_name: &str) -> Result<()> {
         let mut rt = self.rt.lock().unwrap();
+        rt.clear_node_cache();
         let q_db = quote_ident(&rt.db_name);
         // rtree.c:3378: "nodeBlobReset(pRtree)" before the ALTER TABLE statements
         rt.node_blob_reset(ctx);
@@ -3210,6 +3355,7 @@ impl VirtualTable for RTreeTable {
     /// `rtreeDestroy`: "DROP TABLE node; DROP TABLE rowid; DROP TABLE parent" in this order.
     fn destroy(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         let mut rt = self.rt.lock().unwrap();
+        rt.clear_node_cache();
         let q_db = quote_ident(&rt.db_name);
         // rtree.c:1120: "nodeBlobReset(pRtree)" before the DROP TABLE statements
         rt.node_blob_reset(ctx);
@@ -3217,6 +3363,13 @@ impl VirtualTable for RTreeTable {
             let q_tbl = quote_ident(&format!("{}_{suffix}", rt.name));
             ctx.execute_sql(&format!("DROP TABLE IF EXISTS {q_db}.{q_tbl}"), &[])?;
         }
+        Ok(())
+    }
+
+    fn disconnect_ctx(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        let mut rt = self.rt.lock().unwrap_or_else(|e| e.into_inner());
+        rt.clear_node_cache();
+        rt.node_blob_reset(ctx);
         Ok(())
     }
 }
@@ -3306,6 +3459,7 @@ impl VirtualCursor for RTreeCursor {
         self.pos = 0;
         let pointers = std::mem::take(&mut self.arg_pointers);
         let mut rt = self.table.rt.lock().unwrap();
+        rt.validate_node_cache(ctx);
         if let Some(search) = self.search.take() {
             rt.return_search(search);
         }
@@ -3966,6 +4120,10 @@ mod tests {
             free: Vec::new(),
             hash: Vec::new(),
             deleted: Vec::new(),
+            node_cache: HashMap::new(),
+            cache_stamp: None,
+            cache_gen: 0,
+            in_self_update: false,
             col_names: Vec::new(),
             first_bad_stmt: 8,
             write_aux_sql: String::new(),

@@ -420,6 +420,12 @@ pub trait VTabHostContext {
     fn read_cursor_trips(&self) -> u64 {
         0
     }
+    /// Monotonic tuple `(total_changes, schema_generation, raw_data_version_sum)` that changes
+    /// whenever any statement on this connection or an external connection modifies tables or
+    /// schema, used by virtual tables (R-Tree / FTS5) to validate in-memory read caches.
+    fn mutation_stamp(&self) -> (u64, u64, u32) {
+        (0, 0, 0)
+    }
     /// `db->flags & SQLITE_Defensive`.
     fn defensive(&self) -> bool {
         false

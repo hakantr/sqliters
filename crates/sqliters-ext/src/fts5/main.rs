@@ -1539,11 +1539,32 @@ impl CsrCore {
         i_col: i32,
     ) -> Result<i32> {
         let n_col = self.cfg.columns.len();
+        if i_col < 0 && self.cfg.columnsize && self.flag_test(FTS5CSR_REQUIRE_DOCSIZE) {
+            let stamp = ctx.mutation_stamp();
+            if stamp != (0, 0, 0) {
+                let i_rowid = self.cursor_rowid();
+                let hit = {
+                    let mut st = self.lock_state();
+                    if st.docsize_cache_stamp != Some(stamp) {
+                        st.docsize_total_cache.clear();
+                        st.docsize_cache_stamp = Some(stamp);
+                        None
+                    } else {
+                        st.docsize_total_cache.get(&i_rowid).copied()
+                    }
+                };
+                if let Some(total) = hit {
+                    return Ok(total);
+                }
+            }
+        }
         let mut res: Result<()> = Ok(());
+        let mut loaded_docsize = false;
         if self.flag_test(FTS5CSR_REQUIRE_DOCSIZE) {
             if self.cfg.columnsize {
                 let i_rowid = self.cursor_rowid();
                 res = self.storage_docsize(ctx, i_rowid);
+                loaded_docsize = res.is_ok();
             } else if {
                 let cfg = Arc::clone(&self.cfg);
                 self.z_content().is_none() || cfg.unindexed_content
@@ -1586,6 +1607,20 @@ impl CsrCore {
                 .a_column_size
                 .iter()
                 .fold(0i32, |a, &b| a.wrapping_add(b));
+            if loaded_docsize {
+                let stamp = ctx.mutation_stamp();
+                if stamp != (0, 0, 0) {
+                    let i_rowid = self.cursor_rowid();
+                    let mut st = self.lock_state();
+                    if st.docsize_cache_stamp != Some(stamp) {
+                        st.docsize_total_cache.clear();
+                        st.docsize_cache_stamp = Some(stamp);
+                    }
+                    if st.docsize_total_cache.len() < 16_384 {
+                        st.docsize_total_cache.insert(i_rowid, n_token);
+                    }
+                }
+            }
         } else if (i_col as usize) < n_col {
             n_token = self.a_column_size[i_col as usize];
         } else {

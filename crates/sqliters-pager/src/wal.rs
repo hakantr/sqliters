@@ -2265,6 +2265,21 @@ impl Wal {
         let mut i_offset = wal_frame_offset(i_frame + 1, page_size);
         let mut appended_pgnos: Vec<Pgno> = Vec::with_capacity(frames.len());
         let mut last_idx: Option<usize> = None;
+        let use_vectored = self
+            .wal_file
+            .as_deref()
+            .is_some_and(|fd| fd.supports_vectored_write());
+        let mut vec_start_off = i_offset;
+        let mut vec_hdrs: Vec<[u8; WAL_FRAME_HDRSIZE]> = if use_vectored {
+            Vec::with_capacity(frames.len())
+        } else {
+            Vec::new()
+        };
+        let mut vec_data: Vec<&[u8]> = if use_vectored {
+            Vec::with_capacity(frames.len())
+        } else {
+            Vec::new()
+        };
         for (idx, frame) in frames.iter().enumerate() {
             if frame.data.len() != page_size as usize {
                 return Err(SqliteError::misuse("WAL frame data length != page_size"));
@@ -2279,12 +2294,24 @@ impl Wal {
                 && let Some(i_write) = self.find_frame(frame.pgno)?
                 && i_write >= i_first
             {
+                if !vec_hdrs.is_empty() {
+                    let wal_fd = self.wal_file.as_deref().expect("checked Some");
+                    let mut slices: Vec<&[u8]> = Vec::with_capacity(vec_hdrs.len() * 2);
+                    for (h, d) in vec_hdrs.iter().zip(vec_data.iter()) {
+                        slices.push(h.as_slice());
+                        slices.push(*d);
+                    }
+                    wal_fd.write_vectored_at(&slices, vec_start_off)?;
+                    vec_hdrs.clear();
+                    vec_data.clear();
+                }
                 let data_off = wal_frame_offset(i_write, page_size) + (WAL_FRAME_HDRSIZE as u64);
                 if self.i_re_cksum == 0 || i_write < self.i_re_cksum {
                     self.i_re_cksum = i_write;
                 }
                 let wal_fd = self.wal_file.as_ref().expect("checked Some");
                 wal_fd.write_at(frame.data, data_off)?;
+                vec_start_off = i_offset;
                 continue;
             }
 
@@ -2313,11 +2340,28 @@ impl Wal {
                 )
             };
             self.hdr.frame_cksum = next_cksum;
-            let wal_fd = self.wal_file.as_deref().expect("checked Some");
-            Self::wal_write_one_frame(wal_fd, &fhdr, frame.data, i_offset, 0, None)?;
+            if use_vectored {
+                if vec_hdrs.is_empty() {
+                    vec_start_off = i_offset;
+                }
+                vec_hdrs.push(fhdr);
+                vec_data.push(frame.data);
+            } else {
+                let wal_fd = self.wal_file.as_deref().expect("checked Some");
+                Self::wal_write_one_frame(wal_fd, &fhdr, frame.data, i_offset, 0, None)?;
+            }
             i_offset += sz_frame;
             appended_pgnos.push(frame.pgno);
             last_idx = Some(idx);
+        }
+        if !vec_hdrs.is_empty() {
+            let wal_fd = self.wal_file.as_deref().expect("checked Some");
+            let mut slices: Vec<&[u8]> = Vec::with_capacity(vec_hdrs.len() * 2);
+            for (h, d) in vec_hdrs.iter().zip(vec_data.iter()) {
+                slices.push(h.as_slice());
+                slices.push(*d);
+            }
+            wal_fd.write_vectored_at(&slices, vec_start_off)?;
         }
         // Recompute checksum chain if any earlier uncommitted frame was overwritten (`wal.c:4262-4265`).
         if is_commit && self.i_re_cksum > 0 {

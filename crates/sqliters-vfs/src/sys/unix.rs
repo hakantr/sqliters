@@ -323,6 +323,7 @@ unsafe extern "C" {
     fn ftruncate(fd: i32, length: i64) -> i32;
     fn close(fd: i32) -> i32;
     fn fsync(fd: i32) -> i32;
+    fn pwritev(fd: i32, iov: *const ProcessIoVec, iovcnt: i32, offset: i64) -> isize;
     #[cfg(target_os = "linux")]
     fn fdatasync(fd: i32) -> i32;
     fn mmap(
@@ -622,6 +623,101 @@ pub(crate) fn pwrite_all(file: &File, buf: &[u8], offset: u64, ioerr_code: i32) 
                 return Err(SqliteError::with_extended(ioerr_code, ErrorCode::IoErr.as_str()));
             }
         }
+    }
+    Ok(())
+}
+
+/// Writes multiple contiguous slices starting at `offset` using POSIX `pwritev(2)` to
+/// collapse multi-frame WAL appends into a single kernel syscall, handling partial writes,
+/// `EINTR`, `ENOSPC` -> `SQLITE_FULL`, and `Sys::Pwrite64` fault injection.
+pub(crate) fn pwritev_all(
+    file: &File,
+    bufs: &[&[u8]],
+    offset: u64,
+    ioerr_code: i32,
+) -> Result<()> {
+    if bufs.is_empty() {
+        return Ok(());
+    }
+    if bufs.len() == 1 {
+        return pwrite_all(file, bufs[0], offset, ioerr_code);
+    }
+    const MAX_IOV: usize = 512;
+    let fd = file.as_raw_fd();
+    let mut cur_off = offset;
+    let mut idx = 0usize;
+    let mut iov_buf: Vec<ProcessIoVec> = Vec::with_capacity(bufs.len().min(MAX_IOV));
+    while idx < bufs.len() {
+        let chunk_end = (idx + MAX_IOV).min(bufs.len());
+        let mut sub_idx = idx;
+        let mut sub_off = 0usize;
+        while sub_idx < chunk_end {
+            if bufs[sub_idx].len() <= sub_off {
+                sub_idx += 1;
+                sub_off = 0;
+                continue;
+            }
+            if let Some(errno) = syscall::fails(Sys::Pwrite64) {
+                return if errno == ENOSPC {
+                    Err(SqliteError::new(ErrorCode::Full, ErrorCode::Full.as_str()))
+                } else {
+                    Err(SqliteError::with_extended(ioerr_code, ErrorCode::IoErr.as_str()))
+                };
+            }
+            let off_i64 = i64::try_from(cur_off)
+                .map_err(|_| SqliteError::with_extended(ioerr_code, "write offset overflow"))?;
+            iov_buf.clear();
+            let first = &bufs[sub_idx][sub_off..];
+            iov_buf.push(ProcessIoVec {
+                base: first.as_ptr() as *mut core::ffi::c_void,
+                len: first.len(),
+            });
+            for b in &bufs[sub_idx + 1..chunk_end] {
+                if !b.is_empty() {
+                    iov_buf.push(ProcessIoVec {
+                        base: b.as_ptr() as *mut core::ffi::c_void,
+                        len: b.len(),
+                    });
+                }
+            }
+            // SAFETY: `fd` is an open writable file descriptor owned by `file`, `iov_buf`
+            // points to valid immutable slice memory for the duration of this call, and
+            // `iov_buf.len() <= MAX_IOV <= IOV_MAX` (1024 on Linux/POSIX). `pwritev` only
+            // reads from the provided `iovec` buffers and never mutates them.
+            let rc = unsafe { pwritev(fd, iov_buf.as_ptr(), iov_buf.len() as i32, off_i64) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.raw_os_error() == Some(ENOSPC) {
+                    return Err(SqliteError::new(ErrorCode::Full, ErrorCode::Full.as_str()));
+                }
+                return Err(SqliteError::with_extended(ioerr_code, ErrorCode::IoErr.as_str()));
+            }
+            if rc == 0 {
+                return Err(SqliteError::with_extended(
+                    ioerr_code,
+                    "pwritev returned 0 bytes written",
+                ));
+            }
+            let mut adv = rc as usize;
+            cur_off = cur_off
+                .checked_add(adv as u64)
+                .ok_or_else(|| SqliteError::with_extended(ioerr_code, "write offset overflow"))?;
+            while adv > 0 && sub_idx < chunk_end {
+                let rem = bufs[sub_idx].len() - sub_off;
+                if adv >= rem {
+                    adv -= rem;
+                    sub_idx += 1;
+                    sub_off = 0;
+                } else {
+                    sub_off += adv;
+                    adv = 0;
+                }
+            }
+        }
+        idx = chunk_end;
     }
     Ok(())
 }
