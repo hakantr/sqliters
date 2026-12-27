@@ -1944,6 +1944,8 @@ pub(crate) struct ConnectionInner {
     /// newest first, matching `db->pVdbe` prepend in `vdbeaux.c:83`), backing `sqlite_stmt` and
     /// `SQLITE_DBSTATUS_STMT_USED` (3rd tuple element: exact tracked `MemGuard` bytes).
     pub(crate) live_stmts: Vec<(HandleId, sqliters_types::StmtVtabRow, usize)>,
+    /// Recycled runtime `Vdbe` shell (0 budgeted bytes) reused across one-shot statements.
+    pub(crate) recycled_vdbe: Option<Box<sqliters_vdbe::vdbe::Vdbe>>,
     /// Currently executing statement handle inside `vdbe_host::step` (for live `sqlite_stmt` sync).
     pub(crate) running_stmt_hid: Option<HandleId>,
     pub(crate) activity: ActivityTracker,
@@ -3141,18 +3143,6 @@ impl ConnectionInner {
         budget_bytes: usize,
     ) {
         self.live_stmts.push((id, row, budget_bytes));
-    }
-
-    pub(crate) fn update_live_stmt(
-        &mut self,
-        id: HandleId,
-        row: sqliters_types::StmtVtabRow,
-        budget_bytes: usize,
-    ) {
-        if let Some((_, slot, bytes)) = self.live_stmts.iter_mut().find(|(hid, _, _)| *hid == id) {
-            *slot = row;
-            *bytes = budget_bytes;
-        }
     }
 
     pub(crate) fn update_live_stmt_counters(
@@ -5606,6 +5596,7 @@ impl Connection {
             next_handle_id: 1,
             open_handles: BTreeMap::new(),
             live_stmts: Vec::new(),
+            recycled_vdbe: None,
             running_stmt_hid: None,
             activity: ActivityTracker::new(),
             savepoints: Vec::new(),
@@ -10023,7 +10014,9 @@ pub(crate) fn c_list_rows(
         return rows;
     }
     for ((_, op), row) in prog.list_ops_with_trigger_eqp(explain, trigger_eqp).iter().zip(rows.iter_mut()) {
-        if let sqliters_vdbe::vdbeaux::P4::Mem(Value::Text(s)) = &op.p4 {
+        if let sqliters_vdbe::vdbeaux::P4::Mem(v) = &op.p4
+            && let Value::Text(s) = v.as_ref()
+        {
             let mut z: Vec<u8> = Vec::with_capacity(s.len() * 2);
             for u in s.encode_utf16() {
                 let b = if enc == TextEncoding::Utf16Le { u.to_le_bytes() } else { u.to_be_bytes() };
@@ -10053,7 +10046,12 @@ fn explain_column_names(explain: u8) -> Vec<String> {
 /// The statement object of a statement C's generator compiled, from its token head only
 /// (the machine runs C's program; [`Statement::apply_c_write`] fills in the rest).
 fn c_program_artifacts(stmt: Option<StmtHead>, sql: &str) -> CompiledArtifacts {
-    let (max_param, named_params) = if stmt.is_some() {
+    let (max_param, named_params) = if stmt.is_some()
+        && sql
+            .as_bytes()
+            .iter()
+            .any(|&b| matches!(b, b'?' | b':' | b'@' | b'$'))
+    {
         sqliters_syntax::scan_sql_parameters(sql).unwrap_or_default()
     } else {
         (0, HashMap::new())
@@ -11832,7 +11830,17 @@ impl Statement {
             sqliters_types::membudget::MemGuard::none()
         };
         let c_machine_vm = if let Some(prog) = c_machine.as_ref().or(c_explain.as_ref()) {
-            Some(Box::new(sqliters_vdbe::vdbe::Vdbe::try_new(Arc::clone(prog))?))
+            let vm = match inner.recycled_vdbe.take() {
+                Some(mut vm) => match vm.try_rebind(Arc::clone(prog)) {
+                    Ok(()) => vm,
+                    Err(e) => {
+                        inner.recycled_vdbe = Some(vm);
+                        return Err(e);
+                    }
+                },
+                None => Box::new(sqliters_vdbe::vdbe::Vdbe::try_new(Arc::clone(prog))?),
+            };
+            Some(vm)
         } else {
             None
         };
@@ -11981,13 +11989,28 @@ impl Statement {
     fn sync_live_stmt(&self, inner: &mut ConnectionInner) {
         if let Some(hid) = self.handle_id {
             let budget = self.budgeted_mem_used();
-            if let StatementLifecycle::Running(RunningExec::Machine { vm, .. }) = &self.lifecycle {
-                // Fast in-place update while stepping rows: avoids cloning `raw_sql` and
-                // rebuilding the full `StmtVtabRow` on every `SQLITE_ROW`.
-                inner.update_live_stmt_counters(hid, &vm.a_counter, vm.memory_used(), Some(budget), true);
-                return;
-            }
-            inner.update_live_stmt(hid, self.live_stmt_row(), budget);
+            let (counters, mem, busy) = match &self.lifecycle {
+                StatementLifecycle::Running(RunningExec::Machine { vm, .. }) => {
+                    (&vm.a_counter, vm.memory_used(), true)
+                }
+                StatementLifecycle::Running(RunningExec::ParkedReturningWrite(state)) => {
+                    (&state.vm.a_counter, state.vm.memory_used(), true)
+                }
+                _ => match self.c_machine_vm.as_ref() {
+                    Some(vm) => (&vm.a_counter, vm.memory_used(), self.is_busy()),
+                    None => (
+                        &self.write_vm_counters,
+                        self.c_machine
+                            .as_ref()
+                            .or(self.c_machine_write.as_ref())
+                            .or(self.c_explain.as_ref())
+                            .map_or(0, |p| p.memory_used()),
+                        self.is_busy(),
+                    ),
+                },
+            };
+            // Fast in-place update: avoids cloning `raw_sql` and rebuilding `StmtVtabRow`.
+            inner.update_live_stmt_counters(hid, counters, mem, Some(budget), busy);
         }
     }
 
@@ -12978,6 +13001,10 @@ impl Statement {
         };
         inner.open_handles.remove(&hid);
         inner.remove_live_stmt(hid);
+        if let Some(mut vm) = self.c_machine_vm.take() {
+            vm.recycle_clear();
+            inner.recycled_vdbe = Some(vm);
+        }
         #[cfg(feature = "stmt-scanstatus")]
         shared
             .live_scan_programs

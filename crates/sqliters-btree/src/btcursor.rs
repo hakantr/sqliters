@@ -778,8 +778,25 @@ impl BtShared {
         i64::from(self.pager.page_size()) * i64::from(self.pager.page_count())
     }
 
+    /// `sqlite3BtreePayloadSize` + `sqlite3BtreePayloadFetch` combined into a single
+    /// cell-info + pinned-page access for zero-copy `OP_Column` reads.
+    #[inline]
+    pub fn bc_payload_local(&mut self, cur: &mut BtCursor) -> Result<(u32, &[u8])> {
+        self.bc_get_cell_info(cur)?;
+        let m = *cur.pg();
+        let info = cur.info;
+        let d = self.pager.pinned_page(m.pgno, m.source)?;
+        let start = info.payload as usize;
+        if start > d.len() {
+            return Ok((info.n_payload, &[]));
+        }
+        let amt = usize::from(info.n_local).min(d.len() - start);
+        Ok((info.n_payload, &d[start..start + amt]))
+    }
+
     /// `sqlite3BtreePayloadFetch`: the part of the payload that is on the b-tree page.
     /// (`getCellInfo` must have run: call [`Self::bc_payload_size`] first, as C does.)
+    #[inline]
     pub fn bc_payload_fetch(&mut self, cur: &BtCursor) -> Result<&[u8]> {
         let m = *cur.pg();
         let info = cur.info;

@@ -69,6 +69,12 @@ def ensure_c_speedtest1(repo_root: Path) -> Path:
 
 
 def ensure_rust_speedtest1(repo_root: Path) -> Path:
+    env_bin = os.environ.get("SQLITERS_SPEEDTEST1_RUST_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        if not p.exists():
+            raise SystemExit(f"Missing override Rust speedtest1 binary: {p}")
+        return p
     run_cmd(
         ["cargo", "build", "--release", "-j", "8", "-p", "sqliters", "--example", "speedtest1"],
         cwd=repo_root,

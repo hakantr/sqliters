@@ -1211,6 +1211,17 @@ def detect_tool_version(cmd: list[str]) -> str:
 
 
 def ensure_rust_binaries(repo_root: Path) -> tuple[Path, Path]:
+    env_bench = os.environ.get("SQLITERS_BENCH_RUST_BIN")
+    env_cli = os.environ.get("SQLITERS_BENCH_CLI_BIN")
+    if env_bench and env_cli:
+        rust_bench = Path(env_bench)
+        rust_cli = Path(env_cli)
+        if not rust_bench.exists() or not rust_cli.exists():
+            raise SystemExit(
+                f"Missing override Rust binaries: bench={rust_bench} cli={rust_cli}"
+            )
+        sys.stderr.write(f"[1/4] Using prebuilt Rust binaries ({rust_bench}, {rust_cli})...\n")
+        return rust_bench, rust_cli
     sys.stderr.write("[1/4] Building Rust sqliters (--release: example speedbench + sqliters CLI)...\n")
     run_cmd(
         [

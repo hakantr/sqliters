@@ -325,6 +325,21 @@ pub trait VfsFile: Send + Sync {
     /// Writes all bytes of `buf` at `offset` (`xWrite`).
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<()>;
 
+    /// Returns `true` when this backend implements native scatter-gather vectored writes
+    /// (`pwritev`) directly to the OS file without wrapper-level per-write observation.
+    fn supports_vectored_write(&self) -> bool {
+        false
+    }
+
+    /// Writes multiple contiguous slices starting at `offset` (default: sequential `write_at`).
+    fn write_vectored_at(&self, bufs: &[&[u8]], mut offset: u64) -> Result<()> {
+        for buf in bufs {
+            self.write_at(buf, offset)?;
+            offset = offset.saturating_add(buf.len() as u64);
+        }
+        Ok(())
+    }
+
     /// Truncates (or extends) the file to `size` bytes (`xTruncate`).
     fn truncate(&self, size: u64) -> Result<()>;
 
@@ -3541,6 +3556,30 @@ impl VfsFile for OsFile {
             #[cfg(windows)]
             {
                 sys::windows::pwrite_all(file, buf, offset, extended::SQLITE_IOERR_WRITE)
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    fn supports_vectored_write(&self) -> bool {
+        !self.readonly && !self.private_sorter_inode && !self.unlinked_sorter_file
+    }
+
+    #[cfg(unix)]
+    fn write_vectored_at(&self, bufs: &[&[u8]], offset: u64) -> Result<()> {
+        if self.readonly {
+            return Err(SqliteError::readonly("attempt to write a readonly file"));
+        }
+        self.with_file(|file| {
+            if self.private_sorter_inode || self.unlinked_sorter_file {
+                let mut cur = offset;
+                for buf in bufs {
+                    fetch::write_private_sorter(&self.fetch_state, file, buf, cur)?;
+                    cur = cur.saturating_add(buf.len() as u64);
+                }
+                Ok(())
+            } else {
+                sys::unix::pwritev_all(file, bufs, offset, extended::SQLITE_IOERR_WRITE)
             }
         })
     }

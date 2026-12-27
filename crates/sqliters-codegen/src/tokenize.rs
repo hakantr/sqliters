@@ -451,17 +451,21 @@ fn analyze_filter_keyword(z: &[u8], mut pos: usize, last_token: i32) -> u8 {
 /// `sqlite3RunParser(pParse, zSql)`: run the parser (and, from its reduce actions, the code
 /// generator) on the statement text `pParse.z_sql`. Returns the number of errors.
 pub fn sqlite3_run_parser(p: &mut Parse) -> i32 {
-    let z: Vec<u8> = p
-        .z_sql_raw
-        .as_deref()
-        .unwrap_or_else(|| p.z_sql.as_bytes())
-        .to_vec();
+    let mut z = std::mem::take(&mut p.sql_scan_buf);
+    z.clear();
+    z.extend_from_slice(p.z_sql_raw.as_deref().unwrap_or_else(|| p.z_sql.as_bytes()));
     let mut pos: usize = 0;
     let mut last_token_parsed: i32 = -1;
     let mut mx_sql_len: i64 = p.db.a_limit[SQLITE_LIMIT_SQL_LENGTH as usize] as i64;
     p.rc = SQLITE_OK;
     let interrupted = p.db.host.prepare_interrupt_pending();
-    let mut engine = YyParser::new();
+    let mut engine = match p.yy_parser.take() {
+        Some(mut eng) => {
+            eng.reset();
+            eng
+        }
+        None => YyParser::new(),
+    };
     loop {
         let (mut n, mut token_type) = sqlite3_get_token(&z[pos.min(z.len())..]);
         mx_sql_len -= n as i64;
@@ -525,6 +529,8 @@ pub fn sqlite3_run_parser(p: &mut Parse) -> i32 {
         }
     }
     p.z_tail = pos.min(z.len());
+    p.yy_parser = Some(engine);
+    p.sql_scan_buf = z;
     let mut n_err = 0;
     if p.z_err_msg.is_some() || (p.rc != SQLITE_OK && p.rc != SQLITE_DONE) {
         if p.z_err_msg.is_none() {

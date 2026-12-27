@@ -3256,10 +3256,23 @@ fn begin_write_vm_inner(
         }
     }
     let mut vm = match reusable {
-        Some(vm) if Arc::ptr_eq(&vm.prog, prog) => vm,
-        _ => Box::new(Vdbe::new(Arc::clone(prog))),
+        Some(vm) if Arc::ptr_eq(&vm.prog, prog) => {
+            let mut vm = vm;
+            vm.rewind();
+            vm
+        }
+        Some(mut vm) => {
+            vm.rebind(Arc::clone(prog));
+            vm
+        }
+        None => match ctx.inner.recycled_vdbe.take() {
+            Some(mut vm) => {
+                vm.rebind(Arc::clone(prog));
+                vm
+            }
+            None => Box::new(Vdbe::new(Arc::clone(prog))),
+        },
     };
-    vm.rewind();
     bind_machine_parameters(&mut vm, params, ctx.encoding())?;
     vm.trace_sql(sql);
     ctx.stmt_tx.exec_depth += 1;

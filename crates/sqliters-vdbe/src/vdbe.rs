@@ -36,7 +36,7 @@ use crate::vdbeaux::{
 use crate::vdbeaux_rt::{
     KeyInfoRt, UnpackedRecord, corrupt, get_varint32, put_varint, sqlite3_varint_len, sqlite3_vdbe_idx_key_compare, sqlite3_vdbe_idx_key_read,
     sqlite3_vdbe_idx_rowid, sqlite3_vdbe_mem_from_btree, sqlite3_vdbe_mem_from_btree_zero_offset,
-    sqlite3_vdbe_record_unpack, sqlite3_vdbe_serial_get,
+    sqlite3_vdbe_record_unpack, sqlite3_vdbe_record_unpack_into, sqlite3_vdbe_serial_get,
     sqlite3_vdbe_serial_type_len,
 };
 use crate::vdbemem::*;
@@ -822,10 +822,12 @@ pub struct VdbeCursor {
     /// `aOffset[]`, `aType[]`
     a_offset: Vec<u32>,
     a_type: Vec<u32>,
-    /// `aRow` (a copy of the part of the record that is on the b-tree page, or of the
-    /// register of a pseudo-cursor), `aRow!=0`, `payloadSize`, `szRow`
+    /// `aRow` (a copy of the register of a pseudo-cursor), `aRow!=0`, `payloadSize`, `szRow`
     a_row: Vec<u8>,
     a_row_ok: bool,
+    /// True when the current row's local bytes live directly on the pinned B-Tree page
+    /// (avoiding per-row `memcpy` into `a_row`).
+    row_on_page: bool,
     payload_size: u32,
     sz_row: u32,
     /// `sMem` of `OP_Column`: the record header when it is not all on the page
@@ -847,8 +849,20 @@ struct EphemBt {
     n_ref: u32,
 }
 
+/// Built-in streaming sum/total/avg selector for zero-alloc VDBE-local `OP_AggStep`.
+#[derive(Clone, Copy)]
+enum SumAggKind {
+    Sum,
+    Total,
+    Avg,
+}
+
 /// The accumulator of an aggregate function (`Mem.z` of a `MEM_Agg` cell).
 enum AggCtx {
+    /// Built-in `count()` / `count(x)` (`func.c` `CountCtx`).
+    Count { cnt: i64, star: bool },
+    /// Built-in `sum(x)` / `total(x)` / `avg(x)` (`func.c` `SumCtx`).
+    Sum { ctx: crate::functions::SumCtx, cnt: i64, kind: SumAggKind },
     /// `minmaxStep`: the best value so far
     MinMax { best: Option<Mem>, is_max: bool, coll: Option<Arc<CollRt>> },
     /// An aggregate implemented by the core
@@ -1217,6 +1231,7 @@ pub struct Vdbe {
     vtab_stmt_sp_opened: bool,
     /// Scratch buffers
     scratch: Vec<u8>,
+    unpack_scratch: Vec<Mem>,
     u_temp: Vec<u32>,
     /// `minWriteFileFormat`
     min_write_file_format: u8,
@@ -3248,10 +3263,7 @@ impl Vdbe {
         Self::new_with_guards(prog, Vec::new())
     }
 
-    /// Fallible `sqlite3VdbeMakeReady` (`vdbeaux.c:2257`): charges the real runtime buffers
-    /// (`Vdbe`, `aMem[]`, `apCsr[]`, `aVar[]`, `rt[]`) separately to the process memory budget
-    /// just like C's separate `sqlite3DbMalloc*` calls, returning `SQLITE_NOMEM` on exhaustion.
-    pub fn try_new(prog: Arc<Program>) -> Result<Vdbe> {
+    fn charge_runtime_guards(prog: &Program) -> Result<Vec<sqliters_types::membudget::MemGuard>> {
         let n_mem = prog.n_mem.max(1) as usize;
         let n_cursor = prog.n_cursor.max(0) as usize;
         let n_var = prog.n_var.max(0) as usize;
@@ -3274,7 +3286,148 @@ impl Vdbe {
                 guards.push(g);
             }
         }
+        Ok(guards)
+    }
+
+    /// Fallible `sqlite3VdbeMakeReady` (`vdbeaux.c:2257`): charges the real runtime buffers
+    /// (`Vdbe`, `aMem[]`, `apCsr[]`, `aVar[]`, `rt[]`) separately to the process memory budget
+    /// just like C's separate `sqlite3DbMalloc*` calls, returning `SQLITE_NOMEM` on exhaustion.
+    pub fn try_new(prog: Arc<Program>) -> Result<Vdbe> {
+        let guards = Self::charge_runtime_guards(&prog)?;
         Ok(Self::new_with_guards(prog, guards))
+    }
+
+    /// Releases all budgeted memory, cursors, and scratch state so this `Box<Vdbe>` can be
+    /// parked on the connection and rebound to a subsequent statement without re-allocating
+    /// its outer `Vec` capacities.
+    pub fn recycle_clear(&mut self) {
+        self.mem_guards.clear();
+        for m in &mut self.a_mem {
+            m.set_null();
+            if m.z.capacity() > 1024 {
+                m.z = Vec::new();
+            }
+        }
+        if self.a_mem.capacity() > 256 {
+            self.a_mem.truncate(64);
+            self.a_mem.shrink_to(64);
+        }
+        self.ap_csr.clear();
+        for v in &mut self.a_var {
+            v.set_null();
+            if v.z.capacity() > 1024 {
+                v.z = Vec::new();
+            }
+        }
+        self.a_var.clear();
+        self.once.clear();
+        self.ephem.clear();
+        self.a_agg.clear();
+        self.a_rowset.clear();
+        self.function_aux_data.clear();
+        self.rt.clear();
+        self.rt_ready = false;
+        self.sort_callback_error = None;
+        self.scratch.clear();
+        self.unpack_scratch.clear();
+        self.u_temp.clear();
+        self.preformat_cell.clear();
+        self.frames.clear();
+        self.cur_sub = None;
+        self.a_frame.clear();
+        self.sub_rt.clear();
+        self.tr_sql.clear();
+        self.value_lists.clear();
+        self.halt_rc = None;
+    }
+
+    /// Fallibly rebinds a recycled `Vdbe` to a new `Program`, preserving the exact `MemBudget`
+    /// charge sequence of [`Self::try_new`] while reusing existing `Vec` allocations.
+    pub fn try_rebind(&mut self, prog: Arc<Program>) -> Result<()> {
+        let guards = Self::charge_runtime_guards(&prog)?;
+        self.rebind_with_guards(prog, guards);
+        Ok(())
+    }
+
+    /// Rebinds a recycled `Vdbe` to a new `Program` without extra budget guards (matches [`Self::new`]).
+    pub fn rebind(&mut self, prog: Arc<Program>) {
+        self.rebind_with_guards(prog, Vec::new());
+    }
+
+    fn rebind_with_guards(
+        &mut self,
+        prog: Arc<Program>,
+        mem_guards: Vec<sqliters_types::membudget::MemGuard>,
+    ) {
+        let n_mem = prog.n_mem.max(1) as usize;
+        let n_cursor = prog.n_cursor.max(0) as usize;
+        let n_var = prog.n_var.max(0) as usize;
+        let n_op = prog.a_op.len();
+        self.init_p1 = prog.a_op.first().map_or(0, |op| op.p1);
+        self.min_write_file_format = prog.min_write_file_format;
+        self.once.clear();
+        self.once.extend(prog.a_op.iter().map(|op| if op.opcode == OP_Once { op.p1 } else { 0 }));
+        let target_mem = n_mem + 1;
+        if self.a_mem.len() < target_mem {
+            self.a_mem.resize_with(target_mem, || Mem { flags: MEM_UNDEFINED, enc: 1, ..Mem::default() });
+        } else {
+            self.a_mem.truncate(target_mem);
+        }
+        for m in &mut self.a_mem {
+            m.set_flags(MEM_UNDEFINED);
+            m.enc = 1;
+            m.z.clear();
+        }
+        self.ap_csr.clear();
+        self.ap_csr.resize_with(n_cursor, || None);
+        self.a_var.clear();
+        self.a_var.resize_with(n_var, Mem::null);
+        self.rt.clear();
+        self.rt.resize_with(n_op, || OpRt::None);
+        self.rt_ready = false;
+        self.prog = prog;
+        self.mem_guards = mem_guards;
+        self.pc = 0;
+        self.cache_ctr = 1;
+        self.result_row = (0, 0);
+        self.a_counter = [0; 9];
+        self.ephem.clear();
+        self.a_agg.clear();
+        self.a_rowset.clear();
+        self.function_aux_data.clear();
+        self.sort_callback_error = None;
+        self.schema_mismatch = false;
+        self.vtab_stmt_sp_opened = false;
+        self.scratch.clear();
+        self.unpack_scratch.clear();
+        self.u_temp.clear();
+        self.preformat_cell.clear();
+        self.halted = false;
+        self.expired = false;
+        self.expired_on_reset = false;
+        self.expire_seq = 0;
+        self.expire_stamp_unset = true;
+        self.expire_stamp = 0;
+        self.writer_expire_stamp = 0;
+        self.enc = TextEncoding::Utf8;
+        self.n_vm_step = 0;
+        self.call_steps = 0;
+        self.n_change = 0;
+        self.progress_limit = u64::MAX;
+        self.progress_ops = 0;
+        self.tr_pc = usize::MAX;
+        self.err_pc = usize::MAX;
+        self.frames.clear();
+        self.cur_sub = None;
+        self.a_frame.clear();
+        self.sub_rt.clear();
+        self.n_fk_constraint = 0;
+        self.tr_sql.clear();
+        self.tr_undef = false;
+        self.not_halted = false;
+        self.reset_schema_on_fault = 0;
+        self.halt_rc = None;
+        self.value_lists.clear();
     }
 
     fn new_with_guards(
@@ -3312,6 +3465,7 @@ impl Vdbe {
             schema_mismatch: false,
             vtab_stmt_sp_opened: false,
             scratch: Vec::new(),
+            unpack_scratch: Vec::new(),
             u_temp: Vec::new(),
             min_write_file_format: mwf,
             halted: false,
@@ -3545,6 +3699,7 @@ impl Vdbe {
             a_type: vec![0; n + 2],
             a_row: Vec::new(),
             a_row_ok: false,
+            row_on_page: false,
             payload_size: 0,
             sz_row: 0,
             hdr_buf: Vec::new(),
@@ -3899,8 +4054,10 @@ impl Vdbe {
         self.cache_ctr = 1;
         self.result_row = (0, 0);
         for m in &mut self.a_mem {
-            m.set_flags(MEM_UNDEFINED);
-            m.z.clear();
+            if m.flags != MEM_UNDEFINED || !m.z.is_empty() {
+                m.set_flags(MEM_UNDEFINED);
+                m.z.clear();
+            }
         }
         self.halted = false;
         self.expired = false;
@@ -5241,6 +5398,87 @@ impl Vdbe {
                 }
 
                 OP_Column => {
+                    const SMALL_LEN: [u8; 12] = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0];
+                    #[inline(always)]
+                    fn small_or_blob_len(t: u32) -> u64 {
+                        if t < 12 {
+                            u64::from(SMALL_LEN[t as usize])
+                        } else {
+                            u64::from((t - 12) >> 1)
+                        }
+                    }
+                    #[inline(always)]
+                    fn decode_hdr_slice(
+                        pc_: &mut VdbeCursor,
+                        z_data: &[u8],
+                        p2: u32,
+                    ) -> bool {
+                        let mut i = pc_.n_hdr_parsed as usize;
+                        let mut offset64 = u64::from(pc_.a_offset[i]);
+                        let mut z_hdr = pc_.i_hdr_offset as usize;
+                        let z_end_hdr = pc_.a_offset[0] as usize;
+                        let max_i = pc_.a_type.len() - 1;
+                        let target_i = (p2 as usize + 1).min(max_i);
+                        let z_safe_end = z_end_hdr.min(z_data.len());
+                        while i + 4 <= target_i && z_hdr + 4 <= z_safe_end {
+                            let w = u32::from_le_bytes([
+                                z_data[z_hdr],
+                                z_data[z_hdr + 1],
+                                z_data[z_hdr + 2],
+                                z_data[z_hdr + 3],
+                            ]);
+                            if (w & 0x8080_8080) != 0 {
+                                break;
+                            }
+                            let t0 = w & 0xff;
+                            let t1 = (w >> 8) & 0xff;
+                            let t2 = (w >> 16) & 0xff;
+                            let t3 = w >> 24;
+                            pc_.a_type[i] = t0;
+                            offset64 += small_or_blob_len(t0);
+                            pc_.a_offset[i + 1] = (offset64 & 0xffff_ffff) as u32;
+                            pc_.a_type[i + 1] = t1;
+                            offset64 += small_or_blob_len(t1);
+                            pc_.a_offset[i + 2] = (offset64 & 0xffff_ffff) as u32;
+                            pc_.a_type[i + 2] = t2;
+                            offset64 += small_or_blob_len(t2);
+                            pc_.a_offset[i + 3] = (offset64 & 0xffff_ffff) as u32;
+                            pc_.a_type[i + 3] = t3;
+                            offset64 += small_or_blob_len(t3);
+                            pc_.a_offset[i + 4] = (offset64 & 0xffff_ffff) as u32;
+                            i += 4;
+                            z_hdr += 4;
+                        }
+                        while i as u32 <= p2 && z_hdr < z_end_hdr && i < max_i {
+                            let mut tt = u32::from(z_data.get(z_hdr).copied().unwrap_or(0));
+                            if tt < 0x80 {
+                                z_hdr += 1;
+                                offset64 += small_or_blob_len(tt);
+                            } else {
+                                let (v, n) = get_varint32(z_data, z_hdr);
+                                z_hdr += n;
+                                tt = v;
+                                offset64 += u64::from(sqlite3_vdbe_serial_type_len(tt));
+                            }
+                            pc_.a_type[i] = tt;
+                            i += 1;
+                            pc_.a_offset[i] = (offset64 & 0xffff_ffff) as u32;
+                        }
+                        if (z_hdr >= z_end_hdr && (z_hdr > z_end_hdr || offset64 != u64::from(pc_.payload_size)))
+                            || offset64 > u64::from(pc_.payload_size)
+                        {
+                            if pc_.a_offset[0] == 0 {
+                                i = 0;
+                                z_hdr = z_end_hdr;
+                            } else {
+                                return false;
+                            }
+                        }
+                        pc_.n_hdr_parsed = i as u32;
+                        pc_.i_hdr_offset = z_hdr as u32;
+                        true
+                    }
+
                     let mut ci = op.p1 as usize;
                     let mut p2 = op.p2 as u32;
                     let p3 = op.p3 as usize;
@@ -5249,7 +5487,120 @@ impl Vdbe {
                         // op_column_restart:
                         let pc_ = csr!(ci);
                         let mut read_header_direct = false;
-                        if pc_.cache_status != self.cache_ctr {
+                        // Fast zero-copy path for B-Tree cursors whose current row is on-page:
+                        // avoids copying 100-200 bytes per row into `pc_.a_row`.
+                        if pc_.e_cur_type == CURTYPE_BTREE && !pc_.null_row {
+                            let fresh = pc_.cache_status != self.cache_ctr;
+                            if fresh {
+                                if pc_.deferred_moveto {
+                                    if let Some(ao) = pc_.alt_map_op
+                                        && let P4::IntArray(map) = &a_op[ao].p4
+                                    {
+                                        let i_map = map.get(p2 as usize).copied().unwrap_or(0);
+                                        if i_map > 0
+                                            && let Some(alt) = pc_.p_alt_cursor
+                                        {
+                                            ci = alt;
+                                            p2 = i_map - 1;
+                                            continue 'col;
+                                        }
+                                    }
+                                    let bt = btree_of!(pc_);
+                                    finish_moveto(bt, pc_)?;
+                                } else if pc_.cur.has_moved() {
+                                    handle_moved_cursor(&mut *host, &mut self.ephem, &mut *pc_)?;
+                                    continue 'col;
+                                }
+                            } else if pc_.cur.has_moved() {
+                                handle_moved_cursor(&mut *host, &mut self.ephem, &mut *pc_)?;
+                                continue 'col;
+                            }
+
+                            if fresh || pc_.row_on_page {
+                                let bt = btree_in(&mut self.ephem, host, pc_.btx, pc_.i_db)?;
+                                let local: &[u8] = if fresh {
+                                    let (psz, slice) = bt.bc_payload_local(&mut pc_.cur)?;
+                                    pc_.payload_size = psz;
+                                    pc_.sz_row = slice.len() as u32;
+                                    pc_.a_row_ok = true;
+                                    pc_.row_on_page = true;
+                                    pc_.cache_status = self.cache_ctr;
+                                    let b0 = slice.first().copied().unwrap_or(0);
+                                    if b0 < 0x80 {
+                                        pc_.a_offset[0] = u32::from(b0);
+                                        pc_.i_hdr_offset = 1;
+                                    } else {
+                                        let (v, n) = get_varint32(slice, 0);
+                                        pc_.a_offset[0] = v;
+                                        pc_.i_hdr_offset = n as u32;
+                                    }
+                                    pc_.n_hdr_parsed = 0;
+                                    if pc_.sz_row < pc_.a_offset[0] {
+                                        pc_.a_row_ok = false;
+                                        pc_.row_on_page = false;
+                                        pc_.sz_row = 0;
+                                        if pc_.a_offset[0] > 98307 || pc_.a_offset[0] > pc_.payload_size {
+                                            if a_op[0].p3 > 0 {
+                                                pc = (a_op[0].p3 - 1) as usize;
+                                                break 'col;
+                                            }
+                                            return Err(corrupt());
+                                        }
+                                        // Header spills onto overflow pages: fall through to overflow path.
+                                        &[]
+                                    } else {
+                                        read_header_direct = true;
+                                        slice
+                                    }
+                                } else {
+                                    bt.bc_payload_fetch(&pc_.cur)?
+                                };
+
+                                if pc_.row_on_page {
+                                    if (read_header_direct || pc_.n_hdr_parsed <= p2)
+                                        && (read_header_direct || pc_.i_hdr_offset < pc_.a_offset[0])
+                                        && !decode_hdr_slice(pc_, local, p2)
+                                    {
+                                        if a_op[0].p3 > 0 {
+                                            pc = (a_op[0].p3 - 1) as usize;
+                                            break 'col;
+                                        }
+                                        return Err(corrupt());
+                                    }
+                                    if pc_.n_hdr_parsed <= p2 {
+                                        match &op.p4 {
+                                            P4::Mem(v) => {
+                                                self.a_mem[p3].set_from_value(v);
+                                                self.a_mem[p3].change_encoding(encoding);
+                                            }
+                                            _ => self.a_mem[p3].set_null(),
+                                        }
+                                        break 'col;
+                                    }
+                                    let t = pc_.a_type[p2 as usize];
+                                    let off = pc_.a_offset[p2 as usize] as usize;
+                                    if pc_.sz_row >= pc_.a_offset[p2 as usize + 1] {
+                                        let dest = &mut self.a_mem[p3];
+                                        if t >= 12 {
+                                            let len = ((t - 12) / 2) as usize;
+                                            if len as i64 > i64::from(limit_length) {
+                                                return Err(too_big());
+                                            }
+                                            dest.z.clear();
+                                            dest.z.extend_from_slice(&local[off..off + len]);
+                                            dest.enc = encoding;
+                                            dest.set_flags(if t & 1 != 0 { MEM_STR | MEM_TERM } else { MEM_BLOB });
+                                        } else {
+                                            sqlite3_vdbe_serial_get(&local[off.min(local.len())..], t, dest);
+                                        }
+                                        break 'col;
+                                    }
+                                    // Requested column spills onto overflow pages: fall through below
+                                    // after releasing the `local` borrow on `bt`.
+                                }
+                            }
+                        } else if pc_.cache_status != self.cache_ctr {
+                            pc_.row_on_page = false;
                             if pc_.null_row {
                                 if pc_.e_cur_type == CURTYPE_PSEUDO && pc_.seek_result > 0 {
                                     let reg = &self.a_mem[pc_.seek_result as usize];
@@ -5302,8 +5653,6 @@ impl Vdbe {
                             }
                             pc_.n_hdr_parsed = 0;
                             if pc_.sz_row < pc_.a_offset[0] {
-                                // pC->aRow does not have to hold the entire row, but it does
-                                // at least need to hold the complete header.
                                 pc_.a_row_ok = false;
                                 pc_.sz_row = 0;
                                 if pc_.a_offset[0] > 98307 || pc_.a_offset[0] > pc_.payload_size {
@@ -5314,12 +5663,8 @@ impl Vdbe {
                                     return Err(corrupt());
                                 }
                             } else {
-                                // This is an optimization: go directly to the header parse.
                                 read_header_direct = true;
                             }
-                        } else if pc_.e_cur_type == CURTYPE_BTREE && pc_.cur.has_moved() {
-                            handle_moved_cursor(&mut *host, &mut self.ephem, &mut *pc_)?;
-                            continue 'col;
                         }
 
                         // Make sure at least the first p2+1 entries of the header have been
@@ -5334,91 +5679,24 @@ impl Vdbe {
                                     let a0 = pc_.a_offset[0];
                                     sqlite3_vdbe_mem_from_btree_zero_offset(bt, &mut pc_.cur, a0, &mut pc_.hdr_buf)?;
                                 }
-                                let z_data: &[u8] = if pc_.a_row_ok { &pc_.a_row } else { &pc_.hdr_buf };
-                                // op_column_read_header:
-                                let mut i = pc_.n_hdr_parsed as usize;
-                                let mut offset64 = u64::from(pc_.a_offset[i]);
-                                let mut z_hdr = pc_.i_hdr_offset as usize;
-                                let z_end_hdr = pc_.a_offset[0] as usize;
-                                let mut tt: u32;
-                                let max_i = pc_.a_type.len() - 1;
-                                // C trunk `2da5f51` SWAR fast path: decode 4 single-byte serial
-                                // types per iteration when none of the 4 bytes has its high bit set.
-                                const SMALL_LEN: [u8; 12] = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0];
-                                #[inline(always)]
-                                fn small_or_blob_len(t: u32) -> u64 {
-                                    if t < 12 {
-                                        u64::from(SMALL_LEN[t as usize])
-                                    } else {
-                                        u64::from((t - 12) >> 1)
-                                    }
-                                }
-                                let target_i = (p2 as usize + 1).min(max_i);
-                                let z_safe_end = z_end_hdr.min(z_data.len());
-                                while i + 4 <= target_i && z_hdr + 4 <= z_safe_end {
-                                    let w = u32::from_le_bytes([
-                                        z_data[z_hdr],
-                                        z_data[z_hdr + 1],
-                                        z_data[z_hdr + 2],
-                                        z_data[z_hdr + 3],
-                                    ]);
-                                    if (w & 0x8080_8080) != 0 {
-                                        break;
-                                    }
-                                    let t0 = w & 0xff;
-                                    let t1 = (w >> 8) & 0xff;
-                                    let t2 = (w >> 16) & 0xff;
-                                    let t3 = w >> 24;
-                                    pc_.a_type[i] = t0;
-                                    offset64 += small_or_blob_len(t0);
-                                    pc_.a_offset[i + 1] = (offset64 & 0xffff_ffff) as u32;
-                                    pc_.a_type[i + 1] = t1;
-                                    offset64 += small_or_blob_len(t1);
-                                    pc_.a_offset[i + 2] = (offset64 & 0xffff_ffff) as u32;
-                                    pc_.a_type[i + 2] = t2;
-                                    offset64 += small_or_blob_len(t2);
-                                    pc_.a_offset[i + 3] = (offset64 & 0xffff_ffff) as u32;
-                                    pc_.a_type[i + 3] = t3;
-                                    offset64 += small_or_blob_len(t3);
-                                    pc_.a_offset[i + 4] = (offset64 & 0xffff_ffff) as u32;
-                                    i += 4;
-                                    z_hdr += 4;
-                                }
-                                while i as u32 <= p2 && z_hdr < z_end_hdr && i < max_i {
-                                    tt = u32::from(z_data.get(z_hdr).copied().unwrap_or(0));
-                                    if tt < 0x80 {
-                                        z_hdr += 1;
-                                        offset64 += small_or_blob_len(tt);
-                                    } else {
-                                        let (v, n) = get_varint32(z_data, z_hdr);
-                                        z_hdr += n;
-                                        tt = v;
-                                        offset64 += u64::from(sqlite3_vdbe_serial_type_len(tt));
-                                    }
-                                    pc_.a_type[i] = tt;
-                                    i += 1;
-                                    pc_.a_offset[i] = (offset64 & 0xffff_ffff) as u32;
-                                }
-                                // The record is corrupt if any of the following are true:
-                                // (1) the bytes of the header extend past the declared header
-                                // size, (2) the entire header was used but not all data was
-                                // used, (3) the end of the data extends beyond the end of the
-                                // record.
-                                if (z_hdr >= z_end_hdr && (z_hdr > z_end_hdr || offset64 != u64::from(pc_.payload_size)))
-                                    || offset64 > u64::from(pc_.payload_size)
-                                {
-                                    if pc_.a_offset[0] == 0 {
-                                        i = 0;
-                                        z_hdr = z_end_hdr;
-                                    } else if a_op[0].p3 > 0 {
+                                let ok = if pc_.a_row_ok {
+                                    let a_row = std::mem::take(&mut pc_.a_row);
+                                    let r = decode_hdr_slice(pc_, &a_row, p2);
+                                    pc_.a_row = a_row;
+                                    r
+                                } else {
+                                    let hdr_buf = std::mem::take(&mut pc_.hdr_buf);
+                                    let r = decode_hdr_slice(pc_, &hdr_buf, p2);
+                                    pc_.hdr_buf = hdr_buf;
+                                    r
+                                };
+                                if !ok {
+                                    if a_op[0].p3 > 0 {
                                         pc = (a_op[0].p3 - 1) as usize;
                                         break 'col;
-                                    } else {
-                                        return Err(corrupt());
                                     }
+                                    return Err(corrupt());
                                 }
-                                pc_.n_hdr_parsed = i as u32;
-                                pc_.i_hdr_offset = z_hdr as u32;
                             }
                             // If after trying to extract new entries from the header,
                             // nHdrParsed is still not up to p2, that means that the record
@@ -5442,7 +5720,7 @@ impl Vdbe {
 
                         // Extract the content for the p2+1-th column.
                         let off = pc_.a_offset[p2 as usize] as usize;
-                        if pc_.sz_row >= pc_.a_offset[p2 as usize + 1] {
+                        if !pc_.row_on_page && pc_.sz_row >= pc_.a_offset[p2 as usize + 1] {
                             // This is the common case where the desired content fits on the
                             // original page - where the content is not on overflow pages.
                             let dest = &mut self.a_mem[p3];
@@ -5451,8 +5729,6 @@ impl Vdbe {
                                 if len as i64 > i64::from(limit_length) {
                                     return Err(too_big());
                                 }
-                                // vdbe.c:3370-3385 (trunk fcd110a): allocate len+3 so odd-length
-                                // UTF-16 text from a malformed db has a 16-bit NUL at even offset.
                                 dest.z.clear();
                                 dest.z.extend_from_slice(&pc_.a_row[off..off + len]);
                                 dest.enc = encoding;
@@ -7462,7 +7738,6 @@ impl Vdbe {
                         }
                         let bt = btree_of!(pc_);
                         let r = if op.opcode == OP_Prev { bt.bc_previous(&mut pc_.cur) } else { bt.bc_next(&mut pc_.cur) };
-                        pc_.cache_status = CACHE_STALE;
                         ok = r?;
                     }
                     // next_tail:
@@ -7529,20 +7804,24 @@ impl Vdbe {
                                 btree_of!(c).bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
                             }
                         } else {
-                            // btreeMoveto: sqlite3VdbeRecordUnpack of the key
-                            let mems = sqlite3_vdbe_record_unpack(&ki, &self.a_mem[op.p2 as usize].z, usize::from(ki.n_key_field) + 1);
+                            // btreeMoveto: sqlite3VdbeRecordUnpack of the key (reusing scratch buffer)
+                            let mut mems = std::mem::take(&mut self.unpack_scratch);
+                            sqlite3_vdbe_record_unpack_into(&ki, &self.a_mem[op.p2 as usize].z, usize::from(ki.n_key_field) + 1, &mut mems);
                             if seek_result == 0 && (mems.is_empty() || mems.len() > usize::from(ki.n_all_field)) {
+                                self.unpack_scratch = mems;
                                 return Err(corrupt());
                             }
                             let mut r = UnpackedRecord::new(&ki, &mems, mems.len() as u16, 0);
                             r.sort_error = sort_error;
                             r.find_compare();
-                            if seek_result == 0 && flags & (OPFLAG_SAVEPOSITION as u8) == 0 && r.has_custom_collation() {
+                            let res = if seek_result == 0 && flags & (OPFLAG_SAVEPOSITION as u8) == 0 && r.has_custom_collation() {
                                 let moved = index_moveto!(c, r);
                                 btree_of!(c).bc_insert_positioned(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, moved)
                             } else {
                                 btree_of!(c).bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
-                            }
+                            };
+                            self.unpack_scratch = mems;
+                            res
                         };
                         c.cache_status = CACHE_STALE;
                         if let Some(error) = self.sort_callback_error() {
@@ -7894,6 +8173,7 @@ impl Vdbe {
                         // contexts: CountCtx 8, SumCtx 48, a Mem for min()/max().
                         let n_byte = match &self.a_agg[reg] {
                             Some(AggCtx::MinMax { .. }) => 56,
+                            Some(AggCtx::Sum { .. }) => 48,
                             Some(AggCtx::Host(_)) if matches!(func.name.to_ascii_lowercase().as_str(), "sum" | "total" | "avg") => 48,
                             _ => 32,
                         };
@@ -7906,6 +8186,24 @@ impl Vdbe {
                     let p2 = op.p2 as usize;
                     let mut skip = false;
                     match self.a_agg[reg].as_mut() {
+                        Some(AggCtx::Count { cnt, star }) => {
+                            if *star || (self.a_mem[p2].flags & MEM_NULL) == 0 {
+                                if op.p1 != 0 {
+                                    *cnt -= 1;
+                                } else {
+                                    *cnt += 1;
+                                }
+                            }
+                        }
+                        Some(AggCtx::Sum { ctx, cnt, .. }) => {
+                            if op.p1 != 0 {
+                                if ctx.inverse_mem(&self.a_mem[p2], stmt_enc) {
+                                    *cnt -= 1;
+                                }
+                            } else if ctx.step_mem(&self.a_mem[p2], stmt_enc) {
+                                *cnt += 1;
+                            }
+                        }
                         Some(AggCtx::MinMax { best, is_max, coll }) => {
                             // minmaxStep
                             let arg = &self.a_mem[p2];
@@ -7965,6 +8263,21 @@ impl Vdbe {
                     }
                     let is_value = op.p3 != 0;
                     let mut rv: Mem = match self.a_agg[reg].as_mut() {
+                        Some(AggCtx::Count { cnt, .. }) => {
+                            let mut m = Mem::null();
+                            m.set_int64(*cnt);
+                            m
+                        }
+                        Some(AggCtx::Sum { ctx, cnt, kind }) => {
+                            let v = match kind {
+                                SumAggKind::Sum => ctx.finalize_sum(*cnt),
+                                SumAggKind::Total => ctx.finalize_total(),
+                                SumAggKind::Avg => ctx.finalize_avg(*cnt),
+                            };
+                            let mut m = Mem::null();
+                            m.set_from_value(&v);
+                            m
+                        }
                         Some(AggCtx::MinMax { best, .. }) => best.clone().unwrap_or_else(Mem::null),
                         Some(AggCtx::Win(w)) => w.value(!is_value).unwrap_or_else(Mem::null),
                         Some(AggCtx::Host(a)) => {
@@ -8518,6 +8831,22 @@ impl Vdbe {
     fn agg_new<H: VdbeHost>(&mut self, host: &mut H, func: &Arc<FuncDef>, argc: usize, i_op: usize) -> Result<AggCtx> {
         if let Some(f) = WinFn::of(func) {
             return Ok(AggCtx::Win(Box::new(WinCtx::new(f))));
+        }
+        if func.func_flags & SQLITE_FUNC_BUILTIN != 0 {
+            if argc <= 1 && func.name.eq_ignore_ascii_case("count") {
+                return Ok(AggCtx::Count { cnt: 0, star: argc == 0 });
+            }
+            if argc == 1 {
+                if func.name.eq_ignore_ascii_case("sum") {
+                    return Ok(AggCtx::Sum { ctx: crate::functions::SumCtx::default(), cnt: 0, kind: SumAggKind::Sum });
+                }
+                if func.name.eq_ignore_ascii_case("total") {
+                    return Ok(AggCtx::Sum { ctx: crate::functions::SumCtx::default(), cnt: 0, kind: SumAggKind::Total });
+                }
+                if func.name.eq_ignore_ascii_case("avg") {
+                    return Ok(AggCtx::Sum { ctx: crate::functions::SumCtx::default(), cnt: 0, kind: SumAggKind::Avg });
+                }
+            }
         }
         if func.func_flags & SQLITE_FUNC_NEEDCOLL != 0 {
             // min() / max(): sqlite3GetFuncCollSeq

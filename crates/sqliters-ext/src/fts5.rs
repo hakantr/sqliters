@@ -1630,6 +1630,11 @@ struct Fts5SharedState {
     docsize_buf: Vec<u8>,
     /// Recycled column-size buffer for `index_insert`.
     sizes_buf: Vec<u64>,
+    /// In-memory total token-count cache (`rowid -> sum(a_column_size)`) validated by
+    /// `VTabHostContext::mutation_stamp()`, eliminating redundant `_docsize` shadow queries
+    /// during `bm25()` scoring.
+    docsize_total_cache: std::collections::HashMap<i64, i32>,
+    docsize_cache_stamp: Option<(u64, u64, u32)>,
 }
 
 /// FTS5_STMT_SCAN (`SELECT <exprlist> FROM <content> AS T`), shared by rebuild and the
@@ -1699,6 +1704,8 @@ impl Fts5SharedState {
             stmts: StmtCache::default(),
             docsize_buf: Vec::new(),
             sizes_buf: Vec::new(),
+            docsize_total_cache: std::collections::HashMap::new(),
+            docsize_cache_stamp: None,
         };
         st.set_names(db_name, tbl_name, cfg);
         st

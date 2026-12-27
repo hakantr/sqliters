@@ -1680,6 +1680,22 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
             .sum()
     }
 
+    fn mutation_stamp(&self) -> (u64, u64, u32) {
+        let total_changes = self.ctx.inner.runtime.total_changes;
+        let dv: u32 = self
+            .ctx
+            .inner
+            .db_set
+            .slots()
+            .iter()
+            .filter_map(|slot| slot.btree.as_ref())
+            .fold(self.ctx.inner.rollback_count as u32, |acc, bt| {
+                acc.wrapping_add(bt.pager().raw_data_version())
+                    .wrapping_add(bt.read_trip_seq() as u32)
+            });
+        (total_changes, self.ctx.inner.schema_generation, dv)
+    }
+
     fn defensive(&self) -> bool {
         self.ctx.inner.db_set.defensive()
     }
