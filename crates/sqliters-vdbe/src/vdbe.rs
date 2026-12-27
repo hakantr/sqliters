@@ -7820,7 +7820,6 @@ impl Vdbe {
                             } else {
                                 btree_of!(c).bc_insert(&mut c.cur, 0, &self.a_mem[op.p2 as usize].z, flags, seek_result, Some(&mut r))
                             };
-                            drop(r);
                             self.unpack_scratch = mems;
                             res
                         };
