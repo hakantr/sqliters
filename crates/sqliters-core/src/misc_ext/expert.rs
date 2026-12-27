@@ -1522,6 +1522,7 @@ impl SqliteExpert {
     }
 
     /// `sqlite3_expert_analyze(p, &zErr)` (`sqlite3expert.c:2087-2126`).
+    #[cold]
     pub fn analyze(&mut self) -> std::result::Result<(), (ErrorCode, Option<String>)> {
         self.process_triggers().map_err(|m| (ErrorCode::Error, Some(m)))?;
         self.create_candidates().map_err(|m| (ErrorCode::Error, Some(m)))?;

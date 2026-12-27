@@ -39,7 +39,7 @@ pub fn sqlite3_fk_references(p: &Parse, tab: TableId) -> Vec<FkRef> {
     let name = &p.tab(tab).z_name;
     let mut tabs: Vec<TableId> = p.a_schema[i_db as usize].tbl_hash.values().copied().collect();
     // Tables were created in schema order: the newest foreign key is in the newest table.
-    tabs.sort_by(|a, b| b.cmp(a));
+    tabs.sort_unstable_by(|a, b| b.cmp(a));
     let mut out = Vec::new();
     for t in tabs {
         if !p.tab(t).is_ordinary() {

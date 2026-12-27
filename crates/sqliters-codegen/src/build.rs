@@ -290,9 +290,6 @@ pub fn sqlite3_may_abort(p: &mut Parse) {
     p.may_abort = true;
 }
 
-#[allow(dead_code)]
-const _: i32 = SAVEPOINT_BEGIN;
-
 /// `sqlite3NameFromToken(db, pName)`: given a token, return a string that consists of the
 /// text of that token, dequoted. `None` for a NULL token.
 pub fn sqlite3_name_from_token(p: &Parse, name: Option<&Token>) -> Option<String> {

@@ -434,4 +434,10 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
+# The CLI shell crate holds cold dot-commands (.import, .dump, .archive, .mode, .lint, .recover,
+# .expert); optimizing it for size shrinks the stripped ELF binary without touching hot engine
+# crates (sqliters-vdbe, sqliters-btree, sqliters-pager, sqliters-core, sqliters-codegen).
+[profile.release.package.sqliters-cli]
+opt-level = "s"
+
 

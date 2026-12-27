@@ -51,7 +51,6 @@ const MIN_JOURNAL_HEADER_BYTES: usize = 32;
 /// Bits of `Pager.doNotSpill` (`pager.c`).
 const SPILLFLAG_OFF: u8 = 0x01;
 const SPILLFLAG_ROLLBACK: u8 = 0x02;
-#[allow(dead_code)]
 const SPILLFLAG_NOSYNC: u8 = 0x04;
 
 /// Indices of `Pager.aStat[]`.

@@ -1040,6 +1040,7 @@ fn table_skip_integrity_check(p: &Parse, tab: TableId, obj_tab: TableId) -> bool
 /// pragma.c:1701–2226, PragTyp_INTEGRITY_CHECK: `PRAGMA [schema.]integrity_check[(N|table)]`
 /// and `PRAGMA [schema.]quick_check[(N|table)]`. `explicit_db`: the pragma named a schema
 /// (`pId2->z`); `value`: the argument token (`pValue`).
+#[cold]
 fn integrity_check(p: &mut Parse, name: &str, i_db: i32, explicit_db: bool, right: Option<&str>, value: Option<&Token>) {
     use crate::delete::{sqlite3_generate_index_key_full, sqlite3_open_table_and_indices, sqlite3_resolve_part_idx_label};
     use crate::expr::{sqlite3_clear_temp_reg_cache, sqlite3_get_temp_range, sqlite3_release_temp_range, sqlite3_touch_register};

@@ -962,8 +962,6 @@ const WINDOW_STARTING_INT: i32 = 0;
 const WINDOW_ENDING_INT: i32 = 1;
 const WINDOW_NTH_VALUE_INT: i32 = 2;
 const WINDOW_STARTING_NUM: i32 = 3;
-#[allow(dead_code)]
-const WINDOW_ENDING_NUM: i32 = 4;
 
 /// `windowCheckValue(pParse, reg, eCond)`: a "PRECEDING <expr>" (eCond==0) or "FOLLOWING
 /// <expr>" (eCond==1) or the value of the second argument to nth_value() (eCond==2) has just

@@ -1516,7 +1516,7 @@ pub fn finish_sub_programs(p: &mut Parse) {
     // C's pProgram list: most recently linked first
     let final_index = |slot: usize| (n - 1 - slot) as i32;
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&s| p.sub_programs[s].done_seq);
+    order.sort_unstable_by_key(|&s| p.sub_programs[s].done_seq);
     let mut arcs: Vec<Option<Arc<SubProgram>>> = vec![None; n];
     let resolve = |ops: &mut Vec<sqliters_vdbe::vdbeaux::VdbeOp>, arcs: &Vec<Option<Arc<SubProgram>>>, slots: &Vec<SubProgSlot>| {
         for op in ops.iter_mut() {

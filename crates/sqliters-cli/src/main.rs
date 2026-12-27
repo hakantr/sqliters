@@ -1988,24 +1988,6 @@ impl IncompleteScanner {
     }
 }
 
-/// `line_is_complete()`.
-#[allow(dead_code)]
-fn line_is_complete(z_sql: &[u8]) -> bool {
-    let x = sqlite3_incomplete(z_sql);
-    if x == 0x00 || x == 0x10 {
-        return true;
-    }
-    if x == 0x2d_0001 {
-        let mut t = z_sql.to_vec();
-        t.push(b'\n');
-        let x = sqlite3_incomplete(&t);
-        if x == 0x00 || x == 0x10 {
-            return true;
-        }
-    }
-    false
-}
-
 /// `fgets()`: reads up to `max-1` bytes, stopping after a newline. `None` at end of file.
 fn fgets(r: &mut dyn BufRead, max: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
