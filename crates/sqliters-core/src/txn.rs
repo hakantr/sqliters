@@ -137,6 +137,10 @@ pub(crate) fn rollback_before_autocommit(ctx: &mut ExecContext<'_>) -> Result<()
     ctx.inner.schema_changed_in_tx = false;
     ctx.inner.deferred_fk_suspects.clear();
     ctx.inner.mutation_pipeline.clear();
+    #[cfg(feature = "x-cdc")]
+    ctx.inner.cdc.clear_staged();
+    #[cfg(feature = "x-reader-timeout")]
+    ctx.inner.clear_read_tx_started();
     ctx.publish();
     // (the rollback hook is called with the lendable part of the context: Y-13 design B)
     ctx.inner.call_rollback_hook(Some(ctx.shared))
@@ -162,6 +166,10 @@ fn rollback_failed_commit(ctx: &mut ExecContext<'_>) -> Result<()> {
     let _ = rollback_all_databases_trip(ctx, true, 0);
     ctx.inner.schema_changed_in_tx = false;
     ctx.inner.savepoints.clear();
+    #[cfg(feature = "x-cdc")]
+    ctx.inner.cdc.clear_staged();
+    #[cfg(feature = "x-reader-timeout")]
+    ctx.inner.clear_read_tx_started();
     ctx.inner.rollback_count += 1;
     ctx.publish();
     // (the rollback hook is called with the lendable part of the context: Y-13 design B)
@@ -319,6 +327,10 @@ pub(crate) fn commit_all_databases(
     // vdbeaux.c:3447–3449: clear only after the full commit succeeds.
     ctx.inner.deferred_fk_suspects.clear();
     ctx.inner.db_set.set_c_pragma_flags_at_prepare(0, sqliters_codegen::consts::SQLITE_DeferFKs);
+    #[cfg(feature = "x-cdc")]
+    ctx.inner.cdc.flush_commit();
+    #[cfg(feature = "x-reader-timeout")]
+    ctx.inner.clear_read_tx_started();
     Ok(())
 }
 

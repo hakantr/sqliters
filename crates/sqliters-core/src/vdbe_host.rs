@@ -1072,6 +1072,21 @@ impl VdbeHost for MachineHost<'_> {
         self.inner.x_flags
     }
 
+    #[cfg(feature = "x-resource-governor")]
+    fn query_limits(&self) -> (Option<u64>, Option<std::time::Duration>, Option<u64>, Option<usize>) {
+        self.inner.query_limits_tuple()
+    }
+
+    #[cfg(feature = "x-reader-timeout")]
+    fn is_reader_timed_out(&self) -> bool {
+        self.inner.is_reader_timed_out()
+    }
+
+    #[cfg(feature = "x-reader-timeout")]
+    fn release_timed_out_readers(&mut self) {
+        self.inner.release_timed_out_readers();
+    }
+
     fn limit_length(&self) -> i32 {
         self.inner.runtime.effective_length_limit()
     }
@@ -1139,6 +1154,8 @@ impl VdbeHost for MachineHost<'_> {
             let inner = &mut *self.inner;
             let bt = inner.db_set.slot_mut(DatabaseId(i_db)).and_then(|s| s.btree.as_mut()).expect("checked");
             inner.busy_policy.retry_btree(bt, |b| b.begin_read())?;
+            #[cfg(feature = "x-reader-timeout")]
+            inner.note_read_tx_started();
             let slot = inner.db_set.slot(DatabaseId(i_db)).expect("checked");
             // iMeta is read from the file ("sqlite3BtreeGetMeta(BTREE_SCHEMA_VERSION)"), the
             // in-memory cookie of a schema C has ahead of the file is not part of it
@@ -1835,6 +1852,21 @@ impl VdbeHost for WriteHost<'_, '_> {
         self.ctx.inner.x_flags
     }
 
+    #[cfg(feature = "x-resource-governor")]
+    fn query_limits(&self) -> (Option<u64>, Option<std::time::Duration>, Option<u64>, Option<usize>) {
+        self.ctx.inner.query_limits_tuple()
+    }
+
+    #[cfg(feature = "x-reader-timeout")]
+    fn is_reader_timed_out(&self) -> bool {
+        self.ctx.inner.is_reader_timed_out()
+    }
+
+    #[cfg(feature = "x-reader-timeout")]
+    fn release_timed_out_readers(&mut self) {
+        self.ctx.inner.release_timed_out_readers();
+    }
+
     fn limit_length(&self) -> i32 {
         self.ctx.inner.runtime.effective_length_limit()
     }
@@ -2229,7 +2261,7 @@ impl VdbeHost for WriteHost<'_, '_> {
     }
 
     fn has_preupdate_hook(&self) -> bool {
-        self.ctx.inner.mutation_pipeline.has_preupdate_hook()
+        self.ctx.inner.has_preupdate_or_cdc()
     }
 
     fn preupdate_hook(&mut self, i_db: usize, table: &str, pu: &sqliters_types::PreUpdate) -> Result<()> {
@@ -2237,6 +2269,8 @@ impl VdbeHost for WriteHost<'_, '_> {
             return Ok(());
         };
         let db_name = slot.name.clone();
+        #[cfg(feature = "x-cdc")]
+        self.ctx.inner.cdc.record_preupdate(&db_name, table, pu);
         self.ctx.inner.call_preupdate_hook(self.ctx.shared, &db_name, table, pu)
     }
 
@@ -2387,6 +2421,8 @@ impl VdbeHost for WriteHost<'_, '_> {
             // pNew->nDeferredCons = db->nDeferredCons; pNew->nDeferredImmCons = db->nDeferredImmCons;
             deferred_fk_suspects: self.ctx.inner.deferred_fk_suspects.clone(),
             mutation_len_at_open: self.ctx.inner.mutation_pipeline.len(),
+            #[cfg(feature = "x-cdc")]
+            cdc_len_at_open: self.ctx.inner.cdc.staged_len(),
         });
         if transaction {
             // db->autoCommit = 0; db->isTransactionSavepoint = 1;
@@ -2474,7 +2510,11 @@ impl VdbeHost for WriteHost<'_, '_> {
                 );
             }
             let mlen = sp.mutation_len_at_open;
+            #[cfg(feature = "x-cdc")]
+            let cdc_len = sp.cdc_len_at_open;
             self.ctx.inner.mutation_pipeline.truncate(mlen);
+            #[cfg(feature = "x-cdc")]
+            self.ctx.inner.cdc.truncate_staged(cdc_len);
             self.ctx.inner.savepoints.truncate(pos + 1);
             self.ctx.inner.db_set.expire_writable_blobs();
             self.ctx.inner.rollback_count += 1;

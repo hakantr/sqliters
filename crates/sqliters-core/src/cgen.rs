@@ -2162,6 +2162,14 @@ pub(crate) struct DbState<'s> {
     pub progress: Option<&'s crate::execution_context::ProgressTracker>,
     /// Phase 8 opt-in `x-*` runtime flags (`sqliters_types::xflags`).
     pub x_flags: u32,
+    #[cfg(feature = "x-resource-governor")]
+    pub x_max_vm_steps: u64,
+    #[cfg(feature = "x-resource-governor")]
+    pub x_query_timeout_ms: u64,
+    #[cfg(feature = "x-resource-governor")]
+    pub x_max_result_rows: u64,
+    #[cfg(feature = "x-reader-timeout")]
+    pub x_reader_timeout_ms: u64,
 }
 
 impl<'s> DbState<'s> {
@@ -2177,13 +2185,26 @@ impl<'s> DbState<'s> {
             count_changes: inner.count_changes,
             legacy_alter_table: inner.legacy_alter_table,
             has_authorizer: inner.authorizer.is_some(),
-            has_preupdate: inner.mutation_pipeline.has_preupdate_hook(),
+            has_preupdate: inner.has_preupdate_or_cdc(),
             authorizer: Some(&inner.authorizer),
             length_limit: inner.runtime.effective_length_limit(),
             n_sql_exec: 0,
             n_vdbe_active: inner.activity.leases.len() as u32,
             progress: Some(&inner.progress),
             x_flags: inner.x_flags,
+            #[cfg(feature = "x-resource-governor")]
+            x_max_vm_steps: inner.query_limits.and_then(|l| l.max_vm_steps).unwrap_or(0),
+            #[cfg(feature = "x-resource-governor")]
+            x_query_timeout_ms: inner
+                .query_limits
+                .and_then(|l| l.max_elapsed)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            #[cfg(feature = "x-resource-governor")]
+            x_max_result_rows: inner.query_limits.and_then(|l| l.max_result_rows).unwrap_or(0),
+            #[cfg(feature = "x-reader-timeout")]
+            x_reader_timeout_ms: inner
+                .reader_timeout
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
         }
     }
 
@@ -2199,13 +2220,32 @@ impl<'s> DbState<'s> {
             count_changes: ctx.inner.count_changes,
             legacy_alter_table: ctx.inner.legacy_alter_table,
             has_authorizer: ctx.inner.authorizer.is_some(),
-            has_preupdate: ctx.inner.mutation_pipeline.has_preupdate_hook(),
+            has_preupdate: ctx.inner.has_preupdate_or_cdc(),
             authorizer: Some(&ctx.inner.authorizer),
             length_limit: ctx.inner.runtime.effective_length_limit(),
             n_sql_exec: ctx.stmt_tx.n_sql_exec,
             n_vdbe_active: ctx.inner.activity.leases.len() as u32,
             progress: Some(&ctx.inner.progress),
             x_flags: ctx.inner.x_flags,
+            #[cfg(feature = "x-resource-governor")]
+            x_max_vm_steps: ctx.inner.query_limits.and_then(|l| l.max_vm_steps).unwrap_or(0),
+            #[cfg(feature = "x-resource-governor")]
+            x_query_timeout_ms: ctx
+                .inner
+                .query_limits
+                .and_then(|l| l.max_elapsed)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            #[cfg(feature = "x-resource-governor")]
+            x_max_result_rows: ctx
+                .inner
+                .query_limits
+                .and_then(|l| l.max_result_rows)
+                .unwrap_or(0),
+            #[cfg(feature = "x-reader-timeout")]
+            x_reader_timeout_ms: ctx
+                .inner
+                .reader_timeout
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
         }
     }
 }
@@ -2217,6 +2257,16 @@ fn make_db<'a>(inner: &ConnectionInner, host: &'a CgenHost<'_>) -> Db<'a> {
 fn make_db_from<'a>(st: &DbState<'_>, host: &'a CgenHost<'_>) -> Db<'a> {
     let mut db = Db::new_with_dbs(host, database_infos(st.db_set));
     db.x_flags = st.x_flags;
+    #[cfg(feature = "x-resource-governor")]
+    {
+        db.x_max_vm_steps = st.x_max_vm_steps;
+        db.x_query_timeout_ms = st.x_query_timeout_ms;
+        db.x_max_result_rows = st.x_max_result_rows;
+    }
+    #[cfg(feature = "x-reader-timeout")]
+    {
+        db.x_reader_timeout_ms = st.x_reader_timeout_ms;
+    }
     db.prep_flags = prep_flags();
     if host.functions().test_internal_functions {
         db.m_db_flags |= sqliters_codegen::consts::DBFLAG_InternalFunc as u32;

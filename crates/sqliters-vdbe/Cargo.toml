@@ -30,6 +30,10 @@ explain-comments = ["sqliters-types/explain-comments"]
 x-detailed-fk-errors = ["sqliters-types/x-detailed-fk-errors"]
 x-json-strict-keys = ["sqliters-types/x-json-strict-keys"]
 x-unicode = ["sqliters-types/x-unicode"]
+x-resource-governor = ["sqliters-types/x-resource-governor"]
+x-reader-timeout = ["sqliters-types/x-reader-timeout"]
+x-deferred-unique = ["sqliters-types/x-deferred-unique"]
+x-uuid = ["sqliters-types/x-uuid"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types", default-features = false }

@@ -475,6 +475,8 @@ fn x_detailed_fk_and_check_errors_with_pragma_toggle() {
 #[test]
 fn x_pk_not_null_rejects_null_non_ipk_and_preserves_ipk() {
     let conn = Connection::open_in_memory().expect("open");
+    #[cfg(feature = "x-default-strict")]
+    conn.execute("PRAGMA x_strict_tables = OFF;").expect("off");
     conn.execute(
         "CREATE TABLE t_text(id TEXT PRIMARY KEY, v INT);
          CREATE TABLE t_ipk(id INTEGER PRIMARY KEY, v INT);

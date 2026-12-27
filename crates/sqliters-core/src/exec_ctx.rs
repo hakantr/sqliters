@@ -33,6 +33,8 @@ pub struct SqlSavepoint {
     pub schema_gen_at_open: u64,
     pub deferred_fk_suspects: FkSuspects,
     pub mutation_len_at_open: usize,
+    #[cfg(feature = "x-cdc")]
+    pub cdc_len_at_open: usize,
 }
 
 /// Snapshot of other active statements on the connection (excluding the currently executing handle).
@@ -335,6 +337,10 @@ impl ExecContext<'_> {
             self.stmt_tx.started_read_mask |= bit;
             if !autocommit {
                 self.inner.in_user_btree_tx = true;
+            }
+            #[cfg(feature = "x-reader-timeout")]
+            if self.inner.read_tx_started.is_none() {
+                self.inner.read_tx_started = Some(std::time::Instant::now());
             }
         }
         let reloaded = if check_schema {

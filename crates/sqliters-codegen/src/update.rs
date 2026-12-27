@@ -603,6 +603,27 @@ pub fn sqlite3_update(
         }
     }
 
+    #[cfg(feature = "x-deferred-unique")]
+    let (saved_defer_active, saved_deferred_idxs, reg_defer_dirty) = {
+        let can_defer = !is_view
+            && upsert.is_null()
+            && e_one_pass != ONEPASS_SINGLE
+            && !matches!(on_error, OE_Replace | OE_Ignore | OE_Fail)
+            && (p.db.x_flags & sqliters_types::xflags::XFLAG_DEFERRED_UNIQUE) != 0;
+        let prev_active = std::mem::replace(&mut p.x_defer_unique_active, can_defer);
+        let prev_idxs = std::mem::take(&mut p.x_deferred_unique_idxs);
+        let reg_dirty = if can_defer {
+            sqlite3_multi_write(p);
+            p.n_mem += 1;
+            let r = p.n_mem;
+            p.v.add_op2(OP_Integer, 0, r);
+            r
+        } else {
+            0
+        };
+        (prev_active, prev_idxs, reg_dirty)
+    };
+
     if upsert.is_null() {
         if n_change_from == 0 && e_one_pass != ONEPASS_MULTI {
             // update.c:822-829 (trunk 453b6df): preserve Parse.nQueryLoop from the first
@@ -863,7 +884,7 @@ pub fn sqlite3_update(
         // pre-update hook. That (regNew==regnewRowid+1) is true is also important for the
         // pre-update hook: the value preupdate_new() returns is copied from memory cell
         // (regNewRowid+1+iCol).
-        if sqliters_types::preupdate_hook_enabled() {
+        if crate::schema::preupdate_emit_enabled(p) {
             p.v.add_op3(
                 OP_Delete,
                 i_data_cur,
@@ -889,6 +910,10 @@ pub fn sqlite3_update(
         // Insert the new index entries and the new record.
         let flags = OPFLAG_ISUPDATE | if e_one_pass == ONEPASS_MULTI { OPFLAG_SAVEPOSITION } else { 0 };
         sqlite3_complete_insertion(p, tab, i_data_cur, i_idx_cur, reg_new_rowid, &a_reg_idx, flags, false, false);
+        #[cfg(feature = "x-deferred-unique")]
+        if reg_defer_dirty != 0 {
+            p.v.add_op2(OP_Integer, 1, reg_defer_dirty);
+        }
 
         // Do any ON CASCADE, SET NULL or SET DEFAULT operations required to handle rows
         // (possibly in other tables) that refer via a foreign key to the row just updated.
@@ -920,6 +945,64 @@ pub fn sqlite3_update(
         p.v.add_op2(OP_Next, i_eph, addr_top);
     }
     p.v.resolve_label(label_break);
+
+    #[cfg(feature = "x-deferred-unique")]
+    {
+        let deferred_idxs = std::mem::replace(&mut p.x_deferred_unique_idxs, saved_deferred_idxs);
+        if !deferred_idxs.is_empty() && reg_defer_dirty != 0 {
+            let lbl_skip_all = p.v.make_label();
+            p.v.add_op2(OP_IfNot, reg_defer_dirty, lbl_skip_all);
+            for (idx, idx_on_error) in deferred_idxs {
+                let n_key_col = p.idx(idx).n_key_col as i32;
+                if n_key_col <= 0 {
+                    continue;
+                }
+                let i_chk = p.n_tab;
+                p.n_tab += 1;
+                let tnum = p.idx(idx).tnum as i32;
+                let ki = crate::schema::sqlite3_key_info_of_index(p, idx);
+                let p4_ki = match ki {
+                    Some(k) => P4::KeyInfo(std::sync::Arc::new(k)),
+                    None => P4::NotUsed,
+                };
+                p.v.add_op4(OP_OpenRead, i_chk, tnum, i_db, p4_ki);
+                p.n_mem += 1;
+                let reg_has_prev = p.n_mem;
+                p.v.add_op2(OP_Integer, 0, reg_has_prev);
+                let reg_prev = p.n_mem + 1;
+                p.n_mem += n_key_col;
+                let reg_curr = p.n_mem + 1;
+                p.n_mem += n_key_col;
+                let lbl_done = p.v.make_label();
+                p.v.add_op2(OP_Rewind, i_chk, lbl_done);
+                let addr_chk = p.v.current_addr();
+                let lbl_next = p.v.make_label();
+                let lbl_not_dup = p.v.make_label();
+                for c in 0..n_key_col {
+                    p.v.add_op3(OP_Column, i_chk, c, reg_curr + c);
+                    p.v.add_op2(OP_IsNull, reg_curr + c, lbl_next);
+                }
+                p.v.add_op2(OP_IfNot, reg_has_prev, lbl_not_dup);
+                for c in 0..n_key_col {
+                    let z_coll = p.idx(idx).az_coll[c as usize].clone();
+                    let coll = crate::callback::sqlite3_locate_coll_seq(p, &z_coll);
+                    let p4_coll = coll.map_or(P4::NotUsed, P4::CollSeq);
+                    p.v.add_op4(OP_Ne, reg_prev + c, lbl_not_dup, reg_curr + c, p4_coll);
+                    p.v.change_p5(SQLITE_NOTNULL as u16);
+                }
+                crate::build::sqlite3_unique_constraint(p, idx_on_error, idx);
+                p.v.resolve_label(lbl_not_dup);
+                p.v.add_op3(OP_Copy, reg_curr, reg_prev, n_key_col - 1);
+                p.v.add_op2(OP_Integer, 1, reg_has_prev);
+                p.v.resolve_label(lbl_next);
+                p.v.add_op2(OP_Next, i_chk, addr_chk);
+                p.v.resolve_label(lbl_done);
+                p.v.add_op1(OP_Close, i_chk);
+            }
+            p.v.resolve_label(lbl_skip_all);
+        }
+        p.x_defer_unique_active = saved_defer_active;
+    }
 
     // Update the sqlite_sequence table by storing the content of the maximum rowid counter
     // values recorded while inserting into autoincrement tables.

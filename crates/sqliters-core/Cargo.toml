@@ -307,6 +307,14 @@ x-integrity-check-fk = ["sqliters-codegen/x-integrity-check-fk", "sqliters-types
 x-json-strict-keys = ["sqliters-codegen/x-json-strict-keys", "sqliters-vdbe/x-json-strict-keys", "sqliters-types/x-json-strict-keys"]
 x-unicode = ["sqliters-codegen/x-unicode", "sqliters-vdbe/x-unicode", "sqliters-types/x-unicode"]
 x-strict-generated-no-subtype = ["sqliters-codegen/x-strict-generated-no-subtype", "sqliters-types/x-strict-generated-no-subtype"]
+x-rich-alter-table = ["sqliters-codegen/x-rich-alter-table", "sqliters-types/x-rich-alter-table"]
+x-resource-governor = ["sqliters-codegen/x-resource-governor", "sqliters-vdbe/x-resource-governor", "sqliters-types/x-resource-governor"]
+x-reader-timeout = ["sqliters-codegen/x-reader-timeout", "sqliters-vdbe/x-reader-timeout", "sqliters-types/x-reader-timeout"]
+x-cdc = ["sqliters-codegen/x-cdc", "sqliters-types/x-cdc"]
+x-deferred-unique = ["sqliters-codegen/x-deferred-unique", "sqliters-vdbe/x-deferred-unique", "sqliters-types/x-deferred-unique"]
+x-default-strict = ["sqliters-codegen/x-default-strict", "sqliters-types/x-default-strict"]
+x-uuid = ["sqliters-vdbe/x-uuid", "sqliters-types/x-uuid"]
+x-sql-qualify = ["sqliters-codegen/x-sql-qualify", "sqliters-types/x-sql-qualify"]
 
 [dependencies]
 sqliters-types = { path = "../sqliters-types", default-features = false }

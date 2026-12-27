@@ -1357,7 +1357,7 @@ pub fn sqlite3_generate_constraint_checks(
                     p.v.add_op2(OP_AddImm, reg_trig_cnt, 1); // incr trigger cnt
                     n_replace_trig += 1;
                 } else {
-                    if sqliters_types::preupdate_hook_enabled() {
+                    if crate::schema::preupdate_emit_enabled(p) {
                         // This OP_Delete opcode fires the pre-update-hook only. It does not
                         // modify the b-tree. It is more efficient to let the coming OP_Insert
                         // replace the existing entry than it is to delete the existing entry
@@ -1491,6 +1491,21 @@ pub fn sqlite3_generate_constraint_checks(
             on_error = if !p.up(upsert_clause).is_do_update { OE_Ignore } else { OE_Update };
         }
 
+        #[cfg(feature = "x-deferred-unique")]
+        if p.x_defer_unique_active
+            && is_update
+            && idx != pk
+            && upsert_clause.is_null()
+            && matches!(on_error, OE_Abort | OE_Rollback)
+        {
+            crate::build::sqlite3_vdbe_verify_abortable(p, on_error);
+            if !p.x_deferred_unique_idxs.iter().any(|(existing, _)| *existing == idx) {
+                p.x_deferred_unique_idxs.push((idx, on_error));
+            }
+            p.v.resolve_label(addr_unique_ok);
+            continue;
+        }
+
         // Collision detection may be omitted if all of the following are true: (1) The
         // conflict resolution algorithm is REPLACE (2) The table is a WITHOUT ROWID table
         // (3) There are no secondary indexes on the table (4) No delete triggers need to
@@ -1499,7 +1514,7 @@ pub fn sqlite3_generate_constraint_checks(
         let is_first_and_only = ix == 0 && all_idx.len() == 1;
         // (not possible for ENABLE_PREUPDATE_HOOK builds, as the row must be explicitly
         // deleted in order to ensure any pre-update hook is invoked)
-        if !sqliters_types::preupdate_hook_enabled()
+        if !crate::schema::preupdate_emit_enabled(p)
             && is_first_and_only
             && pk == idx
             && on_error == OE_Replace
@@ -1734,7 +1749,11 @@ pub fn sqlite3_complete_insertion(
             let here = p.v.current_addr();
             p.v.add_op2(OP_IsNull, a_reg_idx[i], here + 2);
         }
-        let mut pik_flags: i32 = if use_seek_result { OPFLAG_USESEEKRESULT } else { 0 };
+        #[cfg(feature = "x-deferred-unique")]
+        let defer_idx = p.x_defer_unique_active && !(p.idx(ix).is_primary_key() && !has_rowid);
+        #[cfg(not(feature = "x-deferred-unique"))]
+        let defer_idx = false;
+        let mut pik_flags: i32 = if use_seek_result && !defer_idx { OPFLAG_USESEEKRESULT } else { 0 };
         if p.idx(ix).is_primary_key() && !has_rowid {
             pik_flags |= OPFLAG_NCHANGE;
             pik_flags |= update_flags & OPFLAG_SAVEPOSITION;
@@ -1742,7 +1761,11 @@ pub fn sqlite3_complete_insertion(
                 code_without_rowid_preupdate(p, tab, i_idx_cur + i as i32, a_reg_idx[i]);
             }
         }
-        let n = if p.idx(ix).uniq_not_null { p.idx(ix).n_key_col } else { p.idx(ix).n_column } as i32;
+        let n = if p.idx(ix).uniq_not_null && !defer_idx {
+            p.idx(ix).n_key_col
+        } else {
+            p.idx(ix).n_column
+        } as i32;
         p.v.add_op4_int(OP_IdxInsert, i_idx_cur + i as i32, a_reg_idx[i], a_reg_idx[i] + 1, n);
         p.v.change_p5(pik_flags as u16);
         i += 1;
@@ -1775,7 +1798,7 @@ pub fn sqlite3_complete_insertion(
 /// being written to. The cursor number is iCur, and register regData contains the new record
 /// for the PK index. Adds code to invoke the pre-update hook, if one is registered.
 fn code_without_rowid_preupdate(p: &mut Parse, tab: TableId, i_cur: i32, reg_data: i32) {
-    if !sqliters_types::preupdate_hook_enabled() {
+    if !crate::schema::preupdate_emit_enabled(p) {
         return;
     }
     let r = sqlite3_get_temp_reg(p);
@@ -2119,7 +2142,7 @@ fn xfer_optimization(p: &mut Parse, dest: TableId, select: SelectId, mut on_erro
             OPFLAG_NCHANGE | OPFLAG_LASTROWID | OPFLAG_APPEND | OPFLAG_PREFORMAT
         };
         let mut ins_flags = ins_flags;
-        if sqliters_types::preupdate_hook_enabled() && !vacuum {
+        if crate::schema::preupdate_emit_enabled(p) && !vacuum {
             p.v.add_op3(OP_RowData, i_src, reg_data, 1);
             ins_flags &= !OPFLAG_PREFORMAT;
         } else {

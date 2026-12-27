@@ -448,6 +448,27 @@ pub fn end_table_code(
             None => Value::Null,
         }
     };
+    #[cfg(feature = "x-default-strict")]
+    let z_stmt = if select.is_null()
+        && p.tab(tab).is_ordinary()
+        && (p.tab(tab).tab_flags & TF_Strict) != 0
+        && (tab_opts & TF_Strict) == 0
+    {
+        let suffix = if tab_opts != 0 { ", STRICT" } else { " STRICT" };
+        match z_stmt {
+            Value::Text(mut s) => {
+                s.push_str(suffix);
+                Value::Text(s)
+            }
+            Value::RawText(mut b) => {
+                b.extend_from_slice(suffix.as_bytes());
+                Value::RawText(b)
+            }
+            other => other,
+        }
+    } else {
+        z_stmt
+    };
 
     // A slot for the record has already been allocated in the schema table. We just need to
     // update that slot with all the information we've collected.

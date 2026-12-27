@@ -108,6 +108,21 @@ pub trait VdbeHost {
     fn x_flags(&self) -> u32 {
         0
     }
+    /// Phase 8 opt-in `x-resource-governor` limits: `(max_vm_steps, max_elapsed, max_result_rows, max_memory_bytes)`.
+    #[cfg(feature = "x-resource-governor")]
+    fn query_limits(&self) -> (Option<u64>, Option<std::time::Duration>, Option<u64>, Option<usize>) {
+        (None, None, None, None)
+    }
+    /// Phase 8 opt-in `x-reader-timeout`: returns `true` if the connection's open read snapshot
+    /// has exceeded its configured reader timeout.
+    #[cfg(feature = "x-reader-timeout")]
+    fn is_reader_timed_out(&self) -> bool {
+        false
+    }
+    /// Phase 8 opt-in `x-reader-timeout`: called after `Vdbe::halt` closes statement cursors on a
+    /// reader timeout error so the host can immediately end read transactions and release WAL marks.
+    #[cfg(feature = "x-reader-timeout")]
+    fn release_timed_out_readers(&mut self) {}
     /// `ENC(db)` used by OP_String8's conversion before its length check.
     fn text_encoding(&self) -> sqliters_types::TextEncoding { sqliters_types::TextEncoding::Utf8 }
     /// `db->aDb[iDb].pBt`
@@ -1288,6 +1303,15 @@ pub struct Vdbe {
     /// Last immediate foreign-key violation description (`x-detailed-fk-errors`).
     #[cfg(feature = "x-detailed-fk-errors")]
     pub last_fk_detail: Option<String>,
+    /// Per-execution counters for `x-resource-governor` (K10-2).
+    #[cfg(feature = "x-resource-governor")]
+    gov_steps: u64,
+    #[cfg(feature = "x-resource-governor")]
+    gov_rows: u64,
+    #[cfg(feature = "x-resource-governor")]
+    gov_started: Option<std::time::Instant>,
+    #[cfg(feature = "x-resource-governor")]
+    gov_mem_baseline: usize,
     /// Opcode trace: the statement text (printed again at the `OP_Init` of a sub-program)
     tr_sql: String,
     /// Opcode trace: print every register as `U` (unused: C prints the last instruction of a
@@ -3450,6 +3474,13 @@ impl Vdbe {
         {
             self.last_fk_detail = None;
         }
+        #[cfg(feature = "x-resource-governor")]
+        {
+            self.gov_steps = 0;
+            self.gov_rows = 0;
+            self.gov_started = None;
+            self.gov_mem_baseline = 0;
+        }
         self.tr_sql.clear();
         self.tr_undef = false;
         self.not_halted = false;
@@ -3518,6 +3549,14 @@ impl Vdbe {
             n_fk_constraint: 0,
             #[cfg(feature = "x-detailed-fk-errors")]
             last_fk_detail: None,
+            #[cfg(feature = "x-resource-governor")]
+            gov_steps: 0,
+            #[cfg(feature = "x-resource-governor")]
+            gov_rows: 0,
+            #[cfg(feature = "x-resource-governor")]
+            gov_started: None,
+            #[cfg(feature = "x-resource-governor")]
+            gov_mem_baseline: 0,
             tr_sql: String::new(),
             tr_undef: false,
             not_halted: false,
@@ -4101,6 +4140,13 @@ impl Vdbe {
         {
             self.last_fk_detail = None;
         }
+        #[cfg(feature = "x-resource-governor")]
+        {
+            self.gov_steps = 0;
+            self.gov_rows = 0;
+            self.gov_started = None;
+            self.gov_mem_baseline = 0;
+        }
         self.tr_pc = usize::MAX;
         self.err_pc = usize::MAX;
         self.not_halted = false;
@@ -4300,6 +4346,10 @@ impl Vdbe {
                 }
             }
             self.halt(host);
+            #[cfg(feature = "x-reader-timeout")]
+            if matches!(&r, Err(e) if e.code == ErrorCode::Interrupt && e.message == "reader transaction timed out") {
+                host.release_timed_out_readers();
+            }
         }
         if r.is_err() && self.reset_schema_on_fault > 0 {
             // abort_due_to_error: "if( resetSchemaOnFault>0 ){ sqlite3ResetOneSchema(...) }"
@@ -4347,6 +4397,22 @@ impl Vdbe {
         let mut i_compare: i32 = 0;
         let mut col_cache_ctr: u32 = 0;
         let limit_length = host.limit_length();
+        #[cfg(feature = "x-resource-governor")]
+        let (gov_max_steps, gov_max_elapsed, gov_max_rows, gov_max_mem) = host.query_limits();
+        #[cfg(feature = "x-resource-governor")]
+        if self.gov_started.is_none()
+            && (gov_max_elapsed.is_some() || gov_max_mem.is_some())
+        {
+            self.gov_started = Some(std::time::Instant::now());
+            self.gov_mem_baseline = sqliters_types::membudget::memory_used().max(0) as usize;
+        }
+        #[cfg(feature = "x-reader-timeout")]
+        if host.is_reader_timed_out() {
+            return Err(SqliteError::new(
+                ErrorCode::Interrupt,
+                "reader transaction timed out",
+            ));
+        }
         // vdbe.c:925 (trunk 4d0c238): u8 encoding = p->enc;
         let stmt_enc = self.enc;
         #[cfg(feature = "stmt-scanstatus")]
@@ -4466,6 +4532,48 @@ impl Vdbe {
             self.n_vm_step += 1;
             self.call_steps += 1;
             self.err_pc = pc;
+            #[cfg(feature = "x-resource-governor")]
+            {
+                self.gov_steps = self.gov_steps.saturating_add(1);
+                if let Some(max_steps) = gov_max_steps
+                    && self.gov_steps > max_steps
+                {
+                    return Err(SqliteError::new(
+                        ErrorCode::Interrupt,
+                        "query exceeded max_vm_steps limit",
+                    ));
+                }
+                if (self.gov_steps & 63) == 0 {
+                    if let Some(max_elapsed) = gov_max_elapsed
+                        && let Some(started) = self.gov_started
+                        && started.elapsed() >= max_elapsed
+                    {
+                        return Err(SqliteError::new(
+                            ErrorCode::Interrupt,
+                            "query timed out (max_elapsed exceeded)",
+                        ));
+                    }
+                    if let Some(max_mem) = gov_max_mem {
+                        let global_delta = (sqliters_types::membudget::memory_used().max(0)
+                            as usize)
+                            .saturating_sub(self.gov_mem_baseline);
+                        let reg_bytes: usize = self.a_mem.iter().map(|m| m.z.len()).sum();
+                        if global_delta.max(reg_bytes) > max_mem {
+                            return Err(SqliteError::new(
+                                ErrorCode::NoMem,
+                                "query exceeded max_memory_bytes limit",
+                            ));
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "x-reader-timeout")]
+            if (self.call_steps & 63) == 0 && host.is_reader_timed_out() {
+                return Err(SqliteError::new(
+                    ErrorCode::Interrupt,
+                    "reader transaction timed out",
+                ));
+            }
             // vdbe.c:1009-1015, 9672-9676, 9761-9765 (`SQLITE_ENABLE_STMT_SCANSTATUS`):
             // count per-instruction executions and elapsed time via RAII drop guard.
             #[cfg(feature = "stmt-scanstatus")]
@@ -4833,6 +4941,18 @@ impl Vdbe {
                 OP_ResultRow => {
                     if sqliters_types::membudget::take_malloc_failed() {
                         return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
+                    }
+                    #[cfg(feature = "x-resource-governor")]
+                    {
+                        self.gov_rows = self.gov_rows.saturating_add(1);
+                        if let Some(max_rows) = gov_max_rows
+                            && self.gov_rows > max_rows
+                        {
+                            return Err(SqliteError::new(
+                                ErrorCode::Interrupt,
+                                "query exceeded max_result_rows limit",
+                            ));
+                        }
                     }
                     self.cache_ctr = (self.cache_ctr.wrapping_add(2)) | 1;
                     self.result_row = (op.p1 as usize, op.p2 as usize);

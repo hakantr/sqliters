@@ -1686,6 +1686,16 @@ pub struct Db<'a> {
     pub x_preupdate_callback: bool,
     /// Phase 8 opt-in `x-*` runtime control bitmask (`sqliters_types::xflags`).
     pub x_flags: u32,
+    /// Phase 8 opt-in `x-resource-governor` PRAGMA readback values (`0` = unlimited).
+    #[cfg(feature = "x-resource-governor")]
+    pub x_max_vm_steps: u64,
+    #[cfg(feature = "x-resource-governor")]
+    pub x_query_timeout_ms: u64,
+    #[cfg(feature = "x-resource-governor")]
+    pub x_max_result_rows: u64,
+    /// Phase 8 opt-in `x-reader-timeout` PRAGMA readback value in ms (`0` = disabled).
+    #[cfg(feature = "x-reader-timeout")]
+    pub x_reader_timeout_ms: u64,
     /// The core side
     pub host: &'a dyn Host,
 }
@@ -1747,6 +1757,14 @@ impl<'a> Db<'a> {
             n_analysis_limit: 0,
             x_preupdate_callback: false,
             x_flags: 0,
+            #[cfg(feature = "x-resource-governor")]
+            x_max_vm_steps: 0,
+            #[cfg(feature = "x-resource-governor")]
+            x_query_timeout_ms: 0,
+            #[cfg(feature = "x-resource-governor")]
+            x_max_result_rows: 0,
+            #[cfg(feature = "x-reader-timeout")]
+            x_reader_timeout_ms: 0,
             host,
         }
     }
@@ -1832,6 +1850,12 @@ pub struct Parse<'a> {
     pub i_self_tab: i32,
     /// Number of nested SELECT statements and/or VIEWs
     pub n_nest_sel: i32,
+    /// Active during multi-row `UPDATE` when `x-deferred-unique` defers secondary `UNIQUE` checks.
+    #[cfg(feature = "x-deferred-unique")]
+    pub x_defer_unique_active: bool,
+    /// Secondary `UNIQUE` indexes whose checks were deferred to statement end (`(idx, on_error)`).
+    #[cfg(feature = "x-deferred-unique")]
+    pub x_deferred_unique_idxs: Vec<(IndexId, i32)>,
     /// Constant expressions
     pub p_const_expr: ExprListId,
     /// Start a write transaction on these databases
@@ -2156,6 +2180,10 @@ impl<'a> Parse<'a> {
             n_mem: 0,
             i_self_tab: 0,
             n_nest_sel: 0,
+            #[cfg(feature = "x-deferred-unique")]
+            x_defer_unique_active: false,
+            #[cfg(feature = "x-deferred-unique")]
+            x_deferred_unique_idxs: Vec::new(),
             p_const_expr: ExprListId::NULL,
             write_mask: 0,
             cookie_mask: 0,
