@@ -239,6 +239,17 @@ fn handle_x_pragma(p: &mut Parse, i_db: i32, name: &str, right: Option<&str>) ->
         return true;
     }
 
+    #[cfg(feature = "x-strict-generated-no-subtype")]
+    if name.eq_ignore_ascii_case("x_strict_generated_no_subtype") {
+        handle_x_bool_flag(
+            p,
+            "x_strict_generated_no_subtype",
+            sqliters_types::xflags::XFLAG_STRICT_GEN_NO_SUBTYPE,
+            right,
+        );
+        return true;
+    }
+
     #[cfg(feature = "x-integrity-check-fk")]
     if name.eq_ignore_ascii_case("x_full_integrity_check") {
         sqlite3_read_schema(p);

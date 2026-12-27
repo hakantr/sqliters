@@ -24,6 +24,8 @@ pub use funcs::{
     eval_jsonb_value_into, is_json_function_name, json_function_flags, json_subtype_flags,
     CompiledJsonArrowPath,
 };
+#[cfg(feature = "x-json-strict-keys")]
+pub use funcs::json_dedup_value;
 
 /// `JSON_SUBTYPE`: Ascii for "J". The "subtype" set for text JSON values passed through using
 /// `sqlite3_result_subtype()` and `sqlite3_value_subtype()` (`json.c:344`).
@@ -3315,6 +3317,242 @@ impl Drop for JsonCacheScope {
 /// The cache of the JSON call in progress, if a statement installed one.
 pub(crate) fn current_cache() -> Option<JsonCacheHandle> {
     CURRENT_CACHE.with(|c| c.borrow().clone())
+}
+
+#[cfg(feature = "x-json-strict-keys")]
+thread_local! {
+    static STRICT_JSON_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII scope controlling opt-in duplicate JSON object key rejection (`x-json-strict-keys`).
+#[cfg(feature = "x-json-strict-keys")]
+pub struct JsonStrictKeysScope {
+    prev: bool,
+}
+
+#[cfg(feature = "x-json-strict-keys")]
+impl JsonStrictKeysScope {
+    pub fn enter(strict: bool) -> Self {
+        let prev = STRICT_JSON_KEYS.with(|c| c.replace(strict));
+        JsonStrictKeysScope { prev }
+    }
+}
+
+#[cfg(feature = "x-json-strict-keys")]
+impl Drop for JsonStrictKeysScope {
+    fn drop(&mut self) {
+        STRICT_JSON_KEYS.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(feature = "x-json-strict-keys")]
+pub(crate) fn strict_keys_active() -> bool {
+    STRICT_JSON_KEYS.with(std::cell::Cell::get)
+}
+
+/// Decode a JSONB text node at offset `i` into its unescaped UTF-8 key bytes.
+#[cfg(feature = "x-json-strict-keys")]
+pub(crate) fn decode_jsonb_key(p: &JsonParse<'_>, i: u32) -> Option<Vec<u8>> {
+    let (n, sz) = p.payload_size(i);
+    if n == 0 {
+        return None;
+    }
+    match p.at(i) & 0x0f {
+        JSONB_TEXT | JSONB_TEXTRAW => Some(p.slice(i + n, sz).to_vec()),
+        JSONB_TEXT5 | JSONB_TEXTJ => {
+            let z = p.slice(i + n, sz);
+            let mut z_out: Vec<u8> = Vec::with_capacity(sz as usize);
+            let mut i_in = 0u32;
+            while i_in < sz {
+                let c = z[i_in as usize];
+                if c == b'\\' {
+                    let (v, sz_escape) = unescape_one_char(&z[i_in as usize..], sz - i_in);
+                    let z1 = zget(z, i_in as usize + 1);
+                    if v == 0 && i_in + sz_escape == sz && (z1 == b'\n' || z1 == b'\r' || z1 == 0xe2) {
+                        // JSON5 trailing line continuation contributes nothing
+                    } else if v <= 0x7f {
+                        z_out.push(v as u8);
+                    } else if v <= 0x7ff {
+                        z_out.push((0xc0 | (v >> 6)) as u8);
+                        z_out.push((0x80 | (v & 0x3f)) as u8);
+                    } else if v < 0x10000 {
+                        z_out.push((0xe0 | (v >> 12)) as u8);
+                        z_out.push((0x80 | ((v >> 6) & 0x3f)) as u8);
+                        z_out.push((0x80 | (v & 0x3f)) as u8);
+                    } else if v != JSON_INVALID_CHAR {
+                        z_out.push((0xf0 | (v >> 18)) as u8);
+                        z_out.push((0x80 | ((v >> 12) & 0x3f)) as u8);
+                        z_out.push((0x80 | ((v >> 6) & 0x3f)) as u8);
+                        z_out.push((0x80 | (v & 0x3f)) as u8);
+                    }
+                    i_in += sz_escape.saturating_sub(1);
+                } else {
+                    z_out.push(c);
+                }
+                i_in += 1;
+            }
+            Some(z_out)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if any JSON object inside the JSONB tree rooted at `i` contains duplicate keys.
+#[cfg(feature = "x-json-strict-keys")]
+pub(crate) fn jsonb_has_duplicate_object_keys(p: &JsonParse<'_>) -> bool {
+    fn walk(p: &JsonParse<'_>, i: u32, depth: u32) -> bool {
+        if depth > JSON_MAX_DEPTH {
+            return false;
+        }
+        let (n, sz) = p.payload_size(i);
+        if n == 0 {
+            return false;
+        }
+        match p.at(i) & 0x0f {
+            JSONB_ARRAY => {
+                let mut j = i + n;
+                let i_end = j + sz;
+                while j < i_end {
+                    let (cn, csz) = p.payload_size(j);
+                    if cn == 0 {
+                        return false;
+                    }
+                    if walk(p, j, depth + 1) {
+                        return true;
+                    }
+                    j += cn + csz;
+                }
+                false
+            }
+            JSONB_OBJECT => {
+                let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+                let mut j = i + n;
+                let i_end = j + sz;
+                while j < i_end {
+                    let (kn, ksz) = p.payload_size(j);
+                    if kn == 0 {
+                        return false;
+                    }
+                    if let Some(key) = decode_jsonb_key(p, j)
+                        && !seen.insert(key)
+                    {
+                        return true;
+                    }
+                    j += kn + ksz;
+                    if j >= i_end {
+                        break;
+                    }
+                    let (vn, vsz) = p.payload_size(j);
+                    if vn == 0 {
+                        return false;
+                    }
+                    if walk(p, j, depth + 1) {
+                        return true;
+                    }
+                    j += vn + vsz;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+    walk(p, 0, 0)
+}
+
+/// Translate JSONB at offset `i` into canonical minified JSON text, deduplicating object keys
+/// recursively using last-value-wins semantics (preserving first-seen key position).
+#[cfg(feature = "x-json-strict-keys")]
+pub(crate) fn translate_blob_to_text_dedup(p: &mut JsonParse<'_>, i: u32, out: &mut JsonString) -> u32 {
+    let (n, sz) = p.payload_size(i);
+    if n == 0 {
+        out.e_err |= JSTRING_MALFORMED;
+        return p.n_blob + 1;
+    }
+    match p.at(i) & 0x0f {
+        JSONB_ARRAY => {
+            out.append_char(b'[');
+            let mut j = i + n;
+            let i_end = j + sz;
+            p.i_depth = p.i_depth.wrapping_add(1);
+            if u32::from(p.i_depth) > JSON_MAX_DEPTH {
+                out.too_deep();
+            }
+            let mut first = true;
+            while j < i_end && out.e_err == 0 {
+                if !first {
+                    out.append_char(b',');
+                }
+                first = false;
+                j = translate_blob_to_text_dedup(p, j, out);
+            }
+            p.i_depth = p.i_depth.wrapping_sub(1);
+            if j > i_end {
+                out.e_err |= JSTRING_MALFORMED;
+            }
+            out.append_char(b']');
+            i + n + sz
+        }
+        JSONB_OBJECT => {
+            out.append_char(b'{');
+            let mut j = i + n;
+            let i_end = j + sz;
+            p.i_depth = p.i_depth.wrapping_add(1);
+            if u32::from(p.i_depth) > JSON_MAX_DEPTH {
+                out.too_deep();
+            }
+            let mut entries: Vec<(u32, u32)> = Vec::new();
+            let mut index_by_key: std::collections::HashMap<Vec<u8>, usize> =
+                std::collections::HashMap::new();
+            while j < i_end && out.e_err == 0 {
+                let k_off = j;
+                let (kn, ksz) = p.payload_size(k_off);
+                if kn == 0 {
+                    out.e_err |= JSTRING_MALFORMED;
+                    break;
+                }
+                let Some(key_bytes) = decode_jsonb_key(p, k_off) else {
+                    out.e_err |= JSTRING_MALFORMED;
+                    break;
+                };
+                let v_off = k_off + kn + ksz;
+                if v_off >= i_end {
+                    out.e_err |= JSTRING_MALFORMED;
+                    break;
+                }
+                let (vn, vsz) = p.payload_size(v_off);
+                if vn == 0 {
+                    out.e_err |= JSTRING_MALFORMED;
+                    break;
+                }
+                if let Some(&slot) = index_by_key.get(&key_bytes) {
+                    entries[slot] = (k_off, v_off);
+                } else {
+                    let slot = entries.len();
+                    index_by_key.insert(key_bytes, slot);
+                    entries.push((k_off, v_off));
+                }
+                j = v_off + vn + vsz;
+            }
+            if j > i_end {
+                out.e_err |= JSTRING_MALFORMED;
+            }
+            for (idx, (k_off, v_off)) in entries.into_iter().enumerate() {
+                if out.e_err != 0 {
+                    break;
+                }
+                if idx > 0 {
+                    out.append_char(b',');
+                }
+                let _ = translate_blob_to_text(p, k_off, out);
+                out.append_char(b':');
+                let _ = translate_blob_to_text_dedup(p, v_off, out);
+            }
+            p.i_depth = p.i_depth.wrapping_sub(1);
+            out.append_char(b'}');
+            i + n + sz
+        }
+        _ => translate_blob_to_text(p, i, out),
+    }
 }
 
 /// What the SQL functions need of `sqlite3_context`: `sqlite3_user_data()` flags and the

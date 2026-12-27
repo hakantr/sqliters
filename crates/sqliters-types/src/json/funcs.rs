@@ -63,6 +63,15 @@ pub fn parse_func_arg<'a>(cx: &mut JsonCtx<'_>, arg: &'a RuntimeValue, flgs: u32
         }
     }
     if let Some(fc) = from_cache {
+        #[cfg(feature = "x-json-strict-keys")]
+        if strict_keys_active() && jsonb_has_duplicate_object_keys(&fc) {
+            if (flgs & JSON_KEEPERROR) != 0 {
+                let mut err_p = JsonParse::new();
+                err_p.n_err = 1;
+                return Ok(Some(err_p));
+            }
+            return Err(err("malformed JSON"));
+        }
         if (flgs & JSON_EDITABLE) == 0 {
             return Ok(Some(fc));
         }
@@ -77,6 +86,14 @@ pub fn parse_func_arg<'a>(cx: &mut JsonCtx<'_>, arg: &'a RuntimeValue, flgs: u32
     let mut p = JsonParse::new();
     if let Value::Blob(b) = &arg.value {
         if json_arg_is_jsonb(b, &mut p) {
+            #[cfg(feature = "x-json-strict-keys")]
+            if strict_keys_active() && jsonb_has_duplicate_object_keys(&p) {
+                if (flgs & JSON_KEEPERROR) != 0 {
+                    p.n_err = 1;
+                    return Ok(Some(p));
+                }
+                return Err(err("malformed JSON"));
+            }
             if (flgs & JSON_EDITABLE) != 0 && !p.blob_make_editable(0) {
                 return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
             }
@@ -112,6 +129,10 @@ pub fn parse_func_arg<'a>(cx: &mut JsonCtx<'_>, arg: &'a RuntimeValue, flgs: u32
             return Ok(Some(p));
         }
         return Err(err(m));
+    }
+    #[cfg(feature = "x-json-strict-keys")]
+    if strict_keys_active() && jsonb_has_duplicate_object_keys(&p) {
+        return malformed(&mut p);
     }
     // The text is not an RCStr here: copy it for the cache.
     if cx.cache.is_some() {
@@ -160,6 +181,10 @@ fn function_arg_to_blob<'a>(arg: &'a RuntimeValue) -> Result<JsonParse<'a>> {
             if !json_arg_is_jsonb(b, &mut p) {
                 return Err(err("JSON cannot hold BLOB values"));
             }
+            #[cfg(feature = "x-json-strict-keys")]
+            if strict_keys_active() && jsonb_has_duplicate_object_keys(&p) {
+                return Err(err("malformed JSON"));
+            }
         }
         Value::Text(_) | Value::RawText(_) => {
             let z = value_text(arg).unwrap_or(Cow::Borrowed(&[]));
@@ -170,6 +195,10 @@ fn function_arg_to_blob<'a>(arg: &'a RuntimeValue) -> Result<JsonParse<'a>> {
                     Cow::Owned(v) => Bytes::Owned(v),
                 });
                 if p.convert_text_to_blob().is_err() {
+                    return Err(err("malformed JSON"));
+                }
+                #[cfg(feature = "x-json-strict-keys")]
+                if strict_keys_active() && jsonb_has_duplicate_object_keys(&p) {
                     return Err(err("malformed JSON"));
                 }
             } else {
@@ -772,6 +801,10 @@ fn json_object_func(cx: &mut JsonCtx<'_>, args: &[RuntimeValue]) -> Result<Runti
     }
     let mut jx = JsonString::new();
     jx.append_char(b'{');
+    #[cfg(feature = "x-json-strict-keys")]
+    let check_dup = strict_keys_active();
+    #[cfg(feature = "x-json-strict-keys")]
+    let mut seen_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut i = 0;
     while i < args.len() {
         if !matches!(args[i].value, Value::Text(_)) {
@@ -779,6 +812,10 @@ fn json_object_func(cx: &mut JsonCtx<'_>, args: &[RuntimeValue]) -> Result<Runti
         }
         jx.append_separator();
         let z = value_text(&args[i]).unwrap_or(Cow::Borrowed(&[]));
+        #[cfg(feature = "x-json-strict-keys")]
+        if check_dup && !seen_keys.insert(z.as_ref().to_vec()) {
+            return Err(err("malformed JSON"));
+        }
         jx.append_string(&z);
         jx.append_char(b':');
         jx.append_sql_value(&args[i + 1]);
@@ -921,6 +958,10 @@ fn json_valid_func(cx: &mut JsonCtx<'_>, args: &[RuntimeValue]) -> Result<Runtim
                 } else if flags & 0x08 != 0 {
                     // Strict checking.
                     res = u8::from(0 == py.validity_check(0, py.n_blob, 1));
+                }
+                #[cfg(feature = "x-json-strict-keys")]
+                if res == 1 && strict_keys_active() && jsonb_has_duplicate_object_keys(&py) {
+                    res = 0;
                 }
                 fall_into_text = false;
             }
@@ -1355,6 +1396,23 @@ impl CompiledJsonArrowPath {
         };
         self.eval_value(&v, as_sql)
     }
+}
+
+/// `json_dedup(X)` (`x-json-strict-keys`, U-B07): accepts JSON/JSONB with duplicate object keys
+/// and returns canonical minified JSON text where duplicate keys at each object level are
+/// collapsed using last-value-wins semantics.
+#[cfg(feature = "x-json-strict-keys")]
+pub fn json_dedup_value(arg: &RuntimeValue) -> Result<RuntimeValue> {
+    let _allow_dup = JsonStrictKeysScope::enter(false);
+    let mut cx = JsonCtx::new(0, None);
+    let Some(mut p) = parse_func_arg(&mut cx, arg, JSON_NOCACHE)? else {
+        return Ok(RuntimeValue::null());
+    };
+    let mut out = JsonString::new();
+    p.delta = 0;
+    translate_blob_to_text_dedup(&mut p, 0, &mut out);
+    let r = cx.return_string(&mut out, None)?;
+    Ok(json_subtype(r))
 }
 
 /// `jsonb(X)` into `out`; false when the result is NULL.

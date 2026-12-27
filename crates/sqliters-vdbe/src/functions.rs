@@ -74,6 +74,9 @@ pub struct VmRuntimeContext {
     pub length_limit: Option<i32>,
     /// Connection's SQLITE_LIMIT_LIKE_PATTERN_LENGTH override, if one has been set.
     pub like_pattern_limit: Option<i32>,
+    /// Opt-in Unicode case-insensitive `LIKE` (`PRAGMA x_unicode_like = ON`).
+    #[cfg(feature = "x-unicode")]
+    pub unicode_like: bool,
 }
 
 impl VmRuntimeContext {
@@ -986,6 +989,21 @@ fn eval_scalar_function_plain(
                 None
             };
             note_like_compare();
+            #[cfg(feature = "x-unicode")]
+            let matched = if ctx.unicode_like {
+                crate::unicode::like_compare_unicode(
+                    &value_bytes_c(&args[0]),
+                    &value_bytes_c(&args[1]),
+                    esc.map_or(0, u32::from),
+                )
+            } else {
+                crate::func_c::like_compare(
+                    &value_bytes_c(&args[0]),
+                    &value_bytes_c(&args[1]),
+                    esc.map_or(0, u32::from),
+                )
+            };
+            #[cfg(not(feature = "x-unicode"))]
             let matched = crate::func_c::like_compare(
                 &value_bytes_c(&args[0]),
                 &value_bytes_c(&args[1]),

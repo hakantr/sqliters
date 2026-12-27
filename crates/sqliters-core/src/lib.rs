@@ -5740,6 +5740,13 @@ impl Connection {
         register_builtin_extension_functions(&mut functions, fts5_aux, fts3_tokenizers);
         functions.mark_builtin_init_complete();
 
+        #[allow(unused_mut)]
+        let mut runtime = VmRuntimeContext::default();
+        #[cfg(feature = "x-unicode")]
+        {
+            runtime.unicode_like =
+                (x_flags & sqliters_types::xflags::XFLAG_UNICODE_LIKE) != 0;
+        }
         let inner = ConnectionInner {
             db_set,
             connection_encoding,
@@ -5752,7 +5759,7 @@ impl Connection {
             running_stmt_hid: None,
             activity: ActivityTracker::new(),
             savepoints: Vec::new(),
-            runtime: VmRuntimeContext::default(),
+            runtime,
             active_interrupt_flag: Arc::clone(&interrupt_flag),
             functions,
             collations: CollationRegistry::default(),
@@ -5865,6 +5872,65 @@ impl Connection {
         });
 
         let conn = Self { shared };
+        #[cfg(feature = "x-json-strict-keys")]
+        {
+            let _ = conn.create_scalar_function(
+                "json_dedup",
+                1,
+                FunctionFlags::INNOCUOUS
+                    | FunctionFlags::DETERMINISTIC
+                    | FunctionFlags::RESULT_SUBTYPE,
+                |args| sqliters_types::json::json_dedup_value(&args[0]),
+            );
+        }
+        #[cfg(feature = "x-unicode")]
+        {
+            let _ = conn.create_collation(
+                "UNICODE_NOCASE",
+                |a: &str, b: &str| {
+                    sqliters_vdbe::unicode::unicode_nocase_cmp(a.as_bytes(), b.as_bytes())
+                },
+            );
+            let _ = conn.create_scalar_function(
+                "unicode_upper",
+                1,
+                FunctionFlags::INNOCUOUS | FunctionFlags::DETERMINISTIC,
+                |args| {
+                    Ok(match &args[0].value {
+                        Value::Null => RuntimeValue::null(),
+                        v => RuntimeValue::plain(Value::Text(
+                            sqliters_vdbe::unicode::unicode_upper(&v.to_text_lossy()),
+                        )),
+                    })
+                },
+            );
+            let _ = conn.create_scalar_function(
+                "unicode_lower",
+                1,
+                FunctionFlags::INNOCUOUS | FunctionFlags::DETERMINISTIC,
+                |args| {
+                    Ok(match &args[0].value {
+                        Value::Null => RuntimeValue::null(),
+                        v => RuntimeValue::plain(Value::Text(
+                            sqliters_vdbe::unicode::unicode_lower(&v.to_text_lossy()),
+                        )),
+                    })
+                },
+            );
+            let _ = conn.create_scalar_function(
+                "unicode_fold",
+                1,
+                FunctionFlags::INNOCUOUS | FunctionFlags::DETERMINISTIC,
+                |args| {
+                    Ok(match &args[0].value {
+                        Value::Null => RuntimeValue::null(),
+                        v => RuntimeValue::plain(Value::Text(
+                            sqliters_vdbe::unicode::unicode_fold(&v.to_text_lossy()),
+                        )),
+                    })
+                },
+            );
+        }
         #[cfg(feature = "ext-cksumvfs")]
         if open_options.effective_page_checksum() {
             let _ = conn.create_scalar_function(
@@ -10505,6 +10571,11 @@ fn apply_codegen_pragma_effects(inner: &mut ConnectionInner) -> Result<()> {
                     inner.x_flags |= mask;
                 } else {
                     inner.x_flags &= !mask;
+                }
+                #[cfg(feature = "x-unicode")]
+                {
+                    inner.runtime.unicode_like =
+                        (inner.x_flags & sqliters_types::xflags::XFLAG_UNICODE_LIKE) != 0;
                 }
                 if inner.x_flags != before {
                     inner.db_set.c_expire_all();

@@ -13,6 +13,8 @@ pub mod printf;
 #[doc(hidden)]
 pub mod progdump;
 pub mod storage_api;
+#[cfg(feature = "x-unicode")]
+pub mod unicode;
 pub mod vdbe;
 pub mod vdbeaux;
 pub mod vdbeaux_rt;

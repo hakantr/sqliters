@@ -976,6 +976,7 @@ pub(crate) fn eval_like_registers(
     argv: &[Mem],
     limit: usize,
     enc: TextEncoding,
+    #[cfg(feature = "x-unicode")] unicode_like: bool,
 ) -> Option<Result<Option<i64>>> {
     if enc != TextEncoding::Utf8 || (argv.len() != 2 && argv.len() != 3) {
         return None;
@@ -1019,12 +1020,15 @@ pub(crate) fn eval_like_registers(
         return Some(Ok(None));
     }
     crate::functions::note_like_compare();
-    Some(Ok(Some(i64::from(like_pattern_compare(
-        cstr(&p_arg.z),
-        cstr(&t_arg.z),
-        escape,
-        true,
-    )))))
+    #[cfg(feature = "x-unicode")]
+    let matched = if unicode_like {
+        crate::unicode::like_compare_unicode(cstr(&p_arg.z), cstr(&t_arg.z), escape)
+    } else {
+        like_pattern_compare(cstr(&p_arg.z), cstr(&t_arg.z), escape, true)
+    };
+    #[cfg(not(feature = "x-unicode"))]
+    let matched = like_pattern_compare(cstr(&p_arg.z), cstr(&t_arg.z), escape, true);
+    Some(Ok(Some(i64::from(matched))))
 }
 
 /// `likeFunc` for the connection-local functions installed by the PRAGMA.
@@ -1058,7 +1062,15 @@ pub fn eval_registered_like(args: &[Value], ctx: &VmRuntimeContext, case_sensiti
     if matches!(&args[1], Value::Real(r) if r.is_nan()) { return Ok(Value::Null); }
     let Some(txt) = value_text(&args[1], ctx.text_encoding) else { return Ok(Value::Null); };
     crate::functions::note_like_compare();
-    Ok(Value::Integer(i64::from(like_pattern_compare(cstr(&pat), cstr(&txt), escape, !case_sensitive))))
+    #[cfg(feature = "x-unicode")]
+    let matched = if !case_sensitive && ctx.unicode_like {
+        crate::unicode::like_compare_unicode(cstr(&pat), cstr(&txt), escape)
+    } else {
+        like_pattern_compare(cstr(&pat), cstr(&txt), escape, !case_sensitive)
+    };
+    #[cfg(not(feature = "x-unicode"))]
+    let matched = like_pattern_compare(cstr(&pat), cstr(&txt), escape, !case_sensitive);
+    Ok(Value::Integer(i64::from(matched)))
 }
 
 /// Evaluates the functions ported here; `None` when `upper` is not one of them.

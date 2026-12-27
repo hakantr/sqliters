@@ -711,6 +711,17 @@ macro_rules! host_common {
         ) -> Result<RuntimeValue> {
             // json.c: jsonCacheInsert()/jsonCacheSearch() keep the parse cache in the
             // statement's auxdata under JSON_CACHE_ID.
+            #[cfg(feature = "x-json-strict-keys")]
+            let _json_strict_scope = if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
+                && sqliters_types::json::is_json_function_name(&func.name)
+            {
+                let strict = (self.host_inner().x_flags
+                    & sqliters_types::xflags::XFLAG_JSON_STRICT_KEYS)
+                    != 0;
+                Some(sqliters_types::json::JsonStrictKeysScope::enter(strict))
+            } else {
+                None
+            };
             let json_cache = if func.func_flags & sqliters_codegen::consts::SQLITE_FUNC_BUILTIN != 0
                 && sqliters_types::json::is_json_function_name(&func.name)
             {
@@ -1055,6 +1066,10 @@ impl VdbeHost for MachineHost<'_> {
             .runtime
             .like_pattern_limit
             .map_or(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH, |l| l.max(0) as usize)
+    }
+
+    fn x_flags(&self) -> u32 {
+        self.inner.x_flags
     }
 
     fn limit_length(&self) -> i32 {
@@ -1814,6 +1829,10 @@ impl VdbeHost for WriteHost<'_, '_> {
             .runtime
             .like_pattern_limit
             .map_or(sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH, |l| l.max(0) as usize)
+    }
+
+    fn x_flags(&self) -> u32 {
+        self.ctx.inner.x_flags
     }
 
     fn limit_length(&self) -> i32 {

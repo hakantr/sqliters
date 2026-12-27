@@ -104,6 +104,10 @@ pub trait VdbeHost {
     fn like_pattern_limit(&self) -> usize {
         sqliters_types::SQLITE_MAX_LIKE_PATTERN_LENGTH
     }
+    /// Phase 8 opt-in runtime feature flags (`sqliters_types::xflags`). Always 0 in default builds.
+    fn x_flags(&self) -> u32 {
+        0
+    }
     /// `ENC(db)` used by OP_String8's conversion before its length check.
     fn text_encoding(&self) -> sqliters_types::TextEncoding { sqliters_types::TextEncoding::Utf8 }
     /// `db->aDb[iDb].pBt`
@@ -8440,6 +8444,8 @@ impl Vdbe {
                             &self.a_mem[p2..p2 + argc],
                             host.like_pattern_limit(),
                             stmt_enc,
+                            #[cfg(feature = "x-unicode")]
+                            ((host.x_flags() & sqliters_types::xflags::XFLAG_UNICODE_LIKE) != 0),
                         )
                     {
                         let p3 = op.p3 as usize;
@@ -8452,6 +8458,16 @@ impl Vdbe {
                     } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
                         && argc == 1
                         && func.name.eq_ignore_ascii_case("jsonb")
+                        && {
+                            #[cfg(feature = "x-json-strict-keys")]
+                            {
+                                (host.x_flags() & sqliters_types::xflags::XFLAG_JSON_STRICT_KEYS) == 0
+                            }
+                            #[cfg(not(feature = "x-json-strict-keys"))]
+                            {
+                                true
+                            }
+                        }
                         && (self.a_mem[p2].flags & MEM_STR) != 0
                         && (self.a_mem[p2].flags & MEM_ZERO) == 0
                         && self.a_mem[p2].enc == 1
@@ -8475,6 +8491,16 @@ impl Vdbe {
                         continue;
                     } else if func.func_flags & SQLITE_FUNC_BUILTIN != 0
                         && argc == 2
+                        && {
+                            #[cfg(feature = "x-json-strict-keys")]
+                            {
+                                (host.x_flags() & sqliters_types::xflags::XFLAG_JSON_STRICT_KEYS) == 0
+                            }
+                            #[cfg(not(feature = "x-json-strict-keys"))]
+                            {
+                                true
+                            }
+                        }
                         && (func.name == "->>"
                             || func.name == "->"
                             || func.name.eq_ignore_ascii_case("json_extract")
