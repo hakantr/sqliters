@@ -26,6 +26,8 @@ pub(crate) mod exec_ctx;
 pub(crate) mod hook_call;
 pub(crate) mod driver;
 pub(crate) mod journal;
+#[cfg(feature = "x-rich-alter-table")]
+pub(crate) mod rich_alter;
 pub(crate) mod stmt_class;
 pub(crate) mod vtab_calls;
 pub(crate) mod vtab_sql;
@@ -6545,6 +6547,16 @@ impl Connection {
 
     /// Executes a single parameterized SQL statement and returns `self.changes()`.
     pub fn execute_params(&self, sql: &str, params: &[Value]) -> Result<u64> {
+        #[cfg(feature = "x-rich-alter-table")]
+        if params.is_empty()
+            && (self.shared.lock_inner().x_flags
+                & sqliters_types::xflags::XFLAG_RICH_ALTER_TABLE)
+                != 0
+            && let Some((cmd, _)) = crate::rich_alter::try_parse_first_rich_alter(sql)?
+        {
+            crate::rich_alter::execute_rich_alter(self, &cmd)?;
+            return Ok(self.changes());
+        }
         let mut session = self.shared.enter()?;
         session.inner().ensure_usable()?;
         let mut stmt =
@@ -6582,6 +6594,19 @@ impl Connection {
                     session.inner_mut().record_c_prepare_error(None);
                     break;
                 }
+            }
+            #[cfg(feature = "x-rich-alter-table")]
+            if (session.inner().x_flags & sqliters_types::xflags::XFLAG_RICH_ALTER_TABLE) != 0
+                && let Some((cmd, consumed)) = crate::rich_alter::try_parse_first_rich_alter(sql)?
+            {
+                drop(session);
+                crate::rich_alter::execute_rich_alter(self, &cmd)?;
+                session = self.shared.enter()?;
+                if consumed == 0 {
+                    break;
+                }
+                sql = &sql[consumed..];
+                continue;
             }
             // (decision trace only: a caller that gets an error from a batch prepares the
             // failing statement once more to classify it — the shell does —, and that second
@@ -6644,6 +6669,19 @@ impl Connection {
 
     /// Executes a query with optional positional parameters and returns all columns & rows.
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
+        #[cfg(feature = "x-rich-alter-table")]
+        if params.is_empty()
+            && (self.shared.lock_inner().x_flags
+                & sqliters_types::xflags::XFLAG_RICH_ALTER_TABLE)
+                != 0
+            && let Some((cmd, _)) = crate::rich_alter::try_parse_first_rich_alter(sql)?
+        {
+            crate::rich_alter::execute_rich_alter(self, &cmd)?;
+            return Ok(QueryResult {
+                column_names: Vec::new(),
+                rows: Vec::new(),
+            });
+        }
         let mut session = self.shared.enter()?;
         session.inner().ensure_usable()?;
         let mut stmt =
