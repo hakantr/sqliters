@@ -60,11 +60,13 @@ pub struct DateCtx<'a> {
     error: Option<String>,
     /// `sqlite3_result_error_toobig()`
     toobig: bool,
+    /// `sqlite3_result_error_nomem()`
+    nomem: bool,
 }
 
 impl<'a> DateCtx<'a> {
     pub fn new(rt: &'a VmRuntimeContext, func: &'a str, pure_location: Option<&'a str>) -> Self {
-        Self { rt, func, pure_location, error: None, toobig: false }
+        Self { rt, func, pure_location, error: None, toobig: false, nomem: false }
     }
 
     /// `sqlite3NotPureFunc(pCtx)`: false (with the error result set) when the function runs
@@ -89,6 +91,7 @@ impl<'a> DateCtx<'a> {
     fn finish(self, v: Value) -> Result<Value> {
         match self.error {
             Some(msg) => Err(SqliteError::new(ErrorCode::Error, msg)),
+            None if self.nomem => Err(SqliteError::new(ErrorCode::NoMem, "out of memory")),
             None if self.toobig => Err(SqliteError::new(ErrorCode::TooBig, "string or blob too big")),
             None => Ok(v),
         }
@@ -1407,8 +1410,12 @@ fn strftime_func(ctx: &mut DateCtx, argv: &[Value]) -> Value {
     // sqlite3_result_str(context, pRes, SQLITE_FINISH): accError TOOBIG is sqlite3_result_error_toobig()
     match p_res.finish() {
         Ok(b) => text(b),
-        Err(_) => {
-            ctx.toobig = true;
+        Err(e) => {
+            if e == crate::printf::ACC_NOMEM {
+                ctx.nomem = true;
+            } else {
+                ctx.toobig = true;
+            }
             Value::Null
         }
     }

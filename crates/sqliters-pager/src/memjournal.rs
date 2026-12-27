@@ -37,8 +37,8 @@ struct Mem {
     chunk_size: usize,
     /// `MemJournal.nSpill`.
     spill: i32,
-    /// `MemJournal.pFirst` list; every chunk is `chunk_size` bytes.
-    chunks: Vec<Vec<u8>>,
+    /// `MemJournal.pFirst` list; every chunk is `chunk_size` bytes on the `MemBudget`.
+    chunks: Vec<(Vec<u8>, sqliters_types::membudget::MemGuard)>,
     /// `MemJournal.endpoint.iOffset`.
     end: u64,
 }
@@ -129,7 +129,11 @@ impl Mem {
         }
         if offset > self.end {
             // C asserts `iOfst<=p->endpoint.iOffset`; a gap reads back as zeros here.
-            let gap = vec![0u8; (offset - self.end) as usize];
+            let (gap, _guard) = sqliters_types::membudget::alloc_zeroed(
+                (offset - self.end) as usize,
+                sqliters_types::membudget::Kind::Heap,
+            )
+            .map_err(|_| nomem())?;
             self.append(&gap)?;
         }
         if offset == 0 && !self.chunks.is_empty() {
@@ -140,7 +144,7 @@ impl Mem {
             let mut idx = 0usize;
             while done < buf.len() && idx < self.chunks.len() {
                 let n = (buf.len() - done).min(self.chunk_size);
-                self.chunks[idx][..n].copy_from_slice(&buf[done..done + n]);
+                self.chunks[idx].0[..n].copy_from_slice(&buf[done..done + n]);
                 done += n;
                 idx += 1;
             }
@@ -159,14 +163,16 @@ impl Mem {
             let chunk_off = (self.end % self.chunk_size as u64) as usize;
             let space = buf.len().min(self.chunk_size - chunk_off);
             if chunk_off == 0 {
-                // "New chunk is required to extend the file."
-                let mut chunk: Vec<u8> = Vec::new();
-                chunk.try_reserve_exact(self.chunk_size).map_err(|_| nomem())?;
-                chunk.resize(self.chunk_size, 0);
+                // "New chunk is required to extend the file." (`memjournal.c:278` `sqlite3Malloc`)
+                let (chunk, guard) = sqliters_types::membudget::alloc_zeroed(
+                    self.chunk_size,
+                    sqliters_types::membudget::Kind::Heap,
+                )
+                .map_err(|_| nomem())?;
                 self.chunks.try_reserve(1).map_err(|_| nomem())?;
-                self.chunks.push(chunk);
+                self.chunks.push((chunk, guard));
             }
-            let last = self.chunks.last_mut().expect("chunk exists");
+            let last = &mut self.chunks.last_mut().expect("chunk exists").0;
             last[chunk_off..chunk_off + space].copy_from_slice(&buf[..space]);
             buf = &buf[space..];
             self.end += space as u64;
@@ -201,7 +207,7 @@ impl Mem {
             let idx = (pos / self.chunk_size as u64) as usize;
             let in_chunk = (pos % self.chunk_size as u64) as usize;
             let n = (avail - done).min(self.chunk_size - in_chunk);
-            buf[done..done + n].copy_from_slice(&self.chunks[idx][in_chunk..in_chunk + n]);
+            buf[done..done + n].copy_from_slice(&self.chunks[idx].0[in_chunk..in_chunk + n]);
             done += n;
             pos += n as u64;
         }
@@ -223,7 +229,7 @@ impl MemJournal {
         // "sqlite3OsOpen(copy.pVfs, copy.zJournal, pReal, copy.flags, 0)"
         let real = vfs.open(self.name.as_deref(), self.flags)?;
         let mut off = 0u64;
-        for chunk in &mem.chunks {
+        for (chunk, _) in &mem.chunks {
             let mut n = chunk.len() as u64;
             if off + n > mem.end {
                 n = mem.end - off;

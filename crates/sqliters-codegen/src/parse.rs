@@ -53,6 +53,8 @@ pub struct YyParser {
     yystack: Vec<YyStackEntry>,
     /// Number of entries the stack may currently hold without growing (`yystackEnd+1-yystack`)
     stack_size: usize,
+    /// Budget share for parser stacks grown past `YYSTACKDEPTH` (`parse.y` `yyGrowStack`).
+    stack_guard: sqliters_types::membudget::MemGuard,
     /// CTEs built by `wqitem` rules, referred to by index (`yy67`)
     a_cte: Vec<Cte>,
 }
@@ -206,11 +208,16 @@ impl YyParser {
     pub fn new() -> YyParser {
         let mut yystack = Vec::with_capacity(YYSTACKDEPTH as usize);
         yystack.push(YyStackEntry::default());
-        YyParser { yystack, stack_size: YYSTACKDEPTH as usize, a_cte: Vec::new() }
+        YyParser {
+            yystack,
+            stack_size: YYSTACKDEPTH as usize,
+            stack_guard: sqliters_types::membudget::MemGuard::none(),
+            a_cte: Vec::new(),
+        }
     }
 
     /// `yyGrowStack(p)`: try to increase the size of the parser stack. Returns true on failure.
-    fn yy_grow_stack(&mut self, p: &Parse) -> bool {
+    fn yy_grow_stack(&mut self, p: &mut Parse) -> bool {
         let old_size = self.stack_size as i32;
         let n_limit = p.db.a_limit[SQLITE_LIMIT_PARSER_DEPTH as usize];
         let mut new_size = old_size * 2 + 100;
@@ -220,7 +227,22 @@ impl YyParser {
                 return true;
             }
         }
-        self.stack_size = new_size as usize;
+        let new_len = new_size as usize;
+        let bytes = new_len.saturating_mul(std::mem::size_of::<YyStackEntry>());
+        let Ok(guard) =
+            sqliters_types::membudget::charge(bytes, sqliters_types::membudget::Kind::Heap)
+        else {
+            p.oom_fault();
+            return true;
+        };
+        let extra = new_len.saturating_sub(self.yystack.len());
+        if self.yystack.try_reserve_exact(extra).is_err() {
+            p.oom_fault();
+            return true;
+        }
+        sqliters_types::membudget::status_parser_stack_highwater(bytes);
+        self.stack_guard = guard;
+        self.stack_size = new_len;
         false
     }
 

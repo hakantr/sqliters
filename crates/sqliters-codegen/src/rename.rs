@@ -374,17 +374,21 @@ fn rename_column_token_next(ctx: &mut RenameCtx) -> RenameToken {
 /// program. The error message emitted by the sub-routine is currently stored in
 /// pParse->zErrMsg. This function adds context to the error message.
 fn rename_column_parse_error(p: &Parse, z_when: &str, z_type: Option<&str>, z_object: Option<&str>) -> FuncOutcome {
+    if p.rc == SQLITE_NOMEM {
+        return FuncOutcome::ErrorCode(SQLITE_NOMEM);
+    }
     // alter.c:1245: sqlite3MPrintf(db, "error in %s %s%s%s: %s", ...) (NULL after TOOBIG; at run time
     // db->pParse is NULL so sqlite3ErrorToParser() has no effect)
     let lim = usize::try_from(p.db.a_limit[SQLITE_LIMIT_LENGTH as usize]).unwrap_or(0);
-    let z = sqliters_vdbe::printf::sqlite3_vmprintf(
+    match sqliters_vdbe::printf::sqlite3_vmprintf(
         b"error in %s %s%s%s: %s",
         &sqliters_vdbe::pf![z_type.unwrap_or(""), z_object.unwrap_or(""), if z_when.is_empty() { "" } else { " " }, z_when, p.z_err_msg.as_deref().unwrap_or("")],
         lim,
-    )
-    .map(|b| String::from_utf8_lossy(&b).into_owned())
-    .unwrap_or_default();
-    FuncOutcome::Error(z)
+    ) {
+        Ok(b) => FuncOutcome::Error(String::from_utf8_lossy(&b).into_owned()),
+        Err(e) if e == sqliters_vdbe::printf::ACC_NOMEM => FuncOutcome::ErrorCode(SQLITE_NOMEM),
+        Err(_) => FuncOutcome::Error(String::new()),
+    }
 }
 
 /// `renameColumnElistNames(pParse, pCtx, pEList, zOld)`: for each name in the expression-list
@@ -429,6 +433,9 @@ fn rename_parse_sql(p: &mut Parse, z_db: &str, b_temp: bool) -> i32 {
     let flags = p.db.flags;
     p.db.flags |= SQLITE_Comments;
     let mut rc = crate::tokenize::sqlite3_run_parser(p);
+    if rc != SQLITE_OK && p.rc != SQLITE_OK {
+        rc = p.rc;
+    }
     p.db.flags = flags;
     if rc == SQLITE_OK && p.p_new_table.is_null() && p.p_new_index.is_empty() && p.new_trigger.is_none() {
         rc = SQLITE_CORRUPT;
@@ -1121,6 +1128,9 @@ pub fn sqlite_rename_test(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
     if let Some(why) = p.unsupported {
         return FuncOutcome::Unsupported(why);
     }
+    if rc == SQLITE_NOMEM {
+        return FuncOutcome::ErrorCode(SQLITE_NOMEM);
+    }
     if rc != SQLITE_OK
         && let Some(z_when) = z_when.as_deref()
         && !crate::build::sqlite3_writable_schema(&p)
@@ -1236,6 +1246,7 @@ pub fn sqlite_drop_column(db: Db<'_>, argv: &[FuncArg]) -> FuncOutcome {
             lim,
         ) {
             Ok(out) => FuncOutcome::Text(String::from_utf8_lossy(&out).into_owned()),
+            Err(e) if e == sqliters_vdbe::printf::ACC_NOMEM => FuncOutcome::ErrorCode(7),
             Err(_) => FuncOutcome::Null,
         };
     }

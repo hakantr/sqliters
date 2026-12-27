@@ -5163,6 +5163,8 @@ impl Pager {
         // layer holds, then the header and the empty root page.
         let slot = self.mark_page_writable(1)?;
         self.cache.entry_data_mut(slot).copy_from_slice(&page1);
+        // `newDatabase` / `zeroPage` overwrote page 1 in-place; clear cached B-tree `nFree`.
+        self.cache.entries[slot as usize].mem_n_free = -1;
         Ok(())
     }
 
@@ -6070,6 +6072,10 @@ impl Pager {
                 let inn = (cur_off % n_src) as usize;
                 self.cache.entry_data_mut(writable)[out..out + n_copy]
                     .copy_from_slice(&bytes[inn..inn + n_copy]);
+                // `backupOnePage()` (`sqlite/src/backup.c:285`): clear the B-tree cached parse /
+                // `MemPage.isInit` (`((u8*)sqlite3PagerGetExtra(pDestPg))[0] = 0`) so stale
+                // `nFree` from before `VACUUM`/backup is never reused on the overwritten page.
+                self.cache.entries[writable as usize].mem_n_free = -1;
             });
             self.cache.release(slot);
             if let Err(error) = written {
@@ -6198,9 +6204,13 @@ impl Pager {
             self.cache_modified = true;
             self.commit_phase_one_done = false;
             self.pending_byte_copy = None;
-                self.staged_raw_copy = true;
+            self.staged_raw_copy = true;
             self.next_page_size = None;
-                return Ok(());
+            // Invalidate B-tree `init_pages` and cached `MemPage.nFree` after whole-DB copy
+            // (`backupOnePage`, `sqlite/src/backup.c:285`).
+            self.cache.clear_all_mem_n_free();
+            self.pcache_epoch = self.pcache_epoch.wrapping_add(1);
+            return Ok(());
         }
 
         // `pgsz_src != pgsz_dest` (backup.c:480-566): the source pages were copied into the
@@ -6263,6 +6273,8 @@ impl Pager {
         self.staged_raw_copy = true;
         self.cache_modified = true;
         self.commit_phase_one_done = false;
+        self.cache.clear_all_mem_n_free();
+        self.pcache_epoch = self.pcache_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -8081,6 +8093,7 @@ impl Pager {
             if self.cache.n_ref(slot) == 0 {
                 self.cache.drop_page(slot);
             } else if pgno <= orig_count {
+                self.cache.entries[slot as usize].mem_n_free = -1;
                 let read = self.read_db_page(slot, pgno);
                 let ok = read.is_ok();
                 if let Err(error) = read {
@@ -8095,6 +8108,7 @@ impl Pager {
                     self.db_file_vers.copy_from_slice(&d[24..40]);
                 }
             } else {
+                self.cache.entries[slot as usize].mem_n_free = -1;
                 self.cache.entry_data_mut(slot).fill(0);
             }
         }

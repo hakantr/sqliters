@@ -11551,7 +11551,11 @@ impl Statement {
                     && usage.schema_loaded
                     && !inner.authorizer.is_some()
                     && cgen::starts_create_table(sql)
-                    && matches!(&*usage.prepared.borrow(), Some(sqliters_codegen::PrepareResult::Error { .. }))
+                    && matches!(
+                        &*usage.prepared.borrow(),
+                        Some(sqliters_codegen::PrepareResult::Error { code, .. })
+                            if *code != sqliters_codegen::sqliteint::SQLITE_NOMEM
+                    )
                 {
                     apply_codegen_pragma_effects(inner)?;
                     inner.ensure_schemas_loaded_for_prepare(false)?;

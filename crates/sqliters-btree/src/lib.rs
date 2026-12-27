@@ -120,6 +120,7 @@ impl BtShared {
             for pgno in self.pager().backup_tail_pages(src_ps, n_src_pages) {
                 tail_pages.push((pgno, from.pager_mut().read_page_unchecked(pgno)?.to_vec()));
             }
+            self.init_pages.clear();
             self.pager_mut().backup_finalize(n_src_pages, &src_hdr, src_av, &tail_pages)
         })();
         if b_close_trans {
@@ -192,7 +193,11 @@ pub struct BtShared {
     /// Scratch memory of the balancer (`balance.rs`), kept between calls: page images,
     /// `sqlite3PagerTempSpace`, `aSpace1`, `CellArray.apCell[]` / `szCell[]`.
     bal_pool: Vec<Vec<u8>>,
+    /// Real page-sized scratch buffer (`BtShared.pTmpSpace`, `btree.c:2913-2956`), used by
+    /// `defragment_page`, `rebuild_page`, and `allocate_space`, allocated on the first write
+    /// cursor from the `Kind::Page` budget (`sqlite3PageMalloc(pBt->pageSize)`).
     bal_tmp: Vec<u8>,
+    bal_tmp_guard: sqliters_types::membudget::MemGuard,
     /// Pages whose `MemPage.isInit` is 1 (btreeInitPage succeeded while the page stayed in the
     /// cache): an insert may take `nCell` past `MX_CELL` and C does not look again until the
     /// page is initialised afresh. Valid for the pager cache epoch `init_epoch`; emptied by a
@@ -1306,6 +1311,7 @@ impl BtShared {
             cookie_stmt: CookieStmt::Off,
             bal_pool: Vec::new(),
             bal_tmp: Vec::new(),
+            bal_tmp_guard: sqliters_types::membudget::MemGuard::none(),
             init_pages: std::collections::HashSet::new(),
             init_epoch: 0,
             bal_space1: Vec::new(),
@@ -1507,10 +1513,36 @@ impl BtShared {
         self.close_with_wal_checkpoint(true)
     }
 
+    /// `allocateTempSpace(pBt)` (`btree.c:2913-2945`): allocates `BtShared.pTmpSpace` of
+    /// `page_size` bytes through `Kind::Page` (`sqlite3PageMalloc`) on the first write cursor,
+    /// backing the real page-sized scratch buffer `self.bal_tmp` used by `defragment_page`,
+    /// `rebuild_page`, and `allocate_space`.
+    pub(crate) fn allocate_temp_space(&mut self) -> Result<()> {
+        let ps = self.pager.page_size() as usize;
+        if self.bal_tmp_guard.bytes() != 0 && self.bal_tmp.capacity() >= ps {
+            return Ok(());
+        }
+        let (buf, guard) = sqliters_types::membudget::alloc_zeroed(
+            ps,
+            sqliters_types::membudget::Kind::Page,
+        )
+        .map_err(|_| SqliteError::new(ErrorCode::NoMem, "out of memory"))?;
+        self.bal_tmp = buf;
+        self.bal_tmp_guard = guard;
+        Ok(())
+    }
+
+    /// `freeTempSpace(pBt)` (`btree.c:2950-2956`).
+    pub(crate) fn free_temp_space(&mut self) {
+        self.bal_tmp = Vec::new();
+        self.bal_tmp_guard = sqliters_types::membudget::MemGuard::none();
+    }
+
     /// Closes this handle using the connection's WAL checkpoint-on-close policy.
     #[doc(hidden)]
     pub fn close_with_wal_checkpoint(&mut self, checkpoint: bool) -> Result<()> {
         self.close_all_cursors();
+        self.free_temp_space();
         self.pager.close_with_wal_checkpoint_interruptible(checkpoint, self.interrupt_flag.as_deref())
     }
 
@@ -3055,7 +3087,11 @@ impl BtShared {
         if i64::from(size) > self.bc_max_record_size() {
             return Err(crate::corrupt_bkpt("table cell payload larger than the database"));
         }
-        let mut full = vec![0u8; size as usize];
+        let (mut full, _guard) = sqliters_types::membudget::alloc_zeroed(
+            size as usize,
+            sqliters_types::membudget::Kind::Heap,
+        )
+        .map_err(|_| SqliteError::new(ErrorCode::NoMem, "out of memory"))?;
         self.bc_payload(cur, 0, &mut full)?;
         f(&full).map(Some)
     }

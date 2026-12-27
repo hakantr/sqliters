@@ -679,7 +679,7 @@ impl<'a> Bytes<'a> {
 
 /// `JsonString` (`json.c:316`): a string under construction. Errors that C reports through
 /// `sqlite3_result_error(p->pCtx, ...)` are kept in `ctx_err`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct JsonString {
     pub buf: Vec<u8>,
     n_alloc: u64,
@@ -693,6 +693,47 @@ pub struct JsonString {
     pub mx: Option<u64>,
     /// `jsonStringReset()` ran because of an error: later appends write into discarded space.
     dead: bool,
+    /// Budget share held for heap-grown `buf` (dropped on `zero()`/`reset()`/`Drop`).
+    guard: crate::membudget::MemGuard,
+}
+
+impl Clone for JsonString {
+    fn clone(&self) -> Self {
+        let mut buf = Vec::new();
+        let mut guard = crate::membudget::MemGuard::none();
+        let mut e_err = self.e_err;
+        let mut dead = self.dead;
+        if !self.buf.is_empty() {
+            if !self.b_static {
+                match crate::membudget::try_alloc_bytes(
+                    self.buf.len(),
+                    crate::membudget::Kind::Heap,
+                ) {
+                    Ok((mut v, g)) => {
+                        v.extend_from_slice(&self.buf);
+                        buf = v;
+                        guard = g;
+                    }
+                    Err(_) => {
+                        e_err |= JSTRING_OOM;
+                        dead = true;
+                    }
+                }
+            } else {
+                buf = self.buf.clone();
+            }
+        }
+        JsonString {
+            buf,
+            n_alloc: self.n_alloc,
+            b_static: self.b_static,
+            e_err,
+            ctx_err: self.ctx_err,
+            mx: self.mx,
+            dead,
+            guard,
+        }
+    }
 }
 
 impl Default for JsonString {
@@ -704,7 +745,16 @@ impl Default for JsonString {
 impl JsonString {
     /// `jsonStringInit()`
     pub fn new() -> Self {
-        JsonString { buf: Vec::new(), n_alloc: 100, b_static: true, e_err: 0, ctx_err: None, mx: None, dead: false }
+        JsonString {
+            buf: Vec::new(),
+            n_alloc: 100,
+            b_static: true,
+            e_err: 0,
+            ctx_err: None,
+            mx: None,
+            dead: false,
+            guard: crate::membudget::MemGuard::none(),
+        }
     }
 
     /// `jsonStringZero()`
@@ -712,6 +762,7 @@ impl JsonString {
         self.buf = Vec::new();
         self.n_alloc = 100;
         self.b_static = true;
+        self.guard = crate::membudget::MemGuard::none();
     }
 
     /// `jsonStringReset()`
@@ -727,7 +778,8 @@ impl JsonString {
         self.dead = true;
     }
 
-    /// `jsonStringGrow()`: the allocation is tracked so `b_static` follows C.
+    /// `jsonStringGrow()` (`json.c:586-625`): checks `mx`, charges `MemBudget`, and reserves
+    /// heap capacity with `try_reserve` before accepting additional bytes.
     fn grow(&mut self, n: u64) -> bool {
         if self.b_static && self.e_err != 0 {
             return true;
@@ -752,6 +804,28 @@ impl JsonString {
                 total = self.used() + n + 1;
             }
         }
+        let Ok(total_usize) = usize::try_from(total) else {
+            self.e_err |= JSTRING_OOM;
+            self.reset();
+            self.dead = true;
+            return true;
+        };
+        let Ok(new_guard) =
+            crate::membudget::charge(total_usize, crate::membudget::Kind::Heap)
+        else {
+            self.e_err |= JSTRING_OOM;
+            self.reset();
+            self.dead = true;
+            return true;
+        };
+        let extra = total_usize.saturating_sub(self.buf.len());
+        if self.buf.try_reserve(extra).is_err() {
+            self.e_err |= JSTRING_OOM;
+            self.reset();
+            self.dead = true;
+            return true;
+        }
+        self.guard = new_guard;
         self.b_static = false;
         self.n_alloc = total;
         false

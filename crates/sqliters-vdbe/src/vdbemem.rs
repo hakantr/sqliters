@@ -300,23 +300,56 @@ impl Mem {
         }
     }
 
+    /// Pre-growth path for `set_str`/`set_blob`: charges `MemBudget` and reserves via
+    /// `Vec::try_reserve_exact` *before* copying bytes so OS OOM or `hard_heap_limit` cannot
+    /// abort and `self.z.capacity()` stays synchronized with `self.budget.bytes()`.
+    #[cold]
+    fn set_bytes_grow(&mut self, z: &[u8]) -> bool {
+        let target_cap = z.len().max(self.z.capacity().saturating_mul(2));
+        let Ok(g) =
+            sqliters_types::membudget::charge(target_cap, sqliters_types::membudget::Kind::Heap)
+        else {
+            sqliters_types::membudget::set_malloc_failed();
+            self.set_flags(MEM_NULL);
+            return false;
+        };
+        if self.z.try_reserve_exact(target_cap).is_err() {
+            sqliters_types::membudget::set_malloc_failed();
+            self.set_flags(MEM_NULL);
+            return false;
+        }
+        self.budget = g;
+        self.z.extend_from_slice(z);
+        true
+    }
+
     /// `sqlite3VdbeMemSetStr(p, z, n, SQLITE_UTF8, ..)`
     #[inline]
     pub fn set_str(&mut self, z: &[u8]) {
         self.z.clear();
-        self.z.extend_from_slice(z);
+        if z.len() > self.z.capacity() {
+            if !self.set_bytes_grow(z) {
+                return;
+            }
+        } else {
+            self.z.extend_from_slice(z);
+        }
         self.set_flags(MEM_STR);
         self.enc = 1;
-        self.account();
     }
 
     /// `sqlite3VdbeMemSetStr(p, z, n, 0, ..)`: a blob.
     #[inline]
     pub fn set_blob(&mut self, z: &[u8]) {
         self.z.clear();
-        self.z.extend_from_slice(z);
+        if z.len() > self.z.capacity() {
+            if !self.set_bytes_grow(z) {
+                return;
+            }
+        } else {
+            self.z.extend_from_slice(z);
+        }
         self.set_flags(MEM_BLOB);
-        self.account();
     }
 
     /// `sqlite3VdbeMemSetZeroBlob`
@@ -381,7 +414,15 @@ impl Mem {
     #[inline]
     pub fn expand_blob_unbudgeted(&mut self) -> bool {
         if self.flags & MEM_ZERO != 0 {
-            let n = self.z.len() + self.n_zero.max(0) as usize;
+            let extra = self.n_zero.max(0) as usize;
+            let Some(n) = self.z.len().checked_add(extra) else {
+                sqliters_types::membudget::set_malloc_failed();
+                return false;
+            };
+            if self.z.try_reserve(extra).is_err() {
+                sqliters_types::membudget::set_malloc_failed();
+                return false;
+            }
             self.z.resize(n, 0);
             self.flags &= !(MEM_ZERO | MEM_TERM);
             return true;

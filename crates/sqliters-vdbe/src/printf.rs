@@ -13,9 +13,12 @@ use sqliters_types::{Value, fp_decode};
 /// `SQLITE_LIMIT_LENGTH` to [`sqlite_printf_limited`].
 const MX_ALLOC: usize = 1_000_000_000;
 
-/// The accumulated text exceeded `SQLITE_LIMIT_LENGTH` ("string or blob too big").
+/// Failure of [`sqlite_printf`] / [`sqlite_printf_limited`] (`SQLITE_TOOBIG` vs `SQLITE_NOMEM`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PrintfTooBig;
+pub enum PrintfError {
+    TooBig,
+    NoMem,
+}
 
 /// `SQLITE_TOOBIG`, `SQLITE_NOMEM` as stored in `StrAccum.accError`.
 pub const ACC_TOOBIG: u8 = 18;
@@ -33,13 +36,49 @@ pub const SQLITE_PRINTF_INTERNAL: u8 = 0x01;
 /// the lookaside slot or of `malloc_usable_size()`. Here [`StrAccum::enlarge`] sets
 /// `n_alloc = szNew`, the size really reserved by `try_reserve_exact()`; nothing else about the
 /// allocator is imitated.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct StrAccum {
     z_text: Vec<u8>,
     n_alloc: usize,
     mx_alloc: usize,
     pub acc_error: u8,
     pub printf_flags: u8,
+    guard: sqliters_types::membudget::MemGuard,
+}
+
+impl Clone for StrAccum {
+    fn clone(&self) -> Self {
+        let mut z_text = Vec::new();
+        let mut guard = sqliters_types::membudget::MemGuard::none();
+        let mut acc_error = self.acc_error;
+        if !self.z_text.is_empty() {
+            if self.guard.bytes() > 0 {
+                match sqliters_types::membudget::try_alloc_bytes(
+                    self.z_text.len(),
+                    sqliters_types::membudget::Kind::Heap,
+                ) {
+                    Ok((mut v, g)) => {
+                        v.extend_from_slice(&self.z_text);
+                        z_text = v;
+                        guard = g;
+                    }
+                    Err(_) => {
+                        acc_error = ACC_NOMEM;
+                    }
+                }
+            } else {
+                z_text = self.z_text.clone();
+            }
+        }
+        StrAccum {
+            z_text,
+            n_alloc: self.n_alloc,
+            mx_alloc: self.mx_alloc,
+            acc_error,
+            printf_flags: self.printf_flags,
+            guard,
+        }
+    }
 }
 
 impl StrAccum {
@@ -53,6 +92,7 @@ impl StrAccum {
             mx_alloc,
             acc_error: 0,
             printf_flags: 0,
+            guard: sqliters_types::membudget::MemGuard::none(),
         }
     }
     /// `sqlite3_str_new(db)` (printf.c:1467): `mxAlloc` = `aLimit[SQLITE_LIMIT_LENGTH]`, no `zBase`.
@@ -116,6 +156,7 @@ impl StrAccum {
     pub fn reset(&mut self) {
         self.n_alloc = 0;
         self.z_text = Vec::new();
+        self.guard = sqliters_types::membudget::MemGuard::none();
     }
     /// `sqlite3StrAccumSetError()` (printf.c:138-143). `sqlite3ErrorToParser()` (util.c:280) is the
     /// caller's part: it needs the `Parse` (see `acc_error == ACC_TOOBIG`).
@@ -147,11 +188,19 @@ impl StrAccum {
             self.set_error(ACC_TOOBIG);
             return 0;
         }
+        let Ok(new_guard) =
+            sqliters_types::membudget::charge(sz_new, sqliters_types::membudget::Kind::Heap)
+        else {
+            self.reset();
+            self.set_error(ACC_NOMEM);
+            return 0;
+        };
         if self.z_text.try_reserve_exact(sz_new - n_char).is_err() {
             self.reset();
             self.set_error(ACC_NOMEM);
             return 0;
         }
+        self.guard = new_guard;
         // printf.c:1256 `p->nAlloc = sqlite3DbMallocSize(p->db, zNew)`: the only allocator-dependent
         // line; the block really reserved has `szNew` bytes (see the type documentation).
         self.n_alloc = sz_new;
@@ -442,16 +491,22 @@ fn escape_sql_bytes(input: &[u8], q: u8, need_quote: u8, alternate: bool) -> Vec
 
 /// Renders `fmt` with `args` exactly as the `printf()` SQL function of C SQLite does.
 /// `fmt` ends at its first NUL byte.
-pub fn sqlite_printf(fmt: &[u8], args: &[Value]) -> Result<Vec<u8>, PrintfTooBig> {
+pub fn sqlite_printf(fmt: &[u8], args: &[Value]) -> Result<Vec<u8>, PrintfError> {
     sqlite_printf_limited(fmt, args, MX_ALLOC)
 }
 
 /// [`sqlite_printf`] with the accumulator limit `mx_alloc` (func.c:329 `printfFunc`:
 /// `sqlite3StrAccumInit(&str, db, 0, 0, db->aLimit[SQLITE_LIMIT_LENGTH])`).
-pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Result<Vec<u8>, PrintfTooBig> {
+pub fn sqlite_printf_limited(fmt: &[u8], args: &[Value], mx_alloc: usize) -> Result<Vec<u8>, PrintfError> {
     let mut acc = StrAccum::new(0, mx_alloc);
     str_vappendf(&mut acc, fmt, args);
-    acc.finish().map_err(|_| PrintfTooBig)
+    acc.finish().map_err(|e| {
+        if e == ACC_NOMEM {
+            PrintfError::NoMem
+        } else {
+            PrintfError::TooBig
+        }
+    })
 }
 
 /// `sqlite3VMPrintf(db, zFormat, ...)` / `sqlite3MPrintf` (printf.c:1479-1498) with `args` standing for

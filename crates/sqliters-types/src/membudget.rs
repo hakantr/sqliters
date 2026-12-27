@@ -537,21 +537,105 @@ pub fn charge(n: usize, kind: Kind) -> Result<MemGuard, NoMem> {
     Ok(MemGuard { bytes: n.max(1), slot: false, page: kind == Kind::Page, untracked: false })
 }
 
-/// A zero-filled buffer of `len` bytes on the budget.
-pub fn alloc_zeroed(len: usize, kind: Kind) -> Result<(Vec<u8>, MemGuard), NoMem> {
-    let guard = charge(len, kind)?;
+/// Updates `SQLITE_STATUS_PARSER_STACK` highwater (`parse.y` `yyGrowStack`).
+pub fn status_parser_stack_highwater(bytes: usize) {
+    if MEMSTATUS.load(Ordering::Relaxed) {
+        status_highwater(STATUS_PARSER_STACK as usize, bytes as i64);
+    }
+}
+
+/// Reserves an empty byte vector with exact capacity `cap` on the budget (no phantom charge
+/// when `cap == 0`).
+pub fn try_alloc_bytes(cap: usize, kind: Kind) -> Result<(Vec<u8>, MemGuard), NoMem> {
+    if cap == 0 {
+        return Ok((Vec::new(), MemGuard::none()));
+    }
+    let guard = charge(cap, kind)?;
     let mut v: Vec<u8> = Vec::new();
-    if v.try_reserve_exact(len).is_err() {
+    if v.try_reserve_exact(cap).is_err() {
         #[cfg(feature = "memory-management")]
         if SOFT_LIMIT.load(Ordering::Relaxed) > 0 {
-            let _ = release_memory(len.min(i32::MAX as usize) as i32);
-            if v.try_reserve_exact(len).is_ok() {
-                v.resize(len, 0);
+            let _ = release_memory(cap.min(i32::MAX as usize) as i32);
+            if v.try_reserve_exact(cap).is_ok() {
                 return Ok((v, guard));
             }
         }
         return Err(NoMem);
     }
+    Ok((v, guard))
+}
+
+/// Reserves an empty `Vec<T>` with exact capacity `cap` on the budget (no phantom charge when
+/// `cap == 0` or `T` is zero-sized).
+pub fn try_alloc_vec<T>(cap: usize, kind: Kind) -> Result<(Vec<T>, MemGuard), NoMem> {
+    let bytes = cap.checked_mul(std::mem::size_of::<T>()).ok_or(NoMem)?;
+    if bytes == 0 {
+        return Ok((Vec::new(), MemGuard::none()));
+    }
+    let guard = charge(bytes, kind)?;
+    let mut v: Vec<T> = Vec::new();
+    if v.try_reserve_exact(cap).is_err() {
+        #[cfg(feature = "memory-management")]
+        if SOFT_LIMIT.load(Ordering::Relaxed) > 0 {
+            let _ = release_memory(bytes.min(i32::MAX as usize) as i32);
+            if v.try_reserve_exact(cap).is_ok() {
+                return Ok((v, guard));
+            }
+        }
+        return Err(NoMem);
+    }
+    Ok((v, guard))
+}
+
+/// Grows `v` to hold at least `additional` more elements, charging `MemBudget` and calling
+/// `Vec::try_reserve` only when current capacity is insufficient (zero atomic traffic on the
+/// fast path).
+#[inline]
+pub fn try_reserve_guarded<T>(
+    v: &mut Vec<T>,
+    guard: &mut MemGuard,
+    additional: usize,
+    kind: Kind,
+) -> Result<(), NoMem> {
+    if v.capacity() - v.len() >= additional {
+        return Ok(());
+    }
+    try_reserve_guarded_slow(v, guard, additional, kind)
+}
+
+#[cold]
+fn try_reserve_guarded_slow<T>(
+    v: &mut Vec<T>,
+    guard: &mut MemGuard,
+    additional: usize,
+    kind: Kind,
+) -> Result<(), NoMem> {
+    let needed = v.len().checked_add(additional).ok_or(NoMem)?;
+    let target_cap = needed.max(v.capacity().saturating_mul(2));
+    let bytes = target_cap.checked_mul(std::mem::size_of::<T>()).ok_or(NoMem)?;
+    let new_guard = charge(bytes, kind)?;
+    let reserve_extra = target_cap.saturating_sub(v.len());
+    if v.try_reserve(reserve_extra).is_err() {
+        #[cfg(feature = "memory-management")]
+        if SOFT_LIMIT.load(Ordering::Relaxed) > 0 {
+            let _ = release_memory(bytes.min(i32::MAX as usize) as i32);
+            if v.try_reserve(reserve_extra).is_ok() {
+                *guard = new_guard;
+                return Ok(());
+            }
+        }
+        return Err(NoMem);
+    }
+    *guard = new_guard;
+    Ok(())
+}
+
+/// A zero-filled buffer of `len` bytes on the budget.
+pub fn alloc_zeroed(len: usize, kind: Kind) -> Result<(Vec<u8>, MemGuard), NoMem> {
+    if len == 0 {
+        return Ok((Vec::new(), MemGuard::none()));
+    }
+    let (mut v, guard) = try_alloc_bytes(len, kind)?;
     v.resize(len, 0);
     Ok((v, guard))
 }

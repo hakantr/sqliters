@@ -426,9 +426,10 @@ impl BtShared {
             return Err(crate::corrupt_bkpt("database disk image is malformed"));
         }
         let i_table = if i_table <= 1 && self.pager.page_count() == 0 { 0 } else { i_table };
-        // (C: "if( wrFlag && pBt->pTmpSpace==0 ) rc = allocateTempSpace(pBt)": the port builds
-        // cells in place without a page-size scratch buffer, so there is nothing to allocate or
-        // to put on the budget.)
+        // `btreeCursor` (`btree.c:5255`): "if( wrFlag && pBt->pTmpSpace==0 ) rc = allocateTempSpace(pBt);"
+        if wr_flag {
+            self.allocate_temp_space()?;
+        }
         Ok(BtCursor {
             e_state: CURSOR_INVALID,
             cur_flags: if wr_flag { BTCF_WRITE_FLAG } else { 0 },
@@ -512,17 +513,19 @@ impl BtShared {
                 continue;
             }
             let mut c = std::mem::replace(&mut self.bcs[i].cur, Box::new(BtCursor::detached()));
+            let mut fault_code = err_code;
             let mut faulted = !write_only || (c.cur_flags & BTCF_WRITE_FLAG) != 0;
             if !faulted
                 && (c.e_state == CURSOR_VALID || c.e_state == CURSOR_SKIPNEXT)
-                && self.bc_save_cursor_position(&mut c).is_err()
+                && let Err(save_err) = self.bc_save_cursor_position(&mut c)
             {
+                fault_code = save_err.extended_code;
                 faulted = true;
             }
             if faulted {
                 c.clear_cursor();
                 c.e_state = CURSOR_FAULT;
-                c.skip_next = err_code;
+                c.skip_next = fault_code;
             }
             self.bc_release_all_cursor_pages(&mut c);
             self.bcs[i].cur = c;
@@ -1638,7 +1641,20 @@ impl BtShared {
                                 cur.info.n_size = 0;
                                 return Err(corrupt());
                             }
-                            let mut cell_key = vec![0u8; n_cell as usize];
+                            let (mut cell_key, _cell_key_guard) =
+                                match sqliters_types::membudget::alloc_zeroed(
+                                    n_cell as usize,
+                                    sqliters_types::membudget::Kind::Heap,
+                                ) {
+                                    Ok(pair) => pair,
+                                    Err(_) => {
+                                        cur.info.n_size = 0;
+                                        return Err(SqliteError::new(
+                                            sqliters_types::ErrorCode::NoMem,
+                                            "out of memory",
+                                        ));
+                                    }
+                                };
                             cur.ix = idx as u16;
                             let rc = self.bc_access_payload(cur, 0, &mut cell_key);
                             cur.cur_flags &= !BTCF_VALID_OVFL;
@@ -1885,7 +1901,11 @@ impl BtShared {
         } else {
             let n = self.bc_payload_size(cur)?;
             cur.n_key = i64::from(n);
-            let mut k = vec![0u8; n as usize];
+            let (mut k, _k_guard) = sqliters_types::membudget::alloc_zeroed(
+                n as usize,
+                sqliters_types::membudget::Kind::Heap,
+            )
+            .map_err(|_| SqliteError::new(sqliters_types::ErrorCode::NoMem, "out of memory"))?;
             self.bc_access_payload(cur, 0, &mut k)?;
             cur.p_key = Some(k);
         }
@@ -2138,7 +2158,11 @@ impl BtShared {
         } else {
             let n = self.bc_payload_size(cur)?;
             cur.n_key = i64::from(n);
-            let mut k = vec![0u8; n as usize];
+            let (mut k, _k_guard) = sqliters_types::membudget::alloc_zeroed(
+                n as usize,
+                sqliters_types::membudget::Kind::Heap,
+            )
+            .map_err(|_| SqliteError::new(sqliters_types::ErrorCode::NoMem, "out of memory"))?;
             self.bc_access_payload(cur, 0, &mut k)?;
             cur.p_key = Some(k);
         }
