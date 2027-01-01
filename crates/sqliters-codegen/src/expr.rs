@@ -123,8 +123,10 @@ pub fn sqlite3_expr_add_collate_token(p: &mut Parse, e: ExprId, coll_name: &Toke
 }
 fn expr_add_collate(p: &mut Parse, e: ExprId, z: &str, dequote: i32) -> ExprId {
     let p_new = sqlite3_expr_alloc_str(p, TK_COLLATE, Some(z), dequote);
+    // expr.c:217 (trunk 49141bf): propagate EP_Propagate (EP_Subquery, EP_HasFunc, etc.)
+    let prop = p.e(e).flags & EP_Propagate;
     p.em(p_new).p_left = e;
-    p.em(p_new).flags |= EP_Collate | EP_Skip;
+    p.em(p_new).flags |= EP_Collate | EP_Skip | prop;
     let h = p.e(e).n_height + 1;
     p.em(p_new).n_height = h;
     sqlite3_expr_check_height(p, h);
@@ -172,8 +174,14 @@ pub fn sqlite3_expr_coll_seq(p: &mut Parse, e: ExprId) -> Option<Arc<CollSeq>> {
         if op == TK_REGISTER {
             op = ex.op2;
         }
+        // expr.c:289 (trunk 0ac7ab9): an indexed expression read from an index keeps its
+        // original operator in op2 (see aggregate_idx_epr_ref_to_col_callback).
+        if op == TK_AGG_COLUMN && ex.y_tab.is_null() {
+            op = ex.op2;
+        }
         if (op == TK_AGG_COLUMN && ex.y_tab.nn()) || op == TK_COLUMN || op == TK_TRIGGER {
             let j = ex.i_column;
+            debug_assert!((j as i32) < p.tab(ex.y_tab).a_col.len() as i32);
             if j >= 0 {
                 let z_coll = p.tab(ex.y_tab).a_col[j as usize].z_coll.clone();
                 // A declared collation has a schema entry even without a comparator.
@@ -1839,15 +1847,15 @@ pub fn sqlite3_expr_text_may_be_numeric(p: &Parse, mut e: ExprId) -> bool {
     while e.nn() && matches!(p.e(e).op, TK_COLLATE | TK_IF_NULL_ROW) {
         e = p.e(e).p_left;
     }
-    if e.nn() && p.e(e).op == TK_COLUMN {
+    // expr.c:183 (trunk ded758b, e886c70): handle TK_AGG_COLUMN with y.pTab!=0 as well
+    if e.nn() && (p.e(e).op == TK_COLUMN || (p.e(e).op == TK_AGG_COLUMN && p.e(e).y_tab.nn())) {
         let ic = p.e(e).i_column;
         // A rowid is numeric, so sqlite3ExprDataType() has already returned.
-        if ic >= 0
-            && p.e(e).use_y_tab()
-            && p.e(e).y_tab.nn()
-            && p.tab(p.e(e).y_tab).a_col[ic as usize].col_flags & (crate::consts::COLFLAG_NOTTEXT as u16) != 0
-        {
-            return true;
+        if ic >= 0 && p.e(e).use_y_tab() && p.e(e).y_tab.nn() {
+            debug_assert!((ic as usize) < p.tab(p.e(e).y_tab).a_col.len());
+            if p.tab(p.e(e).y_tab).a_col[ic as usize].col_flags & (crate::consts::COLFLAG_NOTTEXT as u16) != 0 {
+                return true;
+            }
         }
     }
     false

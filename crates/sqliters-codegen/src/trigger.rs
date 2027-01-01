@@ -1271,6 +1271,8 @@ pub struct SubParseState {
     current_trigger: Option<TriggerId>,
     nested: u8,
     n_select: i32,
+    n_alias_sel: i32,
+    b_correl_from: bool,
     z_auth_context: Option<String>,
 }
 
@@ -1315,6 +1317,8 @@ fn swap_sub_parse(p: &mut Parse, s: &mut SubParseState) {
     std::mem::swap(&mut p.current_trigger, &mut s.current_trigger);
     std::mem::swap(&mut p.nested, &mut s.nested);
     std::mem::swap(&mut p.n_select, &mut s.n_select);
+    std::mem::swap(&mut p.n_alias_sel, &mut s.n_alias_sel);
+    std::mem::swap(&mut p.b_correl_from, &mut s.b_correl_from);
     std::mem::swap(&mut p.z_auth_context, &mut s.z_auth_context);
 }
 

@@ -1093,6 +1093,30 @@ fn in_any_using_clause(p: &Parse, z_name: &str, src: SrcListId, i_base: usize, m
     false
 }
 
+/// `isLeftmostUsing(pSrc, i, zName)` (`select.c:6413`, trunk 9aabaa0, 108dfc9):
+/// return true if both:
+///   (1) zName is a term of the USING clause of some join to the right of pSrc->a[i], and
+///   (2) pSrc->a[i] is the left-most table in pSrc with a column of that name.
+fn is_leftmost_using(p: &mut Parse, src: SrcListId, i: usize, z_name: &str) -> bool {
+    let n_src = p.src(src).a.len();
+    for i_join in (i + 1)..n_src {
+        let (is_using, p_using, b_synth) = {
+            let it = &p.src(src).a[i_join];
+            (it.is_using, it.p_using, it.is_synth_using)
+        };
+        if is_using && crate::build::sqlite3_id_list_index(p, p_using, z_name) >= 0 {
+            if !table_and_column_index(p, src, i, i, z_name, None, b_synth) {
+                return false;
+            }
+            if i > 0 && table_and_column_index(p, src, 0, i - 1, z_name, None, b_synth) {
+                return false;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// `sqlite3RowidAlias(pTab)` (expr.c): return a pointer to a buffer containing a usable
 /// rowid alias for table pTab, or NULL if no such alias exists.
 fn sqlite3_rowid_alias(p: &Parse, tab: TableId) -> Option<&'static str> {
@@ -1324,24 +1348,6 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                         let i_db = p.tab(tab).i_db;
                         z_schema_name = Some(if i_db >= 0 { p.db.a_db[i_db as usize].z_db_s_name.clone() } else { "*".to_owned() });
                     }
-                    let using: IdListId; // USING clause for pFrom[1]
-                    if i + 1 < n_src && p.src(tab_list).a[i + 1].is_using && (sel_flags & SF_NestedFrom) != 0 {
-                        using = p.src(tab_list).a[i + 1].p_using;
-                        for ii in 0..p.a_idlist[using.ix()].a.len() {
-                            let z_u_name = p.a_idlist[using.ix()].a[ii].clone();
-                            let r = sqlite3_expr(p, TK_ID, Some(&z_u_name));
-                            sqlite3_expr_set_error_offset(p, r, i_err_ofst);
-                            new_list = sqlite3_expr_list_append(p, new_list, r);
-                            // select.c:6623: sqlite3MPrintf(db, "..%s", zUName)
-                            let z_e = p.vmprintf("..%s", &pf![z_u_name]).map(|b| String::from_utf8_lossy(&b).into_owned());
-                            let x = p.lm(new_list).a.last_mut().expect("item");
-                            x.z_e_name = z_e;
-                            x.e_e_name = ENAME_TAB as u8;
-                            x.b_using_term = true;
-                        }
-                    } else {
-                        using = IdListId::NULL;
-                    }
 
                     let n_col = p.tab(tab).a_col.len();
                     let mut n_add = n_col; // Number of cols including rowid
@@ -1389,6 +1395,24 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                             }
                         }
                         table_seen = true;
+
+                        // select.c:6751 (trunk 9aabaa0, 108dfc9): if this is a parenthesized
+                        // join, zName is in the USING clause of a join to the right of pFrom,
+                        // and no table to the left of pFrom has a column named zName, then
+                        // append a "merged column" for zName before the pFrom column itself.
+                        if j < n_col
+                            && (sel_flags & SF_NestedFrom) != 0
+                            && is_leftmost_using(p, tab_list, i, &z_name)
+                        {
+                            let r_using = sqlite3_expr(p, TK_ID, Some(&z_name));
+                            sqlite3_expr_set_error_offset(p, r_using, i_err_ofst);
+                            new_list = sqlite3_expr_list_append(p, new_list, r_using);
+                            let z_e = p.vmprintf("..%s", &pf![z_name]).map(|b| String::from_utf8_lossy(&b).into_owned());
+                            let x = p.lm(new_list).a.last_mut().expect("item");
+                            x.z_e_name = z_e;
+                            x.e_e_name = ENAME_TAB as u8;
+                            x.b_using_term = true;
+                        }
 
                         if i > 0
                             && z_t_name.is_none()
@@ -1439,7 +1463,6 @@ fn select_expander(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                             None
                         };
                         let b_no_expand = (is_using && crate::build::sqlite3_id_list_index(p, p_using, &z_name) >= 0)
-                            || (using.nn() && crate::build::sqlite3_id_list_index(p, using, &z_name) >= 0)
                             || (j < n_col && (p.tab(tab).a_col[j].col_flags & COLFLAG_NOEXPAND as u16) != 0);
                         let in_rename = p.in_rename_object();
                         // select.c:6724/6735: sqlite3MPrintf(db, "%s.%s.%s" / "%s.%s", ...) (NULL on TOOBIG)
@@ -1838,9 +1861,15 @@ pub fn sqlite3_subquery_column_types(p: &mut Parse, tab: TableId, select: Select
             affinity = aff;
         }
         if affinity >= SQLITE_AFF_TEXT && (p.s(s2).p_next.nn() || s2 != select) {
+            // select.c:2533 (trunk 7113a04): track whether all terms have the same affinity
+            let mut b_same = true;
             s2 = p.s(s2).p_next;
             while s2.nn() {
-                m |= sqlite3_expr_data_type(p, p.l(p.s(s2).p_e_list).a[i].p_expr);
+                let px = p.l(p.s(s2).p_e_list).a[i].p_expr;
+                m |= sqlite3_expr_data_type(p, px);
+                if sqlite3_expr_affinity(p, px) != affinity {
+                    b_same = false;
+                }
                 s2 = p.s(s2).p_next;
             }
             if affinity == SQLITE_AFF_TEXT && (m & 0x01) != 0 {
@@ -1848,7 +1877,7 @@ pub fn sqlite3_subquery_column_types(p: &mut Parse, tab: TableId, select: Select
             } else if affinity >= SQLITE_AFF_NUMERIC && (m & 0x02) != 0 {
                 affinity = SQLITE_AFF_BLOB;
             }
-            if affinity >= SQLITE_AFF_NUMERIC && p.e(e).op == TK_CAST {
+            if affinity >= SQLITE_AFF_NUMERIC && p.e(e).op == TK_CAST && !b_same {
                 affinity = SQLITE_AFF_FLEXNUM;
             }
         }
@@ -2199,6 +2228,27 @@ fn select_add_subquery_type_info(p: &mut Parse, _w: &mut Walker, sel: SelectId) 
     }
 }
 
+/// `selectAddSubqueryTypeInfoFirst(pWalker, p)` (`select.c:6930`, trunk c905097):
+/// same as `select_add_subquery_type_info()`, but before the rest of the SELECT is walked,
+/// used when a FROM-clause subquery is correlated.
+fn select_add_subquery_type_info_first(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
+    if p.s(sel).sel_flags & SF_HasTypeInfo != 0 {
+        return WRC_Prune;
+    }
+    let src = p.s(sel).p_src;
+    for i in 0..p.src(src).a.len() {
+        let sub = {
+            let it = &p.src(src).a[i];
+            if it.is_subquery { it.p_subq.as_ref().map(|q| q.p_select) } else { None }
+        };
+        if let Some(sub) = sub {
+            sqlite3_walk_select(p, w, sub);
+        }
+    }
+    select_add_subquery_type_info(p, w, sel);
+    WRC_Continue
+}
+
 /// `sqlite3SelectAddTypeInfo(pParse, pSelect)`: this routine adds datatype and collating
 /// sequence information to the Table structures of all FROM-clause subqueries in a SELECT
 /// statement.
@@ -2211,6 +2261,10 @@ fn sqlite3_select_add_type_info(p: &mut Parse, sel: SelectId) {
         x_expr_callback: Some(sqlite3_expr_walk_noop),
         ..Walker::default()
     };
+    if p.b_correl_from {
+        w.x_select_callback = Some(select_add_subquery_type_info_first);
+        w.x_select_callback2 = None;
+    }
     sqlite3_walk_select(p, &mut w, sel);
 }
 
@@ -2891,7 +2945,12 @@ fn select_inner_loop(
         // Discard the results. This is used for SELECT statements inside the body of a
         // TRIGGER. The purpose of such selects is to call user-defined functions that have
         // side effects. We do not care about the actual results of the select.
-        _ => {}
+        // select.c:1645 (trunk 8a76202): honor ORDER BY via sorter when SRT_Discard has pSort.
+        _ => {
+            if let Some(s) = sort.as_deref_mut() {
+                push_onto_sorter(p, s, sel, reg_result, reg_orig, n_result_col, n_prefix_reg);
+            }
+        }
     }
 
     // Jump to the end of the loop if the LIMIT is reached. Except, if there is a sorter, in
@@ -3110,6 +3169,7 @@ fn generate_sort_tail(p: &mut Parse, sel: SelectId, sort: &mut SortCtx, n_column
                 p.v.add_op4_int(OP_IdxInsert, i_parm, r1, reg_row, i2);
             }
         }
+        SRT_Discard => {}
         _ => {
             if e_dest == SRT_Output {
                 p.v.add_op2(OP_ResultRow, dest.i_sdst, n_column);
@@ -3746,7 +3806,7 @@ fn optimize_aggregate_use_of_indexed_expr(p: &mut Parse, sel: SelectId, agg: Agg
 
 /// `aggregateIdxEprRefToColCallback(pWalker, pExpr)`: walker callback for
 /// aggregateConvertIndexedExprRefToColumn().
-fn aggregate_idx_epr_ref_to_col_callback(p: &mut Parse, _w: &mut Walker, e: ExprId) -> i32 {
+fn aggregate_idx_epr_ref_to_col_callback(p: &mut Parse, _w: &mut Walker, mut e: ExprId) -> i32 {
     let x = p.e(e);
     if x.p_agg_info.is_null() {
         return WRC_Continue;
@@ -3763,11 +3823,29 @@ fn aggregate_idx_epr_ref_to_col_callback(p: &mut Parse, _w: &mut Walker, e: Expr
         let c = &p.agg(agg).a_col[i_agg as usize];
         (c.i_table, c.i_column)
     };
+    // select.c:7129 (trunk 3de9c78): leave the COLLATE operator in place and convert its
+    // operand instead so collation sequence is not lost.
+    if p.e(e).op == TK_COLLATE {
+        let outer = e;
+        e = p.e(outer).p_left;
+        p.em(e).p_agg_info = agg;
+        p.em(e).i_agg = i_agg as i16;
+        p.em(outer).p_agg_info = AggInfoId::NULL;
+        if p.agg(agg).a_col[i_agg as usize].p_c_expr == outer {
+            p.aggm(agg).a_col[i_agg as usize].p_c_expr = e;
+        }
+    }
+    let aff = sqlite3_expr_affinity(p, e);
     let x = p.em(e);
+    x.aff_expr = aff;
+    // select.c:7139 (trunk 0ac7ab9): keep original operator in op2 for sqlite3ExprCollSeq()
+    x.op2 = x.op;
     x.op = TK_AGG_COLUMN;
     x.i_table = i_table;
     x.i_column = i_column as i16;
-    x.flags &= !(EP_Skip | EP_Collate | EP_Unlikely);
+    // select.c:7144 (trunk e886c70): iColumn is now an index column, not a table column
+    x.y_tab = TableId::NULL;
+    x.flags &= !(EP_Skip | EP_Unlikely);
     WRC_Prune
 }
 
@@ -4317,6 +4395,19 @@ pub fn sqlite3_select(p: &mut Parse, sel: SelectId, dest: &mut SelectDest) -> i3
     rc
 }
 
+/// `selectOmitOrderBy(pParse, p)` (`select.c:8157`): omit the ORDER BY clause of `sel`
+/// because it cannot affect the result, removing any window functions in it from `pWin`.
+fn select_omit_order_by(p: &mut Parse, sel: SelectId) {
+    let ob = p.s(sel).p_order_by;
+    if ob.nn() {
+        for i in 0..p.l(ob).a.len() {
+            let pe = p.l(ob).a[i].p_expr;
+            crate::resolve::window_remove_expr_from_select(p, sel, pe);
+        }
+        p.sm(sel).p_order_by = ExprListId::NULL;
+    }
+}
+
 /// The body of `sqlite3Select()` between its entry checks and the `select_end:` label
 /// (`ExplainQueryPlanPop(pParse)`); the compound case returns before the label.
 fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_pop: &mut bool) -> i32 {
@@ -4326,17 +4417,12 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
     if dest.e_dest as i32 <= SRT_DistQueue {
         // All of these destinations are also able to ignore the ORDER BY clause
         if p.s(sel).p_order_by.nn() {
-            p.sm(sel).p_order_by = ExprListId::NULL;
+            select_omit_order_by(p, sel);
         }
-        // (trunk 0665865, 955a4fa) Do not ignore DISTINCT for an EXISTS subquery with an
-        // OFFSET clause. In this case the OFFSET must be applied after duplicates are
-        // discarded, so the DISTINCT is required.
+        // (trunk 0665865, 955a4fa, 8a76202) Do not ignore DISTINCT for an EXISTS subquery
+        // with an OFFSET clause. (SRT_Discard is now > SRT_DistQueue.)
         let limit = p.s(sel).p_limit;
-        // (4a3d077) Likewise a trigger step (SRT_Discard) with a LIMIT keeps its DISTINCT: it
-        // determines which rows are computed, and computing a row can RAISE().
-        if (dest.e_dest as i32 != SRT_Exists || (limit.nn() && p.e(limit).p_right.is_null()))
-            && (dest.e_dest as i32 != SRT_Discard || limit.is_null())
-        {
+        if dest.e_dest as i32 != SRT_Exists || (limit.nn() && p.e(limit).p_right.is_null()) {
             p.sm(sel).sel_flags &= !SF_Distinct;
         }
     }
@@ -4505,7 +4591,7 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
             && (p.s(sel).sel_flags & SF_OrderByReqd) == 0 // Condition (3) and (4)
             && p.db.optimization_enabled(SQLITE_OmitOrderBy)
         {
-            p.sm(sub).p_order_by = ExprListId::NULL;
+            select_omit_order_by(p, sub);
         }
 
         // If the outer query contains a "complex" result set (that is, if the result set of
@@ -4715,6 +4801,12 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                 p.v.add_op1(OP_NullRow, i_cursor);
             }
             p.sm(sub).n_select_row = cu.n_row_est;
+            // select.c:8755 (trunk 7e00283): if ORDER BY was omitted when the CTE was
+            // materialized, remove pOrderBy from pSub so the planner does not assume rows
+            // are already sorted.
+            if cu.b_no_order_by && p.s(sub).p_order_by.nn() {
+                select_omit_order_by(p, sub);
+            }
         } else if let Some(prior) = is_self_join_view(p, tab_list, i, 0, i) {
             // This view has already been materialized by a prior entry in this same FROM
             // clause. Reuse it. tag-select-0486
@@ -4754,6 +4846,11 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
             }
             let i_cursor = p.src(tab_list).a[i].i_cursor;
             let mut d = sqlite3_select_dest_init(SRT_EphemTab, i_cursor);
+            // select.c:8783 (trunk 7e00283): record if CTE is materialized without ORDER BY
+            if p.src(tab_list).a[i].is_cte && p.s(sub).p_order_by.is_null() {
+                let k = p.src(tab_list).a[i].p_cte_use as usize - 1;
+                p.a_cte_use[k].b_no_order_by = true;
+            }
             let name = crate::wherecode::src_item_name(p, tab_list, i, true);
             let addr_explain = crate::build::sqlite3_vdbe_explain(p, true, format!("MATERIALIZE {name}"));
             sqlite3_select(p, sub, &mut d);
@@ -5032,9 +5129,11 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
             let mut dist_flag: u16 = 0;
             let n_group_by = p.l(group_by).n_expr();
 
+            // select.c:9108 (trunk 0afe1da): the WHERE loop may skip duplicate DISTINCT
+            // values only if the aggregate has no FILTER clause (EP_WinFunc).
             if p.agg(agg).n_func() == 1 && p.agg(agg).a_func[0].i_distinct >= 0 && {
                 let fe = p.agg(agg).a_func[0].p_f_expr;
-                p.e(fe).x_list().nn()
+                p.e(fe).x_list().nn() && !p.e(fe).has(EP_WinFunc)
             } {
                 let fe = p.agg(agg).a_func[0].p_f_expr;
                 let arg0 = p.l(p.e(fe).x_list()).a[0].p_expr;
@@ -5389,7 +5488,10 @@ fn sqlite3_select_body(p: &mut Parse, sel: SelectId, dest: &mut SelectDest, b_po
                         reg_acc = p.n_mem;
                         p.v.add_op2(OP_Integer, 0, reg_acc);
                     }
-                } else if p.agg(agg).n_func() == 1 && p.agg(agg).a_func[0].i_distinct >= 0 {
+                } else if p.agg(agg).n_func() == 1
+                    && p.agg(agg).a_func[0].i_distinct >= 0
+                    && !p.e(p.agg(agg).a_func[0].p_f_expr).has(EP_WinFunc)
+                {
                     distinct = p.e(p.agg(agg).a_func[0].p_f_expr).x_list();
                     dist_flag = if distinct.nn() { (WHERE_WANT_DISTINCT | WHERE_AGG_DISTINCT) as u16 } else { 0 };
                 }

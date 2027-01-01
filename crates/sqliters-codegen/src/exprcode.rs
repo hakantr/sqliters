@@ -465,10 +465,16 @@ fn find_in_index_tail(
     // reply and the RHS of the IN operator is a list, not a subquery and the RHS is not
     // constant or has two or fewer terms, then it is not worth creating an ephemeral table to
     // evaluate the IN operator so return IN_INDEX_NOOP.
+    //
+    // expr.c:3762 (trunk ded758b): also return IN_INDEX_NOOP if the LHS has TEXT affinity
+    // but might be a number, as can the USING column of a FULL JOIN.
     if e_type == 0
         && (in_flags & IN_INDEX_NOOP_OK as u32) != 0
         && p.e(x).use_x_list()
-        && (!sqlite3_in_rhs_is_constant(p, x) || p.l(p.e(x).x_list()).n_expr() <= 2)
+        && (!sqlite3_in_rhs_is_constant(p, x)
+            || p.l(p.e(x).x_list()).n_expr() <= 2
+            || (sqlite3_expr_affinity(p, p.e(x).p_left) == SQLITE_AFF_TEXT
+                && crate::expr::sqlite3_expr_text_may_be_numeric(p, p.e(x).p_left)))
     {
         p.n_tab -= 1; // Back out the allocation of the unused cursor
         i_tab = -1; // Cursor is not allocated
@@ -842,7 +848,15 @@ pub fn sqlite3_code_subselect(p: &mut Parse, e: ExprId) -> i32 {
     if p.e(e).op == TK_SELECT {
         dest.e_dest = SRT_Mem as u8;
         let lim = p.s(sel).p_limit;
-        if (p.s(sel).sel_flags & SF_Distinct) != 0 && lim.nn() && p.e(lim).p_right.nn() {
+        // expr.c:4286 (trunk f2cdb6d): look for DISTINCT on any arm of a compound SELECT
+        let mut px = SelectId::NULL;
+        if lim.nn() && p.e(lim).p_right.nn() {
+            px = sel;
+            while px.nn() && (p.s(px).sel_flags & SF_Distinct) == 0 {
+                px = p.s(px).p_prior;
+            }
+        }
+        if px.nn() {
             // If there is both a DISTINCT and an OFFSET clause, then allocate a separate
             // dest.iSdst array for sqlite3Select() and other routines to hold temporary
             // values for each output row, since without a separate array, the values might
@@ -1223,17 +1237,18 @@ pub fn sqlite3_column_default(p: &mut Parse, tab: TableId, i: i32, i_reg: i32) {
 /// compute the value of generated column pCol and store the result in register regOut.
 pub fn sqlite3_expr_code_generated_column(p: &mut Parse, tab: TableId, i_col: usize, reg_out: i32) {
     let n_err = p.n_err;
-    // 4f052ec: limit the depth of generated columns that depend on other generated columns,
-    // to avoid a stack overflow.
-    if p.n_nest_sel >= p.db.a_limit[crate::consts::SQLITE_LIMIT_EXPR_DEPTH as usize] {
+    let x = crate::build_tab::sqlite3_column_expr(p, tab, i_col);
+    // expr.c:4802 (trunk 318e80e): count the height of the generated column's expression,
+    // not just 1 level, against SQLITE_LIMIT_EXPR_DEPTH.
+    let n_depth = 1 + if x.nn() { p.e(x).n_height } else { 0 };
+    if p.n_nest_sel + n_depth > p.db.a_limit[crate::consts::SQLITE_LIMIT_EXPR_DEPTH as usize] {
         p.error_msg("generated columns nested too deep");
         p.err_byte_offset = -1;
         return;
     }
-    p.n_nest_sel += 1;
+    p.n_nest_sel += n_depth;
     let saved_b_clr_subtype = p.b_clr_subtype;
     let i_addr = if p.i_self_tab > 0 { p.v.add_op3(OP_IfNullRow, p.i_self_tab - 1, 0, reg_out) } else { 0 };
-    let x = crate::build_tab::sqlite3_column_expr(p, tab, i_col);
     // expr.c:4818 (trunk 6aa7b4d): a generated column must not inherit a subtype from another
     // column of a new row that will not be there when read back.
     p.b_clr_subtype = p.i_self_tab < 0;
@@ -1260,7 +1275,7 @@ pub fn sqlite3_expr_code_generated_column(p: &mut Parse, tab: TableId, i_col: us
     if p.n_err > n_err {
         p.err_byte_offset = -1;
     }
-    p.n_nest_sel -= 1;
+    p.n_nest_sel -= n_depth;
 }
 
 /// `sqlite3ExprCodeGetColumnOfTable(v, pTab, iTabCur, iCol, regOut)`: generate code to extract
@@ -1348,7 +1363,10 @@ pub fn sqlite3_expr_to_register(p: &mut Parse, e: ExprId, i_reg: i32) {
     if n.op == TK_REGISTER {
         // (already a register)
     } else {
-        n.op2 = n.op;
+        // expr.c:4947 (trunk 0ac7ab9): an indexed expression keeps the operator it already saved
+        if n.op != TK_AGG_COLUMN || n.y_tab.nn() {
+            n.op2 = n.op;
+        }
         n.op = TK_REGISTER;
         n.i_table = i_reg;
         n.flags &= !EP_Skip;

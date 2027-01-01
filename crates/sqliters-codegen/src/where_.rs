@@ -2620,7 +2620,11 @@ fn where_loop_add_btree(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuild
             } else {
                 m = src.col_used & p.idx(probe).col_not_idxed;
                 // (trunk 9919c36) not for an OR-scan sub-clause
-                if part.nn() && (w.wctrl_flags as i32 & WHERE_OR_SUBCLAUSE) == 0 {
+                // where.c:4362 (trunk 5c4b77a): not when ONE_PASS_DESIRED without MULTIROW
+                if part.nn()
+                    && (w.wctrl_flags as i32 & WHERE_OR_SUBCLAUSE) == 0
+                    && (w.wctrl_flags as i32 & (WHERE_ONEPASS_DESIRED | WHERE_ONEPASS_MULTIROW)) != WHERE_ONEPASS_DESIRED
+                {
                     where_part_idx_expr(p, probe, part, Some(&mut m), 0, None);
                     // (trunk c335152) WHERE clause terms implied by the partial index WHERE
                     // clause are not evaluated, so the columns they use need not be in the
@@ -2763,10 +2767,13 @@ fn where_loop_add_or(p: &mut Parse, w: &mut WhereInfo, b: &mut WhereLoopBuilder,
             (t.e_operator, t.p_or_info, t.p_expr)
         };
         // (trunk 58f8fe5) do not run the OR optimization on the left operand of a LEFT JOIN
+        // where.c:5027 (trunk 56383a8): also check constraintCompatibleWithOuterJoin for JT_LTORJ
         if (e_operator & WO_OR) != 0
             && let Some(oi) = or_info
             && (oi.indexable & b.p_new.mask_self) != 0
             && (!p.e(t_expr).has(EP_OuterON) || p.e(t_expr).w == i_cur)
+            && ((jointype & JT_LTORJ) == 0
+                || constraint_compatible_with_outer_join(p, &w.a_wc[wc].a[k], &p.src(w.p_tab_list).a[b.p_new.i_tab as usize]))
         {
             let or_wc = oi.wc;
             let n_or = w.a_wc[or_wc].a.len();
@@ -3904,6 +3911,16 @@ fn where_path_satisfies_order_by(
                 // then only if they are actually used by the query plan
                 if !w.loops[cur_loop].a_l_term.iter().any(|t| *t == Some(tr)) {
                     continue;
+                }
+                // where.c:5450 (trunk b1b913a): rows equal under the collation of the IN
+                // might differ under that of the ORDER BY term.
+                if ob_col >= 0 {
+                    let coll1 = sqlite3_expr_nn_coll_seq(p, ob_e);
+                    let aff = sqlite3_expr_affinity(p, ob_expr);
+                    let coll2 = index_in_affinity_ok(p, &term, aff);
+                    if !coll2.as_deref().is_some_and(|c2| coll1.name.eq_ignore_ascii_case(c2)) {
+                        continue;
+                    }
                 }
             }
             if (term.e_operator & (WO_EQ | WO_IS)) != 0 && ob_col >= 0 {
@@ -5538,7 +5555,11 @@ pub fn sqlite3_where_begin(
                     where_add_indexed_expr(p, ix, i_index_cur, tab_list, i_from);
                 }
                 let part = p.idx(ix).p_part_idx_where;
-                if part.nn() && (jointype & JT_RIGHT) == 0 {
+                // where.c:7583 (trunk 5c4b77a): skip when ONE_PASS_DESIRED without MULTIROW
+                if part.nn()
+                    && (jointype & JT_RIGHT) == 0
+                    && (wctrl_flags as i32 & (WHERE_ONEPASS_DESIRED | WHERE_ONEPASS_MULTIROW)) != WHERE_ONEPASS_DESIRED
+                {
                     where_part_idx_expr(p, ix, part, None, i_index_cur, Some((tab_list, i_from)));
                 }
             }
