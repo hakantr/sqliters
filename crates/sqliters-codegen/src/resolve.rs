@@ -35,6 +35,13 @@ fn incr_agg_function_depth(p: &mut Parse, e: ExprId, n: i32) {
     }
 }
 
+/// `resolveCountSelect(pWalker, NotUsed)` (`resolve.c:56`, trunk f75ea82):
+/// walker callback used by `resolve_alias()` to count SELECT statements.
+fn resolve_count_select(_p: &mut Parse, w: &mut Walker, _sel: SelectId) -> i32 {
+    w.n += 1;
+    WRC_Continue
+}
+
 /// `resolveAlias(pParse, pEList, iCol, pExpr, nSubquery)`: turn the `e` expression into an
 /// alias for the `i_col`-th column of the result set in `e_list`. The contents of the node
 /// `e` are replaced by a copy of the result-set expression (C swaps the node contents so
@@ -43,6 +50,22 @@ fn resolve_alias(p: &mut Parse, e_list: ExprListId, i_col: i32, e: ExprId, n_sub
     let orig = p.l(e_list).a[i_col as usize].p_expr;
     if p.e(e).p_agg_info.nn() {
         return;
+    }
+    if p.e(orig).has(EP_Subquery) {
+        // resolve.c:99 (trunk f75ea82): each alias expansion copies the subqueries of pOrig,
+        // and nested aliases can make the number of copies grow exponentially. Limit the
+        // total number of copies per statement to SQLITE_LIMIT_EXPR_DEPTH.
+        let mut w = Walker {
+            x_expr_callback: Some(sqlite3_expr_walk_noop),
+            x_select_callback: Some(resolve_count_select),
+            ..Walker::default()
+        };
+        sqlite3_walk_expr(p, &mut w, orig);
+        p.n_alias_sel += w.n;
+        if p.n_alias_sel > p.db.a_limit[SQLITE_LIMIT_EXPR_DEPTH as usize] {
+            p.error_msg("too many subqueries copied by aliases");
+            return;
+        }
     }
     let b_subt_arg = p.e(e).has(EP_SubtArg);
     let mut dup = sqlite3_expr_dup(p, orig, 0);
@@ -1627,7 +1650,12 @@ fn resolve_select_step(p: &mut Parse, w: &mut Walker, sel: SelectId) -> i32 {
                 // in the sub-select were resolved, the sub-select is correlated. It is not
                 // required to check the ref-count increased, as the above checks nRef>=nRef.
                 if outer_nc.nn() {
-                    p.srcm(src).a[i].is_correlated = p.nc(outer_nc).n_ref > n_ref;
+                    let is_correl = p.nc(outer_nc).n_ref > n_ref;
+                    p.srcm(src).a[i].is_correlated = is_correl;
+                    // resolve.c:2071 (trunk c905097)
+                    if is_correl {
+                        p.b_correl_from = true;
+                    }
                 }
             }
         }
@@ -1952,7 +1980,7 @@ fn resolve_remove_windows_cb(p: &mut Parse, _w: &mut Walker, e: ExprId) -> i32 {
 
 /// `windowRemoveExprFromSelect(pSelect, pExpr)`: remove any Window objects owned by the
 /// expression pExpr from the Select.pWin list of Select object pSelect.
-fn window_remove_expr_from_select(p: &mut Parse, select: SelectId, e: ExprId) {
+pub(crate) fn window_remove_expr_from_select(p: &mut Parse, select: SelectId, e: ExprId) {
     if p.s(select).p_win.nn() {
         let mut w = Walker { x_expr_callback: Some(resolve_remove_windows_cb), p_select: select, ..Walker::default() };
         sqlite3_walk_expr(p, &mut w, e);

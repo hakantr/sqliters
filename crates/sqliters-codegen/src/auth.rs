@@ -144,6 +144,11 @@ fn real_auth_check(
         return SQLITE_OK;
     }
     let mut rc = p.db.host.authorize(code, z_arg1, z_arg2, z_arg3, p.z_auth_context.as_deref());
+    // auth.c:229 (trunk 974f0c6): there is no way to leave out just part of a query,
+    // so treat SQLITE_IGNORE on a SELECT as SQLITE_DENY.
+    if rc == SQLITE_IGNORE && code == SQLITE_SELECT {
+        rc = SQLITE_DENY;
+    }
     if rc == SQLITE_DENY {
         p.error_msg("not authorized");
         p.rc = SQLITE_AUTH;

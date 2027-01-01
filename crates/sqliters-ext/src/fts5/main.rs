@@ -1494,10 +1494,11 @@ impl CsrCore {
             self.docsize_stmt_gen = Some(schema_gen);
         }
         // sqlite3_bind_int64(pLookup, 1, iRowid); sqlite3_step(pLookup) (the step of
-        // FTS5_STMT_LOOKUP_DOCSIZE: its result code only)
+        // FTS5_STMT_LOOKUP_DOCSIZE: its result code only; fts5_storage.c:203 uses
+        // SQLITE_PREPARE_NO_VTAB = 0x04).
         let mut buf = std::mem::take(&mut self.docsize_buf);
         let found_res = ctx
-            .query_sql_first_blob_flags(&self.sql_lookup_docsize, &[Value::Integer(i_rowid)], 0, &mut buf)
+            .query_sql_first_blob_flags(&self.sql_lookup_docsize, &[Value::Integer(i_rowid)], 0x04, &mut buf)
             .map_err(rc_only);
         let found = match found_res {
             Ok(f) => f,

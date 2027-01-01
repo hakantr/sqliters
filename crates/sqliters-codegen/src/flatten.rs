@@ -394,12 +394,14 @@ fn subst_expr(p: &mut Parse, x: &mut SubstContext, e: ExprId) -> ExprId {
             return e;
         }
         if x.is_outer_join && (p.e(copy).op != TK_COLUMN || p.e(copy).i_table != x.i_new_table) {
+            // select.c:4107 (trunk 49141bf): preserve EP_Subquery|EP_HasFunc on ifNullRow
+            let copy_flags = p.e(copy).flags & (EP_Subquery | EP_HasFunc);
             let if_null_row = Expr {
                 op: TK_IF_NULL_ROW,
                 p_left: copy,
                 i_table: x.i_new_table,
                 i_column: -99,
-                flags: EP_IfNullRow,
+                flags: EP_IfNullRow | copy_flags,
                 ..Expr::default()
             };
             copy = p.new_expr(if_null_row);
@@ -477,6 +479,22 @@ fn subst_expr(p: &mut Parse, x: &mut SubstContext, e: ExprId) -> ExprId {
         p.a_win[wn.ix()].p_filter = nf;
         subst_expr_list(p, x, part);
         subst_expr_list(p, x, ob);
+    }
+    if p.n_err == 0 {
+        // select.c:4195 (trunk 49141bf): a substituted column might contain a subquery or a
+        // function; record that in this node, as the parser would have.
+        let mut f = 0u32;
+        if l.nn() {
+            f |= p.e(l).flags & (EP_Subquery | EP_HasFunc);
+        }
+        if r.nn() {
+            f |= p.e(r).flags & (EP_Subquery | EP_HasFunc);
+        }
+        if !p.e(e).use_x_select() && p.e(e).x_list().nn() {
+            let xl = p.e(e).x_list();
+            f |= sqlite3_expr_list_flags(p, xl) & (EP_Subquery | EP_HasFunc);
+        }
+        p.em(e).flags |= f;
     }
     e
 }
@@ -1200,6 +1218,10 @@ pub fn push_down_where_terms(p: &mut Parse, mut subq: SelectId, mut wh: ExprId, 
             s = p.s(s).p_prior;
         }
         if not_union_all {
+            // select.c:5575 (trunk e3f7afe): restriction (8b)
+            if compound_has_different_affinities(p, subq) {
+                return 0;
+            }
             // If any of the compound arms are connected using UNION, INTERSECT, or EXCEPT,
             // then we must ensure that none of the columns use a non-BINARY collation.
             // tag-select-0450
@@ -1210,7 +1232,7 @@ pub fn push_down_where_terms(p: &mut Parse, mut subq: SelectId, mut wh: ExprId, 
                     let e = p.l(list).a[ii].p_expr;
                     let coll = sqlite3_expr_coll_seq(p, e);
                     if !sqlite3_is_binary(coll.as_deref()) {
-                        return 0; // Restriction (8)
+                        return 0; // Restriction (8a)
                     }
                 }
                 s = p.s(s).p_prior;
@@ -1442,6 +1464,18 @@ pub fn count_of_view_optimization(p: &mut Parse, sel: SelectId) -> bool {
         }
     }
 
+    // select.c:7713 (trunk 974f0c6): authorize the view or subquery, as it is never coded
+    // by itself.
+    {
+        let z_saved_auth_context = p.z_auth_context.clone();
+        p.z_auth_context = p.src(src).a[0].z_name.clone();
+        let rc = crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_SELECT, None, None, None);
+        p.z_auth_context = z_saved_auth_context;
+        if rc != SQLITE_OK {
+            return false;
+        }
+    }
+
     // If we reach this point then it is OK to perform the transformation
     let mut e = ExprId::NULL;
     sub = sqlite3_subquery_detach(p, src, 0);
@@ -1504,6 +1538,11 @@ pub fn exists_to_join(p: &mut Parse, sel: SelectId, wh: ExprId) {
                 && p.s(sub).p_limit.is_null()
                 && p.s(sub).p_prior.is_null()
             {
+                // select.c:7914 (trunk 974f0c6): authorize the subquery here, since it is
+                // never coded by itself.
+                if crate::auth::sqlite3_auth_check(p, crate::auth::SQLITE_SELECT, None, None, None) != SQLITE_OK {
+                    return;
+                }
                 // Before combining the sub-select with the parent, renumber the cursor used
                 // by the subselect. This is because the EXISTS expression might be a copy of
                 // another EXISTS expression from somewhere else in the tree, and in this case

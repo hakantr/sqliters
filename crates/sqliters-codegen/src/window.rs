@@ -337,6 +337,18 @@ fn select_window_rewrite_e_list(
     *pp_sub = w.p_sub;
 }
 
+/// `windowIntToNull(pExpr)` (`window.c:958`, trunk d702588): if pExpr, ignoring any
+/// COLLATE and likely() operators, is an integer constant, change it into a NULL.
+fn window_int_to_null(p: &mut Parse, e: ExprId) {
+    let sub = sqlite3_expr_skip_collate_and_likely(p, e);
+    if sqlite3_expr_is_integer(p, sub, false, false).is_some() {
+        let x = p.em(sub);
+        x.op = TK_NULL;
+        x.flags &= !(EP_IntValue | EP_IsTrue | EP_IsFalse);
+        x.z_token = None;
+    }
+}
+
 /// `exprListAppendList(pParse, pList, pAppend, bIntToNull)`: append a copy of each expression
 /// in expression-list pAppend to expression list pList. Return a pointer to the result list.
 fn expr_list_append_list(p: &mut Parse, mut list: ExprListId, append: ExprListId, b_int_to_null: bool) -> ExprListId {
@@ -346,13 +358,7 @@ fn expr_list_append_list(p: &mut Parse, mut list: ExprListId, append: ExprListId
             let src = p.l(append).a[i].p_expr;
             let dup = sqlite3_expr_dup(p, src, 0);
             if b_int_to_null {
-                let sub = sqlite3_expr_skip_collate_and_likely(p, dup);
-                if sqlite3_expr_is_integer(p, sub, false, false).is_some() {
-                    let x = p.em(sub);
-                    x.op = TK_NULL;
-                    x.flags &= !(EP_IntValue | EP_IsTrue | EP_IsFalse);
-                    x.z_token = None;
-                }
+                window_int_to_null(p, dup);
             }
             list = sqlite3_expr_list_append(p, list, dup);
             if list.nn() {
@@ -437,6 +443,16 @@ pub fn sqlite3_window_rewrite(p: &mut Parse, sel: SelectId) -> i32 {
                 w.walker_depth = 0;
                 let ob = p.s(sel).p_order_by;
                 sqlite3_walk_expr_list(p, &mut w, ob);
+            }
+        }
+
+        // window.c:1077 (trunk 78f6968, d702588): change integer constants in the GROUP BY
+        // clause into NULLs in place, so that they are not taken as column numbers when the
+        // GROUP BY is moved into the sub-select.
+        if group_by.nn() {
+            for i in 0..p.l(group_by).a.len() {
+                let pe = p.l(group_by).a[i].p_expr;
+                window_int_to_null(p, pe);
             }
         }
 

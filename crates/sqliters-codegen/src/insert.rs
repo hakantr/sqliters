@@ -829,6 +829,13 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
             crate::trigger::sqlite3_code_row_trigger(p, &trigger, TK_INSERT, ExprListId::NULL, TRIGGER_BEFORE, tab, reg_cols - n_col - 1, on_error, end_of_loop);
 
             sqlite3_release_temp_range(p, reg_cols, n_col + 1);
+
+            // insert.c:1538 (trunk 78835f8): RETURNING on a view reads the original
+            // registers. Apply view column affinities to them after INSTEAD OF triggers
+            // have already run with unconverted values.
+            if is_view && p.b_returning {
+                sqlite3_table_affinity(p, tab, reg_rowid + 1);
+            }
         }
 
         if !is_view {
@@ -889,6 +896,11 @@ pub fn sqlite3_insert(p: &mut Parse, tab_list: SrcListId, select: SelectId, colu
                 p.v.add_op4(OP_VUpdate, 1, n_col + 2, reg_ins, P4::Vtab(std::sync::Arc::new(sqliters_vdbe::vdbeaux::P4Vtab { id: vt, name, module_name })));
                 p.v.change_p5(if on_error == OE_Default { OE_Abort } else { on_error } as u16);
                 sqlite3_may_abort(p);
+                // insert.c:1607 (trunk 42c971b): the only trigger possible on a virtual
+                // table is RETURNING; give it the column values with table affinity applied.
+                if !trigger.is_empty() {
+                    sqlite3_table_affinity(p, tab, reg_data);
+                }
             } else {
                 let mut is_replace = false; // Set to true if constraints may cause a replace
                 sqlite3_generate_constraint_checks(
@@ -1614,6 +1626,8 @@ pub fn sqlite3_generate_constraint_checks(
             }
         }
         if reg_trig_cnt != 0 {
+            let addr_ck_end = addr_conflict_ck + n_conflict_ck;
+            let lbl_conflict = p.v.make_label();
             p.v.add_op2(OP_AddImm, reg_trig_cnt, 1); // incr trigger cnt
             let addr_bypass = p.v.add_op0(OP_Goto); // Bypass recheck
             p.v.resolve_label(lbl_recheck_ok);
@@ -1623,20 +1637,26 @@ pub fn sqlite3_generate_constraint_checks(
                 // row
                 p.v.add_op2(OP_IsNull, reg_idx - 1, lbl_recheck_ok);
             }
-            // Copy the constraint check code from above, except change the constraint-ok
-            // jump destination to be the address of the next retest block
+            // insert.c:2722 (trunk fa46979): copy the constraint check code from above,
+            // redirecting constraint-ok jumps to lbl_recheck_ok and jumps to the end of
+            // the check code (which mean a conflict) to lbl_conflict.
             let mut addr = addr_conflict_ck;
             let mut n = n_conflict_ck;
             while n > 0 {
                 let x = p.v.get_op(addr).clone();
                 if x.opcode != OP_IdxRowid || is_update {
-                    let p2 = if OPCODE_PROPERTY[x.opcode as usize] & OPFLG_JUMP != 0 { lbl_recheck_ok } else { x.p2 };
+                    let p2 = if OPCODE_PROPERTY[x.opcode as usize] & OPFLG_JUMP != 0 {
+                        if x.p2 == addr_ck_end { lbl_conflict } else { lbl_recheck_ok }
+                    } else {
+                        x.p2
+                    };
                     p.v.add_op4(x.opcode, x.p1, p2, x.p3, x.p4.clone());
                     p.v.change_p5(x.p5);
                 }
                 n -= 1;
                 addr += 1;
             }
+            p.v.resolve_label(lbl_conflict);
             sqlite3_unique_constraint(p, OE_Abort, idx);
             p.v.jump_here(addr_bypass); // Terminate the recheck bypass
         }

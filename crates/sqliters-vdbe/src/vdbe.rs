@@ -7612,6 +7612,12 @@ impl Vdbe {
                         Ok(rowid) => {
                             if op.p1 != 0 {
                                 host.set_last_rowid(rowid);
+                                // vdbe.c:9148 (trunk 42c971b): if argv[1] was NULL, store the
+                                // rowid chosen by xUpdate into register P3+1 where RETURNING
+                                // can see it.
+                                if n_arg > 1 && (self.a_mem[p3 + 1].flags & MEM_NULL) != 0 {
+                                    self.a_mem[p3 + 1].set_int64(rowid);
+                                }
                             }
                             self.n_change += 1;
                             Ok(())

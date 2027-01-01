@@ -2444,6 +2444,8 @@ impl BtShared {
                 } else {
                     cur.n_key = n_key;
                 }
+                // btree.c:9851 (trunk 762f91d): clear stale skipNext when entering CURSOR_REQUIRESEEK
+                cur.skip_next = 0;
                 cur.e_state = CURSOR_REQUIRESEEK;
             }
         }
@@ -2562,6 +2564,8 @@ impl BtShared {
                 self.bc_release_all_cursor_pages(cur);
                 cur.p_key = saved_key;
                 cur.n_key = saved_n;
+                // btree.c:10201 (trunk 762f91d): clear stale skipNext when entering CURSOR_REQUIRESEEK
+                cur.skip_next = 0;
                 cur.e_state = CURSOR_REQUIRESEEK;
             }
             rc?;

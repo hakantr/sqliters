@@ -1216,7 +1216,8 @@ pub fn expr_analyze(p: &mut Parse, w: &mut WhereInfo, wc: WcId, idx_term: usize)
         && p.e(e).use_x_select()
         && {
             let s = p.e(e).x_select();
-            (p.s(s).p_prior.is_null() || (p.s(s).sel_flags & SF_Values) != 0)
+            // whereexpr.c:1613 (trunk 6230f18): only simple SELECT or multi-row VALUES
+            (p.s(s).p_prior.is_null() || (p.s(s).sel_flags & SF_MultiValue) != 0)
                 && p.s(s).p_win.is_null()
                 && (p.s(s).sel_flags & SF_MinMaxAgg) == 0
                 && p.s(s).p_limit.is_null() // (trunk a3efe34) See bug 2026-11-04T00:59:22Z

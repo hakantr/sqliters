@@ -76,7 +76,11 @@ impl WriteHost<'_, '_> {
         };
         let prog = match res {
             PrepareResult::Program(p) => p,
-            PrepareResult::Error { code, message, .. } => return Err(SqliteError::with_extended(code, message)),
+            // vacuum.c:38-39: execSql() returns rc directly when sqlite3_prepare_v2() fails,
+            // without setting *pzErrMsg, so sqlite3_errmsg() yields sqlite3_errstr(rc).
+            PrepareResult::Error { code, .. } => {
+                return Err(SqliteError::with_extended(code, ErrorCode::from_raw_primary(code).as_str()));
+            }
             PrepareResult::Unsupported(why) => {
                 return Err(SqliteError::new(ErrorCode::Internal, format!("VACUUM: {why}")));
             }
@@ -260,8 +264,10 @@ impl WriteHost<'_, '_> {
 
         // "rc = execSqlF(db, pzErrMsg, "ATTACH %Q AS %s", zOut, zDbVacuum);"
         self.vacuum_exec_sql(&format!("ATTACH {} AS {}", quote_q(z_out), z_db_vacuum)).map_err(wrap)?;
+        // vacuum.c:241 (trunk d673c95): if the authorizer returned SQLITE_IGNORE for the
+        // ATTACH, fail with SQLITE_AUTH just as for SQLITE_DENY.
         if self.ctx.inner.db_set.slot_count() != n_db + 1 {
-            return Err(Clean(SqliteError::misuse("vacuum database not attached")));
+            return Err(Clean(SqliteError::new(ErrorCode::Auth, ErrorCode::Auth.as_str())));
         }
         let temp_id = DatabaseId(n_db);
         let mut n_res = self

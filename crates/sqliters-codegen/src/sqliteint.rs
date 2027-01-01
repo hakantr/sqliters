@@ -470,6 +470,8 @@ pub struct CteUse {
     pub n_row_est: LogEst,
     /// The MATERIALIZED flag
     pub e_m10d: u8,
+    /// `bNoOrderBy`: true if materialized without an ORDER BY (`sqliteInt.h:4672`, trunk 7e00283)
+    pub b_no_order_by: bool,
 }
 
 /// `struct IndexedExpr`: an expression that is the value of a column of an index in use
@@ -1834,6 +1836,8 @@ pub struct Parse<'a> {
     pub b_clr_subtype: bool,
     /// Causes schema cookie check after an error
     pub check_schema: bool,
+    /// `bCorrelFrom`: has a correlated subquery in a FROM clause (`sqliteInt.h:4044`, trunk c905097)
+    pub b_correl_from: bool,
     /// Size of the temporary register block
     pub n_range_reg: i32,
     /// First register in temporary register block
@@ -1866,6 +1870,8 @@ pub struct Parse<'a> {
     pub n_max_arg: i32,
     /// Number of SELECT stmts. Counter for Select.selId
     pub n_select: i32,
+    /// `nAliasSel`: SELECTs copied by alias expansion (`sqliteInt.h:4064`, trunk f75ea82)
+    pub n_alias_sel: i32,
     /// Table triggers are being coded for
     pub p_trigger_tab: TableId,
     /// `zAuthContext`: the sixth argument of the authorizer callback (the name of the trigger
@@ -2172,6 +2178,7 @@ impl<'a> Parse<'a> {
             ok_const_factor: false,
             b_clr_subtype: false,
             check_schema: false,
+            b_correl_from: false,
             n_range_reg: 0,
             i_range_reg: 0,
             n_err: 0,
@@ -2189,6 +2196,7 @@ impl<'a> Parse<'a> {
             cookie_mask: 0,
             n_max_arg: 0,
             n_select: 0,
+            n_alias_sel: 0,
             p_trigger_tab: TableId::NULL,
             z_auth_context: None,
             a_temp_reg: [0; 8],

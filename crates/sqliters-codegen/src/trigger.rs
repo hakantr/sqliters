@@ -137,16 +137,14 @@ fn triggers_really_exist(p: &mut Parse, tab: TableId, op: u8, changes: ExprListI
             } else if t_op == TK_RETURNING {
                 // The first time a RETURNING trigger is seen, the "op" value tells us what
                 // kind of trigger it is (INSERT, UPDATE, or DELETE).
+                // trigger.c:878 (trunk 42c971b): INSERT RETURNING on a virtual table runs
+                // TRIGGER_AFTER so it sees the rowid chosen by xUpdate.
                 p.trigm(t).op = op;
-                if p.tab(tab).is_virtual() {
-                    if op != TK_INSERT {
-                        let what = if op == TK_DELETE { "DELETE" } else { "UPDATE" };
-                        p.error_msgf("%s RETURNING is not available on virtual tables", &pf![what]);
-                    }
-                    p.trigm(t).tr_tm = TRIGGER_BEFORE as u8;
-                } else {
-                    p.trigm(t).tr_tm = TRIGGER_AFTER as u8;
+                if p.tab(tab).is_virtual() && op != TK_INSERT {
+                    let what = if op == TK_DELETE { "DELETE" } else { "UPDATE" };
+                    p.error_msgf("%s RETURNING is not available on virtual tables", &pf![what]);
                 }
+                p.trigm(t).tr_tm = TRIGGER_AFTER as u8;
                 mask |= p.trig(t).tr_tm as i32;
             } else if b_ret && t_op == TK_INSERT && op == TK_UPDATE && p.is_toplevel() {
                 // Also fire a RETURNING trigger for an UPSERT
@@ -1271,6 +1269,8 @@ pub struct SubParseState {
     current_trigger: Option<TriggerId>,
     nested: u8,
     n_select: i32,
+    n_alias_sel: i32,
+    b_correl_from: bool,
     z_auth_context: Option<String>,
 }
 
@@ -1315,6 +1315,8 @@ fn swap_sub_parse(p: &mut Parse, s: &mut SubParseState) {
     std::mem::swap(&mut p.current_trigger, &mut s.current_trigger);
     std::mem::swap(&mut p.nested, &mut s.nested);
     std::mem::swap(&mut p.n_select, &mut s.n_select);
+    std::mem::swap(&mut p.n_alias_sel, &mut s.n_alias_sel);
+    std::mem::swap(&mut p.b_correl_from, &mut s.b_correl_from);
     std::mem::swap(&mut p.z_auth_context, &mut s.z_auth_context);
 }
 
@@ -1391,6 +1393,8 @@ fn code_row_trigger(p: &mut Parse, trigger: TriggerId, tab: TableId, orconf: i32
         is_nested_trigger: true,
         current_trigger: Some(trigger),
         n_select: p.trig(trigger).n_select,
+        // trigger.c:1459 (trunk f4f1455): always do special compound SELECT processing in triggers
+        has_compound: true,
         // "sSubParse.zAuthContext = pTrigger->zName;"
         z_auth_context: p.trig(trigger).z_name.clone(),
         ..SubParseState::default()

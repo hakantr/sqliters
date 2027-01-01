@@ -2301,3 +2301,115 @@ Koordinatör Adım 6 / Faz 8 Dalga 6B talimatı kapsamında `3a95b10d` (`origin/
 8. **Disk & Süreç Hijyeni:** `/home/hakan/github/sqliters-wt/target/debug` ve tüm geçici dosyalar temizlendi; `sqliters-wt` kaynaklı sahipsiz arka plan süreci **0**; `git push` yapılmadı.
    - **`df -h /home/hakan/github`:** `/dev/sdb1 838G  178G  600G  23% /home/hakan/github`.
    - Çalışma ağacı temiz (`git status --short` yalnızca yerel `tools/c-ref/{report.py,run-all.sh,run-one.sh}`).
+
+
+---
+
+# Tur 52 — `F2.22-A` (Dalga 1): SQLite Trunk `755bcffd → 6f969cc9` C Referans Yenileme ve 33 Çekirdek Planlayıcı/Codegen/Çözümleyici/Authorizer/DDL/DML Commit Portu (2027-01-02)
+
+Koordinatör talimatı kapsamında `beaa22e5` (`origin/main`) tabanı üzerinde `/home/hakan/github/sqliters-wt` (`yetenek` dalı) içinde C referansı resmi SQLite `origin/master` **`6f969cc9a2cc2327dc6a85bdc6e67cd40b16d783`** (`2027-01-01 20:46:49 UTC`, Fossil `8104ba4026874fe06230def74a370fcc4c507c04220c927499eb87b20c7f1bed`, SQLite `3.56.0`) sürümüne güncellendi ve Dalga 1 kapsamındaki 33 çekirdek `src/` commit'i (+ `update.test` ve `misc007.sql` için gereken `762f91d` / `fts5_storage.c:203` eşlik düzeltmeleri) tek C yürütme yolu ve `#![forbid(unsafe_code)]` kurallarıyla port edilip doğrulandı.
+
+## 1. C Referans Ağacı, İkililer ve `PRAGMA compile_options` Farkı
+
+- **Eski yedek:** `/home/hakan/github/sqliters/target/sqlite-ref-755bcffd/` (`test-artifacts/` altında eski ara test çıktıları korundu).
+- **Yeni C referansı (`/home/hakan/github/sqliters/target/sqlite-ref/`):**
+  - `git=6f969cc9a2cc2327dc6a85bdc6e67cd40b16d783`
+  - `fossil=8104ba4026874fe06230def74a370fcc4c507c04220c927499eb87b20c7f1bed`
+  - `date=2027-01-01T20:46:49.217`
+  - Yeniden derlenen ikililer: `testfixture`, `sqlite3_ext`, `sqlite3`, `sqlite3_test`, `sqlite3_o3`, `sqlite3_analyzer`, `sqldiff`, `dbhash`, `sqlite3_rsync`, `cbin/sqlite3 -> ../sqlite3`, `REFERENCE.txt`.
+- **Canlı C çıktısı (`sqlite3_ext` ve `testfixture`):**
+  - `sqlite_version()` = `3.56.0`
+  - `sqlite_source_id()` = `2027-01-01 20:46:49 8104ba4026874fe06230def74a370fcc4c507c04220c927499eb87b20c7f1bed`
+  - `fts5_source_id()` = `fts5: 2027-01-01 20:46:49 8104ba4026874fe06230def74a370fcc4c507c04220c927499eb87b20c7f1bed`
+- **`PRAGMA compile_options` farkı (`755bcffd` → `6f969cc9`):** Hem `sqlite3_ext` hem `testfixture` üzerinde **`0` fark (birebir aynı)**.
+
+## 2. Yerel Commit'ler (`yetenek`, `origin/main` = `beaa22e5` Üzerinde)
+
+1. **`b629db54`** — `Sync SQLITE_SOURCE_ID, FTS5_SOURCE_ID, and test manifest to SQLite 6f969cc9`
+   - `crates/sqliters-types/src/limits.rs`, `crates/sqliters-ext/src/fts5.rs`, `tests/sqlite_test_manifest.json` (`346` test sarmalayıcı manifesti `%100` eşitlendi).
+2. **`2d86681d`** — `Port Wave 1 planner, resolver, SELECT, WHERE, and window fixes from SQLite 6f969cc9`
+   - `crates/sqliters-codegen/src/{consts.rs,expr.rs,exprcode.rs,flatten.rs,resolve.rs,select.rs,sqliteint.rs,trigger.rs,where_.rs,whereexpr.rs,window.rs}`
+3. **`9571634b`** — `Port Wave 1 DDL/DML, trigger, authorizer, FK, pragma, vacuum, and VUpdate fixes from SQLite 6f969cc9`
+   - `crates/sqliters-codegen/src/{auth.rs,build_tab.rs,delete.rs,fkey.rs,insert.rs,pragma.rs,trigger.rs}`, `crates/sqliters-core/src/vdbe_host/vacuum.rs`, `crates/sqliters-vdbe/src/vdbe.rs`
+4. **`7979db9c`** — `Port BtCursor.skipNext reset (762f91d), VACUUM prepare error parity, and FTS5 docsize PREPARE_NO_VTAB`
+   - `crates/sqliters-btree/src/btcursor.rs` (`762f91d`), `crates/sqliters-core/src/vdbe_host/vacuum.rs` (`vacuum.c:38-39`), `crates/sqliters-ext/src/{fts5.rs,fts5/main.rs}` (`fts5_storage.c:203` `SQLITE_PREPARE_NO_VTAB`)
+
+## 3. Dalga 1 Commit-Bazlı Port Tablosu (33 Hedef + 2 Yardımcı)
+
+| # | C Commit | C Kaynağı | Durum | Rust Karşılığı / Kanıt |
+|---:|---|---|---|---|
+| 1 | `e3f7afe` | `src/select.c:5575` | Port edildi (`2d86681d`) | `flatten.rs` `push_down_where_terms`: `compound_has_different_affinities(p, subq)` |
+| 2 | `f4f1455` | `src/trigger.c:1459` | Port edildi (`9571634b`) | `trigger.rs` `code_row_trigger`: `SubParseState { has_compound: true, .. }` |
+| 3 | `3de9c78` | `src/select.c:7129` | Port edildi (`2d86681d`) | `select.rs` `aggregate_idx_epr_ref_to_col_callback`: `TK_COLLATE` koruma + `aff_expr` + `EP_Collate` silinmez |
+| 4 | `bdb37f7` | `src/alter.c:3344` | Port'ta var (doğrulandı) | `vdbe_host.rs:1700` `check_type`: `db.x_auth` bağlantıda hiç sıfırlanmaz, yalnız geçici `prepare_nested` `DbState` içinde `false`; `alterfault.test` 480/480 PASS |
+| 5 | `8aa7567` | `src/expr.c:324` | Port'ta var (no-op) | `expr.rs:212` `sqlite3_expr_coll_seq`: iki `ALWAYS(...)` işareti, Rust `ex.use_x_list() && ex.x_list().nn()` + `for it in &list.a` davranışça eş |
+| 6 | `8a76202` | `src/sqliteInt.h:3848`, `src/select.c:1645,2003,8197` | Port edildi (`2d86681d`) | `consts.rs` `SRT_Discard=6`, `select.rs` `select_inner_loop` (`push_onto_sorter`), `generate_sort_tail` (`SRT_Discard => {}`), `sqlite3_select_body` |
+| 7 | `78f6968` + `d702588` | `src/window.c:958,1077` | Port edildi (`2d86681d`) | `window.rs` `window_int_to_null` + `sqlite3_window_rewrite` içinde `group_by` yerinde dönüştürme |
+| 8 | `6efc9f7` + `974f0c6` | `src/auth.c:229`, `src/select.c:7713,7914` | Port edildi (`2d86681d`, `9571634b`) | `auth.rs` `real_auth_check` (`SQLITE_SELECT` + `SQLITE_IGNORE` → `SQLITE_DENY`), `flatten.rs` `count_of_view_optimization` & `exists_to_join` |
+| 9 | `56383a8` | `src/where.c:5027` | Port edildi (`2d86681d`) | `where_.rs` `where_loop_add_or`: `(jointype & JT_LTORJ) == 0 \|\| constraint_compatible_with_outer_join(...)` |
+| 10 | `5c4b77a` | `src/where.c:4362,7583` | Port edildi (`2d86681d`) | `where_.rs` `where_loop_add_btree` & `sqlite3_where_begin`: `(wctrl_flags & (WHERE_ONEPASS_DESIRED \| WHERE_ONEPASS_MULTIROW)) != WHERE_ONEPASS_DESIRED` |
+| 11 | `78835f8` | `src/insert.c:1538` | Port edildi (`9571634b`) | `insert.rs` `sqlite3_insert`: `if is_view && p.b_returning { sqlite3_table_affinity(p, tab, reg_rowid + 1); }` |
+| 12 | `36b10ec` | `src/pragma.c:430,1785,1798,1829,1871` | Port edildi (`9571634b`) | `pragma.rs` `integrity_ck_has_root` ve `integrity_check_impl` tüm döngüleri |
+| 13 | `d673c95` | `src/vacuum.c:38-39,241` | Port edildi (`9571634b`, `7979db9c`) | `vdbe_host/vacuum.rs`: `ATTACH` sonrası `slot_count() != n_db + 1` → `SQLITE_AUTH` + `execSql` prepare hata mesajı (`vacuum.c:39`) |
+| 14 | `7113a04` | `src/select.c:2533,2545` | Port edildi (`2d86681d`) | `select.rs` `sqlite3_subquery_column_types`: `b_same` denetimi, `SQLITE_AFF_FLEXNUM` yalnız `!b_same` ise |
+| 15 | `318e80e` | `src/expr.c:4802,4815,4839` | Port edildi (`2d86681d`) | `exprcode.rs` `sqlite3_expr_code_generated_column`: `n_depth = 1 + n_height` ile `SQLITE_LIMIT_EXPR_DEPTH` denetimi |
+| 16 | `c905097` | `src/resolve.c:2071`, `src/select.c:6930,6959`, `src/sqliteInt.h:4044` | Port edildi (`2d86681d`) | `sqliteint.rs` `Parse::b_correl_from`, `trigger.rs` `SubParseState`, `resolve.rs`, `select.rs` `select_add_subquery_type_info_first` |
+| 17 | `0ac7ab9` + `e886c70` | `src/expr.c:187,289,303,4947`, `src/select.c:7139,7144` | Port edildi (`2d86681d`) | `expr.rs` `sqlite3_expr_coll_seq` (`TK_AGG_COLUMN && y_tab.is_null()` → `op2`), `exprcode.rs` `sqlite3_expr_to_register`, `select.rs` `y_tab = TableId::NULL` + `op2` |
+| 18 | `ded758b` | `src/expr.c:183,3769` | Port edildi (`2d86681d`) | `expr.rs` `sqlite3_expr_text_may_be_numeric` (`TK_AGG_COLUMN`), `exprcode.rs` `find_in_index_tail` (`IN_INDEX_NOOP`) |
+| 19 | `0afe1da` | `src/select.c:9108,9487` | Port edildi (`2d86681d`) | `select.rs` `WHERE_AGG_DISTINCT` iki noktada `!p.e(fe).has(EP_WinFunc)` |
+| 20 | `b1b913a` | `src/where.c:5450` | Port edildi (`2d86681d`) | `where_.rs` `where_path_satisfies_order_by`: `WO_IN` harmanlama eşliği (`sqlite3_expr_nn_coll_seq` vs `index_in_affinity_ok`) |
+| 21 | `6230f18` | `src/whereexpr.c:1613` | Port edildi (`2d86681d`) | `whereexpr.rs` `expr_analyze`: `SF_Values` → `SF_MultiValue` |
+| 22 | `d2708a6` | `src/delete.c:109` | Port edildi (`9571634b`) | `delete.rs` `tab_is_read_only`: `p.is_nested_trigger && (p.db.flags & SQLITE_Defensive) != 0` |
+| 23 | `b008954` | `src/fkey.c:1151` | Port edildi (`9571634b`) | `fkey.rs` `sqlite3_fk_check`: `if rcauth == SQLITE_IGNORE { b_ignore = true; }` |
+| 24 | `59a3e7b` | `src/delete.c:894,948` | Port edildi (`9571634b`) | `delete.rs` `fk_scans_self` + `sqlite3_generate_row_index_delete` |
+| 25 | `0c13811` | `src/build.c:1403` | Port edildi (`9571634b`) | `build_tab.rs` `sqlite3_start_table`: `if !no_err \|\| p.db.init_busy` |
+| 26 | `f2cdb6d` | `src/expr.c:4286` | Port edildi (`2d86681d`) | `exprcode.rs` `sqlite3_code_subselect`: bileşik kollarda `SF_Distinct` taraması |
+| 27 | `9f59d9e` | `src/pragma.c:1166` | Port edildi (`9571634b`) | `pragma.rs` `PRAGMA synchronous`: `sqlite3_get_int32(z).unwrap_or(0) & 0x7` |
+| 28 | `f75ea82` | `src/resolve.c:56,99`, `src/sqliteInt.h:4064` | Port edildi (`2d86681d`) | `sqliteint.rs` `Parse::n_alias_sel`, `trigger.rs` `SubParseState`, `resolve.rs` `resolve_count_select` + `resolve_alias` |
+| 29 | `fa46979` | `src/insert.c:2702,2736,2750` | Port edildi (`9571634b`) | `insert.rs` `sqlite3_generate_constraint_checks`: `addr_ck_end` + `lbl_conflict` yeniden yönlendirme |
+| 30 | `9aabaa0` + `108dfc9` | `src/select.c:6413,6751,6807` | Port edildi (`2d86681d`) | `select.rs` `is_leftmost_using` + `select_expander` birleşik `USING` sütunu |
+| 31 | `7e00283` | `src/select.c:8755,8783`, `src/sqliteInt.h:4672` | Port edildi (`2d86681d`) | `sqliteint.rs` `CteUse::b_no_order_by`, `select.rs` `select_omit_order_by` + CTE materyalizasyon/yeniden kullanım |
+| 32 | `42c971b` | `src/insert.c:1607`, `src/trigger.c:878`, `src/vdbe.c:9148` | Port edildi (`9571634b`) | `trigger.rs` `triggers_really_exist` (`TRIGGER_AFTER`), `insert.rs` `sqlite3_table_affinity`, `vdbe.rs` `OP_VUpdate` (`a_mem[p3+1].set_int64(rowid)`) |
+| 33 | `49141bf` | `src/expr.c:217`, `src/select.c:4107,4195` | Port edildi (`2d86681d`) | `expr.rs` `expr_add_collate` (`EP_Propagate`), `flatten.rs` `subst_expr` (`EP_Subquery \| EP_HasFunc`) |
+| +1 | `762f91d` *(Dalga 2 ön-alım)* | `src/btree.c:9851,10201` | Port edildi (`7979db9c`) | `btcursor.rs` `bc_insert` & `bc_delete`: `cur.skip_next = 0` (`update-23.0` PASS) |
+| +2 | `fts5_storage.c:203` *(eşlik düzeltmesi)* | `ext/fts5/fts5_storage.c:203` | Port edildi (`7979db9c`) | `fts5.rs:2416,2674`, `fts5/main.rs:1500`: `FTS5_STMT_LOOKUP_DOCSIZE` için `SQLITE_PREPARE_NO_VTAB` (`0x04`) (`misc007.sql` testcase 601 PASS) |
+
+## 4. 18 Tcl Paketi + 3 CLI `.sql` Betiği C (`6f969cc9`) vs Rust Karşılaştırması
+
+| Test Dosyası | C `6f969cc9` (`testfixture` / `sqlite3_ext`) | Rust (`tclsuite` / `sqliters`) | Durum |
+|---|---|---|---|
+| `alterfault.test` | `0 errors / 6085 tests` | `PASS (480 subtests)` | Eşit (`bellek-sayi` sapması, 0 hata) |
+| `auth.test` | `0 errors / 423 tests` | `PASS (422 subtests)` | 0 hata ✓ |
+| `auth2.test` | `0 errors / 24 tests` | `PASS (23 subtests)` | 0 hata ✓ |
+| `conflict4.test` | `0 errors / 33 tests` | `PASS (32 subtests)` | 0 hata ✓ |
+| `distinctagg.test` | `0 errors / 76 tests` | `PASS (75 subtests)` | 0 hata ✓ |
+| `expridx2.test` | `0 errors / 22 tests` | `PASS (21 subtests)` | 0 hata ✓ |
+| `fkey2.test` | `0 errors / 1227 tests` | `PASS (1226 subtests)` | 0 hata ✓ |
+| `minmax3.test` | `0 errors / 53 tests` | `PASS (52 subtests)` | 0 hata ✓ |
+| `pragma.test` | `0 errors / 238 tests` | `PASS (237 subtests)` | 0 hata ✓ |
+| `returning1.test` | `0 errors / 113 tests` | `PASS (112 subtests)` | 0 hata ✓ |
+| `rowvalue.test` | `0 errors / 314 tests` | `PASS (313 subtests)` | 0 hata ✓ |
+| `schemareset.test` | `0 errors / 277 tests` | `PASS (60 subtests)` | Eşit (`bellek-sayi` sapması, 0 hata) |
+| `shadowname.test` | `0 errors / 16 tests` | `PASS (15 subtests)` | 0 hata ✓ |
+| `sqllimits1.test` | `0 errors / 3168 tests` | `PASS (3167 subtests)` | 0 hata ✓ |
+| `subquery2.test` | `0 errors / 36 tests` | `PASS (35 subtests)` | 0 hata ✓ |
+| `update.test` | `0 errors / 144 tests` | `PASS (143 subtests)` | 0 hata ✓ |
+| `vacuum2.test` | `0 errors / 51 tests` | `PASS (50 subtests)` | 0 hata ✓ |
+| `where7.test` | `0 errors / 2032 tests` | `PASS (2031 subtests)` | 0 hata ✓ |
+| `misc005.sql` | `156 tests run with 0 errors` | `156 tests run with 0 errors` | Birebir eşit ✓ |
+| `misc006.sql` | `42 tests run with 0 errors` | `42 tests run with 0 errors` | Birebir eşit ✓ |
+| `misc007.sql` | `88 tests run with 0 errors` | `88 tests run with 0 errors` | Birebir eşit ✓ |
+
+## 5. Zorunlu Doğrulama Kapıları ve Disk/Süreç Hijyeni
+
+1. **`python3 tools/generate_sqlite_test_wrappers.py --check`:** **PASS** (`346` manifest girdisi, `134` etkin, `212` ignored `%100` eşit).
+2. **`python3 tools/c-ref/safety_audit.py`:** **PASS** (`12` Cargo manifest, `0` harici crate, `946` sys-dışı `.rs` / `0` `unsafe`, `5` `sys/` dosyası / `77` `unsafe` / `0` eksik `// SAFETY:`).
+3. **`cargo clippy -j 8 --workspace --all-targets -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+4. **`cargo clippy -j 8 --workspace --all-features -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+5. **`PATH=/home/hakan/github/sqliters/target/sqlite-ref/cbin:$PATH cargo test -j 8 --test phase2_multidb_gate --test phase3_view_upsert_dropcol_cte`:** **PASS** (`phase2_multidb_gate` **6/6**, `phase3_view_upsert_dropcol_cte` **3/3**).
+6. **Disk & Süreç Hijyeni:** `/home/hakan/github/sqliters-wt/target/debug`, `/tmp/sqliters-w1-*`, `target/c-ref-runs/tmp/*`, `tools/__pycache__` temizlendi; `target/sqlite-ref*` korundu; `sqliters-wt` kaynaklı sahipsiz arka plan süreci **0**; `git push` yapılmadı.
+   - **`df -h /home/hakan/github`:** `/dev/sdb1  838G  362G  418G  47% /home/hakan/github`.
+
+## 6. Sıradaki İş
+
+- Koordinatör doğrulaması ve `main` birleştirmesi sonrası **Dalga 2 (`F2.22-B`)**: kalan C trunk (`755bcffd..6f969cc9`) VDBE / B-tree / Pager / JSON / FTS5 / R-Tree / CLI / uzantı commit'lerinin incelenmesi ve port edilmesi.
