@@ -2411,8 +2411,9 @@ impl Fts5Table {
         // variable iOrigin.
         let mut i_origin: i64 = 0;
         state.stmts.prepare(STG_STMT_LOOKUP_DOCSIZE, ctx, &state.sql_lookup_docsize)?;
+        // fts5_storage.c:203: FTS5_STMT_LOOKUP_DOCSIZE uses SQLITE_PREPARE_NO_VTAB (0x04).
         if let Some(row) = ctx
-            .query_sql_first_row_flags(&state.sql_lookup_docsize, &[Value::Integer(rowid)], 0)
+            .query_sql_first_row_flags(&state.sql_lookup_docsize, &[Value::Integer(rowid)], 0x04)
             .map_err(rc_only)?
         {
             let n_cols = self.cfg.columns.len();
@@ -2667,10 +2668,10 @@ impl Fts5Table {
                 let i_rowid = row.first().map_or(0, Value::to_integer_lossy);
                 let mut a_col_size: Vec<i64> = Vec::new();
                 if self.cfg.columnsize {
-                    // sqlite3Fts5StorageDocsize
+                    // sqlite3Fts5StorageDocsize (fts5_storage.c:203: SQLITE_PREPARE_NO_VTAB = 0x04)
                     state.stmts.prepare(STG_STMT_LOOKUP_DOCSIZE, ctx, &state.sql_lookup_docsize)?;
                     let stored = ctx
-                        .query_sql_first_row_flags(&state.sql_lookup_docsize, &[Value::Integer(i_rowid)], 0)
+                        .query_sql_first_row_flags(&state.sql_lookup_docsize, &[Value::Integer(i_rowid)], 0x04)
                         .map_err(rc_only)?;
                     let blob: Option<Vec<u8>> = stored.and_then(|r| match r.into_iter().next() {
                         Some(Value::Blob(b) | Value::RawText(b)) => Some(b),

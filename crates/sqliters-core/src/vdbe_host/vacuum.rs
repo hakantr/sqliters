@@ -76,7 +76,11 @@ impl WriteHost<'_, '_> {
         };
         let prog = match res {
             PrepareResult::Program(p) => p,
-            PrepareResult::Error { code, message, .. } => return Err(SqliteError::with_extended(code, message)),
+            // vacuum.c:38-39: execSql() returns rc directly when sqlite3_prepare_v2() fails,
+            // without setting *pzErrMsg, so sqlite3_errmsg() yields sqlite3_errstr(rc).
+            PrepareResult::Error { code, .. } => {
+                return Err(SqliteError::with_extended(code, ErrorCode::from_raw_primary(code).as_str()));
+            }
             PrepareResult::Unsupported(why) => {
                 return Err(SqliteError::new(ErrorCode::Internal, format!("VACUUM: {why}")));
             }
