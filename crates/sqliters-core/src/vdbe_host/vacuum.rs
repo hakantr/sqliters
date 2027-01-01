@@ -260,8 +260,10 @@ impl WriteHost<'_, '_> {
 
         // "rc = execSqlF(db, pzErrMsg, "ATTACH %Q AS %s", zOut, zDbVacuum);"
         self.vacuum_exec_sql(&format!("ATTACH {} AS {}", quote_q(z_out), z_db_vacuum)).map_err(wrap)?;
+        // vacuum.c:241 (trunk d673c95): if the authorizer returned SQLITE_IGNORE for the
+        // ATTACH, fail with SQLITE_AUTH just as for SQLITE_DENY.
         if self.ctx.inner.db_set.slot_count() != n_db + 1 {
-            return Err(Clean(SqliteError::misuse("vacuum database not attached")));
+            return Err(Clean(SqliteError::new(ErrorCode::Auth, ErrorCode::Auth.as_str())));
         }
         let temp_id = DatabaseId(n_db);
         let mut n_res = self

@@ -723,14 +723,16 @@ pub fn sqlite3_fk_check(p: &mut Parse, tab: TableId, reg_old: i32, reg_new: i32,
             if ai_col[i] == p.tab(tab).i_p_key as i32 {
                 ai_col[i] = -1;
             }
-            // "Request permission to read the parent key columns. If the authorization
-            // callback returns SQLITE_IGNORE, behave as if any values read from the parent
-            // table are NULL."
+            // fkey.c:1145 (trunk b008954): if the authorization callback returns SQLITE_IGNORE
+            // for any parent key column, behave as if any values read from the parent table
+            // are NULL.
             if p.db.x_auth {
                 let i_col = if idx.nn() { p.idx(idx).ai_column[i] as usize } else { p.tab(to).i_p_key as usize };
                 let (z_to, z_col) = (p.tab(to).z_name.clone(), p.tab(to).a_col[i_col].z_cn_name.clone());
                 let rcauth = crate::auth::sqlite3_auth_read_col(p, &z_to, &z_col, i_db as usize);
-                b_ignore = rcauth == crate::auth::SQLITE_IGNORE;
+                if rcauth == crate::auth::SQLITE_IGNORE {
+                    b_ignore = true;
+                }
             }
         }
 

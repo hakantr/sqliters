@@ -79,6 +79,11 @@ fn tab_is_read_only(p: &mut Parse, tab: TableId) -> bool {
     if (flags & TF_Readonly) != 0 {
         return !sqlite3_writable_schema(p) && p.nested == 0;
     }
+    // delete.c:109 (trunk d2708a6): a trigger may not write to a shadow table in defensive
+    // mode, even when it fires from within SQL run by the virtual table itself.
+    if p.is_nested_trigger && (p.db.flags & SQLITE_Defensive) != 0 {
+        return true;
+    }
     // "assert( pTab->tabFlags & TF_Shadow ); return sqlite3ReadOnlyShadowTables(db);"
     crate::ddl::sqlite3_read_only_shadow_tables(p)
 }
@@ -656,6 +661,16 @@ pub fn sqlite3_generate_row_delete(
     p.v.resolve_label(i_label);
 }
 
+/// `fkScansSelf(pParse, pTab)` (`delete.c:894`, trunk 59a3e7b): return true if foreign key
+/// checks for an UPDATE of `tab` might scan the indexes of `tab` itself after old index
+/// entries are deleted and before new ones are inserted.
+fn fk_scans_self(p: &Parse, tab: TableId) -> bool {
+    if (p.db.flags & SQLITE_ForeignKeys) == 0 {
+        return false;
+    }
+    crate::fkey::sqlite3_fk_references(p, tab).into_iter().any(|(from_tab, _)| from_tab == tab)
+}
+
 /// `sqlite3GenerateRowIndexDelete(pParse, pTab, iDataCur, iIdxCur, aRegIdx, iIdxNoSeek)`:
 /// this routine generates VDBE code that causes the deletion of all index entries
 /// associated with a single row of a single table, pTab.
@@ -683,7 +698,7 @@ pub fn sqlite3_generate_row_index_delete(p: &mut Parse, tab: TableId, i_data_cur
         #[cfg(not(feature = "x-deferred-unique"))]
         let prefix_only = true;
         r1 = sqlite3_generate_index_key_full(p, ix, i_data_cur, 0, prefix_only, Some(&mut i_part_idx_label), prior, r1);
-        if p.idx(ix).b_has_expr {
+        if p.idx(ix).b_has_expr && !fk_scans_self(p, tab) {
             if let Some(a) = a_reg_idx {
                 p3 = a[i];
             }

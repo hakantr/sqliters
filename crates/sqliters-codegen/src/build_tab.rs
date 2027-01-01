@@ -324,11 +324,13 @@ pub fn sqlite3_start_table(
         let z_db = p.db.a_db[i_db as usize].z_db_s_name.clone();
         let t = crate::schema::sqlite3_find_table(p, &z_name, Some(&z_db));
         if t.nn() {
-            if !no_err {
+            // build.c:1403 (trunk 0c13811): report corruption if a schema entry contains
+            // IF NOT EXISTS for a table/view that already exists.
+            if !no_err || p.db.init_busy {
                 let what = if p.tab(t).is_view() { "view" } else { "table" };
                 let msg = pfmsg("%s %s already exists", pf![what, p.tok_str(&name)]);
                 p.error_msg_tok(msg, &name);
-            } else if !p.db.init_busy {
+            } else {
                 crate::build::sqlite3_code_verify_schema(p, i_db);
                 crate::ddl::sqlite3_force_not_read_only(p);
             }

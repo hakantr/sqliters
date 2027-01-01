@@ -1090,8 +1090,9 @@ pub fn sqlite3_pragma(
                 if !p.db.auto_commit {
                     p.error_msg("Safety level may not be changed inside a transaction");
                 } else if i_db != 1 {
+                    // pragma.c:1166 (trunk 9f59d9e): mask to 0x7 before adding 1
                     let level = if z.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-                        sqlite3_get_int32(z).unwrap_or(0)
+                        sqlite3_get_int32(z).unwrap_or(0) & 0x7
                     } else {
                         i32::from(get_safety_level(z, false, 1))
                     };
@@ -1271,6 +1272,12 @@ fn table_skip_integrity_check(p: &Parse, tab: TableId, obj_tab: TableId) -> bool
     }
 }
 
+/// pragma.c:430 (trunk 36b10ec), `integrityCkHasRoot`: views and virtual tables have root
+/// page 0; leave them out of a full check because a 0 in slot 0 means a partial check.
+fn integrity_ck_has_root(p: &Parse, tab: TableId, obj_tab: TableId) -> bool {
+    p.tab(tab).has_rowid() && (obj_tab.nn() || p.tab(tab).is_ordinary())
+}
+
 /// pragma.c:1701–2226, PragTyp_INTEGRITY_CHECK: `PRAGMA [schema.]integrity_check[(N|table)]`
 /// and `PRAGMA [schema.]quick_check[(N|table)]`. `explicit_db`: the pragma named a schema
 /// (`pId2->z`); `value`: the argument token (`pValue`).
@@ -1329,7 +1336,7 @@ fn integrity_check_impl(
             if table_skip_integrity_check(p, tab, obj_tab) {
                 continue;
             }
-            if p.tab(tab).has_rowid() {
+            if integrity_ck_has_root(p, tab, obj_tab) {
                 a_root.push(p.tab(tab).tnum);
             }
             for &ix in &p.tab(tab).p_index {
@@ -1365,11 +1372,13 @@ fn integrity_check_impl(
                 continue;
             }
             let idxs = p.tab(tab).p_index.clone();
-            let i_tab = if p.tab(tab).has_rowid() {
+            let i_tab = if integrity_ck_has_root(p, tab, obj_tab) {
                 cnt += 1;
                 cnt - 1
-            } else {
+            } else if !p.tab(tab).has_rowid() {
                 cnt + idxs.iter().take_while(|&&ix| !p.idx(ix).is_primary_key()).count() as i32
+            } else {
+                0
             };
             for ix in idxs {
                 if p.idx(ix).p_part_idx_where.is_null() {
@@ -1390,8 +1399,8 @@ fn integrity_check_impl(
             if table_skip_integrity_check(p, tab, obj_tab) {
                 continue;
             }
-            // (trunk 97c66fe) Count the indexes the same way as for aRoot[] above
-            if p.tab(tab).has_rowid() {
+            // (trunk 97c66fe, 36b10ec) Count the indexes the same way as for aRoot[] above
+            if integrity_ck_has_root(p, tab, obj_tab) {
                 cnt += 1;
             }
             let reg_idx_cnt = 8 + cnt; // reg[regIdxCnt+j] is the size of index j
