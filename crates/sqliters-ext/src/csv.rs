@@ -147,11 +147,14 @@ impl CsvReader {
                             break;
                         }
                         if pc == i32::from(b'"') && c != i32::from(b'\r') {
-                            self.errmsg(format!("line {}: unescaped \" character", self.n_line));
+                            self.errmsg(format!("line {}: unescaped \" character", self.n_line + 1));
                             break;
                         }
                         if c == EOF {
-                            self.errmsg(format!("line {start_line}: unterminated \"-quoted field\n"));
+                            self.errmsg(format!(
+                                "line {}: unterminated \"-quoted field",
+                                start_line + 1
+                            ));
                             self.c_term = c as i8 as i32;
                             break;
                         }
@@ -367,6 +370,16 @@ impl CsvModule {
                     }
                 } else {
                     tab_cols = n_col;
+                    if b_header == 1 {
+                        // csv.c:627 (trunk 49c7714): skip the header when schema= and columns=
+                        // are both specified.
+                        loop {
+                            rdr.read_one_field();
+                            if rdr.c_term != i32::from(b',') {
+                                break;
+                            }
+                        }
+                    }
                 }
                 schema
             }
@@ -423,7 +436,11 @@ impl CsvModule {
                 s
             }
         };
+        if !rdr.err.is_empty() {
+            return fail(&rdr);
+        }
         let i_start = if b_header != 1 { 0 } else { rdr.i_in };
+        let n_line_start = if b_header == 1 { rdr.n_line } else { 0 };
         rdr.reset();
         if let Err(e) = ctx.declare_vtab(&schema) {
             // (sqlite3_errmsg(db) after a declare failure that has no message of its own)
@@ -439,6 +456,7 @@ impl CsvModule {
             filename,
             data,
             i_start,
+            n_line_start,
             n_col: tab_cols.max(0) as usize,
             tst_flags,
             writable: self.writable,
@@ -478,6 +496,8 @@ struct CsvTable {
     data: Option<String>,
     /// `iStart`: the offset of the data after the header line
     i_start: usize,
+    /// `nLineStart`: number of lines before `iStart` (`csv.c:322`, trunk `5102cbb`)
+    n_line_start: i64,
     n_col: usize,
     tst_flags: u32,
     writable: bool,
@@ -514,6 +534,7 @@ impl VirtualTable for CsvTable {
         Ok(Box::new(CsvCursor {
             rdr,
             i_start: self.i_start,
+            n_line_start: self.n_line_start,
             n_col: self.n_col,
             az_val: vec![None; self.n_col],
             i_rowid: 0,
@@ -531,6 +552,7 @@ impl VirtualTable for CsvTable {
 struct CsvCursor {
     rdr: CsvReader,
     i_start: usize,
+    n_line_start: i64,
     n_col: usize,
     /// `azVal`: the value of the current row
     az_val: Vec<Option<Vec<u8>>>,
@@ -540,7 +562,7 @@ struct CsvCursor {
 
 impl CsvCursor {
     /// `csvtabNext()`
-    fn advance(&mut self) {
+    fn advance(&mut self) -> Result<()> {
         let mut i = 0;
         let mut have;
         loop {
@@ -556,15 +578,26 @@ impl CsvCursor {
                 break;
             }
         }
+        // csv.c:770 (trunk 5102cbb): report malformed quoted fields and OOMs as errors.
+        if !self.rdr.err.is_empty() {
+            return Err(SqliteError::new(ErrorCode::Error, self.rdr.err.clone()));
+        }
         if !have && i == 0 {
             self.i_rowid = -1;
         } else {
             self.i_rowid += 1;
-            while i < self.n_col {
+            // csv.c:767 (trunk 3698270): input ending with ',' yields an empty string for that
+            // trailing field, while missing columns are NULL-filled.
+            if !have && i < self.n_col {
                 self.az_val[i] = Some(Vec::new());
                 i += 1;
             }
+            while i < self.n_col {
+                self.az_val[i] = None;
+                i += 1;
+            }
         }
+        Ok(())
     }
 }
 
@@ -578,16 +611,18 @@ impl VirtualCursor for CsvCursor {
         _args: &[Value],
     ) -> Result<()> {
         self.i_rowid = 0;
+        self.rdr.n_line = self.n_line_start;
+        // csv.c:844 (trunk f940917): skip UTF-8 BOM on every scan when starting at offset 0.
+        self.rdr.b_not_first = self.i_start > 0;
+        self.rdr.err.clear();
         // (csv_append(&pCur->rdr, 0): the field buffer is always allocated)
         self.rdr.z_alloc = true;
         self.rdr.i_in = self.i_start;
-        self.advance();
-        Ok(())
+        self.advance()
     }
 
     fn next(&mut self) -> Result<()> {
-        self.advance();
-        Ok(())
+        self.advance()
     }
 
     fn eof(&self) -> bool {

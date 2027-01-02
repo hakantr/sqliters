@@ -293,6 +293,8 @@ pub fn register_basexx(conn: &Connection) -> Result<()> {
                 }
                 Ok(RuntimeValue::plain(Value::Blob(from_base64(&bytes))))
             }
+            // base64.c:280 (trunk b9959ed): NULL input returns NULL.
+            Value::Null => Ok(RuntimeValue::null()),
             _ => Err(err("base64 accepts only blob or text")),
         }
     })?;
@@ -303,10 +305,9 @@ pub fn register_basexx(conn: &Connection) -> Result<()> {
         |args| match &args[0].value {
             Value::Text(_) => {
                 let bytes = text_bytes(&args[0]);
-                // allBase85(): base85 numerals and isspace() up to the first NUL
+                // allBase85() (base85.c:257, trunk 4d53a16): do not treat NUL as terminator.
                 let all = bytes
                     .iter()
-                    .take_while(|&&c| c != 0)
                     .all(|&c| is_b85(c) || matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'));
                 Ok(RuntimeValue::plain(Value::Integer(i64::from(all))))
             }
@@ -334,6 +335,8 @@ pub fn register_basexx(conn: &Connection) -> Result<()> {
                 }
                 Ok(RuntimeValue::plain(Value::Blob(from_base85(&bytes))))
             }
+            // base85.c:340 (trunk b9959ed): NULL input returns NULL.
+            Value::Null => Ok(RuntimeValue::null()),
             _ => Err(err("base85 accepts only blob or text.")),
         }
     })?;
