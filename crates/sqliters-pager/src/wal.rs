@@ -1797,7 +1797,8 @@ impl Wal {
                 return Err(e);
             }
         };
-        if sz_wal < WAL_HDRSIZE as u64 {
+        // wal.c:2954 (trunk 4358475): treat a WAL file with only a header (0 frames) as empty
+        if sz_wal <= WAL_HDRSIZE as u64 {
             *changed = true;
             if self.hdr.mx_frame == 0 {
                 return Ok(TryBeginOutcome::Ok);
@@ -2262,6 +2263,13 @@ impl Wal {
             ));
         }
         let sz_frame = (WAL_FRAME_HDRSIZE as u64) + u64::from(page_size);
+        // wal.c:4268 (trunk 3ecd3ab): record original WAL file size before writing frames;
+        // frames extending past `sz_file` write in-order, overwrites write data-first.
+        let sz_file = self
+            .wal_file
+            .as_deref()
+            .expect("checked Some")
+            .file_size()?;
         let mut i_offset = wal_frame_offset(i_frame + 1, page_size);
         let mut appended_pgnos: Vec<Pgno> = Vec::with_capacity(frames.len());
         let mut last_idx: Option<usize> = None;
@@ -2340,15 +2348,28 @@ impl Wal {
                 )
             };
             self.hdr.frame_cksum = next_cksum;
-            if use_vectored {
+            // wal.c:4084 (trunk 3ecd3ab): use vectored in-order append only when the frame
+            // extends past the original WAL file size (`i_offset + sz_frame > sz_file`).
+            if use_vectored && i_offset + sz_frame > sz_file {
                 if vec_hdrs.is_empty() {
                     vec_start_off = i_offset;
                 }
                 vec_hdrs.push(fhdr);
                 vec_data.push(frame.data);
             } else {
+                if !vec_hdrs.is_empty() {
+                    let wal_fd = self.wal_file.as_deref().expect("checked Some");
+                    let mut slices: Vec<&[u8]> = Vec::with_capacity(vec_hdrs.len() * 2);
+                    for (h, d) in vec_hdrs.iter().zip(vec_data.iter()) {
+                        slices.push(h.as_slice());
+                        slices.push(*d);
+                    }
+                    wal_fd.write_vectored_at(&slices, vec_start_off)?;
+                    vec_hdrs.clear();
+                    vec_data.clear();
+                }
                 let wal_fd = self.wal_file.as_deref().expect("checked Some");
-                Self::wal_write_one_frame(wal_fd, &fhdr, frame.data, i_offset, 0, None)?;
+                Self::wal_write_one_frame(wal_fd, &fhdr, frame.data, i_offset, 0, None, sz_file)?;
             }
             i_offset += sz_frame;
             appended_pgnos.push(frame.pgno);
@@ -2398,6 +2419,7 @@ impl Wal {
                             i_offset,
                             i_sync_point,
                             Some(w_sync),
+                            sz_file,
                         )?;
                         i_offset += sz_frame;
                         n_extra += 1;
@@ -2452,11 +2474,11 @@ impl Wal {
         Ok(())
     }
 
-    /// `walWriteOneFrame` (trunk b712057, wal.c:4070): a frame that reaches the sync point
-    /// (a padding frame) is written header first so that nothing ahead of the sync point is
-    /// written after the sync; every other frame is written page data first, then the frame
-    /// header, so a crash of the process never leaves a header that vouches for stale data.
-    /// `sync_point == 0` means no sync point (`p->iSyncPoint`).
+    /// `walWriteOneFrame` (trunk b712057, 3ecd3ab, wal.c:4084):
+    /// - If the frame extends past `sz_file` (appending to / enlarging the WAL), write in order
+    ///   (frame header then page data) for performance with no loss of crash safety.
+    /// - Otherwise, if the padding frame reaches the sync point, write in order around the sync.
+    /// - Otherwise (overwriting an existing WAL file), write page data first, then frame header.
     fn wal_write_one_frame(
         wal_fd: &dyn VfsFile,
         fhdr: &[u8],
@@ -2464,16 +2486,26 @@ impl Wal {
         offset: u64,
         sync_point: u64,
         sync_flags: Option<SyncFlags>,
+        sz_file: u64,
     ) -> Result<()> {
         let data_off = offset + (WAL_FRAME_HDRSIZE as u64);
+        let frame_end = data_off + data.len() as u64;
+        if frame_end > sz_file {
+            if let Some(flags) = sync_flags {
+                Self::write_with_sync_point(wal_fd, fhdr, offset, sync_point, flags)?;
+                return Self::write_with_sync_point(wal_fd, data, data_off, sync_point, flags);
+            }
+            wal_fd.write_at(fhdr, offset)?;
+            return wal_fd.write_at(data, data_off);
+        }
         if let Some(flags) = sync_flags
             && offset < sync_point
-            && offset + (WAL_FRAME_HDRSIZE as u64) + data.len() as u64 >= sync_point
+            && frame_end >= sync_point
         {
             Self::write_with_sync_point(wal_fd, fhdr, offset, sync_point, flags)?;
             return Self::write_with_sync_point(wal_fd, data, data_off, sync_point, flags);
         }
-        // Write the page data before the frame header.
+        // Write the page data before the frame header when overwriting an existing WAL.
         wal_fd.write_at(data, data_off)?;
         wal_fd.write_at(fhdr, offset)
     }

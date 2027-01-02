@@ -2152,9 +2152,10 @@ impl Pager {
     }
 
     /// getAndInitPage: acquire a b-tree cursor page with the cursor's PAGER_GET_READONLY flag.
+    /// pager.c:5789 (trunk 92981fe): never mmap the last page (`pgno < dbSize`).
     #[inline]
     pub fn pin_btree_page(&mut self, pgno: Pgno, readonly: bool) -> Result<PageSource> {
-        if self.use_fetch && pgno > 1 && pgno <= self.page_count.max(self.db_size) {
+        if self.use_fetch && pgno > 1 && pgno < self.page_count.max(self.db_size) {
             if let Some(source) = self.pin_mapped_page(pgno, readonly, true)? {
                 return Ok(source);
             }
@@ -2195,9 +2196,10 @@ impl Pager {
     }
 
     /// sqlite3PagerGet with PAGER_GET_READONLY for raw pages such as overflow pages.
+    /// pager.c:5789 (trunk 92981fe): never mmap the last page (`pgno < dbSize`).
     #[inline]
     pub fn pin_readonly_page(&mut self, pgno: Pgno) -> Result<PageSource> {
-        if self.use_fetch && pgno > 1
+        if self.use_fetch && pgno > 1 && pgno < self.page_count.max(self.db_size)
             && let Some(source) = self.pin_mapped_page(pgno, true, false)?
         {
             return Ok(source);
@@ -3171,6 +3173,18 @@ impl Pager {
                     wal.close(db_f, ckpt_sync, false)
                 }
             };
+            self.fix_mmap_limit();
+            // pager.c:7855 (trunk 096bf34): delete a WAL file kept by SQLITE_FCNTL_PERSIST_WAL
+            // when leaving WAL mode, otherwise the next shared lock re-enters WAL mode.
+            if close_res.is_ok()
+                && let Some(wp) = self.wal_path.as_deref()
+            {
+                let _ = self.vfs.delete(wp, false);
+            }
+            // pager.c:7862 (trunk 3f88284): reset dbFileVers so the page cache is invalidated
+            // at the next shared lock even if a WAL commit did not touch page 1.
+            self.db_file_vers.fill(0xff);
+            self.db_file_vers_cc = u32::MAX;
             if let Err(e) = close_res {
                 if self.locking_mode == LockingMode::Normal {
                     let _ = self.unlock_db_file(LockLevel::Shared);
@@ -10114,9 +10128,9 @@ mod tests {
         // walRewriteChecksums re-chains them.
         for (i, (pgno, n_truncate)) in [(6u32, 0u32), (8, 8)].into_iter().enumerate() {
             let frame_offset = run.frame_offset(m + 4 + i as u32);
-            // (trunk b712057, walWriteOneFrame: page data first, then the frame header)
-            let (page_offset, page) = writes[2 + 2 * i];
-            let (offset, header) = writes[3 + 2 * i];
+            // (trunk 3ecd3ab, walWriteOneFrame: appending past szFile writes header then data)
+            let (offset, header) = writes[2 + 2 * i];
+            let (page_offset, page) = writes[3 + 2 * i];
             assert_eq!(offset, frame_offset);
             assert_eq!(header.len(), WAL_FRAME_HDRSIZE);
             assert_eq!(page_offset, frame_offset + WAL_FRAME_HDRSIZE as u64);
@@ -10191,27 +10205,27 @@ mod tests {
             };
             assert_eq!(*off, run.frame_offset(m + 2) + WAL_FRAME_HDRSIZE as u64);
             assert_eq!(data.len(), run.page_size);
-            // (page data first, then the header: trunk b712057)
+            // (appending past szFile writes frame header first, then page data: trunk 3ecd3ab)
             let WalOp::Write { off, data } = &run.ops[7] else {
-                panic!("appended spill page expected")
-            };
-            assert_eq!(*off, run.frame_offset(m + 4) + WAL_FRAME_HDRSIZE as u64);
-            assert_eq!(data.len(), run.page_size);
-            let WalOp::Write { off, data } = &run.ops[8] else {
                 panic!("appended spill frame header expected")
             };
             assert_eq!(*off, run.frame_offset(m + 4));
             assert_eq!(&data[0..4], &6u32.to_be_bytes());
             assert_eq!(&data[4..24], &[0u8; 20], "spill frame written unchained");
+            let WalOp::Write { off, data } = &run.ops[8] else {
+                panic!("appended spill page expected")
+            };
+            assert_eq!(*off, run.frame_offset(m + 4) + WAL_FRAME_HDRSIZE as u64);
+            assert_eq!(data.len(), run.page_size);
             assert_eq!(run.commit_start, 9);
             // COMMIT: page 8 appended as an unchained commit frame, then 4 header rewrites.
             let writes = run.commit_writes();
             assert_eq!(writes.len(), 6);
-            assert_eq!(writes[0].0, run.frame_offset(m + 5) + WAL_FRAME_HDRSIZE as u64);
-            assert_eq!(writes[1].0, run.frame_offset(m + 5));
-            assert_eq!(&writes[1].1[0..4], &8u32.to_be_bytes());
-            assert_eq!(&writes[1].1[4..8], &8u32.to_be_bytes());
-            assert_eq!(&writes[1].1[8..24], &[0u8; 16]);
+            assert_eq!(writes[0].0, run.frame_offset(m + 5));
+            assert_eq!(&writes[0].1[0..4], &8u32.to_be_bytes());
+            assert_eq!(&writes[0].1[4..8], &8u32.to_be_bytes());
+            assert_eq!(&writes[0].1[8..24], &[0u8; 16]);
+            assert_eq!(writes[1].0, run.frame_offset(m + 5) + WAL_FRAME_HDRSIZE as u64);
             let pre_rewrite = run.image_after(run.commit_start + 2);
             assert_eq!(run.valid_chain(&pre_rewrite), (m + 1, 0));
             assert_eq!(run.valid_chain(&run.final_wal), (m + 5, 8));
@@ -10247,26 +10261,26 @@ mod tests {
         };
         assert_eq!(*off, run.frame_offset(1) + WAL_FRAME_HDRSIZE as u64);
         assert_eq!(data.len(), run.page_size);
-        // (page data first, then the header: trunk b712057)
+        // (appending past szFile writes frame header first, then page data: trunk 3ecd3ab)
         let WalOp::Write { off, data } = &run.ops[7] else {
-            panic!("appended spill page expected")
-        };
-        assert_eq!(*off, run.frame_offset(3) + WAL_FRAME_HDRSIZE as u64);
-        assert_eq!(data.len(), run.page_size);
-        let WalOp::Write { off, data } = &run.ops[8] else {
             panic!("appended spill frame header expected")
         };
         assert_eq!(*off, run.frame_offset(3));
         assert_eq!(&data[4..24], &[0u8; 20]);
+        let WalOp::Write { off, data } = &run.ops[8] else {
+            panic!("appended spill page expected")
+        };
+        assert_eq!(*off, run.frame_offset(3) + WAL_FRAME_HDRSIZE as u64);
+        assert_eq!(data.len(), run.page_size);
         assert_eq!(run.commit_start, 9);
         // COMMIT appends page 8 as an unchained commit frame at frame 4 ...
         let writes = run.commit_writes();
-        assert_eq!(writes[0].0, run.frame_offset(4) + WAL_FRAME_HDRSIZE as u64);
-        assert_eq!(writes[1].0, run.frame_offset(4));
-        assert_eq!(writes[1].1.len(), WAL_FRAME_HDRSIZE);
-        assert_eq!(&writes[1].1[0..4], &8u32.to_be_bytes());
-        assert_eq!(&writes[1].1[4..8], &8u32.to_be_bytes());
-        assert_eq!(&writes[1].1[8..24], &[0u8; 16]);
+        assert_eq!(writes[0].0, run.frame_offset(4));
+        assert_eq!(writes[0].1.len(), WAL_FRAME_HDRSIZE);
+        assert_eq!(&writes[0].1[0..4], &8u32.to_be_bytes());
+        assert_eq!(&writes[0].1[4..8], &8u32.to_be_bytes());
+        assert_eq!(&writes[0].1[8..24], &[0u8; 16]);
+        assert_eq!(writes[1].0, run.frame_offset(4) + WAL_FRAME_HDRSIZE as u64);
         let pre_rewrite = run.image_after(run.commit_start + 2);
         assert_eq!(run.valid_chain(&pre_rewrite), (0, 0));
         // ... rewrites the headers of frames 1..=4 starting from the WAL-header checksum ...
@@ -10314,8 +10328,8 @@ mod tests {
         // Spills: m+1 (page 2), m+2 (page 3); page 3 in place over m+2, m+3 (page 6) unchained;
         // under the savepoint m+4 (page 4) and m+5 (page 7), both unchained.
         assert_eq!(run.commit_start, 11);
-        // (every appended frame is its page data, then its header: trunk b712057)
-        for (op, frame_no) in [(6usize, m + 3), (8, m + 4), (10, m + 5)] {
+        // (every appended spill frame past szFile writes header then page data: trunk 3ecd3ab)
+        for (op, frame_no) in [(5usize, m + 3), (7, m + 4), (9, m + 5)] {
             let WalOp::Write { off, data } = &run.ops[op] else {
                 panic!("appended spill frame expected")
             };
@@ -10328,17 +10342,23 @@ mod tests {
         }
         // COMMIT appends from frame m+4 again (the savepoint rollback dropped m+4 and m+5),
         // every frame unchained, the last one carrying the commit size.
+        // Frames m+4 and m+5 overwrite rolled-back slots within szFile (data then header);
+        // frames past m+5 append beyond szFile (header then data, trunk 3ecd3ab).
         let writes = run.commit_writes();
         let n_appended = writes.chunks_exact(2).enumerate()
             .take_while(|(index, pair)| {
                 let offset = run.frame_offset(m + 4 + *index as u32);
-                pair[1].0 == offset && pair[0].0 == offset + WAL_FRAME_HDRSIZE as u64
+                if *index < 2 {
+                    pair[1].0 == offset && pair[0].0 == offset + WAL_FRAME_HDRSIZE as u64
+                } else {
+                    pair[0].0 == offset && pair[1].0 == offset + WAL_FRAME_HDRSIZE as u64
+                }
             }).count();
         assert!(n_appended > 0);
         for (i, pair) in writes[..2 * n_appended].chunks_exact(2).enumerate() {
-            let fhdr = pair[1].1;
+            let (fhdr, fdata) = if i < 2 { (pair[1].1, pair[0].1) } else { (pair[0].1, pair[1].1) };
             assert_eq!(fhdr.len(), WAL_FRAME_HDRSIZE);
-            assert_eq!(pair[0].1.len(), run.page_size);
+            assert_eq!(fdata.len(), run.page_size);
             let n_truncate = if i + 1 == n_appended { 8u32 } else { 0 };
             assert_eq!(&fhdr[4..8], &n_truncate.to_be_bytes());
             assert_eq!(&fhdr[8..24], &[0u8; 16]);
@@ -10450,8 +10470,8 @@ mod tests {
         short_wal_only: std::sync::atomic::AtomicBool,
         db_reads: Mutex<Vec<(u64, usize)>>,
         db_writes: Mutex<Vec<(u64, usize)>>,
-        /// `xFileSize` of `<db>-wal` fails.
-        fail_wal_file_size: std::sync::atomic::AtomicBool,
+        /// `xFileSize` of `<db>-wal` fails once countdown reaches 0 (0 = disabled, 1 = fail next).
+        fail_wal_file_size_at: std::sync::atomic::AtomicUsize,
         /// `xTruncate` of `<db>-wal` fails.
         fail_wal_truncate: std::sync::atomic::AtomicBool,
         page_write_error: Mutex<Option<(&'static str, i32)>>,
@@ -10716,13 +10736,19 @@ mod tests {
             if self.is_db && self.ctl.fail_db_file_size.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(SqliteError::with_extended(extended::SQLITE_IOERR_FSTAT, "disk I/O error"));
             }
-            if self.is_wal
-                && self
+            if self.is_wal {
+                let prev = self
                     .ctl
-                    .fail_wal_file_size
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return Err(SqliteError::new(ErrorCode::IoErr, "injected fstat failure"));
+                    .fail_wal_file_size_at
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if prev > 0 {
+                    self.ctl
+                        .fail_wal_file_size_at
+                        .store(prev - 1, std::sync::atomic::Ordering::Relaxed);
+                    if prev == 1 {
+                        return Err(SqliteError::new(ErrorCode::IoErr, "injected fstat failure"));
+                    }
+                }
             }
             self.inner.file_size()
         }
@@ -12059,9 +12085,11 @@ mod tests {
             assert_eq!(pager.set_journal_size_limit(1000), 1000);
 
             match fault {
+                // wal.c:4268 (trunk 3ecd3ab): walFrames() calls xFileSize once before writing
+                // frames, then walLimitSize() calls xFileSize after sync; fault the 2nd call.
                 "file_size" => ctl
-                    .fail_wal_file_size
-                    .store(true, std::sync::atomic::Ordering::Relaxed),
+                    .fail_wal_file_size_at
+                    .store(2, std::sync::atomic::Ordering::Relaxed),
                 "truncate" => ctl
                     .fail_wal_truncate
                     .store(true, std::sync::atomic::Ordering::Relaxed),
@@ -12071,8 +12099,8 @@ mod tests {
             stamp_page(&mut pager, 3, 2);
             stamp_page(&mut pager, 6, 2);
             let commit = pager.commit();
-            ctl.fail_wal_file_size
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+            ctl.fail_wal_file_size_at
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             ctl.fail_wal_truncate
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             assert!(
