@@ -62,7 +62,7 @@ impl VirtualTable for PrefixesTable {
     }
 
     fn open(&self) -> Result<Box<dyn VirtualCursor>> {
-        Ok(Box::new(PrefixesCursor { rowid: 0, z_str: Vec::new() }))
+        Ok(Box::new(PrefixesCursor { rowid: 0, z_str: Vec::new(), n_prefix: -1 }))
     }
 }
 
@@ -71,6 +71,8 @@ struct PrefixesCursor {
     rowid: i64,
     /// `zStr`: the string to be prefixed (the text up to its first NUL)
     z_str: Vec<u8>,
+    /// `nPrefix`: bytes in the current prefix; -1 at EOF (`prefixes.c:49`, trunk `59e6639`)
+    n_prefix: isize,
 }
 
 impl PrefixesCursor {
@@ -99,26 +101,36 @@ impl VirtualCursor for PrefixesCursor {
             }
         };
         self.rowid = 0;
+        self.n_prefix = self.z_str.len() as isize;
         Ok(())
     }
 
     fn next(&mut self) -> Result<()> {
         self.rowid += 1;
+        // prefixes.c:126-136 (trunk 59e6639): remove one whole UTF-8 character at a time.
+        if self.n_prefix == 0 {
+            self.n_prefix = -1;
+        } else {
+            self.n_prefix -= 1;
+            while self.n_prefix > 0 && (self.z_str[self.n_prefix as usize] & 0xc0) == 0x80 {
+                self.n_prefix -= 1;
+            }
+        }
         Ok(())
     }
 
     fn eof(&self) -> bool {
-        self.rowid > self.z_str.len() as i64
+        self.n_prefix < 0
     }
 
     /// `prefixesColumn()`
     fn column(&self, col_idx: usize) -> Result<Value> {
-        let n = if col_idx == 0 { self.z_str.len() - self.rowid as usize } else { self.z_str.len() };
+        let n = if col_idx == 0 { self.n_prefix.max(0) as usize } else { self.z_str.len() };
         Ok(Value::Text(String::from_utf8_lossy(&self.text(n)).into_owned()))
     }
 
     fn column_raw_text(&self, col_idx: usize) -> Option<Vec<u8>> {
-        let n = if col_idx == 0 { self.z_str.len() - self.rowid as usize } else { self.z_str.len() };
+        let n = if col_idx == 0 { self.n_prefix.max(0) as usize } else { self.z_str.len() };
         let bytes = self.text(n);
         std::str::from_utf8(&bytes).is_err().then_some(bytes)
     }

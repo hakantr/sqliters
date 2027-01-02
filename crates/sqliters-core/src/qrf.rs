@@ -1108,9 +1108,15 @@ impl Qrf<'_, '_> {
                                     format!("({}-byte blob)", b.len()).as_bytes(),
                                 );
                             }
-                            QRF_AUTO if self.spec.e_style == QRF_STYLE_HTML => {
-                                // BLOB output under "html" is interpreted as text
-                                // (sqlite3_column_text()) in the html encoding.
+                            _ if matches!(
+                                self.spec.e_text,
+                                QRF_TEXT_SQL | QRF_TEXT_JSON | QRF_TEXT_TCL
+                            ) || (self.spec.e_blob == QRF_AUTO
+                                && self.spec.e_style == QRF_STYLE_HTML) =>
+                            {
+                                // qrf.c:1320-1336 (trunk 42ef58b): quote BLOB like text in SQL,
+                                // JSON, and Tcl text styles (and HTML auto mode) using raw blob
+                                // bytes rather than UTF-16 column_text conversion.
                                 self.encode_text(out, cstr(b));
                             }
                             _ if self.spec.e_text == QRF_TEXT_CSV => {

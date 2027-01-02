@@ -99,13 +99,18 @@ fn re_next_char(p: &mut ReInput<'_>) -> u32 {
     c
 }
 
-fn next_char(no_case: bool, p: &mut ReInput<'_>) -> u32 {
-    let c = re_next_char(p);
-    if no_case && (u32::from(b'A')..=u32::from(b'Z')).contains(&c) {
+/// `re_fold()` (`regexp.c:193`, trunk `5966891`): ASCII upper-case to lower-case.
+fn re_fold(c: u32) -> u32 {
+    if (u32::from(b'A')..=u32::from(b'Z')).contains(&c) {
         c + u32::from(b'a' - b'A')
     } else {
         c
     }
+}
+
+fn next_char(no_case: bool, p: &mut ReInput<'_>) -> u32 {
+    let c = re_next_char(p);
+    if no_case { re_fold(c) } else { c }
 }
 
 fn re_word_char(c: i64) -> bool {
@@ -298,6 +303,22 @@ impl ReCompiled {
 
     fn append(&mut self, op: u8, arg: i32) -> usize {
         self.insert(self.n_state(), op, arg)
+    }
+
+    /// `re_append_range()` (`regexp.c:417`, trunk `5966891`): append character class range
+    /// `c1..=c2` (unfolded endpoints) with caseless upper-case expansion when `no_case` is true.
+    fn append_range(&mut self, mut c1: u32, mut c2: u32) {
+        if self.no_case {
+            if c1 > c2 || (c1 >= u32::from(b'A') && c2 <= u32::from(b'Z')) {
+                c1 = re_fold(c1);
+                c2 = re_fold(c2);
+            } else if c1 <= u32::from(b'Z') && c2 >= u32::from(b'A') {
+                self.append(RE_OP_CC_RANGE, re_fold(c1.max(u32::from(b'A'))) as i32);
+                self.append(RE_OP_CC_RANGE, re_fold(c2.min(u32::from(b'Z'))) as i32);
+            }
+        }
+        self.append(RE_OP_CC_RANGE, c1 as i32);
+        self.append(RE_OP_CC_RANGE, c2 as i32);
     }
 
     /// `re_copy()`
@@ -565,7 +586,8 @@ impl Compiler<'_> {
                     }
                     let mut c;
                     loop {
-                        c = self.next();
+                        // regexp.c:666 (trunk 5966891): read unfolded chars in `[...]`.
+                        c = re_next_char(&mut self.s_in);
                         if c == 0 {
                             break;
                         }
@@ -575,16 +597,21 @@ impl Compiler<'_> {
                         if c == u32::from(b'\\') {
                             c = self.esc_char();
                         }
-                        if self.peek() == b'-' {
-                            self.re.append(RE_OP_CC_RANGE, c as i32);
+                        // regexp.c:671 (trunk bf88bc5): trailing '-' before ']' is literal.
+                        if self.peek() == b'-'
+                            && self.s_in.i + 1 < self.s_in.mx()
+                            && self.s_in.z[self.s_in.i + 1] != b']'
+                        {
+                            let c1 = c;
                             self.s_in.i += 1;
-                            c = self.next();
+                            c = re_next_char(&mut self.s_in);
                             if c == u32::from(b'\\') {
                                 c = self.esc_char();
                             }
-                            self.re.append(RE_OP_CC_RANGE, c as i32);
+                            self.re.append_range(c1, c);
                         } else {
-                            self.re.append(RE_OP_CC_VALUE, c as i32);
+                            let ch = if self.re.no_case { re_fold(c) } else { c };
+                            self.re.append(RE_OP_CC_VALUE, ch as i32);
                         }
                         if self.peek() == b']' {
                             self.s_in.i += 1;
@@ -616,7 +643,8 @@ impl Compiler<'_> {
                         self.re.append(special, 0);
                     } else {
                         let c = self.esc_char();
-                        self.re.append(RE_OP_MATCH, c as i32);
+                        let ch = if self.re.no_case { re_fold(c) } else { c };
+                        self.re.append(RE_OP_MATCH, ch as i32);
                     }
                 }
                 _ => {

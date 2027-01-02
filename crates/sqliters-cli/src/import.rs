@@ -595,12 +595,6 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
             if !got && i == 0 {
                 break;
             }
-            if p.mode.e_mode == MODE_ASCII
-                && (!got || s_ctx.z.is_empty() || s_ctx.z[0] == 0)
-                && i == 0
-            {
-                break;
-            }
             let z: Option<String> = if got {
                 Some(s_ctx.field())
             } else if !ascii && i == n_col - 1 && i > 0 {
@@ -614,6 +608,11 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
             };
             if i < n_col - 1 && s_ctx.c_term != s_ctx.c_col_sep {
                 if i == 0 && matches!(z.as_deref(), Some("\n" | "\r\n")) {
+                    break;
+                }
+                // shell.c.in:9199 (trunk 9b57a0f): ignore empty lines in ASCII mode, but do not
+                // drop multi-column rows whose first column is empty.
+                if i == 0 && z.as_deref() == Some("") && p.mode.e_mode == MODE_ASCII {
                     break;
                 }
                 ceprintln!(
@@ -666,8 +665,14 @@ pub fn dot_cmd_import(p: &mut ShellState) -> i32 {
     }
     let _ = stmt.finalize();
     finish_child(&mut child);
-    if need_commit {
-        let _ = p.db().execute_batch("COMMIT");
+    if need_commit && !p.db().is_autocommit() {
+        // shell.c.in:9235 (trunk 58c0d74): report COMMIT failure and ROLLBACK.
+        if let Err(e) = p.db().execute_batch("COMMIT") {
+            ceprintln!("Error: {}", e.message);
+            let _ = p.db().execute_batch("ROLLBACK");
+            s_ctx.n_err += 1;
+            s_ctx.n_row = 0;
+        }
     }
     if e_verbose > 0 {
         p.outs(&format!(
