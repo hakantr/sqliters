@@ -133,17 +133,25 @@ fn int64(v: Option<&Value>) -> i64 {
     v.map_or(0, Value::to_integer_lossy)
 }
 
-/// `sqlite3_value_numeric_type(v)==SQLITE_INTEGER ? sqlite3_value_int64(v) : 0` (the value gets
-/// numeric affinity first, so `'2'` is the integer 2 but `'2abc'`, `'3e0'` and `2.0` are not).
+/// `dbpageFilter` pgno conversion (`dbpage.c:270-292`, trunk `0b96c84`):
+/// accepts an INTEGER, a REAL that has an exact integer value (e.g. `2.0`), or text
+/// whose numeric affinity yields either of those; anything else is page 0.
 fn numeric_integer(v: Option<&Value>) -> i64 {
+    fn real_if_exact_int(r: f64) -> i64 {
+        let i = sqliters_vdbe::vdbemem::sqlite3_real_to_i64(r);
+        if sqliters_vdbe::vdbemem::sqlite3_real_same_as_int(r, i) { i } else { 0 }
+    }
     match v {
         Some(Value::Integer(i)) => *i,
+        Some(Value::Real(r)) => real_if_exact_int(*r),
         Some(Value::Text(s)) => match sqliters_types::parse_numeric_text(s) {
             Some(Value::Integer(i)) => i,
+            Some(Value::Real(r)) => real_if_exact_int(r),
             _ => 0,
         },
         Some(Value::RawText(b)) => match sqliters_types::parse_numeric_text(&String::from_utf8_lossy(b)) {
             Some(Value::Integer(i)) => i,
+            Some(Value::Real(r)) => real_if_exact_int(r),
             _ => 0,
         },
         _ => 0,

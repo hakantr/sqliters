@@ -461,7 +461,7 @@ pub(crate) fn iter_method(
     let Some(sub) = args.first() else {
         return wrong_args(cmd, "CMD");
     };
-    let i_sub = get_index(sub, &["next", "data", "finalize"], "sub-command")?;
+    let i_sub = get_index(sub, &["next", "data", "finalize", "new_double", "old_double"], "sub-command")?;
     match i_sub {
         0 => {
             let rc = ITERS.with(|i| i.borrow_mut().get_mut(&id).and_then(|t| t.iter.as_mut()).map(|it| it.next()));
@@ -470,11 +470,31 @@ pub(crate) fn iter_method(
         1 => Ok(ITERS.with(|i| {
             i.borrow().get(&id).and_then(|t| t.iter.as_ref()).map(test_iter_data).unwrap_or_default()
         })),
-        _ => {
+        2 => {
             let it = ITERS.with(|i| i.borrow_mut().get_mut(&id).and_then(|t| t.iter.take()));
             let rc = it.map(|it| it.finalize()).unwrap_or(SQLITE_OK);
             crate::harness::delete_host_cmd_if_exists(host, interp, cmd);
             Ok(sqlite_err_name(rc).to_owned())
+        }
+        _ => {
+            // test_session.c:1992-2019 (trunk be3b193): CMD new_double|old_double ICOL
+            if args.len() != 2 {
+                return wrong_args(&format!("{cmd} {sub}"), "ICOL");
+            }
+            let i_col = get_int(&args[1])?;
+            let res = ITERS.with(|i| {
+                let map = i.borrow();
+                let Some(it) = map.get(&id).and_then(|t| t.iter.as_ref()) else {
+                    return Err(SQLITE_ERROR);
+                };
+                let val_res = if i_sub == 3 { it.new_value(i_col) } else { it.old(i_col) };
+                val_res.map(|opt| opt.map(Value::to_real_lossy))
+            });
+            match res {
+                Err(rc) => err(sqlite_err_name(rc).to_owned()),
+                Ok(Some(r)) => Ok(format_tcl_double(r)),
+                Ok(None) => Ok(String::new()),
+            }
         }
     }
 }

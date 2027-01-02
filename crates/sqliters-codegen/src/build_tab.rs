@@ -3402,17 +3402,6 @@ fn sqlite3_analysis_load(p: &mut Parse, i_db: usize) {
 // vdbemem.c: sqlite3ValueFromExpr
 // ---------------------------------------------------------------------------------------------
 
-fn type_affinity(aff: u8) -> sqliters_types::TypeAffinity {
-    use sqliters_types::TypeAffinity as A;
-    match aff {
-        SQLITE_AFF_TEXT => A::Text,
-        SQLITE_AFF_NUMERIC => A::Numeric,
-        SQLITE_AFF_INTEGER => A::Integer,
-        SQLITE_AFF_REAL => A::Real,
-        _ => A::Blob,
-    }
-}
-
 /// `sqlite3ValueFromExpr(db, pExpr, enc, affinity, ppVal)` / `valueFromExpr()`: create a new
 /// sqlite3_value object, containing the value of pExpr.
 ///
@@ -3498,18 +3487,16 @@ fn value_from_expr(p: &Parse, mut e: ExprId, affinity: u8) -> Option<Value> {
             let (i_val, rc) = if op == TK_INTEGER { crate::util::sqlite3_dec_or_hex_to_i64(tok) } else { (0, 1) };
             if op == TK_INTEGER && rc == 0 {
                 v = Value::Integer(i_val.wrapping_mul(neg_int));
+            } else if op == TK_FLOAT {
+                // vdbemem.c:1924-1934 (trunk 4662307): parse TK_FLOAT directly without
+                // allocating a temporary string (immune to SQLITE_LIMIT_LENGTH on long literals).
+                let (mut r, _) = sqliters_types::fp::sqlite_atof(tok.as_bytes());
+                if neg_int < 0 {
+                    r = -r;
+                }
+                v = Value::Real(r);
             } else {
                 v = Value::Text(format!("{z_neg}{tok}"));
-            }
-        }
-        if op == TK_FLOAT && !p.e(e).has(EP_IntValue) {
-            // vdbemem.c:1916-1920: sqlite3AtoF(pVal->z, &pVal->u.r); pVal->flags = MEM_Real
-            // (before any affinity: TEXT affinity then renders the real, "1e2" -> "100.0")
-            let neg = matches!(&v, Value::Text(t) if t.starts_with('-'));
-            v = type_affinity(SQLITE_AFF_REAL).apply(v);
-            if neg && matches!(v, Value::Real(r) if r == 0.0) {
-                // (sqlite3AtoF keeps the sign of a negative zero)
-                v = Value::Real(-0.0);
             }
         }
         if affinity == SQLITE_AFF_BLOB {

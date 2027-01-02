@@ -130,6 +130,8 @@ impl JsonEachCursor {
     fn cursor_reset(&mut self) {
         self.s_parse.reset();
         self.path.reset();
+        // json.c:5584 (trunk 7d7f091): clear error state on cursor reset
+        self.path.clear_error();
         self.a_parent = Vec::new();
         self.i_rowid = 0;
         self.i = 0;
@@ -451,6 +453,10 @@ impl JsonEachCursor {
             self.e_type = 0;
             self.n_root = 1;
             self.path.append_raw(b"$");
+        }
+        // json.c:6026 (trunk 7d7f091): early OOM detection when root path append fails
+        if self.path.e_err != 0 {
+            return Err(SqliteError::new(ErrorCode::NoMem, "out of memory"));
         }
         let (n, sz) = self.s_parse.payload_size(i);
         self.i_end = i + n + sz;

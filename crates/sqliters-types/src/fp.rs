@@ -587,16 +587,18 @@ pub fn sqlite_atof(z: &[u8]) -> (f64, i32) {
             }
         }
         if at(i).is_ascii_digit() {
-            // (trunk e0a6d50) "u64 exp; exp = exp*10 + v + (exp & (0xffULL<<32));
-            // d += esign*(exp & ((1ULL<<48)-1));"
-            let mut exp = u64::from(at(i) - b'0');
+            // util.c:986-995 (trunk 31a332e): cap exponent accumulation at 5e9 so
+            // arbitrarily long digit strings never wrap or overflow signed 64-bit math.
+            let mut exp = i64::from(at(i) - b'0');
             i += 1;
             m_state |= 2;
             while at(i).is_ascii_digit() {
-                exp = exp.wrapping_mul(10).wrapping_add(u64::from(at(i) - b'0')).wrapping_add(exp & (0xff_u64 << 32));
+                if exp < 5_000_000_000 {
+                    exp = exp * 10 + i64::from(at(i) - b'0');
+                }
                 i += 1;
             }
-            d = d.wrapping_add(i64::from(esign).wrapping_mul((exp & ((1u64 << 48) - 1)) as i64));
+            d = d.wrapping_add(i64::from(esign) * exp);
         } else {
             // Leave z[i] at 'e', '+' or '-' so that the return code is negative.
             i -= 1;
