@@ -304,7 +304,7 @@ pub(crate) fn poslist_phrase_merge(
     let mut col1 = 0i32;
     let mut col2 = 0i32;
     let n_token = n_token as i64;
-    'outer: {
+    {
         if b(a1, p1) == POS_COLUMN {
             p1 += 1;
             let (c, n) = get_varint32(a1, p1);
@@ -339,8 +339,9 @@ pub(crate) fn poslist_phrase_merge(
                 }
                 get_delta_varint(a1, &mut p1, &mut pos1);
                 get_delta_varint(a2, &mut p2, &mut pos2);
+                // fts3.c:2482 (trunk f06e0df): report FTS_CORRUPT_VTAB on out-of-range position
                 if !posval_ok(pos1) || !posval_ok(pos2) {
-                    break 'outer;
+                    return Err(());
                 }
                 pos1 -= 2;
                 pos2 -= 2;
@@ -359,7 +360,7 @@ pub(crate) fn poslist_phrase_merge(
                         }
                         get_delta_varint(a2, &mut p2, &mut pos2);
                         if !posval_ok(pos2) {
-                            break;
+                            return Err(());
                         }
                         pos2 -= 2;
                     } else {
@@ -368,7 +369,7 @@ pub(crate) fn poslist_phrase_merge(
                         }
                         get_delta_varint(a1, &mut p1, &mut pos1);
                         if !posval_ok(pos1) {
-                            break;
+                            return Err(());
                         }
                         pos1 -= 2;
                     }

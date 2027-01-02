@@ -1414,6 +1414,10 @@ pub(crate) fn segment_merge(
         i_new_level = i_max_level;
         b_ignore_empty = true;
     } else {
+        // fts3_write.c:3305 (trunk a5414f9): prevent infinite recursion on corrupt %_segdir
+        if i_level + 1 >= FTS3_SEGDIR_MAXLEVEL as i32 {
+            return Err(MergeErr::Err(corrupt()));
+        }
         i_new_level = tab.absolute_level(langid, i_index, i_level + 1);
         i_idx = allocate_segdir_idx(tab, ctx, langid, i_index, i_level + 1)?;
         b_ignore_empty = i_level != FTS3_SEGCURSOR_PENDING && i_new_level > i_max_level;
