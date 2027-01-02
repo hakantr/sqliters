@@ -269,6 +269,7 @@ impl GlobalVars {
                 writeln!(out, ");")?;
             }
             drop(qstmt);
+            self.diff_sequence(db, z_tab, true, out)?;
         }
 
         let mut idx_stmt = self.db_prepare(
@@ -284,6 +285,119 @@ impl GlobalVars {
             writeln!(out, "{};", val_to_text_lossy(row.get(0)))?;
         }
         drop(idx_stmt);
+        Ok(())
+    }
+
+    /// `diff_sequence` (`sqldiff.c:418-458`, trunk `b4ff217`): transfer table's AUTOINCREMENT
+    /// counter by name rather than diffing `sqlite_sequence` as an ordinary table.
+    fn diff_sequence(
+        &self,
+        db: &Connection,
+        z_tab: &str,
+        b_new: bool,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        if db
+            .table_column_metadata(Some("aux"), "sqlite_sequence", None)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let tab_q = sql_quote_q(z_tab);
+        let mut stmt = if b_new {
+            self.db_prepare(
+                db,
+                &format!(
+                    "SELECT name, seq FROM aux.sqlite_sequence\
+                     \x20WHERE name={tab_q} COLLATE nocase AND seq IS NOT NULL"
+                ),
+            )
+        } else {
+            if db
+                .table_column_metadata(Some("main"), "sqlite_sequence", None)
+                .is_err()
+            {
+                return Ok(());
+            }
+            self.db_prepare(
+                db,
+                &format!(
+                    "SELECT T.name, (SELECT seq FROM aux.sqlite_sequence\
+                     \x20                WHERE name={tab_q} COLLATE nocase) AS newseq\
+                     \x20 FROM main.sqlite_schema T\
+                     \x20WHERE T.type='table' AND T.name={tab_q} COLLATE nocase\
+                     \x20  AND newseq IS NOT (SELECT seq FROM main.sqlite_sequence\
+                     \x20                      WHERE name={tab_q} COLLATE nocase)"
+                ),
+            )
+        };
+        if let Ok(StepResult::Row(row)) = stmt.step() {
+            let name_val = row.get(0).unwrap_or(&Value::Null);
+            let seq_val = row.get(1).unwrap_or(&Value::Null);
+            write!(out, "DELETE FROM sqlite_sequence WHERE name=")?;
+            print_quoted(out, name_val)?;
+            writeln!(out, ";")?;
+            if !matches!(seq_val, Value::Null) {
+                write!(out, "INSERT INTO sqlite_sequence(name,seq) VALUES(")?;
+                print_quoted(out, name_val)?;
+                write!(out, ",")?;
+                print_quoted(out, seq_val)?;
+                writeln!(out, ");")?;
+            }
+        }
+        drop(stmt);
+        Ok(())
+    }
+
+    /// `sameDeclType` (`sqldiff.c:488-499`, trunk `899de1b`).
+    fn same_decl_type(&self, db: &Connection, z_id: &str, z_col: &str) -> bool {
+        let stmt = self.db_prepare(
+            db,
+            &format!("SELECT A.{z_col}, B.{z_col} FROM main.{z_id} A, aux.{z_id} B"),
+        );
+        let z1 = stmt.column_decltype(0).unwrap_or_default();
+        let z2 = stmt.column_decltype(1).unwrap_or_default();
+        z1.eq_ignore_ascii_case(&z2)
+    }
+
+    /// `appendSameKey` (`sqldiff.c:513-519`, trunk `899de1b`).
+    fn append_same_key(&self, db: &Connection, p_str: &mut String, z_id: &str, z_col: &str) {
+        p_str.push_str(&format!(
+            "A.{z_col}=B.{z_col} AND A.{z_col}=B.{z_col} COLLATE BINARY"
+        ));
+        if self.same_decl_type(db, z_id, z_col) {
+            p_str.push_str(&format!(" AND typeof(A.{z_col})=typeof(B.{z_col})"));
+        }
+    }
+
+    /// `appendIsChanged` (`sqldiff.c:527-537`, trunk `899de1b`).
+    fn append_is_changed(&self, db: &Connection, p_str: &mut String, z_id: &str, z_col: &str) {
+        p_str.push_str(&format!("(A.{z_col} IS NOT B.{z_col} COLLATE BINARY"));
+        if self.same_decl_type(db, z_id, z_col) {
+            p_str.push_str(&format!(" OR typeof(A.{z_col})<>typeof(B.{z_col})"));
+        }
+        p_str.push(')');
+    }
+
+    /// `drop_indexes` (`sqldiff.c:544-560`, trunk `28a1187`).
+    fn drop_indexes(&self, db: &Connection, z_tab: &str, out: &mut dyn Write) -> io::Result<()> {
+        let mut drop_idx = self.db_prepare(
+            db,
+            &format!(
+                "SELECT name FROM main.sqlite_schema\
+                 \x20WHERE type='index' AND tbl_name={t} COLLATE nocase\
+                 \x20  AND sql IS NOT NULL\
+                 \x20  AND sql NOT IN (SELECT sql FROM aux.sqlite_schema\
+                 \x20                   WHERE type='index' AND tbl_name={t} COLLATE nocase\
+                 \x20                     AND sql IS NOT NULL)",
+                t = sql_quote_q(z_tab)
+            ),
+        );
+        while let Ok(StepResult::Row(row)) = drop_idx.step() {
+            let z = safe_id(&val_to_text_lossy(row.get(0)));
+            writeln!(out, "DROP INDEX {z};")?;
+        }
+        drop(drop_idx);
         Ok(())
     }
 
@@ -370,10 +484,12 @@ impl GlobalVars {
                 p_sql.push_str(&format!("{sep}B.{}", az[i]));
                 sep = ", ";
             }
-            p_sql.push_str(", 1 /* changed row */");
+            p_sql.push_str(", 2 /* changed row */");
             let mut i = n_pk;
             while i < n {
-                p_sql.push_str(&format!(", A.{} IS NOT B.{}, B.{}", az[i], az2[i], az2[i]));
+                p_sql.push_str(", ");
+                self.append_is_changed(db, &mut p_sql, &z_id, &az[i]);
+                p_sql.push_str(&format!(", B.{}", az2[i]));
                 i += 1;
             }
             while i < n2 {
@@ -383,14 +499,17 @@ impl GlobalVars {
             p_sql.push_str(&format!("\n  FROM main.{z_id} A, aux.{z_id} B\n"));
             sep = " WHERE";
             for i in 0..n_pk {
-                p_sql.push_str(&format!("{sep} A.{}=B.{}", az[i], az[i]));
+                p_sql.push_str(&format!("{sep} "));
+                self.append_same_key(db, &mut p_sql, &z_id, &az[i]);
                 sep = " AND";
             }
             sep = "\n   AND (";
             let mut i = n_pk;
             while i < n {
                 let close = if i + 1 == n2 { ")" } else { "" };
-                p_sql.push_str(&format!("{sep}A.{} IS NOT B.{}{close}\n", az[i], az2[i]));
+                p_sql.push_str(sep);
+                self.append_is_changed(db, &mut p_sql, &z_id, &az[i]);
+                p_sql.push_str(&format!("{close}\n"));
                 sep = "        OR ";
                 i += 1;
             }
@@ -407,7 +526,7 @@ impl GlobalVars {
             p_sql.push_str(&format!("{sep}A.{}", az[i]));
             sep = ", ";
         }
-        p_sql.push_str(", 2 /* deleted row */");
+        p_sql.push_str(", 1 /* deleted row */");
         for _ in n_pk..n2 {
             p_sql.push_str(", NULL, NULL");
         }
@@ -415,7 +534,8 @@ impl GlobalVars {
         p_sql.push_str(&format!(" WHERE NOT EXISTS(SELECT 1 FROM aux.{z_id} B\n"));
         sep = "                   WHERE";
         for i in 0..n_pk {
-            p_sql.push_str(&format!("{sep} A.{}=B.{}", az[i], az[i]));
+            p_sql.push_str(&format!("{sep} "));
+            self.append_same_key(db, &mut p_sql, &z_id, &az[i]);
             sep = " AND";
         }
         p_sql.push_str(")\n");
@@ -432,14 +552,14 @@ impl GlobalVars {
         p_sql.push_str(&format!(" WHERE NOT EXISTS(SELECT 1 FROM main.{z_id} A\n"));
         sep = "                   WHERE";
         for i in 0..n_pk {
-            p_sql.push_str(&format!("{sep} A.{}=B.{}", az[i], az[i]));
+            p_sql.push_str(&format!("{sep} "));
+            self.append_same_key(db, &mut p_sql, &z_id, &az[i]);
             sep = " AND";
         }
-        p_sql.push_str(")\n ORDER BY");
-        sep = " ";
+        // sqldiff.c:706 (trunk 5ed6b28): output all deletes (1), then updates (2), then inserts (3).
+        p_sql.push_str(&format!(")\n ORDER BY {}", n_pk + 1));
         for i in 1..=n_pk {
-            p_sql.push_str(&format!("{sep}{i}"));
-            sep = ", ";
+            p_sql.push_str(&format!(", {i}"));
         }
         p_sql.push_str(";\n");
 
@@ -449,32 +569,13 @@ impl GlobalVars {
             return Ok(());
         }
 
-        // Drop indexes missing in destination (`sqldiff.c:596-610`).
-        let mut drop_idx = self.db_prepare(
-            db,
-            &format!(
-                "SELECT name FROM main.sqlite_schema\
-                 \x20WHERE type='index' AND tbl_name={t} COLLATE nocase\
-                 \x20  AND sql IS NOT NULL\
-                 \x20  AND sql NOT IN (SELECT sql FROM aux.sqlite_schema\
-                 \x20                   WHERE type='index' AND tbl_name={t} COLLATE nocase\
-                 \x20                     AND sql IS NOT NULL)",
-                t = sql_quote_q(z_tab)
-            ),
-        );
-        while let Ok(StepResult::Row(row)) = drop_idx.step() {
-            let z = safe_id(&val_to_text_lossy(row.get(0)));
-            writeln!(out, "DROP INDEX {z};")?;
-        }
-        drop(drop_idx);
-
-        // Run the query and output differences (`sqldiff.c:613-654`).
+        // Run the query and output differences (`sqldiff.c:735-785`).
         if !self.b_schema_only {
             let mut stmt = self.db_prepare(db, &p_sql);
             while let Ok(StepResult::Row(row)) = stmt.step() {
                 let i_type = row.get_i64(n_pk).unwrap_or(0);
                 if i_type == 1 || i_type == 2 {
-                    if i_type == 1 {
+                    if i_type == 2 {
                         write!(out, "{z_lead}UPDATE {z_id}")?;
                         let mut sep = " SET";
                         let mut i = n_pk + 1;
@@ -518,6 +619,7 @@ impl GlobalVars {
                 }
             }
             drop(stmt);
+            self.diff_sequence(db, z_tab, false, out)?;
         }
 
         // Create indexes missing in source (`sqldiff.c:657-669`).
@@ -704,7 +806,8 @@ impl GlobalVars {
         } else {
             let mut sep = ", sum(";
             for i in n_pk..n {
-                p_sql.push_str(&format!("{sep}A.{} IS NOT B.{}", az[i], az[i]));
+                p_sql.push_str(sep);
+                self.append_is_changed(db, &mut p_sql, &z_id, &az[i]);
                 sep = " OR ";
             }
             for i in n..n2 {
@@ -716,7 +819,8 @@ impl GlobalVars {
         p_sql.push_str(&format!("  FROM main.{z_id} A, aux.{z_id} B\n"));
         let mut sep = " WHERE";
         for i in 0..n_pk {
-            p_sql.push_str(&format!("{sep} A.{}=B.{}", az[i], az[i]));
+            p_sql.push_str(&format!("{sep} "));
+            self.append_same_key(db, &mut p_sql, &z_id, &az[i]);
             sep = " AND";
         }
         p_sql.push_str(" UNION ALL\nSELECT 2, count(*), 0\n");
@@ -726,7 +830,8 @@ impl GlobalVars {
         ));
         sep = "WHERE";
         for i in 0..n_pk {
-            p_sql.push_str(&format!("{sep} A.{}=B.{}", az[i], az[i]));
+            p_sql.push_str(&format!("{sep} "));
+            self.append_same_key(db, &mut p_sql, &z_id, &az[i]);
             sep = " AND";
         }
         p_sql.push_str(")\n UNION ALL\nSELECT 3, count(*), 0\n");
@@ -736,7 +841,8 @@ impl GlobalVars {
         ));
         sep = "WHERE";
         for i in 0..n_pk {
-            p_sql.push_str(&format!("{sep} A.{}=B.{}", az[i], az[i]));
+            p_sql.push_str(&format!("{sep} "));
+            self.append_same_key(db, &mut p_sql, &z_id, &az[i]);
             sep = " AND";
         }
         p_sql.push_str(")\n ORDER BY 1;\n");
@@ -815,16 +921,16 @@ impl GlobalVars {
                 if ai_flg[i] != 0 {
                     p_sql.push_str(&format!(",\n       A.{}", az_col[i]));
                 } else {
-                    p_sql.push_str(&format!(
-                        ",\n       A.{} IS NOT B.{}, A.{}, B.{}",
-                        az_col[i], az_col[i], az_col[i], az_col[i]
-                    ));
+                    p_sql.push_str(",\n       ");
+                    self.append_is_changed(db, &mut p_sql, &z_id, &az_col[i]);
+                    p_sql.push_str(&format!(", A.{}, B.{}", az_col[i], az_col[i]));
                 }
             }
             p_sql.push_str(&format!("\n  FROM main.{z_id} A, aux.{z_id} B\n"));
             let mut sep = " WHERE";
             for &pk_i in &ai_pk {
-                p_sql.push_str(&format!("{sep} A.{}=B.{}", az_col[pk_i], az_col[pk_i]));
+                p_sql.push_str(&format!("{sep} "));
+                self.append_same_key(db, &mut p_sql, &z_id, &az_col[pk_i]);
                 sep = " AND";
             }
             sep = "\n   AND (";
@@ -832,7 +938,8 @@ impl GlobalVars {
                 if ai_flg[i] != 0 {
                     continue;
                 }
-                p_sql.push_str(&format!("{sep}A.{} IS NOT B.{}", az_col[i], az_col[i]));
+                p_sql.push_str(sep);
+                self.append_is_changed(db, &mut p_sql, &z_id, &az_col[i]);
                 sep = " OR\n        ";
             }
             p_sql.push_str(")\n UNION ALL\n");
@@ -852,10 +959,16 @@ impl GlobalVars {
         ));
         let mut sep = "                   WHERE";
         for &pk_i in &ai_pk {
-            p_sql.push_str(&format!("{sep} A.{}=B.{}", az_col[pk_i], az_col[pk_i]));
+            p_sql.push_str(&format!("{sep} "));
+            self.append_same_key(db, &mut p_sql, &z_id, &az_col[pk_i]);
             sep = " AND";
         }
-        p_sql.push_str(")\n UNION ALL\n");
+        p_sql.push(')');
+        // sqldiff.c:1644 (trunk ecd9d4e): ignore rows with NULL in any PK column.
+        for &pk_i in &ai_pk {
+            p_sql.push_str(&format!("\n   AND A.{} IS NOT NULL", az_col[pk_i]));
+        }
+        p_sql.push_str("\n UNION ALL\n");
 
         p_sql.push_str(&format!("SELECT {SQLITE_INSERT}"));
         for i in 0..n_col {
@@ -871,10 +984,15 @@ impl GlobalVars {
         ));
         sep = "                   WHERE";
         for &pk_i in &ai_pk {
-            p_sql.push_str(&format!("{sep} A.{}=B.{}", az_col[pk_i], az_col[pk_i]));
+            p_sql.push_str(&format!("{sep} "));
+            self.append_same_key(db, &mut p_sql, &z_id, &az_col[pk_i]);
             sep = " AND";
         }
-        p_sql.push_str(")\n ORDER BY");
+        p_sql.push(')');
+        for &pk_i in &ai_pk {
+            p_sql.push_str(&format!("\n   AND B.{} IS NOT NULL", az_col[pk_i]));
+        }
+        p_sql.push_str("\n ORDER BY");
         sep = " ";
         for &pk_i in &ai_pk {
             p_sql.push_str(&format!("{sep} {}", pk_i + 2));
@@ -1189,12 +1307,15 @@ fn str_printf_array<F: Fn(&str) -> String>(
     }
 }
 
-/// `getRbudiffQuery` (`sqldiff.c:1098-1164`).
+/// `getRbudiffQuery` (`sqldiff.c:1220-1305`, trunk `899de1b` / `5ed6b28`).
 fn get_rbudiff_query(z_tab: &str, az_col: &[String], n_pk: usize, b_ota_rowid: bool) -> String {
     let tab_q = sql_quote_q(z_tab);
     let mut p_sql = String::new();
+    let same_key = |s: &str| {
+        format!("(n.{s} = o.{s} AND n.{s} = o.{s} COLLATE BINARY AND typeof(n.{s}) = typeof(o.{s}))")
+    };
 
-    // Newly inserted rows (`sqldiff.c:1108-1117`).
+    // Newly inserted rows (`sqldiff.c:1230-1240`).
     p_sql.push_str("SELECT ");
     str_printf_array(&mut p_sql, ", ", |s| s.to_string(), az_col);
     p_sql.push_str(", 0, ");
@@ -1202,21 +1323,16 @@ fn get_rbudiff_query(z_tab: &str, az_col: &[String], n_pk: usize, b_ota_rowid: b
     p_sql.push_str(&format!(
         " FROM aux.{tab_q} AS n WHERE NOT EXISTS (\n    SELECT 1 FROM  main.{tab_q} AS o WHERE "
     ));
-    str_printf_array(
-        &mut p_sql,
-        " AND ",
-        |s| format!("(n.{} = o.{})", sql_quote_q(s), sql_quote_q(s)),
-        &az_col[..n_pk],
-    );
+    str_printf_array(&mut p_sql, " AND ", same_key, &az_col[..n_pk]);
     p_sql.push_str("\n) AND ");
     str_printf_array(
         &mut p_sql,
         " AND ",
-        |s| format!("(n.{} IS NOT NULL)", sql_quote_q(s)),
+        |s| format!("(n.{s} IS NOT NULL)"),
         &az_col[..n_pk],
     );
 
-    // Deleted rows (`sqldiff.c:1119-1133`).
+    // Deleted rows (`sqldiff.c:1242-1256`).
     p_sql.push_str("\nUNION ALL\nSELECT ");
     str_printf_array(&mut p_sql, ", ", |s| s.to_string(), &az_col[..n_pk]);
     if n_pk < az_col.len() {
@@ -1228,21 +1344,16 @@ fn get_rbudiff_query(z_tab: &str, az_col: &[String], n_pk: usize, b_ota_rowid: b
     p_sql.push_str(&format!(
         " FROM main.{tab_q} AS n WHERE NOT EXISTS (\n    SELECT 1 FROM  aux.{tab_q} AS o WHERE "
     ));
-    str_printf_array(
-        &mut p_sql,
-        " AND ",
-        |s| format!("(n.{} = o.{})", sql_quote_q(s), sql_quote_q(s)),
-        &az_col[..n_pk],
-    );
+    str_printf_array(&mut p_sql, " AND ", same_key, &az_col[..n_pk]);
     p_sql.push_str("\n) AND ");
     str_printf_array(
         &mut p_sql,
         " AND ",
-        |s| format!("(n.{} IS NOT NULL)", sql_quote_q(s)),
+        |s| format!("(n.{s} IS NOT NULL)"),
         &az_col[..n_pk],
     );
 
-    // Updated rows (`sqldiff.c:1138-1159`).
+    // Updated rows (`sqldiff.c:1261-1295`).
     if n_pk < az_col.len() {
         p_sql.push_str("\nUNION ALL\nSELECT ");
         str_printf_array(&mut p_sql, ", ", |s| format!("n.{s}"), &az_col[..n_pk]);
@@ -1250,7 +1361,11 @@ fn get_rbudiff_query(z_tab: &str, az_col: &[String], n_pk: usize, b_ota_rowid: b
         str_printf_array(
             &mut p_sql,
             " ,\n",
-            |s| format!("    CASE WHEN n.{s} IS o.{s} THEN NULL ELSE n.{s} END"),
+            |s| {
+                format!(
+                    "    CASE WHEN n.{s} IS o.{s} COLLATE BINARY AND typeof(n.{s})=typeof(o.{s}) THEN NULL ELSE n.{s} END"
+                )
+            },
             &az_col[n_pk..],
         );
 
@@ -1264,7 +1379,11 @@ fn get_rbudiff_query(z_tab: &str, az_col: &[String], n_pk: usize, b_ota_rowid: b
         str_printf_array(
             &mut p_sql,
             " ||\n",
-            |s| format!("    CASE WHEN n.{s} IS o.{s} THEN '.' ELSE 'x' END"),
+            |s| {
+                format!(
+                    "    CASE WHEN n.{s} IS o.{s} COLLATE BINARY AND typeof(n.{s})=typeof(o.{s}) THEN '.' ELSE 'x' END"
+                )
+            },
             &az_col[n_pk..],
         );
         p_sql.push_str("\nAS ota_control, ");
@@ -1273,19 +1392,19 @@ fn get_rbudiff_query(z_tab: &str, az_col: &[String], n_pk: usize, b_ota_rowid: b
         str_printf_array(
             &mut p_sql,
             " ,\n",
-            |s| format!("    CASE WHEN n.{s} IS o.{s} THEN NULL ELSE o.{s} END"),
+            |s| {
+                format!(
+                    "    CASE WHEN n.{s} IS o.{s} COLLATE BINARY AND typeof(n.{s})=typeof(o.{s}) THEN NULL ELSE o.{s} END"
+                )
+            },
             &az_col[n_pk..],
         );
         p_sql.push_str(&format!("\nFROM main.{tab_q} AS o, aux.{tab_q} AS n\nWHERE "));
-        str_printf_array(
-            &mut p_sql,
-            " AND ",
-            |s| format!("(n.{} = o.{})", sql_quote_q(s), sql_quote_q(s)),
-            &az_col[..n_pk],
-        );
+        str_printf_array(&mut p_sql, " AND ", same_key, &az_col[..n_pk]);
         p_sql.push_str(" AND ota_control LIKE '%x%'");
     }
 
+    // sqldiff.c:1300 (trunk 899de1b): delete (1) before insert (0) for PK-equal keys.
     p_sql.push_str("\nORDER BY ");
     for i in 1..=n_pk {
         if i > 1 {
@@ -1293,6 +1412,7 @@ fn get_rbudiff_query(z_tab: &str, az_col: &[String], n_pk: usize, b_ota_rowid: b
         }
         p_sql.push_str(&i.to_string());
     }
+    p_sql.push_str(&format!(", {} DESC", az_col.len() + 1));
     p_sql
 }
 
@@ -2034,6 +2154,8 @@ fn main() {
             )?;
         }
 
+        let b_drop_idx = mode == DiffMode::Sql && g.f_debug == 0;
+        let single_tab = z_tab.is_some();
         let tables: Vec<String> = if let Some(ref tab) = z_tab {
             vec![tab.clone()]
         } else {
@@ -2045,7 +2167,20 @@ fn main() {
             }
             list
         };
+        if b_drop_idx {
+            // sqldiff.c:2255 (trunk 28a1187): drop old indexes from all tables first.
+            for tab in &tables {
+                g.drop_indexes(&db, tab, out)?;
+            }
+        }
         for tab in &tables {
+            if !single_tab
+                && mode == DiffMode::Sql
+                && tab.eq_ignore_ascii_case("sqlite_sequence")
+            {
+                // sqldiff.c:2313 (trunk b4ff217): already handled per-table by diff_sequence().
+                continue;
+            }
             match mode {
                 DiffMode::Sql => g.diff_one_table(&db, tab, out)?,
                 DiffMode::Rbu => g.rbudiff_one_table(&db, tab, out)?,

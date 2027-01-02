@@ -2145,12 +2145,80 @@ impl SqliteRsync {
         false
     }
 
+    /// `cookieInit` (`sqlite3_rsync.c:2810`, trunk `cfac330` / `24abe16`).
+    fn cookie_init(&mut self, ck: &mut SchemaCookie, n_page: u32) {
+        *ck = SchemaCookie::default();
+        if self.n_err != 0 || n_page == 0 {
+            return;
+        }
+        let Some(mut stmt) =
+            self.prepare_stmt("SELECT data FROM sqlite_dbpage('replica') WHERE pgno=1")
+        else {
+            return;
+        };
+        let sz = self.sz_page as usize;
+        match stmt.step() {
+            Ok(StepResult::Row(row))
+                if row.get_blob(0).is_some_and(|b| b.len() == sz) =>
+            {
+                let b = row.get_blob(0).unwrap();
+                ck.a_pg1 = b.to_vec();
+                ck.i_replica = cookie_get(&ck.a_pg1);
+                ck.i_origin = ck.i_replica;
+            }
+            Ok(_) => {
+                self.report_error("cannot read page 1 of the replica: not an error");
+            }
+            Err(err) => {
+                self.report_error(&format!(
+                    "cannot read page 1 of the replica: {}",
+                    err.message
+                ));
+            }
+        }
+        drop(stmt);
+    }
+
+    /// `cookieUpdate` (`sqlite3_rsync.c:2855`, trunk `24abe16`).
+    fn cookie_update(&self, ck: &mut SchemaCookie, a_new: &mut [u8]) {
+        let i_new = cookie_get(a_new);
+        let inc = if self.b_synced {
+            i_new != ck.i_origin
+        } else {
+            !ck.b_done
+        };
+        if inc {
+            ck.i_replica = ck.i_replica.wrapping_add(1);
+        }
+        ck.i_origin = i_new;
+        ck.b_done = true;
+        cookie_put(a_new, ck.i_replica);
+    }
+
+    /// `cookieFinish` (`sqlite3_rsync.c:2873`, trunk `24abe16`).
+    fn cookie_finish(&mut self, ck: &mut SchemaCookie, stmt: &mut Statement) {
+        ck.b_done = true;
+        ck.i_replica = ck.i_replica.wrapping_add(1);
+        cookie_put(&mut ck.a_pg1, ck.i_replica);
+        let sz = self.sz_page as usize;
+        let _ = stmt.bind(1, Value::Integer(1));
+        let _ = stmt.bind(2, Value::Blob(ck.a_pg1[..sz].to_vec()));
+        if let Err(err) = stmt.step() {
+            self.report_error(&format!(
+                "cannot update the schema cookie: {}",
+                err.message
+            ));
+        }
+        let _ = stmt.reset();
+    }
+
     /// `replicaSide` (`sqlite3_rsync.c:2808-3086`).
     fn replica_side(&mut self) {
         let mut p_ins: Option<Statement> = None;
         let mut e_jmode: u8 = 0;
         let mut i_data_version: u32 = 0;
         let mut n_replica_page: u32 = 0;
+        let mut ck = SchemaCookie::default();
         let mut page_buf = vec![0u8; 65_536];
 
         self.is_replica = true;
@@ -2305,6 +2373,10 @@ impl SqliteRsync {
                         ));
                         continue;
                     }
+                    self.cookie_init(&mut ck, n_r_page);
+                    if self.n_err != 0 {
+                        continue;
+                    }
                     if self.i_protocol < 2 || n_r_page <= 100 {
                         if n_r_page > 0 {
                             self.run_sql(&format!(
@@ -2370,6 +2442,9 @@ impl SqliteRsync {
                             self.run_sql("COMMIT");
                         }
                     } else if let Some(stmt) = p_ins.as_mut() {
+                        if !self.b_synced && !ck.b_done && n_replica_page > 0 {
+                            self.cookie_finish(&mut ck, stmt);
+                        }
                         if n_o_page < 0xffff_ffff {
                             let _ = stmt.bind(1, Value::Integer(i64::from(n_o_page) + 1));
                             let _ = stmt.bind(2, Value::Null);
@@ -2422,14 +2497,6 @@ impl SqliteRsync {
                         }
                         self.replica_deadline(true);
                     }
-                    if p_ins.is_none() {
-                        p_ins = self.prepare_stmt(
-                            "INSERT INTO sqlite_dbpage(pgno,data,schema)VALUES(?1,?2,'replica')",
-                        );
-                        if p_ins.is_none() {
-                            continue;
-                        }
-                    }
                     let sz = self.sz_page as usize;
                     if page_buf.len() < sz {
                         page_buf.resize(sz, 0);
@@ -2443,6 +2510,27 @@ impl SqliteRsync {
                         page_buf[19] = 2;
                     }
                     self.n_page_sent += 1;
+                    if pgno == 1 {
+                        if !self.b_synced
+                            && self.n_page == n_replica_page
+                            && ck.a_pg1.len() >= sz
+                            && same_page_one(&ck.a_pg1, &page_buf, sz)
+                        {
+                            // sqlite3_rsync.c:3227 (trunk 24abe16): do not write page 1 unless
+                            // some other page changes too.
+                            ck.i_origin = cookie_get(&page_buf);
+                            continue;
+                        }
+                        self.cookie_update(&mut ck, &mut page_buf);
+                    }
+                    if p_ins.is_none() {
+                        p_ins = self.prepare_stmt(
+                            "INSERT INTO sqlite_dbpage(pgno,data,schema)VALUES(?1,?2,'replica')",
+                        );
+                        if p_ins.is_none() {
+                            continue;
+                        }
+                    }
                     let stmt = p_ins.as_mut().unwrap();
                     let _ = stmt.bind(1, Value::Integer(i64::from(pgno)));
                     let _ = stmt.bind(2, Value::Blob(page_buf[..sz].to_vec()));
@@ -2466,6 +2554,38 @@ impl SqliteRsync {
         drop(p_ins);
         self.close_db();
     }
+}
+
+/// `struct SchemaCookie` (`sqlite3_rsync.c:2781`, trunk `cfac330` / `24abe16`).
+#[derive(Default)]
+struct SchemaCookie {
+    i_replica: u32,
+    i_origin: u32,
+    b_done: bool,
+    a_pg1: Vec<u8>,
+}
+
+const COOKIE_OFFSET: usize = 40;
+
+fn cookie_get(a: &[u8]) -> u32 {
+    u32::from_be_bytes([
+        a[COOKIE_OFFSET],
+        a[COOKIE_OFFSET + 1],
+        a[COOKIE_OFFSET + 2],
+        a[COOKIE_OFFSET + 3],
+    ])
+}
+
+fn cookie_put(a: &mut [u8], i_cookie: u32) {
+    let b = i_cookie.to_be_bytes();
+    a[COOKIE_OFFSET..COOKIE_OFFSET + 4].copy_from_slice(&b);
+}
+
+fn same_page_one(a: &[u8], b: &[u8], n: usize) -> bool {
+    a[..24] == b[..24]
+        && a[28..COOKIE_OFFSET] == b[28..COOKIE_OFFSET]
+        && a[COOKIE_OFFSET + 4..92] == b[COOKIE_OFFSET + 4..92]
+        && a[100..n] == b[100..n]
 }
 
 fn format_commas_i64(n: i64) -> String {
