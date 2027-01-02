@@ -1895,6 +1895,19 @@ impl VdbeHost for WriteHost<'_, '_> {
             && self.ctx.inner.db_set.vtab_registry().has_any_in_tx()
         {
             crate::vtab_calls::vtab_savepoint_before_stmt(self.ctx, sp_slot)?;
+            // vdbe.c:4369 (trunk af745ea): if an xSavepoint method rolled back the
+            // transaction, fail with SQLITE_ABORT_ROLLBACK rather than starting a statement
+            // transaction on a database that is no longer in a write transaction.
+            let still_write = self.ctx.inner.db_set
+                .slot(DatabaseId(i_db))
+                .and_then(|s| s.btree.as_ref())
+                .is_some_and(|bt| bt.transaction_state() == TransactionState::Write);
+            if !still_write {
+                return Err(SqliteError::with_extended(
+                    sqliters_types::extended::SQLITE_ABORT_ROLLBACK,
+                    "abort due to ROLLBACK",
+                ));
+            }
         }
         if self.ctx.stmt_tx.stmt_sp_slot.is_some() {
             self.ctx.ensure_write_db(DatabaseId(i_db), false)?;
@@ -2070,6 +2083,14 @@ impl VdbeHost for WriteHost<'_, '_> {
     fn vtab_update(&mut self, vt: &P4Vtab, args: &[Value], nochange: &[bool], on_conflict: u8) -> Result<i64> {
         use sqliters_types::{VTabConflictMode, VTabUpdateOperation};
         let db = self.vtab_db(vt)?;
+        // vdbe.c:9121 (trunk d8d4d15): if a nested statement rolled back the transaction
+        // after OP_VBegin ran, do not write to the virtual table outside of a transaction.
+        if !self.ctx.inner.db_set.vtab_registry().is_in_tx(&db, &vt.name, vt.id) {
+            return Err(SqliteError::with_extended(
+                sqliters_types::extended::SQLITE_ABORT_ROLLBACK,
+                "abort due to ROLLBACK",
+            ));
+        }
         // xUpdate's argv: one argument = DELETE argv[0]; argv[0] NULL = INSERT; else UPDATE
         let op = if args.len() == 1 {
             VTabUpdateOperation::Delete { old_rowid: args[0].clone() }

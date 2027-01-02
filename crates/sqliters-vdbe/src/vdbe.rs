@@ -4850,6 +4850,10 @@ impl Vdbe {
                 }
 
                 OP_Blob => {
+                    // vdbe.c:1643 (trunk 29f99a5): raise SQLITE_TOOBIG if longer than SQLITE_LIMIT_LENGTH
+                    if op.p1 > limit_length {
+                        return Err(too_big());
+                    }
                     let encoding = stmt_enc as u8;
                     let m = &mut self.a_mem[op.p2 as usize];
                     match &op.p4 {
