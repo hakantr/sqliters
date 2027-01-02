@@ -539,7 +539,8 @@ impl RbuFileState {
             && let Some(bridge) = self.rbu_bridge()
             && bridge.is_vacuum()
         {
-            sz = 1024;
+            // sqlite3rbu.c:4961 (trunk 8fe4b6b): minimum page size 512 works for all page sizes
+            sz = 512;
         }
         Ok(sz)
     }
