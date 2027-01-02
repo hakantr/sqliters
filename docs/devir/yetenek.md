@@ -2413,3 +2413,89 @@ Koordinatör talimatı kapsamında `beaa22e5` (`origin/main`) tabanı üzerinde 
 ## 6. Sıradaki İş
 
 - Koordinatör doğrulaması ve `main` birleştirmesi sonrası **Dalga 2 (`F2.22-B`)**: kalan C trunk (`755bcffd..6f969cc9`) VDBE / B-tree / Pager / JSON / FTS5 / R-Tree / CLI / uzantı commit'lerinin incelenmesi ve port edilmesi.
+
+
+---
+
+# Tur 53 (`F2.22-B` — Dalga 2: 27 Çekirdek Storage / VTab / VDBE / Core Types & Functions Commit'i, 2027-01-02)
+
+- **Taban:** `main` (`5d1c9f8c`, Dalga 1 `F2.22-A` sonrası), dal `yetenek` (`/home/hakan/github/sqliters-wt`).
+- **Referans C:** `6f969cc9a2cc2327dc6a85bdc6e67cd40b16d783` (Fossil `8104ba4026874fe06230def74a370fcc4c507c04220c927499eb87b20c7f1bed`, SQLite `3.56.0`).
+- **Kapsam:** `755bcffd..6f969cc9` aralığındaki kalan **27 çekirdek `src/` commit'i** (Grup A: Storage 7, Grup B: VTab/VDBE 5, Grup C: Core Types/Value Conv/JSON/Date/Printf/Percentile/`dbpage` 15) + `extension01.test` tam eşliği için **+2 `ext/misc/fileio.c` `fsdir()` commit'i** (`7b89725`, `2a3587e`, Dalga 3 ön-alım). Kalan `src/shell.c.in`, `ext/*` ve `tool/*` commit'leri Dalga 3'e bırakılmıştır.
+
+## 1. Yerel Commit'ler (push yapılmadı)
+
+1. **`e2357ebc`** — `pager/wal: port trunk 92981fe, 3f88284, 096bf34, 4358475, 3ecd3ab`
+2. **`0933b33f`** — `vtab/vdbe: port trunk d8d4d15, af745ea, 703c820, 29f99a5`
+3. **`5a569211`** — `core/types/vdbe: port trunk Group C (31a332e..be3b193)`
+4. **`d30cb4b3`** — `ext/fileio: port trunk 7b89725 and 2a3587e for fsdir() parity`
+5. *(bu commit)* — `docs(devir): record Tur 53 (F2.22-B Wave 2) handover`
+
+## 2. 27 Çekirdek Commit + 2 `fileio.c` Ön-Alım Karar Tablosu
+
+| # | Grup | C commit | C kaynağı / satırı | Durum | Rust dosya:satır & not |
+|---:|---|---|---|---|---|
+| 1 | A | `92981fe` | `src/pager.c` (`pagerGetContent` / mmap) | Port edildi (`e2357ebc`) | `crates/sqliters-pager/src/lib.rs`: `pin_btree_page` & `pin_readonly_page` son sayfayı (`pgno >= page_count.max(db_size)`) asla mmap'lemez |
+| 2 | A | `0bbd1ea` | `src/pragma.c` (`journal_mode=WAL`) | Port'ta var (doğrulandı) | `crates/sqliters-core/src/journal.rs:219-234`: yalnız hedef veritabanında kısa `begin_read()` + `end_read_if_unused()` kullanır (`PRAGMA table_list` yok) |
+| 3 | A | `3f88284` | `src/pager.c` (`sqlite3PagerCloseWal`) | Port edildi (`e2357ebc`) | `crates/sqliters-pager/src/lib.rs`: `close_wal_for_mode_switch` `fix_mmap_limit()` çağırır ve `PERSIST_WAL` olsa dahi mod değişiminde `-wal` dosyasını siler |
+| 4 | A | `096bf34` | `src/pager.c` (`sqlite3PagerCloseWal`) | Port edildi (`e2357ebc`) | `crates/sqliters-pager/src/lib.rs`: `close_wal_for_mode_switch` `db_file_vers.fill(0xff)` ve `db_file_vers_cc = u32::MAX` ile önbellek sürümünü geçersizleştirir |
+| 5 | A | `4358475` | `src/wal.c` (`walBeginShmUnreliable`) | Port edildi (`e2357ebc`) | `crates/sqliters-pager/src/wal.rs`: `sz_wal <= WAL_HDRSIZE as u64` (yalnız 32 baytlık WAL başlığı = 0 çerçeve) |
+| 6 | A | `3ecd3ab` | `src/wal.c` (`walFrames`, `walWriteOneFrame`) | Port edildi (`e2357ebc`) | `crates/sqliters-pager/src/wal.rs`: `sz_file` üstüne eklenen çerçevelerde sıralı/vektörel yazım, `sz_file` içi üzerine yazımlarda veri-önce başlık-sonra; 5 pager birim testi güncellendi |
+| 7 | A | `d30fb65` | `src/wal.c` (`walIteratorInit`) | Port'ta güvenli (doğrulandı) | `crates/sqliters-pager/src/wal.rs:3465-3490`: `backfill_frames_under_read0` yalnız gerçek çerçevelerden `HashMap<Pgno, u32>` kurar (`hdr.nPage * 4` tahsisi yok; `waliter.test` 15/15 PASS) |
+| 8 | B | `d8d4d15` | `src/vdbe.c:9121`, `src/vtab.c:1075` | Port edildi (`0933b33f`) | `crates/sqliters-core/src/vtab.rs` (`is_in_tx`), `vdbe_host.rs` (`vtab_update` / `OP_VUpdate` → `SQLITE_ABORT_ROLLBACK`) |
+| 9 | B | `af745ea` | `src/vdbe.c:4369` | Port edildi (`0933b33f`) | `crates/sqliters-core/src/vdbe_host.rs` (`open_vtab_stmt_savepoint` → `TransactionState::Write` değilse `SQLITE_ABORT_ROLLBACK`) + `vtab.rs` (`vtab_commit_all`/`vtab_rollback_all` C `callFinaliser` gibi `leave_tx_by_id`'yi `checkout_vtab_by_id` öncesinde çağırır) |
+| 10 | B | `703c820` | `src/vtab.c`, `src/main.c` (`sqlite3Close`) | Port edildi (`0933b33f`) | `crates/sqliters-core/src/vtab.rs` (`closing` bayrağı, `"database connection is closing"`), `lib.rs` (`try_close`) |
+| 11 | B | `6f969cc` | `src/vtab.c` (`sqlite3VtabUnlockList`) | Port'ta güvenli (doğrulandı) | `crates/sqliters-core/src/lib.rs:12028,13635`: `unlock_and_reap_vtabs` `Parse` öncesi çalışır; `vtablog` güvenli `String`/`&[u8]` kullanır |
+| 12 | B | `29f99a5` | `src/vdbe.c:1643` (`OP_Blob`) | Port edildi (`0933b33f`) | `crates/sqliters-vdbe/src/vdbe.rs:4853`: `if op.p1 > limit_length { return Err(too_big()); }` |
+| 13 | C | `be3b193` | `src/vdbemem.c`, `ext/session/test_session.c:1992` | Port edildi (`5a569211`) | Rust `Value::to_real_lossy` `db` işaretçisi olmadan BLOB→f64 güvenli; `crates/sqliters-tcltest/src/session_cmds.rs`: `new_double` & `old_double` eklendi (`sessionchange.test` 11/11 PASS) |
+| 14 | C | `8822306` | `src/func.c:2598` (`percentile`) | Port edildi (`5a569211`) | `crates/sqliters-core/src/percentile.rs:110`: tolerans `1e-3` → `1e-5` (`-0.00001..=0.00001`) |
+| 15 | C | `d7e6ebc` | `ext/misc/percentile.c` (silindi) | Port'ta var (doğrulandı) | `percentile` çekirdekte yerleşik; `percentile.test` 129/129 ve `extension01.test` 22/22 PASS |
+| 16 | C | `18732db` | `src/printf.c:667-684,788-800` | Port edildi (`5a569211`) | `crates/sqliters-vdbe/src/printf.rs:863`: `mx_alloc == 0 && acc_error == 0` (sabit tampon / `sqlite3_snprintf`) için `z` içine oluşturup `acc.append(&z)` ile önek kopyalama |
+| 17 | C | `da45bc6` | `src/func.c` (yorum/belge) | Geçerli değil (belge) | Yalnız C yorum/belge güncellemesi |
+| 18 | C | `bfbc955` | `src/sqlite.h.in` (belge) | Geçerli değil (belge) | Yalnız C API belge güncellemesi (Rust collation `Ordering` döner, `INT_MIN` yok) |
+| 19 | C | `50efbc5` | `src/sqlite.h.in` (belge) | Geçerli değil (belge) | Yalnız C API belge güncellemesi |
+| 20 | C | `38a4bb5` | `src/date.c:498` (`computeYMD`) | Port edildi (`5a569211`) | `crates/sqliters-vdbe/src/date.rs:455`: `if !p.validJD && p.validHMS { compute_jd(p); }` |
+| 21 | C | `eb562fa` | `src/date.c:980` (`weekday N`) | Port edildi (`5a569211`) | `crates/sqliters-vdbe/src/date.rs:820`: `z[8..]` içinde boşluklar atlandıktan sonra ilk bayt `b'-'` denetimi (`'weekday 1e-0'`) |
+| 22 | C | `0b96c84` | `src/dbpage.c:270-292` (`dbpageFilter`) | Port edildi (`5a569211`) | `crates/sqliters-core/src/dbpage.rs:136`: tam sayı değerindeki `REAL` (ör. `2.0`) ve sayısal metin (`'2.0'`) sayfa numaraları `sqlite3_real_to_i64` + `sqlite3_real_same_as_int` ile kabul edilir |
+| 23 | C | `66878ee` | `src/main.c:2227,3910` (`create_function16`/`collation16`) | Geçerli değil (C UTF-16 API) | Rust API'si UTF-8 `&str` alır; `create_function16`/`create_collation16` ham UTF-16 kayıt uçları yok |
+| 24 | C | `7d7f091` | `src/json.c:5584,6026` | Port edildi (`5a569211`) | `crates/sqliters-types/src/json/mod.rs` (`JsonString::clear_error`), `each.rs` (`cursor_reset` + `filter` kök yolu OOM erken denetimi) |
+| 25 | C | `e1ad308` | `src/json.c:389,536,932` | Port edildi (`5a569211`) | `crates/sqliters-types/src/json/mod.rs` (`JsonParse.b_edited`, `JsonCache::search(..., is_blob)`, `return_string` `b_edited: true`), `funcs.rs` |
+| 26 | C | `4662307` | `src/vdbemem.c:1924-1934` | Port edildi (`5a569211`) | `crates/sqliters-codegen/src/build_tab.rs:3492`: `TK_FLOAT` geçici `String` ayırmadan doğrudan `sqlite_atof` ile çevrilir (dead `type_affinity` temizlendi) |
+| 27 | C | `31a332e` | `src/util.c:986-995` (`sqlite3AtoF`) | Port edildi (`5a569211`) | `crates/sqliters-types/src/fp.rs:589`: `i64` üs biriktirme `exp < 5_000_000_000` ile sınırlandı |
+| +1 | W3 ön-alım | `7b89725` | `ext/misc/fileio.c:936,1017` | Port edildi (`d30cb4b3`) | `crates/sqliters-core/src/misc_ext/fileio.rs`: `fsdir_is_absolute` mutlak yolda 2. argümanı yoksayar (`extension01-4.2` PASS) |
+| +2 | W3 ön-alım | `2a3587e` | `ext/misc/fileio.c:1032-1039` | Port edildi (`d30cb4b3`) | `crates/sqliters-core/src/misc_ext/fileio.rs`: `symlink_metadata` sonrası sondaki `/` temizlenir (`extension01-5.1..5.6` PASS) |
+
+## 3. 15 Tcl Paketi + 2 CLI `.sql` Betiği C (`6f969cc9`) vs Rust Karşılaştırması
+
+| Test Dosyası | C `6f969cc9` (`testfixture` / `sqlite3_ext`) | Rust (`tclsuite` / `sqliters`) | Durum |
+|---|---|---|---|
+| `date.test` | `0 errors / 1828 tests` | `PASS (1827 subtests)` | 0 hata ✓ |
+| `dbpage.test` | `0 errors / 38 tests` | `PASS (37 subtests)` | 0 hata ✓ |
+| `extension01.test` | `0 errors / 23 tests` | `PASS (22 subtests)` | 0 hata ✓ |
+| `json101.test` | `0 errors / 412 tests` | `PASS (310 subtests)` | Eşit (`bellek-sayi`, `json101-29.1` faultsim, 0 hata) ✓ |
+| `jsonb01.test` | `0 errors / 48 tests` | `PASS (47 subtests)` | 0 hata ✓ |
+| `misc8.test` | `0 errors / 20 tests` | `PASS (19 subtests)` | 0 hata ✓ |
+| `mmap1.test` | `0 errors / 94 tests` | `PASS (93 subtests)` | 0 hata ✓ |
+| `percentile.test` | `0 errors / 130 tests` | `PASS (129 subtests)` | 0 hata ✓ |
+| `sessionchange.test` | `0 errors / 12 tests` | `PASS (11 subtests)` | 0 hata ✓ |
+| `sqllimits1.test` | `0 errors / 3168 tests` | `PASS (3167 subtests)` | 0 hata ✓ |
+| `vtab1.test` | `0 errors / 241 tests` | `PASS (240 subtests)` | 0 hata ✓ |
+| `waliter.test` | `0 errors / 16 tests` | `PASS (15 subtests)` | 0 hata ✓ |
+| `walmode.test` | `0 errors / 116 tests` | `PASS (115 subtests)` | 0 hata ✓ |
+| `walpersist.test` | `0 errors / 41 tests` | `PASS (40 subtests)` | 0 hata ✓ |
+| `walro2.test` | `0 errors / 269 tests` | `PASS (268 subtests)` | 0 hata ✓ |
+| `misc005.sql` | `rc=0` (12 satır) | `rc=0` (12 satır, `diff_rc=0`) | Bayt-bayt eşit ✓ |
+| `misc007.sql` | `rc=0` (8 satır) | `rc=0` (8 satır, `diff_rc=0`) | Bayt-bayt eşit ✓ |
+
+## 4. Zorunlu Doğrulama Kapıları ve Disk/Süreç Hijyeni
+
+1. **`python3 tools/c-ref/safety_audit.py`:** **PASS** (`12` Cargo manifest / `0` harici crate; `946` sys-dışı `.rs` / `0` `unsafe`; `5` `sys/` dosyası / `77` `unsafe` / `0` eksik `// SAFETY:`).
+2. **`cargo clippy -j 8 --workspace --all-targets -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+3. **`cargo clippy -j 8 --workspace --all-features -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+4. **`PATH=/home/hakan/github/sqliters/target/sqlite-ref/cbin:$PATH cargo test -j 8 -p sqliters-pager -p sqliters-vdbe -p sqliters-types`:** **PASS** (`sqliters-pager` **38/38**, `sqliters-types` **20/20**, `sqliters-vdbe` **15/15**; toplam **73/73 ok**).
+5. **Disk & Süreç Hijyeni:** `/home/hakan/github/sqliters-wt/target/debug`, `/tmp/sqliters-w2-*`, `target/c-ref-runs/tmp/*`, `tools/__pycache__` temizlendi; `target/sqlite-ref*` korundu; sahipsiz arka plan süreci **0**; `git push` yapılmadı.
+   - **`df -h /home/hakan/github`:** `/dev/sdb1  838G  142G  636G  19% /home/hakan/github`.
+
+## 5. Sıradaki İş
+
+- Koordinatör doğrulaması ve `main` birleştirmesi sonrası **Dalga 3 (`F2.22-C`)**: `755bcffd..6f969cc9` aralığındaki kalan `src/shell.c.in`, `ext/*` (FTS5, R-Tree, Session vb. — `fileio.c` `7b89725` ve `2a3587e` bu turda tamamlandı) ve `tool/*` commit'lerinin port edilmesi.
