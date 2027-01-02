@@ -77,8 +77,6 @@ const VEC1_QINSTR_NCOUNTER: usize = 9;
 const VEC1_INDEX_NONE: u8 = 1;
 const VEC1_INDEX_FLAT: u8 = 2;
 
-const VEC1_ROWS_PER_BASE_UPDATE: usize = 64;
-
 const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 
 // ============================================================================
@@ -843,8 +841,13 @@ impl Vec1TabInner {
         }
     }
 
-    /// `vec1LoadConfig` (`vec1.c:8686`).
+    /// `vec1LoadConfig` (`vec1.c:8686`, trunk `ce23643`).
     pub fn load_config(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        // vec1.c:8709 (trunk ce23643): if there is an active writer, the config and model
+        // were already loaded earlier in this transaction and cannot have changed.
+        if self.writer.is_some() {
+            return Ok(());
+        }
         self.cfg.n_blocksize = VEC1_BLOCKSIZE_DEFAULT;
         self.cfg.n_blocksize_min = VEC1_BLOCKSIZE_MIN_DEFAULT;
         self.cfg.n_elem = 0;
@@ -1035,35 +1038,43 @@ impl Vec1TabInner {
         let p_bld = &mut writer.a_bld[bld_idx];
 
         if !p_bld.initialized {
-            p_bld.init(mod_ref, cfg_n_elem, n_meta)?;
-            let idx_tbl = shadow_tbl(&z_db, &z_name, "idx");
-            let rows = ctx.query_sql(
-                &format!(
-                    "SELECT id, first, last, val FROM {idx_tbl} WHERE bucket=? AND length(val)<? LIMIT 1"
-                ),
-                &[
-                    Value::Integer(i64::from(i_bld)),
-                    Value::Integer(i64::from(n_blocksize_min)),
-                ],
-            )?;
-            if let Some(row) = rows.first() {
-                let i_id = row.first().map_or(0, value_int64);
-                let i_first = row.get(1).map_or(0, value_int64);
-                let i_last = row.get(2).map_or(0, value_int64);
-                if let Some(Value::Blob(val_bytes)) = row.get(3) {
-                    p_bld.load(
-                        ctx,
-                        &z_db,
-                        &z_name,
-                        mod_ref,
-                        cfg_n_elem,
-                        n_meta,
-                        i_id,
-                        i_first,
-                        i_last,
-                        val_bytes,
-                    )?;
+            let load_res: Result<()> = (|| {
+                p_bld.init(mod_ref, cfg_n_elem, n_meta)?;
+                let idx_tbl = shadow_tbl(&z_db, &z_name, "idx");
+                let rows = ctx.query_sql(
+                    &format!(
+                        "SELECT id, first, last, val FROM {idx_tbl} WHERE bucket=? AND length(val)<? LIMIT 1"
+                    ),
+                    &[
+                        Value::Integer(i64::from(i_bld)),
+                        Value::Integer(i64::from(n_blocksize_min)),
+                    ],
+                )?;
+                if let Some(row) = rows.first() {
+                    let i_id = row.first().map_or(0, value_int64);
+                    let i_first = row.get(1).map_or(0, value_int64);
+                    let i_last = row.get(2).map_or(0, value_int64);
+                    if let Some(Value::Blob(val_bytes)) = row.get(3) {
+                        p_bld.load(
+                            ctx,
+                            &z_db,
+                            &z_name,
+                            mod_ref,
+                            cfg_n_elem,
+                            n_meta,
+                            i_id,
+                            i_first,
+                            i_last,
+                            val_bytes,
+                        )?;
+                    }
                 }
+                Ok(())
+            })();
+            if let Err(e) = load_res {
+                // vec1.c:10621 (trunk bffc876): return builder to uninitialized state on error
+                *p_bld = Vec1ListBuilder::empty(bld_idx);
+                return Err(e);
             }
         }
 
@@ -1146,24 +1157,10 @@ impl Vec1TabInner {
         let mut writer = Vec1Writer::alloc(&self.mod_data, n_elem, n_meta, self.n_tmp_vec, true)?;
         let rows = ctx.query_sql(&format!("SELECT * FROM {base_tbl} ORDER BY 1"), &[])?;
 
-        let mut n_row = 0usize;
-        let mut i_first_in_range = i64::MIN;
         let mut res: Result<()> = Ok(());
 
         for row in &rows {
             let id = row.first().map_or(0, value_int64);
-            n_row += 1;
-            if b_zero_base && n_row == VEC1_ROWS_PER_BASE_UPDATE {
-                if let Err(e) = ctx.execute_sql(
-                    &format!("UPDATE {base_tbl} SET vector = 0, id=id WHERE id BETWEEN ? AND ?"),
-                    &[Value::Integer(i_first_in_range), Value::Integer(id)],
-                ) {
-                    res = Err(e);
-                    break;
-                }
-                i_first_in_range = id.saturating_add(1);
-                n_row = 0;
-            }
 
             let vec_bytes: &[u8] = match row.get(1) {
                 Some(Value::Blob(b)) => b.as_slice(),
@@ -1207,8 +1204,10 @@ impl Vec1TabInner {
                 break;
             }
 
+            // vec1.c:11305 (trunk 9c1e089): update %_base one row at a time for both
+            // b_zero_base and bucketed flat indexes so no multi-row statement transaction
+            // is opened unless a trigger/FK on %_base forces one.
             if b_flat
-                && !b_zero_base
                 && let Err(e) = ctx.execute_sql(
                     &format!("UPDATE {base_tbl} SET vector = ?, id=id WHERE id = ?"),
                     &[Value::Integer(i_bucket as i64), Value::Integer(id)],
@@ -1231,15 +1230,6 @@ impl Vec1TabInner {
             if res.is_err() {
                 break;
             }
-        }
-
-        if res.is_ok() && b_zero_base {
-            res = ctx
-                .execute_sql(
-                    &format!("UPDATE {base_tbl} SET vector = 0, id=id WHERE id BETWEEN ? AND ?"),
-                    &[Value::Integer(i_first_in_range), Value::Integer(i64::MAX)],
-                )
-                .map(|_| ());
         }
 
         if res.is_ok() {
@@ -1802,8 +1792,14 @@ impl Vec1Module {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .add_table(Arc::clone(&inner));
 
+        let z_name_tab = inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .z_name
+            .clone();
         Ok(Box::new(Vec1Tab {
             inner,
+            z_name: z_name_tab,
             list_id,
             list: Arc::clone(&self.list),
         }))
@@ -1817,6 +1813,11 @@ impl VirtualTableModule for Vec1Module {
 
     fn risk_flags(&self) -> VTabRiskFlags {
         VTabRiskFlags::Innocuous
+    }
+
+    /// `vec1ShadowNameMethod` (`vec1.c:12772`, trunk `4285117`).
+    fn shadow_table_suffixes(&self) -> &'static [&'static str] {
+        &["base", "config", "idx", "meta", "model"]
     }
 
     fn create(
@@ -1838,8 +1839,17 @@ impl VirtualTableModule for Vec1Module {
 
 pub struct Vec1Tab {
     inner: Arc<Mutex<Vec1TabInner>>,
+    z_name: String,
     list_id: u64,
     list: Arc<Mutex<Vec1TabList>>,
+}
+
+/// `vec1CheckRecursion` error (`vec1.c:6690`, trunk `8b7c885` + `9c1e089`).
+fn vec1_recursion_error(z_name: &str) -> SqliteError {
+    SqliteError::with_extended(
+        sqliters_types::extended::SQLITE_CORRUPT_VTAB,
+        format!("vec1: unsupported trigger, view or foreign key on shadow table of \"{z_name}\""),
+    )
 }
 
 impl Drop for Vec1Tab {
@@ -1849,6 +1859,120 @@ impl Drop for Vec1Tab {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove_table(self.list_id);
     }
+}
+
+/// Stateless `vec1BestIndexMethod` (`vec1.c:9755`).
+fn vec1_best_index_calls(
+    info: &mut VTabIndexInfo,
+    calls: &mut dyn VTabIndexInfoCalls,
+) -> Result<()> {
+    const OP_MAP: &[(VTabConstraintOp, u8)] = &[
+        (VTabConstraintOp::Eq, VEC1_OP_EQ),
+        (VTabConstraintOp::Lt, VEC1_OP_LT),
+        (VTabConstraintOp::Gt, VEC1_OP_GT),
+        (VTabConstraintOp::Le, VEC1_OP_LE),
+        (VTabConstraintOp::Ge, VEC1_OP_GE),
+        (VTabConstraintOp::Is, VEC1_OP_IS),
+        (VTabConstraintOp::IsNull, VEC1_OP_ISNULL),
+        (VTabConstraintOp::IsNotNull, VEC1_OP_NOTNULL),
+    ];
+    let b_distance =
+        (info.col_used & ((1u64 << VEC1_COLUMN_DISTANCE) | (1u64 << VEC1_COLUMN_VECTOR))) != 0;
+
+    let mut i_cmd: Option<usize> = None;
+    let mut i_arg: Option<usize> = None;
+    let mut i_rowid: Option<usize> = None;
+
+    for (ii, c) in info.constraints.iter().enumerate() {
+        if c.op == VTabConstraintOp::Eq {
+            if c.usable {
+                if c.i_column == VEC1_COLUMN_CMD {
+                    i_cmd = Some(ii);
+                } else if c.i_column == VEC1_COLUMN_ARG {
+                    i_arg = Some(ii);
+                } else if c.i_column < 0 {
+                    i_rowid = Some(ii);
+                }
+            } else if c.i_column == VEC1_COLUMN_CMD || c.i_column == VEC1_COLUMN_ARG {
+                return Err(SqliteError::new(
+                    ErrorCode::Constraint,
+                    "constraint failed",
+                ));
+            }
+        }
+    }
+
+    if let Some(cmd_idx) = i_cmd {
+        let _g = charge_bytes(info.constraints.len() * 8 + 1)?;
+        let mut idx_str = String::new();
+        let mut argv_index = 0usize;
+        let mut i_limit: Option<usize> = None;
+
+        info.idx_num = 5;
+        info.need_to_free_idx_str = true;
+        argv_index += 1;
+        info.constraint_usage[cmd_idx].argv_index = argv_index;
+        info.constraint_usage[cmd_idx].omit = true;
+
+        if let Some(arg_idx) = i_arg {
+            argv_index += 1;
+            info.constraint_usage[arg_idx].argv_index = argv_index;
+            info.constraint_usage[arg_idx].omit = true;
+            idx_str.push(VEC1_OP_PARAMS as char);
+        }
+
+        for (ii, c) in info.constraints.iter().enumerate() {
+            if !c.usable {
+                continue;
+            }
+            if c.i_column > VEC1_COLUMN_VECTOR {
+                if !calls.collation(ii).eq_ignore_ascii_case("binary") {
+                    continue;
+                }
+                if let Some(&(op_kind, op_ch)) = OP_MAP.iter().find(|&&(o, _)| o == c.op) {
+                    let i_meta = (c.i_column - 1 - VEC1_COLUMN_VECTOR) as usize;
+                    if op_kind == VTabConstraintOp::Eq && calls.vtab_in(ii, -1) {
+                        idx_str.push(VEC1_OP_IN as char);
+                        calls.vtab_in(ii, 1);
+                    } else {
+                        idx_str.push(op_ch as char);
+                    }
+                    idx_str.push(HEX_DIGITS[(i_meta >> 4) & 0xF] as char);
+                    idx_str.push(HEX_DIGITS[i_meta & 0xF] as char);
+                    argv_index += 1;
+                    info.constraint_usage[ii].argv_index = argv_index;
+                    info.constraint_usage[ii].omit = true;
+                }
+            }
+            if c.op == VTabConstraintOp::Limit {
+                i_limit = Some(ii);
+            }
+        }
+
+        if let Some(lim_idx) = i_limit
+            && info.order_by.is_empty()
+            && argv_index == info.constraints.len() - 1
+        {
+            idx_str.push(VEC1_OP_LIMIT as char);
+            argv_index += 1;
+            info.constraint_usage[lim_idx].argv_index = argv_index;
+            info.constraint_usage[lim_idx].omit = true;
+        }
+        info.idx_str = Some(idx_str);
+    } else if let Some(rid_idx) = i_rowid {
+        info.idx_num = if b_distance { 3 } else { 2 };
+        info.constraint_usage[rid_idx].argv_index = 1;
+        info.constraint_usage[rid_idx].omit = true;
+        info.idx_flags |= SQLITE_INDEX_SCAN_UNIQUE;
+        info.estimated_cost = 10.0;
+        info.estimated_rows = 1;
+    } else if b_distance {
+        info.idx_num = 1;
+    } else {
+        info.idx_num = 0;
+    }
+
+    Ok(())
 }
 
 impl VirtualTable for Vec1Tab {
@@ -1877,118 +2001,12 @@ impl VirtualTable for Vec1Tab {
         info: &mut VTabIndexInfo,
         calls: &mut dyn VTabIndexInfoCalls,
     ) -> Result<()> {
-        const OP_MAP: &[(VTabConstraintOp, u8)] = &[
-            (VTabConstraintOp::Eq, VEC1_OP_EQ),
-            (VTabConstraintOp::Lt, VEC1_OP_LT),
-            (VTabConstraintOp::Gt, VEC1_OP_GT),
-            (VTabConstraintOp::Le, VEC1_OP_LE),
-            (VTabConstraintOp::Ge, VEC1_OP_GE),
-            (VTabConstraintOp::Is, VEC1_OP_IS),
-            (VTabConstraintOp::IsNull, VEC1_OP_ISNULL),
-            (VTabConstraintOp::IsNotNull, VEC1_OP_NOTNULL),
-        ];
-        let b_distance =
-            (info.col_used & ((1u64 << VEC1_COLUMN_DISTANCE) | (1u64 << VEC1_COLUMN_VECTOR))) != 0;
-
-        let mut i_cmd: Option<usize> = None;
-        let mut i_arg: Option<usize> = None;
-        let mut i_rowid: Option<usize> = None;
-
-        for (ii, c) in info.constraints.iter().enumerate() {
-            if c.op == VTabConstraintOp::Eq {
-                if c.usable {
-                    if c.i_column == VEC1_COLUMN_CMD {
-                        i_cmd = Some(ii);
-                    } else if c.i_column == VEC1_COLUMN_ARG {
-                        i_arg = Some(ii);
-                    } else if c.i_column < 0 {
-                        i_rowid = Some(ii);
-                    }
-                } else if c.i_column == VEC1_COLUMN_CMD || c.i_column == VEC1_COLUMN_ARG {
-                    return Err(SqliteError::new(
-                        ErrorCode::Constraint,
-                        "constraint failed",
-                    ));
-                }
-            }
-        }
-
-        if let Some(cmd_idx) = i_cmd {
-            let _g = charge_bytes(info.constraints.len() * 8 + 1)?;
-            let mut idx_str = String::new();
-            let mut argv_index = 0usize;
-            let mut i_limit: Option<usize> = None;
-
-            info.idx_num = 5;
-            info.need_to_free_idx_str = true;
-            argv_index += 1;
-            info.constraint_usage[cmd_idx].argv_index = argv_index;
-            info.constraint_usage[cmd_idx].omit = true;
-
-            if let Some(arg_idx) = i_arg {
-                argv_index += 1;
-                info.constraint_usage[arg_idx].argv_index = argv_index;
-                info.constraint_usage[arg_idx].omit = true;
-                idx_str.push(VEC1_OP_PARAMS as char);
-            }
-
-            for (ii, c) in info.constraints.iter().enumerate() {
-                if !c.usable {
-                    continue;
-                }
-                if c.i_column > VEC1_COLUMN_VECTOR {
-                    if !calls.collation(ii).eq_ignore_ascii_case("binary") {
-                        continue;
-                    }
-                    if let Some(&(op_kind, op_ch)) = OP_MAP.iter().find(|&&(o, _)| o == c.op) {
-                        let i_meta = (c.i_column - 1 - VEC1_COLUMN_VECTOR) as usize;
-                        if op_kind == VTabConstraintOp::Eq && calls.vtab_in(ii, -1) {
-                            idx_str.push(VEC1_OP_IN as char);
-                            calls.vtab_in(ii, 1);
-                        } else {
-                            idx_str.push(op_ch as char);
-                        }
-                        idx_str.push(HEX_DIGITS[(i_meta >> 4) & 0xF] as char);
-                        idx_str.push(HEX_DIGITS[i_meta & 0xF] as char);
-                        argv_index += 1;
-                        info.constraint_usage[ii].argv_index = argv_index;
-                        info.constraint_usage[ii].omit = true;
-                    }
-                }
-                if c.op == VTabConstraintOp::Limit {
-                    i_limit = Some(ii);
-                }
-            }
-
-            if let Some(lim_idx) = i_limit
-                && info.order_by.is_empty()
-                && argv_index == info.constraints.len() - 1
-            {
-                idx_str.push(VEC1_OP_LIMIT as char);
-                argv_index += 1;
-                info.constraint_usage[lim_idx].argv_index = argv_index;
-                info.constraint_usage[lim_idx].omit = true;
-            }
-            info.idx_str = Some(idx_str);
-        } else if let Some(rid_idx) = i_rowid {
-            info.idx_num = if b_distance { 3 } else { 2 };
-            info.constraint_usage[rid_idx].argv_index = 1;
-            info.constraint_usage[rid_idx].omit = true;
-            info.idx_flags |= SQLITE_INDEX_SCAN_UNIQUE;
-            info.estimated_cost = 10.0;
-            info.estimated_rows = 1;
-        } else if b_distance {
-            info.idx_num = 1;
-        } else {
-            info.idx_num = 0;
-        }
-
-        Ok(())
+        vec1_best_index_calls(info, calls)
     }
 
     fn open(&self) -> Result<Box<dyn VirtualCursor>> {
         let _g = charge_bytes(std::mem::size_of::<Vec1Csr>())?;
-        Ok(Box::new(Vec1Csr::new(Arc::clone(&self.inner))))
+        Ok(Box::new(Vec1Csr::new(Arc::clone(&self.inner), self.z_name.clone())))
     }
 
     /// `vec1UpdateMethod` (`vec1.c:11962`).
@@ -1997,10 +2015,9 @@ impl VirtualTable for Vec1Tab {
         ctx: &mut dyn VTabHostContext,
         op: VTabUpdateOperation,
     ) -> Result<Option<i64>> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return Err(vec1_recursion_error(&self.z_name));
+        };
         let i_last_rowid = ctx.last_insert_rowid();
 
         inner.load_config_if_required(ctx)?;
@@ -2100,28 +2117,25 @@ impl VirtualTable for Vec1Tab {
     }
 
     fn savepoint(&mut self, ctx: &mut dyn VTabHostContext, _idx: usize) -> Result<()> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return Err(vec1_recursion_error(&self.z_name));
+        };
         inner.load_config_if_required(ctx)?;
         inner.finish_writer(ctx, false)
     }
 
     fn release(&mut self, ctx: &mut dyn VTabHostContext, _idx: usize) -> Result<()> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return Err(vec1_recursion_error(&self.z_name));
+        };
         inner.load_config_if_required(ctx)?;
         inner.finish_writer(ctx, false)
     }
 
     fn rollback_to(&mut self, ctx: &mut dyn VTabHostContext, _idx: usize) -> Result<()> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return Err(vec1_recursion_error(&self.z_name));
+        };
         let _ = inner.finish_writer(ctx, true);
         inner.unload_config();
         inner.unload_model();
@@ -2130,6 +2144,16 @@ impl VirtualTable for Vec1Tab {
 
     fn has_rename(&self) -> bool {
         true
+    }
+
+    fn reentrant_error(&self) -> Option<SqliteError> {
+        Some(vec1_recursion_error(&self.z_name))
+    }
+
+    fn reentrant_best_index_fn(
+        &self,
+    ) -> Option<fn(&mut VTabIndexInfo, &mut dyn VTabIndexInfoCalls) -> Result<()>> {
+        Some(vec1_best_index_calls)
     }
 
     /// `vec1RenameMethod` (`vec1.c:12113`).
@@ -2174,6 +2198,7 @@ impl VirtualTable for Vec1Tab {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.z_name = new_name.to_owned();
+            self.z_name = new_name.to_owned();
         }
         res
     }
@@ -2202,7 +2227,7 @@ impl VirtualTable for Vec1Tab {
         Ok(())
     }
 
-    /// `vec1IntegrityMethod` (`vec1.c:12475`).
+    /// `vec1IntegrityMethod` (`vec1.c:12475`, trunk `9c1e089`).
     fn integrity(
         &mut self,
         ctx: &mut dyn VTabHostContext,
@@ -2210,10 +2235,9 @@ impl VirtualTable for Vec1Tab {
         z_tab_name: &str,
         _is_quick: bool,
     ) -> Result<Option<String>> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return Err(vec1_recursion_error(&self.z_name));
+        };
         inner.load_config(ctx)?;
         if (inner.mod_data.hdr.flags & VEC1_MODEL_INDEX) == 0 {
             return Ok(None);
@@ -2286,7 +2310,7 @@ impl VirtualTable for Vec1Tab {
                 )
                 .and_then(|()| integrity_check_meta_array(a_buf_meta[i_meta].as_slice()));
                 if let Err(e) = meta_res {
-                    if e.extended_code == sqliters_types::extended::SQLITE_CORRUPT_VTAB {
+                    if e.code == ErrorCode::Corrupt {
                         return Ok(Some(format!(
                             "{z_tab_name}: error reading meta-list id={i_id},meta={i_meta}"
                         )));
@@ -2641,20 +2665,24 @@ enum CsrMode {
         i_cur: usize,
         n_cur: usize,
         seeked_row: Option<Vec<Value>>,
+        /// True when `eDistance == COS && nCodebook > 0` (`vec1.c:9711`, trunk `fa264d4`).
+        b_cos_quantized: bool,
     },
 }
 
 pub struct Vec1Csr {
     tab: Arc<Mutex<Vec1TabInner>>,
+    z_name: String,
     mode: CsrMode,
     b_load_config: bool,
     z_distance_cache: Option<String>,
 }
 
 impl Vec1Csr {
-    fn new(tab: Arc<Mutex<Vec1TabInner>>) -> Self {
+    fn new(tab: Arc<Mutex<Vec1TabInner>>, z_name: String) -> Self {
         Self {
             tab,
+            z_name,
             mode: CsrMode::Eof,
             b_load_config: false,
             z_distance_cache: None,
@@ -3359,8 +3387,6 @@ impl Vec1Csr {
         let mut i_bucket = 0usize;
         let mut f_coarse_err = 0.0f64;
         let mut f_recon_err = 0.0f64;
-        let mut f_norm = 0.0f64;
-        let mut z_enc: Option<String> = None;
 
         let n_bucket = inner.mod_data.hdr.n_bucket as usize;
         let n_codebook = inner.mod_data.hdr.n_codebook as usize;
@@ -3377,7 +3403,6 @@ impl Vec1Csr {
                 v[..n_elem].copy_from_slice(&a_vec);
                 v
             };
-            f_norm = vector_norm2(&work[..n_elem]);
 
             if n_bucket > 1 {
                 i_bucket = best_match_simple(
@@ -3395,45 +3420,28 @@ impl Vec1Csr {
 
             if n_codebook > 0 {
                 let n_code = inner.mod_data.encoded_vector_size();
-                let _g = charge_bytes(n_elem * 8 + n_elem * 4 + n_code)?;
+                // vec1.c:9597 (trunk 12afef8): no longer formats code string or divides by norm
+                let _g = charge_bytes(n_elem * 4 + n_code)?;
                 let mut a_code = vec![0u8; n_code];
                 let mut a_round = vec![0.0f32; n_elem];
                 inner.mod_data.encode_vector(&work, &mut a_code);
                 inner.mod_data.decode_vector(&a_code, &mut a_round);
                 f_recon_err = l2_dist(&work[..n_elem], &a_round);
-                let mut enc_s = String::from("[");
-                for (ii, &b) in a_code.iter().enumerate() {
-                    if ii > 0 {
-                        enc_s.push(',');
-                    }
-                    enc_s.push_str(&b.to_string());
-                }
-                enc_s.push(']');
-                z_enc = Some(enc_s);
             }
         }
 
-        let ce = if f_norm == 0.0 {
-            0.0
-        } else {
-            (f_coarse_err / f_norm).sqrt()
-        };
-        let re = if f_norm == 0.0 {
-            0.0
-        } else {
-            (f_recon_err / f_norm).sqrt()
-        };
         let ce_s = String::from_utf8_lossy(
-            &sqliters_vdbe::printf::sqlite_printf(b"%f", &[Value::Real(ce)]).map_err(|_| nomem())?,
+            &sqliters_vdbe::printf::sqlite_printf(b"%f", &[Value::Real(f_coarse_err)])
+                .map_err(|_| nomem())?,
         )
         .into_owned();
         let re_s = String::from_utf8_lossy(
-            &sqliters_vdbe::printf::sqlite_printf(b"%f", &[Value::Real(re)]).map_err(|_| nomem())?,
+            &sqliters_vdbe::printf::sqlite_printf(b"%f", &[Value::Real(f_recon_err)])
+                .map_err(|_| nomem())?,
         )
         .into_owned();
-        let code_s = z_enc.as_deref().unwrap_or("null");
         let text = format!(
-            "{{bucket:{i_bucket}, coarse_error:{ce_s}, reconstruction_error:{re_s}, code: {code_s}}}"
+            "{{bucket:{i_bucket}, coarse_error:{ce_s}, reconstruction_error:{re_s}}}"
         );
         self.z_distance_cache = Some(text.clone());
         Ok(Some(text))
@@ -3562,7 +3570,7 @@ impl VirtualCursor for Vec1Csr {
         self.filter_c(ctx, idx_num, idx_str, args, &[])
     }
 
-    /// `vec1FilterMethod` (`vec1.c:11528`).
+    /// `vec1FilterMethod` (`vec1.c:11528`, trunk `9c1e089`).
     fn filter_c(
         &mut self,
         ctx: &mut dyn VTabHostContext,
@@ -3572,10 +3580,9 @@ impl VirtualCursor for Vec1Csr {
         in_lists: &[Option<Vec<Value>>],
     ) -> Result<()> {
         self.reset();
-        let mut inner = self
-            .tab
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut inner) = self.tab.try_lock() else {
+            return Err(vec1_recursion_error(&self.z_name));
+        };
         let b_hw = inner
             .tab_list
             .lock()
@@ -3583,14 +3590,24 @@ impl VirtualCursor for Vec1Csr {
             .b_hw_timer;
         inner.b_hw_timer = b_hw;
 
+        let map_inner_corrupt = |e: SqliteError| {
+            if e.code == ErrorCode::Corrupt {
+                corrupt_vtab()
+            } else {
+                e
+            }
+        };
+
         if !self.b_load_config && (idx_num & 1) != 0 {
-            inner.load_config(ctx)?;
+            inner.load_config(ctx).map_err(map_inner_corrupt)?;
             self.b_load_config = true;
         }
 
         let base_tbl = shadow_tbl(&inner.z_db, &inner.z_name, "base");
         if idx_num == 0 || idx_num == 1 {
-            let rows = ctx.query_sql(&format!("SELECT * FROM {base_tbl}"), &[])?;
+            let rows = ctx
+                .query_sql(&format!("SELECT * FROM {base_tbl}"), &[])
+                .map_err(map_inner_corrupt)?;
             self.mode = if rows.is_empty() {
                 CsrMode::Eof
             } else {
@@ -3602,7 +3619,9 @@ impl VirtualCursor for Vec1Csr {
             };
         } else if idx_num == 2 || idx_num == 3 {
             let rid = args.first().cloned().unwrap_or(Value::Null);
-            let rows = ctx.query_sql(&format!("SELECT * FROM {base_tbl} WHERE rowid=?"), &[rid])?;
+            let rows = ctx
+                .query_sql(&format!("SELECT * FROM {base_tbl} WHERE rowid=?"), &[rid])
+                .map_err(map_inner_corrupt)?;
             self.mode = if rows.is_empty() {
                 CsrMode::Eof
             } else {
@@ -3614,7 +3633,9 @@ impl VirtualCursor for Vec1Csr {
             };
         } else {
             // idx_num == 5: ANN search
-            inner.finish_writer(ctx, false)?;
+            inner.finish_writer(ctx, false).map_err(map_inner_corrupt)?;
+            let b_cos_quantized = inner.mod_data.hdr.e_distance == VEC1_DISTANCE_COS
+                && inner.mod_data.hdr.n_codebook > 0;
             inner.qinstr_start(VEC1_QINSTR_TOTAL);
             let res = (|| -> Result<CsrMode> {
                 let mut q =
@@ -3644,6 +3665,7 @@ impl VirtualCursor for Vec1Csr {
                                     i_cur: 0,
                                     n_cur: n2,
                                     seeked_row: None,
+                                    b_cos_quantized,
                                 });
                             }
                         }
@@ -3654,12 +3676,13 @@ impl VirtualCursor for Vec1Csr {
                             i_cur: 0,
                             n_cur,
                             seeked_row: None,
+                            b_cos_quantized,
                         })
                     }
                 }
             })();
             inner.qinstr_stop(VEC1_QINSTR_TOTAL);
-            self.mode = res?;
+            self.mode = res.map_err(map_inner_corrupt)?;
         }
         Ok(())
     }
@@ -3706,6 +3729,7 @@ impl VirtualCursor for Vec1Csr {
                 i_cur,
                 n_cur,
                 seeked_row,
+                ..
             } => {
                 *i_cur += 1;
                 *seeked_row = None;
@@ -3722,13 +3746,19 @@ impl VirtualCursor for Vec1Csr {
                 i_cur,
                 n_cur,
                 seeked_row,
+                ..
             } = &mut self.mode
         {
-            let mut inner = self
-                .tab
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let n_new = Self::streaming_next(&mut inner, ctx, query, *n_cur)?;
+            let Ok(mut inner) = self.tab.try_lock() else {
+                return Err(vec1_recursion_error(&self.z_name));
+            };
+            let n_new = Self::streaming_next(&mut inner, ctx, query, *n_cur).map_err(|e| {
+                if e.code == ErrorCode::Corrupt {
+                    corrupt_vtab()
+                } else {
+                    e
+                }
+            })?;
             *i_cur = 0;
             *n_cur = n_new;
             *seeked_row = None;
@@ -3749,8 +3779,18 @@ impl VirtualCursor for Vec1Csr {
         let i_col = col_idx as i32;
         if i_col == VEC1_COLUMN_DISTANCE {
             match &self.mode {
-                CsrMode::Indexed { query, i_cur, .. } => {
-                    return Ok(Value::Real(query.heap.a_res[*i_cur].f_dist));
+                CsrMode::Indexed {
+                    query,
+                    i_cur,
+                    b_cos_quantized,
+                    ..
+                } => {
+                    // vec1.c:9711 (trunk fa264d4): quantized squared L2 is 2x cosine distance
+                    let mut f_dist = query.heap.a_res[*i_cur].f_dist;
+                    if *b_cos_quantized {
+                        f_dist /= 2.0;
+                    }
+                    return Ok(Value::Real(f_dist));
                 }
                 CsrMode::Rows {
                     rows,
@@ -3774,8 +3814,18 @@ impl VirtualCursor for Vec1Csr {
         let i_col = col_idx as i32;
         if i_col == VEC1_COLUMN_DISTANCE {
             match &self.mode {
-                CsrMode::Indexed { query, i_cur, .. } => {
-                    return Ok(Value::Real(query.heap.a_res[*i_cur].f_dist));
+                CsrMode::Indexed {
+                    query,
+                    i_cur,
+                    b_cos_quantized,
+                    ..
+                } => {
+                    // vec1.c:9711 (trunk fa264d4): quantized squared L2 is 2x cosine distance
+                    let mut f_dist = query.heap.a_res[*i_cur].f_dist;
+                    if *b_cos_quantized {
+                        f_dist /= 2.0;
+                    }
+                    return Ok(Value::Real(f_dist));
                 }
                 CsrMode::Rows {
                     rows,

@@ -705,8 +705,15 @@ fn filter_to_int_op(
                 if (i_val as f64) != f.f_val {
                     if f.vop == VEC1_OP_EQ || f.vop == VEC1_OP_IS {
                         i_val = i_min - 10;
-                    } else if f.vop == VEC1_OP_LT || f.vop == VEC1_OP_GE {
-                        i_val += 1;
+                    } else {
+                        // vec1.c:7674-7677 (trunk c1ef106): cast rounds towards zero;
+                        // adjust so i_val is rounded down for GT/LE and rounded up for LT/GE.
+                        if (i_val as f64) > f.f_val {
+                            i_val -= 1;
+                        }
+                        if f.vop == VEC1_OP_LT || f.vop == VEC1_OP_GE {
+                            i_val += 1;
+                        }
                     }
                 }
             }

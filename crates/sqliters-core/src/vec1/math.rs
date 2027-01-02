@@ -485,11 +485,13 @@ pub fn is_pow2(n: usize) -> bool {
     n > 0 && (n & (n - 1)) == 0
 }
 
-/// `vec1WHT` (`vec1.c:5110`): Walsh-Hadamard Transform on power-of-2 slice.
+/// `vec1WHT` (`vec1.c:5110`, trunk `fa264d4`): orthonormal Walsh-Hadamard Transform on
+/// power-of-2 slice (scales by `1 / sqrt(n)`).
 #[optimize(speed)]
 pub fn wht(x: &mut [f32]) {
     let n = x.len();
     debug_assert!(is_pow2(n));
+    let f_scale = (1.0f64 / (n as f64).sqrt()) as f32;
     let mut stride = 1usize;
     while stride < n {
         for block in x.chunks_exact_mut(stride << 1) {
@@ -502,6 +504,9 @@ pub fn wht(x: &mut [f32]) {
             }
         }
         stride <<= 1;
+    }
+    for v in x.iter_mut() {
+        *v *= f_scale;
     }
 }
 
@@ -1066,11 +1071,13 @@ impl Vec1Model {
             ));
         }
 
+        // vec1.c:5338-5349 (trunk 138ab56): vec1ModelIsCorrupt()
         if hdr.n_elem as usize > VEC1_VECSIZE_MAX
             || hdr.n_bucket as usize > VEC1_MAX_BUCKET as usize
             || hdr.n_codebook > hdr.n_elem
             || ((hdr.flags & VEC1_MODEL_RESIDUAL) != 0 && hdr.n_bucket == 0)
             || ((hdr.flags & VEC1_MODEL_ROTATE) != 0 && (hdr.flags & VEC1_MODEL_WHT) != 0)
+            || (hdr.n_elem == 0 && hdr.n_bucket > 0)
         {
             return Err(SqliteError::new(ErrorCode::Error, "vec1: model is corrupt"));
         }
