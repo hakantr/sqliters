@@ -346,14 +346,17 @@ fn first_statement_len(z: &str) -> (usize, bool) {
     (z.len(), false)
 }
 
-/// `noDotAtLineStart()` (shell.c.in:1322, trunk 9598b32): insert a single space at the start
-/// of every line of `out` that would otherwise begin with `.`, unless `unsafe_ok`
-/// (`SHFLG_SchemaUnsafe`) is set.
+/// `noDotAtLineStart()` (shell.c.in:1344, trunk 9598b32 / 5606ba5): insert a single space at
+/// the start of every line (including the first line) of `out` that would otherwise begin with
+/// `.`, unless `unsafe_ok` (`SHFLG_SchemaUnsafe`) is set.
 fn no_dot_at_line_start(out: &mut String, unsafe_ok: bool) {
-    if unsafe_ok || !out.contains("\n.") {
+    if unsafe_ok || (!out.starts_with('.') && !out.contains("\n.")) {
         return;
     }
     let mut res = String::with_capacity(out.len() + 4);
+    if out.starts_with('.') {
+        res.push(' ');
+    }
     let mut rest = out.as_str();
     while let Some(pos) = rest.find("\n.") {
         res.push_str(&rest[..=pos]);
@@ -650,6 +653,44 @@ fn ws_to_eol(z: &[u8]) -> bool {
     true
 }
 
+/// `quoteOrCommentLen(z)` (`shell.c.in:3427`, trunk `9b57a0f`): byte length of a leading
+/// quoted string/identifier or SQL comment (`--` excluding trailing `\n`, or `/*...*/`), or 0.
+fn quote_or_comment_len(z: &[u8]) -> usize {
+    if z.is_empty() {
+        return 0;
+    }
+    let c0 = z[0];
+    if c0 == b'-' && z.get(1) == Some(&b'-') {
+        let mut i = 2;
+        while i < z.len() && z[i] != b'\n' {
+            i += 1;
+        }
+        return i;
+    }
+    if c0 == b'/' && z.get(1) == Some(&b'*') {
+        let mut i = 2;
+        while i + 1 < z.len() {
+            if z[i] == b'*' && z[i + 1] == b'/' {
+                return i + 2;
+            }
+            i += 1;
+        }
+        return z.len();
+    }
+    let c_end = if c0 == b'[' {
+        b']'
+    } else if matches!(c0, b'"' | b'\'' | b'`') {
+        c0
+    } else {
+        return 0;
+    };
+    let mut i = 1;
+    while i < z.len() && z[i] != c_end {
+        i += 1;
+    }
+    if i < z.len() { i + 1 } else { i }
+}
+
 /// `shell_format_schema(SQL,FLAGS)`.
 pub(crate) fn shell_format_schema(z_sql: &str, flags: i32, unsafe_ok: bool) -> String {
     if flags & 0x01 == 0 {
@@ -664,14 +705,32 @@ pub(crate) fn shell_format_schema(z_sql: &str, flags: i32, unsafe_ok: bool) -> S
     let is_index = like("CREATE INDEX%", z_sql) || like("CREATE UNIQUE INDEX%", z_sql);
     let src = z_sql.as_bytes();
     let mut z: Vec<u8> = Vec::with_capacity(src.len());
+    let mut n_keep = 0usize;
     let mut i = 0usize;
     while i < src.len() && is_space(src[i]) {
         i += 1;
     }
     while i < src.len() {
         let c = src[i];
+        // shell.c.in:3510 (trunk 9b57a0f): preserve quoted text and comments verbatim, keeping
+        // the newline after a `--` comment so the next line is not absorbed into it.
+        let n = quote_or_comment_len(&src[i..]);
+        if n > 0 {
+            z.extend_from_slice(&src[i..i + n]);
+            i += n;
+            if c == b'-' {
+                while z.last().is_some_and(|&l| is_space(l)) {
+                    z.pop();
+                }
+                if src.get(i) == Some(&b'\n') {
+                    z.push(b'\n');
+                    n_keep = z.len();
+                    i += 1;
+                }
+            }
+            continue;
+        }
         if is_space(c) {
-            // (C reads z[j-1] even for j==0; the leading space was skipped, so j>0 here.)
             if let Some(last) = z.last_mut()
                 && *last == b'\r'
             {
@@ -681,13 +740,16 @@ pub(crate) fn shell_format_schema(z_sql: &str, flags: i32, unsafe_ok: bool) -> S
                 i += 1;
                 continue;
             }
-        } else if (c == b'(' || c == b')') && z.last().is_some_and(|&l| is_space(l)) {
+        } else if (c == b'(' || c == b')')
+            && z.len() > n_keep
+            && z.last().is_some_and(|&l| is_space(l))
+        {
             z.pop();
         }
         z.push(c);
         i += 1;
     }
-    while z.last().is_some_and(|&l| is_space(l)) {
+    while z.len() > n_keep && z.last().is_some_and(|&l| is_space(l)) {
         z.pop();
     }
     let mut out: Vec<u8> = Vec::new();
@@ -697,22 +759,19 @@ pub(crate) fn shell_format_schema(z_sql: &str, flags: i32, unsafe_ok: bool) -> S
         let mut j = 0usize;
         let mut buf: Vec<u8> = vec![0; zz.len() + 1];
         let mut n_paren = 0i32;
-        let mut c_end = 0u8;
         let mut n_line = 0;
         let mut is_where = false;
         let mut i = 0usize;
         while i < zz.len() {
+            let n = quote_or_comment_len(&zz[i..]);
+            if n > 0 {
+                buf[j..j + n].copy_from_slice(&zz[i..i + n]);
+                j += n;
+                i += n;
+                continue;
+            }
             let c = zz[i];
-            if c == c_end {
-                c_end = 0;
-            } else if c_end != 0 {
-            } else if c == b'"' || c == b'\'' || c == b'`' {
-                c_end = c;
-            } else if c == b'[' {
-                c_end = b']';
-            } else if c == b'-' && at(i + 1) == b'-' {
-                c_end = b'\n';
-            } else if c == b'(' {
+            if c == b'(' {
                 n_paren += 1;
             } else if c == b')' {
                 n_paren -= 1;
@@ -745,7 +804,6 @@ pub(crate) fn shell_format_schema(z_sql: &str, flags: i32, unsafe_ok: bool) -> S
             buf[j] = c;
             j += 1;
             if n_paren == 1
-                && c_end == 0
                 && (c == b'(' || c == b'\n' || (c == b',' && !ws_to_eol(&zz[i + 1..])))
                 && !is_where
             {
@@ -753,12 +811,16 @@ pub(crate) fn shell_format_schema(z_sql: &str, flags: i32, unsafe_ok: bool) -> S
                     j -= 1;
                 }
                 out.extend_from_slice(&buf[..j]);
-                out.extend_from_slice(b"\n  ");
-                j = 0;
-                n_line += 1;
                 while is_space(at(i + 1)) {
                     i += 1;
                 }
+                if c == b'\n' && at(i + 1) == b')' {
+                    out.push(b'\n');
+                } else {
+                    out.extend_from_slice(b"\n  ");
+                }
+                j = 0;
+                n_line += 1;
             }
             i += 1;
         }
@@ -3795,8 +3857,9 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
         return 1;
     }
     let saved_mode = p.mode.clone();
-    // outputDumpWarning()
-    {
+    let data_only = p.has_flag(SHFLG_DUMP_DATA_ONLY);
+    if !data_only {
+        // outputDumpWarning() (shell.c.in:11471, trunk 3174078: skipped for --data-only)
         let sql = format!(
             "SELECT 1 FROM sqlite_schema o WHERE sql LIKE 'CREATE VIRTUAL TABLE%' AND ({})",
             z_like.as_deref().unwrap_or("true")
@@ -3811,9 +3874,6 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
             // shellPrepare()
             Err(e) => ceprintln!("sql error: {} ({})", e.message, e.code as i32),
         }
-    }
-    let data_only = p.has_flag(SHFLG_DUMP_DATA_ONLY);
-    if !data_only {
         p.outs("PRAGMA foreign_keys=OFF;\n");
         p.outs("BEGIN TRANSACTION;\n");
     }
@@ -3828,7 +3888,13 @@ fn dot_cmd_dump(p: &mut ShellState) -> i32 {
         .db()
         .execute_batch("SAVEPOINT dump; PRAGMA writable_schema=ON");
     p.n_err = 0;
-    let z_like = z_like.unwrap_or_else(|| "true".to_owned());
+    let mut z_like = z_like.unwrap_or_else(|| "true".to_owned());
+    if data_only {
+        // shell.c.in:11489 (trunk 3174078): omit shadow tables for --data-only.
+        z_like = format!(
+            "({z_like}) AND name NOT IN (SELECT name FROM pragma_table_list WHERE schema='main' AND type='shadow')"
+        );
+    }
     let sql = format!(
         "SELECT name, type, sql FROM sqlite_schema AS o WHERE ({z_like}) AND type=='table'  AND sql NOT NULL ORDER BY tbl_name='sqlite_sequence', rowid"
     );
@@ -4007,7 +4073,8 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
                 z_sql.push_str("lower(tbl_name)");
             }
             if b_glob {
-                z_sql.push_str(&format!(" GLOB {} AND ", sql_q(name)));
+                // shell.c.in:12872 (trunk 7879e40): case-fold glob pattern.
+                z_sql.push_str(&format!(" GLOB lower({}) AND ", sql_q(name)));
             } else {
                 z_sql.push_str(&format!(" LIKE {} ESCAPE '\\' AND ", sql_q(name)));
             }
@@ -4122,7 +4189,8 @@ fn dot_cmd_schema(p: &mut ShellState) -> i32 {
             };
             let b_glob = name.contains('*') || name.contains('?') || name.contains('[');
             let ok = if b_glob {
-                sqliters::vdbe::sqlite_glob_match(name, &subject)
+                // shell.c.in:12872 (trunk 7879e40): case-fold glob pattern.
+                sqliters::vdbe::sqlite_glob_match(&name.to_ascii_lowercase(), &subject)
             } else {
                 like_esc(name, &subject, '\\')
             };
@@ -6173,7 +6241,18 @@ fn meta_command_body(
                 "vmstep" => m_new |= CLISTAT_VMSTEP,
                 "mem" => m_new |= CLISTAT_MEM,
                 "xmem" => m_new |= CLISTAT_XMEM | CLISTAT_MEM,
-                "io" => m_new |= CLISTAT_IO,
+                "io" => {
+                    // shell.c.in:10538 (trunk fdce23b): Linux-only check applies to "io", not "all".
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        p.dot_cmd_error(ii, Some("available only on Linux"), None);
+                        return 1;
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        m_new |= CLISTAT_IO;
+                    }
+                }
                 "all" => m_new |= CLISTAT_ALL,
                 "reset" => m_new |= CLISTAT_RESET,
                 "once" => b_once = true,

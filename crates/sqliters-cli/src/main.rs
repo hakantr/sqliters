@@ -2497,6 +2497,10 @@ pub fn shell_exec(p: &mut ShellState, z_sql: &str) -> Result<(), ShellSqlError> 
                 if p.mode.b_auto_screen_width {
                     s.n_screen_width = p.screen_width().min(i32::from(i16::MAX)) as i16;
                 }
+                if p.mode.m_flags & MFLG_CRLF != 0 && s.z_row_sep.as_deref() == Some("\r\n") {
+                    // shell.c.in:4413 (trunk daf60c0): text-mode output already turns \n into \r\n.
+                    s.z_row_sep = Some("\n".to_owned());
+                }
                 if s.e_blob == QRF_BLOB_AUTO
                     && e_style != qrf::QRF_STYLE_JSON
                     && e_style != qrf::QRF_STYLE_JOBJECT
@@ -3104,6 +3108,10 @@ pub fn process_input(p: &mut ShellState, z_src: &str) -> bool {
             break;
         }
         p.lineno += 1;
+        if p.lineno == 1 && z_line.starts_with(b"\xef\xbb\xbf") {
+            // shell.c.in:14704 (trunk d76e2e6): strip UTF-8 BOM at start of input script.
+            z_line.drain(..3);
+        }
         if !have_sql && line_is_all_whitespace(&z_line) {
             echo_group_input(p, &z_line);
             continue;
@@ -3944,10 +3952,10 @@ fn shell_main(argv: &[String]) -> i32 {
             "-sorterref" => i += 1,
             #[cfg(feature = "iotrace")]
             "-iotrace" => i += 1,
-            "-vfstrace" => {}
+            "-vfstrace" | "-memtrace" | "-pcachetrace" => {}
             #[cfg(feature = "multiplex")]
             "-multiplex" => {}
-            "-screenwidth" | "-heap" | "-mmap" | "-memtrace" | "-pcachetrace" | "-vfs"
+            "-screenwidth" | "-heap" | "-mmap" | "-vfs"
             | "-nonce" | "-cmdline-edit" | "-threadsafe" => i += 1,
             "-pagecache" | "-lookaside" => i += 2,
             "-help" => {
