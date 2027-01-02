@@ -73,6 +73,10 @@ impl<'a> NodeReader<'a> {
             let (c, n) = get_varint(a_node, 1);
             r.i_child = c;
             r.i_off = 1 + n;
+            // fts3_write.c:3883 (trunk 2845f9e): truncated internal-node child varint
+            if r.i_off > n_node {
+                return Err(corrupt());
+            }
         } else {
             r.i_off = 1;
         }
@@ -780,7 +784,11 @@ pub(crate) fn incrmerge(p: &mut Fts3Table, ctx: &mut dyn VTabHostContext, n_merg
             break;
         }
 
-        if i_abs_level < 0 || i_abs_level > (n_mod << 32) {
+        // fts3_write.c:5085 (trunk a5414f9): reject output level crossing into next index
+        if i_abs_level < 0
+            || i_abs_level > (n_mod << 32)
+            || (i_abs_level % FTS3_SEGDIR_MAXLEVEL) == FTS3_SEGDIR_MAXLEVEL - 1
+        {
             return Err(corrupt());
         }
 

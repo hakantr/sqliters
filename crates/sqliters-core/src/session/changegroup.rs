@@ -356,15 +356,19 @@ impl Changegroup {
             if rc == SQLITE_OK && self.p_list[ti].dflt_row.is_none() {
                 // sessionPrepareDfltStmt() + sqlite3_step()
                 let tab = &self.p_list[ti];
-                // sessionPrepareDfltStmt() (line 2955)
+                // sessionPrepareDfltStmt() (`sqlite3session.c:1599`, trunk `d02fea4`)
                 let mut sql = SessionBuffer::new();
                 let mut rc = SQLITE_OK;
                 append_printf(&mut sql, &mut rc, "SELECT");
                 let mut sep = " ";
                 for ii in 0..tab.n_col {
                     let z_dflt = tab.az_dflt[ii].as_deref().unwrap_or("NULL");
-                    append_printf(&mut sql, &mut rc, &format!("{sep}{z_dflt}"));
-                    sep = ", ";
+                    let mut expr = String::new();
+                    super::record::SessionState::append_dflt_expr(&mut expr, z_dflt);
+                    append_printf(&mut sql, &mut rc, sep);
+                    append_printf(&mut sql, &mut rc, &expr);
+                    // Newline is required in case zDflt ends with a "--" comment.
+                    sep = "\n, ";
                 }
                 if rc != SQLITE_OK {
                     return rc;

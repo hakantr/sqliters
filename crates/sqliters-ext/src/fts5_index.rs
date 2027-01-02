@@ -1423,7 +1423,8 @@ pub(crate) struct Fts5Index {
     pub(crate) hash: Option<Fts5Hash>,
     pub(crate) n_pending_data: i64,
     /// `bInSync`: true while inside `sqlite3Fts5IndexSync()` (fts5_index.c:369).
-    b_in_sync: bool,
+    /// True while writing pending data or totals to disk (`Fts5Config.bInFlush`, trunk `775866a`).
+    pub(crate) b_in_flush: bool,
     pub(crate) n_pending_row: i32,
     i_write_rowid: i64,
     pub(crate) b_delete: bool,
@@ -1474,7 +1475,7 @@ impl Fts5Index {
             n_work_unit: FTS5_WORK_UNIT,
             hash: None,
             n_pending_data: 0,
-            b_in_sync: false,
+            b_in_flush: false,
             n_pending_row: 0,
             i_write_rowid: 0,
             b_delete: false,
@@ -1800,11 +1801,6 @@ impl Fts5Index {
     /// `sqlite3Fts5StructureTest`): it changes whenever the object is replaced.
     pub(crate) fn struct_gen(&self) -> u64 {
         self.struct_gen
-    }
-
-    /// The schema the table is in (`pConfig->zDb`).
-    pub(crate) fn db_name(&self) -> &str {
-        &self.db_name
     }
 
     /// `fts5StructureWrite`.
@@ -4694,8 +4690,11 @@ impl Fts5Index {
         Ok(())
     }
 
-    /// `fts5IndexFlush`.
+    /// `fts5IndexFlush` (`fts5_index.c:6109`, trunk `775866a`).
     fn index_flush(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
+        if self.b_in_flush {
+            return Ok(());
+        }
         // Unless it is empty, flush the hash table to disk
         if let Some(e) = &self.flush_rc {
             // `p->rc = p->flushRc`: only the code is kept, no message is produced again
@@ -4712,7 +4711,9 @@ impl Fts5Index {
                 None => Fts5Hash::new(self.config.detail),
             };
             let entries = hash.take_sorted();
+            self.b_in_flush = true;
             let res = self.flush_one_hash(ctx, &entries);
+            self.b_in_flush = false;
             match res {
                 Ok(()) => {
                     drop(entries);
@@ -5115,24 +5116,19 @@ impl Fts5Index {
         self.hash.as_ref().is_some_and(|h| h.oom)
     }
 
-    /// `sqlite3Fts5IndexSync`.
+    /// `sqlite3Fts5IndexSync` (`fts5_index.c:7116`, trunk `775866a`).
     pub(crate) fn sync(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         sqliters_types::dtrace!(
             "TR|f5|sync|pend={} cdel={}",
             self.n_pending_data,
             self.n_contentless_delete
         );
-        // fts5_index.c:7110-7114: "Flushing may run internal SQL statements ... the nested call is a
-        // no-op": "if( p->bInSync ) return SQLITE_OK; p->bInSync = 1; fts5IndexFlush(p);
-        // fts5IndexCloseReader(p); p->bInSync = 0;"
-        if self.b_in_sync {
+        if self.b_in_flush {
             return Ok(());
         }
-        self.b_in_sync = true;
         let r = self.index_flush(ctx);
         // fts5IndexCloseReader(p)
         self.close_reader();
-        self.b_in_sync = false;
         r
     }
 

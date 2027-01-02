@@ -1193,6 +1193,7 @@ impl Host for CgenHost<'_> {
             .map(|(_, d, t)| (d.clone(), t.clone()))
             .or_else(|| self.db_set().vtab_registry().find_name_by_p4_id(vtab_id));
         let Some((db, tab)) = found else { return (1, None) };
+        let mut busy_best_index_fn = None;
         {
             let ds = self.db_set();
             let reg = ds.vtab_registry();
@@ -1205,10 +1206,20 @@ impl Host for CgenHost<'_> {
                 if ds.n_no_vtab_exec > 0 {
                     return (0, None);
                 }
-                if let Some(msg) = entry.busy_best_index_err {
+                if let Some(f) = entry.busy_best_index_fn {
+                    busy_best_index_fn = Some(f);
+                } else if let Some(ref err) = entry.busy_reentrant_err {
+                    let rc = if ds.c_extended_result_codes && err.extended_code != 0 {
+                        err.extended_code
+                    } else {
+                        err.code as i32
+                    };
+                    return (rc, Some(err.message.clone()));
+                } else if let Some(msg) = entry.busy_best_index_err {
                     return (1, Some(msg.to_owned()));
+                } else {
+                    return (1, None);
                 }
-                return (1, None);
             }
         }
         let mut v = VTabIndexInfo::new(
@@ -1233,7 +1244,11 @@ impl Host for CgenHost<'_> {
         v.idx_flags = info.idx_flags as u32;
         v.col_used = info.col_used;
         let mut calls = CallsAdapter { h: hidden };
-        let r = self.call_best_index(&db, &tab, &mut v, &mut calls);
+        let r = if let Some(f) = busy_best_index_fn {
+            f(&mut v, &mut calls)
+        } else {
+            self.call_best_index(&db, &tab, &mut v, &mut calls)
+        };
         for (u, cu) in info.a_constraint_usage.iter_mut().zip(v.constraint_usage.iter()) {
             u.argv_index = cu.argv_index as i32;
             u.omit = cu.omit;

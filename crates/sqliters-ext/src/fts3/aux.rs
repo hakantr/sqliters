@@ -424,43 +424,45 @@ fn eval_phrase_poslist(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usiz
     }
 }
 
-/// `fts3EvalUpdateCounts` (fts3.c:5920)
+/// `fts3EvalUpdateCounts` (`fts3.c:6065`, trunk `7c0e32e`): phrases on the RHS of a NOT
+/// have `a_mi == None` and do not require statistics.
 fn eval_update_counts(tree: &mut ExprTree, e: Option<usize>, n_col: usize) {
     let Some(e) = e else { return };
-    if let Some(ph) = tree.nodes[e].phrase.as_ref() {
-        if ph.has_list {
-            let pl = ph.poslist.clone();
-            let mut counts: Vec<(usize, u32)> = Vec::new();
-            let mut i_col: i32 = 0;
-            let mut p = 0usize;
-            loop {
-                let mut c = 0u8;
-                let mut cnt = 0u32;
-                while 0xFE & (b(&pl, p) | c) != 0 {
-                    if c & 0x80 == 0 {
-                        cnt += 1;
-                    }
-                    c = b(&pl, p) & 0x80;
-                    p += 1;
+    if tree.nodes[e].a_mi.is_some()
+        && let Some(ph) = tree.nodes[e].phrase.as_ref()
+        && ph.has_list
+    {
+        let pl = ph.poslist.clone();
+        let mut counts: Vec<(usize, u32)> = Vec::new();
+        let mut i_col: i32 = 0;
+        let mut p = 0usize;
+        loop {
+            let mut c = 0u8;
+            let mut cnt = 0u32;
+            while 0xFE & (b(&pl, p) | c) != 0 {
+                if c & 0x80 == 0 {
+                    cnt += 1;
                 }
-                counts.push((i_col as usize, cnt));
-                if b(&pl, p) == 0x00 {
-                    break;
-                }
+                c = b(&pl, p) & 0x80;
                 p += 1;
-                let (v, n) = get_varint32(&pl, p);
-                p += n;
-                i_col = v;
-                if i_col as usize >= n_col || i_col < 0 {
-                    break;
-                }
             }
-            if let Some(mi) = tree.nodes[e].a_mi.as_mut() {
-                for (c, cnt) in counts {
-                    if c * 3 + 2 < mi.len() {
-                        mi[c * 3 + 1] += cnt;
-                        mi[c * 3 + 2] += u32::from(cnt > 0);
-                    }
+            counts.push((i_col as usize, cnt));
+            if b(&pl, p) == 0x00 {
+                break;
+            }
+            p += 1;
+            let (v, n) = get_varint32(&pl, p);
+            p += n;
+            i_col = v;
+            if i_col as usize >= n_col || i_col < 0 {
+                break;
+            }
+        }
+        if let Some(mi) = tree.nodes[e].a_mi.as_mut() {
+            for (c, cnt) in counts {
+                if c * 3 + 2 < mi.len() {
+                    mi[c * 3 + 1] += cnt;
+                    mi[c * 3 + 2] += u32::from(cnt > 0);
                 }
             }
         }
@@ -470,7 +472,7 @@ fn eval_update_counts(tree: &mut ExprTree, e: Option<usize>, n_col: usize) {
     eval_update_counts(tree, r, n_col);
 }
 
-/// `fts3EvalGatherStats` (fts3.c:6003)
+/// `fts3EvalGatherStats` (`fts3.c:6143`, trunk `b0034c7`)
 fn eval_gather_stats(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize) -> Result<()> {
     if csr.tree.nodes[e].a_mi.is_some() {
         return Ok(());
@@ -481,10 +483,20 @@ fn eval_gather_stats(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize)
     };
     let ev = Eval { b_desc: csr.b_desc, b_desc_idx };
     let i_prev_id = csr.i_prev_id;
-    // "Find the root of the NEAR expression"
-    let mut p_root = e;
+    // Find the root of the NEAR expression (or `e` itself).
+    let mut p_near = e;
+    while let Some(par) = csr.tree.nodes[p_near].parent {
+        if csr.tree.nodes[par].e_type == FTSQUERY_NEAR {
+            p_near = par;
+        } else {
+            break;
+        }
+    }
+    // If the NEAR expression consists entirely of deferred tokens, iterate through the
+    // rows visited by the closest ancestor that is not entirely deferred.
+    let mut p_root = p_near;
     while let Some(par) = csr.tree.nodes[p_root].parent {
-        if csr.tree.nodes[par].e_type == FTSQUERY_NEAR || csr.tree.nodes[p_root].b_deferred {
+        if csr.tree.nodes[p_root].b_deferred {
             p_root = par;
         } else {
             break;
@@ -492,8 +504,8 @@ fn eval_gather_stats(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize)
     }
     let i_docid = csr.tree.nodes[p_root].i_docid;
     let b_eof = csr.tree.nodes[p_root].b_eof;
-    // fts3AllocateMSI
-    let mut stack = vec![p_root];
+    // fts3AllocateMSI: allocate `a_mi` only for phrases within `p_near`.
+    let mut stack = vec![p_near];
     while let Some(x) = stack.pop() {
         let n = &mut csr.tree.nodes[x];
         if n.e_type == FTSQUERY_PHRASE {
@@ -509,23 +521,17 @@ fn eval_gather_stats(csr: &mut Fts3Csr, ctx: &mut dyn VTabHostContext, e: usize)
     }
     eval_restart(csr, ctx, Some(p_root))?;
     let mut is_eof = false;
-    let _root = csr.tree.root.unwrap();
     while !is_eof {
-        loop {
-            ev.next_row(&mut csr.tree, p_root)?;
-            is_eof = csr.tree.nodes[p_root].b_eof;
-            csr.require_seek = true;
-            csr.i_prev_id = csr.tree.nodes[p_root].i_docid;
-            // sqlite3Fts3EvalTestDeferred
-            let again = !is_eof
-                && csr.tree.nodes[p_root].e_type == FTSQUERY_NEAR
-                && csr.eval_test_deferred(ctx)?;
-            if !again {
-                break;
-            }
+        ev.next_row(&mut csr.tree, p_root)?;
+        is_eof = csr.tree.nodes[p_root].b_eof;
+        csr.require_seek = true;
+        csr.i_prev_id = csr.tree.nodes[p_root].i_docid;
+        let mut b_miss = false;
+        if !is_eof && p_near != e {
+            b_miss = csr.eval_test_deferred_expr(ctx, p_near)?;
         }
-        if !is_eof {
-            eval_update_counts(&mut csr.tree, Some(p_root), n_col);
+        if !is_eof && !b_miss {
+            eval_update_counts(&mut csr.tree, Some(p_near), n_col);
         }
     }
     csr.i_prev_id = i_prev_id;
@@ -1282,7 +1288,8 @@ fn matchinfo_values(
                     let (n_doc, mut a, end) = matchinfo_doctotal(&p, ctx, &mut doctotal)?;
                     let buf = doctotal.as_ref().unwrap();
                     for i_col in 0..n_col {
-                        let (n_tok, n) = get_varint(buf, a);
+                        // fts3_snippet.c:1278 (trunk 81b4180): bounded varint decode
+                        let (n_tok, n) = varint_bounded(buf, a, end);
                         a += n;
                         if a > end {
                             return Err(corrupt());

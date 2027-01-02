@@ -181,7 +181,8 @@ impl RbuObjIter {
         );
         self.tbl_iter = Some(db_rbu.prepare(&tbl_sql)?);
         self.idx_iter = Some(db_main.prepare(
-            "SELECT name, rootpage, sql IS NULL OR substr(8, 6)=='UNIQUE' \
+            // sqlite3rbu.c:1033 (trunk b74c1ab): substr(sql, 8, 6)=='UNIQUE'
+            "SELECT name, rootpage, sql IS NULL OR substr(sql, 8, 6)=='UNIQUE' \
              FROM main.sqlite_schema \
              WHERE type='index' AND tbl_name = ?",
         )?);
@@ -494,9 +495,57 @@ impl RbuObjIter {
         out
     }
 
-    /// `rbuObjIterGetPkList` (`sqlite3rbu.c:1592-1616`).
-    fn get_pk_list(&self, pre: &str, sep: &str, post: &str) -> String {
+    /// `rbuWithoutRowidPKInfo` (`sqlite3rbu.c:1597`, trunk `aa424cf`): returns
+    /// `(col_name, collation, is_desc)` for each PRIMARY KEY column of a `WITHOUT ROWID` table.
+    fn without_rowid_pk_info(&self, db_main: &Connection) -> Result<Vec<(String, String, bool)>> {
+        let z_tbl = self.z_tbl.as_deref().unwrap_or("");
+        let mut xlist = db_main.prepare(&format!(
+            "PRAGMA main.index_list = {}",
+            quote_sql_literal(Some(z_tbl))
+        ))?;
+        let mut pk_idx = None;
+        while let StepResult::Row(r) = xlist.step()? {
+            if r.get_str(3) == Some("pk") {
+                pk_idx = r.get_str(1).map(str::to_string);
+                break;
+            }
+        }
+        drop(xlist);
+
+        let mut cols = Vec::new();
+        if let Some(idx_name) = pk_idx {
+            let mut xinfo = db_main.prepare(&format!(
+                "PRAGMA main.index_xinfo = {}",
+                quote_sql_literal(Some(&idx_name))
+            ))?;
+            while let StepResult::Row(r) = xinfo.step()? {
+                if r.get_i64(5).unwrap_or(0) != 0 {
+                    let z_col = r.get_str(2).unwrap_or("").to_string();
+                    let z_coll = r.get_str(4).unwrap_or("BINARY").to_string();
+                    let is_desc = r.get_i64(3).unwrap_or(0) != 0;
+                    cols.push((z_col, z_coll, is_desc));
+                }
+            }
+        }
+        Ok(cols)
+    }
+
+    /// `rbuObjIterGetPkList` (`sqlite3rbu.c:1632-1675`, trunk `f3e71ef`).
+    fn get_pk_list(&self, db_main: &Connection, pre: &str, sep: &str, post: &str) -> Result<String> {
         let mut out = String::new();
+        if self.e_type == RbuPkType::WithoutRowid {
+            for (idx, (z_col, z_coll, _)) in self.without_rowid_pk_info(db_main)?.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(sep);
+                }
+                out.push_str(&format!(
+                    "{pre}\"{}\" COLLATE {}{post}",
+                    escape_double_quoted(z_col),
+                    quote_sql_literal(Some(z_coll.as_str())),
+                ));
+            }
+            return Ok(out);
+        }
         let mut i_pk: u8 = 1;
         let mut first = true;
         while let Some(i) = self.tbl_pk.iter().position(|&p| p == i_pk) {
@@ -511,7 +560,7 @@ impl RbuObjIter {
             out.push_str(post);
             i_pk += 1;
         }
-        out
+        Ok(out)
     }
 
     /// `rbuVacuumTableStart` (`sqlite3rbu.c:1636-1680`).
@@ -532,9 +581,9 @@ impl RbuObjIter {
             }
             Ok(None)
         } else {
-            let z_order = self.get_pk_list("", ", ", " DESC");
-            let z_select = self.get_pk_list("quote(", "||','||", ")");
-            let z_list = self.get_pk_list("", ", ", "");
+            let z_order = self.get_pk_list(db_main, "", ", ", " DESC")?;
+            let z_select = self.get_pk_list(db_main, "quote(", "||','||", ")")?;
+            let z_list = self.get_pk_list(db_main, "", ", ", "")?;
             let mut stmt = db_main.prepare(&format!(
                 "SELECT {z_select} FROM \"{z_write}{z_tbl}\" ORDER BY {z_order} LIMIT 1"
             ))?;
@@ -709,10 +758,10 @@ impl RbuObjIter {
         out
     }
 
-    /// `rbuObjIterGetWhere` (`sqlite3rbu.c:1966-1998`).
-    fn get_where(&self) -> String {
+    /// `rbuObjIterGetWhere` (`sqlite3rbu.c:2026-2060`, trunk `aa424cf`).
+    fn get_where(&self, db_main: &Connection) -> Result<String> {
         if matches!(self.e_type, RbuPkType::Vtab | RbuPkType::None) {
-            format!("_rowid_ = ?{}", self.tbl_cols.len() + 1)
+            Ok(format!("_rowid_ = ?{}", self.tbl_cols.len() + 1))
         } else if self.e_type == RbuPkType::External {
             let mut inner = String::new();
             for (i, &pk) in self.tbl_pk.iter().enumerate() {
@@ -723,7 +772,27 @@ impl RbuObjIter {
                     inner.push_str(&format!("c{i}=?{}", i + 1));
                 }
             }
-            format!("_rowid_ = (SELECT id FROM rbu_imposter2 WHERE {inner})")
+            Ok(format!("_rowid_ = (SELECT id FROM rbu_imposter2 WHERE {inner})"))
+        } else if self.e_type == RbuPkType::WithoutRowid {
+            // sqlite3rbu.c:2029-2052 (trunk aa424cf): use PRIMARY KEY collations
+            let mut out = String::new();
+            for (z_col, z_coll, _) in self.without_rowid_pk_info(db_main)? {
+                let i = self
+                    .tbl_cols
+                    .iter()
+                    .position(|c| c == &z_col)
+                    .unwrap_or_else(|| self.tbl_cols.len().saturating_sub(1));
+                if !out.is_empty() {
+                    out.push_str(" AND ");
+                }
+                out.push_str(&format!(
+                    "\"{}\" COLLATE {}=?{}",
+                    escape_double_quoted(&z_col),
+                    quote_sql_literal(Some(z_coll.as_str())),
+                    i + 1
+                ));
+            }
+            Ok(out)
         } else {
             let mut out = String::new();
             for (i, &pk) in self.tbl_pk.iter().enumerate() {
@@ -738,7 +807,7 @@ impl RbuObjIter {
                     ));
                 }
             }
-            out
+            Ok(out)
         }
     }
 
@@ -784,44 +853,19 @@ impl RbuObjIter {
         s
     }
 
-    /// `rbuWithoutRowidPK` (`sqlite3rbu.c:2123-2160`).
+    /// `rbuWithoutRowidPK` (`sqlite3rbu.c:2180-2205`, trunk `6e5e947` + `aa424cf`).
     fn without_rowid_pk(&self, db_main: &Connection) -> Result<String> {
-        let z_tbl = self.z_tbl.as_deref().unwrap_or("");
-        let mut xlist = db_main.prepare(&format!(
-            "PRAGMA main.index_list = {}",
-            quote_sql_literal(Some(z_tbl))
-        ))?;
-        let mut pk_idx = None;
-        while let StepResult::Row(r) = xlist.step()? {
-            if r.get_str(3) == Some("pk") {
-                pk_idx = r.get_str(1).map(str::to_string);
-                break;
-            }
-        }
-        drop(xlist);
-
         let mut out = String::from("PRIMARY KEY(");
-        let mut first = true;
-        if let Some(idx_name) = pk_idx {
-            let mut xinfo = db_main.prepare(&format!(
-                "PRAGMA main.index_xinfo = {}",
-                quote_sql_literal(Some(&idx_name))
-            ))?;
-            while let StepResult::Row(r) = xinfo.step()? {
-                if r.get_i64(5).unwrap_or(0) != 0 {
-                    let z_col = escape_double_quoted(r.get_str(2).unwrap_or(""));
-                    let desc = if r.get_i64(3).unwrap_or(0) != 0 {
-                        " DESC"
-                    } else {
-                        ""
-                    };
-                    if !first {
-                        out.push_str(", ");
-                    }
-                    first = false;
-                    out.push_str(&format!("\"{z_col}\"{desc}"));
-                }
+        for (idx, (z_col, z_coll, is_desc)) in self.without_rowid_pk_info(db_main)?.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
             }
+            let desc = if *is_desc { " DESC" } else { "" };
+            out.push_str(&format!(
+                "\"{}\" COLLATE {}{desc}",
+                escape_double_quoted(z_col),
+                quote_sql_literal(Some(z_coll.as_str())),
+            ));
         }
         out.push(')');
         Ok(out)
@@ -902,8 +946,17 @@ impl RbuObjIter {
             if i > 0 {
                 z_sql.push_str(", ");
             }
+            // sqlite3rbu.c:2246-2310 (trunk 987b359): restore parentheses around non-identifier
+            // DEFAULT expressions and include a newline in case zDflt ends with a "--" comment.
+            let z_dflt = self.tbl_dflts[i].as_deref();
+            let b_paren = z_dflt.is_some_and(|d| {
+                let b = d.as_bytes();
+                !matches!(b.first(), Some(b'"' | b'[' | b'`'))
+                    && b.iter()
+                        .any(|&c| !c.is_ascii_alphanumeric() && c != b'_' && c != b'$' && (c & 0x80) == 0)
+            });
             z_sql.push_str(&format!(
-                "\"{}\" {} {}COLLATE {}{}{}{}",
+                "\"{}\" {} {}COLLATE {}{}{}{}{}{}",
                 escape_double_quoted(z_col),
                 self.tbl_types[i],
                 z_pk,
@@ -913,12 +966,10 @@ impl RbuObjIter {
                 } else {
                     ""
                 },
-                if self.tbl_dflts[i].is_some() {
-                    " DEFAULT "
-                } else {
-                    ""
-                },
-                self.tbl_dflts[i].as_deref().unwrap_or("")
+                if z_dflt.is_some() { " DEFAULT " } else { "" },
+                if b_paren { "(" } else { "" },
+                z_dflt.unwrap_or(""),
+                if b_paren { "\n)" } else { "" },
             ));
         }
         if self.e_type == RbuPkType::WithoutRowid {
@@ -994,8 +1045,6 @@ impl RbuObjIter {
                 n_paren -= 1;
                 if n_paren == 0 {
                     self.idx_col_spans.push(z_sql[span_start..i].to_string());
-                    i += 1;
-                    break;
                 }
             } else if c == b',' && n_paren == 1 {
                 self.idx_col_spans.push(z_sql[span_start..i].to_string());
@@ -1033,14 +1082,16 @@ impl RbuObjIter {
                     break;
                 }
                 i += 1;
+            } else if (c == b'w' || c == b'W') && n_paren == 0 && !self.idx_col_spans.is_empty() {
+                // sqlite3rbu.c:2466-2474 (trunk b73a83e + 64562cb): only whitespace/comments
+                // can appear between the column list and WHERE; wrap in parentheses with a
+                // trailing newline for "--" comments and top-level OR safety.
+                let rest = z_sql.get(i + 5..).unwrap_or("");
+                return Ok(Some(format!("WHERE ({rest}\n)")));
             }
             i += 1;
         }
-        if i < bytes.len() {
-            Ok(Some(z_sql[i..].to_string()))
-        } else {
-            Ok(None)
-        }
+        Ok(None)
     }
 
     /// `rbuObjIterPrepareAll` (`sqlite3rbu.c:2444-2650`).
@@ -1135,7 +1186,7 @@ impl RbuObjIter {
                 || self.e_type == RbuPkType::None
                 || (self.e_type == RbuPkType::External && is_vacuum);
             let z_bindings = Self::get_bindlist(self.tbl_cols.len() + usize::from(b_rbu_rowid));
-            let z_where = self.get_where();
+            let z_where = self.get_where(db_main)?;
             let z_oldlist = self.get_oldlist("old");
             let z_newlist = self.get_oldlist("new");
             let z_collist = self.get_collist();
@@ -1218,7 +1269,7 @@ impl RbuObjIter {
                 z_order = if b_rbu_rowid {
                     "_rowid_".to_string()
                 } else {
-                    self.get_pk_list("", ", ", "")
+                    self.get_pk_list(db_main, "", ", ", "")?
                 };
             }
             let order_kw = if z_order.is_empty() { "" } else { "ORDER BY" };
@@ -1245,10 +1296,10 @@ impl RbuObjIter {
             return Ok(Some(0));
         }
 
-        let z_where = self.get_where();
         let Some(z_set) = self.get_setlist(z_mask)? else {
             return Ok(None);
         };
+        let z_where = self.get_where(db_main)?;
         let z_prefix = if self.e_type == RbuPkType::Vtab {
             ""
         } else {

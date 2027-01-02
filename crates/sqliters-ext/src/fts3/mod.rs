@@ -1334,22 +1334,31 @@ impl Fts3Csr {
         Ok(())
     }
 
-    /// `sqlite3Fts3EvalTestDeferred` (fts3.c:5796): true when the row the cursor points to is
-    /// not a match after the deferred tokens and NEAR operators are considered (`bMiss`).
-    pub(crate) fn eval_test_deferred(&mut self, ctx: &mut dyn VTabHostContext) -> Result<bool> {
+    /// `fts3EvalTestDeferred` (`fts3.c:5933`, trunk `b0034c7`): test deferred tokens and NEAR
+    /// constraints on sub-expression `expr_root`; returns `true` when the row is a miss (`bMiss`).
+    pub(crate) fn eval_test_deferred_expr(
+        &mut self,
+        ctx: &mut dyn VTabHostContext,
+        expr_root: usize,
+    ) -> Result<bool> {
         let b_desc_idx = lock(&self.st).b_desc_idx;
         let ev = Eval { b_desc: self.b_desc, b_desc_idx };
-        let root = self.tree.root.unwrap();
         if !self.tree.deferred.is_empty() {
             self.cursor_seek(ctx)?;
             self.cache_deferred_doclists(ctx)?;
         }
         let id = self.i_prev_id;
-        let hit = ev.test_expr(&mut self.tree, root, id)?;
+        let hit = ev.test_expr(&mut self.tree, expr_root, id)?;
         for d in self.tree.deferred.iter_mut() {
             d.list = None;
         }
         Ok(!hit)
+    }
+
+    /// `sqlite3Fts3EvalTestDeferred` (`fts3.c:5962`): test the entire cursor expression.
+    pub(crate) fn eval_test_deferred(&mut self, ctx: &mut dyn VTabHostContext) -> Result<bool> {
+        let root = self.tree.root.unwrap();
+        self.eval_test_deferred_expr(ctx, root)
     }
 
     /// `fts3NextMethod` (fts3.c:1946). `ctx` is needed only for deferred tokens.

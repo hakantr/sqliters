@@ -400,8 +400,11 @@ fn vec1_from_json_func(args: &[RuntimeValue]) -> Result<RuntimeValue> {
     let mut vec_f32: Vec<f32> = Vec::new();
     vec_f32.try_reserve_exact(alloc_floats).map_err(|_| nomem())?;
 
+    // vec1.c:825 (trunk e94f673): JSON whitespace is space, tab, newline, carriage return.
+    let is_json_space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+
     let mut pos = 0usize;
-    while pos < bytes.len() && bytes[pos] == b' ' {
+    while pos < bytes.len() && is_json_space(bytes[pos]) {
         pos += 1;
     }
     if pos >= bytes.len() || bytes[pos] != b'[' {
@@ -410,7 +413,7 @@ fn vec1_from_json_func(args: &[RuntimeValue]) -> Result<RuntimeValue> {
     pos += 1;
 
     loop {
-        while pos < bytes.len() && bytes[pos] == b' ' {
+        while pos < bytes.len() && is_json_space(bytes[pos]) {
             pos += 1;
         }
         let Some((r_val, consumed)) = parse_c_strtod_prefix(&bytes[pos..]) else {
@@ -422,7 +425,7 @@ fn vec1_from_json_func(args: &[RuntimeValue]) -> Result<RuntimeValue> {
         pos += consumed;
         vec_f32.push(r_val as f32);
 
-        while pos < bytes.len() && bytes[pos] == b' ' {
+        while pos < bytes.len() && is_json_space(bytes[pos]) {
             pos += 1;
         }
         if pos < bytes.len() && bytes[pos] == b']' {
@@ -435,7 +438,7 @@ fn vec1_from_json_func(args: &[RuntimeValue]) -> Result<RuntimeValue> {
         pos += 1;
     }
 
-    while pos < bytes.len() && bytes[pos] == b' ' {
+    while pos < bytes.len() && is_json_space(bytes[pos]) {
         pos += 1;
     }
     if pos != bytes.len() {

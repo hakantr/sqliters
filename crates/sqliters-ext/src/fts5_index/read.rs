@@ -1827,6 +1827,11 @@ impl Fts5Index {
             }
             // Append this iterator to the set and continue.
             p_set.get_or_insert_with(Box::default).ap_iter.push(new);
+            // fts5_index.c:7696 (trunk 50213e0): if we landed on a term smaller than bSeek,
+            // the index is corrupt and this loop would never exit.
+            if p_small.as_deref().is_some_and(|sm| sm < b_seek.as_slice()) {
+                return Err(corrupt());
+            }
         }
 
         if let Some(set) = p_set.as_mut() {
@@ -2076,6 +2081,11 @@ impl Fts5Index {
     ) -> Result<Option<Vec<u8>>> {
         let i_pos = (i64::from(i_col) << 32) + i64::from(i_off);
         if mi.token_data.is_none() {
+            // fts5_index.c:7944-7951 (trunk 3273491): a non-prefix tokendata=1 iterator
+            // for a term absent from a corrupt/inconsistent index has n_seg == 0.
+            if mi.n_seg == 0 {
+                return Ok(None);
+            }
             self.setup_prefix_iter_tokendata(ctx, mi, token)?;
         }
         let Some(p_t) = mi.token_data.as_ref() else {

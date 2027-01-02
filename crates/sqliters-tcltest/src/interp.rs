@@ -6719,6 +6719,15 @@ fn tcl_format(fmt: &str, args: &[String]) -> Result<String, String> {
                     format!("{v:o}")
                 }
             }
+            'b' => {
+                let v = parse_tcl_int(raw_arg.trim()).unwrap_or(0) as u64;
+                if let Some(precision) = prec {
+                    zero_pad = false;
+                    format!("{v:0precision$b}")
+                } else {
+                    format!("{v:b}")
+                }
+            }
             'f' | 'F' => {
                 let v = parse_tcl_float(raw_arg.trim()).unwrap_or(0.0);
                 let p = prec.unwrap_or(6);
@@ -6745,7 +6754,7 @@ fn tcl_format(fmt: &str, args: &[String]) -> Result<String, String> {
                         out.push(' ');
                     }
                 } else if zero_pad
-                    && matches!(spec, 'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'f' | 'e' | 'g')
+                    && matches!(spec, 'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'b' | 'f' | 'e' | 'g')
                 {
                     if let Some(rest) = formatted.strip_prefix('-') {
                         out.push('-');

@@ -2202,12 +2202,17 @@ fn init_parse(p: &mut Parse, text: &str, raw: Option<&[u8]>) -> bool {
     p.init_orphan_trigger = false;
     crate::tokenize::sqlite3_run_parser(p);
     let failed = p.z_err_msg.is_some() || p.n_err != 0 || p.unsupported.is_some();
+    // prepare.c:178-179 (`sqlite3InitCallback`): `}else if( zEnd[0] ){ corruptSchema(pData, argv, 0); }`
+    let has_trailing_sql = !failed && p.z_tail < p.z_sql.len();
     // db->errCode and sqlite3_errmsg(db) after the sqlite3Prepare() of the row
     p.init_last_err = failed.then(|| {
         let rc = if p.rc != SQLITE_OK { p.rc } else { SQLITE_ERROR };
         let msg = p.z_err_msg.clone().unwrap_or_default();
         (rc, msg, p.unsupported.is_some())
     });
+    if has_trailing_sql {
+        p.init_last_err = Some((SQLITE_CORRUPT, String::new(), false));
+    }
     if failed {
         // (diagnostics for the schema dump: what the row failed with)
         let msg = format!("{}: {}", p.init_az[1], p.unsupported.map(|u| u.to_owned()).or(p.z_err_msg.clone()).unwrap_or_default());
@@ -2436,7 +2441,8 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
                     if rc == crate::sqliteint::SQLITE_NOMEM {
                         ck.err = Some("out of memory".to_owned());
                     } else if rc != SQLITE_INTERRUPT && (rc & 0xff) != 6 /* SQLITE_LOCKED */ {
-                        corrupt_schema(p, row, Some(&msg));
+                        let detail = (!msg.is_empty()).then_some(msg.as_str());
+                        corrupt_schema(p, row, detail);
                     }
                 }
             }
@@ -2461,7 +2467,8 @@ fn sqlite3_init_callback(p: &mut Parse, i_db: usize, row: &SchemaRow) {
                 p.init_load_err = Some((rc, Some("out of memory".to_owned())));
             } else if rc != SQLITE_INTERRUPT && (rc & 0xff) != 6 /* SQLITE_LOCKED */ {
                 let saved = p.init_check.replace(InitCheck { m_init_flags: 0, mx_page: 0, rc: SQLITE_OK, err: None });
-                corrupt_schema(p, row, Some(&msg));
+                let detail = (!msg.is_empty()).then_some(msg.as_str());
+                corrupt_schema(p, row, detail);
                 let ck = p.init_check.take().expect("set above");
                 p.init_check = saved;
                 p.init_load_err = Some((ck.rc.max(rc), ck.err));

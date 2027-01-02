@@ -1760,12 +1760,17 @@ impl Fts5SharedState {
         self.index.set_averages(ctx, &buf)
     }
 
-    /// `sqlite3Fts5StorageSync`.
+    /// `sqlite3Fts5StorageSync` (`fts5_storage.c:1557`, trunk `775866a`).
     fn storage_sync(&mut self, ctx: &mut dyn VTabHostContext) -> Result<()> {
         let i_last_rowid = ctx.last_insert_rowid();
+        if self.index.b_in_flush {
+            return Ok(());
+        }
         let mut res = Ok(());
         if self.b_totals_valid {
+            self.index.b_in_flush = true;
             res = self.save_totals(ctx);
+            self.index.b_in_flush = false;
             if res.is_ok() {
                 self.b_totals_valid = false;
             }
@@ -3232,7 +3237,15 @@ impl VirtualTable for Fts5Table {
 
     /// `fts5SavepointMethod`.
     fn savepoint(&mut self, ctx: &mut dyn VTabHostContext, idx: usize) -> Result<()> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // fts5_storage.c:1562 (trunk 775866a): when an FTS5 cursor/method on this same
+        // table already holds `self.state` (e.g. during `b_in_flush` writing to a shadow
+        // table that triggers a statement savepoint), avoid deadlocking and skip re-entrant
+        // flush just like C's `if( pConfig->bInFlush ) return SQLITE_OK`.
+        let mut st = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+        };
         sqliters_types::dtrace!("TR|f5|hook|savepoint i={}", idx as i64);
         // `pConfig->pzErrmsg` is not set in xSavepoint / xRelease: only the code survives.
         self.flush_to_disk(&mut st, ctx).map_err(rc_only)?;
@@ -3242,7 +3255,11 @@ impl VirtualTable for Fts5Table {
 
     /// `fts5ReleaseMethod`.
     fn release(&mut self, ctx: &mut dyn VTabHostContext, idx: usize) -> Result<()> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+        };
         let flush = (idx as i64 + 1) < st.i_savepoint;
         sqliters_types::dtrace!(
             "TR|f5|hook|release i={} flush={}",
@@ -3258,19 +3275,27 @@ impl VirtualTable for Fts5Table {
 
     /// `fts5RollbackToMethod`.
     fn rollback_to(&mut self, _ctx: &mut dyn VTabHostContext, idx: usize) -> Result<()> {
+        // Avoid self-deadlock if called re-entrantly while `self.state` is already held
+        // by a cursor/method flush on this same table (`775866a`).
+        {
+            let mut st = match self.state.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            };
+            let discard = (idx as i64 + 1) <= st.i_savepoint;
+            sqliters_types::dtrace!(
+                "TR|f5|hook|rollbackto i={} discard={}",
+                idx as i64,
+                u8::from(discard)
+            );
+            if discard {
+                st.index.config.pgsz = 0;
+                st.storage_rollback();
+            }
+        }
         // fts5TripCursors(pTab)
         self.aux_registry.trip_cursors(&self.state);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let discard = (idx as i64 + 1) <= st.i_savepoint;
-        sqliters_types::dtrace!(
-            "TR|f5|hook|rollbackto i={} discard={}",
-            idx as i64,
-            u8::from(discard)
-        );
-        if discard {
-            st.index.config.pgsz = 0;
-            st.storage_rollback();
-        }
         // The shadow tables have gone back to the savepoint.
         Ok(())
     }

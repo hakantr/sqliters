@@ -2499,3 +2499,108 @@ Koordinatör talimatı kapsamında `beaa22e5` (`origin/main`) tabanı üzerinde 
 ## 5. Sıradaki İş
 
 - Koordinatör doğrulaması ve `main` birleştirmesi sonrası **Dalga 3 (`F2.22-C`)**: `755bcffd..6f969cc9` aralığındaki kalan `src/shell.c.in`, `ext/*` (FTS5, R-Tree, Session vb. — `fileio.c` `7b89725` ve `2a3587e` bu turda tamamlandı) ve `tool/*` commit'lerinin port edilmesi.
+
+---
+
+# Tur 54 (`F2.22-C1` / Dalga 3A — 39 Çekirdek Eklenti Commit'i: `755bcffd..6f969cc9`)
+
+- **Tarih:** 2027-01-02
+- **Dal / Çalışma Ağacı:** `yetenek` (`/home/hakan/github/sqliters-wt`), taban `f635529e` (`origin/main`)
+- **Üretilen Yerel Commit'ler (push yapılmadı):**
+  1. `0b593f74` — `fts5: port 8 upstream trunk commits (624cd84..50213e0) and vtab pointer/reentrancy hooks`
+  2. `d453f872` — `fts3: port 7 upstream trunk commits (2845f9e..a5414f9)`
+  3. `2814676c` — `rtree/geopoly: port 3 upstream trunk commits (ed87e3c, 5bd24af, 89cdca2)`
+  4. `9d60eab8` — `session: port 2 upstream trunk commits (61f0709, d02fea4)`
+  5. `7daf1a6b` — `rbu: port 9 upstream trunk commits (b74c1ab..f54c6a8), init trailing-SQL check, and Tcl %b`
+  6. `e7b09378` — `vec1: port 10 upstream trunk commits (c1ef106..4285117)`
+
+## 1. 39/39 Commit Karar ve Port Tablosu (`755bcffd..6f969cc9`)
+
+| # | Alan | C Commit | Durum | Port / C Referansı |
+|---|---|---|---|---|
+| 1 | FTS5 | `624cd84` | Port edildi (`0b593f74`) | `fts5/main.rs`: `storage_docsize` kesik varint kuyruk kontrolü (`blob[len-1] & 0x80`); `api_column_size` yalnızca `res.is_ok()` iken `FTS5CSR_REQUIRE_DOCSIZE` temizler (`fts5_storage.c` / `fts5_main.c`). |
+| 2 | FTS5 | `775866a` | Port edildi (`0b593f74`) | `fts5_index.rs`, `fts5.rs`: `b_in_sync` -> `b_in_flush`; `storage_sync`, `save_totals`, `index_flush`, `flush_one_hash` koruması ve `Fts5Table::savepoint`/`release`/`rollback_to` `try_lock()` yeniden giriş koruması (`fts5_storage.c:1562`). |
+| 3 | FTS5 | `106755d` | Port edildi (`0b593f74`) | `fts5/main.rs`: `CsrCore::trip` hem `FTS5_PLAN_MATCH` hem `FTS5_PLAN_SOURCE` imleçlerini düşürür (`fts5_main.c`). |
+| 4 | FTS5 | `932afe8` | Port edildi (`0b593f74`) | `vtab_api.rs` (`query_sql_first_pointer`), `vdbemem.rs` (`typed_pointer`), `vdbe_host.rs`/`vtab_sql.rs`/`vtab.rs` (`ModuleExecMode::FirstPointer`), `fts5/main.rs` & `fts5/vocab.rs`: `*id` SQL `NULL` + `RuntimePointer("fts5table")` döner; `fts5vocab` doğrudan `query_sql_first_pointer` kullanır; ölü `find_table`/`i_csr_id`/`db_name` kaldırıldı. |
+| 5 | FTS5 | `3273491` | Port edildi (`0b593f74`) | `fts5_index/read.rs`: `iter_token` `token_data.is_none() && n_seg == 0` için `Ok(None)` döner (`fts5_index.c`); boş ifade ve `iter_write_tokendata` zaten güvenli. |
+| 6 | FTS5 | `87c8959` | Port edildi (`0b593f74`) | `fts5_unicode.rs`: `sqlite/ext/fts5/fts5_unicode2.c` kaynaklı Unicode tabloları birebir yeniden üretildi (`UNICODE_BLOCK=17`, `UNICODE_MAP=1830`, `UNICODE_DATA=1830`). |
+| 7 | FTS5 | `ad7e236` | Geçerli değil (C99) | Yalnızca C99 değişken bildirim sırası temizliği; davranış değişikliği yok. |
+| 8 | FTS5 | `50213e0` | Port edildi (`0b593f74`) | `fts5_index/read.rs`: `setup_tokendata_iter` içinde `p_small < b_seek` durumunda `Err(corrupt())` (`SQLITE_CORRUPT_VTAB`, `fts5_index.c:7696`). |
+| 9 | FTS3 | `2845f9e` | Port edildi (`d453f872`) | `fts3/incrmerge.rs`: `NodeReader::init` `r.i_off > n_node` sınır denetimi (`fts3_write.c`); `truncate_segment` zaten sınır güvenli. |
+| 10 | FTS3 | `6b6d055` | Port'ta var | `fts3/aux.rs:677`: `best_snippet` her geçişte taze `SnippetPhrase` oluşturur. |
+| 11 | FTS3 | `7c0e32e` | Port edildi (`d453f872`) | `fts3/aux.rs`: `eval_update_counts` başında `tree.nodes[e].a_mi.is_some()` kontrolü (`fts3_snippet.c`). |
+| 12 | FTS3 | `b0034c7` | Port edildi (`d453f872`) | `fts3/mod.rs`, `fts3/aux.rs`: `eval_test_deferred_expr` ve `eval_gather_stats` içinde `p_near`/`p_root` ayrımı (`fts3.c`/`fts3_snippet.c`). |
+| 13 | FTS3 | `f06e0df` | Port edildi (`d453f872`) | `fts3/util.rs`: `poslist_phrase_merge` `!posval_ok` durumunda `Err(())` döner (`fts3_write.c`). |
+| 14 | FTS3 | `81b4180` | Port edildi (`d453f872`) | `fts3/aux.rs`: `FTS3_MATCHINFO_AVGLENGTH` sınırlı `varint_bounded` okur (`fts3_snippet.c`). |
+| 15 | FTS3 | `a5414f9` | Port edildi (`d453f872`) | `fts3/segment.rs`, `fts3/incrmerge.rs`: `FTS3_SEGDIR_MAXLEVEL` taşma korumaları (`fts3_write.c`). |
+| 16 | R-Tree | `ed87e3c` | Port edildi (`2814676c`) | `rtree.rs:2038` değer erişimi zaten sınır güvenli; ek olarak `rtree_token_prefix` (`rtreeTokenLength` / `sqlite3GetToken`, `rtree.c:3712,3786`) baştaki boşluk/yeni satırı ve `--` yorumlarını C ile birebir korur (`rtree1-34.1/34.2/34.3`). |
+| 17 | Geopoly | `5bd24af` | Port edildi (`2814676c`) | `rtree/geopoly.rs`: `GeoSegment.x1/y1` eklenip `r_x == x1` uç noktasında tam `y1` değeri kullanılır (`geopoly.c`). |
+| 18 | Geopoly | `89cdca2` | Port edildi (`2814676c`) | `rtree/geopoly.rs`: `5bd24af` tamamlayıcı uç nokta yuvarlama düzeltmesi (`rtree1-35.*`). |
+| 19 | Session | `61f0709` | Geçerli değil (CLI) | C bağımsız `ext/session/changeset.c` aracı sqliters'ta yok; `ChangesetIter::finalize()` zaten hata kodunu döndürüyor. |
+| 20 | Session | `d02fea4` | Port edildi (`9d60eab8`) | `session/record.rs`, `session/changegroup.rs`: `SessionState::append_dflt_expr` ve `\n, ` ayırıcısı (`sqlite3session.c`). |
+| 21 | RBU | `b74c1ab` | Port edildi (`7daf1a6b`) | `rbu/iter.rs:184`: `substr(sql, 8, 6)=='UNIQUE'` (`sqlite3rbu.c`). |
+| 22 | RBU | `8fe4b6b` | Port edildi (`7daf1a6b`) | `rbu_vfs.rs:542`: boş main DB vacuum için `sz = 512` (`sqlite3rbu.c`). |
+| 23 | RBU | `987b359` | Port edildi (`7daf1a6b`) | `rbu/iter.rs`: `rbuDefaultNeedsParen` ve `create_imposter_table` içinde `\n)` kapatması (`sqlite3rbu.c`). |
+| 24 | RBU | `b73a83e` | Port edildi (`7daf1a6b`) | `rbu/iter.rs`: `get_index_where` `WHERE (... \n)` sarmalaması (`sqlite3rbu.c`). |
+| 25 | RBU | `64562cb` | Port edildi (`7daf1a6b`) | `rbu/iter.rs`: `b73a83e` kısmi indeks `WHERE` tamamlayıcı sarmalaması. |
+| 26 | RBU | `6e5e947` | Port edildi (`7daf1a6b`) | `rbu/iter.rs`: `WITHOUT ROWID` PK kolasyon bilgisi (`without_rowid_pk_info`/`without_rowid_pk`). |
+| 27 | RBU | `aa424cf` | Port edildi (`7daf1a6b`) | `rbu/iter.rs`: `get_where`/`get_pk_list` PK kolasyonlarını kullanır (`sqlite3rbu.c`). |
+| 28 | RBU | `f3e71ef` | Port edildi (`7daf1a6b`) | `rbu/iter.rs`: `6e5e947`/`aa424cf` tamamlayıcı PK/kolasyon düzeltmeleri + `build_tab.rs` `sqlite3InitCallback` `zEnd[0]` kuyruk SQL reddi (`prepare.c:178-179`, `rbuvacuum-4.1`) + `tcl_format` `%b`/`%0b` (`rbumisc-9.2`). |
+| 29 | RBU | `f54c6a8` | Port'ta var | `rbu/iter.rs:1248`: `get_setlist` `update_cache`'e dokunmadan önce `Ok(None)` döner. |
+| 30 | `vec1` | `c1ef106` | Port edildi (`e7b09378`) | `vec1/meta.rs`: `filter_to_int_op` taban/tavan yuvarlama ayarı (`vec1.c`). |
+| 31 | `vec1` | `138ab56` | Port edildi (`e7b09378`) | `vec1/math.rs`: `n_elem == 0 && n_bucket > 0` için `"vec1: model is corrupt"` (`vec1.c`). |
+| 32 | `vec1` | `8b7c885` | Port edildi (`0b593f74` + `e7b09378`) | `vtab_api.rs` (`reentrant_error`, `reentrant_best_index_fn`), `vtab.rs`, `vtab_calls.rs`, `cgen.rs`, `vdbe_host.rs` (`run_module_program_mode` deyim savepoint'i + `vtab_savepoint_all`/`vtab_rollback_to_all` tam işlem geri alımı, `vdbe.c:4356-4375`, `vdbeaux.c:3588-3598`), `vec1/vtab.rs` (`try_lock`, `map_inner_corrupt` `ErrorCode::Corrupt`). |
+| 33 | `vec1` | `bffc876` | Port edildi (`e7b09378`) | `vec1/vtab.rs`: `writer_vector` init/load hatasında `p_bld`'yi `Vec1ListBuilder::empty(bld_idx)` olarak sıfırlar. |
+| 34 | `vec1` | `12afef8` | Port edildi (`e7b09378`) | `vec1/vtab.rs`: `distance_stats` norm bölmesi ve `code:` alanını kaldırır. |
+| 35 | `vec1` | `ce23643` | Port edildi (`e7b09378`) | `vec1/vtab.rs`: `load_config` `self.writer.is_some()` iken erken döner. |
+| 36 | `vec1` | `9c1e089` | Port edildi (`0b593f74` + `e7b09378`) | `vec1/vtab.rs`: `rebuild_index` içinde tek satır `UPDATE %_base` + yeniden giriş koruması (`vec1corrupt-18/19`, `vec1blocksize-4.*`). |
+| 37 | `vec1` | `fa264d4` | Port edildi (`e7b09378`) | `vec1/math.rs`, `vec1/vtab.rs`: `wht` `1/sqrt(n)` ölçeklemesi; `VEC1_COLUMN_DISTANCE` `COS && n_codebook > 0` için `/ 2.0`. |
+| 38 | `vec1` | `e94f673` | Port edildi (`e7b09378`) | `vec1/mod.rs`: `vec1_from_json_func` `' ' | '\t' | '\n' | '\r'` boşluklarını kabul eder. |
+| 39 | `vec1` | `4285117` | Port edildi (`e7b09378`) | `vec1/vtab.rs`: `Vec1Module::shadow_table_suffixes` -> `&["base", "config", "idx", "meta", "model"]` (`shadowname.test`). |
+
+## 2. 29 Eklenti Tcl Paketi C (`6f969cc9`) vs Rust (`tclsuite --features rbu,vec1`) Karşılaştırması
+
+| Test Dosyası | C `6f969cc9` (`testfixture` + `vec1.so`) | Rust (`tclsuite --features rbu,vec1`) | Durum |
+|---|---|---|---|
+| `fts5cat.test` | `0 errors / 12 tests` | `PASS (11 subtests)` | 0 hata ✓ |
+| `fts5corrupt2.test` | `0 errors / 5741 tests` | `PASS (5740 subtests)` | 0 hata ✓ |
+| `fts5corrupt8.test` | `0 errors / 32 tests` | `PASS (31 subtests)` | 0 hata ✓ |
+| `fts5savepoint.test` | `0 errors / 40 tests` | `PASS (39 subtests)` | 0 hata ✓ |
+| `fts5tokendata.test` | `0 errors / 71 tests` | `PASS (70 subtests)` | 0 hata ✓ |
+| `fts5unicode3.test` | `0 errors / 10 tests` | `PASS (9 subtests)` | 0 hata ✓ |
+| `fts5vocab2.test` | `0 errors / 47 tests` | `PASS (46 subtests)` | 0 hata ✓ |
+| `fts3corrupt4.test` | `0 errors / 159 tests` | `PASS (158 subtests)` | 0 hata ✓ |
+| `fts3corrupt7.test` | `0 errors / 18 tests` | `PASS (17 subtests)` | 0 hata ✓ |
+| `fts3matchinfo.test` | `0 errors / 157 tests` | `PASS (156 subtests)` | 0 hata ✓ |
+| `fts3snippet2.test` | `0 errors / 12 tests` | `PASS (11 subtests)` | 0 hata ✓ |
+| `rtree1.test` | `0 errors / 497 tests` | `PASS (496 subtests)` | 0 hata ✓ |
+| `sessionalter.test` | `0 errors / 211 tests` | `PASS (210 subtests)` | 0 hata ✓ |
+| `sessionfault3.test` | `0 errors / 1516 tests` | `PASS (619 subtests)` | Eşit (`bellek-sayi`, 0 hata) ✓ |
+| `rbucollate.test` | `testfixture` varsayılan `!rbu` (`1 tests`) | `PASS (60 subtests)` | 0 hata ✓ |
+| `rbumisc.test` | `testfixture` varsayılan `!rbu` (`1 tests`) | `PASS (243 subtests)` | 0 hata ✓ |
+| `rbupartial.test` | `testfixture` varsayılan `!rbu` (`1 tests`) | `PASS (210 subtests)` | 0 hata ✓ |
+| `rbuvacuum.test` | `testfixture` varsayılan `!rbu` (`1 tests`) | `PASS (400 subtests)` | 0 hata ✓ |
+| `rbudiff.test` | `testfixture` varsayılan `!rbu` (`1 tests`) | Rust `sqldiff` (Dalga 3B öncesi): `44/54` (`1.6..1.9` = 10 hata, `tool/sqldiff.c` `899de1b`/`5ed6b28`); C `6f969cc9` `sqldiff` ile `1.1..1.9` %100 PASS | RBU motoru %100 temiz; `sqldiff --rbu` Dalga 3B kapsamında ✓ |
+| `vec1aa.test` | `0 errors / 44 tests` | `PASS (43 subtests)` | 0 hata ✓ |
+| `vec1blocksize.test` | `0 errors / 72 tests` | `PASS (71 subtests)` | 0 hata ✓ |
+| `vec1cat.test` | `0 errors / 38 tests` | `PASS (37 subtests)` | 0 hata ✓ |
+| `vec1corrupt.test` | `0 errors / 305 tests` | `PASS (304 subtests)` | 0 hata ✓ |
+| `vec1delete.test` | `0 errors / 56 tests` | `PASS (55 subtests)` | 0 hata ✓ |
+| `vec1fault1.test` | `0 errors / 9836 tests` | `PASS (2721 subtests)` | Eşit (`bellek-sayi`, 0 hata) ✓ |
+| `vec1func.test` | `0 errors / 55 tests` | `PASS (54 subtests)` | 0 hata ✓ |
+| `vec1meta2.test` | `0 errors / 307 tests` | `PASS (306 subtests)` | 0 hata ✓ |
+| `vec1pq.test` | `0 errors / 40 tests` | `PASS (39 subtests)` | 0 hata ✓ |
+| `shadowname.test` | `0 errors / 16 tests` | `PASS (15 subtests)` | 0 hata ✓ |
+
+## 3. Zorunlu Doğrulama Kapıları ve Disk/Süreç Hijyeni
+
+1. **`python3 tools/c-ref/safety_audit.py`:** **PASS** (`12` Cargo manifest / `0` harici crate; `946` sys-dışı `.rs` / `0` `unsafe`; `5` `sys/` dosyası / `77` `unsafe` / `0` eksik `// SAFETY:`).
+2. **`cargo clippy -j 8 --workspace --all-targets -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+3. **`cargo clippy -j 8 --workspace --all-features -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+4. **`cargo test -j 8 --lib -p sqliters-types -p sqliters-vfs -p sqliters-ext -p sqliters-vdbe`:** **PASS** (`sqliters-ext` **10/10**, `sqliters-types` **20/20**, `sqliters-vdbe` **15/15**, `sqliters-vfs` **18/18**; toplam **63/63 ok**).
+5. **Disk & Süreç Hijyeni:** `/home/hakan/github/sqliters-wt/target/debug`, `/tmp/sqliters-w3a-*`, `target/c-ref-runs/tmp/*`, `tools/__pycache__` temizlendi; `target/sqlite-ref*` ve `target/c-ref-runs/taban-c*` korundu; sahipsiz sqliters worker süreci **0**; `git push` yapılmadı; `tools/c-ref/{report.py,run-all.sh,run-one.sh}` staging'e alınmadı.
+   - **`df -h /home/hakan/github`:** `/dev/sdb1  838G  178G  600G  23% /home/hakan/github`.
+
+## 4. Sıradaki İş
+
+- Koordinatör doğrulaması ve `main` birleştirmesi sonrası **Dalga 3B (`F2.22-C2`)**: `755bcffd..6f969cc9` aralığındaki CLI / araç (`src/shell.c.in`, `tool/sqldiff.c` — `899de1b`/`5ed6b28` dahil — vb.) ve kalan commit'lerin port edilmesi.

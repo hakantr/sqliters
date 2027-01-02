@@ -231,6 +231,13 @@ pub struct ConnectedVTabEntry {
     /// Optional error message when `xBestIndex` is re-entered on this instance while checked out
     /// by an outer `best_index_lent` (e.g., FTS5 `ef6e3ba` recursive content table).
     pub busy_best_index_err: Option<&'static str>,
+    /// Optional error returned when `xSavepoint`/`xRelease`/`xRollbackTo`/`xUpdate` re-enters
+    /// this instance while checked out (e.g., `vec1` `vec1CheckRecursion`, trunk `8b7c885`/`9c1e089`).
+    pub busy_reentrant_err: Option<SqliteError>,
+    /// Optional stateless `xBestIndex` callback for when this instance is checked out.
+    pub busy_best_index_fn: Option<
+        fn(&mut VTabIndexInfo, &mut dyn sqliters_types::VTabIndexInfoCalls) -> Result<()>,
+    >,
     /// What a `P4_VTAB` operand names the instance by (C: the VTable address, `vtab:%p`):
     /// the address of the module's table object, fixed for the instance's life and kept when
     /// a schema clear retires it, so a running statement still reaches it.
@@ -1072,12 +1079,16 @@ impl VTabRegistry {
             VTabInstanceState::Available(vt) => {
                 entry.busy_addr = vt_box_addr(&vt);
                 entry.busy_caps = Some((vt.has_scalar_overloads(), vt.has_rename()));
+                entry.busy_reentrant_err = vt.reentrant_error();
+                entry.busy_best_index_fn = vt.reentrant_best_index_fn();
                 Ok(vt)
             }
-            VTabInstanceState::Busy => Err(SqliteError::new(
-                ErrorCode::Locked,
-                format!("virtual table \"{table_name}\" is locked"),
-            )),
+            VTabInstanceState::Busy => Err(entry.busy_reentrant_err.clone().unwrap_or_else(|| {
+                SqliteError::new(
+                    ErrorCode::Locked,
+                    format!("virtual table \"{table_name}\" is locked"),
+                )
+            })),
         }
     }
 
@@ -1086,6 +1097,8 @@ impl VTabRegistry {
         if let Some(entry) = self.entry_by_id_mut(id) {
             entry.state = VTabInstanceState::Available(vt);
             entry.busy_caps = None;
+            entry.busy_reentrant_err = None;
+            entry.busy_best_index_fn = None;
         }
         self.reap_retired();
     }
@@ -1280,12 +1293,16 @@ impl VTabRegistry {
             VTabInstanceState::Available(vt) => {
                 entry.busy_addr = vt_box_addr(&vt);
                 entry.busy_caps = Some((vt.has_scalar_overloads(), vt.has_rename()));
+                entry.busy_reentrant_err = vt.reentrant_error();
+                entry.busy_best_index_fn = vt.reentrant_best_index_fn();
                 Ok(vt)
             }
-            VTabInstanceState::Busy => Err(SqliteError::new(
-                ErrorCode::Locked,
-                format!("virtual table \"{table_name}\" is locked"),
-            )),
+            VTabInstanceState::Busy => Err(entry.busy_reentrant_err.clone().unwrap_or_else(|| {
+                SqliteError::new(
+                    ErrorCode::Locked,
+                    format!("virtual table \"{table_name}\" is locked"),
+                )
+            })),
         }
     }
 
@@ -1302,6 +1319,8 @@ impl VTabRegistry {
                     && name_eq_ignore_case(&e.db_name, db_name)
             }) {
                 self.retired[pos].state = VTabInstanceState::Available(vt);
+                self.retired[pos].busy_reentrant_err = None;
+                self.retired[pos].busy_best_index_fn = None;
                 self.reap_retired();
                 return;
             }
@@ -1309,6 +1328,8 @@ impl VTabRegistry {
         if let Some(entry) = self.get_connected_mut(db_name, table_name) {
             entry.state = VTabInstanceState::Available(vt);
             entry.busy_caps = None;
+            entry.busy_reentrant_err = None;
+            entry.busy_best_index_fn = None;
         }
     }
 
@@ -1959,6 +1980,20 @@ impl VTabHostContext for CoreVTabHostContext<'_, '_, '_> {
         self.nested(result)
     }
 
+    fn query_sql_first_pointer(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Option<sqliters_types::RuntimePointer>> {
+        let trace = crate::vdbe_host::nested_trace_start(self.ctx, sql)?;
+        let result = crate::vtab_sql::query_internal_vtab_sql_first_pointer(self.ctx, sql, params);
+        if matches!(&result, Ok(Some(_))) {
+            crate::vdbe_host::nested_trace_row(self.ctx, &trace, sql)?;
+        }
+        crate::vdbe_host::nested_trace_end(self.ctx, trace, sql)?;
+        self.nested(result)
+    }
+
     fn query_sql_first_blob_flags(
         &mut self,
         sql: &str,
@@ -2378,6 +2413,8 @@ pub fn ensure_vtab_connected(
             busy_addr: 0,
             busy_caps: None,
             busy_best_index_err: None,
+            busy_reentrant_err: None,
+            busy_best_index_fn: None,
             p4_id: 0,
             stmt_refs: 0,
             unlock_pending: false,
@@ -2442,6 +2479,8 @@ pub fn ensure_vtab_connected(
                 busy_addr: 0,
                 busy_caps: None,
             busy_best_index_err: None,
+                busy_reentrant_err: None,
+                busy_best_index_fn: None,
                 p4_id: 0,
                 stmt_refs: 0,
                 unlock_pending: false,
@@ -4472,6 +4511,8 @@ mod tests {
             busy_addr: 0,
             busy_caps: None,
             busy_best_index_err: None,
+            busy_reentrant_err: None,
+            busy_best_index_fn: None,
             p4_id: 0,
             stmt_refs: 0,
             unlock_pending: false,

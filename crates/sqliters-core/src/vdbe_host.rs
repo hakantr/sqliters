@@ -3608,6 +3608,8 @@ pub(crate) enum ModuleExecMode<'a> {
     FirstInt(Option<i64>),
     /// Stop after the first result row and copy column 0 bytes into the provided buffer.
     FirstBlob(&'a mut Vec<u8>, bool),
+    /// Stop after the first result row and take column 0's typed [`sqliters_types::RuntimePointer`].
+    FirstPointer(Option<sqliters_types::RuntimePointer>),
 }
 
 fn run_module_statement_once_mode(
@@ -3847,17 +3849,47 @@ fn run_module_program_mode(
             return Some(Err(e));
         }
     }
-    // OP_Transaction: "if( p->usesStmtJournal && pOp->p2 && (db->autoCommit==0 ||
-    // db->nVdbeRead>1) ){ ... sqlite3BtreeBeginStmt(pBt, p->iStatement) }": the calling
-    // statement is reading (nVdbeRead>1), so a statement that may abort opens a statement
-    // transaction on each database it writes, unless the calling statement holds one.
+    // OP_Transaction (vdbe.c:4356-4375): "if( p->usesStmtJournal && pOp->p2 &&
+    // (db->autoCommit==0 || db->nVdbeRead>1) ){ ... sqlite3VtabSavepoint(db, SAVEPOINT_BEGIN,
+    // p->iStatement-1); ... sqlite3BtreeBeginStmt(pBt, p->iStatement) }": a module statement that
+    // may abort opens its own nested statement transaction (even if the calling statement holds
+    // one), calling `vtab_savepoint_all` before `ensure_subsavepoints`.
     let mut stmt_journals: Vec<(DatabaseId, usize)> = Vec::new();
-    if uses_stmt_journal && ctx.stmt_tx.stmt_sp_slot.is_none() && !write_dbs.is_empty() {
+    let mut vtab_sp_slot: Option<usize> = None;
+    if uses_stmt_journal && !write_dbs.is_empty() {
         for &db_id in write_dbs {
             if let Err(e) = ctx.ensure_write_db(db_id, false) {
                 close_module_stmt_journals(ctx, &stmt_journals, false);
                 return Some(Err(e));
             }
+        }
+        if ctx.inner.db_set.vtab_registry().has_any_in_tx() {
+            let sp_idx = ctx.inner.savepoints.len()
+                + usize::from(ctx.stmt_tx.stmt_sp_slot.is_some());
+            if let Err(e) = crate::vtab::vtab_savepoint_all(ctx, sp_idx) {
+                // vdbe.c:4362-4370 + vdbeaux.c:3588-3598: p->iStatement was incremented before
+                // sqlite3VtabSavepoint(SAVEPOINT_BEGIN), so sqlite3VdbeHalt closes it with
+                // SAVEPOINT_ROLLBACK; if xRollbackTo also fails (e.g. reentrant vec1), the entire
+                // transaction is rolled back and autoCommit becomes 1.
+                if crate::vtab::vtab_rollback_to_all(ctx, sp_idx).is_err() {
+                    let had_write_tx = ctx.inner.db_set.any_in_write_transaction();
+                    let _ = crate::txn::rollback_all_databases(ctx, true);
+                    ctx.inner.explicit_tx = false;
+                    ctx.inner.implicit_savepoint_tx = false;
+                    ctx.inner.in_user_btree_tx = false;
+                    ctx.inner.savepoints.clear();
+                    ctx.inner.deferred_fk_suspects.clear();
+                    ctx.inner.rollback_count += 1;
+                    ctx.publish();
+                    if had_write_tx {
+                        let _ = ctx.inner.call_rollback_hook(Some(ctx.shared));
+                    }
+                }
+                return Some(Err(e));
+            }
+            vtab_sp_slot = Some(sp_idx);
+        }
+        for &db_id in write_dbs {
             let Some(bt) = ctx.inner.db_set.slot_mut(db_id).and_then(|s| s.btree.as_mut()) else { continue };
             let depth = bt.pager().subsavepoint_depth();
             if let Err(e) = bt.pager_mut().ensure_subsavepoints(depth + 1) {
@@ -3929,6 +3961,16 @@ fn run_module_program_mode(
             }
             Ok(())
         })(),
+        ModuleExecMode::FirstPointer(slot) => (|| {
+            *slot = None;
+            if vm.exec(&mut host)? {
+                *slot = vm
+                    .result_row()
+                    .first()
+                    .and_then(|m| m.typed_pointer().cloned());
+            }
+            Ok(())
+        })(),
     };
     if vm.not_halted {
         vm.halt(&mut host);
@@ -3967,6 +4009,33 @@ fn run_module_program_mode(
     } else {
         // (sqlite3VdbeCloseStatement: SAVEPOINT_RELEASE, or SAVEPOINT_ROLLBACK then RELEASE)
         close_module_stmt_journals(host.ctx, &stmt_journals, result.is_ok());
+        if let Some(sp_idx) = vtab_sp_slot
+            && host.ctx.inner.db_set.vtab_registry().has_any_in_tx()
+        {
+            let vtab_close_res = if result.is_ok() {
+                crate::vtab::vtab_release_all(host.ctx, sp_idx)
+            } else {
+                crate::vtab::vtab_rollback_to_all(host.ctx, sp_idx)
+                    .and_then(|()| crate::vtab::vtab_release_all(host.ctx, sp_idx))
+            };
+            if vtab_close_res.is_err() {
+                // vdbeaux.c:3588-3598: rollback entire transaction if closing the statement
+                // savepoint on virtual tables fails.
+                let had_write_tx = host.ctx.inner.db_set.any_in_write_transaction();
+                let _ = crate::txn::rollback_all_databases(host.ctx, true);
+                host.ctx.inner.explicit_tx = false;
+                host.ctx.inner.implicit_savepoint_tx = false;
+                host.ctx.inner.in_user_btree_tx = false;
+                host.ctx.inner.savepoints.clear();
+                host.ctx.inner.deferred_fk_suspects.clear();
+                host.ctx.inner.rollback_count += 1;
+                host.ctx.publish();
+                if had_write_tx {
+                    let _ = host.ctx.inner.call_rollback_hook(Some(host.ctx.shared));
+                }
+                vm.n_change = 0;
+            }
+        }
     }
     if let Err(e) = &result
         && e.code == ErrorCode::Schema

@@ -932,17 +932,80 @@ impl SessionState {
         }
     }
 
+    /// `sessionAppendDflt()` (`sqlite3session.c:1540-1575`, trunk `d02fea4`):
+    /// appends a column default value as an SQL expression. Unquoted or quoted identifiers
+    /// (other than NULL/TRUE/FALSE/CURRENT_*) are dequoted and emitted as single-quoted strings
+    /// so `SELECT <dflt>` does not interpret them as column names.
+    pub(super) fn append_dflt_expr(out: &mut String, z_dflt: &str) {
+        const AZ_WORD: [&str; 6] = [
+            "null",
+            "true",
+            "false",
+            "current_date",
+            "current_time",
+            "current_timestamp",
+        ];
+        let bytes = z_dflt.as_bytes();
+        let b_id = if matches!(bytes.first(), Some(b'"' | b'[' | b'`')) {
+            true
+        } else {
+            let all_id = !bytes.is_empty()
+                && bytes.iter().all(|&c| {
+                    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || (c & 0x80) != 0
+                });
+            all_id
+                && !bytes[0].is_ascii_digit()
+                && !AZ_WORD.iter().any(|w| z_dflt.eq_ignore_ascii_case(w))
+        };
+        if b_id {
+            let dequoted = {
+                // sqlite3Dequote(): strip matching SQL identifier quotes ("", ``, [])
+                let b = z_dflt.as_bytes();
+                let q = b.first().copied().unwrap_or(0);
+                if matches!(q, b'"' | b'`' | b'\'') && b.len() >= 2 && b[b.len() - 1] == q {
+                    let inner = &z_dflt[1..z_dflt.len() - 1];
+                    let qch = q as char;
+                    let mut s = String::with_capacity(inner.len());
+                    let mut chars = inner.chars().peekable();
+                    while let Some(ch) = chars.next() {
+                        if ch == qch && chars.peek() == Some(&qch) {
+                            chars.next();
+                        }
+                        s.push(ch);
+                    }
+                    s
+                } else if q == b'[' && b.len() >= 2 && b[b.len() - 1] == b']' {
+                    z_dflt[1..z_dflt.len() - 1].to_owned()
+                } else {
+                    z_dflt.to_owned()
+                }
+            };
+            out.push('\'');
+            for ch in dequoted.chars() {
+                if ch == '\'' {
+                    out.push_str("''");
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push('\'');
+        } else {
+            out.push_str(z_dflt);
+        }
+    }
+
     /// `sessionUpdateChanges()` (line 1457)
     fn update_changes(&mut self, ti: usize, sql: &mut dyn SessionSql) -> i32 {
         let tab = &self.tables[ti];
-        // sessionPrepareDfltStmt() (line 1403)
+        // sessionPrepareDfltStmt() (`sqlite3session.c:1599`, trunk `d02fea4`)
         let mut z = String::from("SELECT");
         let mut sep = " ";
         for ii in 0..tab.n_col {
             let z_dflt = tab.az_dflt[ii].as_deref().unwrap_or("NULL");
             z.push_str(sep);
-            z.push_str(z_dflt);
-            sep = ", ";
+            Self::append_dflt_expr(&mut z, z_dflt);
+            // Newline is required in case zDflt ends with a "--" comment.
+            sep = "\n, ";
         }
         let mut rc = SQLITE_OK;
         match sql.rows(&z) {
