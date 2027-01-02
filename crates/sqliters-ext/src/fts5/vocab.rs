@@ -121,10 +121,12 @@ impl Fts5VocabCursor {
         let probe = {
             self.busy.store(true, Ordering::Relaxed);
             let _guard = BusyGuard(&self.busy);
-            ctx.query_sql(&sql, &[])
+            // fts5_vocab.c:413 (trunk 932afe8): read FTS5_TABLE_PTR pointer directly
+            // so a non-fts5 table/view returning a forged integer cannot spoof an FTS5 table.
+            ctx.query_sql_first_pointer(&sql, &[])
         };
-        let found = match probe {
-            Ok(rows) => !rows.is_empty(),
+        let ptr = match probe {
+            Ok(p) => p,
             Err(e)
                 if e.code == ErrorCode::Error
                     && (e.message.starts_with("recursive definition for ")
@@ -133,14 +135,13 @@ impl Fts5VocabCursor {
             {
                 return Err(rc_only(e));
             }
-            Err(e) if e.code == ErrorCode::Error => false,
+            Err(e) if e.code == ErrorCode::Error => None,
             Err(e) => return Err(e),
         };
-        let entry = if found {
-            self.aux_registry.find_table(&db, &self.target_tbl)
-        } else {
-            None
-        };
+        let entry = ptr.as_ref().and_then(|p| {
+            let tp = p.downcast_ref::<super::main::Fts5TablePtr>(super::main::FTS5_TABLE_PTR)?;
+            Some((Arc::clone(&tp.state), Arc::clone(&tp.cfg)))
+        });
         let Some(entry) = entry else {
             return Err(no_such());
         };

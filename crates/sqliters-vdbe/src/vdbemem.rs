@@ -400,7 +400,7 @@ impl Mem {
     }
 
     #[inline]
-    pub(crate) fn typed_pointer(&self) -> Option<&RuntimePointer> {
+    pub fn typed_pointer(&self) -> Option<&RuntimePointer> {
         const POINTER_FLAGS: u16 = MEM_NULL | MEM_TERM | MEM_SUBTYPE;
         if self.flags & (MEM_TYPE_MASK | MEM_TERM) == POINTER_FLAGS && self.e_subtype == b'p' {
             self.pointer.as_ref()

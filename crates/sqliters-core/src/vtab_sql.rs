@@ -325,6 +325,51 @@ pub(crate) fn execute_internal_vtab_sql_impl(
     res
 }
 
+/// Fast path for `VTabHostContext::query_sql_first_pointer` (`sqlite3_value_pointer`).
+pub fn query_internal_vtab_sql_first_pointer(
+    ctx: &mut ExecContext<'_>,
+    sql: &str,
+    params: &[Value],
+) -> Result<Option<sqliters_types::RuntimePointer>> {
+    ctx.inner.db_set.vtab_registry_mut().internal_sql_depth += 1;
+    let prepared_functions = ctx.prepared_functions.take();
+    let res = (|| {
+        let prev = (
+            ctx.inner.runtime.last_changes,
+            ctx.inner.runtime.total_changes,
+            ctx.inner.runtime.last_insert_rowid,
+        );
+        let (first_sql, _) = split_first_statement(sql);
+        let Some(kind) = classify_module_sql(first_sql)? else {
+            return Ok(None);
+        };
+        if !is_module_kind_runnable(&kind) {
+            return Err(module_kind_not_run(&kind));
+        }
+        let mut mode = crate::vdbe_host::ModuleExecMode::FirstPointer(None);
+        let machine = crate::vdbe_host::run_module_statement_mode(ctx, sql, params, &mut mode);
+        ctx.inner.runtime.last_changes = prev.0;
+        ctx.inner.runtime.total_changes = prev.1;
+        ctx.inner.runtime.last_insert_rowid = prev.2;
+        match machine {
+            Some(r) => {
+                r?;
+                let crate::vdbe_host::ModuleExecMode::FirstPointer(v) = mode else { unreachable!() };
+                Ok(v)
+            }
+            None => Err(module_kind_not_run(&kind)),
+        }
+    })();
+    ctx.prepared_functions = prepared_functions;
+    ctx.inner.db_set.vtab_registry_mut().internal_sql_depth = ctx
+        .inner
+        .db_set
+        .vtab_registry()
+        .internal_sql_depth
+        .saturating_sub(1);
+    res
+}
+
 /// Zero-allocation fast path for `VTabHostContext::query_sql_first_int_flags`.
 pub fn query_internal_vtab_sql_first_int(
     ctx: &mut ExecContext<'_>,

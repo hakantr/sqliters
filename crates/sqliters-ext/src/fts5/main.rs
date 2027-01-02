@@ -120,7 +120,6 @@ pub(super) struct CsrCore {
     pub(super) db_error: Option<SqliteError>,
     /// `aColumnSize[]`.
     a_column_size: Vec<i32>,
-    pub(super) i_csr_id: i64,
     // Zero from this point onwards on cursor reset
     pub(super) e_plan: i32,
     b_desc: bool,
@@ -238,7 +237,7 @@ impl CsrCore {
         cfg: Arc<Fts5Config>,
         state: Arc<Mutex<Fts5SharedState>>,
         aux_registry: Arc<Fts5AuxRegistry>,
-        i_csr_id: i64,
+        _i_csr_id: i64,
     ) -> Self {
         let n_col = cfg.columns.len();
         Self {
@@ -249,7 +248,6 @@ impl CsrCore {
             tbl_name: String::new(),
             db_error: None,
             a_column_size: vec![0; n_col],
-            i_csr_id,
             e_plan: 0,
             b_desc: false,
             i_first_rowid: 0,
@@ -649,7 +647,8 @@ impl CsrCore {
             self.i_special = n_read;
             Ok(())
         } else if n == 2 && z[..n].eq_ignore_ascii_case(b"id") {
-            self.i_special = self.i_csr_id;
+            // fts5_main.c:1211 (trunk 932afe8): -1 signals FTS5_TABLE_PTR pointer result.
+            self.i_special = -1;
             Ok(())
         } else {
             // An unrecognized directive. Return an error message.
@@ -1104,6 +1103,11 @@ impl CsrCore {
         let n_col = self.cfg.columns.len();
         if self.e_plan == FTS5_PLAN_SPECIAL {
             if i_col == n_col {
+                // fts5_main.c:3148 (trunk 932afe8): *id returns SQL NULL with an
+                // FTS5_TABLE_PTR RuntimePointer via column_pointer().
+                if self.i_special == -1 {
+                    return Ok(Value::Null);
+                }
                 return Ok(Value::Integer(self.i_special));
             }
             Ok(Value::Null)
@@ -1510,17 +1514,20 @@ impl CsrCore {
         let mut b_corrupt = true;
         if found {
             let blob: &[u8] = &buf;
-            // fts5StorageDecodeSizeArray
+            // fts5StorageDecodeSizeArray (fts5_storage.c:714, trunk 624cd84):
+            // if the final varint is truncated, decoding it would read past end of record.
             let mut i_off = 0usize;
-            let mut ok = true;
-            for i in 0..n_col {
-                if i_off >= blob.len() {
-                    ok = false;
-                    break;
+            let mut ok = blob.is_empty() || (blob[blob.len() - 1] & 0x80) == 0;
+            if ok {
+                for i in 0..n_col {
+                    if i_off >= blob.len() {
+                        ok = false;
+                        break;
+                    }
+                    let (v, n) = get_varint32(blob, i_off);
+                    i_off += n;
+                    self.a_column_size[i] = v;
                 }
-                let (v, n) = get_varint32(blob, i_off);
-                i_off += n;
-                self.a_column_size[i] = v;
             }
             if ok && i_off == blob.len() {
                 b_corrupt = false;
@@ -1600,7 +1607,11 @@ impl CsrCore {
                     }
                 }
             }
-            self.csrflags &= !FTS5CSR_REQUIRE_DOCSIZE;
+            // fts5_main.c:2634 (trunk 624cd84): only clear REQUIRE_DOCSIZE on success
+            // so subsequent xColumnSize() calls continue returning the error.
+            if res.is_ok() {
+                self.csrflags &= !FTS5CSR_REQUIRE_DOCSIZE;
+            }
         }
         let n_token;
         if i_col < 0 {
@@ -1785,9 +1796,10 @@ impl CsrCore {
         Ok(new)
     }
 
-    /// `fts5TripCursors` for this cursor.
+    /// `fts5TripCursors` for this cursor (`fts5_main.c:975`, trunk `106755d`):
+    /// both `FTS5_PLAN_MATCH` and `FTS5_PLAN_SOURCE` (`ORDER BY rank`) cursors must reseek.
     pub(super) fn trip(&mut self) {
-        if self.e_plan == FTS5_PLAN_MATCH {
+        if self.e_plan == FTS5_PLAN_MATCH || self.e_plan == FTS5_PLAN_SOURCE {
             self.csrflags |= FTS5CSR_REQUIRE_RESEEK;
         }
     }
@@ -2124,28 +2136,6 @@ impl Fts5AuxRegistry {
         g.tables.push((Arc::downgrade(state), Arc::clone(cfg)));
     }
 
-    /// The connected FTS5 table `db`.`tbl`.
-    pub(super) fn find_table(
-        &self,
-        db: &str,
-        tbl: &str,
-    ) -> Option<(Arc<Mutex<Fts5SharedState>>, Arc<Fts5Config>)> {
-        let tables: Vec<_> = self.lock().tables.clone();
-        for (w, cfg) in tables.into_iter().rev() {
-            if let Some(st) = w.upgrade() {
-                let hit = {
-                    let g = st.lock().unwrap_or_else(|e| e.into_inner());
-                    g.shadows.table_name.eq_ignore_ascii_case(tbl)
-                        && g.index.db_name().eq_ignore_ascii_case(db)
-                };
-                if hit {
-                    return Some((st, cfg));
-                }
-            }
-        }
-        None
-    }
-
     /// `fts5TripCursors`: every FTS5_PLAN_MATCH cursor open on the table must reseek.
     pub(super) fn trip_cursors(&self, state: &Arc<Mutex<Fts5SharedState>>) {
         let cores: Vec<Arc<Mutex<CsrCore>>> =
@@ -2281,6 +2271,15 @@ impl Fts5AuxRegistry {
 /// trunk 028c36f).
 const FTS5_CURSOR_PTR: &str = "fts5cursor";
 
+/// Pointer tag used to pass an `Fts5Table` reference to `fts5vocab` (`fts5Int.h:673`, trunk `932afe8`).
+pub(super) const FTS5_TABLE_PTR: &str = "fts5table";
+
+/// Payload carried inside `"fts5table"` [`sqliters_types::RuntimePointer`] values.
+pub(super) struct Fts5TablePtr {
+    pub(super) state: Arc<Mutex<Fts5SharedState>>,
+    pub(super) cfg: Arc<Fts5Config>,
+}
+
 /// Payload carried inside `"fts5cursor"` [`sqliters_types::RuntimePointer`] values.
 enum Fts5CursorPtr {
     Live(Arc<Mutex<CsrCore>>),
@@ -2394,7 +2393,20 @@ impl Fts5Cursor {
                 Value::Null
             };
             let (tbl, tbl_ptr) = if special {
-                (core.column(ctx, n_col)?, None)
+                if core.i_special == -1 {
+                    (
+                        Value::Null,
+                        Some(sqliters_types::RuntimePointer::new(
+                            FTS5_TABLE_PTR,
+                            Fts5TablePtr {
+                                state: Arc::clone(&core.state),
+                                cfg: Arc::clone(&core.cfg),
+                            },
+                        )),
+                    )
+                } else {
+                    (core.column(ctx, n_col)?, None)
+                }
             } else if let Some(snap) = snap {
                 snaps.push(snap);
                 let snap_id = FTS5_SNAP_FLAG | (i64::from(serial) << 32) | (snaps.len() as i64);
@@ -2611,6 +2623,15 @@ impl VirtualCursor for Fts5Cursor {
         if self.lazy {
             let core = self.lock_core();
             if core.e_plan == FTS5_PLAN_SPECIAL {
+                if core.i_special == -1 {
+                    return Some(sqliters_types::RuntimePointer::new(
+                        FTS5_TABLE_PTR,
+                        Fts5TablePtr {
+                            state: Arc::clone(&core.state),
+                            cfg: Arc::clone(&core.cfg),
+                        },
+                    ));
+                }
                 return None;
             }
             return Some(sqliters_types::RuntimePointer::new(

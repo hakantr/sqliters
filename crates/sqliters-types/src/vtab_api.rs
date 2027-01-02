@@ -386,6 +386,12 @@ pub trait VTabHostContext {
         }
         Ok(true)
     }
+    /// [`Self::query_sql_first_row_flags`] returning the [`RuntimePointer`] attached to column 0
+    /// of the first row (C: `sqlite3_value_pointer(sqlite3_column_value(pStmt, 0), ...)`), or
+    /// `Ok(None)` if no row was returned or column 0 carries no pointer.
+    fn query_sql_first_pointer(&mut self, _sql: &str, _params: &[Value]) -> Result<Option<crate::RuntimePointer>> {
+        Ok(None)
+    }
     /// The statement of an eponymous pragma table (pragma.c `pragmaVtabFilter`:
     /// `sqlite3_prepare_v2()` and `sqlite3_step()` on the connection): its rows. A prepare error
     /// carries the nested message; a step error only its code.
@@ -878,6 +884,23 @@ pub trait VirtualTable: Send + Sync {
     /// RENAME TO codes `OP_VRename` only for such a table (alter.c `sqlite3AlterRenameTable`).
     fn has_rename(&self) -> bool {
         false
+    }
+
+    /// Optional error returned when a transaction/update callback (`xSavepoint`, `xRelease`,
+    /// `xRollbackTo`, `xUpdate`) attempts to re-enter this virtual table while it is already
+    /// executing a callback (e.g. `vec1` `vec1CheckRecursion`, trunk `8b7c885` / `9c1e089`).
+    fn reentrant_error(&self) -> Option<SqliteError> {
+        None
+    }
+
+    /// Optional stateless `xBestIndex` callback used when this table is checked out
+    /// (e.g. a trigger on a shadow table preparing a query against `vec1(...)` during
+    /// `xUpdate`). In C, `vec1BestIndexMethod` does not check `bBusy` and succeeds at
+    /// prepare time so the reentrancy error fires at execution time (`xSavepoint`/`xFilter`).
+    fn reentrant_best_index_fn(
+        &self,
+    ) -> Option<fn(&mut VTabIndexInfo, &mut dyn VTabIndexInfoCalls) -> Result<()>> {
+        None
     }
 
     /// Notifies the virtual table that it is being renamed to `new_name` (`xRename`).

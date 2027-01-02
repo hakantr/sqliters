@@ -324,6 +324,8 @@ pub(crate) fn vtab_call_create(ctx: &mut ExecContext<'_>, db_id: DatabaseId, tab
             busy_addr: 0,
             busy_caps: None,
             busy_best_index_err: None,
+            busy_reentrant_err: None,
+            busy_best_index_fn: None,
             p4_id: 0,
             stmt_refs: 0,
             unlock_pending: false,
