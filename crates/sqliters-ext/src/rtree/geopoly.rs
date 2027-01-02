@@ -415,6 +415,9 @@ struct GeoSegment {
     b: f64,
     y: f64,
     y0: f32,
+    /// Final x and y coordinates (`geopoly.c:905`, trunk `5bd24af`).
+    x1: f32,
+    y1: f32,
     /// 1 for p1, 2 for p2
     side: u8,
     next: Option<usize>,
@@ -442,6 +445,8 @@ impl GeoOverlap {
             b: f64::from(y1) - f64::from(x1) * c,
             y: 0.0,
             y0,
+            x1,
+            y1,
             side,
             next: None,
         });
@@ -609,7 +614,13 @@ fn overlap(p1: &GeoPoly, p2: &GeoPoly) -> i32 {
             // (iMask is not reset between the two loops, as in C)
             let mut seg = active;
             while let Some(s) = seg {
-                let y = o.segs[s].c * r_x + o.segs[s].b;
+                // geopoly.c:1130-1136 (trunk 5bd24af): use exact right endpoint y
+                // to avoid floating-point rounding making meeting edges appear to cross.
+                let y = if r_x == f64::from(o.segs[s].x1) {
+                    f64::from(o.segs[s].y1)
+                } else {
+                    o.segs[s].c * r_x + o.segs[s].b
+                };
                 o.segs[s].y = y;
                 if let Some(pv) = prev {
                     if o.segs[pv].y > o.segs[s].y && o.segs[pv].side != o.segs[s].side {
@@ -993,7 +1004,7 @@ impl RTreeTable {
         for arg in args {
             n_aux += 1;
             let _ = write!(declare_sql, ",{arg}");
-            col_names.push(dequote_ident(extract_first_sql_token(arg)));
+            col_names.push(dequote_ident(rtree_token_prefix(arg.trim_start())));
         }
         declare_sql.push_str(");");
         ctx.declare_vtab(&declare_sql)?;

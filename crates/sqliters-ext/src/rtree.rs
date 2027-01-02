@@ -2779,13 +2779,9 @@ impl RTreeTable {
         let table_name = ctx.table_name().to_owned();
         let coord_int = mode == RTreeCoordMode::Int32;
 
-        let id_tok = extract_first_sql_token(&args[0]);
-        if id_tok.is_empty() {
-            return Err(SqliteError::new(
-                ErrorCode::Error,
-                "vtable constructor failed: invalid id column",
-            ));
-        }
+        // rtree.c:3786-3800: use rtreeTokenLength (sqlite3GetToken) verbatim
+        // without stripping leading whitespace before '+' or the token itself.
+        let id_tok = rtree_token_prefix(&args[0]);
         let mut col_names = vec![dequote_ident(id_tok)];
         let mut declare_sql = format!("CREATE TABLE x({id_tok} INT");
 
@@ -2793,15 +2789,8 @@ impl RTreeTable {
         let mut n_aux = 0usize;
         let mut aux_not_last = false;
         for raw_arg in &args[1..] {
-            let trimmed = raw_arg.trim_start();
-            if let Some(after_plus) = trimmed.strip_prefix('+') {
-                let aux_tok = extract_first_sql_token(after_plus);
-                if aux_tok.is_empty() {
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
-                        "vtable constructor failed: invalid auxiliary column",
-                    ));
-                }
+            if let Some(after_plus) = raw_arg.strip_prefix('+') {
+                let aux_tok = rtree_token_prefix(after_plus);
                 n_aux += 1;
                 col_names.push(dequote_ident(aux_tok));
                 let _ = write!(declare_sql, ",{aux_tok}");
@@ -2809,13 +2798,7 @@ impl RTreeTable {
                 aux_not_last = true;
                 break;
             } else {
-                let coord_tok = extract_first_sql_token(trimmed);
-                if coord_tok.is_empty() {
-                    return Err(SqliteError::new(
-                        ErrorCode::Error,
-                        "vtable constructor failed: invalid coordinate column",
-                    ));
-                }
+                let coord_tok = rtree_token_prefix(raw_arg);
                 n_dim2 += 1;
                 col_names.push(dequote_ident(coord_tok));
                 if coord_int {
@@ -2825,7 +2808,7 @@ impl RTreeTable {
                 }
             }
         }
-        declare_sql.push(')');
+        declare_sql.push_str(");");
         if aux_not_last {
             return Err(SqliteError::new(
                 ErrorCode::Error,
@@ -4031,13 +4014,41 @@ fn value_numeric_type(v: &Value) -> NumericArg {
     }
 }
 
-fn extract_first_sql_token(s: &str) -> &str {
-    let trimmed = s.trim_start();
-    if trimmed.is_empty() {
+/// `rtreeTokenLength(z)` (`rtree.c:3712`): returns the first `sqlite3GetToken`
+/// prefix of `s` without stripping leading whitespace.
+fn rtree_token_prefix(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
         return "";
     }
-    let bytes = trimmed.as_bytes();
-    match bytes[0] {
+    let is_space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c);
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+    let end = match bytes[0] {
+        b if is_space(b) => {
+            let mut i = 1;
+            while i < bytes.len() && is_space(bytes[i]) {
+                i += 1;
+            }
+            i
+        }
+        b'-' if bytes.get(1) == Some(&b'-') => {
+            let mut i = 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            i
+        }
+        b'/' if bytes.get(1) == Some(&b'*') => {
+            let mut i = 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i + 2
+            } else {
+                bytes.len()
+            }
+        }
         b'"' | b'\'' | b'`' => {
             let q = bytes[0];
             let mut i = 1;
@@ -4047,26 +4058,30 @@ fn extract_first_sql_token(s: &str) -> &str {
                         i += 2;
                         continue;
                     }
-                    return &trimmed[..=i];
+                    i += 1;
+                    break;
                 }
                 i += 1;
             }
-            trimmed
+            i
         }
         b'[' => {
-            if let Some(end) = trimmed.find(']') {
-                &trimmed[..=end]
-            } else {
-                trimmed
+            let mut i = 1;
+            while i < bytes.len() && bytes[i] != b']' {
+                i += 1;
             }
+            if i < bytes.len() { i + 1 } else { bytes.len() }
         }
-        _ => {
-            let end = trimmed
-                .find(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')'))
-                .unwrap_or(trimmed.len());
-            &trimmed[..end]
+        b if is_id(b) => {
+            let mut i = 1;
+            while i < bytes.len() && is_id(bytes[i]) {
+                i += 1;
+            }
+            i
         }
-    }
+        _ => 1,
+    };
+    &s[..end]
 }
 
 fn dequote_ident(tok: &str) -> String {
