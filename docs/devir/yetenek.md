@@ -2604,3 +2604,93 @@ Koordinatör talimatı kapsamında `beaa22e5` (`origin/main`) tabanı üzerinde 
 ## 4. Sıradaki İş
 
 - Koordinatör doğrulaması ve `main` birleştirmesi sonrası **Dalga 3B (`F2.22-C2`)**: `755bcffd..6f969cc9` aralığındaki CLI / araç (`src/shell.c.in`, `tool/sqldiff.c` — `899de1b`/`5ed6b28` dahil — vb.) ve kalan commit'lerin port edilmesi.
+
+---
+
+# Tur 55 (`F2.22-C2` / Dalga 3B — Son 42 Commit → `148/148` Tam Kapanış Doğrulaması: `755bcffd..6f969cc9`)
+
+- **Tarih:** 2027-01-02
+- **Dal / Çalışma Ağacı:** `yetenek` (`/home/hakan/github/sqliters-wt`), taban `47d84f79` (`origin/main`)
+- **Üretilen Yerel Commit'ler (push yapılmadı):**
+  1. `e0fd8781` — `ext/misc,qrf: port 14 upstream trunk commits (59e6639..bf88bc5)`
+  2. `811f86f9` — `cli: port 11 upstream shell.c.in commits (5b49ecd..daf60c0)`
+  3. `0e30968f` — `tools: port 5 sqldiff and 2 sqlite3_rsync upstream commits (ecd9d4e..24abe16)`
+  4. `464152ac` — `tests: align 13 workspace test expectations with SQLite trunk 6f969cc9`
+
+## 1. 42/42 Commit Karar ve Port Tablosu (Dalga 3B → Toplam `106 + 42 = 148/148`)
+
+| # | Alan | C Commit | Durum | Port / C Referansı |
+|---|---|---|---|---|
+| 1 | `ext/misc` | `59e6639` | Port edildi (`e0fd8781`) | `crates/sqliters-ext/src/prefixes.rs`: `PrefixesCursor.n_prefix`, her `next()` adımında tam UTF-8 karakter kırpar (`prefixes.c:49,126-136`). |
+| 2 | `ext/misc` | `ec12730` | Port'ta var | `crates/sqliters-tcltest/src/vtab_helpers.rs:774`: `exec_collect` zaten `used: bool` bayrağıyla baştaki `NULL`/boş argümanı korur (`eval.c:27,56`). |
+| 3 | `ext/misc` | `b9959ed` | Port edildi (`e0fd8781`) | `crates/sqliters-core/src/misc_ext/basexx.rs`: `base64(NULL)` ve `base85(NULL)` hata yerine `NULL` döner (`base64.c:280`, `base85.c:340`). |
+| 4 | `ext/misc` | `4d53a16` | Port edildi (`e0fd8781`) | `crates/sqliters-core/src/misc_ext/basexx.rs`: `is_base85` içindeki `allBase85` NUL (`\0`) baytını sonlandırıcı saymaz (`base85.c:257`). |
+| 5 | `ext/qrf` | `42ef58b` | Port edildi (`e0fd8781`) | `crates/sqliters-core/src/qrf.rs`: `render_value` SQL/JSON/Tcl metin stillerinde (ve HTML otomatik kipte) blob ham baytlarını metin gibi tırnaklar (`qrf.c:1320-1336`). |
+| 6 | `ext/misc` | `3698270` | Port edildi (`e0fd8781`) | `crates/sqliters-ext/src/csv.rs`: sondaki virgülden sonraki boş alan `""`, eksik sütunlar `NULL` ile doldurulur (`csv.c:767-780`). |
+| 7 | `ext/misc` | `5102cbb` | Port edildi (`e0fd8781`) | `crates/sqliters-ext/src/csv.rs`: hatalı tırnaklı alan / OOM hataları `connect` ve `advance` içinde döndürülür; `n_line_start` + 1-tabanlı satır no (`csv.c:251,322,628,770`). |
+| 8 | `ext/misc` | `f940917` | Port edildi (`e0fd8781`) | `crates/sqliters-ext/src/csv.rs`: `CsvCursor::filter` `b_not_first = i_start > 0` ile her yeniden taramada UTF-8 BOM atlar (`csv.c:844`). |
+| 9 | `ext/misc` | `49c7714` | Port edildi (`e0fd8781`) | `crates/sqliters-ext/src/csv.rs`: `schema=` ve `columns=` birlikteyken `header=yes` başlık satırını atlar (`csv.c:627`). |
+| 10 | `ext/misc` | `5966891` | Port edildi (`e0fd8781`) | `crates/sqliters-core/src/misc_ext/regexp.rs`: `re_fold` + `append_range`, `[...]` ve kaçışlı karakterlerde doğru büyük/küçük harf katlaması (`regexp.c:193,417,666,702`). |
+| 11 | `ext/misc` | `bf88bc5` | Port edildi (`e0fd8781`) | `crates/sqliters-core/src/misc_ext/regexp.rs`: `]` öncesindeki sonda `-` harfi aralık değil düz karakter (`regexp.c:671`). |
+| 12 | `ext/misc` | `30ac372` | Geçerli değil (yorum) | `ext/misc/unionvtab.c`: yalnız bakım politikası yorumu. |
+| 13 | `ext/misc` | `0cca480` | Geçerli değil (Win uyarı) | `ext/misc/vtablog.c`: yalnız Windows derleyici gölgeleme uyarısı (`z` -> `zx`) + `journal3.test` doğrulandı. |
+| 14 | `ext/misc` | `2e26e49` | Geçerli değil (yorum) | `ext/misc/spellfix.c`: yalnız bakım politikası yorumu. |
+| 15 | CLI | `5b49ecd` | Port edildi (`811f86f9`) | `crates/sqliters-cli/src/main.rs:3950`: `-memtrace`/`-pcachetrace` argüman yutmaz (`shell.c.in:15931-15956`). |
+| 16 | CLI | `fdce23b` | Port edildi (`811f86f9`) | `crates/sqliters-cli/src/dotcmd.rs:6176`: Linux-yalnız kısıtı `.stats io` kolunda; `.stats all` tüm platformlarda çalışır (`shell.c.in:10538`). |
+| 17 | CLI | `3174078` | Port edildi (`811f86f9`) | `crates/sqliters-cli/src/dotcmd.rs:3800`: `.dump --data-only` `outputDumpWarning` atlar ve `pragma_table_list` `type='shadow'` tablolarını hariç tutar (`shell.c.in:11471,11489`). |
+| 18 | CLI | `2c8d0fd` | Port'ta var / N/A | `.excel` bu başsız kabukta desteklenmez (`dotcmd.rs:3461`); `shell_funcs.rs:174` dosya adını zaten çift tırnaklar. |
+| 19 | CLI | `d76e2e6` | Port edildi (`811f86f9`) | `crates/sqliters-cli/src/main.rs:3106`: `p.lineno == 1` satır başındaki UTF-8 BOM (`\xEF\xBB\xBF`) silinir (`shell.c.in:14704`). |
+| 20 | CLI | `7879e40` | Port edildi (`811f86f9`) | `crates/sqliters-cli/src/dotcmd.rs:4076,4192`: `.schema GlobPattern` hem `--debug` hem yürütme yolunda glob desenini küçük harfe katlar (`shell.c.in:12872`). |
+| 21 | CLI | `9b57a0f` | Port edildi (`811f86f9`) | `dotcmd.rs` (`quote_or_comment_len`, `shell_format_schema` `--indent` yorum/tırnak koruması, `shell.c.in:3427-3577`) ve `import.rs` (`MODE_ASCII` boş ilk sütun satırlarını düşürmez, `shell.c.in:9199`). |
+| 22 | CLI | `58c0d74` | Port edildi (`811f86f9`) | `crates/sqliters-cli/src/import.rs:669`: `.import` `COMMIT` başarısız olursa hata basar, `ROLLBACK` yapar ve `n_err++` / `n_row=0` ayarlar (`shell.c.in:9235`). |
+| 23 | CLI | `5606ba5` | Port edildi (`811f86f9`) | `crates/sqliters-cli/src/dotcmd.rs:352`: `no_dot_at_line_start` girdinin en başındaki `.` karakterinin önüne de boşluk ekler (`shell.c.in:1347`). |
+| 24 | CLI | `daf60c0` | Port edildi (`811f86f9`) | `crates/sqliters-cli/src/main.rs:2498`: `MFLG_CRLF` etkin ve `z_row_sep == "\r\n"` iken `"\n"` kullanılır (`shell.c.in:4413`). |
+| 25 | CLI | `cecd038` | Doğrulandı | `sqlite/test/clierrors.sql` `.mode -reset quote` testi C `sqlite3_ext` ile bayt-bayt eşit geçti. |
+| 26 | Araçlar | `ecd9d4e` | Port edildi (`0e30968f`) | `crates/sqliters-cli/src/bin/sqldiff.rs`: `--changeset` PK sütunlarında `NULL` olan satırları atlar (`sqldiff.c:1644,1665`). |
+| 27 | Araçlar | `899de1b` | Port edildi (`0e30968f`) | `crates/sqliters-cli/src/bin/sqldiff.rs`: `same_decl_type`, `append_same_key`, `append_is_changed` ve `--rbu` `COLLATE BINARY` + `typeof()` + `ORDER BY ..., DESC` (`sqldiff.c:488-537,1222-1305`). |
+| 28 | Araçlar | `5ed6b28` | Port edildi (`0e30968f`) | `crates/sqliters-cli/src/bin/sqldiff.rs`: `--rbu` tırnaklı PK sütunları (`n.{s}`), SQL çıktısında önce `DELETE(1)`, sonra `UPDATE(2)`, sonra `INSERT(3)` (`sqldiff.c:631,671,706,1226`). |
+| 29 | Araçlar | `28a1187` | Port edildi (`0e30968f`) | `crates/sqliters-cli/src/bin/sqldiff.rs`: `drop_indexes` tüm tablolar için en başta çalıştırılır (`sqldiff.c:544,2255`). |
+| 30 | Araçlar | `b4ff217` | Port edildi (`0e30968f`) | `crates/sqliters-cli/src/bin/sqldiff.rs`: `diff_sequence` AUTOINCREMENT sayaçlarını tablo adına göre aktarır; `sqlite_sequence` atlanır (`sqldiff.c:418,516,829,2313`). |
+| 31 | Araçlar | `cfac330` | Port edildi (`0e30968f`) | `crates/sqliters-cli/src/bin/sqlite3_rsync.rs`: `SchemaCookie` altyapısı (`24abe16` ile yenilendi). |
+| 32 | Araçlar | `24abe16` | Port edildi (`0e30968f`) | `crates/sqliters-cli/src/bin/sqlite3_rsync.rs`: `cookie_init`/`same_page_one`/`cookie_update`/`cookie_finish` (`dbstat` gerektirmez; `sqlite3_rsync.c:2781-3237`). |
+| 33–41 | JS/WASM | `64956b2`, `e566a80`, `8960831`, `6289b69`, `b48e54e`, `e412bc1`, `064d418`, `88fd71e`, `424241d` | Geçerli değil (JS/WASM) | `ext/wasm/*` yalnız JS/WASM katmanı; Rust port kapsamı dışında. |
+| 42 | Test | `5836deb` | Geçerli değil (Windows test) | `test/shell8.test` Windows platform test koruması; Linux'ta `shell8.test` 36/36 PASS. |
+
+## 2. 16 Tcl Süiti + 3 CLI `.sql` Betiği C (`6f969cc9`) vs Rust Karşılaştırması
+
+| Test Dosyası | C `6f969cc9` (`testfixture` / `sqlite3_ext`) | Rust (`tclsuite` / `sqliters` / `sqldiff` / `sqlite3_rsync`) | Durum |
+|---|---|---|---|
+| `prefixes.test` | `0 errors / 22 tests` | `PASS (21 subtests)` | 0 hata ✓ |
+| `basexx1.test` | `0 errors / 32 tests` | `PASS (31 subtests)` | 0 hata ✓ |
+| `csv01.test` | `0 errors / 485 tests` | `PASS (484 subtests)` | 0 hata ✓ |
+| `regexp1.test` | `0 errors / 113 tests` | `PASS (112 subtests)` | 0 hata ✓ |
+| `regexp2.test` | `0 errors / 103 tests` | `PASS (102 subtests)` | 0 hata ✓ |
+| `unionvtab.test` | `0 errors / 118 tests` | `PASS (117 subtests)` | 0 hata ✓ |
+| `journal3.test` | `0 errors / 24 tests` | `PASS (23 subtests)` | 0 hata ✓ |
+| `misc8.test` | `0 errors / 20 tests` | `PASS (19 subtests)` | 0 hata ✓ |
+| `shell1.test` | `0 errors / 240 tests` | `PASS (239 subtests)` | 0 hata ✓ |
+| `shell4.test` | `0 errors / 23 tests` | `PASS (22 subtests)` | 0 hata ✓ |
+| `shell5.test` | `0 errors / 60 tests` | `PASS (59 subtests)` | 0 hata ✓ |
+| `shell8.test` | `0 errors / 1 tests` (`sqlite3` `!ext`) | `PASS (36 subtests)` | 0 hata ✓ |
+| `sqldiff1.test` | `0 errors / 73 tests` | `PASS (72 subtests)` | 0 hata ✓ |
+| `rbudiff.test` | `testfixture` varsayılan `!rbu` (`1 tests`) | `PASS (54 subtests)` (Rust `sqldiff` + Rust `rbu`) | **54/54 PASS ✓** |
+| `rsync1.test` | `0 errors / 76 tests` | `PASS (75 subtests)` | 0 hata ✓ |
+| `rsync2.test` | `0 errors / 47 tests` | `PASS (46 subtests)` | 0 hata ✓ |
+| `clierrors.sql` | `rc=0` (1 satır) | `rc=0` (1 satır, `out_diff=0`, `err_diff=0`) | Bayt-bayt eşit ✓ |
+| `dump.sql` | `rc=0` (1 satır) | `rc=0` (1 satır, `out_diff=0`, `err_diff=0`) | Bayt-bayt eşit ✓ |
+| `modeA.sql` | `rc=0` (1 satır) | `rc=0` (1 satır, `out_diff=0`, `err_diff=0`) | Bayt-bayt eşit ✓ |
+
+## 3. `F2.22` Tam Kapanış Doğrulama Kapıları (`148/148` Commit)
+
+1. **`python3 tools/c-ref/safety_audit.py`:** **PASS** (`12` Cargo manifest / `0` harici crate; `946` sys-dışı `.rs` / `0` `unsafe`; `5` `sys/` dosyası / `77` `unsafe` / `0` eksik `// SAFETY:`).
+2. **`cargo clippy -j 8 --workspace --all-targets -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+3. **`cargo clippy -j 8 --workspace --all-features -- -D warnings`:** **`exit 0` (0 hata, 0 uyarı)**.
+4. **`bash tools/c-ref/check-profiles.sh`:** **4/4 PROFİL PASS (`0` fark vs C `6f969cc9`)** — `bare`, `cli-ref`, `full`, `minimal`.
+5. **`PATH=/home/hakan/github/sqliters/target/sqlite-ref/cbin:$PATH cargo test -j 8 --workspace --no-fail-fast`:** **PASS (`1779 passed, 0 failed, 323 ignored`)** — `6f969cc9` öncesi beklentileri taşıyan 13 Rust testi canlı C `6f969cc9` ile hizalandı (`464152ac`).
+6. **`python3 tools/run_speedbench.py`:** **14/14 FNV-1a PASS** (56/56 doğrulanmış yürütme; canlı C SQLite 3.56.0 `8104ba40` `-O3` karşısında geometrik ortalama **2.60x**, disk WAL **2.55x**, `:memory:` **2.79x**, toplam medyan `846.95 ms` vs `300.03 ms`, `W13_autocommit_wal_txns` **1.18x**, Rust CLI `6786.2 KiB` vs C `2381.2 KiB`, tepe RSS `10,560 KiB` vs `6,032 KiB`).
+7. **Disk & Süreç Hijyeni:** `/home/hakan/github/sqliters-wt/target/debug`, `/home/hakan/github/sqliters-wt/target/release`, `/tmp/sqliters-w3b*`, `target/c-ref-runs/tmp/*`, `tools/__pycache__` temizlendi; `target/sqlite-ref*` ve `target/c-ref-runs/taban-c*` korundu; sahipsiz süreç **0**; `git push` yapılmadı; `tools/c-ref/{report.py,run-all.sh,run-one.sh}` staging'e alınmadı.
+   - **`df -h /home/hakan/github`:** `/dev/sdb1  838G  163G  615G  21% /home/hakan/github`.
+
+## 4. Sıradaki İş
+
+- `F2.22` (`755bcffd..6f969cc9` — **148/148 commit**) tamamen kapatıldı; koordinatör doğrulaması ve `main` birleştirmesi sonrası sıradaki hedef bekleniyor.
