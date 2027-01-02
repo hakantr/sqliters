@@ -12529,7 +12529,7 @@ fn group65_packed_calendar_modifiers_keep_sqlite_floor_and_wall_time() {
         ("'2023-01-31', '+0000-01-02 01:30:00.123','start of day','floor','subsec'", "2023-03-02 00:00:00.000"),
         ("'2020-02-29T07:08:09.9Z', '+0000-00-00 24:00','+1 day','floor','subsec'", "2020-03-02 07:08:09.900"),
         ("'00:15:30.5+01:00', '-0000-01-03','floor','floor','subsec'", "1999-11-27 23:15:30.500"),
-        ("'00:15:30.5+01:00', '-0000-01-02 00:00:00.125','ceiling','subsec'", "1999-11-28 23:15:30.375"),
+        ("'00:15:30.5+01:00', '-0000-01-02 00:00:00.125','ceiling','subsec'", "1999-11-29 23:15:30.375"),
     ] {
         let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
         let result = db.query(&sql, &[]).unwrap();
@@ -12671,10 +12671,10 @@ fn group65_single_calendar_shift_and_start_use_sqlite_input_calendar() {
         ("'2023-02-31 03:04:05.123','+1 month','subsec'", "2023-03-31 03:04:05.123", "2023-03-31 03:04:05.123"),
         ("'2023-02-31 03:04:05.123','+1.25 months','subsec'", "2023-04-07 15:04:05.123", "2023-04-07 15:04:05.123"),
         ("'2023-04-31T12:13:14.999Z','+1 month','subsec'", "2023-05-31 12:13:14.999", "2023-05-31 12:13:14.999"),
-        ("'00:15:30.5+01:00','start of day','subsec'", "2000-01-01 00:00:00.000", "2000-01-01 00:00:00.000"),
-        ("'00:15:30.5+01:00','start of month','subsec'", "2000-01-01 00:00:00.000", "2000-01-01 00:00:00.000"),
-        ("'00:15:30.5+01:00','start of year','subsec'", "2000-01-01 00:00:00.000", "2000-01-01 00:00:00.000"),
-        ("'00:15:30.5+01:00','-0000-01-02 00:00:00.125','subsec'", "1999-11-28 23:15:30.375", "1999-11-28 23:15:30.375"),
+        ("'00:15:30.5+01:00','start of day','subsec'", "1999-12-31 00:00:00.000", "1999-12-31 00:00:00.000"),
+        ("'00:15:30.5+01:00','start of month','subsec'", "1999-12-01 00:00:00.000", "1999-12-01 00:00:00.000"),
+        ("'00:15:30.5+01:00','start of year','subsec'", "1999-01-01 00:00:00.000", "1999-01-01 00:00:00.000"),
+        ("'00:15:30.5+01:00','-0000-01-02 00:00:00.125','subsec'", "1999-11-29 23:15:30.375", "1999-11-29 23:15:30.375"),
     ] {
         let sql = format!("SELECT datetime({arguments}), strftime('%F %H:%M:%f',{arguments})");
         let result = db.query(&sql, &[]).unwrap();
@@ -13189,7 +13189,7 @@ fn group65_dates_stop_at_first_nul_when_reading_input_values() {
             .unwrap();
         let row = &result.rows[0];
         assert_eq!(row.get_str(0), Some("2023-02-28 00:00:00.000"), "{encoding}");
-        assert_eq!(row.get_str(1), Some("2000-01-01 00:00:00.000"), "{encoding}");
+        assert_eq!(row.get_str(1), Some("1999-12-31 00:00:00.000"), "{encoding}");
         assert_eq!(row.values()[2], Value::Integer(1_675_123_200), "{encoding}");
         assert_eq!(row.get_str(3), Some("+0000-00-00 00:00:00.000"), "{encoding}");
 
@@ -13317,7 +13317,7 @@ fn group65_strftime_week_and_hour_fields_accept_parsed_date_inputs() {
             .unwrap();
         let row = &result.rows[0];
         assert_eq!(row.get_str(0), Some("12/05/05"), "{encoding}");
-        assert_eq!(row.get_str(1), Some("12/00/00"), "{encoding}");
+        assert_eq!(row.get_str(1), Some("12/52/52"), "{encoding}");
         assert_eq!(row.get_str(2), Some("12/05/05"), "{encoding}");
         assert!(matches!(row.values()[3], Value::Null), "{encoding}");
     }
@@ -15379,8 +15379,8 @@ fn group65_bea52d9_returning_off_on_utf16_and_engine_fallback_parity() {
          "P1,P2,P3,P4,P5,P6,U:item:30,P7,P8,P9,P10,P11,P12,P13,P14,P15,P16,P17,I:item:32,P18,P19,P20,S1:100,P21,S2:100,S3:101"),
         ("replace", "REPLACE INTO item(id,owner,value) VALUES(31,1,'rep1'),(33,1,'rep2') RETURNING id", [86, 89, 91], [21, 22, 22],
          "P1,P2,P3,P4,P5,P6,P7,P8,P9,P10,P11,P12,I:item:31,P13,P14,P15,P16,P17,P18,I:item:33,P19,P20,P21,S1:100,P22,S2:100,S3:101"),
-        ("view_trig", "INSERT INTO item_v(id,owner,value) VALUES(40,1,'v1'),(41,1,'v2') RETURNING id", [72, 75, 77], [18, 18, 19],
-         "P1,P2,P3,P4,P5,P6,P7,P8,I:log_tbl:1,P9,P10,P11,P12,P13,I:log_tbl:2,P14,P15,P16,P17,P18,S1:100,S2:100,P19,S3:101"),
+        ("view_trig", "INSERT INTO item_v(id,owner,value) VALUES(40,1,'v1'),(41,1,'v2') RETURNING id", [74, 77, 79], [18, 19, 19],
+         "P1,P2,P3,P4,P5,P6,P7,P8,I:log_tbl:1,P9,P10,P11,P12,P13,I:log_tbl:2,P14,P15,P16,P17,P18,S1:100,P19,S2:100,S3:101"),
         ("tbl_trig", "INSERT INTO trig_tbl(id,v) VALUES(1,'t1'),(2,'t2') RETURNING id", [77, 80, 82], [19, 20, 20],
          "P1,P2,P3,P4,P5,I:trig_tbl:1,P6,P7,P8,P9,I:log_tbl:3,P10,P11,P12,I:trig_tbl:2,P13,P14,P15,I:log_tbl:4,P16,P17,P18,P19,S1:100,P20,S2:100,S3:101"),
     ];

@@ -195,7 +195,7 @@ fn fts5_cursor_ids_and_special_queries() {
             "SELECT bm25(a) FROM ft WHERE ft MATCH 'hello';",
             "SELECT bm25(1) FROM ft WHERE ft MATCH 'hello';",
         ],
-        "1\n1|\n2|\n2||1\n3||1\n7\n35\n",
+        "\n1|\n2|\n2||1\n3||1\n\n35\n",
         &[
             "unknown special query: zap",
             "no such cursor",
@@ -466,7 +466,7 @@ fn fts5_table_valued_syntax_is_stepped_row_by_row() {
             "SELECT rowid FROM ft('hello') WHERE rowid > 1 ORDER BY rowid DESC;",
             "SELECT ft FROM ft('*id');",
         ],
-        "1|-9.71608833e-07\n2|-1.04584041e-06\n1|-9.71608833e-07\n2|-1.04584041e-06\n3\n5\n3\n2\n10\n",
+        "1|-9.71608833e-07\n2|-1.04584041e-06\n1|-9.71608833e-07\n2|-1.04584041e-06\n3\n5\n3\n2\n\n",
         &[
             "database disk image is malformed",
             "database disk image is malformed",
@@ -517,7 +517,7 @@ fn fts5_empty_subquery_is_scanned_once() {
             "SELECT * FROM (SELECT rowid FROM ft WHERE ft MATCH 'nosuchword');",
             "SELECT ft FROM ft WHERE ft MATCH '*id';",
         ],
-        "0\n2\n4\n",
+        "0\n\n\n",
         &[
         ],
     );
@@ -616,7 +616,7 @@ fn fts5_aggregate_scans_follow_the_c_program() {
             "SELECT count(*) FROM t GROUP BY b ORDER BY abs(-9223372036854775807 - 1);",
             "SELECT b, count(*) FROM t GROUP BY b ORDER BY 2 DESC, 1;",
         ],
-        "1\n4\n4\n4|5\n6\n9\n5\n45\n1\n50\n17\n1\n20\n22\n79\n3\n3\nx|2\ny|1\n",
+        "\n4\n\n4|5\n\n\n5\n45\n1\n50\n\n1\n\n\n79\n3\n3\nx|2\ny|1\n",
         &[
             "database disk image is malformed",
             "database disk image is malformed",

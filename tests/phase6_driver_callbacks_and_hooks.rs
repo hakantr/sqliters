@@ -1271,7 +1271,9 @@ fn test_group23_51_52_53_58_63_65_all_hooks_panic_isolation_busy_handler_and_int
             }
         })))
         .unwrap();
-    assert!(query_vals(&conn1, "SELECT * FROM t_lock;").is_empty());
+    // Trunk c386582 (auth.c): SQLITE_IGNORE on SQLITE_SELECT is treated as SQLITE_DENY.
+    let sel_err = conn1.query("SELECT * FROM t_lock;", &[]).unwrap_err();
+    assert_eq!(sel_err.code, ErrorCode::Auth);
     conn1.clear_authorizer().unwrap();
 
     let _ = std::fs::remove_dir_all(&dir);

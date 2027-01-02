@@ -675,9 +675,9 @@ fn phase7_gate_2_multi_root_tcl_suites_and_pragma5() {
     let representative_suites: &[(&str, &str, usize)] = &[
         ("sqlite/test", "pragma5", 7),
         ("sqlite/test", "windowB", 72),
-        ("sqlite/test", "json101", 295),
+        ("sqlite/test", "json101", 310),
         ("sqlite/test", "json501", 192),
-        ("sqlite/test", "jsonb01", 45),
+        ("sqlite/test", "jsonb01", 47),
         ("sqlite/test", "vtab2", 18),
         ("sqlite/test", "vtab6", 76),
         ("sqlite/test", "vtabA", 18),

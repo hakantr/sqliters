@@ -1,6 +1,6 @@
-# Trunk b712057 (wal.c walWriteOneFrame): when frames are appended to the WAL, the page
-# data is written before the frame header.  The expected write order was taken from the C
-# testfixture built from trunk.
+# Trunk f1a5590 (wal.c walWriteOneFrame): when frames are appended to the WAL, the 24-byte
+# frame header is written before the page data in ascending file offset order.  The expected
+# write order matches C testfixture 6f969cc9.
 if {[info exists ::env(SQLITE_TESTDIR)]} {
   set testdir $::env(SQLITE_TESTDIR)
 } else {
@@ -28,7 +28,7 @@ set ::log {}
 db eval {INSERT INTO t VALUES(zeroblob(1500), 1); INSERT INTO t VALUES(3,4);}
 do_test 1.0 {
   set ::log
-} {{3200 1024} {3176 24} {4248 1024} {4224 24} {5296 1024} {5272 24} {6344 1024} {6320 24}}
+} {{3176 24} {3200 1024} {4224 24} {4248 1024} {5272 24} {5296 1024} {6320 24} {6344 1024}}
 db close
 tvfs delete
 finish_test
