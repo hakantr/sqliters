@@ -106,8 +106,9 @@ impl WindowAggregateInstance for Percentile {
         match self.pct {
             None => self.pct = Some(pct),
             Some(prev) => {
+                // func.c:2598 (trunk 8822306): 1e-5 tolerance (was 1e-3)
                 let d = prev - pct;
-                if !(-0.001..=0.001).contains(&d) {
+                if !(-0.00001..=0.00001).contains(&d) {
                     return Err(percent_error(
                         self.name,
                         "the fraction argument to %s() is not the same for all input rows".to_owned(),

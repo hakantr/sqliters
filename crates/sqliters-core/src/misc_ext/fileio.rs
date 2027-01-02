@@ -477,6 +477,21 @@ fn fsdir_as_c_path(value: &Value) -> Option<String> {
     Some(path)
 }
 
+/// `fsdirIsAbsolute()` (`ext/misc/fileio.c:936`, trunk `7b89725`).
+fn fsdir_is_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    #[cfg(windows)]
+    {
+        if bytes.first() == Some(&b'\\') {
+            return true;
+        }
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return true;
+        }
+    }
+    bytes.first() == Some(&b'/')
+}
+
 impl VirtualCursor for FsDirCursor {
     fn filter(
         &mut self,
@@ -504,8 +519,11 @@ impl VirtualCursor for FsDirCursor {
         let mut arg_index = 1;
         if idx_num & 2 != 0 {
             if let Some(base) = args.get(arg_index).and_then(fsdir_as_c_path) {
-                self.base = base.len() + 1;
-                path = format!("{base}/{path}");
+                // fileio.c:1017 (trunk 7b89725): ignore second argument if first is absolute.
+                if !fsdir_is_absolute(&path) {
+                    self.base = base.len() + 1;
+                    path = format!("{base}/{path}");
+                }
             }
             arg_index += 1;
         }
@@ -545,7 +563,17 @@ impl VirtualCursor for FsDirCursor {
                 }
             }
         }
-        self.current = Some(FsDirEntry::open(path)?);
+        let mut entry = FsDirEntry::open(path)?;
+        // fileio.c:1032-1039 (trunk 2a3587e): remove trailing '/' after symlink_metadata so
+        // "link/" still resolves the link target without doubling slashes in child names;
+        // preserve "/" and "C:/".
+        while entry.path.len() > self.base + 1
+            && entry.path.as_bytes()[entry.path.len() - 1] == b'/'
+            && entry.path.as_bytes()[entry.path.len() - 2] != b':'
+        {
+            entry.path.pop();
+        }
+        self.current = Some(entry);
         Ok(())
     }
 

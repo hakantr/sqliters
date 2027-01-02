@@ -860,11 +860,16 @@ pub fn str_vappendf(acc: &mut StrAccum, fmt: &[u8], args: &[Value]) {
                     if thousand && e2 > 0 {
                         need += (e2 + 2) / 3;
                     }
-                    // printf.c:657-669: `szBufNeeded + nChar >= nAlloc` enlarges; a short result drops the
-                    // conversion (`width = length = 0; break`), the accumulator is in its error state.
+                    // printf.c:667-684 & 788-800 (trunk 18732db): when mxAlloc==0 (fixed-size
+                    // buffer such as sqlite3_snprintf), render into temporary `z` and let
+                    // `acc.append(&z)` copy as much of the actual rendered output as fits;
+                    // otherwise enlarge upfront and drop the conversion on error.
                     {
                         let need_u = usize::try_from(need).unwrap_or(usize::MAX);
-                        if acc.n_char().saturating_add(need_u) >= acc.n_alloc && acc.enlarge(need_u) < need_u {
+                        if acc.n_char().saturating_add(need_u) >= acc.n_alloc
+                            && !(acc.mx_alloc == 0 && acc.acc_error == 0)
+                            && acc.enlarge(need_u) < need_u
+                        {
                             continue 'outer;
                         }
                     }

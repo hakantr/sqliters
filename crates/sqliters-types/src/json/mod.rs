@@ -774,6 +774,13 @@ impl JsonString {
         self.zero();
     }
 
+    /// Reset error flags when reusing a cursor's `JsonString` (`json.c:5584`, trunk `7d7f091`).
+    pub fn clear_error(&mut self) {
+        self.e_err = 0;
+        self.ctx_err = None;
+        self.dead = false;
+    }
+
     /// `jsonStringTooDeep()`
     pub fn too_deep(&mut self) {
         self.e_err |= JSTRING_TOODEEP;
@@ -1068,6 +1075,9 @@ pub struct JsonParse<'a> {
     /// True if the input uses non-standard features like JSON5.
     pub has_nonstd: bool,
     pub b_read_only: bool,
+    /// True if `a_blob` came from an edit (e.g. `json_set`), not a fresh parse of `z_json`
+    /// (`json.c:389`, trunk `e1ad308`).
+    pub b_edited: bool,
     /// Edit operation to apply (JEDIT_*).
     pub e_edit: u8,
     /// Size change due to the edit.
@@ -1101,6 +1111,7 @@ impl<'a> JsonParse<'a> {
             b_json_is_rcstr: false,
             has_nonstd: false,
             b_read_only: false,
+            b_edited: false,
             e_edit: 0,
             delta: 0,
             n_ins: 0,
@@ -3268,13 +3279,14 @@ impl JsonCache {
         self.a.push(p_parse);
     }
 
-    /// `jsonCacheSearch()`: search for a cached translation of the json text supplied by
-    /// `arg`. When a match is found, the matching entry is moved to become the most-recently
-    /// used entry.
-    pub fn search(&mut self, arg: &RuntimeValue) -> Option<JsonParse<'static>> {
+    /// `jsonCacheSearch()` (`json.c:515-545`, trunk `e1ad308`): search for a cached
+    /// translation of the json text supplied by `arg`. A function returning JSONB
+    /// (`is_blob == true`) skips entries with `b_edited == true`, because edited JSONB
+    /// may differ from a fresh parse of the same text.
+    pub fn search(&mut self, arg: &RuntimeValue, is_blob: bool) -> Option<JsonParse<'static>> {
         let Value::Text(_) = &arg.value else { return None };
         let z = value_text(arg)?;
-        let i = self.a.iter().position(|e| e.zjson() == &*z)?;
+        let i = self.a.iter().position(|e| !(e.b_edited && is_blob) && e.zjson() == &*z)?;
         let last = self.a.len() - 1;
         if i < last {
             let tmp = self.a.remove(i);
@@ -3589,6 +3601,8 @@ impl<'c> JsonCtx<'c> {
                             b_json_is_rcstr: true,
                             has_nonstd: pp.has_nonstd,
                             b_read_only: true,
+                            // json.c:932 (trunk e1ad308): mark edit-produced JSONB
+                            b_edited: true,
                             ..JsonParse::new()
                         };
                         if let Some(c) = self.cache.as_deref_mut() {

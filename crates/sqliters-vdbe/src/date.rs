@@ -454,6 +454,12 @@ fn compute_ymd(p: &mut DateTime) {
     if p.validYMD {
         return;
     }
+    if !p.validJD && p.validHMS {
+        // date.c:498 (trunk 38a4bb5): time-only value with no date defaults to 2000-01-01
+        // and must have its julian day computed (including any timezone offset) before
+        // computing YMD.
+        compute_jd(p);
+    }
     if !p.validJD {
         p.Y = 2000;
         p.M = 1;
@@ -809,7 +815,10 @@ fn parse_modifier(ctx: &mut DateCtx, z_in: &[u8], p: &mut DateTime, idx: usize) 
                             Z -= 7;
                         }
                         p.iJD += (i64::from(n) - Z) * 86_400_000;
-                        if z[8..].contains(&b'-') {
+                        // date.c:980 (trunk eb562fa): check leading sign after skipping spaces,
+                        // not any '-' anywhere in the string (e.g. 'weekday 1e-0').
+                        let first_non_space = z[8..].iter().copied().find(|&c| !is_space(c));
+                        if first_non_space == Some(b'-') {
                             p.iJD -= 7 * 86_400_000;
                         }
                     }

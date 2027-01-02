@@ -59,7 +59,7 @@ pub fn parse_func_arg<'a>(cx: &mut JsonCtx<'_>, arg: &'a RuntimeValue, flgs: u32
     let mut from_cache: Option<JsonParse<'static>> = None;
     if (flgs & JSON_NOCACHE) == 0 {
         if let Some(c) = cx.cache.as_deref_mut() {
-            from_cache = c.search(arg);
+            from_cache = c.search(arg, (cx.flags & JSON_BLOB) != 0);
         }
     }
     if let Some(fc) = from_cache {

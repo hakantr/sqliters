@@ -329,6 +329,9 @@ pub struct VTabRegistry {
     /// The `SQLITE_WriteSchema` flag bit (see `DatabaseSet::writable_schema_flag`).
     pub writable_schema_flag: bool,
     pub internal_sql_depth: usize,
+    /// `DBFLAG_Closing` (`sqliteInt.h:1979`, trunk 703c820): true during the second pass of
+    /// `sqlite3_close()` so `xDisconnect` SQL cannot reconnect virtual tables.
+    closing: bool,
     /// Recycled record buffer of the direct shadow-table writes (carries no state).
     pub shadow_scratch: Vec<u8>,
 }
@@ -473,6 +476,7 @@ impl VTabRegistry {
             defensive_mode: false,
             writable_schema_flag: false,
             internal_sql_depth: 0,
+            closing: false,
             shadow_scratch: Vec::new(),
         };
         if sqliters_types::fts3_enabled() {
@@ -619,9 +623,26 @@ impl VTabRegistry {
     }
 
     /// Looks up an already-registered module without lazy `pragma_*` registration.
-    /// `vtabCallConstructor` (vtab.c:741): "Check that the virtual-table is not already being
-    /// initialized"; otherwise the table joins `db->pVtabCtx` until [`Self::end_construct`].
+    /// `DBFLAG_Closing` (`main.c:1313`, `vtab.c:581`, trunk 703c820).
+    #[inline]
+    pub fn set_closing(&mut self, closing: bool) {
+        self.closing = closing;
+    }
+
+    #[inline]
+    pub const fn is_closing(&self) -> bool {
+        self.closing
+    }
+
+    /// `vtabCallConstructor` (vtab.c:581, 741; trunk 703c820): refuse connecting new virtual
+    /// tables while the connection is closing, and guard against recursive construction.
     pub(crate) fn begin_construct(&mut self, db: &str, table: &str) -> Result<()> {
+        if self.closing {
+            return Err(SqliteError::new(
+                ErrorCode::Error,
+                "database connection is closing",
+            ));
+        }
         if self.constructing.iter().any(|(d, t)| d.eq_ignore_ascii_case(db) && t.eq_ignore_ascii_case(table)) {
             return Err(SqliteError::new(
                 ErrorCode::Locked,
@@ -1296,6 +1317,20 @@ impl VTabRegistry {
     pub fn has_any_in_tx(&self) -> bool {
         (!self.connected.is_empty() && self.connected.values().flatten().any(|e| e.in_tx))
             || self.retired.iter().any(|e| e.in_tx)
+    }
+
+    /// `sqlite3VtabInTrans(db, pVTab)` (`vtab.c:1075`, trunk d8d4d15): returns true if this
+    /// virtual table instance is currently participating in a transaction (`in_tx`).
+    pub fn is_in_tx(&self, db_name: &str, table_name: &str, instance_id: u64) -> bool {
+        if instance_id != 0 {
+            if let Some(entry) = self.get_connected_by_id(table_name, instance_id) {
+                return entry.in_tx;
+            }
+            if let Some(entry) = self.retired.iter().find(|e| e.instance_id == instance_id) {
+                return entry.in_tx;
+            }
+        }
+        self.get_connected(db_name, table_name).is_some_and(|e| e.in_tx)
     }
 
     /// Marks `(db_name, table_name)` as participating in the current transaction, after the
@@ -2363,6 +2398,12 @@ pub fn ensure_vtab_connected(
             .get_or_register_module(table_name)
             .filter(|m| m.is_eponymous());
         if let Some(module) = module_opt {
+            if ctx.inner.db_set.vtab_registry().is_closing() {
+                return Err(SqliteError::new(
+                    ErrorCode::Error,
+                    "database connection is closing",
+                ));
+            }
             let mod_name = module.name().to_owned();
             let (vt_box, declared) = {
                 let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &mod_name);
@@ -2594,6 +2635,9 @@ pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
     let mut first_err: Option<SqliteError> = None;
     ctx.inner.db_set.vtab_in_sync_enter();
     for (id, db_name, table_name) in active {
+        // vtab.c:1032 (callFinaliser): clear aVTrans before invoking xCommit so a re-entrant
+        // commit/rollback never leaves a checked-out vtab stuck in the active transaction set.
+        ctx.inner.db_set.vtab_registry_mut().leave_tx_by_id(id);
         let Ok(mut vt) = ctx
             .inner.db_set
             .vtab_registry_mut()
@@ -2605,9 +2649,7 @@ pub fn vtab_commit_all(ctx: &mut ExecContext<'_>) -> Result<()> {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
             catch_callback_panic("vtab xCommit", || vt.commit(&mut host_ctx))
         };
-        let registry = ctx.inner.db_set.vtab_registry_mut();
-        registry.restore_vtab_by_id(id, vt);
-        registry.leave_tx_by_id(id);
+        ctx.inner.db_set.vtab_registry_mut().restore_vtab_by_id(id, vt);
         if let Err(e) = res
             && first_err.is_none()
         {
@@ -2626,6 +2668,10 @@ pub fn vtab_rollback_all(ctx: &mut ExecContext<'_>) {
     let active = ctx.inner.db_set.vtab_registry().active_tx_instances();
     ctx.inner.db_set.vtab_in_sync_enter();
     for (id, db_name, table_name) in active {
+        // vtab.c:1032 (callFinaliser): clear aVTrans before invoking xRollback so a nested
+        // ROLLBACK inside xSavepoint/xUpdate (trunk af745ea / d8d4d15) always removes the
+        // checked-out virtual table from the active transaction set.
+        ctx.inner.db_set.vtab_registry_mut().leave_tx_by_id(id);
         let Ok(mut vt) = ctx
             .inner.db_set
             .vtab_registry_mut()
@@ -2637,9 +2683,7 @@ pub fn vtab_rollback_all(ctx: &mut ExecContext<'_>) {
             let mut host_ctx = CoreVTabHostContext::new(ctx, &db_name, &table_name);
             let _ = catch_callback_panic("vtab xRollback", || vt.rollback(&mut host_ctx));
         }
-        let registry = ctx.inner.db_set.vtab_registry_mut();
-        registry.restore_vtab_by_id(id, vt);
-        registry.leave_tx_by_id(id);
+        ctx.inner.db_set.vtab_registry_mut().restore_vtab_by_id(id, vt);
     }
     ctx.inner.db_set.vtab_in_sync_leave();
 }

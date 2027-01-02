@@ -6269,8 +6269,10 @@ impl Connection {
             let _ = inner.call_trace_v2(TraceV2Event::Close { db: shared.conn_id });
         }
 
-        // main.c:1310: disconnectAllVtab(db) runs while the connection is still live so
-        // xDisconnect callbacks may run recursive SQL (trunk d574594).
+        // main.c:1309 (trunk d574594, 703c820): disconnect all virtual tables twice; on the
+        // second pass set DBFLAG_Closing so xDisconnect callbacks cannot reconnect vtabs.
+        inner.disconnect_all_vtabs(&self.shared);
+        inner.db_set.vtab_registry_mut().set_closing(true);
         inner.disconnect_all_vtabs(&self.shared);
 
         // `connectionIsBusy()` (`main.c`): an unfinalized statement, or a database of this
@@ -6279,6 +6281,7 @@ impl Connection {
         if !inner.open_handles.is_empty()
             || inner.db_set.slots().iter().any(|s| s.active_backups > 0)
         {
+            inner.db_set.vtab_registry_mut().set_closing(false);
             drop(session);
             return Err(CloseError {
                 connection: self,
